@@ -136,8 +136,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .message-arrival .user-bubble { transform-origin: bottom right; animation: message-arrive 380ms var(--motion-ease); }
 @keyframes message-arrive { from { opacity: .3; transform: translate(8px, 20px) scale(.95); } }
 .agent-row { margin: 0 0 20px; min-width: 0; }
-.reply-arrival { animation: response-arrive 360ms var(--motion-ease); }
-@keyframes response-arrive { from { opacity: .3; transform: translateY(12px); } }
 .agent-progress { margin: 16px 0; }
 .md-editor { font-family: inherit !important; background: transparent !important; --md-bk-color: transparent !important; }
 .md-editor-preview { font-family: inherit !important; font-size: 16px !important; line-height: 1.65 !important; color: var(--text) !important; overflow-wrap: anywhere; }
@@ -641,7 +639,7 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
   .navigation-shade { opacity: 0 !important; }
   .icon-button:active:not(:disabled), .send-button:active:not(:disabled), .composer-menu > button:active:not(:disabled) { transform: none; }
   .thread-button, .navigation-disclosure { transition: none; }
-  .message-arrival .user-bubble, .reply-arrival { animation: none; }
+  .message-arrival .user-bubble { animation: none; }
   .pending-label-enter-active, .pending-label-leave-active, .working-indicator-enter-active, .working-indicator-leave-active { transition: opacity 100ms linear; }
   .pending-label-enter-from, .pending-label-leave-to, .working-indicator-enter-from, .working-indicator-leave-to { transform: none; }
   .send-button::before { transition: opacity 100ms linear; transform: none; }

@@ -285,7 +285,7 @@ impl Bridge {
         let _ = self.rotations.send(());
         Ok(key)
     }
-    async fn usage(&self) -> Result<Arc<Usage>> {
+    pub async fn usage(&self) -> Result<Arc<Usage>> {
         let mut service = self.usage.lock().await;
         if service.is_none() {
             *service = Some(Usage::open(

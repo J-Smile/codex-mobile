@@ -1,6 +1,6 @@
 {
   "name": "codex-mobile",
-  "version": "0.3.38",
+  "version": "0.3.39",
   "private": true,
   "type": "module",
   "engines": {
@@ -11,7 +11,7 @@
     "build": "node scripts/docker-build.mjs build",
     "build:web": "npm run build:mobile && npm run build:desktop",
     "build:mobile": "vue-tsc --noEmit -p apps/mobile/tsconfig.json && vite build --config apps/mobile/vite.config.ts",
-    "build:desktop": "tsc -p apps/desktop/tsconfig.json && vite build --config apps/desktop/vite.config.ts",
+    "build:desktop": "vue-tsc --noEmit -p apps/desktop/tsconfig.json && vite build --config apps/desktop/vite.config.ts",
     "dev:desktop": "vite --config apps/desktop/vite.config.ts",
     "dev:mobile": "vite --config apps/mobile/vite.config.ts --host 127.0.0.1",
     "start": "node scripts/native.mjs dev",
@@ -22,7 +22,7 @@
     "release:version": "node scripts/release-version.mjs",
     "release:check": "node scripts/release-version.mjs",
     "check:native": "node scripts/native.mjs check",
-    "typecheck": "vue-tsc --noEmit -p apps/mobile/tsconfig.json && tsc -p apps/desktop/tsconfig.json",
+    "typecheck": "vue-tsc --noEmit -p apps/mobile/tsconfig.json && vue-tsc --noEmit -p apps/desktop/tsconfig.json",
     "test": "node scripts/docker-build.mjs test",
     "test:native": "npm run test:web && npm run test:rust",
     "test:web": "node --disable-warning=ExperimentalWarning --test \"tests/**/*.test.mjs\"",

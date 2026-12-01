@@ -15,6 +15,9 @@ const compiled = Object.fromEntries(['ActivityGroup', 'ItemView', 'TurnView'].ma
 }));
 
 function fixture(t, component, input) {
+  const previous = { matchMedia: globalThis.matchMedia, document: globalThis.document };
+  globalThis.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
+  globalThis.document = Object.assign(new EventTarget(), { hidden: false });
   const props = (component === 'TurnView' ? vue.shallowReactive : vue.reactive)({ threadId: 'isolated-chat', theme: 'light', live: true, ...input });
   const module = { exports: {} }, cleanup = [];
   new Function('require', 'module', 'exports', compiled[component])(name => {
@@ -30,7 +33,7 @@ function fixture(t, component, input) {
   }, module, module.exports);
   const scope = vue.effectScope();
   const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit() {} }));
-  t.after(() => { cleanup.forEach(callback => callback()); scope.stop(); });
+  t.after(() => { cleanup.forEach(callback => callback()); scope.stop(); Object.assign(globalThis, previous); });
   return { app, props };
 }
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue';
-import { ArrowDown, ArrowUp, Delete, EditPen, VideoPlay, List, Loading } from '@element-plus/icons-vue';
+import { ArrowDown, ArrowUp, Delete, EditPen, Top, List, Loading } from '@element-plus/icons-vue';
 import type { QueueActions, QueueSnapshot } from './useMessageQueue';
 import { splitDraftContext } from './composerContext';
 import CollapseMotion from '../../components/CollapseMotion.vue';
@@ -50,7 +50,7 @@ function toggle() {
             <span v-if="message.attachmentCount" class="muted small">{{ message.attachmentCount }} 个附件</span>
           </div>
           <div class="queue-actions">
-            <button v-if="capabilities?.queueStart" type="button" class="icon-button" :disabled="disabled || busy || loading" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><VideoPlay /></button>
+            <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="disabled || busy || loading" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><Top /></button>
             <button v-if="capabilities?.queueEdit" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'编辑第 ' + (index + 1) + ' 条消息'" @click="edit(message)"><EditPen /></button>
             <button v-if="capabilities?.queueReorder && index > 0" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'上移第 ' + (index + 1) + ' 条消息'" @click="move(index)"><ArrowUp /></button>
             <button type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="actions.remove(message.id)"><Delete /></button>
@@ -83,6 +83,8 @@ function toggle() {
 .queue-list { list-style: none; margin: 0; padding: 0; }
 .queue-row { display: flex; align-items: flex-start; gap: 8px; border-top: 1px solid var(--border); }
 .queue-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; max-width: 96px; }
+.queue-send:not(:disabled) { color: var(--accent-text); background: var(--accent); }
+.queue-send:not(:disabled):hover { color: var(--accent-text); background: var(--accent); }
 .queue-editor { width: 100%; min-height: 120px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--sidebar); color: var(--text); font: inherit; resize: vertical; }
 .queued-content { flex: 1; min-width: 0; padding: 10px 4px; overflow-wrap: anywhere; }
 .queued-content p { margin: 0; white-space: pre-wrap; font-size: 14px; line-height: 1.5; }

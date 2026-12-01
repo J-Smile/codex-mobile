@@ -203,7 +203,7 @@ function choose(desktop?: Desktop, accountId = account.value?.id) {
   else localStorage.removeItem(key);
   const url = new URL('/', location.origin);
   if (desktop) url.searchParams.set('desktop', desktop.id);
-  location.assign(url.href);
+  location.replace(url.href);
 }
 
 function selectDesktop(target: PairingTarget, desktop?: Desktop) {
@@ -421,11 +421,18 @@ async function initialize() {
         activeConnection = undefined;
       };
       active.value = { ...desktop, name: listed.name };
+      localStorage.setItem(selectionKey(current.id), desktop.id);
     }
   } catch (failure) {
     initializationFailed = true;
     accountError.value = (failure as Error).message || '无法读取手机保存的设备，请刷新后重试。';
   } finally { loading.value = false; }
+}
+
+function notifiedThreadOpened() {
+  closePicker();
+  scanOpen.value = false;
+  if (account.value && active.value) localStorage.setItem(selectionKey(account.value.id), active.value.id);
 }
 
 function openPicker() {
@@ -482,7 +489,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <App v-if="active" :desktop-name="active.name" :device-picker-open="pickerOpen || scanOpen" @choose-desktop="openPicker" />
+  <App v-if="active" :desktop-name="active.name" :device-picker-open="pickerOpen || scanOpen" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened" />
   <main v-else class="login-screen relay-entry" :class="{ 'relay-welcome': showingWelcome, 'relay-directory': account }">
     <section class="login-card relay-card">
       <header class="relay-intro">

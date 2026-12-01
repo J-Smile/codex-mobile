@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use codex_mobile_bridge::{host::Host, paths::Paths, updates, BridgeError, Result};
+use codex_mobile_bridge::{
+    host::Host, paths::Paths, updates, usage::UsageQuery, BridgeError, Result,
+};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tauri::{Manager, State};
@@ -16,6 +18,28 @@ struct AppState {
 #[tauri::command]
 async fn status(state: State<'_, AppState>) -> Result<Value> {
     state.host.status().await
+}
+#[tauri::command]
+async fn read_usage(
+    state: State<'_, AppState>,
+    period: &str,
+    time_zone: &str,
+    thread_id: Option<&str>,
+    threads: bool,
+    search: Option<&str>,
+    cursor: Option<&str>,
+) -> Result<Value> {
+    let app =
+        state.host.app().await.ok_or_else(|| {
+            BridgeError::unavailable("连接服务未启动，请在手机连接页启动后重试。")
+        })?;
+    let query = UsageQuery::parse(period, time_zone, std::time::SystemTime::now().into())?;
+    let usage = app.usage().await?;
+    if threads {
+        usage.threads(&query, 30, search.unwrap_or(""), cursor)
+    } else {
+        usage.overview(&query, thread_id)
+    }
 }
 #[tauri::command]
 fn get_autostart(app: tauri::AppHandle) -> Result<bool> {
@@ -195,6 +219,7 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             status,
+            read_usage,
             get_autostart,
             set_autostart,
             start_service,

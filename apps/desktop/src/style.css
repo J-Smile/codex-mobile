@@ -181,3 +181,26 @@ details[open] > summary::before { transform: rotate(45deg); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
 }
+
+.desktop-usage {
+  --focus: var(--signal);
+  --motion-ease: var(--ease);
+  --toolbar-padding: 24px;
+  --safe-top-visible: 0px;
+  --safe-bottom-visible: 0px;
+  height: 100dvh;
+  max-width: 900px;
+  margin-inline: auto;
+}
+.desktop-usage .usage-pane { height: 100%; }
+.desktop-usage .icon-button { display: grid; place-items: center; flex: none; width: 44px; height: 44px; padding: 10px; border: 0; border-radius: 50%; }
+.desktop-usage .icon-button svg { width: 20px; height: 20px; }
+.desktop-usage .text-button { min-height: 44px; padding: 8px 0; border: 0; background: transparent; }
+.desktop-usage .muted { color: var(--muted); }
+.desktop-usage .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.desktop-usage summary::before { display: none; }
+@media (max-width: 520px) {
+  .sidebar nav { flex-wrap: wrap; }
+  .nav-button { white-space: nowrap; padding-inline: 10px; }
+  .desktop-usage { --toolbar-padding: 16px; }
+}

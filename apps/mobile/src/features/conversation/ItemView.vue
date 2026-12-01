@@ -6,7 +6,7 @@ import { copyText } from './clipboard';
 import { requestItem, threadUrl } from '../../api';
 import { mediaUrl } from '../../relayMedia';
 import { previewFile } from './preview/filePreview';
-import { browserActivity, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning } from './itemPresentation';
+import { assistantMessageText, browserActivity, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning } from './itemPresentation';
 import { isSubagentItem } from './subagentPresentation';
 import SubagentActivity from './SubagentActivity.vue';
 import CollapseMotion from '../../components/CollapseMotion.vue';
@@ -16,8 +16,9 @@ import { ArrowDown, Connection, CopyDocument, EditPen, Loading, Monitor, Tools, 
 
 const props = withDefaults(defineProps<{ item: ThreadItem; changePath?: string; threadId: string; theme: 'dark' | 'light'; streaming?: boolean; live?: boolean; arrive?: boolean }>(), { live: true });
 const emit = defineEmits<{ rendered: [] }>();
-const displayText = useStreamText(() => props.item.text || '', () => !!props.streaming, () => emit('rendered'));
-const replyArrival = ref(!!props.arrive && !matchMedia('(prefers-reduced-motion: reduce)').matches);
+const displayText = useStreamText(() => props.item.type === 'agentMessage' ? assistantMessageText(props.item.text || '') : props.item.text || '',
+  () => props.item.type === 'agentMessage' && !!props.streaming && props.live,
+  () => emit('rendered'), props.item.type === 'agentMessage' && !!props.arrive);
 const copied = ref(false);
 const copyError = ref('');
 const open = useConversationDisclosure(() => JSON.stringify([props.threadId, 'item', props.item.id, props.changePath]));
@@ -206,7 +207,7 @@ async function copy(value: string) {
       <MdPreview :id="'creation-' + item.id" :model-value="markdown(creationRequest)" :theme="theme" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
     </div>
   </article>
-  <article v-else-if="item.type === 'agentMessage'" :class="['agent-row', { 'agent-progress': item.phase === 'commentary', 'reply-arrival': replyArrival && !!displayText }]" @animationend.self="replyArrival = false" @animationcancel.self="replyArrival = false">
+  <article v-else-if="item.type === 'agentMessage'" :class="['agent-row', { 'agent-progress': item.phase === 'commentary' }]">
     <MdPreview :id="'md-' + item.id" :model-value="markdown(displayText)" :theme="theme" assistant preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
   </article>
   <article v-else-if="item.type === 'imageView'" class="agent-row">

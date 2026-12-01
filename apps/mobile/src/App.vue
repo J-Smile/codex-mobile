@@ -47,7 +47,7 @@ const PermissionSettings = defineAsyncComponent(() => import('./features/setting
 const HookReview = defineAsyncComponent(() => import('./features/settings/HookReview.vue'));
 const AgentDelegation = defineAsyncComponent(() => import('./features/composer/AgentDelegation.vue'));
 const props = defineProps<{ initialSession?: Promise<unknown>; desktopName?: string; devicePickerOpen?: boolean }>();
-const emit = defineEmits<{ chooseDesktop: [] }>();
+const emit = defineEmits<{ chooseDesktop: []; notifiedThreadOpened: [] }>();
 
 const authenticated = ref(false);
 const capabilities = ref<Record<string, boolean>>({});
@@ -858,6 +858,7 @@ function openThread(thread: DesktopThread) {
 }
 
 function openNotifiedThread(threadId: string) {
+  emit('notifiedThreadOpened');
   settingsOpen.value = false;
   updateSettingsOpen.value = false;
   goalOpen.value = false;

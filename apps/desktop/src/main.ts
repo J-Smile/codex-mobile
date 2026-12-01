@@ -1,4 +1,7 @@
 import QRCode from 'qrcode';
+import { createApp, h, nextTick, ref } from 'vue';
+import UsagePanel from '../../mobile/src/features/usage/UsagePanel.vue';
+import type { RequestOptions } from '../../mobile/src/api';
 import { request, type Status, type RelayPairing } from './api';
 import './style.css';
 
@@ -11,6 +14,7 @@ document.querySelector('#app')!.innerHTML = `
     <div class="side-computer"><span class="monitor-symbol" aria-hidden="true"></span><div><strong id="device-label">我的电脑</strong></div></div>
     <nav aria-label="主导航">
       <button id="open-home" class="nav-button active" aria-current="page" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m10 14 4-4m-6 6-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 10a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-1 1"/></svg>手机连接</button>
+      <button id="open-usage" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 20h16M6 16V9m6 7V4m6 12v-5"/></svg>Token 用量</button>
       <button id="open-settings" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h10m6 0h2"/><circle cx="9" cy="7" r="3"/><circle cx="16" cy="17" r="3"/></svg>设置</button>
     </nav>
     <p class="connection-summary" role="status"><span id="connection-dot" class="status-dot" aria-hidden="true"></span><span id="connection-summary">正在读取…</span></p>
@@ -42,6 +46,7 @@ document.querySelector('#app')!.innerHTML = `
       </section>
       <p id="background-hint" class="footer-note" hidden>关闭窗口后，连接服务继续运行。</p>
     </div>
+    <div id="usage-page" class="desktop-usage" hidden></div>
     <section id="settings-page" class="content-page settings-page" aria-labelledby="settings-title" hidden>
       <h1 id="settings-title" tabindex="-1">设置</h1>
       <section class="preferences-section" aria-labelledby="connection-settings-title">
@@ -260,19 +265,45 @@ async function run(id: string, message: string, action: () => Promise<void>) {
   }
 }
 const on = (id: string, message: string, action: () => Promise<void>) => button(id).addEventListener('click', () => { void run(id, message, action); });
-function showPage(settings: boolean) {
-  element('connection-page').hidden = settings;
-  element('settings-page').hidden = !settings;
-  for (const id of ['open-home', 'open-settings']) {
-    const active = (id === 'open-settings') === settings;
-    button(id).classList.toggle('active', active);
-    if (active) button(id).setAttribute('aria-current', 'page');
-    else button(id).removeAttribute('aria-current');
-  }
-  element(settings ? 'settings-title' : 'connect-title').focus();
+const usageVisible = ref(false);
+async function readUsage<T>(url: string, options: RequestOptions = {}): Promise<T> {
+  if (options.signal?.aborted) throw options.signal.reason;
+  const target = new URL(url, 'http://localhost');
+  const result = await request<T>('read_usage', {
+    period: target.searchParams.get('period'), timeZone: target.searchParams.get('timeZone'),
+    threads: target.pathname === '/api/usage/threads',
+    threadId: target.pathname.startsWith('/api/threads/') ? decodeURIComponent(target.pathname.split('/')[3]!) : null,
+    search: target.searchParams.get('search'), cursor: target.searchParams.get('cursor'),
+  }).catch(failure => { throw new Error(errorMessage(failure)); });
+  if (options.signal?.aborted) throw options.signal.reason;
+  return result;
 }
-button('open-settings').addEventListener('click', () => showPage(true));
-button('open-home').addEventListener('click', () => showPage(false));
+let usageMounted = false;
+function showPage(page: 'home' | 'usage' | 'settings') {
+  element('connection-page').hidden = page !== 'home';
+  element('settings-page').hidden = page !== 'settings';
+  element('usage-page').hidden = page !== 'usage';
+  usageVisible.value = page === 'usage';
+  if (usageVisible.value && !usageMounted) {
+    createApp({ render: () => h(UsagePanel, { visible: usageVisible.value, embedded: true, request: readUsage }) }).mount(element('usage-page'));
+    usageMounted = true;
+  }
+  for (const name of ['home', 'usage', 'settings']) {
+    const target = button('open-' + name);
+    target.classList.toggle('active', name === page);
+    if (name === page) target.setAttribute('aria-current', 'page');
+    else target.removeAttribute('aria-current');
+  }
+  if (page === 'usage') void nextTick(() => {
+    const heading = element('usage-page').querySelector('h1')!;
+    heading.tabIndex = -1;
+    heading.focus();
+  });
+  else element(page === 'settings' ? 'settings-title' : 'connect-title').focus();
+}
+button('open-settings').addEventListener('click', () => showPage('settings'));
+button('open-home').addEventListener('click', () => showPage('home'));
+button('open-usage').addEventListener('click', () => showPage('usage'));
 for (const event of ['submit', 'cancel']) {
   reminder.addEventListener(event, () => localStorage.setItem(reminderKey, 'acknowledged'));
 }
@@ -291,7 +322,7 @@ element('relay-form').addEventListener('submit', event => {
 });
 on('link-phone', '正在打开二维码…', async () => {
   if (!state?.relay.url) {
-    showPage(true);
+    showPage('settings');
     field('relay-url').focus();
     feedback('');
     return;

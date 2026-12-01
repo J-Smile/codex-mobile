@@ -10,6 +10,15 @@ export function webCitationText(text: string) {
   }).replace(/\uE200(?:c|ci|cit|cite(?:\uE202\w*)*)?$/, '');
 }
 
+export function assistantMessageText(text: string) {
+  const marker = '::browser-complete';
+  const value = text.trim();
+  // 浏览器完成标记是客户端事件，流式片段不作为 Markdown 正文露出。
+  if (/^::browser-complete\{title="(?:\\.|[^"\\])*"\}\s*$/.test(value)) return '浏览器操作已结束。';
+  if (marker.startsWith(value) || (value.startsWith(marker + '{') && !value.includes('}'))) return '';
+  return webCitationText(text);
+}
+
 export function chatCreationRequestText(item: ThreadItem): string | undefined {
   if (item.type !== 'functionCallOutput' || !['create_thread', 'send_message_to_thread'].includes(item.name)
     || item.namespace !== 'codex_app' || typeof item.output !== 'string') return;

@@ -4,8 +4,9 @@ import { ArrowLeft, ArrowRight, Histogram, Loading, Refresh } from '@element-plu
 import { ApiError, request, threadUrl } from '../../api';
 import type { UsageMetrics, UsageOverview, UsagePeriod, UsageThread, UsageThreads } from './usage';
 
-const props = defineProps<{ visible: boolean; initialThreadId?: string; initialTitle?: string; returnToChat?: boolean }>();
+const props = defineProps<{ visible: boolean; initialThreadId?: string; initialTitle?: string; returnToChat?: boolean; embedded?: boolean; request?: typeof request }>();
 const emit = defineEmits<{ back: []; expired: [] }>();
+const readUsage = props.request || request;
 type Tab = 'overview' | 'daily' | 'models' | 'threads';
 const tabs = [['overview', '概览'], ['daily', '每日'], ['models', '模型'], ['threads', '对话']] as const;
 const tab = ref<Tab>('overview');
@@ -111,7 +112,7 @@ async function load(clear = false, refreshList = false) {
   error.value = '';
   try {
     const url = threadId.value ? threadUrl(threadId.value, 'usage') : '/api/usage';
-    const result = await request<UsageOverview>(url + '?' + query(), { signal: pending.signal });
+    const result = await readUsage<UsageOverview>(url + '?' + query(), { signal: pending.signal });
     if (pending.signal.aborted || generation !== version) return;
     data.value = result;
     if (!threadId.value && tab.value === 'threads') void loadThreads(false, !refreshList);
@@ -137,11 +138,11 @@ async function loadThreads(append = false, preserveCount = false) {
     params.set('limit', '30');
     if (search.value.trim()) params.set('search', search.value.trim());
     if (append && nextCursor.value) params.set('cursor', nextCursor.value);
-    let result = await request<UsageThreads>('/api/usage/threads?' + params, { signal: pending.signal });
+    let result = await readUsage<UsageThreads>('/api/usage/threads?' + params, { signal: pending.signal });
     const items = [...result.items];
     while (preserveCount && !append && result.nextCursor && items.length < entries.value.length && !pending.signal.aborted) {
       params.set('cursor', result.nextCursor);
-      result = await request<UsageThreads>('/api/usage/threads?' + params, { signal: pending.signal });
+      result = await readUsage<UsageThreads>('/api/usage/threads?' + params, { signal: pending.signal });
       if (!result.items.length) break;
       items.push(...result.items);
     }
@@ -210,7 +211,7 @@ watch([() => props.visible, () => props.initialThreadId], ([visible], previous) 
   if (!visible) {
     if (wasVisible) rememberSession();
     stop();
-    if (wasVisible) void nextTick(() => {
+    if (wasVisible && !props.embedded) void nextTick(() => {
       const preferred = document.querySelector<HTMLElement>(props.returnToChat
         ? '.chat-topbar button[aria-label="对话更多操作"]' : '.usage-navigation-button');
       const target = preferred?.closest('[inert]')
@@ -245,7 +246,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
   <section class="usage-pane" aria-label="Codex 用量" :inert="!visible" :style="{ '--usage-direction': tabDirection }">
     <div class="usage-page">
       <header class="usage-header">
-        <button class="icon-button" :aria-label="backLabel" @click="emit('back')"><ArrowLeft /></button>
+        <button v-if="!embedded || hasParent" class="icon-button" :aria-label="backLabel" @click="embedded ? back() : emit('back')"><ArrowLeft /></button>
         <h1>Token 用量</h1>
         <button class="icon-button" aria-label="刷新用量" :disabled="loading || listLoading" @click="load(false, true)"><Refresh :class="{ 'is-spin': loading }" /></button>
       </header>

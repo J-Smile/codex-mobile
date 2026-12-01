@@ -885,6 +885,7 @@ try {
   await new Promise(resolve => server.close(resolve));
 }
 await import('./desktop-update.mjs');
+await import('./usage-streaming.mjs');
 await import('./service-worker-update.mjs');
 await import('./reply-layout.mjs');
 await import('./managed-controls.mjs');

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activitySummary, conversationBlocks, fileChangeLabel, itemLabel, webCitationText } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { activitySummary, conversationBlocks, fileChangeLabel, itemLabel, webCitationText, assistantMessageText } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 
 test('网页引用在流式分片收齐后显示数量，普通文字与链接保持原样', () => {
   const refs = '\uE200cite\uE202turn11view2\uE202turn3search4\uE202turn8view3\uE201';
@@ -41,4 +41,12 @@ test('执行组按子线程计数，启动和完成事件不重复计算', () =>
   assert.equal(itemLabel(started), '已启动子智能体 · research');
   assert.equal(itemLabel(completed), '子智能体已完成 · research');
   assert.equal(itemLabel({ id: 'read', type: 'commandExecution', commandActions: [{ type: 'read', name: 'README.md' }] }), '读取 README.md');
+});
+
+test('浏览器完成事件显示可读状态，流式标记不泄露且代码示例保留', () => {
+  const event = '::browser-complete{title="Checked reference page availability"}';
+  for (let i = 1; i < event.length; i++) assert.equal(assistantMessageText(event.slice(0, i)), '');
+  assert.equal(assistantMessageText(event), '浏览器操作已结束。');
+  assert.equal(assistantMessageText('```text\n' + event + '\n```'), '```text\n' + event + '\n```');
+  assert.equal(assistantMessageText('普通回复'), '普通回复');
 });
