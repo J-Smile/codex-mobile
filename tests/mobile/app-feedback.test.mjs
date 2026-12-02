@@ -30,7 +30,7 @@ function fixture(t, request) {
   submissions.operationsReady.value = true;
   const bindings = { ...state, submissions, request, ApiError, threadUrl, nextTick, enterApp: async () => { entries++; },
     voice: { clear: () => cleared.push('voice') }, conversationHistory: { clear: () => cleared.push('history') },
-    attachments: { clearAll: () => cleared.push('attachments') } };
+    goalDrafts: { clear() {} }, createdDrafts: new Map(), attachments: { clearAll: () => cleared.push('attachments') } };
   const actions = new Function(...Object.keys(bindings), compiled + '\nreturn { login, disconnectBrowser, stopTurn, openDesktop };')(...Object.values(bindings));
   return { ...state, ...actions, submissions, cleared, get entries() { return entries; } };
 }

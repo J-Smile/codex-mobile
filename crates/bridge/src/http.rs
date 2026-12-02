@@ -1,6 +1,7 @@
 use crate::{
     auth::{check_origin, header, Auth, RelayPhone},
     config::{valid_model, ServiceConfig, EFFORTS},
+    delivery::Delivery,
     desktop::{Desktop, LiveView, QueueChange},
     goals::Goals,
     history::History,
@@ -71,6 +72,7 @@ pub struct Bridge {
     images: Images,
     usage: Mutex<Option<Arc<Usage>>>,
     submissions: Arc<Submissions>,
+    delivery: Arc<Delivery>,
     closing: AtomicBool,
     streams: CancellationToken,
     rotations: broadcast::Sender<()>,
@@ -179,13 +181,17 @@ impl Bridge {
         let operations = Operations::open(&paths.data_home)?;
         let work = TaskTracker::new();
         let abort_work = CancellationToken::new();
-        let submissions = Submissions::new(
+        let delivery = Delivery::new(
             operations,
+            session.clone(),
+            work.clone(),
+            abort_work.clone(),
+        );
+        let submissions = Submissions::new(
+            delivery.clone(),
             session.clone(),
             desktop.clone(),
             images.clone(),
-            work.clone(),
-            abort_work.clone(),
         );
         Ok(Arc::new(Self {
             paths,
@@ -202,6 +208,7 @@ impl Bridge {
             images,
             usage: Mutex::new(None),
             submissions,
+            delivery,
             closing: AtomicBool::new(false),
             streams: CancellationToken::new(),
             rotations,
@@ -387,7 +394,7 @@ impl Bridge {
         if route == "operations" {
             if method == Method::GET {
                 let mut result =
-                    json!({"operations":self.submissions.operations.pending(&operation_owner)?});
+                    json!({"operations":self.delivery.operations.pending(&operation_owner)?});
                 if let Some(ids) = query.get("ids") {
                     let ids: Vec<String> = ids.split(',').map(str::to_owned).collect();
                     if ids.len() > 100
@@ -398,7 +405,7 @@ impl Bridge {
                         return Err(BridgeError::invalid("操作编号无效，单次最多查询 100 个。"));
                     }
                     result["results"] =
-                        json!(self.submissions.operations.lookup(&operation_owner, &ids)?);
+                        json!(self.delivery.operations.lookup(&operation_owner, &ids)?);
                 }
                 return Ok(json_response(200, result));
             }
@@ -408,7 +415,7 @@ impl Bridge {
                         "请明确确认结束等待；此操作不会重新发送。",
                     ));
                 }
-                self.submissions
+                self.delivery
                     .operations
                     .close_unknown(&operation_owner, &parts[2])?;
                 return Ok(json_response(200, json!({"closed":true})));
@@ -809,6 +816,7 @@ impl Bridge {
                 Method::GET => ("thread/goal/get", json!({})),
                 Method::DELETE => ("thread/goal/clear", json!({})),
                 Method::PATCH => {
+                    self.submissions.require_first_turn(id)?;
                     let mut changes = body(request).await?;
                     let keys = changes.as_object().unwrap();
                     if keys.is_empty()
@@ -1049,47 +1057,8 @@ impl Bridge {
                 snapshot["capabilities"][capability] = json!(false);
             }
         }
-        if snapshot["capabilities"]["native"] == true {
-            if let Some(entries) = snapshot["interactions"].as_array_mut() {
-                if let Err(error) = self
-                    .submissions
-                    .operations
-                    .interaction_delivery(id, entries)
-                {
-                    snapshot["capabilities"]["asyncReplies"] = json!(false);
-                    snapshot["syncError"] = json!(error.message);
-                }
-            }
-        }
-        let observed = (snapshot["syncMode"] == "desktop-poll")
-            .then(|| snapshot["firstTurnObserved"].as_str())
-            .flatten();
-        let mut pending = self.submissions.operations.creation_pending(id, observed);
-        if matches!(pending, Ok(true))
-            && snapshot["connection"] == "live"
-            && snapshot["syncMode"] != "desktop-poll"
-        {
-            pending = match self.desktop.creation_turn(id).await {
-                Ok(turn) => self
-                    .submissions
-                    .operations
-                    .creation_pending(id, turn.as_str()),
-                Err(error) => Err(error),
-            };
-        }
-        match pending {
-            Ok(pending) => {
-                snapshot["firstTurnPending"] = json!(pending);
-                if pending {
-                    snapshot["capabilities"]["send"] = json!(false);
-                }
-            }
-            Err(error) => {
-                snapshot["firstTurnPending"] = json!(true);
-                snapshot["capabilities"]["send"] = json!(false);
-                snapshot["syncError"] = json!(error.message);
-            }
-        }
+        crate::interactions::apply_reply_status(&self.delivery.operations, id, &mut snapshot);
+        self.submissions.observe_creation(id, &mut snapshot).await;
         if snapshot["connection"] != "live" {
             snapshot["capabilities"]["send"] = json!(false);
             snapshot["capabilities"]["queue"] = json!(false);
@@ -1105,16 +1074,9 @@ impl Bridge {
         if let Some(queue) = &view.queue {
             snapshot["queue"] = queue.clone();
         }
-        if let Some(state) = self.goals.states.read().await.get(id) {
-            snapshot["thread"]["goal"] = state["goal"].clone();
-        }
-        let completed = self
-            .goals
-            .remember_completed(id, &snapshot["thread"]["completedGoal"])
+        self.goals
+            .apply_to_thread(id, &mut snapshot["thread"])
             .await;
-        if !completed.is_null() {
-            snapshot["thread"]["completedGoal"] = completed;
-        }
         summarize_snapshot(snapshot)
     }
     async fn thread_page(self: &Arc<Self>, id: &str, cursor: Option<&str>) -> Result<Value> {
@@ -1240,22 +1202,23 @@ impl Bridge {
         }
         let this = self.clone();
         let thread = id.to_string();
-        let goals = self.goals.clone();
-        let goal_thread = thread.clone();
-        let mut reconnects = goals.reconnects.subscribe();
+        let follow_goals = self.goals.follow_thread(thread.clone());
+        let goal_lifetime = self.streams.child_token();
+        let release_goals = goal_lifetime.clone().drop_guard();
         self.spawn_work(async move {
-            let _ = goals
-                .request(&goal_thread, "thread/goal/get", json!({}))
-                .await;
+            tokio::select! {
+                _ = goal_lifetime.cancelled() => {},
+                _ = follow_goals => {},
+            }
         });
         let mut changes = self.goals.changes.subscribe();
         let mut rotations = self.rotations.subscribe();
         self.spawn_work(async move{
+            let _release_goals = release_goals;
             let mut previous=initial;let mut previous_error=view.error.clone();let mut previous_queue=view.queue;let mut heartbeat=tokio::time::interval(Duration::from_secs(15));heartbeat.tick().await;
             loop{
                 let changed=tokio::select!{
                     _=this.streams.cancelled()=>break,_=sender.closed()=>break,_=rotations.recv()=>break,
-                    connected=reconnects.recv()=>{if connected.is_ok(){let goals=this.goals.clone();let id=thread.clone();this.spawn_work(async move{let _=goals.request(&id,"thread/goal/get",json!({})).await;});}false},
                     _=heartbeat.tick()=>{if sender.send(Ok(event("heartbeat",&json!({})))).await.is_err(){break;}previous["firstTurnPending"]==true},
                     changed=live.changed()=>{if changed.is_err(){break;}true},
                     changed=changes.recv()=>changed.is_ok_and(|id|id==thread),
@@ -1420,14 +1383,14 @@ impl Server {
                 self.task.await
             }
         };
-        self.app.submissions.operations.interrupted()?;
+        self.app.delivery.operations.interrupted()?;
         self.app.desktop.close().await;
         self.app.goals.close().await;
         self.app.session.close().await;
         if let Some(usage) = self.app.usage.lock().await.as_ref() {
             usage.close().await;
         }
-        self.app.submissions.operations.release()?;
+        self.app.delivery.operations.release()?;
         served.map_err(|e| BridgeError::unavailable(e.to_string()))??;
         Ok(())
     }

@@ -1,16 +1,8 @@
 import { onScopeDispose, ref, shallowRef, watch } from 'vue';
 import { ApiError, request, threadUrl } from '../../api.ts';
 
-export type MessageMode = 'now' | 'queue';
-export type QueuedMessage = {
-  id: string;
-  prompt: string;
-  status: string;
-  createdAt?: number;
-  pausedReason?: string;
-  attachmentCount?: number;
-};
-export type QueueSnapshot = { revision: string; messages: QueuedMessage[] };
+import type { QueueSnapshot } from '../../types';
+
 export type QueueActions = {
   remove: (messageId: string) => Promise<boolean>;
   send?: (messageId: string) => Promise<boolean>;

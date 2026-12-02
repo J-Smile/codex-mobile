@@ -173,6 +173,32 @@ impl Goals {
             AppServerEvent::ServerRequest { .. } => {}
         }
     }
+    /// 每个实时订阅首次读取目标，连接恢复时再通过同一通道读取。
+    pub(crate) fn follow_thread(
+        self: &Arc<Self>,
+        id: String,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let goals = self.clone();
+        let mut reconnects = self.reconnects.subscribe();
+        async move {
+            loop {
+                let _ = goals.request(&id, "thread/goal/get", json!({})).await;
+                if let Err(broadcast::error::RecvError::Closed) = reconnects.recv().await {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn apply_to_thread(&self, id: &str, thread: &mut Value) {
+        if let Some(state) = self.states.read().await.get(id) {
+            thread["goal"] = state["goal"].clone();
+        }
+        let completed = self.remember_completed(id, &thread["completedGoal"]).await;
+        if !completed.is_null() {
+            thread["completedGoal"] = completed;
+        }
+    }
     pub async fn remember_completed(&self, id: &str, goal: &Value) -> Value {
         let mut completed = self.completed.write().await;
         if goal.is_object()

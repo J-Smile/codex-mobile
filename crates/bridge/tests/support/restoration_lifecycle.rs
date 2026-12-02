@@ -636,6 +636,20 @@ async fn first_turn_confirmation(shared: bool) {
     assert_eq!(first["capabilities"]["send"], false);
     if shared {
         assert_ne!(first["syncMode"], "desktop-poll");
+        assert_eq!(first["capabilities"]["goals"], false);
+        let (status, blocked) = result(
+            client
+                .patch(format!(
+                    "http://{}/api/threads/{CREATED}/goal",
+                    server.address
+                ))
+                .header("cookie", &cookie)
+                .header("x-codex-mobile-contract", "2")
+                .json(&json!({"objective":"等待首轮","status":"active"})),
+        )
+        .await;
+        assert_eq!(status, 503, "{blocked}");
+        assert_eq!(blocked["outcome"], "not-dispatched");
     }
     peer.reads.lock().await.get_mut(CREATED).unwrap()["turns"] = json!([
         {"id":"native-first-turn","status":"inProgress","startedAt":1_795_579_200,"items":[]}

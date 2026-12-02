@@ -420,6 +420,8 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .desktop-key-form > .error-text { margin: 0; }
 .desktop-login .service-offline { display: grid; gap: 8px; }
 .desktop-login .service-offline .primary-button { margin-top: 0; }
+.desktop-presence { display: flex; align-items: center; gap: 8px; }
+.offline-help { margin: 0 0 8px; font-size: 14px; line-height: 1.6; }
 .desktop-login-status, .login-failure { display: flex; align-items: center; gap: 8px; margin: 0; padding: 12px; border-radius: 11px; background: var(--panel); color: var(--muted); font-size: 14px; }
 .login-failure { background: color-mix(in srgb, var(--error) 9%, var(--page)); color: var(--error); overflow-wrap: anywhere; }
 .settings-modal, .pair-modal { padding: 8px 20px 20px; }

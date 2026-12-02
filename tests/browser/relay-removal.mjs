@@ -16,12 +16,79 @@ const server=http.createServer((request,response)=>{
     removes++;const id=url.pathname.split('/').at(-1);
     return setTimeout(()=>{if(fail)return json({error:'temporary'},503);desktops=desktops.filter(row=>row.id!==id);response.writeHead(204);response.end();},150);
   }
+  if (url.pathname.startsWith('/relay/mobile/') && url.pathname.endsWith('/session')) {
+    const desktop = desktops.find(row => row.id === url.pathname.split('/')[3]);
+    if (!desktop?.online) return json({}, 404);
+    // 目录先于服务上线，保留握手等待以覆盖此时切换电脑的交互。
+    return;
+  }
   const file=path.join(root,url.pathname==='/'?'index.html':url.pathname);
   if(!fs.existsSync(file)){response.writeHead(404);return response.end();}
   response.setHeader('content-type',({'.js':'text/javascript','.css':'text/css','.html':'text/html','.svg':'image/svg+xml','.png':'image/png'})[path.extname(file)]||'application/octet-stream');
   let bytes=fs.readFileSync(file);if(file.endsWith('index.html'))bytes=Buffer.from(bytes.toString().replace('<head>','<head><meta name="codex-mobile-relay">'));
   response.end(bytes);
 });
+async function verifyOfflineDesktop(browser, viewport) {
+  const [a, b] = ['a'.repeat(64), 'b'.repeat(64)];
+  desktops = [{ id: a, name: '工作电脑 A', online: false }, { id: b, name: '备用电脑 B', online: true }];
+  const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
+  const page = await context.newPage();
+  page.on('pageerror', error => errors.push(String(error)));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const selectionKey = 'codex-mobile-active-desktop:synthetic-account';
+  try {
+    await page.goto(origin);
+    await page.getByRole('button', { name: '工作电脑 A', exact: true }).waitFor();
+    await page.evaluate(async ({ rows, selectionKey }) => {
+      await new Promise((resolve, reject) => {
+        const open = indexedDB.open('codex-mobile-relay:synthetic-account');
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction('desktops', 'readwrite');
+          for (const { id, name } of rows) tx.objectStore('desktops').put({
+            id, name, publicKey: id, phone: { publicKey: new Uint8Array(32), secretKey: new Uint8Array(32) },
+          });
+          tx.oncomplete = () => { db.close(); resolve(); };
+          tx.onabort = () => reject(tx.error);
+        };
+        open.onerror = () => reject(open.error);
+      });
+      localStorage.setItem(selectionKey, rows[0].id);
+    }, { rows: desktops, selectionKey });
+    const attempts = [];
+    page.on('request', request => {
+      if (request.url().endsWith('/session')) attempts.push(new URL(request.url()).pathname);
+    });
+    await page.reload();
+    const switcher = page.getByRole('button', { name: '切换电脑', exact: true });
+    const retry = page.getByRole('button', { name: '重试连接', exact: true });
+    await page.getByText('电脑离线', { exact: true }).waitFor();
+    await page.getByRole('heading', { name: '工作电脑 A' }).waitFor();
+    assert.equal(await retry.isEnabled(), true);
+    assert.equal(await switcher.isEnabled(), true);
+    assert.deepEqual(attempts, []);
+    await page.screenshot({ path: path.join(output, 'offline-desktop-' + viewport.width + '.png'), animations: 'disabled' });
+    const endpoint = origin + '/relay/mobile/' + a + '/session';
+    await Promise.all([page.waitForRequest(endpoint), retry.click()]);
+    await retry.waitFor();
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), selectionKey), a);
+    const recovered = page.waitForRequest(endpoint, { timeout: 16000 });
+    desktops = desktops.map(row => ({ ...row, online: true }));
+    await recovered;
+    await page.getByText('正在连接电脑…', { exact: true }).waitFor();
+    await switcher.click();
+    const sheet = page.getByRole('dialog');
+    assert.equal(await sheet.getByRole('button', { name: '工作电脑 A', exact: true }).getAttribute('aria-current'), 'true');
+    await sheet.getByRole('button', { name: '备用电脑 B', exact: true }).click();
+    await page.getByRole('heading', { name: '备用电脑 B' }).waitFor();
+    assert.equal(new URL(page.url()).searchParams.get('desktop'), b);
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), selectionKey), b);
+    await page.goto(origin);
+    await page.getByRole('heading', { name: '备用电脑 B' }).waitFor();
+    assert.equal(new URL(page.url()).searchParams.get('desktop'), b);
+  } finally { await context.close(); }
+}
+
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
 try {
@@ -49,7 +116,9 @@ try {
     await page.getByRole('button',{name:'移除 另一台电脑',exact:true}).click();
     assert.equal(await page.locator('.relay-brand img').evaluate(image=>image.complete&&image.naturalWidth>0),true);
     await page.screenshot({path:path.join(output,`relay-removal-${viewport.width}.png`)});
-    results.push({viewport,passed:true,removes});await context.close();
+    await context.close();
+    await verifyOfflineDesktop(browser, viewport);
+    results.push({viewport,passed:true,removes,offlineSelection:true});
   }
 } finally {
   fs.writeFileSync(path.join(output,'relay-removal-report.json'),JSON.stringify({results,errors},null,2));

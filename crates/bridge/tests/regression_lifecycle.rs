@@ -5,6 +5,7 @@ use codex_mobile_bridge::{
     config::ServiceConfig,
     http::{Bridge, Server},
     operations::{Claim, Operations},
+    submissions::{CREATE, MESSAGE},
     BridgeError,
 };
 use reqwest::Client;
@@ -85,7 +86,7 @@ async fn local_sessions_restart_logout_and_key_rotation_preserve_operation_facts
             let operations = Operations::open(&fixture.paths.data_home).unwrap();
             assert!(matches!(
                 operations
-                    .claim(&owner, operation, "hash", "fixture", "chat", "message")
+                    .claim(&owner, operation, "hash", "fixture", "chat", MESSAGE)
                     .unwrap(),
                 Claim::Dispatch
             ));
@@ -168,7 +169,7 @@ async fn local_sessions_restart_logout_and_key_rotation_preserve_operation_facts
         let operations = Operations::open(&fixture.paths.data_home).unwrap();
         assert!(operations.pending(&owner).unwrap().is_empty());
         let Claim::Saved(Err(error)) = operations
-            .claim(&owner, operation, "hash", "new-instance", "chat", "message")
+            .claim(&owner, operation, "hash", "new-instance", "chat", MESSAGE)
             .unwrap()
         else {
             panic!("已结案的未知操作不能被重启或轮换变成可重发");
@@ -200,29 +201,29 @@ async fn operation_lookup_returns_terminal_facts_with_bounded_ids_and_owner_isol
                 (
                     accepted,
                     "chat",
-                    "message",
+                    MESSAGE,
                     Ok(json!({"status": "accepted", "messageId": "confirmed", "input": "not-in-receipt"})),
                 ),
                 (
                     unsent,
                     "chat",
-                    "message",
+                    MESSAGE,
                     Err(BridgeError::invalid("fixture rejected").before_send()),
                 ),
                 (
                     created,
                     "new:project",
-                    "create",
+                    CREATE,
                     Ok(json!({"status": "created", "threadId": "created-chat", "firstTurnAccepted": false})),
                 ),
             ] {
                 operations
                     .claim(&owner, id, "hash", "fixture", target, kind)
                     .unwrap();
-                operations.finish(&owner, id, &result).unwrap();
+                operations.finish(&owner, id, kind, &result).unwrap();
             }
             operations
-                .claim("another-owner", foreign, "hash", "fixture", "private", "message")
+                .claim("another-owner", foreign, "hash", "fixture", "private", MESSAGE)
                 .unwrap();
         }
         let server = start(&fixture).await;

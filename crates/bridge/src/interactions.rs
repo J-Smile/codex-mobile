@@ -1,4 +1,6 @@
+use crate::operations::Operations;
 use crate::{state::select, BridgeError, Result};
+use rusqlite::OptionalExtension;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -484,4 +486,44 @@ fn form_response(params: &Value, input: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"action":"accept","content":content,"_meta":null}))
+}
+
+/// 已授权聊天只展示回复投递状态，不返回其他手机的身份或答案。
+pub fn interaction_delivery(
+    operations: &Operations,
+    thread: &str,
+    entries: &mut [Value],
+) -> Result<()> {
+    let connection = operations.connection.lock().unwrap();
+    let mut statement = connection.prepare("SELECT phase FROM operations WHERE kind='reply' AND target=? AND (phase IN ('dispatching','unknown','not-dispatched') OR (phase='accepted' AND json_extract(receipt,'$.deliveryStatus')='accepted')) ORDER BY CASE phase WHEN 'accepted' THEN 0 WHEN 'not-dispatched' THEN 2 ELSE 1 END, updated DESC LIMIT 1")?;
+    for entry in entries {
+        if entry["source"] != "async-message" {
+            continue;
+        }
+        let Some(id) = entry["id"].as_str() else {
+            continue;
+        };
+        let phase: Option<String> = statement
+            .query_row([format!("reply:{thread}:{id}")], |row| row.get(0))
+            .optional()?;
+        if let Some(phase) = phase {
+            entry["deliveryStatus"] = if phase == "not-dispatched" {
+                Value::Null
+            } else {
+                json!(phase)
+            };
+            entry["replySupported"] = json!(phase == "not-dispatched");
+        }
+    }
+    Ok(())
+}
+pub(crate) fn apply_reply_status(operations: &Operations, id: &str, snapshot: &mut Value) {
+    if snapshot["capabilities"]["native"] == true {
+        if let Some(entries) = snapshot["interactions"].as_array_mut() {
+            if let Err(error) = interaction_delivery(operations, id, entries) {
+                snapshot["capabilities"]["asyncReplies"] = json!(false);
+                snapshot["syncError"] = json!(error.message);
+            }
+        }
+    }
 }

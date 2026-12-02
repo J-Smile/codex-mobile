@@ -1,6 +1,9 @@
 import { onScopeDispose, reactive, ref } from 'vue';
-import { ApiError, request } from '../../api.ts';
-import { desktopStorageKey } from '../../transport.ts';
+import { ApiError, request, threadUrl } from '../api.ts';
+import { desktopStorageKey } from '../transport.ts';
+import type { MessageMode, MessageModel, QueueSnapshot } from '../types.ts';
+
+type MessageInput = { prompt: string; images: string[] } & MessageModel;
 
 export interface OperationReceipt {
   threadId?: string;
@@ -20,21 +23,18 @@ export interface PendingOperation {
 }
 type Identity = { requestId: string };
 type OperationResponse = { operations: PendingOperation[]; results?: PendingOperation[] };
-export interface SubmissionReadiness {
-  target: string;
+interface SubmissionContext {
+  resuming: boolean;
   capable: boolean;
   connected: boolean;
-  hasContent: boolean;
   uploading: boolean;
   imageErrors: boolean;
-  imageCount: number;
   imageSupported: boolean;
   voiceBusy: boolean;
   firstTurnPending?: boolean;
-  missingSource?: boolean;
 }
 
-export function useSubmission() {
+export function useSubmission(readContext: (target: string) => SubmissionContext) {
   // 绑定本次页面的电脑；异步回执不能写进后来选择的电脑。
   const storageKey = desktopStorageKey('codex-mobile-pending-v2');
   const identities = reactive(new Map<string, Identity>());
@@ -119,26 +119,29 @@ export function useSubmission() {
     if (identities.has(target)) return '此前操作结果待确认，请先重新核对。';
     return '';
   }
-  function readiness(state: SubmissionReadiness) {
-    if (!state.target) return '请先选择聊天。';
+  function readiness(target: string, hasContent: boolean, imageCount: number, missingSource = false) {
+    const state = readContext(target);
+    if (state.resuming) return '正在继续上一任务，请等待回执。';
+    if (!target) return '请先选择聊天。';
     if (state.firstTurnPending) return '正在核对新聊天首轮，请稍候。';
     if (!state.capable) return '当前连接暂不支持此操作，草稿会保留。';
     if (!state.connected) return '连接恢复后可发送，草稿已保留。';
-    if (state.missingSource) return '请先选择来源聊天和官方项目。';
-    const operation = blocked(state.target);
+    if (missingSource) return '请先选择来源聊天和官方项目。';
+    const operation = blocked(target);
     if (operation) return operation;
     if (state.uploading) return '图片正在上传，完成后可发送。';
     if (state.imageErrors) return '请先重试或移除失败的图片。';
-    if (state.imageCount && !state.imageSupported) return '当前连接暂不支持图片发送，图片草稿已保留。';
+    if (imageCount && !state.imageSupported) return '当前连接暂不支持图片发送，图片草稿已保留。';
     if (state.voiceBusy) return '请先结束语音输入。';
-    if (!state.hasContent) return '请输入消息或添加图片。';
+    if (!hasContent) return '请输入消息或添加图片。';
     return '';
   }
 
   async function submit<T>({ target, kind, url, input, started }: {
-    target: string; kind: 'message' | 'create'; url: string; input: Record<string, unknown>; started?: (id: string) => void;
-  }): Promise<{ result: T; requestId: string }> {
-    const reason = blocked(target);
+    target: string; kind: 'message' | 'create'; url: string; input: MessageInput & { sourceThreadId?: string; projectId?: string }; started?: (id: string) => void;
+  }) {
+    const reason = readiness(target, !!input.prompt.trim() || !!input.images.length, input.images.length,
+      kind === 'create' && (!input.sourceThreadId || !input.projectId));
     if (disposed || reason) throw new Error(reason || '页面已关闭。');
     const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16))).map(value => value.toString(16).padStart(2, '0')).join('');
     // JSON 在等待网络前固定文字、附件、模型；不持久化正文。
@@ -150,15 +153,19 @@ export function useSubmission() {
     pendingSends.add(target);
     const signal = lifetime.signal;
     try {
-      started?.(requestId);
+      try { started?.(requestId); }
+      catch (failure) {
+        forget(target, requestId);
+        throw failure;
+      }
       const result = await request<T>(url, { method: 'POST', body, timeoutMs: 65_000, signal });
       if (signal.aborted) throw signal.reason;
       ++revision;
-      if (kind === 'create') {
-        recoveredCreations.value.push({ id: requestId, target, kind, phase: 'accepted', receipt: result as OperationReceipt });
-      } else forget(target, requestId);
+      const operation = { id: requestId, target, kind, phase: 'accepted' as const, receipt: result };
+      if (kind === 'create') recoveredCreations.value.push({ ...operation, receipt: result as OperationReceipt });
+      else forget(target, requestId);
       unresolvedOperations.value = unresolvedOperations.value.filter(operation => operation.id !== requestId);
-      return { result, requestId };
+      return { result, requestId, operation };
     } catch (failure) {
       if (!disposed && !signal.aborted) {
         ++revision;
@@ -168,6 +175,20 @@ export function useSubmission() {
       }
       throw failure;
     } finally { if (!signal.aborted) pendingSends.delete(target); }
+  }
+
+  async function createChat(sourceThreadId: string, projectId: string, input: MessageInput, started?: (id: string) => void) {
+    const { operation } = await submit<{ threadId: string; firstTurnAccepted: boolean }>({
+      target: 'new:' + projectId, kind: 'create', url: '/api/threads', input: { sourceThreadId, projectId, ...input }, started,
+    });
+    return operation;
+  }
+
+  async function sendMessage(threadId: string, input: MessageInput & { mode: MessageMode }, started?: (id: string) => void) {
+    const { result } = await submit<{ queued?: boolean; queue?: QueueSnapshot }>({
+      target: threadId, kind: 'message', url: threadUrl(threadId, 'messages'), input, started,
+    });
+    return result;
   }
 
   async function closeOperation(operation: PendingOperation) {
@@ -202,5 +223,5 @@ export function useSubmission() {
     operationsError.value = '';
   }
   onScopeDispose(() => { disposed = true; invalidate(); });
-  return { pendingSends, unresolvedOperations, recoveredCreations, operationsReady, operationsError, loadOperations, closeOperation, readiness, submit, acknowledgeCreation, invalidate };
+  return { pendingSends, unresolvedOperations, recoveredCreations, operationsReady, operationsError, loadOperations, closeOperation, readiness, createChat, sendMessage, acknowledgeCreation, invalidate };
 }

@@ -4,8 +4,16 @@ use serde_json::{json, Value};
 use std::{path::Path, sync::Mutex};
 
 pub struct Operations {
-    connection: Mutex<Connection>,
+    pub(crate) connection: Mutex<Connection>,
     _lock: std::fs::File,
+}
+/// 调用方定义目标冲突范围、未发出时的修改规则，以及允许落盘的回执。
+#[derive(Clone, Copy)]
+pub struct OperationKind {
+    pub name: &'static str,
+    pub exclusive_target: bool,
+    pub editable_before_dispatch: bool,
+    pub receipt: fn(&Value) -> Value,
 }
 pub enum Claim {
     Dispatch,
@@ -48,13 +56,13 @@ impl Operations {
         hash: &str,
         instance: &str,
         target: &str,
-        kind: &str,
+        kind: OperationKind,
     ) -> Result<Claim> {
         let mut connection = self.connection.lock().unwrap();
         let transaction = connection.transaction()?;
         let existing = transaction
             .query_row(
-                "SELECT hash,phase,receipt,status FROM operations WHERE owner=? AND id=?",
+                "SELECT hash,phase,receipt,status,kind,target FROM operations WHERE owner=? AND id=?",
                 params![owner, id],
                 |row| {
                     Ok((
@@ -62,33 +70,42 @@ impl Operations {
                         row.get::<_, String>(1)?,
                         row.get::<_, Option<String>>(2)?,
                         row.get::<_, Option<u16>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let retry = if let Some((previous, phase, receipt, status)) = existing {
-            if previous != hash && !(kind == "reply" && phase == "not-dispatched") {
-                return Err(BridgeError::new(409, "操作编号已用于不同内容。"));
-            }
-            if phase == "accepted" {
-                return Ok(Claim::Saved(Ok(serde_json::from_str(
-                    receipt.as_deref().unwrap(),
-                )?)));
-            }
-            if phase != "not-dispatched" {
-                let mut error = BridgeError::new(
-                    status.unwrap_or(409),
-                    "此前操作结果尚未确认，请先在桌面检查；不会重复执行。",
-                );
-                error.outcome = Some("unknown".into());
-                return Ok(Claim::Saved(Err(error)));
-            }
-            true
-        } else {
-            false
-        };
-        if matches!(kind, "reply" | "continue" | "thread-delete") {
-            let handled: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE kind=? AND target=? AND owner<>? AND phase IN ('dispatching','unknown','accepted'))", params![kind,target,owner], |row| row.get(0))?;
+        let retry =
+            if let Some((previous, phase, receipt, status, previous_kind, previous_target)) =
+                existing
+            {
+                if previous_kind != kind.name
+                    || previous_target != target
+                    || (previous != hash
+                        && !(kind.editable_before_dispatch && phase == "not-dispatched"))
+                {
+                    return Err(BridgeError::new(409, "操作编号已用于不同内容。"));
+                }
+                if phase == "accepted" {
+                    return Ok(Claim::Saved(Ok(serde_json::from_str(
+                        receipt.as_deref().unwrap(),
+                    )?)));
+                }
+                if phase != "not-dispatched" {
+                    let mut error = BridgeError::new(
+                        status.unwrap_or(409),
+                        "此前操作结果尚未确认，请先在桌面检查；不会重复执行。",
+                    );
+                    error.outcome = Some("unknown".into());
+                    return Ok(Claim::Saved(Err(error)));
+                }
+                true
+            } else {
+                false
+            };
+        if kind.exclusive_target {
+            let handled: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE kind=? AND target=? AND owner<>? AND phase IN ('dispatching','unknown','accepted'))", params![kind.name,target,owner], |row| row.get(0))?;
             if handled {
                 return Err(BridgeError::new(
                     409,
@@ -107,15 +124,21 @@ impl Operations {
         if retry {
             transaction.execute("UPDATE operations SET phase='dispatching',hash=?,instance=?,updated=?,closed=0 WHERE owner=? AND id=?",params![hash,instance,crate::now_ms(),owner,id])?;
         } else {
-            transaction.execute("INSERT INTO operations(owner,id,hash,instance,target,kind,phase,updated) VALUES(?,?,?,?,?,?,'dispatching',?)",params![owner,id,hash,instance,target,kind,crate::now_ms()])?;
+            transaction.execute("INSERT INTO operations(owner,id,hash,instance,target,kind,phase,updated) VALUES(?,?,?,?,?,?,'dispatching',?)",params![owner,id,hash,instance,target,kind.name,crate::now_ms()])?;
         }
         transaction.commit()?;
         Ok(Claim::Dispatch)
     }
-    pub fn finish(&self, owner: &str, id: &str, result: &Result<Value>) -> Result<()> {
+    pub fn finish(
+        &self,
+        owner: &str,
+        id: &str,
+        kind: OperationKind,
+        result: &Result<Value>,
+    ) -> Result<()> {
         // 只保存必要的回执，不落提示词、附件或完整轮次内容。
         let (phase, receipt, status) = match result {
-            Ok(value) => ("accepted", Some(json!({"status":value["status"],"messageId":value["messageId"],"threadId":value["threadId"],"deleted":value["deleted"],"turnId":value["turn"]["id"],"firstTurnAccepted":value["firstTurnAccepted"],"firstTurnPending":value["firstTurnPending"],"execution":value["execution"],"resolved":value["resolved"],"deliveryStatus":value["deliveryStatus"],"accepted":value["status"]!="created"}).to_string()), None),
+            Ok(value) => ("accepted", Some((kind.receipt)(value).to_string()), None),
             Err(error) if error.before_send => ("not-dispatched", None, Some(error.status)),
             Err(error) => ("unknown", None, Some(error.status)),
         };
@@ -130,31 +153,6 @@ impl Operations {
         let mut statement = connection.prepare("SELECT id,kind,target,phase,updated FROM operations WHERE owner=? AND phase IN ('dispatching','unknown') AND closed=0 ORDER BY updated")?;
         let rows = statement.query_map([owner], |row| Ok(json!({"id":row.get::<_,String>(0)?,"kind":row.get::<_,String>(1)?,"target":row.get::<_,String>(2)?,"phase":row.get::<_,String>(3)?,"updatedAt":row.get::<_,i64>(4)?})))?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-    }
-    /// 已授权聊天只展示回复投递状态，不返回其他手机的身份或答案。
-    pub fn interaction_delivery(&self, thread: &str, entries: &mut [Value]) -> Result<()> {
-        let connection = self.connection.lock().unwrap();
-        let mut statement = connection.prepare("SELECT phase FROM operations WHERE kind='reply' AND target=? AND (phase IN ('dispatching','unknown','not-dispatched') OR (phase='accepted' AND json_extract(receipt,'$.deliveryStatus')='accepted')) ORDER BY CASE phase WHEN 'accepted' THEN 0 WHEN 'not-dispatched' THEN 2 ELSE 1 END, updated DESC LIMIT 1")?;
-        for entry in entries {
-            if entry["source"] != "async-message" {
-                continue;
-            }
-            let Some(id) = entry["id"].as_str() else {
-                continue;
-            };
-            let phase: Option<String> = statement
-                .query_row([format!("reply:{thread}:{id}")], |row| row.get(0))
-                .optional()?;
-            if let Some(phase) = phase {
-                entry["deliveryStatus"] = if phase == "not-dispatched" {
-                    Value::Null
-                } else {
-                    json!(phase)
-                };
-                entry["replySupported"] = json!(phase == "not-dispatched");
-            }
-        }
-        Ok(())
     }
     /// 仅按当前拥有者查询；没有记录不代表尚未投递。
     pub fn lookup(&self, owner: &str, ids: &[String]) -> Result<Vec<Value>> {
@@ -172,44 +170,6 @@ impl Operations {
                 None => Ok(json!({"id":id,"phase":"missing"})),
             }
         }).collect()
-    }
-    /// 创建回执与官方观察到的首轮分开保存，读到空聊天不触发再次创建。
-    pub fn creation_pending(&self, thread: &str, observed_turn: Option<&str>) -> Result<bool> {
-        let mut connection = self.connection.lock().unwrap();
-        let transaction = connection.transaction()?;
-        let rows = {
-            let mut statement = transaction.prepare("SELECT owner,id,receipt FROM operations WHERE kind='create' AND phase='accepted' AND json_extract(receipt,'$.threadId')=? AND json_extract(receipt,'$.firstTurnAccepted')=0")?;
-            let rows = statement.query_map([thread], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        let mut pending = false;
-        for (owner, id, receipt) in rows {
-            let mut value: Value = serde_json::from_str(&receipt)?;
-            if value["threadId"] != thread || value["firstTurnAccepted"] == true {
-                continue;
-            }
-            if value["execution"] == "mobile" && value["firstTurnPending"] == false {
-                continue;
-            }
-            if let Some(turn) = observed_turn {
-                value["firstTurnAccepted"] = json!(true);
-                value["firstTurnId"] = json!(turn);
-                transaction.execute(
-                    "UPDATE operations SET receipt=?,updated=? WHERE owner=? AND id=?",
-                    params![value.to_string(), crate::now_ms(), owner, id],
-                )?;
-            } else {
-                pending = true;
-            }
-        }
-        transaction.commit()?;
-        Ok(pending)
     }
     pub fn close_unknown(&self, owner: &str, id: &str) -> Result<()> {
         let changed = self.connection.lock().unwrap().execute("UPDATE operations SET closed=1 WHERE owner=? AND id=? AND phase='unknown' AND closed=0",params![owner,id])?;

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { effectScope, nextTick, ref } from 'vue';
-import { mergeStreamUpdate, useThreadStream, StreamBaselineError } from '../../apps/mobile/src/features/conversation/useThreadStream.ts';
+import { mergeStreamUpdate, useThreadStream, StreamBaselineError } from '../../apps/mobile/src/core/useThreadStream.ts';
 
 const settle = async () => { await new Promise((resolve) => setImmediate(resolve)); await nextTick(); };
 

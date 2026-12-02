@@ -6,8 +6,8 @@ import { submissionFixture, emptyOperations } from '../fixtures/submission.mjs';
 const id = n => 'operation-' + String(n).padStart(16, '0');
 const saved = (target = 'chat', number = 1) => [target, { requestId: id(number) }];
 const stored = f => JSON.parse(f.data.get('codex-mobile-pending-v2'));
-const message = (target = 'chat', input = { prompt: '原消息', images: [], model: 'chosen' }) =>
-  ({ target, kind: 'message', url: '/api/threads/' + target + '/messages', input });
+const send = (core, target = 'chat', input = { prompt: '原消息', images: [], model: 'chosen' }) =>
+  core.sendMessage(target, { ...input, mode: 'now' });
 
 test('刷新保存的操作身份只含目标和 ID，恢复后仍等待核对', async t => {
   const f = submissionFixture(t, () => ({ operations: [] }), [saved()]);
@@ -45,9 +45,7 @@ test('同一页面升级后端后用原ID恢复accepted未投递及已结案终�
   assert.deepEqual(f.unresolvedOperations.value, []);
   assert.equal(f.operationsReady.value, true);
   assert.equal(f.operationsError.value, '');
-  for (const entry of entries) assert.equal(f.readiness({ target: entry.target, capable: true,
-    connected: true, hasContent: true, uploading: false, imageErrors: false, imageCount: 0,
-    imageSupported: true, voiceBusy: false }), '');
+  for (const entry of entries) assert.equal(f.readiness(entry.target, true, 0), '');
 });
 
 test('服务端未决与本地身份合并，查询失败禁止投递并保留未决项', async t => {
@@ -111,8 +109,8 @@ test('missing 不能当作未发送；其他聊天仍可提交，原目标不能
   await f.loadOperations();
   assert.equal(f.operationsReady.value, true);
   assert.equal(f.unresolvedOperations.value[0].localOnly, true);
-  await assert.rejects(f.submit(message()), /尚未确认/);
-  await f.submit(message('other'));
+  await assert.rejects(send(f), /尚未确认/);
+  await send(f, 'other');
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
   assert.deepEqual(stored(f), [saved()]);
 });
@@ -146,10 +144,8 @@ test('missing人工结案只移除本地身份且保留其他unknown，不发送
   assert.deepEqual(f.unresolvedOperations.value, [other]);
   assert.equal(f.operationsReady.value, true);
   assert.equal(f.operationsError.value, '');
-  const readiness = { capable: true, connected: true, hasContent: true, uploading: false,
-    imageErrors: false, imageCount: 0, imageSupported: true, voiceBusy: false };
-  assert.equal(f.readiness({ ...readiness, target: 'missing' }), '');
-  assert.match(f.readiness({ ...readiness, target: 'other' }), /尚未确认/);
+  assert.equal(f.readiness('missing', true, 0), '');
+  assert.match(f.readiness('other', true, 0), /尚未确认/);
 });
 
 test('保存超过100个ID时分批查询且不重复提示', async t => {
@@ -166,10 +162,10 @@ test('同目标并发禁止重复，跨目标独立且冻结本次文字图片�
   const f = submissionFixture(t, call => call.method === 'GET' ? emptyOperations(call.url) : new Promise(resolve => finish.push(resolve)));
   f.operationsReady.value = true;
   const input = { prompt: '原文', images: ['image-a'], model: 'original' };
-  const one = f.submit(message('one', input));
+  const one = send(f, 'one', input);
   input.prompt = '之后编辑'; input.images.push('image-b'); input.model = 'later';
-  await assert.rejects(f.submit(message('one')), /发送/);
-  const two = f.submit(message('two'));
+  await assert.rejects(send(f, 'one'), /发送/);
+  const two = send(f, 'two');
   assert.deepEqual(f.calls[0].body.images, ['image-a']);
   assert.equal(f.calls[0].body.prompt, '原文');
   assert.equal(f.calls[0].body.model, 'original');
@@ -188,11 +184,11 @@ test('只接受明确未投递的失败恢复重试；HTTP错误码不推断结�
     throw new ApiError('请求被拒绝', 400, outcome);
   });
   f.operationsReady.value = true;
-  await assert.rejects(f.submit(message()), /请求被拒绝/);
+  await assert.rejects(send(f), /请求被拒绝/);
   assert.equal(stored(f).length, 1);
-  await assert.rejects(f.submit(message()), /尚未确认/);
+  await assert.rejects(send(f), /尚未确认/);
   outcome = 'not-dispatched';
-  await assert.rejects(f.submit(message('other')), /请求被拒绝/);
+  await assert.rejects(send(f, 'other'), /请求被拒绝/);
   assert.equal(stored(f).length, 1);
   assert.equal(f.unresolvedOperations.value.some(value => value.target === 'other'), false);
 });
@@ -206,7 +202,7 @@ test('旧查询迟到不能恢复已接受消息的等待', async t => {
   });
   f.operationsReady.value = true;
   const query = f.loadOperations();
-  await f.submit(message());
+  await send(f);
   resolveQuery({ operations: [{ id: id(9), target: 'chat', kind: 'message', phase: 'dispatching' }] });
   await query;
   assert.deepEqual(f.unresolvedOperations.value, []);
@@ -232,8 +228,8 @@ for (const queryFails of [false, true]) {
       return new Promise(resolve => { finishSecond = resolve; });
     });
     f.operationsReady.value = true;
-    const first = assert.rejects(f.submit(message('first')), /回执丢失/);
-    const second = f.submit(message('second'));
+    const first = assert.rejects(send(f, 'first'), /回执丢失/);
+    const second = send(f, 'second');
     rejectFirst(new ApiError('回执丢失', 503, 'unknown'));
     await queryStarted;
     finishSecond({ accepted: true });
@@ -248,8 +244,7 @@ for (const queryFails of [false, true]) {
     assert.deepEqual(f.unresolvedOperations.value, []);
     assert.equal(f.operationsError.value, '');
     assert.equal(f.operationsReady.value, true);
-    assert.equal(f.readiness({ target: 'first', capable: true, connected: true, hasContent: true,
-      uploading: false, imageErrors: false, imageCount: 0, imageSupported: true, voiceBusy: false }), '');
+    assert.equal(f.readiness('first', true, 0), '');
   });
 }
 
@@ -264,7 +259,7 @@ test('新核对接管后旧查询不能续接或覆盖当前未决结果', async
   }, [saved()]);
   f.operationsReady.value = true;
   const old = f.loadOperations();
-  await f.submit(message('other'));
+  await send(f, 'other');
   await f.loadOperations();
   const current = structuredClone(f.unresolvedOperations.value.map(value => ({ ...value })));
   finishOld({ operations: [], results: [{ id: id(1), target: 'chat', kind: 'message', phase: 'accepted' }] });
@@ -300,7 +295,7 @@ test('卸载撤销等待，迟到回执不清持久身份或写入其他电脑',
   let finish;
   const f = submissionFixture(t, () => new Promise(resolve => { finish = resolve; }));
   f.operationsReady.value = true;
-  const pending = f.submit(message());
+  const pending = send(f);
   f.scope.stop();
   finish({ accepted: true });
   await assert.rejects(pending);
@@ -312,23 +307,37 @@ test('保存身份失败时不发网络请求且不遗留发送中状态', async
   const f = submissionFixture(t, () => assert.fail('不能投递'));
   f.operationsReady.value = true;
   globalThis.localStorage.setItem = () => { throw new Error('QuotaExceeded'); };
-  await assert.rejects(f.submit(message()), /尚未发送/);
+  await assert.rejects(send(f), /尚未发送/);
   assert.equal(f.pendingSends.size, 0);
   assert.deepEqual(f.calls, []);
 });
 
-test('统一就绪结果区分附件、语音、首轮和连接，纯图片可发送', t => {
-  const f = submissionFixture(t, () => ({}));
-  f.operationsReady.value = true;
-  const ready = { target: 'chat', capable: true, connected: true, hasContent: true, uploading: false,
-    imageErrors: false, imageCount: 1, imageSupported: true, voiceBusy: false };
-  assert.equal(f.readiness(ready), '');
-  assert.match(f.readiness({ ...ready, uploading: true }), /正在上传/);
-  assert.match(f.readiness({ ...ready, imageErrors: true }), /重试或移除/);
-  assert.match(f.readiness({ ...ready, imageSupported: false }), /不支持图片/);
-  assert.match(f.readiness({ ...ready, connected: false }), /连接恢复/);
-  assert.match(f.readiness({ ...ready, firstTurnPending: true }), /首轮/);
-  assert.match(f.readiness({ ...ready, voiceBusy: true }), /语音/);
+test('按钮与业务直调共用就绪规则，只有准备好的输入可以投递', async t => {
+  const state = { capable: true, connected: true, imageSupported: true };
+  const core = submissionFixture(t, () => ({ accepted: true }), [], () => state);
+  core.operationsReady.value = true;
+  const input = { prompt: '', images: ['image'], mode: 'now' };
+  for (const [key, value, reason] of [
+    ['uploading', true, /正在上传/], ['imageErrors', true, /重试或移除/],
+    ['imageSupported', false, /不支持图片/], ['connected', false, /连接恢复/],
+    ['firstTurnPending', true, /首轮/], ['voiceBusy', true, /语音/],
+    ['resuming', true, /正在继续/], ['capable', false, /不支持/],
+  ]) {
+    const before = state[key];
+    state[key] = value;
+    const disabled = core.readiness('chat', true, 1);
+    assert.match(disabled, reason);
+    await assert.rejects(core.sendMessage('chat', input), { message: disabled });
+    state[key] = before;
+  }
+  await assert.rejects(core.createChat('', 'project', input), /来源聊天/);
+  await assert.rejects(core.createChat('source', '', input), /官方项目/);
+  await assert.rejects(core.createChat('source', 'project', { prompt: ' ', images: [] }), /请输入/);
+  assert.deepEqual(core.calls, []);
+  assert.deepEqual(stored(core), []);
+  assert.equal(core.readiness('chat', true, 1), '');
+  await core.sendMessage('chat', input);
+  assert.equal(core.calls.length, 1);
 });
 
 test('认证失效后旧发送回执不覆盖重登后的核对和新请求', async t => {
@@ -338,13 +347,13 @@ test('认证失效后旧发送回执不覆盖重登后的核对和新请求', as
     return new Promise(resolve => finish.push(resolve));
   });
   f.operationsReady.value = true;
-  const old = f.submit(message());
+  const old = send(f);
   const oldRejected = assert.rejects(old, { name: 'AbortError' });
   f.invalidate();
   assert.equal(f.operationsReady.value, false);
   assert.equal(stored(f).length, 1);
   await f.loadOperations();
-  const current = f.submit(message());
+  const current = send(f);
   const currentIdentity = stored(f);
   finish[0]({ accepted: true });
   await oldRejected;
@@ -369,4 +378,31 @@ test('认证失效后的旧核对结果不能置就绪或覆盖新会话', async
   await current;
   assert.equal(f.unresolvedOperations.value[0].localOnly, true);
   assert.equal(stored(f).length, 1);
+});
+
+test('审阅业务直接复用发送，连点只投递一次，回执丢失后按原 ID 恢复', async t => {
+  let loseReceipt;
+  let accepted;
+  let recovered = false;
+  const f = submissionFixture(t, call => {
+    if (call.method === 'POST') {
+      accepted = { id: call.body.requestId, kind: 'message', target: 'chat', phase: 'accepted' };
+      return new Promise((_, reject) => { loseReceipt = () => reject(new Error('回执丢失')); });
+    }
+    return recovered ? { operations: [], results: [accepted] } : emptyOperations(call.url);
+  });
+  await f.loadOperations();
+  const submitReview = comment => f.sendMessage('chat', { prompt: '审阅意见：' + comment, images: [], mode: 'now' });
+  const sending = submitReview('请补充边界条件');
+  await assert.rejects(submitReview('请补充边界条件'), /正在发送/);
+  loseReceipt();
+  await assert.rejects(sending, /回执丢失/);
+  assert.equal(f.unresolvedOperations.value[0].id, accepted.id);
+  recovered = true;
+  await f.loadOperations();
+  assert.deepEqual(stored(f), []);
+  const posts = f.calls.filter(call => call.method === 'POST');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, '/api/threads/chat/messages');
+  assert.equal(posts[0].body.prompt, '审阅意见：请补充边界条件');
 });

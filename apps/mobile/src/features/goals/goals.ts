@@ -1,3 +1,5 @@
+import { reactive } from 'vue';
+
 export type GoalStatus = 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete';
 
 export interface ThreadGoal {
@@ -19,6 +21,57 @@ export interface GoalInput {
 export interface GoalState {
   goal: ThreadGoal | null;
   completedGoal?: ThreadGoal | null;
+}
+
+export function matchesGoal(goal: ThreadGoal | null | undefined, threadId: string, input: GoalInput) {
+  return goal?.threadId === threadId && goal.objective === input.objective
+    && goal.tokenBudget === (input.tokenBudget ?? null);
+}
+
+interface GoalDraft {
+  requestId: string;
+  input: GoalInput;
+  clearComposer?: () => void;
+}
+
+// 创建回执到达前按项目保稿，得到正式聊天后把同一份目标草稿移到该聊天。
+export function useGoalDrafts(storageKey: string) {
+  const entries = reactive<Record<string, GoalDraft>>({});
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(storageKey) || '{}');
+    for (const [key, draft] of Object.entries(saved) as [string, GoalDraft][]) {
+      if (typeof draft?.requestId === 'string' && typeof draft.input?.objective === 'string') entries[key] = draft;
+    }
+  } catch { /* 无法恢复时仍可读取电脑上的目标。 */ }
+  function persist() {
+    sessionStorage.setItem(storageKey, JSON.stringify(entries));
+  }
+  return {
+    entries,
+    save(key: string, requestId: string, input: GoalInput, clearComposer: () => void) {
+      entries[key] = { requestId, input, clearComposer };
+      try { persist(); }
+      catch { throw new Error('无法保存目标草稿，聊天尚未创建。请检查浏览器存储空间。'); }
+    },
+    bind(key: string, requestId: string, threadId: string) {
+      const entry = entries[key];
+      if (entry?.requestId !== requestId) return;
+      entries[threadId] = entry;
+      delete entries[key];
+      persist();
+    },
+    finish(threadId: string) {
+      const entry = entries[threadId];
+      if (!entry) return;
+      entry.clearComposer?.();
+      delete entries[threadId];
+      persist();
+    },
+    clear() {
+      for (const key of Object.keys(entries)) delete entries[key];
+      try { sessionStorage.removeItem(storageKey); } catch { /* 当前页面已清除。 */ }
+    },
+  };
 }
 
 export const goalStatusLabels: Record<GoalStatus, string> = {

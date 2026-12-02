@@ -1,3 +1,4 @@
+import { useCreatedThread } from '../../apps/mobile/src/core/useCreatedThread.ts';
 import { submissionFixture, emptyOperations } from '../fixtures/submission.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -6,14 +7,18 @@ import { setImmediate } from 'node:timers/promises';
 import ts from 'typescript';
 import { computed, effectScope, isReactive, nextTick, reactive, ref, shallowRef, watch } from 'vue';
 import { threadUrl } from '../../apps/mobile/src/api.ts';
-import { mergeStreamUpdate } from '../../apps/mobile/src/features/conversation/useThreadStream.ts';
+import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
+import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 
 // 直接编译页面的相关脚本与切换监听，验证真实接线，不另写一份历史或发送实现。
 const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
-const methods = new Set(['mergeTurns', 'cancelHistory', 'reconcilePending', 'applySnapshot', 'applyUpdate', 'loadOlder', 'activateConversation', 'openProjects', 'send', 'sendMessage', 'resumeTurn', 'scrollBottom', 'onScroll', 'canReloadApp', 'preserveBeforeReload', 'submissionReason']);
-const declarations = new Set(['turns', 'view', 'historyRequest', 'historyGap', 'restoringFrame', 'bottomScroll', 'bottomScrollKey', 'visibleConnectionError', 'projectError', 'visibleError', 'directSubagentInputError', 'subagentInputRejected', 'retryMessages', 'pendingSends', 'sending', 'draftKey', 'draft', 'hasMessage', 'active', 'resumableTurn', 'composerAction', 'conversationHistory', 'firstTurnPending', 'createdDraft', 'sendDisabledReason']);
+const methods = new Set(['mergeTurns', 'cancelHistory', 'reconcilePending', 'applySnapshot', 'applyUpdate', 'loadOlder', 'activateConversation', 'openProjects', 'send', 'sendMessage', 'resumeTurn', 'scrollBottom', 'onScroll', 'canReloadApp', 'preserveBeforeReload', 'submissionContext', 'submissionReason']);
+const declarations = new Set(['turns', 'view', 'historyRequest', 'historyGap', 'restoringFrame', 'bottomScroll', 'bottomScrollKey', 'visibleConnectionError', 'projectError', 'visibleError', 'directSubagentInputError', 'subagentInputRejected', 'retryMessages', 'pendingSends', 'sending', 'draftKey', 'draft', 'hasMessage', 'active', 'resumableTurn', 'composerAction', 'conversationHistory', 'firstTurnPending', 'createdThread', 'createdDrafts', 'sendDisabledReason']);
+methods.add('captureDraft');
+methods.add('clearSubmittedDraft');
+methods.add('delegate');
 const selected = ast.statements.filter(node => {
   if (ts.isFunctionDeclaration(node)) return methods.has(node.name?.text);
   if (ts.isVariableStatement(node)) return node.declarationList.declarations.some(entry => declarations.has(entry.name.getText(ast)));
@@ -36,7 +41,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
     voice, composer: ref(null),
     pendingMessages: ref([]), interactions: ref([]), error: ref(''), connectionError: ref(''), catalogError: ref(''),
     newChat: ref(false), navigationOpen: ref(false), usageOpen: ref(false), stickToBottom: ref(false), newOutput: ref(false),
-    delegationOpen: ref(false), contextOpen: ref(false), sendMenu: ref(false), chatMenu: ref(false),
+    delegationOpen: ref(false), delegationError: ref(''), delegationSource: ref('未发送的草稿'), contextOpen: ref(false), sendMenu: ref(false), chatMenu: ref(false),
     composerMenu: ref(false), notice: ref(''),
     booting: ref(false), settingsOpen: ref(false), updateSettingsOpen: ref(false), goalOpen: ref(false), modeBusy: ref(false),
     scanOpen: ref(false), projectPickerOpen: ref(false), queueBusy: ref(false),
@@ -44,7 +49,8 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
   state.scroller = ref({ scrollTop: 0, clientHeight: 600, get scrollHeight() { return state.turns.value.length * 240; } });
   const bindings = {
     readRetryMessages: () => [], persistRetryMessages() {}, loadOperations: async () => {}, ApiError: class ApiError extends Error {},
-    ...state, knownThreads: state.threads, request, computed, reactive, ref, shallowRef, nextTick, watch, threadUrl, mergeStreamUpdate, props: {},
+    ...state, useCreatedThread, knownThreads: state.threads, request, computed, reactive, ref, shallowRef, nextTick, watch, threadUrl, mergeStreamUpdate, props: {},
+    composeDraftContext, splitDraftContext, closeDelegation: () => { state.delegationOpen.value = false; },
     location: { origin: 'https://example.test' },
     messageQueue: { acceptSnapshot: (...args) => queueSnapshots.push(args) },
     notifications: { busy: ref(false) }, desktopUpgrade: { reconnecting: ref(false) }, attachments: {
@@ -60,13 +66,15 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
     updateAddress() {}, alignNavigation() {}, resizeComposer() {}, preloadMarkdownPreview: async () => {},
     clearConversation: () => { state.selectedId.value = ''; state.turns.value = []; },
   };
-  const submissions = submissionFixture(t, (call, init) => call.url.startsWith('/api/operations') ? emptyOperations(call.url) : request(call.url, init));
+  let readContext;
+  const submissions = submissionFixture(t, (call, init) => call.url.startsWith('/api/operations') ? emptyOperations(call.url) : request(call.url, init), [], target => readContext(target));
   submissions.operationsReady.value = true;
   Object.assign(bindings, { submissions, operationsReady: submissions.operationsReady, unresolvedOperations: submissions.unresolvedOperations });
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), compiled
     + '\nreturn { ' + [...methods].join(', ') + ', turns, sending, pendingSends, draft, hasMessage, composerAction, resumableTurn, visibleError, projectError, subagentInputRejected, capture: conversationHistory.capture };')(...Object.values(bindings)));
   state.turns = app.turns;
+  readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
   return { ...app, ...state, queueSnapshots, attachments: bindings.attachments };
 }
@@ -76,6 +84,31 @@ function turns(from, through, prefix = 'turn-') {
 }
 const ids = entries => entries.map(entry => entry.id);
 const page = (from, through, nextCursor) => ({ thread: { id: 'parent', title: '父对话' }, turns: turns(from, through), nextCursor });
+
+test('委派按本次图片和模型投递，保留后来输入并显示电脑实际入队结果', async t => {
+  const calls = [];
+  let respond;
+  const app = fixture(t, async (_url, options) => {
+    calls.push(JSON.parse(options.body));
+    return new Promise(resolve => { respond = resolve; });
+  });
+  app.capabilities.value.delegation = true;
+  app.modelSelection.value = { model: 'selected-model', thinking: 'high' };
+  app.draftImages.value = [{ id: 'original', name: '原图', url: '/api/images/original' }];
+  const sending = app.delegate({ prompt: '检查修改', mode: 'now' });
+  assert.deepEqual(calls[0].images, ['original']);
+  assert.equal(calls[0].model, 'selected-model');
+  assert.equal(calls[0].thinking, 'high');
+  app.draft.value = '下一条';
+  app.modelDrafts.child = { model: 'next-model' };
+  app.draftImages.value.push({ id: 'next', name: '新图' });
+  respond({ queued: true });
+  await sending;
+  assert.equal(app.notice.value, '委派请求已加入待执行');
+  assert.equal(app.draft.value, '下一条');
+  assert.equal(app.modelDrafts.child.model, 'next-model');
+  assert.deepEqual(app.draftImages.value.map(image => image.id), ['next']);
+});
 
 test('原生通道忙时仍可追加文字，不使用 CLI 队列且图片草稿保留', async t => {
   const calls=[];
@@ -448,6 +481,20 @@ test('尚未同步的纯图片发送保留等待状态，后续原生回执才�
   assert.equal(app.pendingMessages.value.length, 0);
 });
 
+test('切换聊天后，旧发送回执仍按原聊天的通道处理等待消息', async t => {
+  for (const native of [true, false]) {
+    const response = deferred();
+    const app = fixture(t, () => response.promise);
+    app.capabilities.value.native = native;
+    const sending = app.sendMessage('原聊天的消息', 'now');
+    app.selectedId.value = 'other';
+    app.capabilities.value = { send: true, native: !native };
+    response.resolve({ accepted: true });
+    await sending;
+    assert.deepEqual(app.pendingMessages.value.map(message => [message.threadId, message.accepted]),
+      native ? [] : [['child', true]]);
+  }
+});
 test('桌面入队回执无需等待队列快照即可移除本地发送气泡', async t => {
   const response = deferred();
   const app = fixture(t, () => response.promise);
@@ -627,7 +674,7 @@ function navigationFixture({ nativeScrollEnd = true, initialView = 'chat', hasCo
   } });
   const bindings = {
     shell, navigationOpen, usageOpen, usagePresented, usageReturnToChat, nextTick, selectedId, newChat, composer, computed, ref,
-    window, document, onMounted: callback => callback(), onScopeDispose() {},
+    window, document, conversationHistory: { reset() {} }, onMounted: callback => callback(), onScopeDispose() {},
     matchMedia: () => ({ matches: false }), updateAddress() {}, scrollBottom() {},
     getComputedStyle(element) {
       if (element?.isContentEditable) return { maxHeight: '150px' };

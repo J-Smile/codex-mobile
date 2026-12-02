@@ -66,6 +66,10 @@ const deviceRows = computed(() => {
     status: statusKnown.value ? (online ? '在线' : '离线') : '状态未知',
   }));
 });
+const desktopStatus = computed(() => {
+  const row = account.value?.desktops.find(item => item.id === active.value?.id);
+  return row && statusKnown.value ? (row.online ? 'online' : 'offline') : undefined;
+});
 let releaseConnection: (() => void) | undefined;
 let activeConnection: RelayConnection | undefined;
 let initializationFailed = false;
@@ -213,6 +217,7 @@ function selectDesktop(target: PairingTarget, desktop?: Desktop) {
     pairingTarget.value = target;
     scanOpen.value = true;
   } else if (desktop.id === active.value?.id) {
+    if (account.value) localStorage.setItem(selectionKey(account.value.id), desktop.id);
     closePicker();
   } else {
     choose(desktop);
@@ -489,7 +494,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <App v-if="active" :desktop-name="active.name" :device-picker-open="pickerOpen || scanOpen" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened" />
+  <App v-if="active" :desktop-name="active.name" :desktop-status="desktopStatus" :device-picker-open="pickerOpen || scanOpen" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened" />
   <main v-else class="login-screen relay-entry" :class="{ 'relay-welcome': showingWelcome, 'relay-directory': account }">
     <section class="login-card relay-card">
       <header class="relay-intro">

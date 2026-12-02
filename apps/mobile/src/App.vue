@@ -15,7 +15,7 @@ import UsagePanel from './features/usage/UsagePanel.vue';
 import ThreadBrowser from './features/threads/ThreadBrowser.vue';
 import ThreadManagement from './features/threads/ThreadManagement.vue';
 import GoalPanel from './features/goals/GoalPanel.vue';
-import { goalStatusLabels, type GoalInput, type GoalState } from './features/goals/goals';
+import { goalStatusLabels, matchesGoal, useGoalDrafts, type GoalInput, type GoalState } from './features/goals/goals';
 import { preloadMarkdownPreview } from './features/conversation/preview/markdownPreview';
 import { composeDraftContext, splitDraftContext } from './features/composer/composerContext';
 import { ApiError, request, threadUrl } from './api';
@@ -24,16 +24,17 @@ import { mediaUrl } from './relayMedia';
 import { conversationParams, setConversationAddress } from './features/conversation/links';
 import { useBrowserTheme } from './browserChrome';
 import { useAppViewport } from './useAppViewport';
-import type { DesktopThread, HistoryPage, MessageModel, Project, StreamSnapshot, StreamUpdate, Turn } from './types';
+import type { DesktopThread, HistoryPage, MessageMode, MessageModel, Project, StreamSnapshot, StreamUpdate, Turn } from './types';
 import type { PendingInteraction } from './features/conversation/interactions';
 import { subagentTargets, type DelegationRequest } from './features/composer/subagentDelegation';
-import { useMessageQueue, type MessageMode, type QueueSnapshot } from './features/composer/useMessageQueue';
+import { useMessageQueue } from './features/composer/useMessageQueue';
 import { useVoiceInput } from './features/composer/useVoiceInput';
-import { useSubmission, type PendingOperation } from './features/composer/useSubmission';
+import { useCreatedThread } from './core/useCreatedThread';
+import { useSubmission, type PendingOperation } from './core/useSubmission';
 import { useImageAttachments, type UploadedImage } from './features/composer/useImageAttachments';
 import { useConversationHistory, type ConversationFrame } from './features/conversation/useConversationHistory';
 import { useNotifications } from './features/settings/useNotifications';
-import { mergeStreamUpdate, useThreadStream } from './features/conversation/useThreadStream';
+import { mergeStreamUpdate, useThreadStream } from './core/useThreadStream';
 import { projectPreviewCount, recentThreads, threadActive, timestampMs, useThreadCatalog } from './features/threads/useThreadCatalog';
 import { useAppUpdate } from './useAppUpdate';
 import { useDesktopUpgrade } from './features/settings/useDesktopUpgrade';
@@ -46,12 +47,12 @@ const ModelSettings = defineAsyncComponent(() => import('./features/settings/Mod
 const PermissionSettings = defineAsyncComponent(() => import('./features/settings/PermissionSettings.vue'));
 const HookReview = defineAsyncComponent(() => import('./features/settings/HookReview.vue'));
 const AgentDelegation = defineAsyncComponent(() => import('./features/composer/AgentDelegation.vue'));
-const props = defineProps<{ initialSession?: Promise<unknown>; desktopName?: string; devicePickerOpen?: boolean }>();
+const props = defineProps<{ initialSession?: Promise<unknown>; desktopName?: string; desktopStatus?: 'online' | 'offline'; devicePickerOpen?: boolean }>();
 const emit = defineEmits<{ chooseDesktop: []; notifiedThreadOpened: [] }>();
 
 const authenticated = ref(false);
 const capabilities = ref<Record<string, boolean>>({});
-const submissions = useSubmission();
+const submissions = useSubmission(submissionContext);
 const unresolvedOperations = submissions.unresolvedOperations;
 const recoveredCreations = submissions.recoveredCreations;
 const operationsReady = submissions.operationsReady;
@@ -81,8 +82,7 @@ const creationSource = ref('');
 const creationProjects = ref<Project[]>([]);
 const creationLoading = ref(false);
 const creationError = ref('');
-const firstTurnPending = ref(false);
-const createdDraft = ref<{threadId:string; key:string; prompt:string; images:string[]; selection:MessageModel} | null>(null);
+const createdDrafts = new Map<string, ReturnType<typeof captureDraft>>();
 const navigationOpen = ref(true);
 const usageOpen = ref(false);
 const usagePresented = ref(false);
@@ -112,6 +112,12 @@ const disconnectError = ref('');
 const disconnectFailure = ref<HTMLElement>();
 const updateSettingsOpen = ref(false);
 const goalOpen = ref(false);
+const goalDrafts = useGoalDrafts(desktopStorageKey('codex-mobile-goal-drafts'));
+watch(recoveredCreations, operations => {
+  for (const operation of operations) {
+    if (operation.receipt?.threadId) goalDrafts.bind(operation.target, operation.id, operation.receipt.threadId);
+  }
+}, { deep: true, flush: 'sync' });
 const modeBusy = ref(false);
 const scanOpen = ref(false);
 const selectedId = ref('');
@@ -169,6 +175,8 @@ const { status: streamStatus, loading: loadingInitial, error: connectionError, r
   queue: messageQueue.acceptSnapshot,
   expired: expireConnection,
 });
+const createdThread = useCreatedThread(submissions, () => selectedId.value, () => authenticated.value, () => streamStatus.value === 'connected');
+const firstTurnPending = createdThread.firstTurnPending;
 const shell = ref<HTMLElement>();
 const scroller = ref<HTMLElement>();
 const chatPane = ref<HTMLElement>();
@@ -198,6 +206,7 @@ const conversationHistory = useConversationHistory({
     stickToBottom: stickToBottom.value, newOutput: newOutput.value,
   } : undefined,
   activate: activateConversation,
+  restoreDraft: projectId => { if (authenticated.value) startNewChat(projectId, true); },
 });
 
 const draft = computed({
@@ -293,6 +302,7 @@ watch(() => interactionState.value.expanded, (expanded) => {
 
 function openGoal() { if (capabilities.value.goals) { composerMenu.value = false; goalOpen.value = true; } }
 function applyGoal(value: GoalState & { threadId: string }) {
+  if (value.goal || value.completedGoal) goalDrafts.finish(value.threadId);
   if (selectedThread.value?.id === value.threadId) updateThread({ ...selectedThread.value,
     goal: value.goal, completedGoal: value.completedGoal ?? selectedThread.value.completedGoal });
 }
@@ -310,44 +320,22 @@ async function changeMode(mode: 'default' | 'plan') {
   finally { modeBusy.value = false; }
 }
 
-async function createGoal(input: GoalInput, onCreated?: (threadId: string) => void): Promise<void> {
+async function createGoal(input: GoalInput, onCreated: (threadId: string) => void, signal: AbortSignal): Promise<void> {
   if (!capabilities.value.goals) throw new Error('请在官方 Codex 创建和设置目标；当前草稿保留。');
-  const reason = submissionReason(true);
-  if (reason) throw new Error(reason);
   if (!newChat.value) throw new Error('请先打开需要设置目标的聊天。');
-  const target = draftKey.value;
-  const originalDraft = draft.value;
   const prompt = composeDraftContext(draftParts.value.contexts, `请准备完成以下目标，等我设置目标与预算后再开始：\n${input.objective}`);
-  const images = attachments.readyImages().map(image => image.id);
-  const selection = modelSelection.value;
-  const { result, requestId } = await submissions.submit<{ threadId: string; firstTurnAccepted: boolean }>({
-    target, kind: 'create', url: '/api/threads',
-    input: { sourceThreadId: creationSource.value, projectId: selectedProjectId.value, prompt, images, ...selection },
-  });
-  if (draftKey.value === target && newChat.value) {
-    onCreated?.(result.threadId);
-    const operation = recoveredCreations.value.find(value => value.id === requestId);
-    if (operation) restoreCreation(operation);
-    goalOpen.value = true;
-  }
-  if (selectedId.value !== result.threadId) throw new Error('聊天已创建，请打开原聊天后设置目标；当前页面不会被覆盖。');
-  if (firstTurnPending.value || !capabilities.value.goals) {
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => { stop(); reject(new Error('聊天已创建，首轮或目标连接仍在确认。请在此聊天重试设置目标。')); }, 60_000);
-      const stop = watch([selectedId, firstTurnPending, capabilities, authenticated], () => {
-        if (selectedId.value !== result.threadId || !authenticated.value) {
-          clearTimeout(timeout); stop(); reject(new Error('已离开原聊天，目标尚未设置。'));
-        } else if (!firstTurnPending.value && capabilities.value.goals) {
-          clearTimeout(timeout); stop(); resolve();
-        }
-      });
-    });
-  }
-  const state = await request<GoalState>(threadUrl(result.threadId, 'goal'), { method: 'PATCH', body: JSON.stringify({ ...input, status: 'active' }) });
-  applyGoal({ threadId: result.threadId, ...state });
-  if (drafts[target] === originalDraft) drafts[target] = '';
-  attachments.clear(target, images);
-  if (modelDrafts[target] === selection) delete modelDrafts[target];
+  const sent = captureDraft();
+  const operation = await submitNewChat(sent, prompt, id => goalDrafts.save(sent.key, id, input, () => clearSubmittedDraft(sent)));
+  const threadId = operation.receipt.threadId;
+  signal.throwIfAborted();
+  if (draftKey.value !== sent.key || !newChat.value) throw new Error('聊天已创建，请在原聊天中设置目标。');
+  onCreated(threadId);
+  restoreCreation(operation);
+  await createdThread.waitUntilReady(threadId, 'goals', signal);
+  signal.throwIfAborted();
+  const state = await request<GoalState>(threadUrl(threadId, 'goal'), { method: 'PATCH', body: JSON.stringify({ ...input, status: 'active' }), signal });
+  if (!matchesGoal(state.goal || state.completedGoal, threadId, input)) throw new Error('聊天已创建，目标尚未确认。请重新读取目标。');
+  applyGoal({ threadId, ...state });
 }
 
 function managedThread(result: { threadId: string; title?: string; pinned?: boolean; archived?: boolean; deleted?: boolean }) {
@@ -399,9 +387,13 @@ function onPageVisibility() {
   else retryDesktopConnection();
 }
 
+watch(() => props.desktopStatus, status => {
+  if (status === 'online') retryDesktopConnection();
+});
+
 function retryDesktopConnection() {
   if (!document.hidden && authenticated.value && (!operationsReady.value || unresolvedOperations.value.length)) void loadOperations();
-  if (!document.hidden && props.desktopName && !authenticated.value && !booting.value && loginError.value
+  if (!document.hidden && props.desktopName && props.desktopStatus !== 'offline' && !authenticated.value && !booting.value
     && loginFailureStatus.value !== 401) void initializeConnection();
 }
 
@@ -555,16 +547,19 @@ const resumableTurn = computed(() => {
   const turn = turns.value.at(-1);
   return turn && (turn.status === 'failed' || (turn.status === 'interrupted' && (turn.error || capabilities.value.resumeInterrupted))) ? turn : undefined;
 });
-function submissionReason(hasContent = hasMessage.value || !!resumableTurn.value) {
-  if (resuming.value) return '正在继续上一任务，请等待回执。';
-  return submissions.readiness({
-    target: draftKey.value, capable: !!(newChat.value ? capabilities.value.create : capabilities.value.send),
-    connected: newChat.value ? authenticated.value : streamStatus.value === 'connected',
-    hasContent, uploading: imagesUploading.value, imageErrors: imageErrors.value,
-    imageCount: draftImages.value.length, imageSupported: !!capabilities.value.images, voiceBusy: voice.busy.value,
+function submissionContext(target: string) {
+  return {
+    resuming: resuming.value,
+    capable: target === draftKey.value && !!(newChat.value ? capabilities.value.create : capabilities.value.send),
+    connected: authenticated.value && (newChat.value || streamStatus.value === 'connected'),
+    uploading: imagesUploading.value, imageErrors: imageErrors.value,
+    imageSupported: !!capabilities.value.images, voiceBusy: voice.busy.value,
     firstTurnPending: !newChat.value && firstTurnPending.value,
-    missingSource: newChat.value && (!creationSource.value || !selectedProjectId.value),
-  });
+  };
+}
+function submissionReason() {
+  return submissions.readiness(draftKey.value, hasMessage.value || !!resumableTurn.value, draftImages.value.length,
+    newChat.value && (!creationSource.value || !selectedProjectId.value));
 }
 const sendDisabledReason = computed(() => !hasMessage.value && resumableTurn.value && !capabilities.value.resume
   ? '请在电脑上的 Codex 继续任务。' : submissionReason());
@@ -587,6 +582,8 @@ async function disconnectBrowser() {
     await request('/api/logout', { method: 'POST', body: '{}' });
     submissions.invalidate();
     conversationHistory.clear();
+    goalDrafts.clear();
+    createdDrafts.clear();
     attachments.clearAll();
     clearConversation();
     threads.value = [];
@@ -630,13 +627,13 @@ function clearConversation() {
   notice.value = '';
 }
 
-function openProjects() {
+function openProjects(projectId = selectedProjectId.value) {
   usageOpen.value = false;
   composer.value?.blur();
   composerMenu.value = false;
   chatMenu.value = false;
   navigationOpen.value = true;
-  updateAddress();
+  updateAddress('', projectId);
 }
 
 function openUsage(forThread = false) {
@@ -676,9 +673,7 @@ function closeCatalog() {
 async function activateConversation(threadId: string, projectId: string, saved?: ConversationFrame, thread?: DesktopThread) {
   if (!authenticated.value) return;
   if (!threadId) {
-    clearConversation();
-    selectedProjectId.value = projectId;
-    openProjects();
+    openProjects(projectId);
     return;
   }
   const enteredFromList = view.value !== 'chat';
@@ -823,6 +818,7 @@ function onNavigationScrollEnd() {
     else finishUsageExit();
   } else if ((selectedId.value || newChat.value) && Math.abs(position - chatStart) <= 2 && view.value !== 'chat') {
     if (catalogScope.value !== undefined) { alignNavigation(); return; }
+    conversationHistory.reset(selectedId.value, true);
     usageOpen.value = false;
     navigationOpen.value = false;
     updateAddress(selectedId.value);
@@ -853,7 +849,7 @@ function openProject(projectId: string) {
 }
 
 function openThread(thread: DesktopThread) {
-  const saved = conversationHistory.reset(thread.id);
+  const saved = conversationHistory.reset(thread.id, view.value === 'projects');
   void activateConversation(thread.id, threadProjectId(thread), saved, thread);
 }
 
@@ -867,7 +863,7 @@ function openNotifiedThread(threadId: string) {
   openThread(knownThreads.value.find(thread => thread.id === threadId) || { id: threadId, title: '' });
 }
 
-function startNewChat(projectId = '') {
+function startNewChat(projectId = '', restoring = false) {
   if (!capabilities.value.create) { notice.value = '请先在桌面新建聊天。'; return; }
   const project = creationProjects.value.find((entry) => entry.projectId === projectId);
   if (!project || !creationSource.value) {
@@ -879,7 +875,7 @@ function startNewChat(projectId = '') {
     return;
   }
   const fromPicker = projectPickerOpen.value;
-  conversationHistory.reset();
+  if (!restoring) conversationHistory.reset(undefined, view.value === 'projects');
   clearConversation();
   selectedProjectId.value = project.projectId;
   projectPickerOpen.value = false;
@@ -987,18 +983,13 @@ function applySnapshot(snapshot: StreamSnapshot) {
   if (snapshot.changedFileCount !== undefined) changedFileCount.value = snapshot.changedFileCount;
   interactions.value = snapshot.interactions || [];
   capabilities.value = snapshot.capabilities || {};
-  if (snapshot.firstTurnPending !== undefined) firstTurnPending.value = snapshot.firstTurnPending;
+  createdThread.observe(snapshot);
   if (snapshot.firstTurnPending === false) {
-    for (const operation of submissions.recoveredCreations.value.filter(value => value.receipt?.threadId === snapshot.thread.id)) {
-      submissions.acknowledgeCreation(operation);
+    const sent = createdDrafts.get(snapshot.thread.id);
+    if (sent) {
+      clearSubmittedDraft(sent);
+      createdDrafts.delete(snapshot.thread.id);
     }
-  }
-  if (snapshot.firstTurnPending === false && createdDraft.value?.threadId === snapshot.thread.id) {
-    const sent = createdDraft.value;
-    if (drafts[sent.key] === sent.prompt) drafts[sent.key] = '';
-    attachments.clear(sent.key, sent.images);
-    if (modelDrafts[sent.key] === sent.selection) delete modelDrafts[sent.key];
-    createdDraft.value = null;
   }
   if (snapshot.queue) messageQueue.acceptSnapshot(snapshot.queue, snapshot.thread.id);
   reconcilePending();
@@ -1021,7 +1012,6 @@ function applyUpdate(update: StreamUpdate) {
 
 watch(selectedId, (threadId) => {
   cancelHistory();
-  firstTurnPending.value = submissions.recoveredCreations.value.some(operation => operation.receipt?.threadId === threadId && !operation.receipt.firstTurnAccepted && operation.receipt.firstTurnPending !== false);
   voice.clear();
   interactions.value = [];
   delegationOpen.value = false;
@@ -1160,19 +1150,15 @@ async function send() {
   }
   if (newChat.value) { await createChat(); return; }
   const mode: MessageMode = capabilities.value.queue && (active.value || queueState.value?.messages.length) ? 'queue' : 'now';
-  const prompt = draft.value;
   const threadId = selectedId.value;
   const images = attachments.readyImages();
-  const selection = modelSelection.value;
+  const sent = captureDraft(images);
   error.value = '';
   notice.value = '';
   try {
-    await sendMessage(prompt, mode, images, selection);
-    if (drafts[threadId] === prompt) drafts[threadId] = '';
-    attachments.clear(threadId, images.map(image => image.id));
-    if (modelDrafts[threadId] === selection) delete modelDrafts[threadId];
+    await sendMessage(sent.prompt, mode, images, sent.selection);
+    clearSubmittedDraft(sent);
     if (selectedId.value === threadId) {
-      if (mode === 'queue') notice.value = '已加入待执行';
       await nextTick();
       resizeComposer();
     }
@@ -1181,22 +1167,18 @@ async function send() {
 
 async function sendMessage(prompt: string, mode: MessageMode, images: UploadedImage[] = [], selection: MessageModel = {}) {
   const threadId = selectedId.value;
-  const reason = submissionReason(!!prompt.trim() || !!images.length);
-  if (reason) throw new Error(reason);
+  const native = capabilities.value.native;
   let requestId = '';
   try {
-    const { result } = await submissions.submit<{ queued?: boolean; queue?: QueueSnapshot }>({
-      target: threadId, kind: 'message', url: threadUrl(threadId, 'messages'),
-      input: { prompt, images: images.map(image => image.id), mode, ...selection },
-      started(id) {
+    const result = await submissions.sendMessage(threadId, { prompt, images: images.map(image => image.id), mode, ...selection },
+      id => {
         requestId = id;
         if (mode === 'now') {
           pendingMessages.value.push({ threadId, requestId, prompt,
             images: images.map(image => ({ ...image, url: new URL(image.url, location.origin).href })), accepted: false });
           void scrollBottom(true);
         }
-      },
-    });
+      });
     if (result.queue) messageQueue.acceptSnapshot(result.queue, threadId);
     if (result.queued) {
       pendingMessages.value = pendingMessages.value.filter(message => message.requestId !== requestId);
@@ -1204,11 +1186,12 @@ async function sendMessage(prompt: string, mode: MessageMode, images: UploadedIm
     }
     const pending = pendingMessages.value.find(message => message.requestId === requestId);
     if (pending) pending.accepted = true;
-    if (capabilities.value.native) pendingMessages.value = pendingMessages.value.filter(message => message.requestId !== requestId);
+    if (native) pendingMessages.value = pendingMessages.value.filter(message => message.requestId !== requestId);
     if (selectedId.value === threadId && mode === 'now') {
       reconcilePending();
       void scrollBottom(true);
     }
+    return result.queued === true;
   } catch (failure) {
     pendingMessages.value = pendingMessages.value.filter(message => message.requestId !== requestId);
     throw failure;
@@ -1262,19 +1245,17 @@ function closeDelegation() {
 
 async function delegate(request: DelegationRequest) {
   if (!capabilities.value.delegation) return;
-  const reason = submissionReason(!!request.prompt.trim());
-  if (reason) { delegationError.value = reason; return; }
   const threadId = selectedId.value;
   const source = delegationSource.value;
   const images = attachments.readyImages(threadId);
+  const sent = captureDraft(images, source);
   delegationError.value = '';
   notice.value = '';
   try {
-    await sendMessage(composeDraftContext(splitDraftContext(source).contexts, request.prompt), request.mode, images);
-    if (drafts[threadId] === source) drafts[threadId] = '';
-    attachments.clear(threadId, images.map(image => image.id));
+    const queued = await sendMessage(composeDraftContext(splitDraftContext(source).contexts, request.prompt), request.mode, images, sent.selection);
+    clearSubmittedDraft(sent);
     if (selectedId.value === threadId) {
-      notice.value = request.mode === 'queue' ? '委派请求已加入待执行' : '已发送委派请求';
+      notice.value = queued ? '委派请求已加入待执行' : '已发送委派请求';
       closeDelegation();
       await nextTick();
       resizeComposer();
@@ -1301,31 +1282,29 @@ async function openDesktop() {
   } catch (failure) { if (selectedId.value === threadId) error.value = (failure as Error).message; }
 }
 
+function captureDraft(images = attachments.readyImages(), prompt = draft.value) {
+  return { key: draftKey.value, prompt, images: images.map(image => image.id), selection: modelSelection.value };
+}
+function clearSubmittedDraft(sent: ReturnType<typeof captureDraft>) {
+  if (drafts[sent.key] === sent.prompt) drafts[sent.key] = '';
+  attachments.clear(sent.key, sent.images);
+  if (modelDrafts[sent.key] === sent.selection) delete modelDrafts[sent.key];
+}
+function submitNewChat(sent: ReturnType<typeof captureDraft>, prompt: string, started?: (id: string) => void) {
+  return submissions.createChat(creationSource.value, selectedProjectId.value, { prompt, images: sent.images, ...sent.selection }, started);
+}
 async function createChat() {
   const reason = submissionReason();
   if (reason) { if (capabilities.value.create) error.value = reason; return; }
-  const target = draftKey.value;
-  const prompt = draft.value;
-  const images = attachments.readyImages().map(image => image.id);
-  const selection = modelSelection.value;
+  const sent = captureDraft();
   error.value = '';
   try {
-    const { result, requestId } = await submissions.submit<{ threadId: string; firstTurnAccepted: boolean }>({
-      target, kind: 'create', url: '/api/threads',
-      input: { sourceThreadId: creationSource.value, projectId: selectedProjectId.value, prompt, images, ...selection },
-    });
-    // 离开了原新建页就保留恢复入口，不让迟到回执抢走当前页面。
-    if (draftKey.value !== target || !newChat.value) return;
-    createdDraft.value = { threadId: result.threadId, key: target, prompt, images, selection };
-    if (result.firstTurnAccepted) {
-      if (drafts[target] === prompt) drafts[target] = '';
-      attachments.clear(target, images);
-      if (modelDrafts[target] === selection) delete modelDrafts[target];
-      createdDraft.value = null;
-    }
-    const operation = recoveredCreations.value.find(value => value.id === requestId);
-    if (operation) restoreCreation(operation);
-  } catch (failure) { if ((failure as Error).name !== 'AbortError' && draftKey.value === target) error.value = (failure as Error).message; }
+    const operation = await submitNewChat(sent, sent.prompt);
+    if (operation.receipt.firstTurnAccepted) clearSubmittedDraft(sent);
+    else createdDrafts.set(operation.receipt.threadId, sent);
+    // 用户离开后由已有的创建回执提供恢复入口。
+    if (draftKey.value === sent.key && newChat.value) restoreCreation(operation);
+  } catch (failure) { if ((failure as Error).name !== 'AbortError' && draftKey.value === sent.key) error.value = (failure as Error).message; }
 }
 
 function restoreCreation(operation: PendingOperation) {
@@ -1339,12 +1318,11 @@ function restoreCreation(operation: PendingOperation) {
       if (modelDrafts[from]) modelDrafts[to] = modelDrafts[from];
       delete drafts[from];
       delete modelDrafts[from];
-      if (createdDraft.value?.threadId === to) createdDraft.value = null;
+      createdDrafts.delete(to);
     }
   }
   if (result.firstTurnAccepted || result.execution === 'mobile' && result.firstTurnPending === false) submissions.acknowledgeCreation(operation);
   openThread({ id: result.threadId, title: '新对话' });
-  firstTurnPending.value = !result.firstTurnAccepted && result.firstTurnPending !== false;
   if (firstTurnPending.value) capabilities.value = { ...capabilities.value, send: false };
 }
 
@@ -1400,7 +1378,8 @@ async function enterApp(session = request('/api/session')) {
   authenticated.value = true;
   loginKey.value = '';
   loginFailureStatus.value = null;
-  const params = conversationParams(new URL(location.href));
+  const startupAddress = location.href;
+  const params = conversationParams(new URL(startupAddress));
   const requested = params.get('thread');
   const project = params.get('project');
   if (requested) {
@@ -1410,10 +1389,11 @@ async function enterApp(session = request('/api/session')) {
   }
   await Promise.all([loadOperations(), refreshCatalog()]);
   if (!authenticated.value) return;
-  if (selectedThread.value) {
+  if (location.href !== startupAddress) return;
+  if (selectedThread.value && !navigationOpen.value) {
     selectedProjectId.value = threadProjectId(selectedThread.value);
     updateAddress(selectedId.value);
-  } else if (!requested && project && params.get('new') === '1') startNewChat(project);
+  } else if (!requested && project && params.get('new') === '1') startNewChat(project, true);
   else if (!requested && project && (project === 'other' || projects.value.some((entry) => entry.projectId === project))) openProject(project);
 }
 
@@ -1503,7 +1483,8 @@ onMounted(() => {
   document.addEventListener('gesturestart', preventPageZoom, { passive: false });
   document.addEventListener('gesturechange', preventPageZoom, { passive: false });
   takeConnectionKey();
-  void initializeConnection(props.initialSession);
+  if (props.desktopStatus === 'offline') booting.value = false;
+  else void initializeConnection(props.initialSession);
 });
 onUnmounted(() => {
   document.removeEventListener('pointerdown', updateFocusOrigin, true);
@@ -1529,14 +1510,20 @@ onUnmounted(() => {
       <div class="login-intro">
         <div class="login-symbol" aria-hidden="true"><Monitor /></div>
         <h1>{{ desktopName || (serviceUnavailable ? '无法连接电脑' : '连接电脑') }}</h1>
-        <p>{{ desktopName ? '通过云端连接' : serviceUnavailable ? '在电脑上打开 Codex Mobile 并启动连接服务。' : '用手机扫描桌面端的局域网二维码。' }}</p>
+        <p v-if="desktopName" class="desktop-presence" role="status"><span class="connection-dot" aria-hidden="true"></span>{{ desktopStatus === 'offline' && loginFailureStatus !== 401 ? '电脑离线' : booting ? '正在连接电脑…' : '连接未完成' }}</p>
+        <p v-else>{{ serviceUnavailable ? '在电脑上打开 Codex Mobile 并启动连接服务。' : '用手机扫描桌面端的局域网二维码。' }}</p>
       </div>
       <div class="login-connect">
-        <p v-if="booting" class="desktop-login-status" role="status"><Loading class="is-spin" aria-hidden="true" />正在连接…</p>
-        <div v-else-if="desktopName || serviceUnavailable" class="service-offline">
+        <div v-if="desktopName" class="service-offline">
+          <p v-if="loginFailureStatus === 401 || (loginError && desktopStatus !== 'offline')" class="login-failure" role="alert">{{ loginError }}</p>
+          <p v-else-if="desktopStatus === 'offline'" class="offline-help">打开这台电脑上的 Codex Mobile，即可恢复连接。</p>
+          <button type="button" class="primary-button" aria-haspopup="dialog" :aria-expanded="!!devicePickerOpen" @click="emit('chooseDesktop')">切换电脑</button>
+          <button v-if="loginFailureStatus !== 401 && (!booting || desktopStatus === 'offline')" type="button" class="secondary-button" :disabled="booting" @click="initializeConnection()">{{ booting ? '正在重试…' : '重试连接' }}</button>
+        </div>
+        <p v-else-if="booting" class="desktop-login-status" role="status"><Loading class="is-spin" aria-hidden="true" />正在连接…</p>
+        <div v-else-if="serviceUnavailable" class="service-offline">
           <p v-if="loginError" class="login-failure" role="alert">{{ loginError }}</p>
           <button v-if="loginFailureStatus !== 401" type="button" class="primary-button" @click="initializeConnection()">重试连接</button>
-          <button v-if="desktopName" type="button" class="secondary-button" @click="emit('chooseDesktop')">管理电脑</button>
         </div>
         <template v-else>
           <button type="button" class="primary-button scan-entry" :disabled="loggingIn" @click="scanOpen = true"><FullScreen aria-hidden="true" />扫码连接</button>
@@ -1803,7 +1790,7 @@ onUnmounted(() => {
     <AgentDelegation v-if="selectedId && capabilities.send && capabilities.delegation" :open="delegationOpen" :targets="delegationTargets" :queue-supported="!!capabilities.queue" :initial-task="splitDraftContext(delegationSource).text" :busy="sending" :error="delegationError" :unavailable="streamStatus !== 'connected' ? '连接恢复后可委派任务' : imagesUploading ? '图片上传完成后可委派任务' : imageErrors ? '请先重试或移除上传失败的图片' : ''" @submit="delegate" @close="closeDelegation" @after-close="restoreComposerFocus" />
     <ThreadManagement :open="managementOpen" :thread="selectedThread" :capabilities="capabilities" :connected="streamStatus === 'connected'" @close="managementOpen = false" @changed="managedThread" @after-close="restoreComposerFocus" />
     <ComposerContext :open="contextOpen && !!(capabilities.contextReferences || capabilities.catalog)" :thread-id="selectedId" :project-id="selectedProjectId" :source-thread-id="creationSource" :threads="threads" @close="closeContext" @select="insertContext" @after-close="restoreComposerFocus" />
-    <GoalPanel :open="goalOpen" :thread-id="selectedId" :goal="selectedThread?.goal" :completed-goal="selectedThread?.completedGoal" :initial-objective="draftParts.text" :create-goal="createGoal" @close="goalOpen = false" @changed="applyGoal" @after-close="restoreComposerFocus" />
+    <GoalPanel :open="goalOpen" :thread-id="selectedId" :goal="selectedThread?.goal" :completed-goal="selectedThread?.completedGoal" :initial-objective="draftParts.text" :pending-goal="goalDrafts.entries[draftKey]?.input" :waiting-for-turn="!!selectedId && firstTurnPending" :create-goal="createGoal" @close="goalOpen = false" @changed="applyGoal" @after-close="restoreComposerFocus" />
     <NativeSheet :open="projectPickerOpen" labelledby="project-picker-title" panel-class="settings-modal workspace-sheet" @close="projectPickerOpen = false" @after-close="newChat && restoreComposerFocus()">
       <div class="modal-heading"><h2 id="project-picker-title">{{ creationSource ? '选择项目' : '选择来源聊天' }}</h2><button type="button" class="icon-button" aria-label="关闭新建选择" @click="projectPickerOpen = false"><Close aria-hidden="true" /></button></div>
       <p class="muted small">{{ creationSource ? '使用所选聊天的官方桌面入口，不创建控制聊天。' : '请选择来源聊天，再选择官方项目。不会自动借用历史聊天。' }}</p>

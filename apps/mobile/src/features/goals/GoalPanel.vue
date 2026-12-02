@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
 import { Close, EditPen, Loading, Refresh, VideoPause, VideoPlay } from '@element-plus/icons-vue';
 import { request, threadUrl } from '../../api';
 import NativeSheet from '../../components/NativeSheet.vue';
-import { goalStatusLabels, type GoalInput, type GoalState, type ThreadGoal } from './goals';
+import { goalStatusLabels, matchesGoal, type GoalInput, type GoalState, type ThreadGoal } from './goals';
 
 const props = defineProps<{
   open: boolean;
@@ -11,7 +11,9 @@ const props = defineProps<{
   goal?: ThreadGoal | null;
   completedGoal?: ThreadGoal | null;
   initialObjective?: string;
-  createGoal?: (input: GoalInput, onCreated?: (threadId: string) => void) => Promise<void>;
+  pendingGoal?: GoalInput;
+  waitingForTurn?: boolean;
+  createGoal?: (input: GoalInput, onCreated: (threadId: string) => void, signal: AbortSignal) => Promise<void>;
 }>();
 const emit = defineEmits<{
   close: [];
@@ -36,13 +38,13 @@ const canResume = computed(() => !!goal.value && (['paused', 'blocked', 'usageLi
   || (goal.value.status === 'budgetLimited' && (goal.value.tokenBudget === null || goal.value.tokenBudget > goal.value.tokensUsed))));
 const budgetNumber = computed(() => tokenBudget.value === '' ? null : Number(tokenBudget.value));
 const budgetValid = computed(() => budgetNumber.value === null || (Number.isInteger(budgetNumber.value) && budgetNumber.value > 0));
-const canSave = computed(() => formOpen.value && ready.value && !loading.value && !busy.value && !!objective.value.trim() && budgetValid.value
+const canSave = computed(() => formOpen.value && ready.value && !props.waitingForTurn && !loading.value && !busy.value && !!objective.value.trim() && budgetValid.value
   && !!(props.threadId || props.createGoal));
 let reader: AbortController | undefined;
 let creatingThread = false;
 let creatingThreadId = '';
 
-async function load(preserveDraft = false) {
+async function load(preserveDraft = false, submitted?: GoalInput) {
   if (!props.open) return;
   reader?.abort();
   const controller = new AbortController();
@@ -65,9 +67,18 @@ async function load(preserveDraft = false) {
     goal.value = threadId && props.goal !== parentGoal && props.goal !== undefined ? props.goal : state.goal;
     completedGoal.value = threadId && props.completedGoal !== parentCompleted && props.completedGoal !== undefined
       ? props.completedGoal : state.completedGoal ?? null;
-    if (!preserveDraft || !formOpen.value) {
-      objective.value = goal.value?.objective || props.initialObjective || '';
-      tokenBudget.value = goal.value?.tokenBudget == null ? '' : String(goal.value.tokenBudget);
+    const current = goal.value || completedGoal.value;
+    const intended = submitted || props.pendingGoal;
+    if (intended && matchesGoal(current, threadId, intended)) {
+      formOpen.value = false;
+      actionError.value = '';
+      emit('changed', { threadId, goal: goal.value, completedGoal: completedGoal.value });
+    } else if (props.pendingGoal && goal.value) {
+      formOpen.value = false;
+    } else if (!preserveDraft || !formOpen.value) {
+      objective.value = goal.value?.objective || props.pendingGoal?.objective || props.initialObjective || '';
+      const budget = goal.value?.tokenBudget ?? props.pendingGoal?.tokenBudget;
+      tokenBudget.value = budget == null ? '' : String(budget);
       formOpen.value = !goal.value && !completedGoal.value;
     }
     ready.value = true;
@@ -111,6 +122,7 @@ async function save() {
   const threadId = props.threadId;
   const lifetime = reader;
   const creating = !threadId;
+  const settingGoal = !editingExisting.value;
   const input: GoalInput = { objective: objective.value.trim(),
     ...(budgetNumber.value !== null ? { tokenBudget: budgetNumber.value } : editingExisting.value ? { tokenBudget: null } : {}) };
   busy.value = 'saving';
@@ -118,12 +130,13 @@ async function save() {
   creatingThreadId = '';
   actionError.value = '';
   try {
-    if (creating) await props.createGoal!(input, id => { creatingThreadId = id; });
+    if (creating) await props.createGoal!(input, id => { creatingThreadId = id; }, lifetime!.signal);
     else {
       const state = await request<GoalState>(threadUrl(threadId, 'goal'), {
         method: 'PATCH', body: JSON.stringify({ ...input, ...(!editingExisting.value ? { status: 'active' } : {}) }),
       });
       if (lifetime?.signal.aborted) return;
+      if (!matchesGoal(state.goal || state.completedGoal, threadId, input)) throw new Error('目标尚未确认，请重新读取目标。');
       goal.value = state.goal;
       completedGoal.value = state.completedGoal ?? null;
       emit('changed', { threadId, ...state });
@@ -132,7 +145,11 @@ async function save() {
   } catch (failure) {
     if (lifetime?.signal.aborted) return;
     actionError.value = (failure as Error).message;
-    if (creating && props.threadId) { creatingThread = false; busy.value = ''; await load(true); }
+    if (settingGoal && props.threadId) {
+      creatingThread = false;
+      busy.value = '';
+      await load(true, input);
+    }
   } finally {
     if (reader === lifetime) { creatingThread = false; busy.value = ''; }
   }
@@ -208,6 +225,7 @@ async function endGoal() {
         <button v-else type="button" class="primary-button goal-new" :disabled="!!busy" @click="edit(true)">开始新目标</button>
       </template>
       <form v-if="formOpen" :aria-busy="busy === 'saving'" @submit.prevent="save">
+        <p v-if="waitingForTurn" class="goal-description" role="status">聊天已创建，正在确认首条消息。</p>
         <label :for="titleId + '-objective'">{{ editingExisting ? '目标内容' : '希望完成什么' }}</label>
         <textarea :id="titleId + '-objective'" ref="objectiveInput" v-model="objective" rows="4" :disabled="!!busy" required placeholder="描述希望达成的结果" />
         <label :for="titleId + '-budget'">Token 预算<span class="goal-optional">选填</span></label>

@@ -4,6 +4,7 @@ mod broker;
 pub mod catalog;
 pub mod config;
 pub mod context;
+mod delivery;
 pub mod desktop;
 pub mod error;
 pub mod goals;
@@ -24,7 +25,7 @@ pub mod relay;
 pub mod runtime;
 pub mod session;
 pub mod state;
-mod submissions;
+pub mod submissions;
 #[cfg(test)]
 extern crate self as codex_mobile_bridge;
 #[cfg(test)]

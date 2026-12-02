@@ -1,9 +1,11 @@
 import { effectScope } from 'vue';
 import { ApiError } from '../../apps/mobile/src/api.ts';
-import { useSubmission } from '../../apps/mobile/src/features/composer/useSubmission.ts';
+import { useSubmission } from '../../apps/mobile/src/core/useSubmission.ts';
 
 // 通过真实 API 边界模拟 HTTP；提交状态机由生产 composable 执行。
-export function submissionFixture(t, respond, initial = []) {
+export function submissionFixture(t, respond, initial = [], readContext = () => ({
+  capable: true, connected: true, imageSupported: true, uploading: false, imageErrors: false, voiceBusy: false, resuming: false,
+})) {
   const previousFetch = globalThis.fetch;
   const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   const data = new Map([['codex-mobile-pending-v2', JSON.stringify(initial)]]);
@@ -23,7 +25,7 @@ export function submissionFixture(t, respond, initial = []) {
     }
   };
   const scope = effectScope();
-  const submission = scope.run(() => useSubmission());
+  const submission = scope.run(() => useSubmission(readContext));
   t.after(() => {
     scope.stop(); globalThis.fetch = previousFetch;
     if (previousStorage) Object.defineProperty(globalThis, 'localStorage', previousStorage);

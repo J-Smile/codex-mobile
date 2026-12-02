@@ -59,7 +59,7 @@ test('切换聊天后旧目标暂停回执和失败不污染新目标', async t 
 test('目标读取失败禁止写入，重试成功后才允许创建', async t => {
   const f = fixture(t, async (_url, options, count) => {
     if (count === 1) throw new Error('目标服务未连接');
-    return { goal: options.method ? goal() : null, completedGoal: null };
+    return { goal: options.method ? goal('active', {tokenBudget:null, ...JSON.parse(options.body)}) : null, completedGoal: null };
   });
   await settled();
   f.app.objective.value = '保留草稿';
@@ -100,7 +100,8 @@ test('新对话只检查目标服务并调用创建回调，线程编号变化�
 test('新建目标中已创建聊天但后续失败时保留表单，重新读取后在该聊天重试', async t => {
   const pending = deferred();
   let creates = 0;
-  const f = fixture(t, async url => url === '/api/goal-service' ? { ready: true } : { goal: null, completedGoal: null },
+  const f = fixture(t, async (url, options) => url === '/api/goal-service' ? { ready: true }
+    : { goal: options.method ? goal('active', {threadId:'created-chat', ...JSON.parse(options.body)}) : null, completedGoal: null },
     { threadId: '', createGoal: async (_input, onCreated) => { creates++; onCreated('created-chat'); await pending.promise; } });
   await settled();
   f.app.objective.value = '不应创建第二条聊天';
@@ -148,6 +149,24 @@ test('目标服务未就绪时新建目标不会调用创建回调', async t => 
   assert.equal(f.app.ready.value, false);
   assert.equal(creates, 0);
   assert.match(f.app.loadError.value, /尚未就绪/);
+});
+
+test('回到已创建聊天先读目标，已生效的目标直接展示，首轮待确认时保留草稿', async t => {
+  const input = { objective: '原项目目标', tokenBudget: 8000 };
+  const f = fixture(t, async () => ({ goal: null }), { pendingGoal: input, waitingForTurn: true });
+  await settled();
+  assert.equal(f.app.objective.value, input.objective);
+  assert.equal(f.app.tokenBudget.value, '8000');
+  await f.app.save();
+  assert.equal(f.calls.length, 1);
+  const confirmed = goal('paused', input);
+  const recovered = fixture(t, async () => ({ goal: confirmed }), { pendingGoal: input });
+  await settled();
+  assert.equal(recovered.app.formOpen.value, false);
+  assert.equal(recovered.app.shownGoal.value.status, 'paused');
+  assert.equal(recovered.events[0][0], 'changed');
+  assert.equal(recovered.calls.length, 1);
+  assert.equal(recovered.calls[0].method, undefined);
 });
 
 test('无当前目标时从普通草稿预填，输入后父级草稿变化不覆盖编辑', async t => {
@@ -256,7 +275,7 @@ test('暂停和继续发送真实状态更新，结束使用 DELETE 而非标记
 });
 
 test('已完成目标只读，新目标清空表单且不沿用旧预算', async t => {
-  const f = fixture(t, async (_url, options) => ({ goal: options.method ? goal() : null, completedGoal: goal('complete') }));
+  const f = fixture(t, async (_url, options) => ({ goal: options.method ? goal('active', {tokenBudget:null, ...JSON.parse(options.body)}) : null, completedGoal: goal('complete') }));
   await settled();
   assert.equal(f.app.shownGoal.value.status, 'complete');
   assert.equal(f.app.formOpen.value, false);

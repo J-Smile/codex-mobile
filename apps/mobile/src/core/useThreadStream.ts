@@ -1,8 +1,7 @@
 import { onScopeDispose, ref, watch } from 'vue';
-import { ApiError, request, threadUrl } from '../../api.ts';
-import type { StreamSnapshot, StreamUpdate, ThreadItem, Turn } from '../../types';
-import type { QueueSnapshot } from '../composer/useMessageQueue';
-import { desktopEvents } from '../../desktopEvents.ts';
+import { ApiError, request, threadUrl } from '../api.ts';
+import type { QueueSnapshot, StreamSnapshot, StreamUpdate, ThreadItem, Turn } from '../types';
+import { desktopEvents } from '../desktopEvents.ts';
 
 export class StreamBaselineError extends Error {}
 

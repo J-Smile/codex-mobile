@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRenderer, effectScope, h, isReactive, nextTick, ref } from 'vue';
+import { bindRelayDesktop } from '../../apps/mobile/src/transport.ts';
 import { useConversationDisclosure, useConversationHistory, useConversationItemDetail } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 
-function fixture(t) {
+function fixture(t, url = 'https://example.test/?thread=parent&project=work') {
   const originalWindow = globalThis.window;
   const window = new EventTarget();
   let index = 0;
-  const entries = [{ url: 'https://example.test/?thread=parent&project=work', state: { retained: true } }];
+  const entries = [{ url, state: { retained: true } }];
   const move = (position) => {
     if (position < 0 || position >= entries.length) return;
     index = position;
@@ -30,6 +31,7 @@ function fixture(t) {
   const scope = effectScope();
   const navigation = scope.run(() => useConversationHistory({
     capture: () => current,
+    restoreDraft: projectId => activations.push({ draft: projectId }),
     activate: (threadId, projectId, saved) => {
       activations.push({ threadId, projectId, saved });
       current = saved || { threadId, projectId, thread: { id: threadId, title: threadId }, turns: [], historyCursor: null,
@@ -76,6 +78,49 @@ test('多层子对话与浏览器前进后退恢复各自阅读状态', (t) => {
   f.window.history.forward();
   assert.equal(f.current().threadId, 'grandchild');
   assert.equal(f.navigation.canGoBack.value, true);
+});
+
+test('云端列表、聊天、子聊天的前进后退保留当前电脑和原项目', t => {
+  t.after(bindRelayDesktop('account', 'B', async () => {}));
+  const listUrl = 'https://example.test/?desktop=B#project=list-project';
+  const f = fixture(t, listUrl);
+  f.navigation.reset('parent', true);
+  f.window.history.replaceState(f.window.history.state, '', 'https://example.test/?desktop=B#thread=parent&project=work');
+  f.navigation.openChild('child');
+  assert.equal(f.entries.length, 3);
+  assert.equal(f.navigation.back(), true);
+  assert.equal(f.current().threadId, 'parent');
+  assert.equal(f.navigation.canGoBack.value, false);
+  f.window.history.back();
+  assert.equal(f.window.location.href, listUrl);
+  assert.equal(f.current().projectId, 'list-project');
+  assert.equal(f.navigation.back(), false);
+  f.window.history.forward();
+  assert.equal(f.current().threadId, 'parent');
+  assert.equal(f.navigation.back(), true);
+  assert.equal(f.window.location.href, listUrl);
+  f.navigation.reset(undefined, true);
+  f.window.history.replaceState(f.window.history.state, '', 'https://example.test/?desktop=B#project=work&new=1');
+  f.window.history.back();
+  f.window.history.forward();
+  assert.deepEqual(f.activations.at(-1), { draft: 'work' });
+});
+
+test('云端通知直达聊天也能回本机列表，刷新不会重复添加历史', t => {
+  t.after(bindRelayDesktop('account', 'B', async () => {}));
+  const link = 'https://example.test/?desktop=B#thread=notice&project=work';
+  const f = fixture(t, link);
+  assert.equal(f.entries.length, 2);
+  f.scope.stop();
+  const refreshed = effectScope();
+
+  const navigation = refreshed.run(() => useConversationHistory({ capture: () => undefined, activate() {}, restoreDraft() {} }));
+  assert.equal(f.entries.length, 2);
+  assert.equal(navigation.back(), true);
+  assert.equal(f.window.location.href, 'https://example.test/?desktop=B#project=work');
+  f.window.history.forward();
+  assert.equal(f.window.location.href, link);
+  refreshed.stop();
 });
 
 test('列表重新选择根聊天会结束父级栈，同一聊天不重复压栈', (t) => {

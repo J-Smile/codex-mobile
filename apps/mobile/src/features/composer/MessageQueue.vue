@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue';
 import { ArrowDown, ArrowUp, Delete, EditPen, Top, List, Loading } from '@element-plus/icons-vue';
-import type { QueueActions, QueueSnapshot } from './useMessageQueue';
+import type { QueueSnapshot } from '../../types';
+import type { QueueActions } from './useMessageQueue';
 import { splitDraftContext } from './composerContext';
 import CollapseMotion from '../../components/CollapseMotion.vue';
 import NativeSheet from '../../components/NativeSheet.vue';

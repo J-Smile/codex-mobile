@@ -59,7 +59,11 @@ const server = http.createServer(async (request, response) => {
       return json({applied:true,mode:state.mode || 'default',model:'fixture-model',permissions:{mode:state.permission || 'workspace-write',profile:':workspace'}});
     }
     if (url.pathname.endsWith('/goal')) {
-      if (request.method === 'PATCH') state.goal = {threadId:thread.id,objective:'',status:'active',tokenBudget:null,tokensUsed:0,timeUsedSeconds:0,createdAt:1,updatedAt:2,...state.goal,...input};
+      if (request.method === 'PATCH' && state.rejectGoal) {
+        state.rejectGoal = false;
+        return json({message:'目标设置未生效，请核对原聊天。'}, 503);
+      }
+      if (request.method === 'PATCH') state.goal = {objective:'',status:'active',tokenBudget:null,tokensUsed:0,timeUsedSeconds:0,createdAt:1,updatedAt:2,...state.goal,...input,threadId:url.pathname.split('/')[3]};
       if (request.method === 'DELETE') state.goal = null;
       if (request.method !== 'GET') publish();
       return json({goal:state.goal || null,completedGoal:null});
@@ -220,7 +224,19 @@ try {
       await page.getByRole('menuitemradio',{name:'目标',exact:true}).click();
       await page.getByLabel('希望完成什么',{exact:true}).fill('新聊天等待首轮后设置目标');
       await page.getByPlaceholder('不设预算',{exact:true}).fill('7000');
+      const retryGoal = native && viewport.width === 390;
+      state.rejectGoal = retryGoal;
       await page.getByRole('button',{name:'设置目标',exact:true}).click();
+      if (retryGoal) {
+        await page.getByText('目标设置未生效，请核对原聊天。', {exact:true}).waitFor();
+        await page.reload();
+        await page.getByRole('button',{name:'更多操作',exact:true}).click();
+        await page.getByRole('menuitemradio',{name:'目标',exact:true}).click();
+        assert.equal(await page.getByLabel('希望完成什么',{exact:true}).inputValue(), '新聊天等待首轮后设置目标');
+        assert.equal(await page.getByPlaceholder('不设预算',{exact:true}).inputValue(), '7000');
+        assert.equal(state.calls.filter(call=>call.method==='PATCH'&&call.path.endsWith('/goal')).length,1);
+        await page.getByRole('button',{name:'设置目标',exact:true}).click();
+      }
       await page.locator('.goal-panel').waitFor({state:'hidden'});
       assert.equal(state.calls.filter(call=>call.method==='POST'&&call.path==='/api/threads').length,2);
       assert.ok(state.calls.some(call=>call.method==='PATCH'&&call.path==='/api/threads/managed-created-goal/goal'&&call.input.tokenBudget===7000));

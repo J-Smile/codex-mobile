@@ -18,6 +18,7 @@ export interface ConversationFrame {
 interface NavigationEntry {
   key: string;
   parents: string[];
+  fromList: boolean;
 }
 
 const stateKey = 'codexMobileConversation';
@@ -49,6 +50,7 @@ export function useConversationItemDetail(key: () => string) {
 
 export function useConversationHistory(options: {
   capture: () => ConversationFrame | undefined;
+  restoreDraft: (projectId: string) => void;
   activate: (threadId: string, projectId: string, saved?: ConversationFrame) => void | Promise<void>;
 }) {
   // 只保留本页已经打开过的视图引用；实时数据仍由当前聊天的服务快照更新。
@@ -72,11 +74,11 @@ export function useConversationHistory(options: {
     if (!value || typeof value !== 'object') return;
     const state = (value as Record<string, unknown>)[stateKey] as Partial<NavigationEntry> | undefined;
     if (!state || typeof state.key !== 'string' || !Array.isArray(state.parents) || !state.parents.every((key) => typeof key === 'string')) return;
-    return { key: state.key, parents: state.parents };
+    return { key: state.key, parents: state.parents, fromList: state.fromList === true };
   }
 
-  function state() {
-    return { ...window.history.state, [stateKey]: { key: currentKey, parents: [...parents.value] } };
+  function state(fromList = entry(window.history.state)?.fromList || false) {
+    return { ...window.history.state, [stateKey]: { key: currentKey, parents: [...parents.value], fromList } };
   }
 
   function remember() {
@@ -88,14 +90,15 @@ export function useConversationHistory(options: {
     if (recentFrames.size > 5) recentFrames.delete(recentFrames.keys().next().value!);
   }
 
-  function reset(threadId?: string) {
+  function reset(threadId?: string, fromList = false) {
     remember();
-    // 从列表打开的聊天会替换当前页历史；只留仍可通过返回或前进到达的帧。
+    const keepList = !parents.value.length && entry(window.history.state)?.fromList;
     frames.delete(currentKey);
     currentKey = newKey();
     parents.value = [];
     backing = false;
-    window.history.replaceState(state(), '', window.location.href);
+    if (fromList) window.history.pushState(state(true), '', window.location.href);
+    else window.history.replaceState(state(!!keepList), '', window.location.href);
     return threadId ? recentFrames.get(threadId) : undefined;
   }
 
@@ -107,7 +110,7 @@ export function useConversationHistory(options: {
     currentKey = newKey();
     parents.value = [];
     backing = false;
-    window.history.replaceState(state(), '', window.location.href);
+    window.history.replaceState(state(false), '', window.location.href);
   }
 
   function openChild(threadId: string, projectId?: string) {
@@ -120,12 +123,12 @@ export function useConversationHistory(options: {
     const url = new URL(window.location.href);
     const project = projectId ?? current?.projectId ?? '';
     setConversationAddress(url, threadId, project);
-    window.history.pushState(state(), '', url.href);
+    window.history.pushState(state(false), '', url.href);
     void options.activate(threadId, project, recentFrames.get(threadId));
   }
 
   function back() {
-    if (!parents.value.length) return false;
+    if (!parents.value.length && !entry(window.history.state)?.fromList) return false;
     if (backing) return true;
     backing = true;
     window.history.back();
@@ -142,8 +145,9 @@ export function useConversationHistory(options: {
     const url = new URL(window.location.href);
     const params = conversationParams(url);
     const threadId = params.get('thread') || '';
-    const saved = frames.get(currentKey);
+    const saved = threadId ? frames.get(currentKey) : undefined;
     const projectId = params.get('project') || saved?.projectId || '';
+    if (!threadId && params.get('new') === '1') { options.restoreDraft(projectId); return; }
     void options.activate(threadId, projectId, saved?.threadId === threadId ? saved : undefined);
   }
 
@@ -164,6 +168,18 @@ export function useConversationHistory(options: {
 
   const initial = entry(window.history.state);
   if (initial) { currentKey = initial.key; parents.value = initial.parents; }
+  if (relayDesktop() && !initial?.parents.length && !initial?.fromList) {
+    const address = new URL(window.location.href);
+    const params = conversationParams(address);
+    if (params.get('thread') || params.get('new') === '1') {
+      // 云端通知可以直接打开聊天，返回时仍有这台电脑自己的列表。
+      const list = new URL(address);
+      setConversationAddress(list, '', params.get('project') || '');
+      window.history.replaceState(state(false), '', list.href);
+      currentKey = newKey();
+      window.history.pushState(state(true), '', address.href);
+    }
+  }
   window.addEventListener('popstate', onPopState);
   onScopeDispose(() => {
     disposed = true;

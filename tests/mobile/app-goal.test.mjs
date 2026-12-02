@@ -1,9 +1,11 @@
+import { useCreatedThread } from '../../apps/mobile/src/core/useCreatedThread.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { ref, watch, nextTick } from 'vue';
+import { effectScope, ref, nextTick } from 'vue';
 import { composeDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
+import { matchesGoal, useGoalDrafts } from '../../apps/mobile/src/features/goals/goals.ts';
 import { submissionFixture } from '../fixtures/submission.mjs';
 
 const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
@@ -64,27 +66,81 @@ test('即使残留实时连接状态，停止、委派、目标和工具入口�
   assert.equal(f.turns.value[0].status, 'inProgress');
 });
 
-test('新目标只创建一次并等首轮确认，目标成功才清理原草稿', async () => {
+test('新目标只创建一次并等首轮确认，目标成功才清理原草稿', async t => {
   const calls = [];
+  const storage = new Map();
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
+  } });
+  t.after(() => previous ? Object.defineProperty(globalThis, 'sessionStorage', previous) : delete globalThis.sessionStorage);
+  const goalDrafts = useGoalDrafts('test-desktop');
   const state = {capabilities:ref({goals:true}),newChat:ref(true),draftKey:ref('new:project'),draft:ref('原草稿'),drafts:{'new:project':'原草稿'},
     draftParts:ref({contexts:[],text:'原草稿'}),modelSelection:ref({}),modelDrafts:{},creationSource:ref('source'),selectedProjectId:ref('project'),
     selectedId:ref(''),goalOpen:ref(false),firstTurnPending:ref(true),authenticated:ref(true),recoveredCreations:ref([{id:'operation'}])};
-  const bindings = {...state, watch, composeDraftContext, submissionReason:()=>'',
+  const scope = effectScope();
+  t.after(() => scope.stop());
+  const createdThread = scope.run(() => useCreatedThread({ recoveredCreations: state.recoveredCreations, acknowledgeCreation() {} },
+    () => state.selectedId.value, () => state.authenticated.value, () => true));
+  const bindings = {...state, createdThread, matchesGoal, goalDrafts, composeDraftContext, submissionReason:()=>'',
     attachments:{readyImages:()=>[],clear:()=>calls.push('cleared')},
-    submissions:{submit:async args=>{calls.push(args);return {result:{threadId:'created',firstTurnAccepted:false},requestId:'operation'};}},
+    submissions:{createChat:async (_source, _project, input, started)=>{
+      started('operation'); calls.push({kind:'create', input});
+      goalDrafts.bind('new:project', 'operation', 'created');
+      return {id:'operation', receipt:{threadId:'created',firstTurnAccepted:false}};
+    }},
     restoreCreation:()=>{state.selectedId.value='created';state.newChat.value=false;},
-    threadUrl:(id,action)=>`/api/threads/${id}/${action}`,request:async(url,options)=>{calls.push({url,body:JSON.parse(options.body)});return {goal:{status:'active'}};},
-    applyGoal:value=>calls.push(value)};
-  const node = ast.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='createGoal');
-  const code = ts.transpileModule(node.getText(ast),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
+    threadUrl:(id,action)=>`/api/threads/${id}/${action}`,request:async(url,options)=>{const body=JSON.parse(options.body);calls.push({url,body});return {goal:{threadId:'created',...body}};},
+    applyGoal:value=>{calls.push(value);goalDrafts.finish(value.threadId);}};
+  const functions = ['createGoal','captureDraft','clearSubmittedDraft','submitNewChat'];
+  const source = ast.statements.filter(node=>ts.isFunctionDeclaration(node)&&functions.includes(node.name?.text)).map(node=>node.getText(ast)).join('\n');
+  const code = ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
   const create = new Function(...Object.keys(bindings),code+';return createGoal;')(...Object.values(bindings));
-  const saving = create({objective:'目标',tokenBudget:7000});
+  const saving = create({objective:'目标',tokenBudget:7000}, () => {}, new AbortController().signal);
   await nextTick(); await nextTick();
   assert.equal(calls.length,1);
   assert.equal(state.drafts['new:project'],'原草稿');
-  state.firstTurnPending.value=false;
+  assert.deepEqual(useGoalDrafts('test-desktop').entries.created.input, {objective:'目标',tokenBudget:7000});
+  createdThread.observe({thread:{id:'created'},connection:'live',firstTurnPending:false,capabilities:{goals:true}});
   await saving;
   assert.equal(calls.filter(call=>call.kind==='create').length,1);
   assert.deepEqual(calls[1],{url:'/api/threads/created/goal',body:{objective:'目标',tokenBudget:7000,status:'active'}});
   assert.equal(state.drafts['new:project'],'');
+});
+
+test('首轮等待绑定原聊天，重连取新能力，离开和超时释放等待', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const scope = effectScope();
+  t.after(() => scope.stop());
+  const id = ref('chat'), live = ref(true), controller = new AbortController();
+  const core = scope.run(() => useCreatedThread({ recoveredCreations: ref([]), acknowledgeCreation() {} },
+    () => id.value, () => true, () => live.value));
+  const snapshot = (thread, pending, available) => core.observe({
+    thread: { id: thread }, connection: 'live', firstTurnPending: pending, capabilities: { goals: available },
+  });
+  snapshot('chat', true, true);
+  const ready = core.waitUntilReady('chat', 'goals', controller.signal);
+  let finished = false;
+  ready.then(() => { finished = true; });
+  snapshot('other', false, true);
+  live.value = false;
+  core.observe({ thread: { id: 'chat' }, connection: 'history', firstTurnPending: false, capabilities: { goals: true } });
+  live.value = true;
+  await Promise.resolve();
+  assert.equal(finished, false);
+  snapshot('chat', false, false);
+  await Promise.resolve();
+  assert.equal(finished, false);
+  snapshot('chat', false, true);
+  await ready;
+  snapshot('chat', true, false);
+  const timedOut = assert.rejects(core.waitUntilReady('chat', 'goals', controller.signal), /重试/);
+  t.mock.timers.tick(60_000);
+  await timedOut;
+  const left = assert.rejects(core.waitUntilReady('chat', 'goals', controller.signal), { name: 'AbortError' });
+  id.value = 'other';
+  await left;
+  const closed = assert.rejects(core.waitUntilReady('other', 'goals', controller.signal), { name: 'AbortError' });
+  controller.abort();
+  await closed;
 });

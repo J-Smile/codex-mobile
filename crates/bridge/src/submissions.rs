@@ -1,53 +1,79 @@
 use crate::{
     config::MessageModel,
+    delivery::{Delivery, OperationIdentity},
     desktop::Desktop,
     images::{image_ids, Images},
-    operations::{Claim, Operations},
+    operations::{OperationKind, Operations},
     session::Session,
     BridgeError, Result,
 };
+use rusqlite::params;
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc};
-use tokio::sync::{watch, Mutex};
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
-struct PendingSend {
-    hash: String,
-    result: watch::Sender<Option<Result<Value>>>,
+use std::sync::Arc;
+
+fn message_receipt(value: &Value) -> Value {
+    json!({"status":value["status"],"messageId":value["messageId"],"threadId":value["threadId"],"turnId":value["turn"]["id"],"accepted":true})
 }
-struct OperationIdentity {
-    owner: String,
-    key: String,
-    hash: String,
-    target: String,
-    kind: &'static str,
-}
-/// 一次提交的校验、投递与回执持久化；复用服务的关停边界。
+
+pub const MESSAGE: OperationKind = OperationKind {
+    name: "message",
+    exclusive_target: false,
+    editable_before_dispatch: false,
+    receipt: message_receipt,
+};
+pub const CREATE: OperationKind = OperationKind {
+    name: "create",
+    receipt: |value| {
+        json!({"status":value["status"],"threadId":value["threadId"],
+        "firstTurnAccepted":value["firstTurnAccepted"],"firstTurnPending":value["firstTurnPending"],
+        "execution":value["execution"],"accepted":false})
+    },
+    exclusive_target: false,
+    editable_before_dispatch: false,
+};
+pub const CONTINUE: OperationKind = OperationKind {
+    name: "continue",
+    exclusive_target: true,
+    editable_before_dispatch: false,
+    receipt: message_receipt,
+};
+pub const REPLY: OperationKind = OperationKind {
+    name: "reply",
+    editable_before_dispatch: true,
+    receipt: |value| {
+        let mut receipt = message_receipt(value);
+        receipt["resolved"] = value["resolved"].clone();
+        receipt["deliveryStatus"] = value["deliveryStatus"].clone();
+        receipt
+    },
+    exclusive_target: true,
+};
+pub const DELETE: OperationKind = OperationKind {
+    name: "thread-delete",
+    receipt: |value| json!({"status":value["status"],"threadId":value["threadId"],"deleted":value["deleted"],"accepted":true}),
+    exclusive_target: true,
+    editable_before_dispatch: false,
+};
+
+/// 聊天操作校验业务输入，交给同一投递服务执行。
 pub(crate) struct Submissions {
-    pub operations: Operations,
+    delivery: Arc<Delivery>,
     session: Arc<Session>,
     desktop: Arc<Desktop>,
     images: Images,
-    sends: Mutex<HashMap<String, Arc<PendingSend>>>,
-    work: TaskTracker,
-    abort_work: CancellationToken,
 }
 impl Submissions {
     pub fn new(
-        operations: Operations,
+        delivery: Arc<Delivery>,
         session: Arc<Session>,
         desktop: Arc<Desktop>,
         images: Images,
-        work: TaskTracker,
-        abort_work: CancellationToken,
     ) -> Arc<Self> {
         Arc::new(Self {
-            operations,
+            delivery,
             session,
             desktop,
             images,
-            sends: Mutex::new(HashMap::new()),
-            work,
-            abort_work,
         })
     }
     pub async fn create(self: &Arc<Self>, operation_owner: String, input: Value) -> Result<Value> {
@@ -125,13 +151,14 @@ impl Submissions {
         let hash = crate::digest(identity.to_string());
         let this = self.clone();
         let result = self
-            .dedup(
+            .delivery
+            .execute(
                 OperationIdentity {
                     owner: operation_owner,
                     key: request_id.clone(),
                     hash,
                     target,
-                    kind: "create",
+                    kind: CREATE,
                 },
                 async move {
                     let attachments = this
@@ -156,6 +183,44 @@ impl Submissions {
             json!({"created":true,"threadId":result["threadId"],"firstTurnAccepted":result["firstTurnAccepted"]==true}),
         )
     }
+    pub(crate) async fn observe_creation(&self, id: &str, snapshot: &mut Value) {
+        let observed = (snapshot["syncMode"] == "desktop-poll")
+            .then(|| snapshot["firstTurnObserved"].as_str())
+            .flatten();
+        let mut pending = creation_pending(&self.delivery.operations, id, observed);
+        if matches!(pending, Ok(true))
+            && snapshot["connection"] == "live"
+            && snapshot["syncMode"] != "desktop-poll"
+        {
+            pending = match self.desktop.creation_turn(id).await {
+                Ok(turn) => creation_pending(&self.delivery.operations, id, turn.as_str()),
+                Err(error) => Err(error),
+            };
+        }
+        match pending {
+            Ok(pending) => {
+                snapshot["firstTurnPending"] = json!(pending);
+                if pending {
+                    snapshot["capabilities"]["send"] = json!(false);
+                    snapshot["capabilities"]["goals"] = json!(false);
+                }
+            }
+            Err(error) => {
+                snapshot["firstTurnPending"] = json!(true);
+                snapshot["capabilities"]["send"] = json!(false);
+                snapshot["capabilities"]["goals"] = json!(false);
+                snapshot["syncError"] = json!(error.message);
+            }
+        }
+    }
+    pub fn require_first_turn(&self, id: &str) -> Result<()> {
+        if creation_pending(&self.delivery.operations, id, None)? {
+            return Err(
+                BridgeError::unavailable("新聊天首轮尚未确认，请等待桌面同步。").before_send(),
+            );
+        }
+        Ok(())
+    }
     pub async fn send(
         self: &Arc<Self>,
         operation_owner: String,
@@ -164,11 +229,7 @@ impl Submissions {
     ) -> Result<Value> {
         let (images, prompt, request_id, selection, mode) = async {
             self.desktop.authorize(id).await?;
-            if self.operations.creation_pending(id, None)? {
-                return Err(BridgeError::unavailable(
-                    "新聊天首轮尚未确认，请等待桌面同步；不会重复创建。",
-                ));
-            }
+            self.require_first_turn(id)?;
             let images = image_ids(input.get("images"))?;
             let (prompt, request_id) = message_fields(&input, &images)?;
             let selection =
@@ -204,13 +265,14 @@ impl Submissions {
         let thread = id.to_string();
         let queued = mode == "queue";
         let result = self
-            .dedup(
+            .delivery
+            .execute(
                 OperationIdentity {
                     owner: operation_owner,
                     key,
                     hash,
                     target: id.to_string(),
-                    kind: "message",
+                    kind: MESSAGE,
                 },
                 async move {
                     let attachments = this
@@ -233,83 +295,6 @@ impl Submissions {
         let queued = queued || result["status"] == "queued";
         Ok(json!({"accepted":true,"queued":queued,"result":result}))
     }
-    async fn dedup<F>(self: &Arc<Self>, identity: OperationIdentity, operation: F) -> Result<Value>
-    where
-        F: std::future::Future<Output = Result<Value>> + Send + 'static,
-    {
-        let OperationIdentity {
-            owner,
-            key,
-            hash,
-            target,
-            kind,
-        } = identity;
-        let instance = self
-            .session
-            .connect()
-            .await
-            .map_err(BridgeError::before_send)?
-            .runtime_id()
-            .ok_or_else(|| BridgeError::unavailable("没有有效的本机实例。").before_send())?;
-        let cache_key = format!("{owner}:{key}");
-        let pending = {
-            let mut sends = self.sends.lock().await;
-            if let Some(pending) = sends.get(&cache_key) {
-                if pending.hash != hash {
-                    return Err(BridgeError::new(409, "发送编号已用于其他消息。"));
-                }
-                pending.clone()
-            } else {
-                match self
-                    .operations
-                    .claim(&owner, &key, &hash, &instance, &target, kind)?
-                {
-                    Claim::Saved(result) => return result,
-                    Claim::Dispatch => {}
-                }
-                let (result, _) = watch::channel(None);
-                let pending = Arc::new(PendingSend { hash, result });
-                sends.insert(cache_key.clone(), pending.clone());
-                let this = self.clone();
-                let entry = pending.clone();
-                let cancel = self.abort_work.clone();
-                self.work.spawn(async move {
-                    tokio::select! { _ = cancel.cancelled() => {}, _ = async move {
-                    let mut result = operation.await;
-                    if let Err(error) = &mut result {
-                        error.outcome = Some(
-                            if error.before_send {
-                                "not-dispatched"
-                            } else {
-                                "unknown"
-                            }
-                            .into(),
-                        );
-                    }
-                    if this.operations.finish(&owner, &key, &result).is_err() {
-                        let mut error = BridgeError::unavailable(
-                            "操作回执未能保存，请在桌面确认结果。不会重复执行。",
-                        );
-                        error.outcome = Some("unknown".into());
-                        result = Err(error);
-                    }
-                    entry.result.send_replace(Some(result));
-                    this.sends.lock().await.remove(&cache_key);
-                    } => {} }
-                });
-                pending
-            }
-        };
-        let mut receiver = pending.result.subscribe();
-        loop {
-            if let Some(result) = receiver.borrow().clone() {
-                return result;
-            }
-            receiver.changed().await.map_err(|_| {
-                BridgeError::unavailable("等待操作结果的连接已关闭，请查看聊天确认。")
-            })?;
-        }
-    }
     pub async fn reply(
         self: &Arc<Self>,
         owner: String,
@@ -323,17 +308,18 @@ impl Submissions {
         let hash = crate::digest(input.to_string());
         let id = id.to_owned();
         let request = request.to_owned();
-        self.dedup(
-            OperationIdentity {
-                owner,
-                key,
-                hash,
-                target,
-                kind: "reply",
-            },
-            async move { desktop.reply(&id, &request, &input).await },
-        )
-        .await
+        self.delivery
+            .execute(
+                OperationIdentity {
+                    owner,
+                    key,
+                    hash,
+                    target,
+                    kind: REPLY,
+                },
+                async move { desktop.reply(&id, &request, &input).await },
+            )
+            .await
     }
     pub async fn resume(self: &Arc<Self>, owner: String, id: &str, turn: &str) -> Result<Value> {
         let desktop = self.desktop.clone();
@@ -341,17 +327,18 @@ impl Submissions {
         let key = crate::digest(&target);
         let id = id.to_owned();
         let turn = turn.to_owned();
-        self.dedup(
-            OperationIdentity {
-                owner,
-                key: key.clone(),
-                hash: key,
-                target,
-                kind: "continue",
-            },
-            async move { desktop.resume_turn(&id, &turn).await },
-        )
-        .await
+        self.delivery
+            .execute(
+                OperationIdentity {
+                    owner,
+                    key: key.clone(),
+                    hash: key,
+                    target,
+                    kind: CONTINUE,
+                },
+                async move { desktop.resume_turn(&id, &turn).await },
+            )
+            .await
     }
     pub async fn delete_thread(
         self: &Arc<Self>,
@@ -366,17 +353,18 @@ impl Submissions {
         let key = crate::digest(&target);
         let desktop = self.desktop.clone();
         let id = id.to_owned();
-        self.dedup(
-            OperationIdentity {
-                owner,
-                key: key.clone(),
-                hash: key,
-                target,
-                kind: "thread-delete",
-            },
-            async move { desktop.manage_thread(&id, "delete", input).await },
-        )
-        .await
+        self.delivery
+            .execute(
+                OperationIdentity {
+                    owner,
+                    key: key.clone(),
+                    hash: key,
+                    target,
+                    kind: DELETE,
+                },
+                async move { desktop.manage_thread(&id, "delete", input).await },
+            )
+            .await
     }
 }
 fn message_fields(input: &Value, images: &[String]) -> Result<(String, String)> {
@@ -395,4 +383,47 @@ pub(crate) fn valid_request_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+/// 创建回执与官方观察到的首轮分开保存，读到空聊天不触发再次创建。
+pub fn creation_pending(
+    operations: &Operations,
+    thread: &str,
+    observed_turn: Option<&str>,
+) -> Result<bool> {
+    let mut connection = operations.connection.lock().unwrap();
+    let transaction = connection.transaction()?;
+    let rows = {
+        let mut statement = transaction.prepare("SELECT owner,id,receipt FROM operations WHERE kind='create' AND phase='accepted' AND json_extract(receipt,'$.threadId')=? AND json_extract(receipt,'$.firstTurnAccepted')=0")?;
+        let rows = statement.query_map([thread], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let mut pending = false;
+    for (owner, id, receipt) in rows {
+        let mut value: Value = serde_json::from_str(&receipt)?;
+        if value["threadId"] != thread || value["firstTurnAccepted"] == true {
+            continue;
+        }
+        if value["execution"] == "mobile" && value["firstTurnPending"] == false {
+            continue;
+        }
+        if let Some(turn) = observed_turn {
+            value["firstTurnAccepted"] = json!(true);
+            value["firstTurnId"] = json!(turn);
+            transaction.execute(
+                "UPDATE operations SET receipt=?,updated=? WHERE owner=? AND id=?",
+                params![value.to_string(), crate::now_ms(), owner, id],
+            )?;
+        } else {
+            pending = true;
+        }
+    }
+    transaction.commit()?;
+    Ok(pending)
 }

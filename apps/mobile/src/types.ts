@@ -77,4 +77,13 @@ export type StreamUpdate = {
   textAppends: StreamTextAppend[];
 });
 import type { PendingInteraction } from './features/conversation/interactions';
-import type { QueueSnapshot } from './features/composer/useMessageQueue';
+export type MessageMode = 'now' | 'queue';
+export type QueuedMessage = {
+  id: string;
+  prompt: string;
+  status: string;
+  createdAt?: number;
+  pausedReason?: string;
+  attachmentCount?: number;
+};
+export type QueueSnapshot = { revision: string; messages: QueuedMessage[] };

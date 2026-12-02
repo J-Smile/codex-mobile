@@ -88,6 +88,7 @@ const server = http.createServer(async (request, response) => {
         files: url.searchParams.get('query')?.toLowerCase().includes('review') ? [referencedFile] : [],
         pluginMessage: '当前连接未开放插件上下文。', browserMessage: '当前连接未开放浏览器上下文。' });
     }
+    if (scenario.historyReturn && url.pathname === '/api/thread-catalog') return json({ threads: [source], nextCursor: null });
     if (url.pathname === '/api/threads') {
       if (request.method === 'GET') return json({ threads: scenario.references ? [source, referencedChat] : [source], nextCursor: null });
       scenario.createdInputs.push(input);
@@ -196,6 +197,31 @@ async function pageFor(viewport) {
   page.setDefaultTimeout(12_000);
   page.on('pageerror', error => pageErrors.push({ scenario: scenario.name, width: viewport.width, message: error.message }));
   return { context, page };
+}
+
+async function verifyHistoryReturn(page) {
+  await page.goto(origin);
+  await page.getByRole('button', { name: '查看全部聊天' }).click();
+  const query = page.getByRole('searchbox', { name: '搜索全部聊天' });
+  await query.fill('隔离');
+  const row = page.getByRole('button', { name: source.title, exact: true });
+  await row.click();
+  const back = page.getByRole('button', { name: '返回项目与聊天' });
+  await back.waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('thread'), source.id);
+  await page.goBack();
+  await row.waitFor();
+  assert.equal(await query.inputValue(), '隔离');
+  assert.equal(new URL(page.url()).searchParams.has('thread'), false);
+  await page.goForward();
+  await back.click();
+  await row.waitFor();
+  assert.equal(await query.inputValue(), '隔离');
+  await row.click();
+  await page.reload();
+  await back.click();
+  await page.getByRole('button', { name: '查看全部聊天' }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.has('thread'), false);
 }
 
 async function verifyComposerMenu(page) {
@@ -400,6 +426,8 @@ async function verifyCreation(page) {
   await send.click();
   await page.getByRole('alert').filter({ hasText: '连接协议已更新' }).waitFor();
   assert.equal(await input.innerText(), '新建发送隔离验证');
+  // 上传成功时缩略图会从临时 ID 切到正式 ID，待旧节点离场后核对数量。
+  await page.locator('.composer-attachments .attachment-leave-active').waitFor({ state: 'detached' });
   assert.equal(await page.locator('.composer-attachments img').count(), 1);
   scenario.rejectCreation = false;
   await send.click();
@@ -848,6 +876,7 @@ try {
       { name: 'web-upgrade-keeps-unknown-and-readonly-question', ids: ['UPDATE-007', 'UPDATE-009', 'OPS-004', 'INTERACT-005'], webUpgrade: true, local: true, terminal: 'unknown', question: true, readonlyQuestion: true },
       { name: 'context-references-existing-chat', ids: ['CONTROL-009', 'CONTROL-010', 'SEND-003', 'SEND-004', 'SEND-009'], references: true, contextFailure: true },
       { name: 'context-references-new-chat', ids: ['CONTROL-009', 'CONTROL-010', 'SEND-002', 'SEND-004', 'SEND-009'], references: true, referenceCreation: true },
+      { name: 'history-back-to-filtered-list', ids: ['RELAY-008'], historyReturn: true },
       { name: 'composer-menu-over-markdown', ids: ['UI-005'], composerMenu: true },
       { name: 'current-model-in-settings', ids: ['SEND-009', 'UI-006'], currentModel: true },
     ]) {
@@ -855,7 +884,8 @@ try {
       const { context, page } = await pageFor(viewport);
       const result = { scenario: item.name, ids: [...item.ids, 'UI-001'], viewport, status: 'passed' };
       try {
-        if (item.composerMenu) await verifyComposerMenu(page);
+        if (item.historyReturn) await verifyHistoryReturn(page);
+        else if (item.composerMenu) await verifyComposerMenu(page);
         else if (item.currentModel) await verifyCurrentModel(page);
         else if (item.webUpgrade) await verifyWebUpgrade(page);
         else if (item.references) await verifyContextReferences(page);
