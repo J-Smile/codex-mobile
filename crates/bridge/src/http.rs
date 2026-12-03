@@ -1073,6 +1073,7 @@ impl Bridge {
         }
         snapshot["queue"] = json!(view.queue);
         snapshot["queueError"] = json!(view.queue_error);
+        snapshot["syncError"] = json!(view.error);
         self.goals
             .apply_to_thread(id, &mut snapshot["thread"])
             .await;
@@ -1118,6 +1119,8 @@ impl Bridge {
                         _ = sender.closed() => break,
                         _ = rotations.recv() => break,
                         _ = refresh.tick() => {
+                            // 连接恢复后由现有 SSE 重连进入实时订阅，避免永久停在历史模式。
+                            if this.session.capabilities()["readLive"] == true { break; }
                             match this.history.page(&thread, None, 5) {
                                 Ok(page) => {
                                     let mut snapshot = this.enrich(&thread, page, &LiveView::default()).await;
@@ -1158,7 +1161,6 @@ impl Bridge {
                 None => {
                     let mut page = self.thread_page(id, None).await?;
                     page["connection"] = json!("history");
-                    page["syncError"] = json!(view.error);
                     page
                 }
             };
@@ -1234,7 +1236,7 @@ impl Bridge {
                     previous=snapshot;continue;
                 }
                 let snapshot=this.enrich(&thread,view.snapshot.clone().unwrap_or_else(||history.clone()),&view).await;
-                if snapshot["capabilities"]!=previous["capabilities"] || snapshot["firstTurnPending"]!=previous["firstTurnPending"] {
+                if snapshot["capabilities"]!=previous["capabilities"] || snapshot["firstTurnPending"]!=previous["firstTurnPending"] || snapshot["syncError"]!=previous["syncError"] {
                     if sender.send(Ok(event("snapshot",&snapshot))).await.is_err(){break;}
                     previous=snapshot;continue;
                 }

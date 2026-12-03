@@ -103,7 +103,13 @@ async fn connect_authenticated(endpoint: &str, token: Option<&str>) -> Result<Ap
                     .map_err(|_| BridgeError::invalid("共享连接凭据无效。").before_send())?,
             );
         }
-        tokio_tungstenite::client_async(request, stream)
+        // 官方输出已通过本机 broker 鉴权，完整聊天不受通用 WS 默认大小限制。
+        let config = token.map(|_| {
+            tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                .max_frame_size(None)
+                .max_message_size(None)
+        });
+        tokio_tungstenite::client_async_with_config(request, stream, config)
             .await
             .map(|(socket, _)| socket)
             .map_err(|error| {
@@ -924,6 +930,9 @@ async fn run_socket(
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None => break BridgeError::unavailable("App Server 连接已断开，请确认操作结果。"),
                     Some(Ok(_)) => break BridgeError::unavailable("App Server WebSocket 消息格式无效。"),
+                    Some(Err(tokio_tungstenite::tungstenite::Error::Capacity(
+                        tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong { .. },
+                    ))) => break BridgeError::unavailable("聊天同步数据超过当前连接的接收限制。"),
                     Some(Err(error)) => break BridgeError::unavailable(format!("App Server 连接已断开：{error}")),
                 }
             }

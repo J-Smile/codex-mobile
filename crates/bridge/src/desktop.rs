@@ -637,11 +637,12 @@ impl Desktop {
         }
         Ok(())
     }
-    fn follow(self: &Arc<Self>, id: &str) -> Arc<Follow> {
-        let mut follows = self.follows.lock().unwrap();
-        if let Some(follow) = follows.get(id).filter(|follow| {
-            !follow.finished.load(Ordering::Acquire) || follow.updates.receiver_count() > 0
-        }) {
+    fn follow(
+        self: &Arc<Self>,
+        follows: &mut HashMap<String, Arc<Follow>>,
+        id: &str,
+    ) -> Arc<Follow> {
+        if let Some(follow) = follows.get(id) {
             return follow.clone();
         }
         let (updates, _) = watch::channel(LiveView::default());
@@ -653,16 +654,25 @@ impl Desktop {
             refresh: Notify::new(),
         });
         follows.insert(id.to_string(), follow.clone());
-        let this = self.clone();
-        let thread = id.to_string();
-        let task = follow.clone();
-        self.tasks.spawn(async move {
-            this.follow_loop(thread, task).await;
-        });
+        self.start_follow(id, follow.clone());
         follow
     }
+    fn start_follow(self: &Arc<Self>, id: &str, follow: Arc<Follow>) {
+        let this = self.clone();
+        let thread = id.to_string();
+        self.tasks.spawn(async move {
+            this.follow_loop(thread, follow).await;
+        });
+    }
     pub fn subscribe(self: &Arc<Self>, id: &str) -> watch::Receiver<LiveView> {
-        self.follow(id).updates.subscribe()
+        let mut follows = self.follows.lock().unwrap();
+        let follow = self.follow(&mut follows, id);
+        let receiver = follow.updates.subscribe();
+        // 只有新订阅恢复已结束任务；复用广播，让仍在线的其他手机一起恢复。
+        if follow.finished.swap(false, Ordering::AcqRel) {
+            self.start_follow(id, follow);
+        }
+        receiver
     }
     async fn connected_follow(
         self: &Arc<Self>,
@@ -677,7 +687,7 @@ impl Desktop {
         if !expected.is_native() {
             self.require_route(&expected, id).await?;
         }
-        let follow = self.follow(id);
+        let follow = self.follow(&mut self.follows.lock().unwrap(), id);
         let mut changes = follow.updates.subscribe();
         if follow
             .connection
@@ -827,7 +837,10 @@ impl Desktop {
             };
             let attempt =
                 tokio::select! { _=self.cancel.cancelled()=>Ok(()), result=attempt=>result };
-            *follow.connection.write().await = None;
+            if follow.connection.write().await.take().is_some() {
+                failures = 0;
+                delay = Duration::from_millis(250);
+            }
             if self.cancel.is_cancelled() {
                 break;
             }
@@ -853,19 +866,28 @@ impl Desktop {
                 .err()
                 .map(|error| error.message)
                 .unwrap_or_else(|| "正在重新连接聊天。".into());
-            follow.updates.send_modify(|view| {
-                view.owner = None;
-                view.error = Some(error.clone());
-                if let Some(snapshot) = view.snapshot.as_mut() {
-                    snapshot["connection"] = json!("history");
+            {
+                // 终止和新订阅共用目录锁；公布最终错误后旧任务不再改写状态。
+                let _follows = self.follows.lock().unwrap();
+                let finished = terminal || failures >= 3;
+                if finished {
+                    follow.finished.store(true, Ordering::Release);
                 }
-            });
-            if terminal || failures >= 3 {
-                break;
+                follow.updates.send_modify(|view| {
+                    view.owner = None;
+                    view.error = Some(error.clone());
+                    if let Some(snapshot) = view.snapshot.as_mut() {
+                        snapshot["connection"] = json!("history");
+                    }
+                });
+                if finished {
+                    return;
+                }
             }
             tokio::select! {_=self.cancel.cancelled()=>break,_=tokio::time::sleep(delay)=>{}}
             delay = (delay * 2).min(Duration::from_secs(3));
         }
+        let _follows = self.follows.lock().unwrap();
         follow.finished.store(true, Ordering::Release);
     }
     async fn follow_native(

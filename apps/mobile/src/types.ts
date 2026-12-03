@@ -52,6 +52,7 @@ export interface HistoryPage {
 export type StreamSnapshot = Omit<HistoryPage, 'nextCursor'> & {
   firstTurnPending?: boolean;
   syncMode?: 'desktop-poll';
+  syncError?: string | null;
   capabilities?: Record<string, boolean>;
   nextCursor?: string | null;
   changedFileCount?: number;

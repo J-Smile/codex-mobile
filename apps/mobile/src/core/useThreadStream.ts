@@ -116,17 +116,25 @@ export function useThreadStream(options: {
     status.value = 'connecting';
     error.value = '';
     const relevant = () => stream === current && options.threadId() === threadId;
-    const received = (connection: string) => {
+    const received = (connection: string, syncError?: string | null) => {
       if (connection === 'live') cancelSessionCheck();
       lastActivity = Date.now();
       loading.value = false;
-      status.value = connection === 'live' ? 'connected' : 'history';
-      error.value = '';
+      if (connection === 'live' || syncError === null) {
+        status.value = connection === 'live' ? 'connected' : 'history';
+        error.value = '';
+      } else if (syncError !== undefined) {
+        status.value = 'disconnected';
+        error.value = syncError;
+      } else if (status.value !== 'disconnected') {
+        // 旧桌面不传 syncError，历史快照不能抹掉刚收到的断线事实。
+        status.value = 'history';
+      }
     };
     current.addEventListener('snapshot', (event) => {
       if (!relevant()) return;
       const snapshot = JSON.parse((event as MessageEvent).data) as StreamSnapshot;
-      received(snapshot.connection);
+      received(snapshot.connection, snapshot.syncError);
       options.snapshot(snapshot);
     });
     current.addEventListener('update', (event) => {

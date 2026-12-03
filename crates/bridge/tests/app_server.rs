@@ -248,6 +248,152 @@ async fn official_rpc_initializes_and_reuses_a_unix_websocket() {
 }
 
 #[tokio::test]
+#[allow(
+    clippy::result_large_err,
+    reason = "WebSocket 握手回调使用库规定的响应类型"
+)]
+async fn broker_receives_large_rpc_and_fragmented_notification_without_truncation() {
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        coding::{Data, OpCode},
+        Frame,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(async move {
+        let mut socket = tokio_tungstenite::accept_hdr_async(
+            listener.accept().await.unwrap().0,
+            |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
+                assert_eq!(request.headers()["authorization"], "Bearer synthetic-token");
+                Ok(response)
+            },
+        )
+        .await
+        .unwrap();
+        let attach = read_json(&mut socket).await;
+        assert_eq!(attach["method"], "codexMobile/attach");
+        send_json(
+            &mut socket,
+            json!({"id":attach["id"],"result":{"userAgent":"isolated-broker"}}),
+        )
+        .await;
+        let large = read_json(&mut socket).await;
+        let text = "x".repeat(16 * 1024 * 1024 + 1) + "END";
+        send_json(
+            &mut socket,
+            json!({"id":large["id"],"result":{"text":text}}),
+        )
+        .await;
+        let subscribe = read_json(&mut socket).await;
+        let text = "y".repeat(64 * 1024 * 1024 + 1) + "END";
+        let message =
+            json!({"method":"item/agentMessage/delta","params":{"threadId":"large","delta":text}})
+                .to_string();
+        let count = message.len().div_ceil(16 * 1024 * 1024);
+        for (index, chunk) in message.as_bytes().chunks(16 * 1024 * 1024).enumerate() {
+            socket
+                .send(Message::Frame(Frame::message(
+                    chunk.to_vec(),
+                    OpCode::Data(if index == 0 {
+                        Data::Text
+                    } else {
+                        Data::Continue
+                    }),
+                    index + 1 == count,
+                )))
+                .await
+                .unwrap();
+        }
+        send_json(
+            &mut socket,
+            json!({"id":subscribe["id"],"result":{"ok":true}}),
+        )
+        .await;
+        let last = read_json(&mut socket).await;
+        send_json(
+            &mut socket,
+            json!({"id":last["id"],"result":{"afterLarge":true}}),
+        )
+        .await;
+        let _ = socket.next().await;
+    });
+    let connection = AppServerConnection::connect_broker(&endpoint, "synthetic-token")
+        .await
+        .unwrap();
+    let large = connection
+        .rpc("thread/read", json!({"threadId":"large"}))
+        .await
+        .unwrap();
+    let text = large["text"].as_str().unwrap();
+    assert_eq!(text.len(), 16 * 1024 * 1024 + 4);
+    assert!(text.ends_with("END"));
+    assert!(text.as_bytes()[..text.len() - 3]
+        .iter()
+        .all(|byte| *byte == b'x'));
+    drop(large);
+    let mut notifications = connection.subscribe();
+    assert_eq!(
+        connection
+            .rpc("thread/resume", json!({"threadId":"large"}))
+            .await
+            .unwrap()["ok"],
+        true
+    );
+    match next_event(&mut notifications).await {
+        AppServerEvent::Notification { message, .. } => {
+            let text = message["params"]["delta"].as_str().unwrap();
+            assert_eq!(text.len(), 64 * 1024 * 1024 + 4);
+            assert!(text.ends_with("END"));
+            assert!(text.as_bytes()[..text.len() - 3]
+                .iter()
+                .all(|byte| *byte == b'y'));
+        }
+        other => panic!("预期完整大通知，收到 {other:?}"),
+    }
+    assert_eq!(
+        connection
+            .rpc("thread/read", json!({"threadId":"small"}))
+            .await
+            .unwrap()["afterLarge"],
+        true
+    );
+    assert!(connection.is_alive());
+    connection.close();
+    fixture.await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_websocket_keeps_size_limit_and_sent_delivery_remains_uncertain() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(async move {
+        let mut socket = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        initialize(&mut socket).await;
+        let request = read_json(&mut socket).await;
+        assert_eq!(request["method"], "turn/start");
+        let large = json!({"id":request["id"],"result":{"text":"x".repeat(16 * 1024 * 1024 + 1)}});
+        let _ = socket.send(Message::Text(large.to_string().into())).await;
+    });
+    let connection = AppServerConnection::connect(&endpoint).await.unwrap();
+    let error = connection
+        .rpc("turn/start", json!({"threadId":"isolated"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, "聊天同步数据超过当前连接的接收限制。");
+    assert!(!error.before_send, "已发出的操作不能因读取超限变成可重放");
+    assert!(!connection.is_alive());
+    assert!(
+        connection
+            .rpc("thread/read", json!({}))
+            .await
+            .unwrap_err()
+            .before_send
+    );
+    fixture.await.unwrap();
+}
+
+#[tokio::test]
 async fn disconnect_marks_sent_mutations_uncertain_and_never_reconnects_or_replays() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());

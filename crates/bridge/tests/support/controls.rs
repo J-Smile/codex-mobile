@@ -60,6 +60,156 @@ async fn snapshot_matching(
 }
 
 #[tokio::test]
+async fn independent_disconnects_reset_follow_recovery_budget() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let desktop = desktop(&f).await;
+    let id = create(&desktop, &f, &mock).await;
+    let mut updates = desktop.subscribe(&id);
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        updates.wait_for(|view| view.owner.is_some() && view.error.is_none()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for _ in 0..4 {
+        let previous_owner = updates.borrow().owner.clone();
+        mock.disconnect();
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            updates.wait_for(|view| {
+                view.owner.is_some() && view.owner != previous_owner && view.error.is_none()
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    assert_eq!(mock.count("thread/resume").await, 5);
+    assert_eq!(mock.count("turn/start").await, 0);
+    desktop.close().await;
+    desktop.session.close().await;
+}
+
+#[tokio::test]
+async fn terminal_follow_restarts_only_on_subscription_and_updates_existing_phones() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let desktop = desktop(&f).await;
+    let id = create(&desktop, &f, &mock).await;
+    let mut first = desktop.subscribe(&id);
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        first.wait_for(|view| view.owner.is_some() && view.error.is_none()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let previous_owner = first.borrow().owner.clone();
+    mock.reject_confirmed_route.store(true, Ordering::Release);
+    mock.disconnect();
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        first.wait_for(|view| {
+            view.error
+                .as_ref()
+                .is_some_and(|error| error.contains("fixture confirmed route rejected"))
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        first.borrow().snapshot.as_ref().unwrap()["connection"],
+        "history"
+    );
+    mock.reject_confirmed_route.store(false, Ordering::Release);
+    let before = mock.count("thread/resume").await;
+    for _ in 0..3 {
+        assert!(desktop.settings(&id).await.unwrap_err().before_send);
+    }
+    assert_eq!(mock.count("thread/resume").await, before);
+    let mut second = desktop.subscribe(&id);
+    let mut third = desktop.subscribe(&id);
+    for phone in [&mut first, &mut second, &mut third] {
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            phone.wait_for(|view| {
+                view.owner.is_some() && view.owner != previous_owner && view.error.is_none()
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            phone.borrow().snapshot.as_ref().unwrap()["connection"],
+            "live"
+        );
+    }
+    assert_eq!(mock.count("thread/resume").await, before + 1);
+    assert_eq!(mock.count("thread/start").await, 1);
+    assert_eq!(mock.count("turn/start").await, 0);
+    desktop.close().await;
+    desktop.session.close().await;
+}
+
+#[tokio::test]
+async fn consecutive_follow_failures_stop_and_a_new_subscription_recovers_all_phones() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let desktop = desktop(&f).await;
+    let id = create(&desktop, &f, &mock).await;
+    let mut first = desktop.subscribe(&id);
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        first.wait_for(|view| view.owner.is_some() && view.error.is_none()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let runtime = codex_mobile_bridge::runtime::read_runtime(&f.paths.runtime_home)
+        .unwrap()
+        .unwrap();
+    f.unpublish_runtime();
+    mock.disconnect();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut failures = 0;
+        while failures < 3 {
+            first.changed().await.unwrap();
+            if first.borrow_and_update().error.is_some() {
+                failures += 1;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1200), first.changed())
+            .await
+            .is_err(),
+        "连续失败耗尽后不得继续重试"
+    );
+    runtime.publish(&f.paths.runtime_home).unwrap();
+    assert!(desktop.settings(&id).await.unwrap_err().before_send);
+    assert_eq!(mock.count("thread/resume").await, 1);
+    let mut second = desktop.subscribe(&id);
+    for phone in [&mut first, &mut second] {
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            phone.wait_for(|view| view.owner.is_some() && view.error.is_none()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    assert_eq!(mock.count("thread/resume").await, 2);
+    assert_eq!(mock.count("turn/start").await, 0);
+    desktop.close().await;
+    desktop.session.close().await;
+}
+
+#[tokio::test]
 async fn settings_preserve_model_and_verify_official_permission_and_mode_readback() {
     let f = Fixture::new();
     let mock = MockDesktop::start_control_fixture(&f).await;
@@ -717,6 +867,8 @@ async fn shared_reply_returns_confirmation_state_when_official_resolution_does_n
     let mock = MockDesktop::start_control_fixture(&f).await;
     let desktop = desktop(&f).await;
     let id = create(&desktop, &f, &mock).await;
+    // 手机仍停留在聊天中；没有订阅的回读允许正常退订并重新读取官方已结束请求。
+    let _phone = desktop.subscribe(&id);
     let _ = desktop.snapshot(&id).await.unwrap();
     mock.server_request(json!({"id":819,"method":"item/commandExecution/requestApproval",
         "params":{"threadId":id,"turnId":"synthetic-turn","command":"synthetic","reason":"合成请求"}})).await;

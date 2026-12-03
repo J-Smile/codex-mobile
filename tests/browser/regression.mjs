@@ -121,11 +121,20 @@ const server = http.createServer(async (request, response) => {
             '```bash\nprintf "composer menu"\n```',
             ...Array.from({ length: 36 }, (_, index) => '代码块之后的合成正文 ' + (index + 1))].join('\n\n'),
         }],
-      }] : [];
+      }] : scenario.connectionRecovery ? [{ id: 'recovery-turn', status: 'completed', items: [
+        { id: 'recovery-answer', type: 'agentMessage', text: '连接恢复时保留的完整正文。' },
+      ] }] : [];
       const snapshot = { thread, turns, nextCursor: null, connection: scenario.historyOnly ? 'history' : 'live',
         capabilities: { ...currentCapabilities, ...(scenario.failedCreation && thread.id === 'fixture-created' ? { send: false } : {}) },
         syncMode: 'desktop-poll', firstTurnPending: !!(scenario.restoreCreation || scenario.failedCreation) && thread.id === 'fixture-created', interactions };
       response.write('event: snapshot\ndata: ' + JSON.stringify(snapshot) + '\n\n');
+      if (scenario.connectionRecovery) {
+        scenario.recoveryStream = response;
+        scenario.recoverySnapshot = snapshot;
+        scenario.recoveryConnections = (scenario.recoveryConnections || 0) + 1;
+        const heartbeat = setInterval(() => response.write('event: heartbeat\ndata: {}\n\n'), 250);
+        response.on('close', () => clearInterval(heartbeat));
+      }
       if ((scenario.restoreCreation || scenario.failedCreation) && thread.id === 'fixture-created') {
         scenario.createdStream = response;
         scenario.createdSnapshot = snapshot;
@@ -197,6 +206,61 @@ async function pageFor(viewport) {
   page.setDefaultTimeout(12_000);
   page.on('pageerror', error => pageErrors.push({ scenario: scenario.name, width: viewport.width, message: error.message }));
   return { context, page };
+}
+
+async function verifyConnectionRecovery(page) {
+  await page.goto(origin + '/?thread=' + source.id);
+  const input = page.getByRole('textbox', { name: '消息内容' });
+  await input.waitFor();
+  await page.waitForFunction(() => document.querySelector('.navigation-connection')?.textContent.includes('已连接电脑'));
+  const draft = await input.innerText();
+  const pending = await page.evaluate(() => localStorage.getItem('codex-mobile-pending-v2'));
+  const fail = async () => {
+    scenario.recoveryStream.write('event: desktop-error\ndata: {"message":"合成聊天同步失败"}\n\n');
+    scenario.recoveryStream.write('event: snapshot\ndata: ' + JSON.stringify({ ...scenario.recoverySnapshot,
+      connection: 'history', syncError: '合成聊天同步失败', capabilities: { ...capabilities, send: false },
+    }) + '\n\n');
+    await page.getByRole('alert').filter({ hasText: '合成聊天同步失败' }).waitFor();
+    await page.getByText('连接恢复时保留的完整正文。', { exact: true }).waitFor();
+  };
+  const recovered = async expected => {
+    await page.getByRole('alert').filter({ hasText: '合成聊天同步失败' }).waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.querySelector('.navigation-connection')?.textContent.includes('已连接电脑'));
+    assert.equal(scenario.recoveryConnections, expected);
+    assert.equal(await input.innerText(), draft);
+    assert.equal(await page.evaluate(() => localStorage.getItem('codex-mobile-pending-v2')), pending);
+    assert.equal(await page.getByRole('button', { name: '发送消息', exact: true }).isDisabled(), true, 'unknown仍需核对，重连不能解除投递保护');
+  };
+  await fail();
+  const retry = page.getByRole('button', { name: '重新连接', exact: true });
+  const bounds = await retry.boundingBox();
+  assert.ok(bounds && bounds.y >= 0 && bounds.y + bounds.height <= page.viewportSize().height, '真实容器中重连入口完整可见');
+  await page.screenshot({ path: path.join(output, `connection-error-${scenario.width}.png`) });
+  await retry.click();
+  await recovered(2);
+  await fail();
+  await page.getByRole('button', { name: '关闭提示', exact: true }).click();
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('pageshow'));
+    window.dispatchEvent(new Event('focus'));
+    delete document.hidden;
+  });
+  await recovered(3);
+  await fail();
+  await page.getByRole('button', { name: '返回项目与聊天' }).click();
+  await page.getByRole('button', { name: '查看全部聊天' }).click();
+  await page.getByRole('button', { name: source.title, exact: true }).click();
+  await recovered(4);
+  await fail();
+  await page.reload();
+  await input.waitFor();
+  await recovered(5);
+  const writes = calls.filter(call => call.scenario === scenario.name && call.viewport === scenario.width && call.method === 'POST');
+  assert.deepEqual(writes, [], '所有恢复只读，不重发unknown或创建聊天');
 }
 
 async function verifyHistoryReturn(page) {
@@ -877,6 +941,7 @@ try {
       { name: 'context-references-existing-chat', ids: ['CONTROL-009', 'CONTROL-010', 'SEND-003', 'SEND-004', 'SEND-009'], references: true, contextFailure: true },
       { name: 'context-references-new-chat', ids: ['CONTROL-009', 'CONTROL-010', 'SEND-002', 'SEND-004', 'SEND-009'], references: true, referenceCreation: true },
       { name: 'history-back-to-filtered-list', ids: ['RELAY-008'], historyReturn: true },
+      { name: 'connection-recovery-preserves-unknown', ids: ['READ-003', 'READ-006', 'OPS-004'], connectionRecovery: true, historyReturn: true, local: true, terminal: 'unknown' },
       { name: 'composer-menu-over-markdown', ids: ['UI-005'], composerMenu: true },
       { name: 'current-model-in-settings', ids: ['SEND-009', 'UI-006'], currentModel: true },
     ]) {
@@ -884,7 +949,8 @@ try {
       const { context, page } = await pageFor(viewport);
       const result = { scenario: item.name, ids: [...item.ids, 'UI-001'], viewport, status: 'passed' };
       try {
-        if (item.historyReturn) await verifyHistoryReturn(page);
+        if (item.connectionRecovery) await verifyConnectionRecovery(page);
+        else if (item.historyReturn) await verifyHistoryReturn(page);
         else if (item.composerMenu) await verifyComposerMenu(page);
         else if (item.currentModel) await verifyCurrentModel(page);
         else if (item.webUpgrade) await verifyWebUpgrade(page);

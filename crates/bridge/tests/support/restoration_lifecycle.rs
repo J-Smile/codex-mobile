@@ -160,6 +160,152 @@ where
     .unwrap()
 }
 
+#[tokio::test]
+async fn http_history_stream_reconnects_when_desktop_becomes_available() {
+    let fixture = Fixture::new();
+    let metadata =
+        rusqlite::Connection::open(fixture.paths.codex_home.join("state_5.sqlite")).unwrap();
+    metadata
+        .execute("UPDATE threads SET id = ? WHERE id = 'chat'", [CHAT])
+        .unwrap();
+    let history =
+        rusqlite::Connection::open(fixture.paths.codex_home.join("thread_history_1.sqlite"))
+            .unwrap();
+    for table in ["thread_turns", "thread_items"] {
+        history
+            .execute(
+                &format!("UPDATE {table} SET thread_id = ? WHERE thread_id = 'chat'"),
+                [CHAT],
+            )
+            .unwrap();
+    }
+    drop(history);
+    drop(metadata);
+    let (server, peer, connection, client, cookie) = start(&fixture).await;
+    connection.close();
+    assert_eq!(server.app.session.capabilities()["readLive"], false);
+    let endpoint = format!("http://{}/api/threads/{CHAT}/events", server.address);
+    let response = client
+        .get(&endpoint)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    let initial = next_snapshot(&mut stream, &mut buffer).await;
+    assert_eq!(initial["connection"], "history");
+    assert_eq!(initial["syncError"], Value::Null);
+    assert_eq!(initial["turns"].as_array().unwrap().len(), 3);
+    // 离线历史仍保持订阅，只有实时连接恢复后才由 EOF 触发现有重连。
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !buffer.contains("event: heartbeat") {
+            let bytes = stream.next().await.expect("历史订阅提前结束").unwrap();
+            buffer.push_str(std::str::from_utf8(&bytes).unwrap());
+        }
+    })
+    .await
+    .unwrap();
+    let (reconnected, connection) = NativePipe::start(&fixture.paths).await;
+    server.app.session.install_native(connection);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(bytes) = stream.next().await {
+            bytes.unwrap();
+        }
+    })
+    .await
+    .expect("桌面恢复后历史 SSE 应结束并允许客户端重连");
+    let response = client
+        .get(&endpoint)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let mut stream = response.bytes_stream();
+    let snapshot = next_snapshot(&mut stream, &mut String::new()).await;
+    assert_eq!(snapshot["connection"], "live");
+    assert_eq!(snapshot["syncError"], Value::Null);
+    assert_eq!(snapshot["capabilities"]["send"], true);
+    for source in [&peer, &reconnected] {
+        assert!(!source.calls.lock().await.iter().any(|call| matches!(
+            call["params"]["tool"].as_str(),
+            Some("send_message_to_thread" | "create_thread")
+        )));
+    }
+    drop(stream);
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn http_failed_follow_keeps_error_and_existing_phone_recovers_with_new_subscription() {
+    let fixture = Fixture::new();
+    let (server, peer, connection, client, cookie) = start(&fixture).await;
+    let endpoint = format!("http://{}/api/threads/{CHAT}/events", server.address);
+    let response = client
+        .get(&endpoint)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let mut first = response.bytes_stream();
+    let mut first_buffer = String::new();
+    let initial = next_snapshot(&mut first, &mut first_buffer).await;
+    assert_eq!(initial["connection"], "live");
+    assert_eq!(initial["syncError"], Value::Null);
+    peer.wait_calls("read_thread", 2).await;
+    connection
+        .events
+        .send(crate::app_server::AppServerEvent::Disconnected {
+            connection_id: connection.id.clone(),
+            sequence: 100,
+            error: crate::BridgeError::new(403, "合成同步拒绝"),
+        })
+        .unwrap();
+    let failed = next_snapshot(&mut first, &mut first_buffer).await;
+    assert_eq!(failed["connection"], "history");
+    assert_eq!(failed["syncError"], "合成同步拒绝");
+    assert_eq!(failed["turns"], initial["turns"]);
+    assert_eq!(failed["capabilities"]["send"], false);
+    let before = peer.count("read_thread").await;
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(
+        peer.count("read_thread").await,
+        before,
+        "terminal不得被心跳或内部读取重新激活"
+    );
+    let response = client
+        .get(&endpoint)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let mut second = response.bytes_stream();
+    let mut second_buffer = String::new();
+    for (stream, buffer) in [
+        (&mut first, &mut first_buffer),
+        (&mut second, &mut second_buffer),
+    ] {
+        loop {
+            let snapshot = next_snapshot(stream, buffer).await;
+            if snapshot["connection"] != "live" {
+                continue;
+            }
+            assert_eq!(snapshot["syncError"], Value::Null);
+            assert_eq!(snapshot["turns"], initial["turns"]);
+            break;
+        }
+    }
+    assert_eq!(peer.count("send_message_to_thread").await, 0);
+    assert_eq!(peer.count("create_thread").await, 0);
+    drop(first);
+    drop(second);
+    server.stop().await.unwrap();
+}
+
 // INTERACT-008：原生答案接受与官方问题结束分别记录；重复、刷新、重启不重发。
 #[tokio::test]
 async fn historical_answer_without_operation_recovers_after_restart_and_cannot_be_resent() {

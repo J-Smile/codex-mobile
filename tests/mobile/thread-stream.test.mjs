@@ -142,6 +142,85 @@ test('手机短暂切换保留连接，真实会话过期停止重连并返回�
   assert.equal(f.sources.length, 1);
 });
 
+test('失败历史保留断线事实和正文，有心跳也能在前台恢复，关闭提示不影响重连', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1_000 });
+  const f = fixture(t);
+  const first = f.sources[0];
+  const turns = [{ id: 'ongoing', items: [{ id: 'answer', type: 'agentMessage', text: '保留的正文' }] }];
+  first.emit('snapshot', { connection: 'live', turns });
+  first.emit('desktop-error', { message: '聊天同步暂时失败' });
+  first.emit('snapshot', { connection: 'history', syncError: '聊天同步暂时失败', turns });
+  assert.equal(f.stream.status.value, 'disconnected');
+  assert.equal(f.stream.error.value, '聊天同步暂时失败');
+  for (let index = 0; index < 12; index++) {
+    t.mock.timers.tick(15_000);
+    first.emit('heartbeat', {});
+    await settle();
+  }
+  assert.equal(f.sources.length, 1, '错误和心跳不触发无限重试');
+  assert.deepEqual(f.snapshots.at(-1).turns, turns);
+  f.stream.error.value = '';
+  f.document.hidden = true;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  t.mock.timers.tick(10_000);
+  f.document.hidden = false;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  f.window.dispatchEvent(new Event('pageshow'));
+  f.window.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(f.sources.length, 2);
+  assert.ok(first.closed);
+  first.emit('snapshot', { connection: 'history', syncError: '迟到旧错误', turns: [] });
+  assert.equal(f.stream.error.value, '');
+  f.sources[1].emit('snapshot', { connection: 'live', syncError: null, turns });
+  assert.equal(f.stream.status.value, 'connected');
+  assert.equal(f.stream.error.value, '');
+  assert.deepEqual(f.snapshots.at(-1).turns, turns);
+});
+
+test('旧端省略同步错误保留断线状态，显式null恢复普通历史且不反复重连', async t => {
+  const f = fixture(t);
+  const first = f.sources[0];
+  first.emit('desktop-error', { message: '旧桌面同步失败' });
+  first.emit('snapshot', { connection: 'history', turns: [] });
+  assert.equal(f.stream.status.value, 'disconnected');
+  assert.equal(f.stream.error.value, '旧桌面同步失败');
+  f.stream.error.value = '';
+  first.emit('snapshot', { connection: 'history', turns: [] });
+  assert.equal(f.stream.status.value, 'disconnected');
+  first.emit('snapshot', { connection: 'history', syncError: null, turns: [] });
+  assert.equal(f.stream.status.value, 'history');
+  assert.equal(f.stream.error.value, '');
+  for (const event of ['focus', 'pageshow', 'online']) f.window.dispatchEvent(new Event(event));
+  f.stream.resume();
+  await settle();
+  assert.equal(f.sources.length, 1);
+  first.emit('desktop-error', { message: '再次失败' });
+  first.emit('update', { connection: 'live', turns: [] });
+  assert.equal(f.stream.status.value, 'connected');
+  assert.equal(f.stream.error.value, '');
+});
+
+test('失败历史手动重连与切聊天只读恢复，旧流和迟到会话错误不能串入', async t => {
+  const f = fixture(t);
+  const first = f.sources[0];
+  first.emit('snapshot', { connection: 'history', syncError: '同步失败', turns: [] });
+  f.stream.resume();
+  f.stream.resume();
+  assert.equal(f.sources.length, 2);
+  assert.ok(first.closed);
+  f.threadId.value = '';
+  await nextTick();
+  assert.ok(f.sources[1].closed);
+  f.threadId.value = 'second';
+  await nextTick();
+  first.emit('desktop-error', { message: '旧聊天错误' });
+  f.sources[1].emit('snapshot', { connection: 'history', syncError: '旧重试错误', turns: [] });
+  assert.equal(f.stream.error.value, '');
+  f.sources[2].emit('snapshot', { connection: 'live', turns: [] });
+  assert.equal(f.stream.status.value, 'connected');
+});
+
 test('恢复前台会取消仍在等待的旧登录检查，旧请求不能关闭新连接', async (t) => {
   const f = fixture(t);
   let pendingSignal;
@@ -167,7 +246,7 @@ test('实时快照恢复后取消旧会话检查，迟到的 401 不会退出当
   current.fail();
   current.emit('snapshot', { connection: 'history', turns: [] });
   assert.equal(signal.aborted, false);
-  assert.equal(f.stream.status.value, 'history');
+  assert.equal(f.stream.status.value, 'disconnected');
   current.emit('snapshot', { connection: 'live', turns: [{ id: 'latest' }] });
   assert.equal(signal.aborted, true);
   reply(Response.json({ message: '旧会话已过期' }, { status: 401 }));

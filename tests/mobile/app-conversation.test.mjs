@@ -30,6 +30,7 @@ const compiled = ts.transpileModule(selected, { compilerOptions: { target: ts.Sc
 
 function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
   const queueSnapshots = [];
+  const streamResumptions = [];
   const state = {
     creationSource: ref('source'),
     capabilities: ref({ send: true, create: true, resume: true, interrupt: true, images: true, queue: true }), operationsReady: ref(true), unresolvedOperations: ref([]),
@@ -64,6 +65,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
     updateThread: thread => { state.selectedThread.value = thread; },
     saveDrafts: () => true, saveModelDrafts: () => true,
     updateAddress() {}, alignNavigation() {}, resizeComposer() {}, preloadMarkdownPreview: async () => {},
+    resumeStream: () => streamResumptions.push(state.selectedId.value),
     clearConversation: () => { state.selectedId.value = ''; state.turns.value = []; },
   };
   let readContext;
@@ -76,7 +78,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
-  return { ...app, ...state, queueSnapshots, attachments: bindings.attachments };
+  return { ...app, ...state, queueSnapshots, streamResumptions, attachments: bindings.attachments };
 }
 
 function turns(from, through, prefix = 'turn-') {
@@ -84,6 +86,20 @@ function turns(from, through, prefix = 'turn-') {
 }
 const ids = entries => entries.map(entry => entry.id);
 const page = (from, through, nextCursor) => ({ thread: { id: 'parent', title: '父对话' }, turns: turns(from, through), nextCursor });
+
+test('退出列表后重进同一聊天检查恢复，切其他聊天及已返回列表的迟到激活不重复连接', async t => {
+  const app = fixture(t, async () => ({}));
+  app.openProjects();
+  await app.activateConversation('child', 'project');
+  assert.deepEqual(app.streamResumptions, ['child']);
+  await app.activateConversation('other', 'project');
+  assert.deepEqual(app.streamResumptions, ['child'], '切聊天由现有线程watch建立连接');
+  app.openProjects();
+  const stale = app.activateConversation('other', 'project');
+  app.openProjects();
+  await stale;
+  assert.deepEqual(app.streamResumptions, ['child'], '列表页面不接收迟到的激活');
+});
 
 test('委派按本次图片和模型投递，保留后来输入并显示电脑实际入队结果', async t => {
   const calls = [];

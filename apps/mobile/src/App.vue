@@ -689,7 +689,8 @@ async function activateConversation(threadId: string, projectId: string, saved?:
   navigationOpen.value = false;
   updateAddress(threadId);
   await nextTick();
-  if (selectedId.value !== threadId) return;
+  if (selectedId.value !== threadId || view.value !== 'chat') return;
+  if (!switching) resumeStream();
   if (saved && switching) {
     if (scroller.value) scroller.value.scrollTop = saved.stickToBottom ? scroller.value.scrollHeight : saved.scrollTop;
   }
