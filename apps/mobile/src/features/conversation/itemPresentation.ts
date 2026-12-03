@@ -28,6 +28,20 @@ export function chatCreationRequestText(item: ThreadItem): string | undefined {
     (_, entity: 'lt' | 'gt' | 'quot' | 'apos' | 'amp') => ({ lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' })[entity]);
 }
 
+export function questionReplyText(text: string) {
+  const reply = /^\s*<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>\s*$/.exec(text);
+  if (reply) {
+    try {
+      const answers = JSON.parse(reply[1]!);
+      if (Array.isArray(answers) && answers.length && answers.every(answer => typeof answer?.answer === 'string')) {
+        return answers.map(answer => answers.length > 1 && typeof answer.question === 'string'
+          ? answer.question + '\n' + answer.answer : answer.answer).join('\n\n');
+      }
+    } catch { /* 无法识别的回复仍按原文展示。 */ }
+  }
+  return text;
+}
+
 export function itemRunning(item: ThreadItem) {
   return item.status === 'inProgress' || item.status === 'running';
 }

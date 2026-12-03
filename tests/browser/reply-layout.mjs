@@ -49,8 +49,8 @@ const server = http.createServer(async (request, response) => {
     if (url.pathname.endsWith('/history')) return json({ thread, turns: [], nextCursor: null });
     if (url.pathname === `/api/threads/${thread.id}/interactions/${interaction.id}` && request.method === 'POST') {
       current.submissions++;
-      if (current.submissions === 1) return json({ message: '合成回复失败，请保留答案后重试。' }, 503);
-      json({ accepted: true });
+      if (current.submissions === 1) return json({ message: '合成回复失败，请保留答案后重试。', outcome: 'not-dispatched' }, 503);
+      json({ ok: true, resolved: true });
       current.stream.write('event: snapshot\ndata: ' + JSON.stringify({ ...current.snapshot, interactions: [] }) + '\n\n');
       return;
     }

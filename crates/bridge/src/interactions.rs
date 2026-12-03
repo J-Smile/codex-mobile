@@ -187,19 +187,59 @@ pub fn normalize(request: &Value) -> Option<Value> {
     Some(entry)
 }
 
+fn reply_answers(body: &str) -> Option<Vec<Value>> {
+    let body = body
+        .trim()
+        .strip_prefix("<send_user_message_question_reply>")?
+        .strip_suffix("</send_user_message_question_reply>")?;
+    let value: Value = serde_json::from_str(body.trim()).ok()?;
+    let entries = match value {
+        Value::Array(entries) => entries,
+        value => vec![value],
+    };
+    entries
+        .iter()
+        .all(|answer| {
+            answer["questionItemId"].is_string()
+                && answer["question"].is_string()
+                && answer["answer"].is_string()
+        })
+        .then_some(entries)
+}
+
 pub fn async_pending(turns: &[Value]) -> Vec<Value> {
     let mut groups = vec![];
     let mut question_turns = HashMap::new();
     let mut answers = vec![];
+    let mut delivered = vec![];
     for (turn_index, turn) in turns.iter().enumerate() {
-        for item in turn["items"].as_array().into_iter().flatten() {
+        for (item_index, item) in turn["items"].as_array().into_iter().flatten().enumerate() {
             if item["type"] == "agentMessage" {
                 if let Some(questions) = item["questions"].as_array().filter(|a| !a.is_empty()) {
                     let values:Vec<Value>=questions.iter().enumerate().map(|(index,q)|{
-                let id=json!(["request_user_input_async",item["id"],index]).to_string();question_turns.insert(id.clone(),turn_index);
+                let id=json!(["request_user_input_async",item["id"],index]).to_string();question_turns.insert(id.clone(),(turn_index,item_index));
                 json!({"id":id,"header":"","question":q["title"],"secret":false,"options":q["options"].as_array().into_iter().flatten().map(|label|json!({"label":label,"description":""})).collect::<Vec<_>>()})
             }).collect();
                     groups.push(json!({"id":json!(["request_user_input_async",item["id"]]).to_string(),"source":"async-message","turnId":turn["id"],"kind":"questions","title":"Codex 需要你回复","message":"","replySupported":true,"skipSupported":true,"questions":values}));
+                }
+            }
+            // 官方追加输入只证明答案已投递，不作为原问题结束证据。
+            if item["name"] == "send_message_to_thread"
+                && item["contentSource"] != "desktop-summary"
+            {
+                if let Some(entries) =
+                    crate::state::chat_creation_input(item).and_then(|body| reply_answers(&body))
+                {
+                    delivered.extend(
+                        entries
+                            .into_iter()
+                            .filter(|answer| {
+                                answer["answer"]
+                                    .as_str()
+                                    .is_some_and(|text| !text.trim().is_empty())
+                            })
+                            .map(|answer| (answer, (turn_index, item_index))),
+                    );
                 }
             }
             if item["type"] != "userMessage" && item["type"] != "steeringUserMessage" {
@@ -229,25 +269,7 @@ pub fn async_pending(turns: &[Value]) -> Vec<Value> {
                 .next()
                 .unwrap_or("")
                 .trim();
-            let Some(body) = body
-                .strip_prefix("<send_user_message_question_reply>")
-                .and_then(|b| b.strip_suffix("</send_user_message_question_reply>"))
-            else {
-                continue;
-            };
-            let Ok(value) = serde_json::from_str::<Value>(body.trim()) else {
-                continue;
-            };
-            let entries = if let Some(values) = value.as_array() {
-                values.clone()
-            } else {
-                vec![value]
-            };
-            if entries.iter().all(|a| {
-                a["questionItemId"].is_string()
-                    && a["question"].is_string()
-                    && a["answer"].is_string()
-            }) {
+            if let Some(entries) = reply_answers(body) {
                 answers.extend(entries.into_iter().map(|a| {
                     (
                         a["questionItemId"].as_str().unwrap().to_string(),
@@ -259,17 +281,36 @@ pub fn async_pending(turns: &[Value]) -> Vec<Value> {
     }
     let answered: HashSet<String> = answers
         .into_iter()
-        .filter(|(id, turn)| question_turns.get(id).is_some_and(|q| q <= turn))
+        .filter(|(id, turn)| question_turns.get(id).is_some_and(|q| q.0 <= *turn))
         .map(|(id, _)| id)
         .collect();
     groups
         .into_iter()
         .filter_map(|mut group| {
-            group["questions"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|q| !answered.contains(text(&q["id"])));
-            (!group["questions"].as_array().unwrap().is_empty()).then_some(group)
+            let questions = group["questions"].as_array_mut().unwrap();
+            questions.retain(|q| !answered.contains(text(&q["id"])));
+            if questions.is_empty() {
+                return None;
+            }
+            for question in questions.iter_mut() {
+                if delivered.iter().any(|(answer, position)| {
+                    answer["questionItemId"] == question["id"]
+                        && answer["question"] == question["question"]
+                        && question_turns
+                            .get(text(&question["id"]))
+                            .is_some_and(|before| before < position)
+                }) {
+                    question["deliveryStatus"] = json!("accepted");
+                }
+            }
+            if questions
+                .iter()
+                .all(|question| question["deliveryStatus"] == "accepted")
+            {
+                group["deliveryStatus"] = json!("accepted");
+                group["replySupported"] = json!(false);
+            }
+            Some(group)
         })
         .collect()
 }
@@ -364,13 +405,19 @@ pub fn async_reply(turns: &[Value], id: &str, input: &Value) -> Result<String> {
     }
     let interaction = async_pending(turns)
         .into_iter()
-        .find(|i| i["id"] == id)
+        .find(|i| i["id"] == id && i["deliveryStatus"] != "accepted")
         .ok_or_else(|| BridgeError::new(409, "这项请求已在其他设备处理或已结束。"))?;
     if input["skip"] == true {
         return Err(BridgeError::invalid("异步问题请逐题跳过。"));
     }
     let skipped = input.get("skipped").cloned().unwrap_or(json!([]));
-    let known = interaction["questions"].as_array().unwrap();
+    let known: Vec<Value> = interaction["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|question| question["deliveryStatus"] != "accepted")
+        .cloned()
+        .collect();
     if !skipped
         .as_array()
         .is_some_and(|a| a.iter().all(|id| known.iter().any(|q| q["id"] == *id)))
@@ -495,35 +542,52 @@ pub fn interaction_delivery(
     entries: &mut [Value],
 ) -> Result<()> {
     let connection = operations.connection.lock().unwrap();
-    let mut statement = connection.prepare("SELECT phase FROM operations WHERE kind='reply' AND target=? AND (phase IN ('dispatching','unknown','not-dispatched') OR (phase='accepted' AND json_extract(receipt,'$.deliveryStatus')='accepted')) ORDER BY CASE phase WHEN 'accepted' THEN 0 WHEN 'not-dispatched' THEN 2 ELSE 1 END, updated DESC LIMIT 1")?;
+    let mut statement = connection.prepare("SELECT phase,receipt FROM operations WHERE kind='reply' AND target=? AND (phase IN ('dispatching','unknown','not-dispatched') OR (phase='accepted' AND (json_extract(receipt,'$.deliveryStatus')='accepted' OR json_extract(receipt,'$.resolved')=0))) ORDER BY CASE phase WHEN 'accepted' THEN 0 WHEN 'not-dispatched' THEN 2 ELSE 1 END, updated DESC LIMIT 1")?;
     for entry in entries {
-        if entry["source"] != "async-message" {
+        if entry["deliveryStatus"] == "accepted" {
             continue;
         }
         let Some(id) = entry["id"].as_str() else {
             continue;
         };
-        let phase: Option<String> = statement
-            .query_row([format!("reply:{thread}:{id}")], |row| row.get(0))
+        let saved: Option<(String, Option<String>)> = statement
+            .query_row([format!("reply:{thread}:{id}")], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?;
-        if let Some(phase) = phase {
+        if let Some((phase, receipt)) = saved {
+            let receipt: Value = receipt
+                .map(|body| serde_json::from_str(&body))
+                .transpose()?
+                .unwrap_or(Value::Null);
+            // 原生答案消息的接受不能污染同 ID 的审批或表单。
+            if phase == "accepted"
+                && receipt["deliveryStatus"] == "accepted"
+                && entry["source"] != "async-message"
+            {
+                continue;
+            }
             entry["deliveryStatus"] = if phase == "not-dispatched" {
                 Value::Null
+            } else if phase == "accepted" && receipt["deliveryStatus"] != "accepted" {
+                json!("confirming")
             } else {
                 json!(phase)
             };
-            entry["replySupported"] = json!(phase == "not-dispatched");
+            if phase != "not-dispatched" {
+                entry["replySupported"] = json!(false);
+            }
         }
     }
     Ok(())
 }
 pub(crate) fn apply_reply_status(operations: &Operations, id: &str, snapshot: &mut Value) {
-    if snapshot["capabilities"]["native"] == true {
-        if let Some(entries) = snapshot["interactions"].as_array_mut() {
-            if let Err(error) = interaction_delivery(operations, id, entries) {
-                snapshot["capabilities"]["asyncReplies"] = json!(false);
-                snapshot["syncError"] = json!(error.message);
+    if let Some(entries) = snapshot["interactions"].as_array_mut() {
+        if let Err(error) = interaction_delivery(operations, id, entries) {
+            for entry in entries {
+                entry["replySupported"] = json!(false);
             }
+            snapshot["syncError"] = json!(error.message);
         }
     }
 }

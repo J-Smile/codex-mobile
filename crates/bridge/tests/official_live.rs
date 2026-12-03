@@ -295,6 +295,97 @@ fn official_async_questions_resolve_when_the_matching_user_answer_is_persisted()
 }
 
 #[test]
+fn historical_delegation_delivers_each_answer_without_resolving_official_questions() {
+    let question = json!({"id":"question","type":"agentMessage","questions":[
+        {"title":"部署到哪里？","options":["测试"]},{"title":"何时部署？","options":[]}]});
+    let mut turns = vec![json!({"id":"question-turn","items":[question]})];
+    let pending = interactions::async_pending(&turns).remove(0);
+    let request = pending["id"].as_str().unwrap();
+    let first = pending["questions"][0]["id"].as_str().unwrap();
+    let second = pending["questions"][1]["id"].as_str().unwrap();
+    let body = interactions::async_reply(
+        &turns,
+        request,
+        &json!({"answers":{first:["测试"]},"skipped":[second]}),
+    )
+    .unwrap();
+    let delegation = |body: &str| {
+        json!({"id":"answer","type":"functionCallOutput","namespace":"codex_app","name":"send_message_to_thread",
+        "output":format!("<codex_delegation><source_thread_id>origin</source_thread_id><input>{}</input></codex_delegation>",body.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;"))})
+    };
+    turns[0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(delegation(&body));
+    let partial = interactions::async_pending(&turns).remove(0);
+    assert_eq!(partial["questions"].as_array().unwrap().len(), 2);
+    assert_eq!(partial["questions"][0]["deliveryStatus"], "accepted");
+    assert!(partial["questions"][1].get("deliveryStatus").is_none());
+    assert_eq!(partial["replySupported"], true);
+    assert!(partial.get("deliveryStatus").is_none());
+    assert!(interactions::async_reply(
+        &turns,
+        request,
+        &json!({"answers":{first:["再次发送"],second:["稍后"]}})
+    )
+    .is_err());
+    let rest =
+        interactions::async_reply(&turns, request, &json!({"answers":{second:["稍后"]}})).unwrap();
+    assert!(!rest.contains(first));
+    turns.push(json!({"id":"answer-turn","items":[delegation(&rest)]}));
+    let delivered = interactions::async_pending(&turns).remove(0);
+    assert_eq!(delivered["questions"].as_array().unwrap().len(), 2);
+    assert_eq!(delivered["deliveryStatus"], "accepted");
+    assert_eq!(delivered["replySupported"], false);
+    assert!(
+        interactions::async_reply(&turns, request, &json!({"answers":{second:["稍后"]}})).is_err()
+    );
+    turns.push(json!({"id":"persisted-answer","items":[{"type":"userMessage","content":[{"type":"text","text":body},{"type":"text","text":rest}]}]}));
+    // 每条官方 userMessage 对应一次结构化答案；两次独立消息逐题结束。
+    turns.last_mut().unwrap()["items"] = json!([
+        {"type":"userMessage","content":[{"type":"text","text":body}]},
+        {"type":"userMessage","content":[{"type":"text","text":rest}]}]);
+    assert!(interactions::async_pending(&turns).is_empty());
+}
+
+#[test]
+fn historical_delivery_rejects_other_sources_summaries_and_answers_before_the_question() {
+    let question = json!({"id":"question","type":"agentMessage","questions":[{"title":"选择位置","options":[]}]});
+    let turns = vec![json!({"id":"turn","items":[question.clone()]})];
+    let pending = interactions::async_pending(&turns).remove(0);
+    let request = pending["id"].as_str().unwrap();
+    let item = pending["questions"][0]["id"].as_str().unwrap();
+    let body =
+        interactions::async_reply(&turns, request, &json!({"answers":{item:["测试"]}})).unwrap();
+    let saved = json!({"id":"answer","type":"functionCallOutput","namespace":"codex_app","name":"send_message_to_thread",
+        "output":format!("<codex_delegation><source_thread_id>origin</source_thread_id><input>{body}</input></codex_delegation>")});
+    for change in [
+        json!({"name":"create_thread"}),
+        json!({"namespace":"other"}),
+        json!({"type":"agentMessage"}),
+        json!({"contentSource":"desktop-summary"}),
+        json!({"output":body}),
+        json!({"output":"示例引用"}),
+        json!({"output":saved["output"].as_str().unwrap().replace("选择位置","其他题目")}),
+        json!({"output":saved["output"].as_str().unwrap().replace("测试"," ")}),
+        json!({"output":saved["output"].as_str().unwrap().replace("origin","")}),
+    ] {
+        let mut invalid = saved.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let result =
+            interactions::async_pending(&[json!({"id":"turn","items":[question.clone(),invalid]})]);
+        assert!(result[0].get("deliveryStatus").is_none(), "{change}");
+        assert_eq!(result[0]["replySupported"], true);
+    }
+    let before = interactions::async_pending(&[json!({"id":"turn","items":[saved,question]})]);
+    assert!(before[0].get("deliveryStatus").is_none());
+    assert!(interactions::async_pending(&[json!({"id":"other-thread","items":[]})]).is_empty());
+}
+
+#[test]
 fn effective_settings_and_native_status_are_present_in_the_live_snapshot() {
     let mut state = LiveState::default();
     let hydrated = response(vec![user_message()], "inProgress");

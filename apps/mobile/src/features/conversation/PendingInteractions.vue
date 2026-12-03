@@ -3,7 +3,7 @@ import { computed, nextTick, reactive, ref, useId, watch } from 'vue';
 import { ArrowDown, ArrowLeft, ArrowRight, ChatDotRound, Check, Close, EditPen, Loading } from '@element-plus/icons-vue';
 import { request, threadUrl } from '../../api';
 import CollapseMotion from '../../components/CollapseMotion.vue';
-import { InteractionReplyState, questionAnswers, type InteractionDraft, type PendingInteraction } from './interactions';
+import { InteractionReplyState, questionAnswers, replyQuestions, type InteractionDraft, type PendingInteraction } from './interactions';
 
 const props = defineProps<{ threadId: string; interactions: PendingInteraction[]; disabled?: boolean; unavailableReason?: string; desktopSupported?: boolean; compact?: boolean; keyboardOpen?: boolean }>();
 const emit = defineEmits<{ desktop: []; expand: []; state: [value: { expanded: boolean; pending: boolean }] }>();
@@ -18,13 +18,13 @@ const answerInput = ref<HTMLTextAreaElement | HTMLInputElement>();
 const replying = ref(false);
 watch(() => props.keyboardOpen, open => { if (!open) replying.value = false; });
 watch([() => props.threadId, () => props.interactions], ([threadId, entries]) => replies.sync(threadId, entries), { immediate: true });
-const active = computed(() => replies.pending.find(value => !replies.drafts[value.id]?.deliveryStatus) || replies.pending[0]);
+const active = computed(() => replies.active);
 watch([active, () => replies.threadId], ([value]) => {
   if (!value) return;
   entry.value = value;
   draft.value = replies.drafts[value.id];
 }, { immediate: true });
-const questions = computed(() => entry.value?.questions || []);
+const questions = computed(() => entry.value ? replyQuestions(entry.value) : []);
 const question = computed(() => questions.value[Math.min(draft.value?.step || 0, Math.max(0, questions.value.length - 1))]);
 watch([answerInput, () => draft.value?.text[question.value?.id || '']], async ([field]) => {
   await nextTick();
@@ -33,12 +33,12 @@ watch([answerInput, () => draft.value?.text[question.value?.id || '']], async ([
   field.style.height = Math.min(field.scrollHeight, 96) + 'px';
 }, { flush: 'post' });
 const inactive = computed(() => props.disabled || !active.value || !!draft.value?.busy || !!draft.value?.deliveryStatus);
-const deliveryLabel = computed(() => draft.value?.deliveryStatus === 'accepted' ? '答案已发送' : draft.value?.deliveryStatus === 'dispatching' ? '回复正在提交' : '回复结果待确认');
+const deliveryLabel = computed(() => draft.value?.deliveryStatus === 'dispatching' ? '回复正在提交' : '回复结果待确认');
 const currentAnswered = computed(() => !!(entry.value && draft.value && question.value && questionAnswers(entry.value, draft.value)[question.value.id]?.length));
 const lastQuestion = computed(() => (draft.value?.step || 0) >= questions.value.length - 1);
-watch([active, minimized, () => props.disabled, () => draft.value?.deliveryStatus], () => {
+watch([active, minimized, () => props.disabled, () => draft.value?.deliveryStatus, () => draft.value?.busy], () => {
   if (!active.value || minimized.value) replying.value = false;
-  emit('state', { pending: !!active.value, expanded: !!active.value?.replySupported && !props.disabled && !minimized.value && !draft.value?.deliveryStatus });
+  emit('state', { pending: !!active.value, expanded: !!active.value?.replySupported && !props.disabled && !minimized.value && !draft.value?.deliveryStatus && !draft.value?.busy });
 }, { immediate: true });
 defineExpose({ minimize });
 
@@ -95,8 +95,8 @@ async function submit(action = 'accept') {
     if (action === 'skip' && current.skipSupported) payload = { skip: true };
     else {
       const answers = questionAnswers(current, currentDraft);
-      const skipped = (current.questions || []).filter(value => currentDraft.skipped[value.id]).map(value => value.id);
-      const missing = (current.questions || []).findIndex((value) => !currentDraft.skipped[value.id] && !answers[value.id]?.length);
+      const skipped = replyQuestions(current).filter(value => currentDraft.skipped[value.id]).map(value => value.id);
+      const missing = replyQuestions(current).findIndex((value) => !currentDraft.skipped[value.id] && !answers[value.id]?.length);
       if (missing >= 0) {
         void changeQuestion(missing);
         currentDraft.error = '请选择一个选项，或填写回复。';
@@ -118,24 +118,14 @@ async function submit(action = 'accept') {
   if (localSkip) { replies.finish(submission); return; }
   try {
     const result = await request<{ resolved?: boolean; deliveryStatus?: PendingInteraction['deliveryStatus'] }>(threadUrl(submission.threadId, 'interactions/' + encodeURIComponent(current.id)), { method: 'POST', body: JSON.stringify(payload) });
-    if (result?.deliveryStatus === 'accepted' && result.resolved === false) {
-      submission.draft.deliveryStatus = 'accepted';
-      submission.draft.busy = false;
-      submission.draft.minimized = true;
-      return;
-    }
-    if (result?.resolved === false) {
-      submission.draft.error = '回复已投递，正在等待运行时确认；不会重复发送。';
-      return;
-    }
-    replies.finish(submission);
+    replies.receive(submission, result);
   } catch (failure) {
     const error = failure as Error & { outcome?: string };
-    if (error.outcome === 'not-dispatched') submission.draft.deliveryStatus = undefined;
-    else if (error.outcome === 'unknown') { submission.draft.deliveryStatus = 'unknown'; submission.draft.minimized = true; }
-    replies.fail(submission, error.message);
+    replies.fail(submission, error.message, error.outcome);
     await nextTick();
     if (draft.value === submission.draft) responseBody.value?.scrollTo({ top: 0, behavior: 'instant' });
+  } finally {
+    submission.draft.busy = false;
   }
 }
 
@@ -157,13 +147,14 @@ function advance() {
       <div v-else class="interaction-heading">
         <ChatDotRound /><h3 :id="prefix + '-title'">{{ entry.kind === 'questions' ? '问题' : entry.title }}</h3>
         <span v-if="entry.kind === 'questions' && questions.length > 1" class="question-progress" :aria-label="'第 ' + (draft.step + 1) + ' 题，共 ' + questions.length + ' 题'">{{ draft.step + 1 }} / {{ questions.length }}</span>
-        <span v-else-if="replies.pending.length > 1" class="question-progress">{{ replies.pending.length }} 项待处理</span>
+        <span v-else-if="replies.visible.length > 1" class="question-progress">{{ replies.visible.length }} 项待处理</span>
         <button type="button" class="interaction-close" :disabled="draft.busy" :aria-label="entry.kind === 'questions' ? '收起待回复的问题' : '收起待处理请求'" @click="minimize"><Close /></button>
       </div>
       <CollapseMotion class="interaction-body" :open="!minimized" :focus-target="reopen">
         <div v-if="draft.deliveryStatus" class="interaction-scroll" role="status">
           <p class="interaction-message">{{ deliveryLabel }}</p>
-          <p class="muted small">{{ draft.deliveryStatus === 'accepted' ? '答案已送达，问题状态等待同步。你可以继续发送消息。' : '正在核对已提交的回复，不会重复发送。你可以继续发送消息。' }}</p>
+          <p class="muted small">正在核对已提交的回复，不会重复发送。你可以继续发送消息。</p>
+          <p v-if="draft.error" class="error-text" role="alert">{{ draft.error }}</p>
           <p v-for="item in questions" :key="item.id" class="question-prompt">{{ item.question }}</p>
         </div>
         <template v-else-if="!entry.replySupported">

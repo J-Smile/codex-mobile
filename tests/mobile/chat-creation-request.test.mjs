@@ -122,3 +122,19 @@ test('official follow-up input uses the message renderer without duplicate tool 
   assert.deepEqual(previews, [{ id: 'creation-' + seed.id, text: prompt }]);
   assert.deepEqual(requests, []);
 });
+
+test('official delegated answers share readable question formatting with user messages', async () => {
+  for (const answers of [[{ question: '是否继续？', answer: '继续 `<检查>` &lt;原文&gt;\n保留换行' }],
+    [{ question: '部署位置？', answer: '测试' }, { question: '何时？', answer: '稍后' }]]) {
+    const body = '<send_user_message_question_reply>\n' + JSON.stringify(answers) + '\n</send_user_message_question_reply>';
+    const item = { ...seed, name: 'send_message_to_thread', output: '<codex_delegation><source_thread_id>origin</source_thread_id><input>'
+      + body.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;') + '</input></codex_delegation>' };
+    const { html, previews, requests } = await render(item);
+    const expected = answers.map(answer => answers.length > 1 ? answer.question + '\n' + answer.answer : answer.answer).join('\n\n');
+    assert.deepEqual(previews, [{ id: 'creation-' + seed.id, text: expected }]);
+    assert.ok(!html.includes('send_user_message_question_reply'));
+    assert.equal(presentation.conversationBlocks([item]).length, 1);
+    assert.equal(item.type, 'functionCallOutput');
+    assert.deepEqual(requests, []);
+  }
+});

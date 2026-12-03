@@ -55,7 +55,7 @@ test('in-flight submission cannot be duplicated and a failure preserves the answ
   draft.text.choice = '另一个方式';
   const first = state.begin(entry);
   assert.equal(state.begin(entry), undefined);
-  state.fail(first, '暂时无法连接');
+  state.fail(first, '暂时无法连接', 'not-dispatched');
   assert.equal(draft.error, '暂时无法连接');
   assert.deepEqual(questionAnswers(entry, draft).choice, ['另一个方式']);
   assert.equal(state.pending.length, 1);
@@ -117,7 +117,7 @@ const source = readFileSync(new URL('../../apps/mobile/src/features/conversation
 const script = compileScript(parse(source).descriptor, { id: 'pending-interactions-test' }).content;
 const compiled = ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 const settled = async () => { await vue.nextTick(); await setImmediate(); await vue.nextTick(); };
-function fixture(t, entries, responder = async () => ({})) {
+function fixture(t, entries, responder = async () => ({ resolved: true })) {
   const props = vue.reactive({ threadId: 'isolated-chat', interactions: entries });
   const calls = [], events = [], module = { exports: {} };
   new Function('require', 'module', 'exports', 'HTMLTextAreaElement', compiled)(name => {
@@ -154,7 +154,7 @@ test('异步跳过只清当前题并进入下一题，最后提交实际答案�
 
 test('最后一题跳过时发送前面答案，失败保留选择和跳过状态供重试', async t => {
   const entries = [question({ source: 'async-message' }), question({ id: 'next-request' })];
-  const f = fixture(t, entries, async count => { if (count === 1) throw new Error('连接暂时失败'); return {}; });
+  const f = fixture(t, entries, async count => { if (count === 1) throw Object.assign(new Error('连接暂时失败'), { outcome: 'not-dispatched' }); return { resolved: true }; });
   f.app.selectOption(1);
   await f.app.changeQuestion(1);
   f.app.draft.value.text.details = '跳过时应清除这题草稿';
@@ -169,7 +169,7 @@ test('最后一题跳过时发送前面答案，失败保留选择和跳过状�
   assert.equal(f.calls.length, 2);
   assert.deepEqual(JSON.parse(f.calls[1].body), { answers: { choice: ['排队'] }, skipped: ['details'] });
   assert.equal(f.app.active.value.id, 'next-request');
-  assert.ok(f.events.every(([, state]) => state.pending && state.expanded));
+  assert.equal(f.events.at(-1)[1].expanded, true);
 });
 
 test('异步全部跳过不发请求，旧快照不复活卡片并连续展示下一请求，原生仍可跳过全部', async t => {
@@ -211,7 +211,12 @@ test('回复已投递但未确认时保留卡片答案，重复点击不再提�
   f.app.customInput();
   await f.app.submit(); await settled();
   assert.equal(f.app.active.value.id, entry.id);
-  assert.equal(f.app.draft.value.busy, true);
+  assert.equal(f.app.draft.value.busy, false);
+  assert.equal(f.app.draft.value.deliveryStatus, 'confirming');
+  assert.equal(f.events.at(-1)[1].expanded, false);
+  f.app.draft.value.minimized = false; await settled();
+  await f.app.minimize();
+  assert.equal(f.app.draft.value.minimized, true);
   assert.equal(f.app.draft.value.text.answer, '尚待确认的合成答案');
   await f.app.submit(); assert.equal(f.calls.length, 1);
   f.props.interactions = []; await settled();
@@ -237,13 +242,15 @@ test('不可回复或断线卡片不占用普通输入，连接恢复仍保留�
   assert.equal(f.app.draft.value.text.details, '尚未提交');
 });
 
-test('原生答案接受后保留问题并解锁输入，旧快照与重复点击不重发', async t => {
+test('原生答案接受后退出输入区，原问题未结束，旧快照与重复点击不重发', async t => {
   const entry = question({ source: 'async-message', skipSupported: false });
   const f = fixture(t, [entry], async () => ({ resolved: false, deliveryStatus: 'accepted' }));
   f.app.selectOption(1);
   f.app.draft.value.text.details = '继续处理原任务';
   await f.app.submit(); await settled();
-  assert.equal(f.app.active.value.id, entry.id);
+  assert.equal(f.app.active.value, undefined);
+  assert.equal(f.app.replies.pending.length, 1);
+  assert.equal(f.app.replies.settled.size, 0);
   assert.equal(f.app.draft.value.deliveryStatus, 'accepted');
   assert.equal(f.app.draft.value.busy, false);
   assert.equal(f.app.draft.value.minimized, true);
@@ -261,16 +268,18 @@ test('投递状态刷新恢复且不挡住下一请求，回到同聊天也不�
   const f = fixture(t, [sent, question({ id: 'next-request' })]);
   assert.equal(f.app.active.value.id, 'next-request');
   f.props.interactions = [sent]; await settled();
-  assert.equal(f.app.draft.value.minimized, true);
+  assert.equal(f.app.active.value, undefined);
+  assert.equal(f.app.replies.drafts[sent.id].minimized, true);
   assert.equal(f.events.at(-1)[1].expanded, false);
-  f.app.draft.value.minimized = false;
+  f.app.replies.drafts[sent.id].minimized = false;
   f.props.interactions = [structuredClone(sent)]; await settled();
-  assert.equal(f.app.draft.value.minimized, false);
+  assert.equal(f.app.replies.drafts[sent.id].minimized, false);
   assert.equal(f.events.at(-1)[1].expanded, false);
   f.props.threadId = 'other-chat'; f.props.interactions = []; await settled();
   f.props.threadId = 'isolated-chat'; f.props.interactions = [sent]; await settled();
   await f.app.submit(); assert.equal(f.calls.length, 0);
-  assert.equal(f.app.draft.value.deliveryStatus, 'accepted');
+  assert.equal(f.app.replies.drafts[sent.id].deliveryStatus, 'accepted');
+  assert.equal(f.app.active.value, undefined);
 });
 
 test('明确未投递恢复原答案可重试，未知投递收起且不重发', async t => {
@@ -298,4 +307,86 @@ test('迟到的已发送回执不能改变新聊天同ID问题的状态', async 
   assert.equal(f.app.draft.value.deliveryStatus, undefined);
   assert.equal(f.app.draft.value.minimized, false);
   assert.equal(f.events.at(-1)[1].expanded, true);
+});
+
+test('HTTP 在途释放普通输入，下一问题优先，完成后待确认请求可收起', async t => {
+  let complete;
+  const entry = question();
+  const f = fixture(t, [entry], () => new Promise(resolve => { complete = resolve; }));
+  f.app.selectOption(0); f.app.draft.value.text.details = '保留回答';
+  const submission = f.app.submit(); await settled();
+  const draft = f.app.replies.drafts[entry.id];
+  assert.equal(draft.busy, true);
+  assert.equal(f.events.at(-1)[1].expanded, false);
+  f.props.interactions = [entry, question({ id: 'next-request' })]; await settled();
+  assert.equal(f.app.active.value.id, 'next-request');
+  complete({ resolved: false, deliveryStatus: 'confirming' }); await submission; await settled();
+  assert.equal(draft.busy, false);
+  assert.equal(draft.deliveryStatus, 'confirming');
+  f.props.interactions = [entry]; await settled();
+  assert.equal(f.app.active.value.id, entry.id);
+  f.app.draft.value.minimized = false; await f.app.minimize();
+  assert.equal(f.app.draft.value.minimized, true);
+  await f.app.submit(); assert.equal(f.calls.length, 1);
+});
+
+test('桌面只读请求不挡可答问题，处理后仍可查看原只读请求', async t => {
+  const readonly = question({ id: 'readonly', replySupported: false });
+  const f = fixture(t, [readonly, question()]);
+  assert.equal(f.app.active.value.id, 'request-1');
+  f.app.selectOption(0); f.app.draft.value.text.details = '回答';
+  await f.app.submit(); await settled();
+  assert.equal(f.app.active.value.id, 'readonly');
+  assert.equal(f.events.at(-1)[1].expanded, false);
+  await f.app.submit(); assert.equal(f.calls.length, 1);
+});
+
+test('历史部分投递只跳过已发送题，当前题与草稿保留且不提交旧答案', async t => {
+  const entry = question({ source: 'async-message', skipSupported: false });
+  const f = fixture(t, [entry]);
+  f.app.selectOption(0); f.app.draft.value.text.details = '剩余题回答';
+  await f.app.changeQuestion(1);
+  f.props.interactions = [{ ...entry, questions: entry.questions.map((item, index) => index === 0 ? { ...item, deliveryStatus: 'accepted' } : item) }];
+  await settled();
+  assert.equal(f.app.question.value.id, 'details');
+  assert.equal(f.app.draft.value.step, 0);
+  f.props.interactions = [entry]; await settled();
+  assert.equal(f.app.question.value.id, 'details');
+  await f.app.submit();
+  assert.deepEqual(JSON.parse(f.calls[0].body), { answers: { details: ['剩余题回答'] } });
+});
+
+test('SSE accepted 先于迟到回执不降级，HTTP busy 只随请求结束', async t => {
+  for (const late of [{ resolved: false }, null, { outcome: 'unknown' }, { outcome: 'not-dispatched' }]) {
+    let complete, reject;
+    const entry = question();
+    const f = fixture(t, [entry], () => new Promise((resolve, fail) => { complete = resolve; reject = fail; }));
+    f.app.selectOption(0); f.app.draft.value.text.details = '原答案';
+    const submission = f.app.submit(); await settled();
+    const draft = f.app.replies.drafts[entry.id];
+    f.props.interactions = [{ ...entry, deliveryStatus: 'accepted', replySupported: false }]; await settled();
+    assert.equal(f.app.active.value, undefined);
+    assert.equal(draft.busy, true);
+    if (late?.outcome) reject(Object.assign(new Error('迟到失败'), late)); else complete(late);
+    await submission; await settled();
+    assert.equal(draft.busy, false);
+    assert.equal(draft.deliveryStatus, 'accepted');
+    assert.equal(draft.error, '');
+    assert.equal(f.app.replies.settled.size, 0);
+    f.props.interactions = [{ ...entry, deliveryStatus: null }]; await settled();
+    assert.equal(f.app.active.value, undefined);
+    await f.app.submit(); assert.equal(f.calls.length, 1);
+  }
+});
+
+test('缺失确认字段与无 outcome 的传输错误都保留未知状态，禁止重发', async t => {
+  for (const result of [undefined, null, {}, new Error('网络中断')]) {
+    const f = fixture(t, [question()], async () => { if (result instanceof Error) throw result; return result; });
+    f.app.selectOption(0); f.app.draft.value.text.details = '保留草稿';
+    await f.app.submit(); await settled();
+    assert.equal(f.app.draft.value.busy, false);
+    assert.equal(f.app.draft.value.deliveryStatus, 'unknown');
+    assert.equal(f.events.at(-1)[1].expanded, false);
+    await f.app.submit(); assert.equal(f.calls.length, 1);
+  }
 });

@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { computed, ref } from 'vue';
 import ts from 'typescript';
+import { questionReplyText } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/conversation/ItemView.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('ItemView.ts', source, ts.ScriptTarget.Latest, true);
 const declaration = ast.statements.find(node => ts.isVariableStatement(node)
   && node.declarationList.declarations.some(entry => entry.name.getText(ast) === 'userText'));
 const script = ts.transpileModule(declaration.getText(ast), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
-const display = content => new Function('computed', 'item', script + '\nreturn userText.value;')(computed, ref({ content }));
+const display = content => new Function('computed', 'item', 'questionReplyText', script + '\nreturn userText.value;')(computed, ref({ content }), questionReplyText);
 const text = value => ({ type: 'text', text: value });
 const reply = entries => '<send_user_message_question_reply>\n' + JSON.stringify(entries) + '\n</send_user_message_question_reply>\n';
 

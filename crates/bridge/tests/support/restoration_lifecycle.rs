@@ -162,6 +162,109 @@ where
 
 // INTERACT-008：原生答案接受与官方问题结束分别记录；重复、刷新、重启不重发。
 #[tokio::test]
+async fn historical_answer_without_operation_recovers_after_restart_and_cannot_be_resent() {
+    let fixture = Fixture::new();
+    let question = json!({"id":"saved-question","type":"agentMessage","questions":[{"title":"选择合成答案","options":["甲","乙"]}]});
+    let request = json!(["request_user_input_async", "saved-question"]).to_string();
+    let item = json!(["request_user_input_async", "saved-question", 0]).to_string();
+    let answer = format!(
+        "<send_user_message_question_reply>{}</send_user_message_question_reply>",
+        json!([{"questionItemId":item,"question":"选择合成答案","answer":"乙"}])
+    );
+    let delivery = json!({"id":"saved-delivery","type":"functionCallOutput","namespace":"codex_app","name":"send_message_to_thread",
+        "output":format!("<codex_delegation><source_thread_id>origin</source_thread_id><input>{answer}</input></codex_delegation>")});
+    let metadata =
+        rusqlite::Connection::open(fixture.paths.codex_home.join("state_5.sqlite")).unwrap();
+    metadata.execute("INSERT INTO threads (id,title,cwd,history_mode,source) VALUES (?,'合成历史',?,'paginated','vscode')",
+        rusqlite::params![CHAT,fixture.temp.path().to_string_lossy()]).unwrap();
+    let history =
+        rusqlite::Connection::open(fixture.paths.codex_home.join("thread_history_1.sqlite"))
+            .unwrap();
+    history
+        .execute(
+            "INSERT INTO thread_turns VALUES (?,'saved-turn',1,'completed',NULL,100,101)",
+            [CHAT],
+        )
+        .unwrap();
+    for (ordinal, value) in [(1, question), (2, delivery)] {
+        history
+            .execute(
+                "INSERT INTO thread_items VALUES (?,'saved-turn',?,?,?,?,?)",
+                rusqlite::params![
+                    CHAT,
+                    value["id"].as_str().unwrap(),
+                    ordinal,
+                    value.to_string(),
+                    value["type"].as_str().unwrap(),
+                    ordinal
+                ],
+            )
+            .unwrap();
+    }
+    drop(history);
+    drop(metadata);
+    for restarted in [false, true] {
+        let (server, peer, _, client, cookie) = start(&fixture).await;
+        let (status, history) = result(
+            client
+                .get(format!(
+                    "http://{}/api/threads/{CHAT}/history",
+                    server.address
+                ))
+                .header("cookie", &cookie),
+        )
+        .await;
+        assert_eq!(status, 200, "{history}");
+        assert!(history["turns"].as_array().is_some(), "{history}");
+        let response = client
+            .get(format!(
+                "http://{}/api/threads/{CHAT}/events",
+                server.address
+            ))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let mut stream = response.bytes_stream();
+        let snapshot = next_snapshot(&mut stream, &mut String::new()).await;
+        assert_eq!(
+            snapshot["interactions"]
+                .as_array()
+                .expect("实时首帧应包含问题")
+                .len(),
+            1,
+            "{snapshot}"
+        );
+        assert_eq!(snapshot["interactions"][0]["deliveryStatus"], "accepted");
+        assert_eq!(snapshot["interactions"][0]["replySupported"], false);
+        let (_, operations) = result(
+            client
+                .get(format!("http://{}/api/operations", server.address))
+                .header("cookie", &cookie),
+        )
+        .await;
+        assert!(operations["operations"].as_array().unwrap().is_empty());
+        if restarted {
+            let path = format!(
+                "threads/{CHAT}/interactions/{}",
+                percent_encoding::utf8_percent_encode(&request, percent_encoding::NON_ALPHANUMERIC)
+            );
+            let (status, receipt) = result(
+                post(&server, &client, &cookie, &path)
+                    .json(&json!({"answers":{item.as_str():["乙"]}})),
+            )
+            .await;
+            assert_eq!(status, 409);
+            assert_eq!(receipt["outcome"], "not-dispatched");
+        }
+        assert_eq!(peer.count("send_message_to_thread").await, 0);
+        drop(stream);
+        server.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn native_async_answer_delivery_survives_restart_without_resolving_the_question() {
     let fixture = Fixture::new();
     let (server, peer, _, client, cookie) = start(&fixture).await;

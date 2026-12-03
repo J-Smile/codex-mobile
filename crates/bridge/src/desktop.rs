@@ -1244,7 +1244,7 @@ impl Desktop {
         .await;
         match resolved {
             Ok(Ok(result)) => Ok(result),
-            _ => Ok(json!({"ok":true,"resolved":false})),
+            _ => Ok(json!({"ok":true,"resolved":false,"deliveryStatus":"confirming"})),
         }
     }
     async fn queue_rows(connection: &AppServerConnection, id: &str) -> Result<Vec<Value>> {
@@ -1717,7 +1717,6 @@ fn merge_native_snapshot(mut history: Value, payload: Value) -> Value {
     turns.sort_by_key(|turn| turn["startedAt"].as_i64().unwrap_or(0));
     let mut interactions = crate::interactions::async_pending(&turns);
     for entry in &mut interactions {
-        entry["replySupported"] = json!(true);
         entry["skipSupported"] = json!(false);
     }
     history["interactions"] = json!(interactions);
@@ -2118,6 +2117,14 @@ mod native_tests {
             .push(json!({"id":"delegation","type":"functionCallOutput","output":reply}));
         merged = merge_native_snapshot(merged, json!({"turns":[]}));
         assert_eq!(merged["interactions"].as_array().unwrap().len(), 1);
+        merged["turns"][0]["items"].as_array_mut().unwrap().push(json!({
+            "id":"official-delivery","type":"functionCallOutput","namespace":"codex_app","name":"send_message_to_thread",
+            "output":format!("<codex_delegation><source_thread_id>origin</source_thread_id><input>{reply}</input></codex_delegation>")
+        }));
+        merged = merge_native_snapshot(merged, json!({"turns":[]}));
+        assert_eq!(merged["interactions"].as_array().unwrap().len(), 1);
+        assert_eq!(merged["interactions"][0]["deliveryStatus"], "accepted");
+        assert_eq!(merged["interactions"][0]["replySupported"], false);
         merged["turns"][0]["items"].as_array_mut().unwrap().push(
             json!({"id":"answer","type":"userMessage","content":[{"type":"text","text":reply}]}),
         );

@@ -84,8 +84,15 @@ const server = http.createServer(async (request, response) => {
     }
     if (url.pathname.endsWith('/history')) return json(snapshot());
     if (url.pathname.includes('/interactions/')) {
+      if (state.confirmReply) {
+        state.interactions[0].deliveryStatus = 'confirming'; state.interactions[0].replySupported = false;
+        publish(); return json({ resolved: false });
+      }
       if (capabilities.asyncReplies && !capabilities.interactions) {
         state.interactions[0].deliveryStatus = 'accepted'; state.interactions[0].replySupported = false;
+        const answers = state.interactions[0].questions.map(question => ({ questionItemId: question.id, question: question.question, answer: input.answers[question.id][0] }));
+        state.turns = [{ id: 'answer-turn', status: 'completed', items: [{ id: 'answer-item', type: 'functionCallOutput', namespace: 'codex_app', name: 'send_message_to_thread',
+          output: '<codex_delegation><source_thread_id>origin</source_thread_id><input>&lt;send_user_message_question_reply&gt;' + JSON.stringify(answers) + '&lt;/send_user_message_question_reply&gt;</input></codex_delegation>' }] }];
         publish(); return json({ resolved: false, deliveryStatus: 'accepted' });
       }
       state.interactions = []; publish(); return json({ ok: true, resolved: true });
@@ -250,19 +257,23 @@ try {
       await page.getByRole('menuitemradio',{name:'目标',exact:true}).click();
       await page.getByRole('button',{name:'结束目标',exact:true}).click();
       await page.locator('.goal-panel').waitFor({state:'hidden'});
-      // 原生仅开放答案投递；刷新仍保留状态，普通输入和继续任务都可操作。
+      // 已接受答案退出输入区，刷新仍只在聊天记录中展示，原问题并未伪造结束。
       Object.assign(capabilities, { native: true, interactions: false, asyncReplies: true, interrupt: false, queue: false });
       state.turns = [];
       state.interactions = [{ id: 'native-question', source: 'async-message', turnId: 'native-question-turn', kind: 'questions', title: '问题', message: '', replySupported: true, skipSupported: false, questions: [{ id: 'native-answer', question: '原生合成问题', header: '', options: [] }] }]; publish();
       await page.getByRole('textbox', { name: '你的回复', exact: true }).fill('原生合成答案');
       await page.locator('.interaction-submit').click();
-      await page.getByRole('button', { name: '答案已发送', exact: true }).waitFor();
+      await page.locator('.pending-interactions').waitFor({ state: 'hidden' });
+      await page.locator('.chat-creation-request').getByText('原生合成答案', { exact: true }).waitFor();
+      assert.equal(state.interactions.length, 1);
+      assert.equal(state.interactions[0].deliveryStatus, 'accepted');
       await composer.fill('答案送达后的普通草稿');
       await page.reload();
-      await page.getByRole('button', { name: '答案已发送', exact: true }).waitFor();
+      await page.locator('.pending-interactions').waitFor({ state: 'hidden' });
+      await page.locator('.chat-creation-request').getByText('原生合成答案', { exact: true }).waitFor();
       assert.equal(await composer.innerText(), '答案送达后的普通草稿');
-      await page.getByRole('button', { name: '答案已发送', exact: true }).click();
-      await page.getByText('答案已送达，问题状态等待同步。你可以继续发送消息。', { exact: true }).waitFor();
+      assert.equal(await page.getByText('答案已送达，问题状态等待同步。你可以继续发送消息。', { exact: true }).count(), 0);
+      await page.screenshot({ path: path.join(output, `answer-accepted-${native}-${viewport.width}.png`), animations: 'disabled' });
       await composer.fill('');
       state.turns = [{ id: 'native-stopped', status: 'interrupted', items: [] }]; publish();
       await Promise.all([
@@ -272,6 +283,29 @@ try {
       assert.equal(state.calls.filter(call => call.path.includes('/interactions/native-question')).length, 1);
       assert.equal(state.calls.filter(call => call.path.endsWith('/resume')).length, 2);
       result.ids.push('INTERACT-008', 'CONTROL-012');
+      state.confirmReply = true;
+      const waitingQuestion = { id: 'waiting-question', turnId: 'waiting-turn', kind: 'questions', title: '待确认问题', message: '', replySupported: true,
+        questions: [{ id: 'waiting-answer', question: '合成待确认问题', header: '', options: [] }] };
+      state.interactions = [waitingQuestion]; publish();
+      await page.getByRole('textbox', { name: '你的回复', exact: true }).fill('待确认答案');
+      await page.locator('.interaction-submit').click();
+      await page.getByRole('button', { name: '回复结果待确认', exact: true }).waitFor();
+      await composer.fill('等待期间普通草稿');
+      await page.screenshot({ path: path.join(output, `answer-confirming-${native}-${viewport.width}.png`), animations: 'disabled' });
+      await page.getByRole('button', { name: '回复结果待确认', exact: true }).click();
+      await page.getByRole('button', { name: '收起待回复的问题', exact: true }).click();
+      const actionable = { ...waitingQuestion, id: 'next-question', replySupported: true, deliveryStatus: null,
+        questions: [{ id: 'next-answer', question: '后续可回复问题', header: '', options: [] }] };
+      state.interactions = [{ ...waitingQuestion, id: 'desktop-only', replySupported: false, deliveryStatus: null }, ...state.interactions, actionable]; publish();
+      await page.getByRole('textbox', { name: '你的回复', exact: true }).fill('新问题答案');
+      await page.locator('.question-prompt').filter({ hasText: /^后续可回复问题$/ }).waitFor();
+      await page.screenshot({ path: path.join(output, `answer-next-question-${native}-${viewport.width}.png`), animations: 'disabled' });
+      assert.equal(state.calls.filter(call => call.path.includes('/interactions/waiting-question')).length, 1);
+      state.confirmReply = false;
+      state.interactions = []; publish();
+      await page.locator('.pending-interactions').waitFor({ state: 'hidden' });
+      await composer.fill('');
+      result.ids.push('INTERACT-010', 'INTERACT-011', 'INTERACT-012');
       state.turns = []; state.interactions = []; publish();
       const menu = async () => { await page.getByRole('button', {name:'更多操作',exact:true}).click(); };
       await menu();

@@ -712,6 +712,45 @@ async fn shared_async_answer_reaches_the_active_turn_without_waiting_in_queue() 
 }
 
 #[tokio::test]
+async fn shared_reply_returns_confirmation_state_when_official_resolution_does_not_arrive() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let desktop = desktop(&f).await;
+    let id = create(&desktop, &f, &mock).await;
+    let _ = desktop.snapshot(&id).await.unwrap();
+    mock.server_request(json!({"id":819,"method":"item/commandExecution/requestApproval",
+        "params":{"threadId":id,"turnId":"synthetic-turn","command":"synthetic","reason":"合成请求"}})).await;
+    let snapshot = snapshot_matching(&desktop, &id, |value| {
+        !value["interactions"].as_array().unwrap().is_empty()
+    })
+    .await;
+    let request = snapshot["interactions"][0]["id"].as_str().unwrap();
+    // 接收回复但不发布 resolved，复现真实确认等待超时。
+    mock.pending_requests.lock().await.remove("819");
+    let receipt = desktop
+        .reply(&id, request, &json!({"decision":"decline"}))
+        .await
+        .unwrap();
+    assert_eq!(receipt["resolved"], false);
+    assert_eq!(receipt["deliveryStatus"], "confirming");
+    assert_eq!(
+        desktop.snapshot(&id).await.unwrap()["interactions"][0]["id"],
+        request
+    );
+    assert_eq!(
+        mock.calls
+            .lock()
+            .await
+            .iter()
+            .filter(|call| call["id"] == 819 && call.get("method").is_none())
+            .count(),
+        1
+    );
+    desktop.close().await;
+    desktop.session.close().await;
+}
+
+#[tokio::test]
 async fn controls_preserve_request_identity_and_queue_atomically_with_attachments() {
     let f = Fixture::new();
     let mock = MockDesktop::start_control_fixture(&f).await;

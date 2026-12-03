@@ -63,7 +63,7 @@ fn unsent_reply_is_retryable_but_crashed_delivery_remains_unknown_after_closure(
             &Err(BridgeError::unavailable("offline").before_send()),
         )
         .unwrap();
-    let mut entries = vec![json!({"id":"question","source":"async-message"})];
+    let mut entries = vec![json!({"id":"question","source":"async-message","replySupported":true})];
     interaction_delivery(&store, "chat", &mut entries).unwrap();
     assert!(entries[0]["deliveryStatus"].is_null());
     assert_eq!(entries[0]["replySupported"], true);
@@ -79,6 +79,78 @@ fn unsent_reply_is_retryable_but_crashed_delivery_remains_unknown_after_closure(
     assert!(store
         .claim("device-one", "reply", "hash", "native", target, REPLY)
         .is_err());
+}
+
+#[test]
+fn shared_reply_confirmation_survives_restart_and_unsent_does_not_enable_readonly_requests() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Operations::open(directory.path()).unwrap();
+    for (id, receipt) in [
+        (
+            "new",
+            json!({"resolved":false,"deliveryStatus":"confirming"}),
+        ),
+        ("old", json!({"resolved":false})),
+    ] {
+        store
+            .claim(
+                "phone",
+                id,
+                "hash",
+                "runtime",
+                &format!("reply:chat:{id}"),
+                REPLY,
+            )
+            .unwrap();
+        store.finish("phone", id, REPLY, &Ok(receipt)).unwrap();
+    }
+    store
+        .claim(
+            "phone",
+            "unsent",
+            "hash",
+            "runtime",
+            "reply:chat:unsent",
+            REPLY,
+        )
+        .unwrap();
+    store
+        .finish(
+            "phone",
+            "unsent",
+            REPLY,
+            &Err(BridgeError::invalid("invalid").before_send()),
+        )
+        .unwrap();
+    drop(store);
+    let store = Operations::open(directory.path()).unwrap();
+    let mut entries = vec![
+        json!({"id":"new","kind":"approval","replySupported":true}),
+        json!({"id":"old","kind":"form","replySupported":true}),
+        json!({"id":"unsent","kind":"desktop","replySupported":false}),
+        json!({"id":"unsent","source":"async-message","deliveryStatus":"accepted","replySupported":false}),
+    ];
+    interaction_delivery(&store, "chat", &mut entries).unwrap();
+    for entry in &entries[..2] {
+        assert_eq!(entry["deliveryStatus"], "confirming");
+        assert_eq!(entry["replySupported"], false);
+    }
+    assert_eq!(entries[2]["replySupported"], false);
+    assert!(entries[2]["deliveryStatus"].is_null());
+    assert_eq!(entries[3]["deliveryStatus"], "accepted");
+    assert!(store
+        .claim(
+            "second-phone",
+            "new",
+            "hash",
+            "runtime",
+            "reply:chat:new",
+            REPLY
+        )
+        .is_err());
+    let mut other_thread = vec![json!({"id":"new","replySupported":true})];
+    interaction_delivery(&store, "other", &mut other_thread).unwrap();
+    assert!(other_thread[0].get("deliveryStatus").is_none());
 }
 
 #[test]

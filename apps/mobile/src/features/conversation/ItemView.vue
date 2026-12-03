@@ -6,7 +6,7 @@ import { copyText } from './clipboard';
 import { requestItem, threadUrl } from '../../api';
 import { mediaUrl } from '../../relayMedia';
 import { previewFile } from './preview/filePreview';
-import { assistantMessageText, browserActivity, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning } from './itemPresentation';
+import { assistantMessageText, browserActivity, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning, questionReplyText } from './itemPresentation';
 import { isSubagentItem } from './subagentPresentation';
 import SubagentActivity from './SubagentActivity.vue';
 import CollapseMotion from '../../components/CollapseMotion.vue';
@@ -116,17 +116,7 @@ function markdown(text: string) {
 const userText = computed(() => (item.value.content || [])
   .filter((part: any) => part.type === 'text' || part.type === 'inputText')
   .map((part: any) => {
-    const text = part.text || '';
-    const reply = /^\s*<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>\s*$/.exec(text);
-    if (reply) {
-      try {
-        const answers = JSON.parse(reply[1]!);
-        if (Array.isArray(answers) && answers.length && answers.every(answer => typeof answer?.answer === 'string')) {
-          return answers.map(answer => answers.length > 1 && typeof answer.question === 'string'
-            ? answer.question + '\n' + answer.answer : answer.answer).join('\n\n');
-        }
-      } catch { /* Unrecognized reply content remains visible as its original text. */ }
-    }
+    const text = questionReplyText(part.text || '');
     const marker = '## My request:';
     const at = text.indexOf(marker);
     if ((item.value.content || []).some((entry: any) => entry.type === 'localImage')
@@ -204,7 +194,7 @@ async function copy(value: string) {
   <article v-else-if="creationRequest !== undefined" class="user-row">
     <div class="user-bubble chat-creation-request" role="group" :aria-label="item.name === 'create_thread' ? '创建聊天请求' : '用户追加消息'">
       <div class="creation-request-label">{{ item.name === 'create_thread' ? '创建聊天请求' : '用户追加消息' }}</div>
-      <MdPreview :id="'creation-' + item.id" :model-value="markdown(creationRequest)" :theme="theme" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
+      <MdPreview :id="'creation-' + item.id" :model-value="markdown(questionReplyText(creationRequest))" :theme="theme" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
     </div>
   </article>
   <article v-else-if="item.type === 'agentMessage'" :class="['agent-row', { 'agent-progress': item.phase === 'commentary' }]">
