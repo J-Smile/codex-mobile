@@ -29,6 +29,34 @@ pub(crate) fn package(pid: u32) -> Option<String> {
     }
 }
 
+fn command_line(command: &std::process::Command) -> Vec<u16> {
+    // 注册别名仅用于创建进程；argv[0] 保留官方程序名，避免切换 Electron 用户资料目录。
+    let mut line = vec![b'"' as u16];
+    line.extend(command.get_program().encode_wide());
+    line.push(b'"' as u16);
+    for argument in command.get_args() {
+        line.extend([b' ' as u16, b'"' as u16]);
+        let mut slashes = 0;
+        for character in argument.encode_wide() {
+            if character == b'\\' as u16 {
+                slashes += 1;
+                continue;
+            }
+            if character == b'"' as u16 {
+                line.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2 + 1));
+            } else {
+                line.extend(std::iter::repeat_n(b'\\' as u16, slashes));
+            }
+            line.push(character);
+            slashes = 0;
+        }
+        line.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2));
+        line.push(b'"' as u16);
+    }
+    line.push(0);
+    line
+}
+
 pub(crate) fn launch(command: &std::process::Command, alias: &Path) -> Result<()> {
     let mut environment: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
     for (key, value) in command.get_envs() {
@@ -47,7 +75,7 @@ pub(crate) fn launch(command: &std::process::Command, alias: &Path) -> Result<()
     block.push(0);
     let wide = |value: &OsStr| value.encode_wide().chain(Some(0)).collect::<Vec<_>>();
     let executable = wide(alias.as_os_str());
-    let mut arguments = wide(OsStr::new(&format!("\"{}\"", alias.display())));
+    let mut arguments = command_line(command);
     let cwd = command.get_current_dir().map(|path| wide(path.as_os_str()));
     unsafe {
         let mut size = 0;
@@ -96,5 +124,56 @@ pub(crate) fn launch(command: &std::process::Command, alias: &Path) -> Result<()
         })();
         DeleteProcThreadAttributeList(attributes);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn CommandLineToArgvW(command: *const u16, count: *mut i32) -> *mut *mut u16;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+
+    #[test]
+    fn official_program_and_explicit_arguments_survive_windows_command_line() {
+        let program = r"C:\Program Files\WindowsApps\OpenAI.Codex\app\ChatGPT.exe";
+        let args = [
+            "--user-data-dir",
+            "C:\\隔离 验收\\资料\\",
+            "",
+            "value with \"quotes\"",
+            "before\\\"after",
+            "tail\\\\",
+            "a\tb",
+        ];
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        let line = command_line(&command);
+        let mut count = 0;
+        unsafe {
+            let parsed = CommandLineToArgvW(line.as_ptr(), &mut count);
+            assert!(!parsed.is_null());
+            let actual: Vec<String> = std::slice::from_raw_parts(parsed, count as usize)
+                .iter()
+                .map(|value| {
+                    let mut length = 0;
+                    while *value.add(length) != 0 {
+                        length += 1;
+                    }
+                    String::from_utf16(std::slice::from_raw_parts(*value, length)).unwrap()
+                })
+                .collect();
+            LocalFree(parsed.cast());
+            assert_eq!(
+                actual,
+                std::iter::once(program).chain(args).collect::<Vec<_>>()
+            );
+        }
     }
 }

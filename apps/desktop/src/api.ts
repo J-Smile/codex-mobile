@@ -3,7 +3,7 @@ export interface UpdateSettings { version: string; mode: 'source' | 'paused' | '
 export interface Status {
   version: string;
   service: { running: boolean; error: string | null };
-  sync: { state: 'history-only' | 'stopped' | 'waiting' | 'connecting' | 'connected' | 'error'; message: string; restartRequired?: boolean };
+  sync: { state: 'history-only' | 'stopped' | 'waiting' | 'connecting' | 'partial' | 'connected' | 'error'; message: string; restartRequired?: boolean };
   runtime: { ready: boolean; message: string };
   relay: {
     state: 'disabled' | 'stopped' | 'unlinked' | 'connecting' | 'online' | 'offline';

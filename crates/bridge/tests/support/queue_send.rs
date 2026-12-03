@@ -237,7 +237,7 @@ async fn rejected_queue_cleanup_retry_does_not_steer_the_message_twice() {
         .unwrap_err();
     assert!(error.message.contains("消息已发送"));
     assert!(error.message.contains("fixture queue delete rejected"));
-    assert!(!error.rpc_error.is_some());
+    assert!(error.rpc_error.is_none());
     assert_eq!(client.queue(THREAD).await.unwrap(), before);
     assert_eq!(mock.queues.lock().await[THREAD], original);
 
@@ -341,7 +341,7 @@ async fn uncertain_steer_waits_for_official_receipt_and_never_blindly_resends() 
         .await
         .unwrap_err();
     assert!(!error.before_send);
-    assert!(!error.rpc_error.is_some());
+    assert!(error.rpc_error.is_none());
 
     // 模拟官方通知到达前，重连读取暂时尚未包含已接受消息。
     let accepted = {

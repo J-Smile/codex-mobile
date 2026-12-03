@@ -110,15 +110,16 @@ function render() {
   if (!state) return;
   const running = state.service.running;
   const synced = state.sync.state === 'connected';
+  const partial = state.sync.state === 'partial';
   const launching = state.sync.state === 'connecting';
   const restartRequired = state.sync.restartRequired === true;
   const syncError = !restartRequired && state.sync.state === 'error' ? state.sync.message : '';
-  const syncLabel = restartRequired ? '等待 Codex 重开' : launching ? '正在连接…' : synced ? '已连接' : '等待 Codex 连接';
+  const syncLabel = restartRequired ? '等待 Codex 重开' : launching ? '正在连接…' : synced ? '已连接' : partial ? '图片和队列待接入' : '等待 Codex 连接';
   statusText('service-state', running ? '正在运行' : state.service.error ? '启动失败' : '已停止');
   element('service-issue').hidden = running;
   element('sync-issue').hidden = !running || synced;
   element('background-hint').hidden = !running;
-  statusText('sync-state', state.sync.state === 'history-only' ? state.sync.message : syncError ? '未连接' : syncLabel);
+  statusText('sync-state', state.sync.state === 'history-only' || partial ? state.sync.message : syncError ? '未连接' : syncLabel);
   button('retry-sync').textContent = restartRequired ? '查看提醒' : '重新连接';
   element('sync-error').hidden = !syncError;
   statusText('sync-error', syncError);

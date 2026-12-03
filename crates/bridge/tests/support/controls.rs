@@ -157,6 +157,60 @@ async fn official_instance_authorizes_registered_routes_and_reconnects_without_r
 }
 
 #[tokio::test]
+async fn native_tools_with_shared_control_confirm_cold_thread_before_sending_images() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let id = crate::native_test_support::CHAT;
+    let mut state = support::official_thread(id, false);
+    state["thread"]["turns"] = json!([]);
+    mock.set_thread(id, state).await;
+    mock.unconfirmed_routes.lock().await.insert(id.into());
+    let session = Session::new(f.paths.clone());
+    session.enable_shared_fixture();
+    let connection = session.connect().await.unwrap();
+    let (peer, native) = crate::native_test_support::NativePipe::start(&f.paths).await;
+    connection.bind_official(native.clone()).unwrap();
+    assert!(!connection.has_mcp_tools());
+    let desktop = Desktop::with_session(
+        f.paths.clone(),
+        Arc::new(History::new(f.paths.codex_home.clone())),
+        session.clone(),
+    );
+    let input = [json!({"localPath":f.paths.data_home.join("synthetic.png")})];
+    desktop
+        .send_message(
+            id,
+            "识别附件",
+            "cold-image-message",
+            &input,
+            &MessageModel::default(),
+        )
+        .await
+        .unwrap();
+    assert!(connection.has_mcp_tools());
+    assert!(Arc::ptr_eq(&connection.native_tools().unwrap(), &native));
+    desktop.scoped_projects(id).await.unwrap();
+    assert_eq!(peer.count("list_projects").await, 1);
+    assert!(!mock.unconfirmed_routes.lock().await.contains(id));
+    assert_eq!(peer.count("send_message_to_thread").await, 0);
+    let calls = mock.calls.lock().await;
+    let starts: Vec<_> = calls
+        .iter()
+        .filter(|call| call["method"] == "turn/start")
+        .collect();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["params"]["threadId"], id);
+    assert_eq!(
+        starts[0]["params"]["input"][1],
+        json!({"type":"localImage","path":input[0]["localPath"]})
+    );
+    assert!(!calls.iter().any(|call| call["method"] == "thread/start"));
+    drop(calls);
+    desktop.close().await;
+    session.close().await;
+}
+
+#[tokio::test]
 async fn shared_mcp_uses_the_same_tools_and_manages_archived_threads_without_loading_them() {
     let f = Fixture::new();
     let mock = MockDesktop::start_control_fixture(&f).await;
@@ -252,7 +306,7 @@ async fn shared_mcp_uses_the_same_tools_and_manages_archived_threads_without_loa
 }
 
 #[tokio::test]
-async fn combined_official_connection_keeps_messages_on_app_tools_and_approvals_on_rpc() {
+async fn combined_official_connection_keeps_messages_on_local_turns_and_approvals_on_rpc() {
     let f = Fixture::new();
     let mock = MockDesktop::start_control_fixture(&f).await;
     let desktop = desktop(&f).await;
@@ -272,8 +326,8 @@ async fn combined_official_connection_keeps_messages_on_app_tools_and_approvals_
         )
         .await
         .unwrap();
-    assert_eq!(peer.count("send_message_to_thread").await, 1);
-    assert_eq!(mock.count("turn/start").await, before);
+    assert_eq!(peer.count("send_message_to_thread").await, 0);
+    assert_eq!(mock.count("turn/start").await, before + 1);
     let watch = desktop.subscribe(&id);
     desktop.snapshot(&id).await.unwrap();
     mock.server_request(json!({"id":91,"method":"item/commandExecution/requestApproval","params":{"threadId":id,"turnId":"approval-turn","command":"echo fixed","reason":"合成审批表单"}})).await;
@@ -287,10 +341,372 @@ async fn combined_official_connection_keeps_messages_on_app_tools_and_approvals_
         .await
         .unwrap();
     assert_eq!(reply["resolved"], true);
-    assert_eq!(peer.count("send_message_to_thread").await, 1);
+    assert_eq!(peer.count("send_message_to_thread").await, 0);
     official.close();
     assert!(!control.is_alive());
     drop(watch);
+    desktop.close().await;
+    desktop.session.close().await;
+}
+
+#[tokio::test]
+async fn cold_route_read_failures_remain_retryable_without_dispatching_images() {
+    for fail_catalog in [true, false] {
+        let f = Fixture::new();
+        let mock = MockDesktop::start_control_fixture(&f).await;
+        let id = crate::native_test_support::CHAT;
+        mock.set_thread(id, support::official_thread(id, false))
+            .await;
+        mock.unconfirmed_routes.lock().await.insert(id.into());
+        mock.missing_desktop_tools
+            .store(fail_catalog, Ordering::Release);
+        mock.reject_confirmed_route
+            .store(!fail_catalog, Ordering::Release);
+        let desktop = desktop(&f).await;
+        let (peer, native) = crate::native_test_support::NativePipe::start(&f.paths).await;
+        desktop
+            .session
+            .connect()
+            .await
+            .unwrap()
+            .bind_official(native)
+            .unwrap();
+        let work = tokio_util::task::TaskTracker::new();
+        let delivery = crate::delivery::Delivery::new(
+            crate::operations::Operations::open(&f.paths.data_home).unwrap(),
+            desktop.session.clone(),
+            work.clone(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        for attempt in 0..2 {
+            let client = desktop.clone();
+            let image = json!({"localPath":f.paths.data_home.join("synthetic.png")});
+            let result = delivery
+                .execute(
+                    crate::delivery::OperationIdentity {
+                        owner: "phone".into(),
+                        key: "retry-cold-image".into(),
+                        hash: "same-content".into(),
+                        target: id.into(),
+                        kind: crate::submissions::MESSAGE,
+                    },
+                    async move {
+                        client
+                            .send_message(
+                                id,
+                                "读取附件",
+                                "retry-cold-image",
+                                &[image],
+                                &MessageModel::default(),
+                            )
+                            .await
+                    },
+                )
+                .await;
+            if attempt == 0 {
+                let error = result.unwrap_err();
+                assert_eq!(error.outcome.as_deref(), Some("not-dispatched"));
+                assert_eq!(
+                    delivery
+                        .operations
+                        .lookup("phone", &["retry-cold-image".into()])
+                        .unwrap()[0]["phase"],
+                    "not-dispatched"
+                );
+                assert_eq!(mock.count("turn/start").await, 0);
+                assert_eq!(mock.count("turn/steer").await, 0);
+                assert_eq!(mock.count("thread/queue/add").await, 0);
+                mock.missing_desktop_tools.store(false, Ordering::Release);
+                mock.reject_confirmed_route.store(false, Ordering::Release);
+            } else {
+                result.unwrap();
+                assert_eq!(mock.count("turn/start").await, 1);
+            }
+        }
+        assert_eq!(peer.count("send_message_to_thread").await, 0);
+        work.close();
+        work.wait().await;
+        desktop.close().await;
+        desktop.session.close().await;
+    }
+}
+
+#[tokio::test]
+async fn shared_submissions_preserve_receipts_across_duplicates_and_reopened_delivery() {
+    for active in [false, true] {
+        for lost_receipt in [false, true] {
+            let f = Fixture::new();
+            let mock = MockDesktop::start_control_fixture(&f).await;
+            let id = crate::native_test_support::CHAT;
+            mock.set_thread(id, support::official_thread(id, active))
+                .await;
+            mock.native_threads
+                .lock()
+                .await
+                .push(support::native_thread(id, json!("project")));
+            mock.drop_next.store(lost_receipt, Ordering::Release);
+            let images = crate::images::Images {
+                directory: f.paths.data_home.join("images"),
+            };
+            let image = images
+                .save(&[137, 80, 78, 71, 13, 10, 26, 10], "synthetic.png")
+                .unwrap();
+            let input = json!({"prompt":"原生单次投递","images":[image["id"]],"requestId":"shared-send-once","mode":"now"});
+            for reopening in 0..2 {
+                let desktop = desktop(&f).await;
+                let (peer, native) = crate::native_test_support::NativePipe::start(&f.paths).await;
+                desktop
+                    .session
+                    .connect()
+                    .await
+                    .unwrap()
+                    .bind_official(native)
+                    .unwrap();
+                let work = tokio_util::task::TaskTracker::new();
+                let delivery = crate::delivery::Delivery::new(
+                    crate::operations::Operations::open(&f.paths.data_home).unwrap(),
+                    desktop.session.clone(),
+                    work.clone(),
+                    tokio_util::sync::CancellationToken::new(),
+                );
+                let submissions = crate::submissions::Submissions::new(
+                    delivery.clone(),
+                    desktop.session.clone(),
+                    desktop.clone(),
+                    images.clone(),
+                );
+                for _ in 0..2 {
+                    desktop.session.connect().await.unwrap();
+                    let result = submissions.send("phone".into(), id, input.clone()).await;
+                    if lost_receipt {
+                        assert_eq!(
+                            result.unwrap_err().outcome.as_deref(),
+                            Some("unknown"),
+                            "reopening={reopening}"
+                        );
+                    } else {
+                        assert_eq!(result.unwrap()["accepted"], true);
+                    }
+                }
+                assert_eq!(
+                    delivery
+                        .operations
+                        .lookup("phone", &["shared-send-once".into()])
+                        .unwrap()[0]["phase"],
+                    if lost_receipt { "unknown" } else { "accepted" }
+                );
+                assert_eq!(peer.count("send_message_to_thread").await, 0);
+                work.close();
+                work.wait().await;
+                drop(submissions);
+                drop(delivery);
+                desktop.close().await;
+                desktop.session.close().await;
+            }
+            assert_eq!(mock.count("turn/start").await, usize::from(!active));
+            assert_eq!(mock.count("turn/steer").await, usize::from(active));
+            assert_eq!(mock.count("thread/queue/add").await, 0);
+            let calls = mock.calls.lock().await;
+            assert!(!calls
+                .iter()
+                .any(|call| call["params"]["tool"] == "send_message_to_thread"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_now_steers_text_and_images_without_consuming_the_official_queue() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let id = crate::native_test_support::CHAT;
+    mock.set_thread(id, support::official_thread(id, true))
+        .await;
+    let queued = json!({"id":"queued-existing","clientUserMessageId":"existing","input":[{"type":"text","text":"稍后处理"}]});
+    mock.queues
+        .lock()
+        .await
+        .insert(id.into(), vec![queued.clone()]);
+    let desktop = desktop(&f).await;
+    let (peer, native) = crate::native_test_support::NativePipe::start(&f.paths).await;
+    desktop
+        .session
+        .connect()
+        .await
+        .unwrap()
+        .bind_official(native)
+        .unwrap();
+    let image = json!({"localPath":f.paths.data_home.join("synthetic.png")});
+    for (message_id, images) in [("now-text", vec![]), ("now-image", vec![image.clone()])] {
+        desktop
+            .send_message(
+                id,
+                "现在追加",
+                message_id,
+                &images,
+                &MessageModel::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let selected = MessageModel {
+        model: Some("different-model".into()),
+        thinking: Some("low".into()),
+    };
+    assert!(
+        desktop
+            .send_message(id, "不能丢弃模型", "now-model", &[], &selected)
+            .await
+            .unwrap_err()
+            .before_send
+    );
+    assert_eq!(mock.count("turn/steer").await, 2);
+    assert_eq!(mock.count("turn/start").await, 0);
+    assert_eq!(mock.count("thread/queue/add").await, 0);
+    assert_eq!(mock.count("thread/queue/delete").await, 0);
+    assert_eq!(peer.count("send_message_to_thread").await, 0);
+    assert_eq!(mock.queues.lock().await[id], vec![queued]);
+    let calls = mock.calls.lock().await;
+    let steers: Vec<_> = calls
+        .iter()
+        .filter(|call| call["method"] == "turn/steer")
+        .collect();
+    assert!(steers
+        .iter()
+        .all(|call| call["params"]["expectedTurnId"] == format!("turn-{id}")));
+    assert_eq!(steers[0]["params"]["clientUserMessageId"], "now-text");
+    assert_eq!(
+        steers[1]["params"]["input"][1],
+        json!({"type":"localImage","path":image["localPath"]})
+    );
+    drop(calls);
+    desktop.close().await;
+    desktop.session.close().await;
+}
+
+#[tokio::test]
+async fn shared_continue_uses_the_failed_turn_without_reentering_the_queue_lock() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let id = crate::native_test_support::CHAT;
+    let mut state = support::official_thread(id, false);
+    state["thread"]["turns"][0]["status"] = json!("failed");
+    mock.set_thread(id, state.clone()).await;
+    let desktop = desktop(&f).await;
+    let (peer, native) = crate::native_test_support::NativePipe::start(&f.paths).await;
+    peer.reads.lock().await.get_mut(id).unwrap()["turns"] = state["thread"]["turns"].clone();
+    desktop
+        .session
+        .connect()
+        .await
+        .unwrap()
+        .bind_official(native)
+        .unwrap();
+    let turn_id = format!("turn-{id}");
+    tokio::time::timeout(Duration::from_secs(3), desktop.resume_turn(id, &turn_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(peer.count("send_message_to_thread").await, 0);
+    assert_eq!(mock.count("turn/start").await, 1);
+    let calls = mock.calls.lock().await;
+    let start = calls
+        .iter()
+        .find(|call| call["method"] == "turn/start")
+        .unwrap();
+    assert!(start["params"]["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(&turn_id));
+    drop(calls);
+    desktop.close().await;
+    desktop.session.close().await;
+}
+
+#[tokio::test]
+async fn shared_continue_preserves_busy_latest_turn_and_queue_guards() {
+    for blocked in ["active", "stale", "completed", "queued"] {
+        let f = Fixture::new();
+        let mock = MockDesktop::start_control_fixture(&f).await;
+        let id = crate::native_test_support::CHAT;
+        let mut state = support::official_thread(id, false);
+        state["thread"]["turns"][0]["status"] = json!(if blocked == "completed" {
+            "completed"
+        } else {
+            "failed"
+        });
+        if blocked == "active" {
+            state["thread"]["status"] = json!({"type":"active"});
+        }
+        if blocked == "queued" {
+            mock.queues.lock().await.insert(
+                id.into(),
+                vec![json!({"id":"pending","input":[{"type":"text","text":"待执行"}]})],
+            );
+        }
+        mock.set_thread(id, state.clone()).await;
+        let desktop = desktop(&f).await;
+        let (peer, native) = crate::native_test_support::NativePipe::start(&f.paths).await;
+        peer.reads.lock().await.get_mut(id).unwrap()["turns"] = state["thread"]["turns"].clone();
+        desktop
+            .session
+            .connect()
+            .await
+            .unwrap()
+            .bind_official(native)
+            .unwrap();
+        let turn_id = if blocked == "stale" {
+            "old-turn".into()
+        } else {
+            format!("turn-{id}")
+        };
+        let error = desktop.resume_turn(id, &turn_id).await.unwrap_err();
+        assert_eq!(error.status, 409, "{blocked}");
+        assert!(error.before_send, "{blocked}");
+        assert_eq!(mock.count("turn/start").await, 0);
+        assert_eq!(mock.count("turn/steer").await, 0);
+        assert_eq!(peer.count("send_message_to_thread").await, 0);
+        desktop.close().await;
+        desktop.session.close().await;
+    }
+}
+
+#[tokio::test]
+async fn shared_async_answer_reaches_the_active_turn_without_waiting_in_queue() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let id = crate::native_test_support::CHAT;
+    let mut state = support::official_thread(id, true);
+    state["thread"]["turns"][0]["items"] = json!([{
+        "id":"question-item","type":"agentMessage","questions":[{"title":"选择合成答案","options":["甲","乙"]}]
+    }]);
+    mock.set_thread(id, state.clone()).await;
+    let desktop = desktop(&f).await;
+    let (peer, native) = crate::native_test_support::NativePipe::start(&f.paths).await;
+    peer.reads.lock().await.get_mut(id).unwrap()["turns"] = state["thread"]["turns"].clone();
+    desktop
+        .session
+        .connect()
+        .await
+        .unwrap()
+        .bind_official(native)
+        .unwrap();
+    let question =
+        crate::interactions::async_pending(state["thread"]["turns"].as_array().unwrap()).remove(0);
+    let item = question["questions"][0]["id"].as_str().unwrap();
+    let receipt = desktop
+        .reply(
+            id,
+            question["id"].as_str().unwrap(),
+            &json!({"answers":{item:["乙"]}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt["deliveryStatus"], "accepted");
+    assert_eq!(receipt["resolved"], false);
+    assert_eq!(peer.count("send_message_to_thread").await, 0);
+    assert_eq!(mock.count("turn/steer").await, 1);
+    assert_eq!(mock.count("turn/start").await, 0);
+    assert_eq!(mock.count("thread/queue/add").await, 0);
     desktop.close().await;
     desktop.session.close().await;
 }

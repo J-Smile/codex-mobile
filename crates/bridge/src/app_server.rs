@@ -310,10 +310,17 @@ impl AppServerConnection {
         self.shared.native.is_some()
     }
     pub fn native_tools(self: &Arc<Self>) -> Option<Arc<Self>> {
-        if self.is_native() || self.shared.mcp_tools.lock().unwrap().is_some() {
+        if self.is_native() {
             Some(self.clone())
         } else {
-            self.shared.official.lock().unwrap().clone()
+            self.shared.official.lock().unwrap().clone().or_else(|| {
+                self.shared
+                    .mcp_tools
+                    .lock()
+                    .unwrap()
+                    .is_some()
+                    .then(|| self.clone())
+            })
         }
     }
     pub(crate) async fn bind_mcp_tools(&self) -> Result<()> {

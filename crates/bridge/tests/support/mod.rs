@@ -125,6 +125,8 @@ pub struct MockDesktop {
     runtime: codex_mobile_bridge::runtime::RuntimeInfo,
     pub threads: Mutex<HashMap<String, Value>>,
     pub loaded_threads: Mutex<HashSet<String>>,
+    pub unconfirmed_routes: Mutex<HashSet<String>>,
+    pub reject_confirmed_route: AtomicBool,
     pub native_threads: Mutex<Vec<Value>>,
     pub defer_created_catalog: AtomicBool,
     pub empty_created_rollout: AtomicBool,
@@ -136,6 +138,7 @@ pub struct MockDesktop {
     pub reject_queue_delete: AtomicBool,
     pub reject_queue_list: AtomicBool,
     pub reject_init: AtomicBool,
+    pub native_images: AtomicBool,
     pub user_agent: Mutex<String>,
     pub missing_desktop_tools: AtomicBool,
     pub wrong_home: AtomicBool,
@@ -177,6 +180,8 @@ impl MockDesktop {
                     .collect(),
             ),
             loaded_threads: Mutex::new(HashSet::new()),
+            unconfirmed_routes: Mutex::new(HashSet::new()),
+            reject_confirmed_route: AtomicBool::new(false),
             native_threads: Mutex::new(vec![
                 native_thread("chat", json!("project")),
                 native_thread("other", Value::Null),
@@ -195,6 +200,7 @@ impl MockDesktop {
             reject_queue_delete: AtomicBool::new(false),
             reject_queue_list: AtomicBool::new(false),
             reject_init: AtomicBool::new(false),
+            native_images: AtomicBool::new(false),
             user_agent: Mutex::new("Codex Desktop/0.171.0-alpha.13 (fixture)".into()),
             missing_desktop_tools: AtomicBool::new(false),
             wrong_home: AtomicBool::new(false),
@@ -352,14 +358,20 @@ impl MockDesktop {
                 true
             );
             return Ok(Some(
-                json!({"userAgent":*self.user_agent.lock().await,"codexHome":if self.wrong_home.load(Ordering::Acquire){&self.other_home}else{&self.codex_home}}),
+                json!({"userAgent":*self.user_agent.lock().await,"codexHome":if self.wrong_home.load(Ordering::Acquire){&self.other_home}else{&self.codex_home},"codexMobileNativeImages":self.native_images.load(Ordering::Acquire)}),
             ));
         }
         let id = params["threadId"].as_str().unwrap_or("chat");
         if method == "codexMobile/thread/route" {
+            if self.reject_confirmed_route.load(Ordering::Acquire)
+                && !self.unconfirmed_routes.lock().await.contains(id)
+            {
+                return Err("fixture confirmed route rejected".into());
+            }
             return Ok(Some(
                 json!({"threadId":id,"instanceId":self.runtime.instance_id,
-                "available":self.threads.lock().await.contains_key(id) && uuid::Uuid::parse_str(id).is_ok()}),
+                "available":self.threads.lock().await.contains_key(id) && uuid::Uuid::parse_str(id).is_ok()
+                    && !self.unconfirmed_routes.lock().await.contains(id)}),
             ));
         }
         let result = match method {
@@ -490,6 +502,7 @@ impl MockDesktop {
                 assert_eq!(params["server"], "codex_app");
                 let payload = match params["tool"].as_str().unwrap_or("") {
                     "read_thread" => {
+                        self.unconfirmed_routes.lock().await.remove(id);
                         let threads = self.threads.lock().await;
                         let state = threads
                             .get(args["threadId"].as_str().unwrap())

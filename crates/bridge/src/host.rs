@@ -230,40 +230,18 @@ impl Host {
                 if host.updates.packaged {
                     let paths = host.paths.clone();
                     let binaries = binaries.clone();
-                    tokio::task::spawn_blocking(move || runtime::ensure_desktop_launch(&paths, &binaries))
-                        .await.map_err(|error| BridgeError::unavailable(error.to_string()))??;
+                    tokio::task::spawn_blocking(move || {
+                        runtime::ensure_desktop_launch(&paths, &binaries)
+                    })
+                    .await
+                    .map_err(|error| BridgeError::unavailable(error.to_string()))??;
                 }
-                // 复用无聊天副作用的连接探测，不借来源聊天读取项目。
-                if app.desktop.probe().await.is_ok() {
-                    return Ok(());
-                }
-                let prepared = runtime::prepare_desktop(&host.paths, &binaries).await?;
-                if prepared["status"] == "history-only" {
-                    return Ok(());
-                }
-                if prepared["status"] == "restart-required" {
-                    restart_required = runtime::desktop_launch_status(&host.paths)["enabled"] == true;
-                    return Err(BridgeError::unavailable(
-                        if restart_required {
-                            "自动接入已配置。请在当前任务结束后正常重开一次 Codex；以后两个应用可按任意顺序打开。"
-                        } else {
-                            "Codex 已在运行，但尚未接入共享连接。请退出 Codex 后点击“重新连接”。"
-                        },
-                    ));
-                }
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-                loop {
-                    match app.desktop.probe().await {
-                        Ok(_) => return Ok(()),
-                        Err(error)
-                            if prepared["status"] != "starting"
-                                || tokio::time::Instant::now() >= deadline =>
-                        {
-                            return Err(error)
-                        }
-                        Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
-                    }
-                }
+                host.connect_shared_desktop(
+                    &app,
+                    || runtime::prepare_desktop(&host.paths, &binaries),
+                    &mut restart_required,
+                )
+                .await
             })
             .await
             .unwrap_or_else(|_| {
@@ -275,6 +253,54 @@ impl Host {
                 .err()
                 .map(|error| json!({"state":"error","message":error.message,"restartRequired":restart_required}));
         }));
+    }
+    async fn connect_shared_desktop<F: std::future::Future<Output = Result<Value>>>(
+        &self,
+        app: &Bridge,
+        prepare: impl FnOnce() -> F,
+        restart_required: &mut bool,
+    ) -> Result<()> {
+        // 探测只确认连接；消息通道先就绪时，仍须等待图片和队列的共享控制。
+        if app.desktop.probe().await.is_ok()
+            && app.desktop.sync_status().await["state"] == "connected"
+        {
+            return Ok(());
+        }
+        let prepared = prepare().await?;
+        if prepared["status"] == "history-only" {
+            return Ok(());
+        }
+        if prepared["status"] == "restart-required" {
+            *restart_required = runtime::desktop_launch_status(&self.paths)["enabled"] == true;
+            return Err(BridgeError::unavailable(if *restart_required {
+                "自动接入已配置。请在当前任务结束后正常重开一次 Codex；以后两个应用可按任意顺序打开。"
+            } else {
+                "Codex 已在运行，但尚未接入图片和队列控制。请在任务结束后退出 Codex，再点击“重新连接”。"
+            }));
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match app.desktop.probe().await {
+                Ok(_) => {
+                    if app.desktop.sync_status().await["state"] == "connected" {
+                        return Ok(());
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(BridgeError::unavailable(
+                            "官方消息通道已连接，但图片和队列控制仍未就绪，请重新连接。",
+                        ));
+                    }
+                }
+                Err(error)
+                    if prepared["status"] != "starting"
+                        || tokio::time::Instant::now() >= deadline =>
+                {
+                    return Err(error)
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
     pub(crate) fn request_mobile_update(&self) -> Result<()> {
         if !self.updates.packaged {
@@ -355,7 +381,12 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{native_test_support::NativePipe, test_support::Fixture};
+    use crate::{
+        app_server::AppServerConnection,
+        native_test_support::NativePipe,
+        test_support::{Fixture, MockDesktop},
+    };
+    use std::sync::atomic::Ordering;
 
     #[tokio::test]
     async fn recovered_connection_clears_startup_error_without_hiding_later_disconnect() {
@@ -376,22 +407,148 @@ mod tests {
             Some(json!({"state":"error","message":"旧连接启动失败"}));
         assert_eq!(host.status().await.unwrap()["sync"]["state"], "error");
         let (peer, connection) = NativePipe::start(&fixture.paths).await;
-        host.app()
-            .await
-            .unwrap()
-            .session
-            .install_native(connection.clone());
+        let app = host.app().await.unwrap();
+        app.session.install_native(connection.clone());
         let calls = peer.calls.lock().await.len();
-        let recovered = host.status().await.unwrap();
-        assert_eq!(recovered["runtime"]["ready"], true);
-        assert_eq!(recovered["sync"]["state"], "connected");
-        assert!(host.desktop_connection.lock().await.is_none());
+        assert_eq!(app.desktop.sync_status().await["state"], "partial");
+        assert_eq!(host.status().await.unwrap()["runtime"]["ready"], true);
+        assert_eq!(host.status().await.unwrap()["sync"]["state"], "error");
         assert_eq!(peer.calls.lock().await.len(), calls);
         connection.close();
+
+        let mock = MockDesktop::start_control_fixture(&fixture).await;
+        for images in [false, true] {
+            mock.native_images.store(images, Ordering::Release);
+            let (peer, native) = NativePipe::start(&fixture.paths).await;
+            let runtime = runtime::read_runtime(&fixture.paths.runtime_home)
+                .unwrap()
+                .unwrap();
+            let control = AppServerConnection::connect_broker(&runtime.url, &runtime.auth_token)
+                .await
+                .unwrap();
+            control.bind_runtime(fixture.paths.runtime_home.clone(), runtime);
+            control.bind_official(native).unwrap();
+            app.session.install_native(control.clone());
+            let calls = peer.calls.lock().await.len();
+            let control_calls = mock.calls.lock().await.len();
+            assert_eq!(app.session.capabilities()["queue"], true);
+            assert_eq!(app.session.capabilities()["images"], images);
+            let observed = host.status().await.unwrap();
+            if images {
+                assert_eq!(observed["sync"]["state"], "connected");
+                assert!(host.desktop_connection.lock().await.is_none());
+            } else {
+                assert_eq!(app.desktop.sync_status().await["state"], "partial");
+                assert_eq!(observed["sync"]["state"], "error");
+                assert_eq!(observed["sync"]["message"], "旧连接启动失败");
+            }
+            assert_eq!(peer.calls.lock().await.len(), calls);
+            assert_eq!(mock.calls.lock().await.len(), control_calls);
+            control.close();
+        }
         let disconnected = host.status().await.unwrap();
         assert_eq!(disconnected["runtime"]["ready"], false);
         assert_ne!(disconnected["sync"]["state"], "connected");
         assert_ne!(disconnected["sync"]["message"], "旧连接启动失败");
+        host.stop().await.unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn reconnect_prepares_once_and_waits_past_message_only_connection() {
+        let fixture = Fixture::new();
+        let mock = MockDesktop::start_control_fixture(&fixture).await;
+        let host = Host::open(fixture.paths.clone(), false).unwrap();
+        let app = Bridge::open(fixture.paths.clone(), ServiceConfig::default(), false).unwrap();
+        app.session.enable_shared_fixture();
+        let (_peer, native) = NativePipe::start(&fixture.paths).await;
+        app.session.install_native(native.clone());
+        let preparations = std::sync::atomic::AtomicUsize::new(0);
+        let mut restart_required = false;
+        let error = host
+            .connect_shared_desktop(
+                &app,
+                || async {
+                    preparations.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"status":"restart-required"}))
+                },
+                &mut restart_required,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("任务结束后"));
+        assert!(!restart_required);
+        assert!(native.is_alive());
+        assert_eq!(app.desktop.sync_status().await["state"], "partial");
+
+        let started = tokio::sync::Notify::new();
+        let connecting = host.connect_shared_desktop(
+            &app,
+            || async {
+                preparations.fetch_add(1, Ordering::SeqCst);
+                started.notify_one();
+                Ok(json!({"status":"starting"}))
+            },
+            &mut restart_required,
+        );
+        tokio::pin!(connecting);
+        tokio::select! {
+            result = &mut connecting => panic!("消息通道不能提前完成接入：{result:?}"),
+            _ = started.notified() => {}
+        }
+        tokio::select! {
+            result = &mut connecting => panic!("共享控制尚未就绪：{result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+        }
+        assert_eq!(preparations.load(Ordering::SeqCst), 2);
+        let runtime = runtime::read_runtime(&fixture.paths.runtime_home)
+            .unwrap()
+            .unwrap();
+        let control = AppServerConnection::connect_broker(&runtime.url, &runtime.auth_token)
+            .await
+            .unwrap();
+        control.bind_runtime(fixture.paths.runtime_home.clone(), runtime);
+        control.bind_official(native).unwrap();
+        app.session.install_native(control.clone());
+        tokio::time::timeout(Duration::from_secs(3), &mut connecting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(preparations.load(Ordering::SeqCst), 2);
+        assert_eq!(app.desktop.sync_status().await["state"], "connected");
+        assert!(mock.calls.lock().await.iter().all(|call| matches!(
+            call["method"].as_str(),
+            Some("codexMobile/attach" | "thread/loaded/list")
+        )));
+        host.connect_shared_desktop(
+            &app,
+            || async { panic!("已接入时不能再次启动官方桌面") },
+            &mut false,
+        )
+        .await
+        .unwrap();
+        control.close();
+        app.desktop.close().await;
+        app.session.close().await;
+    }
+
+    #[tokio::test]
+    async fn repeated_reconnect_keeps_the_existing_start_attempt() {
+        let fixture = Fixture::new();
+        let host = Host::open(fixture.paths.clone(), false).unwrap();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let original = task.id();
+        *host.desktop_task.lock().await = Some(task);
+        for _ in 0..2 {
+            host.connect_desktop(fixture.temp.path().join("unused-binaries"))
+                .await;
+        }
+        assert!(host.app().await.is_none());
+        assert!(host.desktop_connection.lock().await.is_none());
+        assert_eq!(
+            host.desktop_task.lock().await.as_ref().unwrap().id(),
+            original
+        );
         host.stop().await.unwrap();
     }
 }

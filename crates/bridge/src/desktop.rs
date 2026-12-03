@@ -118,23 +118,21 @@ impl Desktop {
         })
     }
     pub async fn sync_status(&self) -> Value {
+        let status = self.session.status();
         if (!crate::runtime::SHARED_RUNTIME_SUPPORTED || !crate::native::eligible(&self.paths))
-            && self.session.status()["native"] != true
+            && status["native"] != true
         {
             return json!({"state":"history-only","message":"本版本仅提供本机历史阅读；任务操作请在官方 Codex 完成。"});
         }
-        if self.session.status()["connected"] != true {
+        if status["connected"] != true {
             return json!({"state":"waiting","message":self.last_native_error.read().await.as_deref().unwrap_or("桌面未接入，已保存的历史仍可阅读。")});
         }
         match self.last_native_error.read().await.as_ref() {
-            None if self.session.status()["controls"] == true => {
-                json!({"state":"connected","message":"已连接官方桌面，支持手机回复、审批、停止和官方队列。"})
-            }
-            None if crate::runtime::SHARED_RUNTIME_SUPPORTED => {
-                json!({"state":"connected","message":"已连接官方消息通道。启用审批、停止和队列：待任务结束后退出 Codex，再从 Mobile 打开。"})
+            None if status["controls"] == true && self.session.capabilities()["images"] == true => {
+                json!({"state":"connected","message":"已连接官方桌面，支持原生图片、手机回复、审批、停止和官方队列。"})
             }
             None => {
-                json!({"state":"connected","message":"已连接官方桌面，支持文字发送和聊天同步。"})
+                json!({"state":"partial","message":"文字和聊天同步已连接，图片和队列尚未接入。请在任务结束后退出 Codex，再点击“重新连接”。"})
             }
             Some(error) => json!({"state":"error","message":error}),
         }
@@ -613,11 +611,19 @@ impl Desktop {
             .rpc("codexMobile/thread/route", json!({"threadId":id}))
             .await
             .map_err(BridgeError::before_send)?;
-        if route["available"] == false && connection.has_mcp_tools() {
+        if route["available"] == false && connection.native_tools().is_some() {
+            // 经同一控制连接读取官方归属，让代理能确认尚未加载的历史聊天。
+            if !connection.has_mcp_tools() {
+                connection
+                    .bind_mcp_tools()
+                    .await
+                    .map_err(BridgeError::before_send)?;
+            }
             self.native_read(connection, id).await?;
             route = connection
                 .rpc("codexMobile/thread/route", json!({"threadId":id}))
-                .await?;
+                .await
+                .map_err(BridgeError::before_send)?;
         }
         if route["threadId"] != id
             || route["instanceId"].as_str() != connection.runtime_id().as_deref()
@@ -662,16 +668,39 @@ impl Desktop {
         id: &str,
     ) -> Result<(Arc<Follow>, Arc<AppServerConnection>)> {
         self.authorize(id).await?;
+        let expected = self
+            .session
+            .connect()
+            .await
+            .map_err(BridgeError::before_send)?;
+        if !expected.is_native() {
+            self.require_route(&expected, id).await?;
+        }
         let follow = self.follow(id);
         let mut changes = follow.updates.subscribe();
+        if follow
+            .connection
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|connection| connection.id != expected.id)
+        {
+            // 原生轮询可能仍持有旧管道，唤醒后等待同一控制连接完成快照。
+            follow.refresh.notify_one();
+        }
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
+                if !expected.is_alive() {
+                    return Err(
+                        BridgeError::unavailable("聊天连接已变化，请重新同步。").before_send()
+                    );
+                }
                 if let Some(connection) = follow
                     .connection
                     .read()
                     .await
                     .as_ref()
-                    .filter(|connection| connection.is_alive())
+                    .filter(|connection| connection.id == expected.id && connection.is_alive())
                     .cloned()
                 {
                     return Ok((follow.clone(), connection));
@@ -1037,9 +1066,9 @@ impl Desktop {
             .connect()
             .await
             .map_err(BridgeError::before_send)?;
-        if let Some(native) = connection.native_tools() {
+        if connection.is_native() {
             let snapshot = self
-                .native_snapshot(&native, id, None)
+                .native_snapshot(&connection, id, None)
                 .await
                 .map_err(BridgeError::before_send)?;
             if snapshot["thread"]["status"] == "active"
@@ -1061,23 +1090,35 @@ impl Desktop {
             let prompt = format!(
                 "请继续本聊天中轮次 {turn_id} 未完成的任务。先核对已有结果，避免重复已经完成的操作；保留原任务约束。"
             );
+            self.session.require("send")?;
             return self
-                .send_message(
+                .native_send(
+                    &connection,
                     id,
                     &prompt,
                     &format!("continue-{}", crate::digest(turn_id)),
-                    &[],
                     &MessageModel::default(),
                 )
                 .await;
         }
         let (follow, connection) = self.connected_follow(id).await?;
+        // 结束通知可能先于聊天状态到达，继续前用官方当前状态确认是否仍忙碌。
+        let current = connection
+            .rpc("thread/read", json!({"threadId":id}))
+            .await
+            .map_err(BridgeError::before_send)?;
+        if current["thread"]["id"] != id {
+            return Err(BridgeError::unavailable("官方桌面未确认当前聊天。").before_send());
+        }
         {
             let state = follow.state.read().await;
-            if state.turns.last().is_none_or(|turn| {
-                turn["id"] != turn_id
-                    || !matches!(turn["status"].as_str(), Some("failed" | "interrupted"))
-            }) {
+            if current["thread"]["status"] == "active"
+                || current["thread"]["status"]["type"] == "active"
+                || state.turns.last().is_none_or(|turn| {
+                    turn["id"] != turn_id
+                        || !matches!(turn["status"].as_str(), Some("failed" | "interrupted"))
+                })
+            {
                 return Err(BridgeError::new(
                     409,
                     "仅能继续最后一个失败或停止的任务，请刷新确认。",
@@ -1085,14 +1126,19 @@ impl Desktop {
                 .before_send());
             }
         }
-        if !Self::queue_rows(&connection, id).await?.is_empty() {
+        if !Self::queue_rows(&connection, id)
+            .await
+            .map_err(BridgeError::before_send)?
+            .is_empty()
+        {
             return Err(
                 BridgeError::new(409, "请先处理待执行队列，再继续上一任务。").before_send(),
             );
         }
         // 协议没有 turn/resume。保留原轮次，以明确指令开启后续轮次。
+        let prompt = format!("请继续本聊天中轮次 {turn_id} 未完成的任务。先核对已有结果，避免重复已经完成的操作；保留原任务约束。");
         connection.rpc("turn/start", json!({"threadId":id,"clientUserMessageId":format!("continue-{}",crate::digest(turn_id)),
-            "input":Self::input("请基于当前聊天继续上一轮未完成的任务，先核对已有结果，避免重复已经完成的操作。", &[])})).await
+            "input":Self::input(&prompt, &[])})).await
     }
     pub async fn reply(
         self: &Arc<Self>,
@@ -1480,6 +1526,30 @@ impl Desktop {
         connection.rpc(method, params).await?;
         Self::read_queue(&connection, id).await
     }
+    async fn native_send(
+        &self,
+        connection: &Arc<AppServerConnection>,
+        id: &str,
+        prompt: &str,
+        message_id: &str,
+        selection: &MessageModel,
+    ) -> Result<Value> {
+        let mut args = json!({"threadId":id,"hostId":"local","prompt":prompt});
+        selection.apply(&mut args);
+        let result = connection
+            .call_tool(id, "send_message_to_thread", args, Some(message_id))
+            .await?;
+        if result["threadId"] != id {
+            return Err(BridgeError::unavailable(
+                "发送回执的聊天编号不一致，请在桌面核对。",
+            ));
+        }
+        if let Some(follow) = self.follows.lock().unwrap().get(id) {
+            // 已接受的输入沿现有订阅立即核对，不另建轮询或改变订阅寿命。
+            follow.refresh.notify_one();
+        }
+        Ok(json!({"status":"accepted","threadId":id,"messageId":message_id}))
+    }
     pub async fn send_message(
         self: &Arc<Self>,
         id: &str,
@@ -1489,54 +1559,49 @@ impl Desktop {
         selection: &MessageModel,
     ) -> Result<Value> {
         self.session.require("send")?;
-        let connection = self.session.connect().await?;
-        if let Some(native) = connection.native_tools().filter(|_| images.is_empty()) {
-            self.native_read(&native, id).await?;
-            let mut args = json!({"threadId":id,"hostId":"local","prompt":prompt});
-            selection.apply(&mut args);
-            let result = native
-                .call_tool(id, "send_message_to_thread", args, Some(message_id))
-                .await?;
-            if result["threadId"] != id {
-                return Err(BridgeError::unavailable(
-                    "发送回执的聊天编号不一致，请在桌面核对。",
-                ));
-            }
-            if let Some(follow) = self.follows.lock().unwrap().get(id) {
-                // 已接受的输入沿现有订阅立即核对，不另建轮询或改变订阅寿命。
-                follow.refresh.notify_one();
-            }
-            return Ok(json!({"status":"accepted","threadId":id,"messageId":message_id}));
+        let connection = self
+            .session
+            .connect()
+            .await
+            .map_err(BridgeError::before_send)?;
+        if connection.is_native() && images.is_empty() {
+            self.native_read(&connection, id).await?;
+            return self
+                .native_send(&connection, id, prompt, message_id, selection)
+                .await;
         }
         if !images.is_empty() {
             self.session.require("images")?;
-            self.require_route(&connection, id).await?;
         }
+        self.require_route(&connection, id).await?;
         let lock = self.queue_lock(id).await;
         let _guard = lock.lock().await;
         let (follow, connection) = self.connected_follow(id).await?;
-        let active = {
+        let (active, active_turn) = {
             let state = follow.state.read().await;
-            state.thread["status"] == "active"
-                || state.thread["status"]["type"] == "active"
-                || state.active_turn().is_some()
+            let active_turn = state.active_turn().map(str::to_owned);
+            (
+                state.thread["status"] == "active"
+                    || state.thread["status"]["type"] == "active"
+                    || active_turn.is_some(),
+                active_turn,
+            )
         };
-        if active
-            || !Self::queue_rows(&connection, id)
-                .await
-                .map_err(BridgeError::before_send)?
-                .is_empty()
-        {
+        let mut params = json!({"threadId":id,"input":Self::input(prompt,images),"clientUserMessageId":message_id});
+        if active {
             if !selection.is_empty() {
                 return Err(BridgeError::new(
                     409,
-                    "当前需加入队列，队列不能覆盖模型；请清除本次模型选择后发送。",
+                    "当前任务正在执行，立即追加不能覆盖模型；请清除本次模型选择后发送。",
                 )
                 .before_send());
             }
-            return Self::enqueue_on(&connection, id, prompt, message_id, images).await;
+            let turn = active_turn.ok_or_else(|| {
+                BridgeError::unavailable("正在同步当前轮次，请稍后重试。").before_send()
+            })?;
+            params["expectedTurnId"] = json!(turn);
+            return connection.rpc("turn/steer", params).await;
         }
-        let mut params = json!({"threadId":id,"input":Self::input(prompt,images),"clientUserMessageId":message_id});
         if let Some(model) = &selection.model {
             params["model"] = json!(model);
         }
@@ -1676,6 +1741,105 @@ mod native_tests {
             session,
         );
         (fixture, desktop, peer, connection)
+    }
+
+    #[tokio::test]
+    async fn control_follow_waits_for_shared_snapshot_after_native_polling() {
+        let (fixture, desktop, peer, native) = read_fixture().await;
+        desktop.session.enable_shared_fixture();
+        let mut live = desktop.subscribe(CHAT);
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            live.wait_for(|view| {
+                view.snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot["syncMode"] == "desktop-poll")
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        peer.wait_calls("read_thread", 2).await;
+        let mock = crate::test_support::MockDesktop::start_control_fixture(&fixture).await;
+        mock.set_thread(CHAT, crate::test_support::official_thread(CHAT, false))
+            .await;
+        let runtime = crate::runtime::read_runtime(&fixture.paths.runtime_home)
+            .unwrap()
+            .unwrap();
+        let control = AppServerConnection::connect_broker(&runtime.url, &runtime.auth_token)
+            .await
+            .unwrap();
+        control.bind_runtime(fixture.paths.runtime_home.clone(), runtime);
+        control.bind_official(native).unwrap();
+        desktop.session.install_native(control.clone());
+        let (follow, connection) =
+            tokio::time::timeout(Duration::from_secs(3), desktop.connected_follow(CHAT))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(connection.id, control.id);
+        assert_eq!(follow.state.read().await.generation, control.id);
+        assert_eq!(mock.count("thread/resume").await, 1);
+        drop(live);
+        desktop.close().await;
+        desktop.session.close().await;
+    }
+
+    #[tokio::test]
+    async fn native_continue_keeps_validated_connection_when_control_recovers_during_read() {
+        let (fixture, desktop, peer, native) = read_fixture().await;
+        desktop.session.enable_shared_fixture();
+        let turn_id = "failed-before-control";
+        peer.reads.lock().await.get_mut(CHAT).unwrap()["turns"] = json!([
+            {"id":turn_id,"status":"failed","startedAt":1,"items":[]}
+        ]);
+        peer.hold_reads.store(true, Ordering::Release);
+        let mut continuing = Box::pin(desktop.resume_turn(CHAT, turn_id));
+        assert!(futures_util::poll!(&mut continuing).is_pending());
+        peer.wait_calls("read_thread", 1).await;
+
+        let mock = crate::test_support::MockDesktop::start_control_fixture(&fixture).await;
+        mock.set_thread(CHAT, crate::test_support::official_thread(CHAT, false))
+            .await;
+        let runtime = crate::runtime::read_runtime(&fixture.paths.runtime_home)
+            .unwrap()
+            .unwrap();
+        let control = AppServerConnection::connect_broker(&runtime.url, &runtime.auth_token)
+            .await
+            .unwrap();
+        control.bind_runtime(fixture.paths.runtime_home.clone(), runtime);
+        control.bind_official(native).unwrap();
+        desktop.session.install_native(control);
+        peer.hold_reads.store(false, Ordering::Release);
+        peer.release_reads.add_permits(1);
+
+        let receipt = tokio::time::timeout(Duration::from_secs(3), continuing)
+            .await
+            .expect("控制恢复时继续任务不能重入队列锁")
+            .unwrap();
+        assert_eq!(receipt["status"], "accepted");
+        assert_eq!(peer.count("read_thread").await, 1);
+        assert_eq!(peer.count("send_message_to_thread").await, 1);
+        assert_eq!(mock.count("turn/start").await, 0);
+        assert_eq!(mock.count("turn/steer").await, 0);
+        assert_eq!(mock.count("thread/queue/add").await, 0);
+        let calls = peer.calls.lock().await;
+        let sent = calls
+            .iter()
+            .find(|call| call["params"]["tool"] == "send_message_to_thread")
+            .unwrap();
+        assert_eq!(sent["params"]["arguments"]["threadId"], CHAT);
+        assert!(sent["params"]["arguments"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains(turn_id));
+        assert_eq!(
+            sent["params"]["callId"],
+            format!("continue-{}", crate::digest(turn_id))
+        );
+        drop(calls);
+        desktop.close().await;
+        desktop.session.close().await;
     }
 
     #[tokio::test]

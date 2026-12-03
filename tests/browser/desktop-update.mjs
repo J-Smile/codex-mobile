@@ -89,6 +89,34 @@ try {
   assert.equal(await page.evaluate(() => window.updateFixture.calls.filter(value => value === 'retry_sync').length), 1);
   results.push({ id: 'HOST-009', scenario: 'one-recovery-action-only-when-disconnected', status: 'passed' });
 
+  const retriesBeforePartial = await page.evaluate(() => window.updateFixture.calls.filter(value => value === 'retry_sync').length);
+  await page.evaluate(() => { window.updateFixture.status.sync = { state: 'partial', message: '文字和聊天同步已连接，图片和队列尚未接入。请在任务结束后退出 Codex，再点击“重新连接”。' }; });
+  await page.clock.runFor(2500);
+  assert.equal(await page.locator('#retry-sync').isVisible(), true);
+  assert.equal(await page.locator('#retry-sync').innerText(), '重新连接');
+  assert.match(await page.locator('#sync-state').innerText(), /文字和聊天同步已连接/);
+  assert.equal(await page.locator('#connection-summary').innerText(), '图片和队列待接入');
+  assert.equal(await page.locator('#restart-reminder').isVisible(), false);
+  await page.screenshot({ path: path.join(output, 'desktop-partial-connection.png') });
+  await page.evaluate(() => { window.updateFixture.failure = 'retry_sync'; });
+  await page.locator('#retry-sync').click();
+  assert.match(await page.locator('#notice').innerText(), /合成保存失败/);
+  assert.equal(await page.locator('#retry-sync').isEnabled(), true);
+  await page.locator('#retry-sync').click();
+  assert.equal(await page.locator('#retry-sync').isVisible(), false);
+  assert.equal(await page.evaluate(() => window.updateFixture.calls.filter(value => value === 'retry_sync').length), retriesBeforePartial + 2);
+  await page.evaluate(() => { window.updateFixture.status.sync = { state: 'error', message: '共享控制启动失败，请重试', restartRequired: false }; });
+  await page.clock.runFor(2500);
+  assert.equal(await page.locator('#retry-sync').isVisible(), true);
+  assert.match(await page.locator('#sync-error').innerText(), /共享控制启动失败/);
+  await page.locator('#retry-sync').click();
+  assert.equal(await page.evaluate(() => window.updateFixture.calls.filter(value => value === 'retry_sync').length), retriesBeforePartial + 3);
+  await page.evaluate(() => { window.updateFixture.status.sync = { state: 'connected', message: '图片和队列已连接' }; });
+  await page.clock.runFor(2500);
+  assert.equal(await page.locator('#sync-issue').isVisible(), false);
+  assert.equal(await page.locator('#retry-sync').isVisible(), false);
+  results.push({ id: 'HOST-009', scenario: 'partial-connection-retry-failure-and-control-recovery', status: 'passed' });
+
   await page.locator('#open-settings').click();
   assert.equal(await page.locator('#relay-url').isVisible(), true);
   assert.equal(await page.locator('#service-settings, #desktop-launch-settings, #relay-token, #legacy-relay-token').count(), 0);
@@ -295,10 +323,12 @@ try {
   results.push({ id: 'UPDATE-003', scenario: 'failure-releases-check-and-can-retry', status: 'passed' });
   await page.evaluate(() => { window.updateFixture.status.updateSettings.mode = 'paused'; window.updateFixture.status.update.message = ''; });
   await page.clock.runFor(2500);
+  await page.waitForFunction(() => document.querySelector('#update-status').textContent === '自动升级已暂停，可手动检查更新。');
   assert.equal(await check.isEnabled(), true);
   assert.equal(await page.locator('#update-status').innerText(), '自动升级已暂停，可手动检查更新。');
   await page.evaluate(() => { window.updateFixture.status.updateSettings.mode = 'source'; });
   await page.clock.runFor(2500);
+  await page.waitForFunction(() => document.querySelector('#check-update').disabled === true);
   assert.equal(await check.isDisabled(), true);
   results.push({ id: 'UPDATE-003', scenario: 'paused-check-remains-available-source-check-disabled', status: 'passed' });
 
