@@ -1071,9 +1071,8 @@ impl Bridge {
         if let Some(project) = self.desktop.project_assignment(id).await {
             snapshot["thread"]["projectId"] = project;
         }
-        if let Some(queue) = &view.queue {
-            snapshot["queue"] = queue.clone();
-        }
+        snapshot["queue"] = json!(view.queue);
+        snapshot["queueError"] = json!(view.queue_error);
         self.goals
             .apply_to_thread(id, &mut snapshot["thread"])
             .await;
@@ -1215,7 +1214,7 @@ impl Bridge {
         let mut rotations = self.rotations.subscribe();
         self.spawn_work(async move{
             let _release_goals = release_goals;
-            let mut previous=initial;let mut previous_error=view.error.clone();let mut previous_queue=view.queue;let mut heartbeat=tokio::time::interval(Duration::from_secs(15));heartbeat.tick().await;
+            let mut previous=initial;let mut previous_error=view.error.clone();let mut previous_queue=view.queue;let mut previous_queue_error=view.queue_error;let mut heartbeat=tokio::time::interval(Duration::from_secs(15));heartbeat.tick().await;
             loop{
                 let changed=tokio::select!{
                     _=this.streams.cancelled()=>break,_=sender.closed()=>break,_=rotations.recv()=>break,
@@ -1225,7 +1224,8 @@ impl Bridge {
                 };
                 if !changed{continue;}
                 let view=live.borrow_and_update().clone();
-                if view.queue!=previous_queue{if let Some(queue)=&view.queue{if sender.send(Ok(event("queue",queue))).await.is_err(){break;}}previous_queue=view.queue.clone();}
+                if view.queue!=previous_queue{if sender.send(Ok(event("queue",&json!(view.queue)))).await.is_err(){break;}previous_queue=view.queue.clone();}
+                if view.queue_error!=previous_queue_error{if sender.send(Ok(event("queue-error",&json!({"message":view.queue_error})))).await.is_err(){break;}previous_queue_error=view.queue_error.clone();}
                 if view.error!=previous_error{if let Some(error)=&view.error{if sender.send(Ok(event("desktop-error",&json!({"message":error})))).await.is_err(){break;}}previous_error=view.error.clone();}
                 if view.error.is_some(){
                     let mut snapshot=this.enrich(&thread,view.snapshot.clone().unwrap_or_else(||history.clone()),&view).await;

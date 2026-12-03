@@ -26,6 +26,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 pub struct LiveView {
     pub snapshot: Option<Value>,
     pub queue: Option<Value>,
+    pub queue_error: Option<String>,
     pub error: Option<String>,
     pub owner: Option<String>,
 }
@@ -771,13 +772,15 @@ impl Desktop {
                 }
                 *follow.connection.write().await = Some(connection.clone());
                 follow.updates.send_modify(|view| {
+                    if view.owner.as_deref() != Some(&connection.id) {
+                        view.queue = None;
+                        view.queue_error = None;
+                    }
                     view.owner = Some(connection.id.clone());
                     view.error = None;
                 });
                 Self::publish(&follow).await;
-                if let Ok(queue) = Self::read_queue(&connection, &id).await {
-                    follow.updates.send_modify(|view| view.queue = Some(queue));
-                }
+                let _ = Self::refresh_queue(&connection, &id, &follow).await;
                 let mut flush = tokio::time::interval(Duration::from_millis(40));
                 let mut idle = tokio::time::interval(Duration::from_secs(1));
                 idle.tick().await;
@@ -799,7 +802,7 @@ impl Desktop {
                         _=self.cancel.cancelled()=>return Ok::<(),BridgeError>(()),
                         _=flush.tick(),if dirty||queue_dirty=>{
                             if dirty { dirty=false;Self::publish(&follow).await; }
-                            if queue_dirty { queue_dirty=false;let queue=Self::read_queue(&connection,&id).await?;follow.updates.send_modify(|view|view.queue=Some(queue)); }
+                            if queue_dirty { queue_dirty=false;let _=Self::refresh_queue(&connection,&id,&follow).await; }
                         },
                         event=events.recv()=>{
                             match event {
@@ -947,6 +950,10 @@ impl Desktop {
             }
             view.snapshot = Some(snapshot);
             view.error = None;
+            if view.owner.as_deref() != Some(owner) {
+                view.queue = None;
+                view.queue_error = None;
+            }
             view.owner = Some(owner.to_owned());
             true
         });
@@ -1275,10 +1282,31 @@ impl Desktop {
             &Self::queue_rows(connection, id).await?,
         ))
     }
+    async fn refresh_queue(
+        connection: &AppServerConnection,
+        id: &str,
+        follow: &Follow,
+    ) -> Result<Value> {
+        let result = Self::read_queue(connection, id).await;
+        follow.updates.send_modify(|view| {
+            // 队列失败不撤销正文连接；旧连接的读取也不能写入新一代快照。
+            if view.owner.as_deref() != Some(&connection.id) {
+                return;
+            }
+            match &result {
+                Ok(queue) => {
+                    view.queue = Some(queue.clone());
+                    view.queue_error = None;
+                }
+                Err(error) => view.queue_error = Some(error.message.clone()),
+            }
+        });
+        result
+    }
     pub async fn queue(self: &Arc<Self>, id: &str) -> Result<Value> {
         self.session.require("queue")?;
-        let (_, connection) = self.connected_follow(id).await?;
-        Self::read_queue(&connection, id).await
+        let (follow, connection) = self.connected_follow(id).await?;
+        Self::refresh_queue(&connection, id, &follow).await
     }
     fn input(prompt: &str, images: &[Value]) -> Vec<Value> {
         let mut input = vec![];
@@ -1490,7 +1518,7 @@ impl Desktop {
                             &mut queue_state,
                         )
                         .await?;
-                        return Self::read_queue(&connection, id).await;
+                        return Self::refresh_queue(&connection, id, &follow).await;
                     }
                     QueueOperation::Edit { prompt, .. } => {
                         if queue_state.dispatches.contains_key(&message_id) {
@@ -1524,7 +1552,7 @@ impl Desktop {
         };
         params["threadId"] = json!(id);
         connection.rpc(method, params).await?;
-        Self::read_queue(&connection, id).await
+        Self::refresh_queue(&connection, id, &follow).await
     }
     async fn native_send(
         &self,

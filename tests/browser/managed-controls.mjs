@@ -20,7 +20,7 @@ let state;
 const results = [], errors = [];
 function snapshot(id = thread.id) {
   return { thread: { ...thread, ...state.metadata, goal: state.goal, mode: state.mode, id, title: state.metadata?.title || (id === thread.id ? thread.title : 'Mobile 新建验收') }, turns: state.turns,
-    interactions: state.interactions, queue: state.queue, nextCursor: null, connection: 'live', firstTurnPending: !!state.creatingGoal,
+    interactions: state.interactions, queue: state.queue, queueError: state.queueError ?? null, nextCursor: null, connection: 'live', firstTurnPending: !!state.creatingGoal,
     capabilities: state.creatingGoal ? {...capabilities, goals:false, send:false} : capabilities };
 }
 function publish() {
@@ -99,11 +99,16 @@ const server = http.createServer(async (request, response) => {
       state.turns.push({ id: 'continued-turn', status: 'inProgress', items: [] }); publish(); return json({ turn: state.turns.at(-1) });
     }
     if (url.pathname.endsWith('/messages')) {
+      if (input.mode === 'queue' && state.rejectQueueMessage) return json({
+        message: '当前 Codex 版本不支持加入待执行队列。请检查官方 Codex 与 Codex Mobile 更新后重试。',
+        outcome: 'unknown', rpc_error: { code: -32601, message: 'Method not found' },
+      }, 503);
       if (input.mode === 'queue') state.queue = { revision: 'queued', messages: [{ id: 'queued-image', prompt: input.prompt, status: 'queued', attachmentCount: input.images.length }] };
       else state.turns.push({ id: 'sent-turn', status: 'inProgress', items: [] });
       publish(); return json({ accepted: true, queued: input.mode === 'queue' });
     }
     if (url.pathname.endsWith('/queue')) {
+      if (request.method === 'GET' && state.queueError) return json({ message: state.queueError }, 503);
       if (request.method === 'GET') return json(state.queue);
       if (input.revision !== state.queue.revision) return json({ message: '队列已变化' }, 409);
       const rows = state.queue.messages;
@@ -338,6 +343,58 @@ try {
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
     finally { await page.screenshot({ path: path.join(output, `managed-controls-${native ? 'native-' : ''}${viewport.width}.png`) }); result.calls = state.calls; results.push(result); await context.close(); }
+  }
+  for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
+    Object.assign(capabilities, { native: true, interactions: true, asyncReplies: true, interrupt: true, queue: true, images: true });
+    const queueFailure = '当前 Codex 版本不支持读取待执行队列。请检查官方 Codex 与 Codex Mobile 更新后重试。';
+    state = { calls: [], streams: new Map(), turns: [], interactions: [], queue: { revision: 'empty', messages: [] }, queueError: queueFailure };
+    const context = await browser.newContext({ viewport, hasTouch: true, isMobile: viewport.width < 900, serviceWorkers: 'block', reducedMotion: 'reduce' });
+    await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+    const page = await context.newPage(); page.setDefaultTimeout(12000);
+    page.on('pageerror', error => errors.push({ viewport, message: error.message }));
+    const result = { viewport, native: true, ids: ['CONTROL-024'], status: 'passed' };
+    try {
+      await page.goto(origin + '/?thread=' + thread.id);
+      await page.getByRole('heading', { name: thread.title, exact: true }).waitFor();
+      await page.locator('.message-queue').getByText(queueFailure, { exact: false }).waitFor();
+      const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
+      await composer.fill('队列读取失败时仍发送文字');
+      await Promise.all([
+        page.waitForResponse(response => response.url().endsWith('/messages') && response.request().method() === 'POST' && response.ok()),
+        page.getByRole('button', { name: '发送消息', exact: true }).click(),
+      ]);
+      await page.waitForFunction(() => document.querySelector('[aria-label="消息内容"]').textContent === '');
+      const sent = state.calls.filter(call => call.path.endsWith('/messages'));
+      assert.equal(sent.length, 1); assert.equal(sent[0].input.mode, 'now');
+      // 队列错误不应让后续正文快照被当成断线，也不能清掉后来编辑的草稿。
+      await composer.fill('排队失败后保留的草稿');
+      state.turns.at(-1).items.push({ id: 'queue-independent-answer', type: 'agentMessage', text: '队列失败后正文继续更新' });
+      publish();
+      await page.getByText('队列失败后正文继续更新', { exact: true }).waitFor();
+      assert.equal(await composer.innerText(), '排队失败后保留的草稿');
+      state.queueError = null;
+      await page.getByRole('button', { name: '重新读取', exact: true }).click();
+      await page.locator('.message-queue').waitFor({ state: 'hidden' });
+      state.queueError = queueFailure;
+      for (const stream of state.streams.keys()) stream.write('event: queue-error\ndata: ' + JSON.stringify({ message: queueFailure }) + '\n\n');
+      await page.locator('.message-queue').getByText(queueFailure, { exact: false }).waitFor();
+      await page.getByLabel('选择发送的图片').setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: image });
+      state.rejectQueueMessage = true;
+      await Promise.all([
+        page.waitForResponse(response => response.url().endsWith('/messages') && response.status() === 503),
+        page.getByRole('button', { name: '加入队列', exact: true }).click(),
+      ]);
+      await page.getByText('当前 Codex 版本不支持加入待执行队列。请检查官方 Codex 与 Codex Mobile 更新后重试。', { exact: false }).first().waitFor();
+      assert.equal(await composer.innerText(), '排队失败后保留的草稿');
+      const attempted = state.calls.filter(call => call.path.endsWith('/messages'));
+      assert.equal(attempted.length, 2); assert.equal(attempted[1].input.mode, 'queue');
+      assert.equal(attempted[1].input.images.length, 1);
+      // 上传完成会替换图片的临时 ID，等待旧缩略图退出动画后核对最终仍有且只有一张。
+      await page.waitForFunction(() => document.querySelectorAll('.remove-image[aria-label="移除图片：synthetic.png"]').length === 1);
+      await page.getByRole('button', { name: '移除图片：synthetic.png', exact: true }).waitFor();
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
+    finally { await page.screenshot({ path: path.join(output, `queue-failure-${viewport.width}.png`), animations: 'disabled' }); result.calls = state.calls; results.push(result); await context.close(); }
   }
 } finally {
   fs.writeFileSync(path.join(output, 'managed-controls.json'), JSON.stringify({ environment: 'Docker Chromium with synthetic HTTP/SSE', results, errors }, null, 2));

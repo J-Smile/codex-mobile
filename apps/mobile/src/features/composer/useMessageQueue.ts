@@ -22,13 +22,18 @@ export function useMessageQueue(options: { threadId: () => string; authenticated
   let reader: AbortController | undefined;
   let writer: AbortController | undefined;
 
-  function acceptSnapshot(snapshot: QueueSnapshot, threadId = options.threadId()) {
+  function acceptSnapshot(snapshot: QueueSnapshot | null, threadId = options.threadId()) {
     if (threadId !== options.threadId() || !options.authenticated()) return;
     reader?.abort();
     reader = undefined;
     queue.value = snapshot;
     loading.value = false;
     error.value = '';
+  }
+
+  function acceptError(message: string | null, threadId = options.threadId()) {
+    if (threadId !== options.threadId() || !options.authenticated()) return;
+    error.value = message || '';
   }
 
   async function reload() {
@@ -110,5 +115,5 @@ export function useMessageQueue(options: { threadId: () => string; authenticated
     void reload();
   }, { immediate: true });
   onScopeDispose(() => { generation++; reader?.abort(); writer?.abort(); });
-  return { queue, loading, busy, error, acceptSnapshot, reload, remove, send, edit, reorder };
+  return { queue, loading, busy, error, acceptSnapshot, acceptError, reload, remove, send, edit, reorder };
 }

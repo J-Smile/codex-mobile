@@ -173,6 +173,7 @@ const { status: streamStatus, loading: loadingInitial, error: connectionError, r
   snapshot: applySnapshot,
   update: applyUpdate,
   queue: messageQueue.acceptSnapshot,
+  queueError: messageQueue.acceptError,
   expired: expireConnection,
 });
 const createdThread = useCreatedThread(submissions, () => selectedId.value, () => authenticated.value, () => streamStatus.value === 'connected');
@@ -991,7 +992,8 @@ function applySnapshot(snapshot: StreamSnapshot) {
       createdDrafts.delete(snapshot.thread.id);
     }
   }
-  if (snapshot.queue) messageQueue.acceptSnapshot(snapshot.queue, snapshot.thread.id);
+  if (snapshot.queue !== undefined) messageQueue.acceptSnapshot(snapshot.queue, snapshot.thread.id);
+  if (snapshot.queueError !== undefined) messageQueue.acceptError(snapshot.queueError, snapshot.thread.id);
   reconcilePending();
   void scrollBottom();
   if (historyGap && !historyRequest) void loadOlder();

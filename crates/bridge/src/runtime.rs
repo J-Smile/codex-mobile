@@ -242,17 +242,6 @@ pub fn local_initialize(message: &Value) -> bool {
         && (message["id"].is_string() || message["id"].is_i64())
         && message["params"]["capabilities"]["explicitGatewayOauth"] == true
 }
-pub fn supported_initialize(message: &Value) -> bool {
-    message["userAgent"].as_str().is_some_and(|agent| {
-        [
-            "Codex Desktop/0.171.0-alpha.13 ",
-            "Codex Desktop/0.171.0-alpha.13.2 ",
-        ]
-        .iter()
-        .any(|version| agent.starts_with(version))
-    })
-}
-
 pub fn proxy_main(args: Vec<String>) -> Result<i32> {
     if args.first().is_some_and(|arg| arg == "--desktop-launch") {
         let enabled = match args.get(1).map(String::as_str) {

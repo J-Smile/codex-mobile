@@ -134,3 +134,34 @@ test('队列读取挂起会释放加载状态，保留已有消息并允许手�
   assert.equal(queue.error.value, '');
   assert.deepEqual(queue.queue.value, original);
 });
+
+test('队列局部错误保留同连接消息，成功读取清错，连接换代显式清空旧队列', async t => {
+  const original = snapshot('original', ['a']);
+  let pending;
+  const { queue, threadId, authenticated } = fixture(t, () => pending?.promise || Promise.resolve(response(original)));
+  await setImmediate();
+  queue.acceptError('当前 Codex 版本不支持读取待执行队列', 'first');
+  assert.deepEqual(queue.queue.value, original);
+  assert.match(queue.error.value, /不支持读取/);
+  await queue.reload();
+  assert.equal(queue.error.value, '');
+  pending = deferred();
+  const reading = queue.reload();
+  queue.acceptSnapshot(null, 'first');
+  assert.equal(queue.queue.value, null);
+  pending.resolve(response(original));
+  await reading;
+  assert.equal(queue.queue.value, null);
+  queue.acceptError('新连接队列读取失败', 'first');
+  assert.equal(queue.error.value, '新连接队列读取失败');
+  queue.acceptError(null, 'first');
+  assert.equal(queue.error.value, '');
+  threadId.value = 'second';
+  await nextTick();
+  queue.acceptError('旧聊天错误', 'first');
+  assert.equal(queue.error.value, '');
+  authenticated.value = false;
+  await nextTick();
+  queue.acceptError('已注销错误', 'second');
+  assert.equal(queue.error.value, '');
+});

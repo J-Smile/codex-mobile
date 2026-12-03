@@ -1042,3 +1042,114 @@ async fn queue_rejects_unowned_threads_and_malformed_edit_before_writing() {
     desktop.close().await;
     desktop.session.close().await;
 }
+
+#[tokio::test]
+async fn queue_read_failures_stay_local_and_reconnection_discards_old_queue() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let desktop = desktop(&f).await;
+    let id = create(&desktop, &f, &mock).await;
+    mock.reject_queue_list.store(true, Ordering::Release);
+    let mut updates = desktop.subscribe(&id);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if updates.borrow().queue_error.is_some() {
+                break;
+            }
+            updates.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let first = updates.borrow().clone();
+    assert!(first.error.is_none());
+    assert!(first.queue.is_none());
+    assert!(first.snapshot.is_some());
+    let generation = first.owner.unwrap();
+    desktop
+        .send_message(
+            &id,
+            "初次队列失败仍可发送",
+            "queue-read-start",
+            &[],
+            &MessageModel::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mock.count("turn/start").await, 1);
+
+    mock.reject_queue_list.store(false, Ordering::Release);
+    desktop
+        .enqueue(&id, "保留队列", "saved-queue", &[])
+        .await
+        .unwrap();
+    let queue = desktop.queue(&id).await.unwrap();
+    assert_eq!(queue["messages"].as_array().unwrap().len(), 1);
+    assert!(updates.borrow().queue_error.is_none());
+    mock.reject_queue_list.store(true, Ordering::Release);
+    mock.broadcasts
+        .send(json!({"method":"thread/queue/changed","params":{"threadId":id}}))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if updates.borrow().queue_error.is_some() {
+                break;
+            }
+            updates.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(updates.borrow().queue, Some(queue));
+    assert!(updates.borrow().error.is_none());
+    desktop
+        .send_message(
+            &id,
+            "队列刷新失败仍可立即追加",
+            "queue-read-steer",
+            &[],
+            &MessageModel::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mock.count("turn/steer").await, 1);
+    let live = desktop.snapshot(&id).await.unwrap();
+    assert_eq!(live["connection"], "live");
+    let turn = live["turns"].as_array().unwrap().last().unwrap().clone();
+    let mut completed = turn;
+    completed["status"] = json!("completed");
+    mock.broadcasts
+        .send(json!({"method":"turn/completed","params":{"threadId":id,"turn":completed}}))
+        .unwrap();
+    snapshot_matching(&desktop, &id, |snapshot| {
+        snapshot["turns"].as_array().unwrap().last().unwrap()["status"] == "completed"
+    })
+    .await;
+
+    mock.disconnect();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let view = updates.borrow().clone();
+            if view
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner != &generation)
+                && view.queue_error.is_some()
+            {
+                assert!(view.queue.is_none());
+                assert!(view.error.is_none());
+                break;
+            }
+            updates.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    mock.reject_queue_list.store(false, Ordering::Release);
+    desktop.queue(&id).await.unwrap();
+    assert!(updates.borrow().queue_error.is_none());
+    assert_eq!(mock.count("turn/start").await, 1);
+    assert_eq!(mock.count("turn/steer").await, 1);
+    desktop.close().await;
+    desktop.session.close().await;
+}

@@ -109,19 +109,6 @@ impl Session {
                 }
                 let connection =
                     AppServerConnection::connect_broker(&runtime.url, &runtime.auth_token).await?;
-                let verified = crate::runtime::supported_initialize(&connection.initialized);
-                #[cfg(test)]
-                let verified = verified
-                    || self
-                        .shared_fixture
-                        .load(std::sync::atomic::Ordering::Acquire);
-                if !verified {
-                    connection.close();
-                    return Err(BridgeError::unavailable(
-                        "当前官方协议尚未验收，手机仅提供历史只读。",
-                    )
-                    .before_send());
-                }
                 let home = connection.initialized["codexHome"].as_str().map(Path::new);
                 let expected = std::fs::canonicalize(&self.paths.codex_home).ok();
                 if home

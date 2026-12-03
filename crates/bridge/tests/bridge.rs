@@ -356,10 +356,11 @@ async fn update_settings_report_running_versions_without_waiting_for_app_server(
     );
     *mock.user_agent.lock().await = "codex_cli_rs/0.172.0 (Mac OS 27.0.1; arm64)".into();
     mock.reject_init.store(false, Ordering::Release);
-    assert!(server.app.session.connect().await.is_err());
+    // 版本文本只用于展示，成功握手仍按原实例和工具归属接入。
+    server.app.session.connect().await.unwrap();
     assert_eq!(
         read().await["appServer"],
-        json!({"connected":false,"native":false,"controls":false,"version":null})
+        json!({"connected":true,"native":true,"controls":true,"version":"0.172.0"})
     );
     server.stop().await.unwrap();
 }

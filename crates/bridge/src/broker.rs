@@ -531,16 +531,15 @@ pub(crate) async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 line=input.next_line()=>match line? {
                     Some(line)=>match serde_json::from_str::<Value>(&line) {
                         Ok(message)=>{
-                            let ready = record.state == "starting" && initialized.as_ref().is_some_and(|reply: &Value| {
+                            let ready = record.state == "starting" && initialized.as_ref().is_some_and(|_| {
                                 message["method"] == "initialized"
-                                    || (reply["userAgent"].as_str().is_some_and(|agent| agent.starts_with("Codex Desktop/0.171.0-alpha.13.2 "))
-                                        && message["method"].is_string() && message["method"] != "initialize" && valid_id(&message["id"]))
+                                    || (message["method"].is_string() && message["method"] != "initialize" && valid_id(&message["id"]))
                             });
                             if let Some(message)=router.outgoing(None,message,initialized.as_ref()) {
                                 if message.get("error").is_some() { write_line(&mut output,&message).await?; }
                                 else { write_line(&mut writer,&message).await?; }
                             }
-                            // 当前桌面在初始化回执后直接请求账号，不再发送 initialized；以真实后续请求确认握手完成。
+                            // 官方可省略 initialized；成功回执后的真实请求同样确认握手完成。
                             if ready { record.state="ready".into();record.publish(&directory)?; }
                         },
                         // 非 RPC 输入仍交由官方解释，不伪装成成功或重新启动后端。
@@ -552,7 +551,7 @@ pub(crate) async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     Some(line)=>{
                         let value: Value=serde_json::from_str(&line).unwrap_or(Value::Null);
                         if initialized.is_none() && value.get("method").is_none() && value["id"]==init["id"] {
-                            if crate::runtime::supported_initialize(&value["result"]) && value["result"]["codexHome"].as_str().is_some_and(|home| std::fs::canonicalize(home).ok().as_ref()==Some(&record.codex_home)) {
+                            if value.get("error").is_none_or(Value::is_null) && value["result"]["codexHome"].as_str().is_some_and(|home| std::fs::canonicalize(home).ok().as_ref()==Some(&record.codex_home)) {
                                 initialized=Some(value["result"].clone());
                             }
                             output.write_all(line.as_bytes()).await?;output.write_all(b"\n").await?;output.flush().await?;
@@ -921,11 +920,30 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_wire_uses_one_stdio_initialize_and_keeps_desktop_subscription() {
-        authenticated_wire_handshake(false).await;
-        authenticated_wire_handshake(true).await;
+        for agent in [
+            "Codex Desktop/0.171.0-alpha.13.2 (fixture)",
+            "Codex Desktop/0.173.0-alpha.4.1 (fixture)",
+            "Codex Desktop/99.0.0 (fixture)",
+            "official-version-format-changed",
+        ] {
+            for without_notification in [false, true] {
+                authenticated_wire_handshake(without_notification, agent, "success").await;
+            }
+        }
     }
 
-    async fn authenticated_wire_handshake(without_notification: bool) {
+    #[tokio::test]
+    async fn failed_initialize_or_wrong_directory_never_publishes_ready() {
+        for response in ["error", "wrong-home"] {
+            authenticated_wire_handshake(true, "Codex Desktop/99.0.0 (fixture)", response).await;
+        }
+    }
+
+    async fn authenticated_wire_handshake(
+        without_notification: bool,
+        agent: &'static str,
+        response: &'static str,
+    ) {
         use crate::{app_server::AppServerConnection, process_identity::ProcessIdentity};
         use std::sync::{Arc, Mutex};
         let temp = tempfile::tempdir().unwrap();
@@ -963,17 +981,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(serde_json::from_str(&initial).unwrap());
-            let agent = if without_notification {
-                "Codex Desktop/0.171.0-alpha.13.2 (fixture)"
-            } else {
-                "Codex Desktop/0.171.0-alpha.13 (fixture)"
-            };
-            write_line(
-                &mut writer,
-                &json!({"id":7,"result":{"userAgent":agent,"codexHome":home}}),
-            )
-            .await
-            .unwrap();
+            let mut reply = json!({"id":7,"result":{"userAgent":agent,"codexHome":home}});
+            if response == "error" {
+                reply["error"] = json!({"code":-32602,"message":"initialize rejected"});
+            } else if response == "wrong-home" {
+                reply["result"]["codexHome"] = json!(home.join("other-profile"));
+            }
+            write_line(&mut writer, &reply).await.unwrap();
             while let Some(line) = reader.next_line().await.unwrap() {
                 let value: Value = serde_json::from_str(&line).unwrap();
                 observed.lock().unwrap().push(value.clone());
@@ -1031,6 +1045,26 @@ mod tests {
         let resumed: Value =
             serde_json::from_str(&desktop_reader.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(resumed["id"], 7);
+        if response != "success" {
+            let failure = AppServerConnection::connect_broker(&endpoint, &token)
+                .await
+                .err()
+                .unwrap();
+            assert!(failure.before_send);
+            desktop_writer.shutdown().await.unwrap();
+            task.await.unwrap().unwrap();
+            native_task.await.unwrap();
+            assert_eq!(
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|call| call["method"] == "initialize")
+                    .count(),
+                1
+            );
+            return;
+        }
         let phone = AppServerConnection::connect_broker(&endpoint, &token)
             .await
             .unwrap();
@@ -1212,7 +1246,9 @@ mod tests {
         let phone = crate::app_server::AppServerConnection::connect_broker(&endpoint, &token)
             .await
             .unwrap();
-        assert_eq!(phone.initialized, initialized["result"]);
+        let mut expected = initialized["result"].clone();
+        expected["codexMobileNativeImages"] = json!(true);
+        assert_eq!(phone.initialized, expected);
         let phone_loaded = phone.rpc("thread/loaded/list", json!({})).await.unwrap();
         assert_eq!(phone_loaded["data"], json!([]));
         let unknown_route = phone

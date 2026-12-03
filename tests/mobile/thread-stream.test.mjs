@@ -21,11 +21,15 @@ function fixture(t, onUpdate) {
   const authenticated = ref(true);
   const snapshots = [];
   const updates = [];
+  const queues = [];
+  const queueErrors = [];
   let expired = 0;
   const scope = effectScope();
   const stream = scope.run(() => useThreadStream({
     threadId: () => threadId.value, authenticated: () => authenticated.value,
     snapshot: (value) => snapshots.push(value), update: (value) => { onUpdate?.(value); updates.push(value); },
+    queue: (value, thread) => queues.push({ value, thread }),
+    queueError: (message, thread) => queueErrors.push({ message, thread }),
     expired: () => { expired++; authenticated.value = false; },
   }));
   t.after(() => {
@@ -35,7 +39,7 @@ function fixture(t, onUpdate) {
       else globalThis[key] = value;
     }
   });
-  return { scope, stream, document, window, sources, threadId, snapshots, updates, expired: () => expired };
+  return { scope, stream, document, window, sources, threadId, authenticated, snapshots, updates, queues, queueErrors, expired: () => expired };
 }
 
 test('增量只更新变化轮次，保留更早历史及正文引用，确认消息后清理临时条目', () => {
@@ -270,4 +274,31 @@ test('后台静默超过三个心跳周期时直接恢复实时流，无需等�
   assert.equal(f.sources.length, 2);
   f.sources[1].emit('snapshot', { connection: 'live', turns: [] });
   assert.equal(f.stream.status.value, 'connected');
+});
+
+test('队列错误与清空只更新队列，正文保持连接且旧聊天事件不能串入', async t => {
+  const f = fixture(t);
+  const first = f.sources[0];
+  first.emit('snapshot', { connection: 'live', turns: [], queue: null, queueError: '初次队列读取失败' });
+  first.emit('queue-error', { message: '当前 Codex 版本不支持读取待执行队列' });
+  assert.equal(f.stream.status.value, 'connected');
+  assert.equal(f.stream.error.value, '');
+  assert.deepEqual(f.queueErrors, [{ message: '当前 Codex 版本不支持读取待执行队列', thread: 'first' }]);
+  first.emit('update', { connection: 'live', turns: [] });
+  assert.equal(f.updates.length, 1);
+  first.emit('queue', null);
+  first.emit('queue-error', { message: null });
+  assert.deepEqual(f.queues, [{ value: null, thread: 'first' }]);
+  assert.equal(f.queueErrors.at(-1).message, null);
+  f.threadId.value = 'second';
+  await nextTick();
+  first.emit('queue-error', { message: '旧聊天错误' });
+  first.emit('queue', { revision: 'old', messages: [] });
+  assert.equal(f.queueErrors.length, 2);
+  assert.equal(f.queues.length, 1);
+  const second = f.sources[1];
+  f.authenticated.value = false;
+  await nextTick();
+  second.emit('queue-error', { message: '已注销错误' });
+  assert.equal(f.queueErrors.length, 2);
 });

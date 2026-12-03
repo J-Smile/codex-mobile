@@ -57,7 +57,8 @@ export type StreamSnapshot = Omit<HistoryPage, 'nextCursor'> & {
   changedFileCount?: number;
   connection: 'live' | 'history';
   interactions?: PendingInteraction[];
-  queue?: QueueSnapshot;
+  queue?: QueueSnapshot | null;
+  queueError?: string | null;
 };
 
 type StreamTextAppend = { turnId: string; itemId: string; offset: number; text: string };

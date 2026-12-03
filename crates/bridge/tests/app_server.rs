@@ -385,3 +385,108 @@ async fn rpc_error_preserves_details_without_claiming_no_side_effects() {
     );
     fixture.await.unwrap();
 }
+
+#[tokio::test]
+async fn compatibility_messages_require_specific_rpc_evidence_and_keep_delivery_unknown() {
+    let image = json!({"input":[{"type":"localImage","path":"/fixture/image.png"}]});
+    let text = json!({"input":[{"type":"text","text":"合成输入"}]});
+    let cases = vec![
+        (
+            "thread/queue/list",
+            json!({}),
+            -32601,
+            "Method not found",
+            Some("读取待执行队列"),
+        ),
+        (
+            "thread/queue/add",
+            image.clone(),
+            -32601,
+            "Method not found",
+            Some("添加待执行消息"),
+        ),
+        (
+            "turn/start",
+            image.clone(),
+            -32602,
+            "unknown variant `localImage`, expected `text`",
+            Some("发送原生图片"),
+        ),
+        (
+            "turn/start",
+            text,
+            -32602,
+            "unknown variant `localImage`, expected `text`",
+            None,
+        ),
+        (
+            "turn/start",
+            image.clone(),
+            -32602,
+            "fixture rejected",
+            None,
+        ),
+        (
+            "turn/start",
+            image.clone(),
+            -32602,
+            "permission denied reading localImage",
+            None,
+        ),
+        (
+            "turn/start",
+            image.clone(),
+            -32602,
+            "unsupported image size",
+            None,
+        ),
+        (
+            "turn/start",
+            image,
+            -32000,
+            "unknown variant `localImage`, expected `text`",
+            None,
+        ),
+    ];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let responses = cases.clone();
+    let fixture = tokio::spawn(async move {
+        let mut socket = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        initialize(&mut socket).await;
+        for (method, params, code, message, _) in responses {
+            let request = read_json(&mut socket).await;
+            assert_eq!(request["method"], method);
+            assert_eq!(request["params"], params);
+            send_json(&mut socket, json!({"id":request["id"],"error":{"code":code,"message":message,"data":{"fixture":"preserved"}}})).await;
+        }
+        let last = read_json(&mut socket).await;
+        send_json(&mut socket, json!({"id":last["id"],"result":{"ok":true}})).await;
+    });
+    let connection = AppServerConnection::connect(&endpoint).await.unwrap();
+    for (method, params, code, message, feature) in cases {
+        let failure = connection.rpc(method, params).await.unwrap_err();
+        if let Some(feature) = feature {
+            assert!(failure.message.contains(feature), "{}", failure.message);
+            assert!(failure
+                .message
+                .contains("请检查官方 Codex 与 Codex Mobile 更新"));
+        } else {
+            assert_eq!(failure.message, message);
+        }
+        assert_eq!(
+            failure.rpc_error.as_deref(),
+            Some(&json!({"code":code,"message":message,"data":{"fixture":"preserved"}}))
+        );
+        assert!(!failure.before_send);
+        assert!(failure.outcome.is_none());
+        assert!(connection.is_alive());
+    }
+    assert_eq!(
+        connection.rpc("thread/read", json!({})).await.unwrap(),
+        json!({"ok":true})
+    );
+    fixture.await.unwrap();
+}

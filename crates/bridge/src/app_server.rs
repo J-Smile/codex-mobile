@@ -625,7 +625,46 @@ impl AppServerConnection {
         })
         .await
         {
-            Ok(result) => result,
+            Ok(result) => result.map_err(|mut error| {
+                let code = error.rpc_error.as_ref().and_then(|rpc| rpc["code"].as_i64());
+                let unsupported = if code == Some(-32601) {
+                    Some(match method {
+                        "thread/queue/list" => "读取待执行队列",
+                        "thread/queue/add" => "添加待执行消息",
+                        "thread/queue/update" => "编辑待执行消息",
+                        "thread/queue/delete" => "删除待执行消息",
+                        "thread/queue/reorder" => "调整待执行消息顺序",
+                        "thread/queue/start" => "执行待执行消息",
+                        "turn/start" => "发送消息",
+                        "turn/steer" => "追加当前任务输入",
+                        "turn/interrupt" => "停止任务",
+                        "thread/read" | "thread/resume" => "读取聊天实时状态",
+                        "thread/unsubscribe" => "退出聊天实时订阅",
+                        "thread/settings/update" => "更新聊天设置",
+                        "thread/goal/get" => "读取任务目标",
+                        "thread/goal/set" => "设置任务目标",
+                        "thread/goal/clear" => "结束任务目标",
+                        "mcpServerStatus/list" => "读取官方桌面工具",
+                        "mcpServer/tool/call" | "tools/call" => "调用官方桌面工具",
+                        _ => method,
+                    })
+                } else if code == Some(-32602)
+                    && error.message.contains("unknown variant `localImage`")
+                    && params["input"].as_array().is_some_and(|items| {
+                        items.iter().any(|item| item["type"] == "localImage")
+                    })
+                {
+                    Some("发送原生图片")
+                } else {
+                    None
+                };
+                if let Some(feature) = unsupported {
+                    error.message = format!(
+                        "当前 Codex 版本不支持{feature}，请检查官方 Codex 与 Codex Mobile 更新后重试。"
+                    );
+                }
+                error
+            }),
             Err(_) => Err(delivery.error(BridgeError::unavailable(
                 "App Server 响应超时，请先确认操作结果，避免重复发送。",
             ))),

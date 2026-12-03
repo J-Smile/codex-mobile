@@ -48,7 +48,8 @@ export function useThreadStream(options: {
   authenticated: () => boolean;
   snapshot: (snapshot: StreamSnapshot) => void;
   update: (update: StreamUpdate) => void;
-  queue?: (queue: QueueSnapshot, threadId: string) => void;
+  queue?: (queue: QueueSnapshot | null, threadId: string) => void;
+  queueError?: (message: string | null, threadId: string) => void;
   expired: () => void;
 }) {
   const status = ref<'connecting' | 'connected' | 'disconnected' | 'history'>('connecting');
@@ -153,7 +154,12 @@ export function useThreadStream(options: {
     current.addEventListener('queue', (event) => {
       if (!relevant()) return;
       lastActivity = Date.now();
-      options.queue?.(JSON.parse((event as MessageEvent).data) as QueueSnapshot, threadId);
+      options.queue?.(JSON.parse((event as MessageEvent).data) as QueueSnapshot | null, threadId);
+    });
+    current.addEventListener('queue-error', (event) => {
+      if (!relevant()) return;
+      lastActivity = Date.now();
+      options.queueError?.(JSON.parse((event as MessageEvent).data).message, threadId);
     });
     current.addEventListener('heartbeat', () => { if (relevant()) lastActivity = Date.now(); });
     current.onerror = () => {
