@@ -22,7 +22,7 @@ async fn unverified_previous_release_is_never_started_as_fallback() {
     let data = f.path().join("data");
     let old = candidate(&f.path().join("old"), "ready-0.3.0", "0.3.0");
     std::fs::remove_file(old.root.join("release.json")).unwrap();
-    let missing = candidate(&f.path().join("failed"), "fail", "0.5.0");
+    let missing = candidate(&f.path().join("failed"), "fail", env!("CARGO_PKG_VERSION"));
     write_private(
         &data.join("updates/native/installed.json"),
         &serde_json::to_vec(&updates::Installation {
@@ -144,7 +144,8 @@ async fn launcher_follows_installation_and_falls_back_when_current_is_missing() 
     let old = candidate(&f.path().join("old"), "ready-0.3.0", "0.3.0");
     let missing = Candidate {
         root: f.path().join("missing"),
-        version: "0.4.0".into(),
+        // 保持当前构建的回退场景，避免发版后误走旧安装记录的保护分支。
+        version: env!("CARGO_PKG_VERSION").into(),
         executable: f.path().join("missing/app"),
         archive_executable: None,
     };
@@ -166,7 +167,10 @@ async fn launcher_follows_installation_and_falls_back_when_current_is_missing() 
     );
     let installed = updates::installed(&data).unwrap().unwrap();
     assert_eq!(installed.current.version, old.version);
-    assert_eq!(installed.failed_version.as_deref(), Some("0.4.0"));
+    assert_eq!(
+        installed.failed_version.as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
     assert!(
         !updates::redirect_installed(&data, &["--update-ready".into()])
             .await

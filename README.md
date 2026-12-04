@@ -276,8 +276,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 本机完成首次安装后，后续流程为“提交源码 → GitHub 编译打包 → GitHub Release → 桌面拉取更新”，无需在本地重新编译安装包。
 
 1. 准备新版本时执行 `npm run release:version -- 0.3.20`（示例，实际版本必须高于已发布版本）。这只同步 package.json、npm 锁文件、Cargo.toml、Cargo.lock 与 Tauri 配置中的版本，不运行编译，也不提交或推送代码。
-2. 提交并推送本次源码。在 [Build and release](https://github.com/J-Smile/codex-mobile/actions/workflows/release.yml) 中选择 **Run workflow**，选择包含修改的分支，勾选 **publish** 后运行。两平台测试、打包通过后，工作流以该次提交创建版本标签并发布正式 Release。也可以推送与源码版本一致的标签触发发布。日常发布优先从 `main` 手动运行，默认分支成功打包后保存可供后续版本和标签复用的 Rust 依赖缓存。
-3. 桌面每 15 分钟检查公开的正式 Release，也可手动检查，无需配置 token。发现更高版本后下载 CI 生成的 ZIP、验证 SHA-256，并切换到新版。电脑只下载和运行成品，不执行 npm、Cargo 或 C++ 编译。
+2. 改号后运行 `npm test`，验证最终版本的源码。版本号参与升级判断，改号前的测试结果不能替代本轮验证；`npm run release:check` 只检查版本元数据一致性。
+3. 验证通过后提交并推送本次源码。在 [Build and release](https://github.com/J-Smile/codex-mobile/actions/workflows/release.yml) 中选择 **Run workflow**，选择包含修改的分支，勾选 **publish** 后运行。两平台测试、打包通过后，工作流以该次提交创建版本标签并发布正式 Release。也可以推送与源码版本一致的标签触发发布。日常发布优先从 `main` 手动运行，默认分支成功打包后保存可供后续版本和标签复用的 Rust 依赖缓存。
+4. 桌面每 15 分钟检查公开的正式 Release，也可手动检查，无需配置 token。发现更高版本后下载 CI 生成的 ZIP、验证 SHA-256，并切换到新版。电脑只下载和运行成品，不执行 npm、Cargo 或 C++ 编译。
 
 检查后可以展开“版本更新内容”，查看 GitHub Release 的版本号、发布日期与更新说明；已经是最新版时也可查看。手动准备好更新后，“安装 v版本号 并重启”会切换到下载的新版本。
 
