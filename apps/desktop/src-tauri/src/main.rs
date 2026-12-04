@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod workspace;
+
 use codex_mobile_bridge::{
     host::Host, paths::Paths, updates, usage::UsageQuery, BridgeError, Result,
 };
@@ -14,6 +16,7 @@ struct AppState {
     host: Arc<Host>,
     binaries: PathBuf,
     update_operation: Mutex<()>,
+    workspace_open: Mutex<()>,
 }
 #[tauri::command]
 async fn status(state: State<'_, AppState>) -> Result<Value> {
@@ -160,7 +163,7 @@ async fn apply_update(app: tauri::AppHandle) -> Result<()> {
 }
 
 fn show(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -187,6 +190,25 @@ fn main() {
             return;
         }
     }
+    let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        status,
+        read_usage,
+        get_autostart,
+        set_autostart,
+        start_service,
+        configure_relay,
+        relay_approval,
+        link_relay_desktop,
+        decide_relay_approval,
+        revoke_relay_phone,
+        retry_sync,
+        open_external,
+        workspace::open_workspace,
+        workspace::hide_workspace,
+        workspace::set_workspace_theme,
+        check_update,
+        apply_update
+    ];
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if !args.iter().any(|arg| arg == "--autostart") {
@@ -217,23 +239,18 @@ fn main() {
                 .build(),
         )
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![
-            status,
-            read_usage,
-            get_autostart,
-            set_autostart,
-            start_service,
-            configure_relay,
-            relay_approval,
-            link_relay_desktop,
-            decide_relay_approval,
-            revoke_relay_phone,
-            retry_sync,
-            open_external,
-            check_update,
-            apply_update
-        ])
+        .invoke_handler(move |invoke| {
+            if invoke.message.webview().label() != "main" {
+                return false;
+            }
+            commands(invoke)
+        })
         .setup(|app| {
+            // Windows 将窗口操作并入客户端工具栏，避免叠加两层标题栏。
+            #[cfg(windows)]
+            if let Some(window) = app.get_window("main") {
+                window.set_decorations(false)?;
+            }
             // Keep an enabled login entry pointing at the current installed version.
             if !cfg!(debug_assertions) && app.autolaunch().is_enabled().unwrap_or(false) {
                 let _ = app.autolaunch().enable();
@@ -262,6 +279,7 @@ fn main() {
                 host: host.clone(),
                 binaries,
                 update_operation: Mutex::new(()),
+                workspace_open: Mutex::new(()),
             });
             let show_item = tauri::menu::MenuItem::with_id(
                 app,
@@ -342,9 +360,18 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+            }
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
+            ) {
+                let _ = workspace::resize(window);
             }
         })
         .run(tauri::generate_context!())

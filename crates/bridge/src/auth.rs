@@ -101,6 +101,15 @@ impl Auth {
         if !bool::from(self.key.as_bytes().ct_eq(candidate.as_bytes())) {
             return Err(BridgeError::new(401, "连接密钥不正确。"));
         }
+        self.issue_session()
+    }
+    pub(crate) fn native_session(&mut self, cookie: Option<String>) -> Result<Option<String>> {
+        if cookie.is_some_and(|cookie| self.valid_session(crate::digest(&cookie)).is_ok()) {
+            return Ok(None);
+        }
+        self.issue_session().map(Some)
+    }
+    fn issue_session(&mut self) -> Result<String> {
         let token = random_token();
         self.sessions
             .insert(crate::digest(&token), crate::now_ms() + SESSION_AGE);
@@ -113,7 +122,9 @@ impl Auth {
             .map(str::trim)
             .find_map(|c| c.strip_prefix("cm_session="))
             .unwrap_or("");
-        let owner = crate::digest(token);
+        self.valid_session(crate::digest(token))
+    }
+    fn valid_session(&self, owner: String) -> Result<(String, i64)> {
         self.sessions
             .get(&owner)
             .filter(|e| **e > crate::now_ms())

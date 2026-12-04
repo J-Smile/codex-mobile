@@ -1,33 +1,82 @@
 <script setup lang="ts">
-import { computed, ref, useId, watch } from 'vue';
-import { ArrowDown, ArrowUp, Delete, EditPen, Top, List, Loading } from '@element-plus/icons-vue';
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
+import { ArrowDown, ArrowUp, Delete, EditPen, Top, List, Loading, MoreFilled } from '@element-plus/icons-vue';
 import type { QueueSnapshot } from '../../types';
 import type { QueueActions } from './useMessageQueue';
 import { splitDraftContext } from './composerContext';
+import { userMessageContent } from '../conversation/itemPresentation';
+import { threadUrl } from '../../api';
+import { mediaUrl } from '../../relayMedia';
 import CollapseMotion from '../../components/CollapseMotion.vue';
 import NativeSheet from '../../components/NativeSheet.vue';
 
-const props = defineProps<{ queue: QueueSnapshot | null; loading: boolean; busy: boolean; error: string; actions: QueueActions; disabled?: boolean; compact?: boolean; capabilities?: Record<string, boolean>; active?: boolean }>();
+const props = defineProps<{ threadId: string; queue: QueueSnapshot | null; loading: boolean; busy: boolean; error: string; actions: QueueActions; disabled?: boolean; compact?: boolean; desktop?: boolean; capabilities?: Record<string, boolean>; active?: boolean }>();
 const emit = defineEmits<{ reload: []; expand: [] }>();
 const id = useId();
 const expanded = ref(false);
-const editing = ref<{ id: string; prompt: string; revision: string }>();
-function edit(message: { id: string; prompt: string }) {
-  if (props.queue) editing.value = { id: message.id, prompt: message.prompt, revision: props.queue.revision };
+const queueElement = ref<HTMLElement>();
+const menu = ref<HTMLElement>();
+const menuMessage = ref('');
+const menuPosition = ref({ left: '0px', bottom: '0px' });
+let menuAnchor: HTMLElement | undefined;
+const menuRow = computed(() => rows.value.find(message => message.id === menuMessage.value));
+const menuIndex = computed(() => rows.value.findIndex(message => message.id === menuMessage.value));
+const editing = ref<{ id: string; prompt: string; prefix: string; revision: string }>();
+function edit(message: { id: string; prompt: string; attachmentCount?: number }) {
+  menu.value?.hidePopover();
+  const content = userMessageContent(message.prompt, !!message.attachmentCount);
+  if (props.queue) editing.value = { id: message.id, prompt: content.text, prefix: content.prefix, revision: props.queue.revision };
 }
 async function save() {
   const draft = editing.value;
-  if (draft && await props.actions.edit?.(draft.id, draft.prompt, draft.revision)) editing.value = undefined;
+  if (draft && await props.actions.edit?.(draft.id, draft.prefix + draft.prompt, draft.revision)) editing.value = undefined;
 }
 function move(index: number) {
+  menu.value?.hidePopover();
   if (!props.queue || index <= 0) return;
   const ids = props.queue.messages.map(message => message.id);
   [ids[index - 1], ids[index]] = [ids[index]!, ids[index - 1]!];
   void props.actions.reorder?.(ids, props.queue.revision);
 }
-const rows = computed(() => (props.queue?.messages || []).map(message => ({ ...message, preview: splitDraftContext(message.prompt) })));
-const revealed = computed(() => expanded.value && !props.compact);
-watch(() => rows.value.length, count => { if (!count) expanded.value = false; });
+const rows = computed(() => (props.queue?.messages || []).map(message => ({ ...message,
+  preview: splitDraftContext(userMessageContent(message.prompt, !!message.attachmentCount).text),
+  imageUrls: (message.images || []).map(path => mediaUrl(threadUrl(props.threadId, 'attachment') + '?' + new URLSearchParams({ queueMessageId: message.id, path }))),
+})));
+const revealed = computed(() => (props.desktop || expanded.value) && !props.compact);
+watch(() => rows.value.map(message => message.id), ids => {
+  if (!ids.length) expanded.value = false;
+  if (menuMessage.value && !ids.includes(menuMessage.value)) menu.value?.hidePopover();
+  if (editing.value && !ids.includes(editing.value.id)) editing.value = undefined;
+});
+function closeMenu() { menu.value?.hidePopover(); }
+function positionMenu() {
+  if (!menuAnchor) return;
+  const rect = menuAnchor.getBoundingClientRect();
+  menuPosition.value = { left: Math.max(8, Math.min(innerWidth - 216, rect.right - 208)) + 'px', bottom: innerHeight - rect.top + 4 + 'px' };
+}
+function onScroll(event: Event) {
+  if (menuMessage.value && event.target instanceof Element && queueElement.value && event.target.contains(queueElement.value)) positionMenu();
+}
+async function openMenu(messageId: string, event: MouseEvent) {
+  menuAnchor = event.currentTarget as HTMLElement;
+  menuMessage.value = messageId;
+  positionMenu();
+  await nextTick();
+  menu.value?.showPopover();
+  menu.value?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
+}
+function menuKeys(event: KeyboardEvent) {
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+  const buttons = [...(menu.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') || [])];
+  const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+  const target = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
+  buttons[target]?.focus();
+  event.preventDefault();
+}
+watch(() => props.disabled || props.busy || props.loading || props.compact, disabled => { if (disabled) closeMenu(); });
+window.addEventListener('resize', closeMenu);
+window.addEventListener('scroll', onScroll, true);
+onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.removeEventListener('scroll', onScroll, true); });
 function toggle() {
   if (props.compact) { emit('expand'); expanded.value = true; }
   else expanded.value = !expanded.value;
@@ -35,8 +84,8 @@ function toggle() {
 </script>
 
 <template>
-  <section v-if="rows.length || loading || error" class="message-queue" aria-label="待执行消息">
-    <button type="button" class="queue-toggle" :aria-expanded="revealed" :aria-controls="id" @click="toggle">
+  <section v-if="rows.length || loading || error" ref="queueElement" class="message-queue" :class="{ 'desktop-queue': desktop }" aria-label="待执行消息">
+    <button v-if="!desktop" type="button" class="queue-toggle" :aria-expanded="revealed" :aria-controls="id" @click="toggle">
       <span><List aria-hidden="true" />待执行 <span class="queue-count">{{ rows.length }}</span></span>
       <ArrowDown :class="{ expanded: revealed }" aria-hidden="true" />
     </button>
@@ -45,26 +94,38 @@ function toggle() {
     <CollapseMotion :open="revealed">
       <ol :id="id" class="queue-list">
         <li v-for="(message, index) in rows" :key="message.id" class="queue-row">
-          <div class="queued-content">
+          <svg v-if="desktop" class="queue-row-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M4 3v8a2 2 0 0 0 2 2h9m-3-3 3 3-3 3M7 4h5M7 7h5" /></svg>
+          <div class="queued-content" :title="desktop ? message.preview.text : undefined">
             <span v-for="context in message.preview.contexts" :key="context.mention" class="muted small">{{ context.label }} </span>
-            <p>{{ message.preview.text || '附件消息' }}</p>
-            <span v-if="message.attachmentCount" class="muted small">{{ message.attachmentCount }} 个附件</span>
+            <p>{{ message.preview.text || (desktop && message.imageUrls.length ? message.imageUrls.length + ' 张图像' : '附件消息') }}</p>
+            <div v-if="message.imageUrls.length" class="queued-images"><img v-for="(url, index) in message.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" loading="lazy" /></div>
+            <span v-if="message.attachmentCount" class="queued-attachment-count muted small">{{ message.attachmentCount }} 个附件</span>
           </div>
           <div class="queue-actions">
-            <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="disabled || busy || loading" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><Top /></button>
-            <button v-if="capabilities?.queueEdit" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'编辑第 ' + (index + 1) + ' 条消息'" @click="edit(message)"><EditPen /></button>
-            <button v-if="capabilities?.queueReorder && index > 0" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'上移第 ' + (index + 1) + ' 条消息'" @click="move(index)"><ArrowUp /></button>
+            <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="disabled || busy || loading" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><svg v-if="desktop" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M4 4v6h11m-4-4 4 4-4 4" /></svg><Top v-else /><span v-if="desktop">{{ active ? '引导' : '执行' }}</span></button>
+            <button v-if="!desktop && capabilities?.queueEdit" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'编辑第 ' + (index + 1) + ' 条消息'" @click="edit(message)"><EditPen /></button>
+            <button v-if="!desktop && capabilities?.queueReorder && index > 0" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'上移第 ' + (index + 1) + ' 条消息'" @click="move(index)"><ArrowUp /></button>
             <button type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="actions.remove(message.id)"><Delete /></button>
+            <button v-if="desktop && (capabilities?.queueEdit || capabilities?.queueReorder && index > 0)" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><MoreFilled /></button>
           </div>
         </li>
       </ol>
-      <p class="muted small">队列由电脑继续执行，手机断开不影响已提交的任务。</p>
+      <p v-if="!desktop" class="muted small">队列由电脑继续执行，手机断开不影响已提交的任务。</p>
     </CollapseMotion>
   </section>
+  <Teleport to="body">
+    <div v-if="desktop" ref="menu" popover="auto" class="composer-menu queue-menu" role="menu" aria-label="待执行消息操作" :style="menuPosition" @toggle="($event as ToggleEvent).newState === 'closed' && (menuMessage = '')" @keydown="menuKeys">
+      <template v-if="menuRow">
+        <button v-if="capabilities?.queueEdit" type="button" role="menuitem" @click="edit(menuRow)"><EditPen />编辑消息</button>
+        <button v-if="capabilities?.queueReorder && menuIndex > 0" type="button" role="menuitem" @click="move(menuIndex)"><ArrowUp />上移消息</button>
+      </template>
+    </div>
+  </Teleport>
   <NativeSheet :open="!!editing" labelledby="queue-edit-title" @close="editing = undefined">
     <form v-if="editing" @submit.prevent="save">
       <h2 id="queue-edit-title">编辑待执行消息</h2>
       <textarea v-model="editing.prompt" aria-label="待执行内容" class="queue-editor" :disabled="disabled || busy" />
+      <div v-if="rows.find(message => message.id === editing?.id)?.imageUrls.length" class="queued-images"><img v-for="(url, index) in rows.find(message => message.id === editing?.id)?.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" /></div>
       <p class="muted small">已附图片保留。队列变化后请重新打开编辑。</p>
       <p v-if="error" role="alert" class="error-text">{{ error }}</p>
       <button type="button" class="text-button" @click="editing = undefined">取消</button>
@@ -89,6 +150,24 @@ function toggle() {
 .queue-editor { width: 100%; min-height: 120px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--sidebar); color: var(--text); font: inherit; resize: vertical; }
 .queued-content { flex: 1; min-width: 0; padding: 10px 4px; overflow-wrap: anywhere; }
 .queued-content p { margin: 0; white-space: pre-wrap; font-size: 14px; line-height: 1.5; }
+.queued-images { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
+.queued-images img { width: 80px; height: 80px; object-fit: cover; border: 1px solid var(--border); border-radius: 8px; }
 .message-queue > p, .message-queue .muted { overflow-wrap: anywhere; }
+.composer-region .message-queue.desktop-queue { width: calc(100% - 24px); margin-bottom: -1px; padding: 0 8px; border: 1px solid var(--border); border-bottom: 0; border-radius: 20px 20px 0 0; background: var(--page); box-shadow: none; backdrop-filter: none; }
+.desktop-queue .queue-row { align-items: center; gap: 8px; border: 0; min-height: 36px; }
+.queue-row-icon { flex: none; width: 16px; height: 16px; color: var(--muted); }
+.desktop-queue .queued-content { display: flex; align-items: center; gap: 8px; padding: 0; }
+.desktop-queue .queued-content p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.desktop-queue .queued-content > .muted { display: none; }
+.desktop-queue .queued-images { order: -1; flex: none; gap: 4px; margin: 0; }
+.desktop-queue .queued-images img { width: 24px; height: 24px; border-radius: 4px; }
+.desktop-queue .queued-images img:nth-child(n + 3) { display: none; }
+.desktop-queue .queue-actions { flex: none; flex-wrap: nowrap; max-width: none; gap: 0; }
+.desktop-queue .queue-actions .icon-button { width: 28px; min-width: 28px; height: 28px; border-radius: 6px; color: var(--muted); }
+.desktop-queue .queue-actions .icon-button > svg { width: 14px; height: 14px; }
+.desktop-queue .queue-actions .queue-send { display: inline-flex; width: auto; gap: 4px; padding-inline: 8px; background: transparent; font: inherit; font-size: 12px; }
+.desktop-queue .queue-actions .icon-button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.queue-menu.composer-menu { position: fixed; inset: auto; width: 208px; min-width: 0; max-height: calc(100dvh - 80px); margin: 0; padding: 4px; border: 1px solid var(--border); border-radius: 12px; background: var(--page); color: var(--text); box-shadow: 0 4px 20px rgb(0 0 0 / .1); backdrop-filter: none; }
+.queue-menu.composer-menu button { width: 100%; min-height: 40px; padding: 8px 12px; font-size: 13px; border-radius: 8px; }
 @media (prefers-reduced-motion: reduce) { .queue-toggle > svg { transition: none; } }
 </style>

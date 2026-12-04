@@ -137,6 +137,7 @@ pub struct MockDesktop {
     pub pending_turn_threads: Mutex<HashSet<String>>,
     pub reject_queue_delete: AtomicBool,
     pub reject_queue_list: AtomicBool,
+    pub reject_thread_list: AtomicBool,
     pub reject_init: AtomicBool,
     pub native_images: AtomicBool,
     pub user_agent: Mutex<String>,
@@ -149,6 +150,7 @@ pub struct MockDesktop {
     pub broadcasts: broadcast::Sender<Value>,
     pub pending_requests: Mutex<HashMap<String, Value>>,
     pub unsubscribe_gate: Mutex<Option<Arc<Semaphore>>>,
+    pub queue_read_gate: Mutex<Option<Arc<Semaphore>>>,
     codex_home: PathBuf,
     other_home: PathBuf,
     next_turn: AtomicU64,
@@ -199,6 +201,7 @@ impl MockDesktop {
             pending_turn_threads: Mutex::new(HashSet::new()),
             reject_queue_delete: AtomicBool::new(false),
             reject_queue_list: AtomicBool::new(false),
+            reject_thread_list: AtomicBool::new(false),
             reject_init: AtomicBool::new(false),
             native_images: AtomicBool::new(false),
             user_agent: Mutex::new("Codex Desktop/0.171.0-alpha.13 (fixture)".into()),
@@ -211,6 +214,7 @@ impl MockDesktop {
             broadcasts,
             pending_requests: Mutex::new(HashMap::new()),
             unsubscribe_gate: Mutex::new(None),
+            queue_read_gate: Mutex::new(None),
             codex_home: fixture.paths.codex_home.clone(),
             other_home,
             next_turn: AtomicU64::new(1),
@@ -416,12 +420,18 @@ impl MockDesktop {
                 json!({"thread":self.threads.lock().await.get(id).ok_or_else(||"thread not found".to_owned())?["thread"]})
             }
             "thread/list" => {
+                if self.reject_thread_list.load(Ordering::Acquire) {
+                    return Err("fixture thread list rejected".into());
+                }
                 let threads = self.threads.lock().await;
                 let data: Vec<_> = threads
                     .values()
                     .filter(|state| {
                         state["thread"]["attachedToThreadId"] == params["attachedToThreadId"]
                             && (state["thread"]["archived"] == true) == (params["archived"] == true)
+                            && params["includedThreadIds"]
+                                .as_array()
+                                .is_none_or(|ids| ids.contains(&state["thread"]["id"]))
                     })
                     .map(|state| state["thread"].clone())
                     .collect();
@@ -834,6 +844,23 @@ async fn serve(
                 json!({"jsonrpc":"2.0","id":value["id"],"error":{"code":-32000,"message":message}})
             }
         };
+        if value["method"] == "thread/queue/list" {
+            let gate = mock.queue_read_gate.lock().await.clone();
+            if let Some(gate) = gate {
+                // 队列回执延迟时，官方仍可推送正文、任务完成和队列变化通知。
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        permit = gate.acquire() => { permit.unwrap().forget(); break; }
+                        event = events.recv() => {
+                            let Ok(event) = event else { return; };
+                            if event.is_null() { let _ = socket.close(None).await; return; }
+                            if socket.send(Message::Text(event.to_string().into())).await.is_err() { return; }
+                        }
+                    }
+                }
+            }
+        }
         if value["method"] == "thread/resume" && response.get("error").is_none() {
             let requests = mock
                 .pending_requests
@@ -946,6 +973,7 @@ pub fn app_tools_catalog() -> Value {
         ("create_thread", vec!["prompt", "target"]), ("list_projects", vec![]), ("list_threads", vec![]),
         ("navigate_to_codex_page", vec!["threadId"]),
         ("set_thread_title", vec!["title"]), ("set_thread_pinned", vec!["threadId","pinned"]),
+        ("set_thread_read_state", vec!["threadId","read"]),
         ("set_thread_archived", vec!["archived"]), ("delete_thread", vec!["threadId"])]
         .map(|(name, required)| {
             let mut properties = required.iter().map(|key| ((*key).into(), json!({"type":"string"}))).collect::<serde_json::Map<_,_>>();
@@ -953,11 +981,11 @@ pub fn app_tools_catalog() -> Value {
                 properties.insert("model".into(), json!({"type":"string"}));
                 properties.insert("thinking".into(), json!({"type":"string","enum":["low","high"]}));
             }
-            if matches!(name, "set_thread_title" | "set_thread_pinned" | "set_thread_archived" | "delete_thread") {
+            if matches!(name, "set_thread_title" | "set_thread_pinned" | "set_thread_read_state" | "set_thread_archived" | "delete_thread") {
                 properties.insert("threadId".into(), json!({"type":"string"}));
                 properties.insert("source".into(), json!({"type":"string","enum":["codex","chatgpt"]}));
                 properties.insert("hostId".into(), json!({"type":"string"}));
-                for field in ["pinned", "archived"] {
+                for field in ["pinned", "archived", "read"] {
                     if required.contains(&field) { properties.insert(field.into(), json!({"type":"boolean"})); }
                 }
             }

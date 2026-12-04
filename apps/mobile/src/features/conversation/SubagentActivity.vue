@@ -40,7 +40,7 @@ const prompt = computed(() => typeof props.item.prompt === 'string' ? props.item
 .subagent-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .subagent-name { min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
 .subagent-status { flex-shrink: 0; color: var(--muted); font-size: 12px; }
-.subagent-failed { color: var(--error); }
+.subagent-failed { color: var(--muted); }
 .subagent-meta, .subagent-empty { margin: 4px 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .subagent-text { margin: 6px 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .subagent-link { display: inline-flex; align-items: center; gap: 5px; min-height: 44px; color: var(--signal); text-decoration: underline; text-underline-offset: 3px; }

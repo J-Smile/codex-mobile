@@ -17,7 +17,7 @@ RUN npm run build:web
 FROM scratch AS frontend-export
 COPY --from=frontend /source/dist/ /dist/
 
-# 仅回归测试使用固定 Chromium，产品镜像不包含浏览器或测试依赖。
+# 仅回归测试使用固定 Chromium 和 WebKit，产品镜像不包含浏览器或测试依赖。
 FROM mcr.microsoft.com/playwright:v1.56.1-noble AS browser-check
 WORKDIR /source
 COPY --from=node-dependencies /usr/local/ /usr/local/

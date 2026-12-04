@@ -6,22 +6,24 @@ import { copyText } from './clipboard';
 import { requestItem, threadUrl } from '../../api';
 import { mediaUrl } from '../../relayMedia';
 import { previewFile } from './preview/filePreview';
-import { assistantMessageText, browserActivity, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning, questionReplyText } from './itemPresentation';
+import { assistantMessageText, browserActivity, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning, questionReplyText, userMessageContent } from './itemPresentation';
 import { isSubagentItem } from './subagentPresentation';
 import SubagentActivity from './SubagentActivity.vue';
+import FileDiff from './FileDiff.vue';
 import CollapseMotion from '../../components/CollapseMotion.vue';
 import { useConversationDisclosure, useConversationItemDetail } from './useConversationHistory';
 import { useStreamText } from './useStreamText';
-import { ArrowDown, Connection, CopyDocument, EditPen, Loading, Monitor, Tools, Warning } from '@element-plus/icons-vue';
+import { ArrowDown, Connection, CopyDocument, EditPen, Monitor, Tools, Warning } from '@element-plus/icons-vue';
 
-const props = withDefaults(defineProps<{ item: ThreadItem; changePath?: string; threadId: string; theme: 'dark' | 'light'; streaming?: boolean; live?: boolean; arrive?: boolean }>(), { live: true });
+const props = withDefaults(defineProps<{ item: ThreadItem; changePath?: string; threadId: string; theme: 'dark' | 'light'; streaming?: boolean; live?: boolean; arrive?: boolean; initiallyExpanded?: boolean; active?: boolean }>(), { live: true });
 const emit = defineEmits<{ rendered: [] }>();
 const displayText = useStreamText(() => props.item.type === 'agentMessage' ? assistantMessageText(props.item.text || '') : props.item.text || '',
   () => props.item.type === 'agentMessage' && !!props.streaming && props.live,
   () => emit('rendered'), props.item.type === 'agentMessage' && !!props.arrive);
 const copied = ref(false);
 const copyError = ref('');
-const open = useConversationDisclosure(() => JSON.stringify([props.threadId, 'item', props.item.id, props.changePath]));
+const expandedByUser = useConversationDisclosure(() => JSON.stringify([props.threadId, props.initiallyExpanded ? 'file-summary' : 'item', props.item.id, props.changePath]));
+const open = computed({ get: () => expandedByUser.value ?? props.initiallyExpanded, set: (value: boolean | undefined) => { expandedByUser.value = value; } });
 const contentId = useId();
 const summary = ref<HTMLElement>();
 const detailsOpen = ref(!!open.value);
@@ -42,7 +44,7 @@ const creationRequest = computed(() => chatCreationRequestText(item.value));
 const change = computed(() => props.item.changes?.find((entry: { path: string }) => entry.path === props.changePath));
 const changes = computed(() => (item.value.changes || [])
   .filter((entry: { path: string }) => !props.changePath || entry.path === props.changePath)
-  .map((entry: { path: string; kind?: string | { type?: string }; diff?: string | { text?: string } }) => ({ ...entry,
+  .map((entry: { path: string; kind?: string | { type?: string }; diff?: string | { text?: string }; additions?: number; deletions?: number }) => ({ ...entry,
     file: (typeof entry.kind === 'string' ? entry.kind : entry.kind?.type) === 'delete' ? undefined : previewFile(entry.path) })));
 const label = computed(() => props.changePath ? props.changePath.split(/[\\/]/).at(-1) || props.changePath : itemLabel(props.item));
 let detailTimer: ReturnType<typeof setTimeout> | undefined;
@@ -115,14 +117,8 @@ function markdown(text: string) {
 
 const userText = computed(() => (item.value.content || [])
   .filter((part: any) => part.type === 'text' || part.type === 'inputText')
-  .map((part: any) => {
-    const text = questionReplyText(part.text || '');
-    const marker = '## My request:';
-    const at = text.indexOf(marker);
-    if ((item.value.content || []).some((entry: any) => entry.type === 'localImage')
-      && /^\s*# Files mentioned by the user:/.test(text) && at >= 0) return text.slice(at + marker.length).trim();
-    return text;
-  }).join('\n'));
+  .map((part: any) => userMessageContent(questionReplyText(part.text || ''),
+    (item.value.content || []).some((entry: any) => ['localImage', 'image'].includes(entry.type))).text).join('\n'));
 const userImages = computed(() => (item.value.content || []).flatMap((part: any) => {
   if (part.type === 'localImage' && part.path) return [assetUrl(part.path)];
   if (part.type === 'image' && /^(data:image\/|https?:\/\/)/.test(part.url || part.imageUrl || '')) return [part.url || part.imageUrl];
@@ -183,9 +179,13 @@ async function copy(value: string) {
 
 <template>
   <article v-if="item.type === 'userMessage'" class="user-row">
-    <div class="user-bubble">
-      <MdPreview v-if="userText" :id="'user-' + item.id" :model-value="markdown(userText)" :theme="theme" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
-      <img v-for="(image, index) in userImages" :key="index" :src="mediaUrl(image)" class="result-image" alt="消息图片" loading="lazy" role="button" tabindex="0" aria-label="查看消息图片" aria-haspopup="dialog" />
+    <div class="user-bubble user-message">
+      <div v-if="userText" class="user-message-text">
+        <MdPreview :id="'user-' + item.id" :model-value="markdown(userText)" :theme="theme" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
+      </div>
+      <div v-if="userImages.length" class="user-attachments">
+        <img v-for="(image, index) in userImages" :key="index" :src="mediaUrl(image)" class="result-image" alt="消息图片" loading="lazy" role="button" tabindex="0" aria-label="查看消息图片" aria-haspopup="dialog" />
+      </div>
       <Transition name="pending-label" mode="out-in">
         <span v-if="item.pending" :key="item.pendingLabel || '正在发送…'" class="message-pending">{{ item.pendingLabel || '正在发送…' }}</span>
       </Transition>
@@ -206,8 +206,8 @@ async function copy(value: string) {
   <div v-else-if="change && previewFile(change.path)?.kind === 'disabled'" class="file-path inactive-file" :title="change.path">{{ fileChangeLabel(change) }} {{ label }}</div>
   <details v-else-if="item.type !== 'reasoning' && item.type !== 'steered'" class="tool-card" :open="detailsOpen" :data-expanded="!!open" @toggle="syncDetails">
     <summary ref="summary" :aria-expanded="!!open" :aria-controls="contentId" @click.prevent="open = !open">
-      <span class="tool-icon"><Connection v-if="awaitingSync" /><Loading v-else-if="itemRunning(props.item)" class="is-spin" /><Warning v-else-if="itemFailed(props.item)" /><Monitor v-else-if="item.type === 'commandExecution'" /><EditPen v-else-if="item.type === 'fileChange'" /><Connection v-else-if="browserActivity(props.item) || isSubagentItem(item)" /><Tools v-else /></span>
-      <span :class="['tool-title', { failed: toolStatus === '失败' }]" :title="props.changePath || label"><span v-if="activityPrefix" class="activity-prefix">{{ activityPrefix }}</span><span :class="{ 'changed-file-name': change }">{{ label }}</span></span>
+      <span class="tool-icon"><Connection v-if="awaitingSync" /><Warning v-else-if="itemFailed(props.item)" /><Monitor v-else-if="item.type === 'commandExecution'" /><EditPen v-else-if="item.type === 'fileChange'" /><Connection v-else-if="browserActivity(props.item) || isSubagentItem(item)" /><Tools v-else /></span>
+      <span :class="['tool-title', { failed: toolStatus === '失败', 'execution-sheen': active && live && itemRunning(props.item) }]" :title="props.changePath || label"><span v-if="activityPrefix" class="activity-prefix">{{ activityPrefix }}</span><span :class="{ 'changed-file-name': change }">{{ label }}</span></span>
       <span v-if="change?.additions != null" class="file-counts"><span class="lines-added">+{{ change.additions }}</span><span class="lines-removed">−{{ change.deletions }}</span></span>
       <span v-if="duration" class="tool-duration">{{ duration }}</span><ArrowDown class="disclosure-icon" />
     </summary>
@@ -226,8 +226,14 @@ async function copy(value: string) {
         </template>
         <template v-else-if="item.type === 'fileChange'">
           <section v-for="(entry, index) in changes" :key="index" class="file-change">
-            <button v-if="entry.file && entry.file.kind !== 'disabled'" type="button" class="file-path file-preview-link" :data-file-preview="assetUrl(entry.path) + '&preview=file'" aria-haspopup="dialog">{{ entry.path }}</button>
-            <div v-else class="file-path">{{ entry.path }}</div><pre class="diff-output">{{ (typeof entry.diff === 'string' ? entry.diff : entry.diff?.text) || pretty(entry.kind) }}</pre>
+            <div class="file-diff-heading">
+              <button v-if="entry.file && entry.file.kind !== 'disabled'" type="button" class="file-path file-preview-link" :data-file-preview="assetUrl(entry.path) + '&preview=file'" aria-haspopup="dialog" :title="entry.path">{{ entry.path.split(/[\\/]/).at(-1) }}</button>
+              <span v-else class="file-path" :title="entry.path">{{ entry.path.split(/[\\/]/).at(-1) }}</span>
+              <span v-if="entry.additions != null && entry.deletions != null" class="file-counts"><span class="lines-added">+{{ entry.additions }}</span><span class="lines-removed">−{{ entry.deletions }}</span></span>
+              <button type="button" class="text-button copy-button" aria-label="复制文件改动" @click="copy((typeof entry.diff === 'string' ? entry.diff : entry.diff?.text) || pretty(entry.kind))"><CopyDocument /><span v-if="copied">已复制</span></button>
+            </div>
+            <p v-if="copyError" class="error-text" role="alert">{{ copyError }}</p>
+            <FileDiff :text="(typeof entry.diff === 'string' ? entry.diff : entry.diff?.text) || pretty(entry.kind)" />
           </section>
         </template>
         <SubagentActivity v-else-if="isSubagentItem(item)" :item="item" />
@@ -245,6 +251,9 @@ async function copy(value: string) {
 
 <style scoped>
 .creation-request-label { font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+.file-diff-heading { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px; background: var(--panel); border: 1px solid var(--border); border-bottom: 0; border-radius: 10px 10px 0 0; }
+.file-diff-heading .file-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-diff-heading .copy-button { margin-left: auto; min-width: 32px; flex: none; }
 .tool-card .disclosure-icon { transform: rotate(0); transition: transform .24s var(--motion-ease); }
 .tool-card[data-expanded="true"] .disclosure-icon { transform: rotate(180deg); }
 @media (prefers-reduced-motion: reduce) {

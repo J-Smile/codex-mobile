@@ -79,6 +79,47 @@ test('工具等待同步不清空输出或详情展开，恢复连接后使用�
   assert.equal(app.detailsOpen.value, true);
 });
 
+test('运行过程保留最新运行项，隐藏重复摘要并保留断线和完成状态', t => {
+  const { app, props } = fixture(t, 'ActivityGroup', { groupProgress: true, summaryHidden: true, running: true, items: [
+    { id: 'old', type: 'commandExecution', command: 'npm run build', status: 'inProgress' },
+    { id: 'current', type: 'commandExecution', command: 'npm test', status: 'inProgress' },
+  ] });
+  assert.equal(app.latestRunning.value.id, 'current');
+  assert.equal(app.expanded.value, true);
+  props.items[1].status = 'completed';
+  assert.equal(app.latestRunning.value.id, 'old');
+  props.live = false;
+  assert.equal(app.label.value, '等待连接同步…');
+  props.items[0].status = 'completed';
+  props.running = false;
+  assert.equal(app.label.value, '运行了 2 个命令');
+});
+
+test('桌面过程完成后默认收起，失败自动展开，用户选择在状态变化后保留', t => {
+  const { app, props } = fixture(t, 'ActivityGroup', { running: true, items: [
+    { id: 'progress', type: 'agentMessage', phase: 'commentary', text: '检查中' },
+    { id: 'cmd', type: 'commandExecution', status: 'inProgress' },
+    { id: 'image', type: 'imageView', path: '/fixture/check.png' },
+  ] });
+  assert.equal(app.expanded.value, true);
+  props.items[1].status = 'completed';
+  props.running = false;
+  assert.equal(app.expanded.value, false);
+  assert.equal(app.rows.value.length, 3);
+  props.items[1].status = 'failed';
+  assert.equal(app.expanded.value, true);
+  assert.equal(app.label.value, '执行遇到问题');
+  props.completed = true;
+  assert.equal(app.expanded.value, false, '整轮完成后，过程中的失败记录仍可从摘要展开');
+  assert.equal(app.label.value, '查看执行过程 · 含失败记录');
+  app.expandedByUser.value = true;
+  assert.equal(app.expanded.value, true);
+  app.expandedByUser.value = false;
+  assert.equal(app.expanded.value, false);
+  props.running = true;
+  assert.equal(app.expanded.value, false);
+});
+
 test('连接展示变化不清空已渲染正文，恢复后的文本继续更新', async t => {
   const { app, props } = fixture(t, 'ItemView', { item: { id: 'reply', type: 'agentMessage', text: '已有正文' }, streaming: true });
   props.live = false;
@@ -88,6 +129,18 @@ test('连接展示变化不清空已渲染正文，恢复后的文本继续更�
   props.item.text += '，连接恢复后继续。';
   await vue.nextTick();
   assert.equal(app.displayText.value, '已有正文，连接恢复后继续。');
+});
+
+test('桌面完成耗时放在回复前，过程摘要保留失败记录而不冒充成功', t => {
+  const { app } = fixture(t, 'TurnView', { desktopWorkspace: true, turn: { id: 'done', status: 'completed', durationMs: 82000, items: [
+    { id: 'user', type: 'userMessage', content: [] }, { id: 'reply', type: 'agentMessage', phase: 'final_answer', text: '完成' },
+  ] } });
+  assert.equal(app.summaryIndex.value, 1);
+  assert.equal(app.duration.value, '用时 1 分钟 22 秒');
+  const { app: group } = fixture(t, 'ActivityGroup', { running: false, completed: true, summary: app.duration.value,
+    items: [{ id: 'cmd', type: 'commandExecution', status: 'failed' }] });
+  assert.equal(group.label.value, '用时 1 分钟 22 秒 · 含失败记录');
+  assert.equal(group.expanded.value, false);
 });
 
 test('当前轮次追加文字不刷新已有工具分组，工具结果、顺序及失败状态仍及时更新', async t => {

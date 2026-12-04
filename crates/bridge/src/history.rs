@@ -239,6 +239,7 @@ impl History {
         }).optional()?.ok_or_else(||BridgeError::new(404,"找不到这条 Codex 聊天。"))?;
         let project = self.project_state()?;
         assign_project(&project, &mut value);
+        self.apply_read_states(std::slice::from_mut(&mut value))?;
         value["pinnedIndex"] = json!(project
             .pins
             .iter()
@@ -324,6 +325,32 @@ impl History {
             limit,
             false,
         )
+    }
+    fn apply_read_states(&self, threads: &mut [Value]) -> Result<()> {
+        let connection = self.state()?;
+        // 旧版官方数据库没有已读回执时，不推测未读状态。
+        if !connection.table_exists(None, "thread_read_receipts")? {
+            return Ok(());
+        }
+        let ids: Vec<_> = threads
+            .iter()
+            .filter_map(|thread| thread["id"].as_str())
+            .collect();
+        let mut statement = connection.prepare(
+            "SELECT thread_id, first_unread_turn IS NOT NULL FROM thread_read_receipts WHERE thread_id IN (SELECT value FROM json_each(?))",
+        )?;
+        let states = statement
+            .query_map([json!(ids).to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })?
+            .collect::<std::result::Result<HashMap<_, _>, _>>()?;
+        for thread in threads {
+            thread["isUnread"] = json!(states
+                .get(thread["id"].as_str().unwrap())
+                .copied()
+                .unwrap_or(false));
+        }
+        Ok(())
     }
     pub fn archived_catalog(
         &self,
@@ -414,6 +441,7 @@ impl History {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let more = rows.len() > limit;
         rows.truncate(limit);
+        self.apply_read_states(&mut rows)?;
         for row in &mut rows {
             assign_project(state, row);
             row["archived"] = json!(archived);
@@ -437,6 +465,7 @@ impl History {
             let mut threads = statement
                 .query_map([json!(pins).to_string()], catalog_row)?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            self.apply_read_states(&mut threads)?;
             threads.sort_by_key(|thread| pins.iter().position(|id| *id == thread["id"]));
             for mut thread in threads {
                 assign_project(&state, &mut thread);

@@ -107,11 +107,14 @@ impl NativePipe {
         assert_eq!(request["method"], "tools/call");
         let args = &request["params"]["arguments"];
         let payload = match request["params"]["tool"].as_str().unwrap() {
-            "set_thread_title" | "set_thread_pinned" | "set_thread_archived" => {
+            "set_thread_title"
+            | "set_thread_pinned"
+            | "set_thread_archived"
+            | "set_thread_read_state" => {
                 let id = args["threadId"].as_str().unwrap();
                 let mut rows = self.reads.lock().await;
                 let thread = &mut rows.get_mut(id).unwrap()["thread"];
-                for field in ["title", "pinned", "archived"] {
+                for field in ["title", "pinned", "archived", "read"] {
                     if let Some(value) = args.get(field) {
                         thread[field] = value.clone();
                     }

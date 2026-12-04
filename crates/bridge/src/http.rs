@@ -286,6 +286,9 @@ impl Bridge {
     pub async fn pairing(&self) -> Value {
         json!({"accessKey":self.auth.lock().await.key(),"urls":crate::auth::network_urls(self.config.port),"publicUrl":self.config.public_url})
     }
+    pub async fn native_workspace_session(&self, cookie: Option<String>) -> Result<Option<String>> {
+        self.auth.lock().await.native_session(cookie)
+    }
     pub async fn rotate_local(&self) -> Result<String> {
         let key = self.auth.lock().await.rotate_local()?;
         self.notifications.clear_lan().await?;
@@ -696,6 +699,7 @@ impl Bridge {
                     30,
                 )?;
                 page["historyOnly"] = json!(true);
+                self.desktop.apply_catalog_status(&mut page).await?;
                 return Ok(json_response(200, page));
             }
             let project = if let Some(id) = query.get("projectId").filter(|s| !s.is_empty()) {
@@ -788,6 +792,7 @@ impl Bridge {
                 "manage" => match query.get("action").map(String::as_str) {
                     Some("rename") => "threadRename",
                     Some("pin") => "threadPin",
+                    Some("read") => "threadReadState",
                     Some("archive") => "threadArchive",
                     Some("delete") => "threadDelete",
                     _ => "unsupported",
@@ -974,9 +979,18 @@ impl Bridge {
             }
             ("attachment", Method::GET | Method::HEAD) => {
                 let item_id = query.get("itemId").map(String::as_str).unwrap_or("");
-                let item = match self.desktop.live_item(id, item_id).await {
-                    Some(item) => Some(item),
-                    None => self.history.item(id, item_id)?,
+                let item = if let Some(message_id) = query.get("queueMessageId") {
+                    // 仅允许当前聊天的官方队列实际引用的图片，沿用原附件校验与响应。
+                    let queue = self.desktop.queue(id).await?;
+                    queue["messages"].as_array().into_iter().flatten()
+                        .find(|message| message["id"].as_str() == Some(message_id.as_str()))
+                        .map(|message| json!({"input":message["images"].as_array().into_iter().flatten()
+                            .map(|path|json!({"type":"localImage","path":path})).collect::<Vec<_>>()}))
+                } else {
+                    match self.desktop.live_item(id, item_id).await {
+                        Some(item) => Some(item),
+                        None => self.history.item(id, item_id)?,
+                    }
                 }
                 .ok_or_else(|| BridgeError::new(403, "聊天中没有引用这个附件。"))?;
                 let path = query.get("path").map(String::as_str).unwrap_or("");
@@ -1029,6 +1043,7 @@ impl Bridge {
         if self.session.capabilities()["catalog"] != true {
             let mut page = self.history.thread_list(cursor)?;
             page["historyOnly"] = json!(true);
+            self.desktop.apply_catalog_status(&mut page).await?;
             return Ok(page);
         }
         let result = crate::catalog::thread_list(&self.desktop, cursor).await?;
@@ -1037,7 +1052,7 @@ impl Bridge {
     async fn enrich(&self, id: &str, mut snapshot: Value, view: &LiveView) -> Value {
         snapshot["capabilities"] = self.session.capabilities();
         if let Ok(metadata) = self.history.metadata(id, false) {
-            for field in ["archived", "pinnedIndex"] {
+            for field in ["archived", "pinnedIndex", "isUnread"] {
                 snapshot["thread"][field] = metadata[field].clone();
             }
         }

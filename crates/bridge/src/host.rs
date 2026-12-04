@@ -106,6 +106,13 @@ impl Host {
     pub async fn app(&self) -> Option<Arc<Bridge>> {
         self.server.lock().await.as_ref().map(|s| s.app.clone())
     }
+    pub async fn workspace_service(&self) -> Option<(std::net::SocketAddr, Arc<Bridge>)> {
+        self.server
+            .lock()
+            .await
+            .as_ref()
+            .map(|server| (server.address, server.app.clone()))
+    }
     pub async fn status(&self) -> Result<Value> {
         let app = self.app().await;
         let observed = match &app {

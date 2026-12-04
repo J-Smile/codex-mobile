@@ -28,17 +28,23 @@ const server=http.createServer((request,response)=>{
   let bytes=fs.readFileSync(file);if(file.endsWith('index.html'))bytes=Buffer.from(bytes.toString().replace('<head>','<head><meta name="codex-mobile-relay">'));
   response.end(bytes);
 });
-async function verifyOfflineDesktop(browser, viewport) {
+async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false) {
   const [a, b] = ['a'.repeat(64), 'b'.repeat(64)];
   desktops = [{ id: a, name: '工作电脑 A', online: false }, { id: b, name: '备用电脑 B', online: true }];
   const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
   const page = await context.newPage();
   page.on('pageerror', error => errors.push(String(error)));
   const origin = 'http://127.0.0.1:' + server.address().port;
+  const entry = origin + (desktopWorkspace ? '/?workspace=desktop' : '');
   const selectionKey = 'codex-mobile-active-desktop:synthetic-account';
   try {
-    await page.goto(origin);
+    await page.goto(entry);
     await page.getByRole('button', { name: '工作电脑 A', exact: true }).waitFor();
+    if (desktopWorkspace) {
+      await page.getByRole('button', { name: '添加电脑', exact: true }).click();
+      await page.getByLabel('电脑端复制的连接链接').waitFor();
+      await page.getByRole('button', { name: '关闭设备列表' }).click();
+    }
     await page.evaluate(async ({ rows, selectionKey }) => {
       await new Promise((resolve, reject) => {
         const open = indexedDB.open('codex-mobile-relay:synthetic-account');
@@ -82,8 +88,9 @@ async function verifyOfflineDesktop(browser, viewport) {
     await sheet.getByRole('button', { name: '备用电脑 B', exact: true }).click();
     await page.getByRole('heading', { name: '备用电脑 B' }).waitFor();
     assert.equal(new URL(page.url()).searchParams.get('desktop'), b);
+    if (desktopWorkspace) assert.equal(new URL(page.url()).searchParams.get('workspace'), 'desktop');
     assert.equal(await page.evaluate(key => localStorage.getItem(key), selectionKey), b);
-    await page.goto(origin);
+    await page.goto(entry);
     await page.getByRole('heading', { name: '备用电脑 B' }).waitFor();
     assert.equal(new URL(page.url()).searchParams.get('desktop'), b);
   } finally { await context.close(); }
@@ -120,6 +127,9 @@ try {
     await verifyOfflineDesktop(browser, viewport);
     results.push({viewport,passed:true,removes,offlineSelection:true});
   }
+  const desktopViewport = { width: 1440, height: 900 };
+  await verifyOfflineDesktop(browser, desktopViewport, true);
+  results.push({ id: 'RELAY-010', viewport: desktopViewport, passed: true, desktopWorkspace: true });
 } finally {
   fs.writeFileSync(path.join(output,'relay-removal-report.json'),JSON.stringify({results,errors},null,2));
   await browser.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));

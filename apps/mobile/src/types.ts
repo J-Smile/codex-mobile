@@ -15,6 +15,7 @@ export interface DesktopThread {
   permissionProfile?: string | null;
   pinnedIndex?: number;
   archived?: boolean;
+  isUnread?: boolean;
   projectId?: string | null;
   updatedAt?: number;
   goal?: import('./features/goals/goals').ThreadGoal | null;
@@ -39,6 +40,7 @@ export interface Turn {
   status: string;
   startedAt?: number;
   completedAt?: number | null;
+  durationMs?: number | null;
   error?: unknown;
   items: ThreadItem[];
 }
@@ -87,5 +89,6 @@ export type QueuedMessage = {
   createdAt?: number;
   pausedReason?: string;
   attachmentCount?: number;
+  images?: string[];
 };
 export type QueueSnapshot = { revision: string; messages: QueuedMessage[] };

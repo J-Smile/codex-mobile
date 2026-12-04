@@ -115,6 +115,7 @@ void load(true);
           <ChatDotRound class="browser-thread-icon" aria-hidden="true" />
           <span class="thread-title">{{ thread.title || '未命名聊天' }}</span>
           <span v-if="threadActive(thread)" class="thread-executing">执行中</span>
+          <span v-else-if="thread.isUnread" class="thread-unread" title="有未读回复"><span class="sr-only">有未读回复</span></span>
           <ArrowRight class="browser-thread-arrow" aria-hidden="true" />
         </button>
       </nav>

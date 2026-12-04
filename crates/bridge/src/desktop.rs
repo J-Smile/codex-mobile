@@ -159,6 +159,53 @@ impl Desktop {
             .map(|error: &BridgeError| error.message.clone());
         result
     }
+    pub(crate) async fn apply_catalog_status(&self, page: &mut Value) -> Result<()> {
+        if self.session.capabilities()["readLive"] != true {
+            return Ok(());
+        }
+        let rows = page["threads"].as_array().unwrap();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let connection = self.session.connect().await?;
+        if connection.is_native() {
+            return Ok(());
+        }
+        let ids: Vec<_> = rows.iter().map(|row| row["id"].clone()).collect();
+        let mut statuses = HashMap::new();
+        // 目录身份与分页沿用历史来源；当前运行状态一次批量读取，不依赖是否打开聊天。
+        for batch in ids.chunks(100) {
+            let response = connection
+                .rpc(
+                    "thread/list",
+                    json!({"includedThreadIds":batch,"limit":100,"useStateDbOnly":true,
+                        "sourceKinds":["cli","vscode"],"archived":false}),
+                )
+                .await?;
+            let entries = response["data"]
+                .as_array()
+                .ok_or_else(|| BridgeError::unavailable("官方聊天状态格式无法识别。"))?;
+            for entry in entries {
+                let Some(id) = entry["id"].as_str() else {
+                    return Err(BridgeError::unavailable("官方聊天状态缺少编号。"));
+                };
+                if !batch.iter().any(|value| value == id) {
+                    continue;
+                }
+                let status = &entry["status"];
+                if !status.is_string() && !status["type"].is_string() {
+                    return Err(BridgeError::unavailable("官方聊天状态格式无法识别。"));
+                }
+                statuses.insert(id.to_owned(), status.clone());
+            }
+        }
+        for row in page["threads"].as_array_mut().unwrap() {
+            if let Some(status) = row["id"].as_str().and_then(|id| statuses.remove(id)) {
+                row["status"] = status;
+            }
+        }
+        Ok(())
+    }
     pub async fn tools_call(
         &self,
         tool: &str,
@@ -393,6 +440,7 @@ impl Desktop {
         let (capability, tool, field) = match action {
             "rename" => ("threadRename", "set_thread_title", "title"),
             "pin" => ("threadPin", "set_thread_pinned", "pinned"),
+            "read" => ("threadReadState", "set_thread_read_state", "read"),
             "archive" => ("threadArchive", "set_thread_archived", "archived"),
             "delete" => ("threadDelete", "delete_thread", "confirm"),
             _ => return Err(BridgeError::invalid("聊天操作无效。").before_send()),
@@ -411,7 +459,7 @@ impl Desktop {
                     })?;
                 args[field] = json!(title);
             }
-            "pin" | "archive" if value.is_boolean() => args[field] = value.clone(),
+            "pin" | "archive" | "read" if value.is_boolean() => args[field] = value.clone(),
             "delete" if value == "delete-thread" => {}
             _ => return Err(BridgeError::invalid("请明确确认本次聊天操作。").before_send()),
         }
@@ -790,7 +838,8 @@ impl Desktop {
                     view.error = None;
                 });
                 Self::publish(&follow).await;
-                let _ = Self::refresh_queue(&connection, &id, &follow).await;
+                // 队列读取与正文通知并行，慢回执不能挡住任务完成或流式正文。
+                let mut queue_read = Some(Self::refresh_queue(&connection, &id, &follow).boxed());
                 let mut flush = tokio::time::interval(Duration::from_millis(40));
                 let mut idle = tokio::time::interval(Duration::from_secs(1));
                 idle.tick().await;
@@ -810,9 +859,15 @@ impl Desktop {
                             }
                         },
                         _=self.cancel.cancelled()=>return Ok::<(),BridgeError>(()),
-                        _=flush.tick(),if dirty||queue_dirty=>{
+                        _=flush.tick(),if dirty||(queue_dirty&&queue_read.is_none())=>{
                             if dirty { dirty=false;Self::publish(&follow).await; }
-                            if queue_dirty { queue_dirty=false;let _=Self::refresh_queue(&connection,&id,&follow).await; }
+                            if queue_dirty&&queue_read.is_none() {
+                                queue_dirty=false;
+                                queue_read=Some(Self::refresh_queue(&connection,&id,&follow).boxed());
+                            }
+                        },
+                        _=async { queue_read.as_mut().unwrap().await },if queue_read.is_some()=>{
+                            queue_read=None;
                         },
                         event=events.recv()=>{
                             match event {
@@ -1296,7 +1351,8 @@ impl Desktop {
     pub fn queue_snapshot(rows: &[Value]) -> Value {
         let messages:Vec<Value>=rows.iter().map(|row|json!({"id":row["id"],"clientUserMessageId":row["clientUserMessageId"],
             "prompt":row["input"].as_array().into_iter().flatten().filter(|item|item["type"]=="text").filter_map(|item|item["text"].as_str()).collect::<Vec<_>>().join("\n"),
-            "status":"queued","attachmentCount":row["input"].as_array().into_iter().flatten().filter(|item|item["type"]!="text").count()})).collect();
+            "status":"queued","attachmentCount":row["input"].as_array().into_iter().flatten().filter(|item|item["type"]!="text").count(),
+            "images":row["input"].as_array().into_iter().flatten().filter(|item|item["type"]=="localImage").filter_map(|item|item["path"].as_str()).collect::<Vec<_>>()})).collect();
         json!({"revision":crate::digest(serde_json::to_vec(rows).unwrap()),"messages":messages})
     }
     async fn read_queue(connection: &AppServerConnection, id: &str) -> Result<Value> {

@@ -1,4 +1,4 @@
-import type { ThreadItem } from '../../types';
+import type { ThreadItem, Turn } from '../../types';
 import { isSubagentItem, subagentLabel, subagents } from './subagentPresentation.ts';
 
 export function webCitationText(text: string) {
@@ -42,6 +42,13 @@ export function questionReplyText(text: string) {
   return text;
 }
 
+export function userMessageContent(text: string, hasAttachments: boolean) {
+  const envelope = hasAttachments && /^\s*# Files mentioned by the user:[\s\S]*?\r?\n## My request:\r?\n/.exec(text);
+  if (!envelope) return { prefix: '', text };
+  // 只处理已确认带附件的官方包装；正文里的代码及实体示例保持原文。
+  return { prefix: envelope[0], text: text.slice(envelope[0].length).replace(/^(?:\s|&(?:amp;)?#(?:x20|32);)+/i, '').trimEnd() };
+}
+
 export function itemRunning(item: ThreadItem) {
   return item.status === 'inProgress' || item.status === 'running';
 }
@@ -64,16 +71,19 @@ export function runningActivityLabel(items: ThreadItem[]) {
   return items.at(-1)?.type === 'agentMessage' ? '正在回复' : '正在思考';
 }
 
-export type ConversationBlock = { id: string; type: 'message' | 'activity'; items: ThreadItem[] };
+export type ConversationBlock = { id: string; type: 'message' | 'activity' | 'images'; items: ThreadItem[] };
 
-export function conversationBlocks(items: ThreadItem[], previousBlocks: ConversationBlock[] = []) {
+export function conversationBlocks(items: ThreadItem[], previousBlocks: ConversationBlock[] = [], presentation?: 'thread' | 'process') {
   const blocks: ConversationBlock[] = [];
   for (const item of items) {
     if (['reasoning', 'steered'].includes(item.type)) continue;
-    const type = ['userMessage', 'agentMessage', 'imageView', 'plan'].includes(item.type)
-      || chatCreationRequestText(item) !== undefined ? 'message' : 'activity';
+    const progress = presentation === 'thread' && (item.type === 'imageView' || (item.type === 'agentMessage' && item.phase === 'commentary'));
+    const type = presentation === 'process' && item.type === 'imageView' ? 'images' : !progress && (['userMessage', 'agentMessage', 'imageView', 'plan'].includes(item.type)
+      || chatCreationRequestText(item) !== undefined) ? 'message' : 'activity';
     const previous = blocks.at(-1);
-    if (type === 'activity' && previous?.type === 'activity') previous.items.push(item);
+    const sameActivity = type === 'activity' && previous?.type === 'activity'
+      && (presentation !== 'process' || itemRunning(item) === itemRunning(previous.items.at(-1)!));
+    if (sameActivity || (type === 'images' && previous?.type === 'images')) previous!.items.push(item);
     else blocks.push({ id: item.id, type, items: [item] });
   }
   // 只追加正文时复用未变化的分组，避免重新渲染其摘要和已展开的工具列表。
@@ -96,12 +106,58 @@ export function activitySummary(items: ThreadItem[]) {
   if (commands) parts.push('运行了 ' + commands + ' 个命令');
   const agents = new Set(items.flatMap((item) => subagents(item).map((agent) => agent.id)));
   if (agents.size) parts.push('调用了 ' + agents.size + ' 个子智能体');
+  if (!parts.length && items.some(item => item.type === 'imageView' || item.type === 'agentMessage')) return '查看执行过程';
   return parts.join(' · ') || (items.length === 1 ? itemLabel(items[0]!) : '执行了 ' + items.length + ' 项操作');
 }
 
 export function fileChangeLabel(change: { kind?: { type?: string } | string }) {
   const kind = typeof change.kind === 'string' ? change.kind : change.kind?.type;
   return kind === 'add' ? '已创建' : kind === 'delete' ? '已删除' : '已编辑';
+}
+
+export function turnDuration(turn: Turn) {
+  if (turn.status !== 'completed') return '';
+  const milliseconds = turn.durationMs ?? (turn.startedAt != null && turn.completedAt != null
+    ? turn.completedAt - turn.startedAt : undefined);
+  if (milliseconds == null || !Number.isFinite(milliseconds) || milliseconds < 0) return '';
+  const seconds = Math.floor(milliseconds / 1000);
+  if (seconds < 1) return '用时不到 1 秒';
+  const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60), remaining = seconds % 60;
+  return '用时 ' + [hours && `${hours} 小时`, minutes && `${minutes} 分钟`, remaining && `${remaining} 秒`].filter(Boolean).join(' ');
+}
+
+export function turnFileChanges(items: ThreadItem[]) {
+  const files = new Map<string, { path: string; additions: number | undefined; deletions: number | undefined; items: ThreadItem[] }>();
+  for (const item of items) {
+    if (item.type !== 'fileChange' || item.status !== 'completed') continue;
+    for (const change of item.changes || []) {
+      let file = files.get(change.path);
+      if (!file) {
+        file = { path: change.path, additions: 0, deletions: 0, items: [] };
+        files.set(change.path, file);
+      }
+      file.items.push(item);
+      file.additions = typeof change.additions === 'number' && file.additions != null ? file.additions + change.additions : undefined;
+      file.deletions = typeof change.deletions === 'number' && file.deletions != null ? file.deletions + change.deletions : undefined;
+    }
+  }
+  return [...files.values()];
+}
+
+export function diffRows(text: string) {
+  let oldLine: number | undefined, newLine: number | undefined;
+  const lines = text.split('\n');
+  // 新建文件可能只含添加行，没有统一差异的段头。
+  if (lines.some(line => line.startsWith('+')) && lines.every(line => !line || (line.startsWith('+') && !line.startsWith('+++')))) newLine = 1;
+  return lines.map(text => {
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text);
+    if (hunk) { oldLine = Number(hunk[1]); newLine = Number(hunk[2]); return { text, kind: 'hunk', number: undefined }; }
+    if (/^(?:diff |index |--- |\+\+\+ |\\)/.test(text)) return { text, kind: 'meta', number: undefined };
+    if (text.startsWith('+')) return { text, kind: 'added', number: newLine == null ? undefined : newLine++ };
+    if (text.startsWith('-')) return { text, kind: 'removed', number: oldLine == null ? undefined : oldLine++ };
+    if (text.startsWith(' ')) { if (oldLine != null) oldLine++; return { text, kind: 'context', number: newLine == null ? undefined : newLine++ }; }
+    return { text, kind: 'meta', number: undefined };
+  });
 }
 
 export function itemLabel(item: ThreadItem): string {

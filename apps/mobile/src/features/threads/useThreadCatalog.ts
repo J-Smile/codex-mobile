@@ -1,5 +1,5 @@
 import { computed, onScopeDispose, ref, watch } from 'vue';
-import { ApiError, request } from '../../api.ts';
+import { ApiError, request, threadUrl } from '../../api.ts';
 import type { DesktopThread, Project } from '../../types';
 
 export function threadActive(thread: DesktopThread) {
@@ -17,7 +17,7 @@ export function recentThreads(threads: DesktopThread[], limit: number) {
 export const projectPreviewCount = 3;
 type ThreadPage = { threads: DesktopThread[]; nextCursor: string | null };
 
-function projectPreviews(threads: DesktopThread[]) {
+function projectPreviews(threads: DesktopThread[], limit: number) {
   const groups = new Map<string, DesktopThread[]>();
   for (const thread of threads) {
     if (!thread.projectId) continue;
@@ -25,11 +25,12 @@ function projectPreviews(threads: DesktopThread[]) {
     if (rows) rows.push(thread);
     else groups.set(thread.projectId, [thread]);
   }
-  for (const [id, rows] of groups) groups.set(id, recentThreads(rows, projectPreviewCount));
+  for (const [id, rows] of groups) groups.set(id, recentThreads(rows, limit));
   return groups;
 }
 
-export function useThreadCatalog(options: { authenticated: () => boolean; expired: () => void; capabilities?: (value: Record<string, boolean>) => void }) {
+export function useThreadCatalog(options: { authenticated: () => boolean; expired: () => void; capabilities?: (value: Record<string, boolean>) => void; idleRefreshMs?: number; previewCount?: number }) {
+  const previewCount = options.previewCount ?? projectPreviewCount;
   const threads = ref<DesktopThread[]>([]);
   const projects = ref<Project[]>([]);
   const projectHistory = ref<DesktopThread[]>([]);
@@ -39,7 +40,7 @@ export function useThreadCatalog(options: { authenticated: () => boolean; expire
     const recent = new Set(threads.value.map(thread => thread.id));
     return [...threads.value, ...projectHistory.value.filter(thread => !recent.has(thread.id))];
   });
-  const latestByProject = computed(() => projectPreviews(knownThreads.value));
+  const latestByProject = computed(() => projectPreviews(knownThreads.value, previewCount));
   const loadingThreads = ref(false);
   const loadingProjects = ref(false);
   const loadingProjectHistory = ref(false);
@@ -50,6 +51,7 @@ export function useThreadCatalog(options: { authenticated: () => boolean; expire
   let threadController: AbortController | undefined;
   let projectController: AbortController | undefined;
   let historyController: AbortController | undefined;
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
 
   function cancelRequests() {
@@ -96,14 +98,21 @@ export function useThreadCatalog(options: { authenticated: () => boolean; expire
     const known = new Map(projectHistory.value.map(thread => [thread.id, thread]));
     for (const thread of entries) known.set(thread.id, thread);
     for (const thread of threads.value) known.delete(thread.id);
-    projectHistory.value = Array.from(projectPreviews([...known.values()]).values()).flat();
+    projectHistory.value = Array.from(projectPreviews([...known.values()], previewCount).values()).flat();
   }
 
-  function updateCatalogThread(thread: DesktopThread) {
+  function updateCatalogThread(thread: Pick<DesktopThread, 'id'> & Partial<DesktopThread>) {
     const current = threads.value.find(entry => entry.id === thread.id);
     if (current) Object.assign(current, thread);
     const historical = projectHistory.value.find(entry => entry.id === thread.id);
     if (historical) Object.assign(historical, thread);
+  }
+
+  async function markThreadRead(thread: DesktopThread) {
+    const result = await request<{ threadId: string; read: boolean }>(threadUrl(thread.id, 'manage') + '?action=read', {
+      method: 'POST', body: JSON.stringify({ read: true }),
+    });
+    if (!disposed && options.authenticated() && result.threadId === thread.id && result.read) updateCatalogThread({ id: thread.id, isUnread: false });
   }
 
   function removeCatalogThread(id: string) {
@@ -169,9 +178,13 @@ export function useThreadCatalog(options: { authenticated: () => boolean; expire
     if (document.hidden || !options.authenticated() || disposed) return;
     error.value = '';
     await Promise.all([loadProjects(), loadThreads()]);
+    clearTimeout(refreshTimer);
+    if (!disposed && options.authenticated() && !document.hidden) {
+      refreshTimer = setTimeout(resume, knownThreads.value.some(threadActive) ? 2_000 : (options.idleRefreshMs ?? 30_000));
+    }
   }
   function resume(event?: Event) {
-    if (document.hidden) cancelRequests();
+    if (document.hidden) { clearTimeout(refreshTimer); cancelRequests(); }
     else {
       if (event?.type === 'online') projectHistoryError.value = false;
       void refresh();
@@ -179,6 +192,7 @@ export function useThreadCatalog(options: { authenticated: () => boolean; expire
   }
   watch(options.authenticated, (authenticated) => {
     if (authenticated) return;
+    clearTimeout(refreshTimer);
     cancelRequests();
     threads.value = [];
     projects.value = [];
@@ -187,7 +201,6 @@ export function useThreadCatalog(options: { authenticated: () => boolean; expire
     projectHistoryError.value = false;
     error.value = '';
   }, { flush: 'sync' });
-  const interval = setInterval(resume, 30_000);
   document.addEventListener('visibilitychange', resume);
   window.addEventListener('focus', resume);
   window.addEventListener('online', resume);
@@ -195,7 +208,7 @@ export function useThreadCatalog(options: { authenticated: () => boolean; expire
   onScopeDispose(() => {
     disposed = true;
     cancelRequests();
-    clearInterval(interval);
+    clearTimeout(refreshTimer);
     document.removeEventListener('visibilitychange', resume);
     window.removeEventListener('focus', resume);
     window.removeEventListener('online', resume);
@@ -203,6 +216,6 @@ export function useThreadCatalog(options: { authenticated: () => boolean; expire
   });
   return {
     threads, projects, knownThreads, latestByProject, loadingThreads, loadingProjects, error, loadThreads, refresh,
-    hasMoreProjectHistory, loadingProjectHistory, projectHistoryError, loadProjectHistory, updateCatalogThread, removeCatalogThread,
+    hasMoreProjectHistory, loadingProjectHistory, projectHistoryError, loadProjectHistory, updateCatalogThread, removeCatalogThread, markThreadRead,
   };
 }

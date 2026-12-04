@@ -19,6 +19,8 @@ const declarations = new Set(['turns', 'view', 'historyRequest', 'historyGap', '
 methods.add('captureDraft');
 methods.add('clearSubmittedDraft');
 methods.add('delegate');
+methods.add('readVisibleThread');
+declarations.add('markingRead');
 const selected = ast.statements.filter(node => {
   if (ts.isFunctionDeclaration(node)) return methods.has(node.name?.text);
   if (ts.isVariableStatement(node)) return node.declarationList.declarations.some(entry => declarations.has(entry.name.getText(ast)));
@@ -31,6 +33,7 @@ const compiled = ts.transpileModule(selected, { compilerOptions: { target: ts.Sc
 function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
   const queueSnapshots = [];
   const streamResumptions = [];
+  const readMarks = [];
   const state = {
     creationSource: ref('source'),
     capabilities: ref({ send: true, create: true, resume: true, interrupt: true, images: true, queue: true }), operationsReady: ref(true), unresolvedOperations: ref([]),
@@ -63,6 +66,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
     createChat: () => assert.fail('空输入不应创建对话'),
     useConversationHistory: options => options,
     updateThread: thread => { state.selectedThread.value = thread; },
+    markThreadRead: async thread => { readMarks.push(thread.id); },
     saveDrafts: () => true, saveModelDrafts: () => true,
     updateAddress() {}, alignNavigation() {}, resizeComposer() {}, preloadMarkdownPreview: async () => {},
     resumeStream: () => streamResumptions.push(state.selectedId.value),
@@ -78,7 +82,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
-  return { ...app, ...state, queueSnapshots, streamResumptions, attachments: bindings.attachments };
+  return { ...app, ...state, queueSnapshots, streamResumptions, readMarks, document: bindings.document, attachments: bindings.attachments };
 }
 
 function turns(from, through, prefix = 'turn-') {
@@ -101,7 +105,7 @@ test('退出列表后重进同一聊天检查恢复，切其他聊天及已返�
   assert.deepEqual(app.streamResumptions, ['child'], '列表页面不接收迟到的激活');
 });
 
-test('委派按本次图片和模型投递，保留后来输入并显示电脑实际入队结果', async t => {
+test('委派按本次图片和模型投递，保留后来输入，入队不显示重复提示', async t => {
   const calls = [];
   let respond;
   const app = fixture(t, async (_url, options) => {
@@ -120,7 +124,7 @@ test('委派按本次图片和模型投递，保留后来输入并显示电脑�
   app.draftImages.value.push({ id: 'next', name: '新图' });
   respond({ queued: true });
   await sending;
-  assert.equal(app.notice.value, '委派请求已加入待执行');
+  assert.equal(app.notice.value, '');
   assert.equal(app.draft.value, '下一条');
   assert.equal(app.modelDrafts.child.model, 'next-model');
   assert.deepEqual(app.draftImages.value.map(image => image.id), ['next']);
@@ -520,7 +524,7 @@ test('桌面入队回执无需等待队列快照即可移除本地发送气泡',
   await send;
   assert.equal(app.pendingMessages.value.length, 0);
   assert.deepEqual(app.queueSnapshots, []);
-  assert.equal(app.notice.value, '已加入待执行');
+  assert.equal(app.notice.value, '');
   assert.equal(app.sending.value, false);
 });
 
@@ -690,6 +694,7 @@ function navigationFixture({ nativeScrollEnd = true, initialView = 'chat', hasCo
   } });
   const bindings = {
     shell, navigationOpen, usageOpen, usagePresented, usageReturnToChat, nextTick, selectedId, newChat, composer, computed, ref,
+    props: { desktopWorkspace: false },
     window, document, conversationHistory: { reset() {} }, onMounted: callback => callback(), onScopeDispose() {},
     matchMedia: () => ({ matches: false }), updateAddress() {}, scrollBottom() {},
     getComputedStyle(element) {
@@ -913,4 +918,23 @@ test('打开用量时忽略前一段滚动的结束事件，手势仍可中断�
   app.onNavigationScrollEnd();
   assert.equal(app.view.value, 'projects');
   assert.deepEqual(app.calls, ['close-usage']);
+});
+
+test('正文加载到当前可见聊天后才标记已读，后台和切换后的旧快照不消费未读', async t => {
+  const app = fixture(t, () => assert.fail('已读使用独立的管理边界'));
+  const value = { thread: { id: 'child', title: '未读聊天', isUnread: true }, turns: [], connection: 'live', capabilities: { threadReadState: true } };
+  app.applySnapshot(structuredClone(value));
+  assert.equal(app.readMarks.length, 0, '等待正文提交到页面');
+  await settled();
+  assert.deepEqual(app.readMarks, ['child']);
+  assert.equal(app.selectedThread.value.isUnread, false);
+  app.document.hidden = true;
+  app.applySnapshot(structuredClone(value));
+  await settled();
+  assert.equal(app.readMarks.length, 1);
+  app.document.hidden = false;
+  app.applySnapshot(structuredClone(value));
+  app.selectedId.value = 'other';
+  await settled();
+  assert.equal(app.readMarks.length, 1);
 });

@@ -88,6 +88,7 @@ try {
       const fixture = window.usageFixture = { calls: [], fail: false };
       window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
         if (command === 'get_autostart') return false;
+        if (command === 'open_workspace' || command === 'hide_workspace' || command === 'set_workspace_theme') return null;
         if (command === 'status') return { version: '0.3.38', service: { running: true }, sync: { state: 'connected' }, relay: { state: 'online', name: '验收电脑', url: 'https://mobile.example', phones: [] }, update: { phase: 'idle' }, updateSettings: { mode: 'source' } };
         if (command !== 'read_usage') throw Error('未知命令 ' + command);
         fixture.calls.push(args);

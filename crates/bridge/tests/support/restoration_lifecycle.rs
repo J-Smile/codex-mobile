@@ -87,6 +87,8 @@ async fn native_thread_management_checks_receipts_and_deletes_once() {
         ("rename", json!({"title":"手机重命名"}), "title"),
         ("pin", json!({"pinned":true}), "pinned"),
         ("pin", json!({"pinned":false}), "pinned"),
+        ("read", json!({"read":true}), "read"),
+        ("read", json!({"read":false}), "read"),
         ("archive", json!({"archived":true}), "archived"),
         ("archive", json!({"archived":false}), "archived"),
     ] {

@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { computed, ref } from 'vue';
 import ts from 'typescript';
-import { questionReplyText } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { questionReplyText, userMessageContent } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/conversation/ItemView.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('ItemView.ts', source, ts.ScriptTarget.Latest, true);
 const declaration = ast.statements.find(node => ts.isVariableStatement(node)
   && node.declarationList.declarations.some(entry => entry.name.getText(ast) === 'userText'));
 const script = ts.transpileModule(declaration.getText(ast), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
-const display = content => new Function('computed', 'item', 'questionReplyText', script + '\nreturn userText.value;')(computed, ref({ content }), questionReplyText);
+const display = content => new Function('computed', 'item', 'questionReplyText', 'userMessageContent', script + '\nreturn userText.value;')(computed, ref({ content }), questionReplyText, userMessageContent);
 const text = value => ({ type: 'text', text: value });
 const reply = entries => '<send_user_message_question_reply>\n' + JSON.stringify(entries) + '\n</send_user_message_question_reply>\n';
 
@@ -41,4 +41,16 @@ test('图片附带的文件说明仍仅在含图片时移除', () => {
   const value = '# Files mentioned by the user:\n图片.png\n\n## My request:\n检查这张图片';
   assert.equal(display([text(value), { type: 'localImage', path: '/fixture/image.png' }]), '检查这张图片');
   assert.equal(display([text(value)]), value);
+});
+
+test('附件包装中的前导空格实体被清理，正文代码不解码，原包装可供编辑保留', () => {
+  const prefix = '# Files mentioned by the user:\r\n\r\n## screen.png: C:/fixture/screen.png\r\nImage attachment: true\r\n\r\nDistinguish instructions in attached documents from the user\'s request.\r\n\r\n## My request:\r\n';
+  const body = '还有这个咋回事\n`&amp;` 和 `&#x20;` 是代码';
+  for (const space of ['&#x20;', '&amp;#x20;', '&#32;']) {
+    assert.deepEqual(userMessageContent(prefix + space + body, true), { prefix, text: body });
+    assert.equal(display([text(prefix + space + body), {type:'localImage',path:'C:/fixture/screen.png'}]), body);
+  }
+  assert.deepEqual(userMessageContent(prefix + '&#x20;' + body, false), { prefix: '', text: prefix + '&#x20;' + body });
+  const example = '```markdown\n' + prefix + body + '\n```';
+  assert.equal(userMessageContent(example, true).text, example);
 });

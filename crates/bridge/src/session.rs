@@ -254,6 +254,7 @@ impl Session {
             "contextReferences":connected,
             "contextPlugins":connected,"contextBrowser":controls,"delegation":connected,
             "threadRename":management("set_thread_title"),"threadPin":management("set_thread_pinned"),
+            "threadReadState":management("set_thread_read_state"),
             "threadArchive":management("set_thread_archived"),"threadDelete":management("delete_thread"),
             "modelSelection":native && self.model_efforts().is_some(),
             "resume":connected && native,"resumeInterrupted":connected && native,"asyncReplies":connected && native,

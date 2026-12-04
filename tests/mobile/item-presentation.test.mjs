@@ -1,6 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activitySummary, conversationBlocks, fileChangeLabel, itemLabel, webCitationText, assistantMessageText } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { activitySummary, conversationBlocks, fileChangeLabel, itemLabel, webCitationText, assistantMessageText, turnDuration, turnFileChanges, diffRows } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+
+test('文件差异按段头恢复行号，不把文件头当增删行，原文可完整复制', () => {
+  const text = '--- a/test.ts\n+++ b/test.ts\n@@ -12,2 +14,2 @@\n context\n-old\n+new\n@@ -30 +32 @@\n-last\n+next';
+  const rows = diffRows(text);
+  assert.deepEqual(rows.map(row => row.number), [undefined, undefined, undefined, 14, 13, 15, undefined, 30, 32]);
+  assert.deepEqual(rows.slice(3, 6).map(row => row.kind), ['context', 'removed', 'added']);
+  assert.equal(rows.map(row => row.text).join('\n'), text);
+  assert.deepEqual(diffRows('+first\n+second').map(row => row.number), [1, 2]);
+  assert.equal(diffRows('没有可用的差异正文')[0].number, undefined);
+});
+
+test('耗时只用已完成轮次的官方耗时或起止时间，不将失败和缺失数据当完成', () => {
+  const turn = { id: 'turn', status: 'completed', items: [], startedAt: 1000, completedAt: 83000 };
+  assert.equal(turnDuration(turn), '用时 1 分钟 22 秒');
+  assert.equal(turnDuration({ ...turn, durationMs: 3661000 }), '用时 1 小时 1 分钟 1 秒');
+  assert.equal(turnDuration({ ...turn, durationMs: 0 }), '用时不到 1 秒');
+  for (const status of ['failed', 'interrupted', 'inProgress']) assert.equal(turnDuration({ ...turn, status }), '');
+  assert.equal(turnDuration({ id: 'old', status: 'completed', items: [] }), '');
+  assert.equal(turnDuration({ ...turn, completedAt: 1 }), '');
+});
+
+test('本轮文件卡片归并重复路径并保留原条目，不计入失败编辑，未知行数不冒充零', () => {
+  const first = { id: 'one', type: 'fileChange', status: 'completed', changes: [{ path: '/a', additions: 4, deletions: 1 }] };
+  const second = { id: 'two', type: 'fileChange', status: 'completed', changes: [{ path: '/a', additions: 2, deletions: 3 }, { path: '/b' }] };
+  const rows = turnFileChanges([first, second, { id: 'bad', type: 'fileChange', status: 'failed', changes: [{ path: '/bad', additions: 100 }] }]);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows[0], { path: '/a', additions: 6, deletions: 4, items: [first, second] });
+  assert.equal(rows[1].additions, undefined);
+  assert.equal(rows[1].deletions, undefined);
+  assert.deepEqual(turnFileChanges([]), []);
+});
 
 test('网页引用在流式分片收齐后显示数量，普通文字与链接保持原样', () => {
   const refs = '\uE200cite\uE202turn11view2\uE202turn3search4\uE202turn8view3\uE201';
@@ -41,6 +72,49 @@ test('执行组按子线程计数，启动和完成事件不重复计算', () =>
   assert.equal(itemLabel(started), '已启动子智能体 · research');
   assert.equal(itemLabel(completed), '子智能体已完成 · research');
   assert.equal(itemLabel({ id: 'read', type: 'commandExecution', commandActions: [{ type: 'read', name: 'README.md' }] }), '读取 README.md');
+});
+
+test('桌面把明确标注的进度和工具图片收进过程，保留追加消息、最终回复和旧版未知阶段正文', () => {
+  const items = [
+    { id: 'user', type: 'userMessage' },
+    { id: 'progress', type: 'agentMessage', phase: 'commentary', text: '正在检查' },
+    { id: 'command', type: 'commandExecution', status: 'completed' },
+    { id: 'image', type: 'imageView', path: '/fixture/check.png' },
+    { id: 'followup', type: 'userMessage' },
+    { id: 'next-progress', type: 'agentMessage', phase: 'commentary', text: '继续检查' },
+    { id: 'final', type: 'agentMessage', phase: 'final_answer', text: '已经完成' },
+    { id: 'legacy', type: 'agentMessage', text: '没有阶段的旧回复' },
+  ];
+  const desktop = conversationBlocks(items, [], 'thread');
+  assert.deepEqual(desktop.map(block => [block.type, block.items.map(item => item.id)]), [
+    ['message', ['user']], ['activity', ['progress', 'command', 'image']], ['message', ['followup']],
+    ['activity', ['next-progress']], ['message', ['final']], ['message', ['legacy']],
+  ]);
+  assert.equal(activitySummary(desktop[1].items), '运行了 1 个命令');
+  assert.equal(activitySummary(desktop[3].items), '查看执行过程');
+  assert.deepEqual(desktop.flatMap(block => block.items), items);
+  const mobile = conversationBlocks(items);
+  assert.equal(mobile.find(block => block.id === 'progress').type, 'message');
+  assert.equal(mobile.find(block => block.id === 'image').type, 'message');
+});
+
+test('展开的桌面过程按进度、命令和图片分段，已完成批次不混入当前运行项', () => {
+  const items = [
+    { id: 'progress', type: 'agentMessage', phase: 'commentary', text: '读取项目' },
+    ...Array.from({ length: 15 }, (_, index) => ({ id: 'tool-' + index, type: 'mcpToolCall', tool: 'sodeck_exec_start', status: 'completed' })),
+    { id: 'img-a', type: 'imageView' }, { id: 'img-b', type: 'imageView' },
+    { id: 'command', type: 'commandExecution', status: 'completed' },
+    { id: 'current', type: 'commandExecution', status: 'inProgress' },
+  ];
+  const blocks = conversationBlocks(items, [], 'process');
+  assert.deepEqual(blocks.map(block => [block.type, block.items.length]), [
+    ['message', 1], ['activity', 15], ['images', 2], ['activity', 1], ['activity', 1],
+  ]);
+  assert.deepEqual(blocks.flatMap(block => block.items), items);
+  const next = conversationBlocks([...items.slice(0, -1), { ...items.at(-1), status: 'completed' }], blocks, 'process');
+  assert.equal(next[1], blocks[1]);
+  assert.equal(next[2], blocks[2]);
+  assert.equal(next.at(-1).items.length, 2);
 });
 
 test('浏览器完成事件显示可读状态，流式标记不泄露且代码示例保留', () => {
