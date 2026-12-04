@@ -12,13 +12,13 @@ use support::{Fixture, MockDesktop};
 fn official_read_receipts_flow_through_catalog_pins_and_metadata() {
     let f = Fixture::new();
     let history = codex_mobile_bridge::history::History::new(f.paths.codex_home.clone());
-    assert!(history
-        .metadata("chat", false)
-        .unwrap()
-        .get("isUnread")
-        .is_none());
+    assert_eq!(history.metadata("chat", false).unwrap()["isUnread"], false);
     let connection = Connection::open(f.paths.codex_home.join("state_5.sqlite")).unwrap();
-    connection.execute_batch("CREATE TABLE thread_read_receipts (thread_id TEXT PRIMARY KEY, first_unread_turn TEXT, revision TEXT NOT NULL, last_published_turn TEXT); INSERT INTO thread_read_receipts VALUES ('chat','turn-3','revision-1','turn-3');").unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO thread_read_receipts VALUES ('chat','turn-3','revision-1','turn-3');",
+        )
+        .unwrap();
     std::fs::write(
         f.paths.codex_home.join(".codex-global-state.json"),
         json!({"pinned-thread-ids":["chat"]}).to_string(),

@@ -328,10 +328,6 @@ impl History {
     }
     fn apply_read_states(&self, threads: &mut [Value]) -> Result<()> {
         let connection = self.state()?;
-        // 旧版官方数据库没有已读回执时，不推测未读状态。
-        if !connection.table_exists(None, "thread_read_receipts")? {
-            return Ok(());
-        }
         let ids: Vec<_> = threads
             .iter()
             .filter_map(|thread| thread["id"].as_str())

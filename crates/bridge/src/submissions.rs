@@ -25,8 +25,7 @@ pub const CREATE: OperationKind = OperationKind {
     name: "create",
     receipt: |value| {
         json!({"status":value["status"],"threadId":value["threadId"],
-        "firstTurnAccepted":value["firstTurnAccepted"],"firstTurnPending":value["firstTurnPending"],
-        "execution":value["execution"],"accepted":false})
+        "firstTurnAccepted":value["firstTurnAccepted"],"accepted":false})
     },
     exclusive_target: false,
     editable_before_dispatch: false,
@@ -408,9 +407,6 @@ pub fn creation_pending(
     for (owner, id, receipt) in rows {
         let mut value: Value = serde_json::from_str(&receipt)?;
         if value["threadId"] != thread || value["firstTurnAccepted"] == true {
-            continue;
-        }
-        if value["execution"] == "mobile" && value["firstTurnPending"] == false {
             continue;
         }
         if let Some(turn) = observed_turn {

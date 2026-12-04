@@ -1348,18 +1348,7 @@ async function createChat() {
 function restoreCreation(operation: PendingOperation) {
   const result = operation.receipt;
   if (!result?.threadId) return;
-  if (result.execution === 'mobile' && !result.firstTurnAccepted && result.firstTurnPending === false) {
-    // 创建已经完成；首条消息沿原聊天的操作账本核对，草稿随用户查看结果迁入原聊天。
-    const from = operation.target, to = result.threadId;
-    if (!drafts[to] && !modelDrafts[to] && attachments.moveDraft(from, to)) {
-      if (drafts[from]) drafts[to] = drafts[from];
-      if (modelDrafts[from]) modelDrafts[to] = modelDrafts[from];
-      delete drafts[from];
-      delete modelDrafts[from];
-      createdDrafts.delete(to);
-    }
-  }
-  if (result.firstTurnAccepted || result.execution === 'mobile' && result.firstTurnPending === false) submissions.acknowledgeCreation(operation);
+  if (result.firstTurnAccepted) submissions.acknowledgeCreation(operation);
   openThread({ id: result.threadId, title: '新对话' });
   if (firstTurnPending.value) capabilities.value = { ...capabilities.value, send: false };
 }

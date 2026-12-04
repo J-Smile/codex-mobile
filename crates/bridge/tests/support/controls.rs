@@ -27,7 +27,6 @@ async fn unopened_catalog_threads_use_batch_runtime_status_and_preserve_history_
             )
             .unwrap();
     }
-    database.execute_batch("CREATE TABLE thread_read_receipts (thread_id TEXT PRIMARY KEY, first_unread_turn TEXT, revision TEXT NOT NULL, last_published_turn TEXT);").unwrap();
     database
         .execute(
             "INSERT INTO thread_read_receipts VALUES (?,'unread-turn','1','unread-turn')",

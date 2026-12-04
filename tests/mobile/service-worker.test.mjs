@@ -111,7 +111,7 @@ test('已有受控页面时升级只准备缓存，保留旧 Worker 至页面退
   assert.deepEqual(f.deleted, ['codex-mobile-shell-v2']);
 });
 
-test('升级为旧 shell 补齐哈希资源，保留旧页面、旧资源和其他应用缓存', async () => {
+test('安装只写自身缓存，不再为旧 shell 补写资源，原缓存等待激活后回收', async () => {
   const f = fixture({ activeWorker: true });
   const previous = f.cacheEntries.get('codex-mobile-shell-v2');
   previous.set('/', new Response('旧页面'));
@@ -121,9 +121,11 @@ test('升级为旧 shell 补齐哈希资源，保留旧页面、旧资源和其�
   assert.equal(await previous.get('/').text(), '旧页面');
   assert.equal(await previous.get('/startup.js').text(), '旧启动入口');
   assert.equal(await previous.get('/assets/app-old.js').text(), '旧模块');
-  assert.equal(await previous.get('/assets/app-new.js').text(), '预缓存 /assets/app-new.js');
-  assert.equal(await previous.get('/assets/app-new.css').text(), '预缓存 /assets/app-new.css');
-  assert.deepEqual([...previous.keys()], ['/', '/startup.js', '/assets/app-old.js', '/assets/app-new.js', '/assets/app-new.css']);
+  assert.equal(previous.has('/assets/app-new.js'), false);
+  assert.equal(previous.has('/assets/app-new.css'), false);
+  assert.deepEqual([...previous.keys()], ['/', '/startup.js', '/assets/app-old.js']);
+  assert.ok(f.entries.has('/assets/app-new.js'));
+  assert.ok(f.entries.has('/assets/app-new.css'));
   assert.equal(f.cacheEntries.get('other-app').size, 0);
   assert.equal(f.activated(), false);
   assert.deepEqual(f.deleted, []);

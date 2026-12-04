@@ -320,14 +320,14 @@ fn only_proven_unsent_requests_retry_and_receipts_omit_content() {
 }
 
 #[test]
-fn creation_from_a_legacy_receipt_reopens_and_confirms_the_original_thread() {
+fn stored_creation_receipt_requires_the_observed_first_turn() {
     let directory = tempfile::tempdir().unwrap();
     drop(Operations::open(directory.path()).unwrap());
     let db = rusqlite::Connection::open(directory.path().join("operations.sqlite")).unwrap();
     let receipt = json!({
         "status": "created", "messageId": null, "threadId": "original", "deleted": null,
-        "turnId": null, "firstTurnAccepted": false, "firstTurnPending": null,
-        "execution": null, "resolved": null, "deliveryStatus": null, "accepted": false
+        "turnId": null, "firstTurnAccepted": false, "firstTurnPending": false,
+        "execution": "mobile", "resolved": null, "deliveryStatus": null, "accepted": false
     });
     db.execute("INSERT INTO operations(owner,id,hash,instance,target,kind,phase,receipt,updated) VALUES('owner','id','hash','old','new:project','create','accepted',?,0)", [receipt.to_string()]).unwrap();
     drop(db);

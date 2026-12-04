@@ -10,7 +10,7 @@ export function useCreatedThread(
   onScopeDispose(() => lifetime.abort());
   const snapshotState = shallowRef<Pick<StreamSnapshot, 'firstTurnPending' | 'capabilities'>>({});
   const firstTurnPending = computed(() => snapshotState.value.firstTurnPending ?? submissions.recoveredCreations.value.some(
-    ({ receipt }) => receipt?.threadId === selectedId() && !receipt.firstTurnAccepted && receipt.firstTurnPending !== false,
+    ({ receipt }) => receipt?.threadId === selectedId() && !receipt.firstTurnAccepted,
   ));
   watch(selectedId, () => { snapshotState.value = {}; }, { flush: 'sync' });
   watch(connected, live => { if (!live) snapshotState.value = { firstTurnPending: snapshotState.value.firstTurnPending }; }, { flush: 'sync' });
