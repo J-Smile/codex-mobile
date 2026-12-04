@@ -307,7 +307,11 @@ try {
       await composer.fill('');
       result.ids.push('INTERACT-010', 'INTERACT-011', 'INTERACT-012');
       state.turns = []; state.interactions = []; publish();
-      const menu = async () => { await page.getByRole('button', {name:'更多操作',exact:true}).click(); };
+      const menu = async () => {
+        // 面板内容先移除，原生 modal 在退出动画结束后才释放背景。
+        await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+        await page.getByRole('button', {name:'更多操作',exact:true}).click();
+      };
       await menu();
       await page.getByRole('menuitemradio',{name:'规划',exact:true}).click();
       await page.waitForFunction(() => [...document.querySelectorAll('[role="menuitemradio"]')].some(button => button.textContent.includes('规划') && button.getAttribute('aria-checked') === 'true' && !button.disabled));
