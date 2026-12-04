@@ -361,7 +361,6 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .image-state { pointer-events: none; }
 .image-retry { min-height: 44px; color: var(--error); }
 .image-upload-error { margin: 5px 6px 8px; color: var(--error); font-size: 12px; line-height: 1.5; }
-.composer-region .message-queue { background: var(--glass); border-radius: 22px; box-shadow: var(--glass-shadow); -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px); margin-bottom: 8px; }
 .new-output-button { position: absolute; top: -52px; left: 50%; transform: translateX(-50%); display: grid; place-items: center; width: 44px; height: 44px; padding: 0; background: var(--glass); border: 0; border-radius: 50%; box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-edge); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); }
 .latest-output-enter-active, .latest-output-leave-active { transition: opacity var(--motion-exit) ease, transform var(--motion-enter) var(--motion-ease); }
 .latest-output-enter-from, .latest-output-leave-to { opacity: 0; transform: translate(-50%, 8px) scale(.88); }

@@ -54,6 +54,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
   const bindings = {
     readRetryMessages: () => [], persistRetryMessages() {}, loadOperations: async () => {}, ApiError: class ApiError extends Error {},
     ...state, useCreatedThread, knownThreads: state.threads, request, computed, reactive, ref, shallowRef, nextTick, watch, threadUrl, mergeStreamUpdate, props: {},
+    requestAnimationFrame: callback => { void nextTick(callback); return 1; },
     composeDraftContext, splitDraftContext, closeDelegation: () => { state.delegationOpen.value = false; },
     location: { origin: 'https://example.test' },
     messageQueue: { acceptSnapshot: (...args) => queueSnapshots.push(args) },

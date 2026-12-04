@@ -17,7 +17,7 @@
   --muted: #74777c;
   --border: #ececee;
   --hover: #ededef;
-  --selected: #e9edef;
+  --selected: #ececee;
   --online: #367656;
   --link: #006de0;
 }
@@ -64,7 +64,7 @@
 .desktop-workspace .navigation-searchbar > .navigation-search { margin-top: 0; }
 .desktop-workspace .navigation-scroll { scrollbar-width: thin; scrollbar-color: var(--border) transparent; display: flex; flex-direction: column; }
 .desktop-workspace .navigation-scroll > * { flex-shrink: 0; }
-.desktop-workspace .pinned-section { order: 0; }
+.desktop-workspace .pinned-section { order: 0; margin-bottom: 12px; border-bottom: 0; }
 .desktop-workspace .navigation-scroll > .project-section-toggle { order: 1; }
 .desktop-workspace #project-groups { order: 2; }
 .desktop-workspace .work-section { order: 3; margin-top: 12px; }
@@ -94,7 +94,7 @@
 .desktop-workspace .work-thread-chevron { display: none; }
 .desktop-workspace .thread-button { border-radius: 8px; min-height: 28px; padding: 4px 8px; color: color-mix(in srgb, var(--text) 75%, var(--muted)); }
 .desktop-workspace .thread-button[aria-current="true"] { background: var(--selected); }
-.desktop-workspace .thread-button .thread-title { font-size: 14px; font-weight: 400; line-height: 20px; }
+.desktop-workspace .thread-button .thread-title { font-size: 14px; font-weight: 400; line-height: 20px; text-overflow: clip; mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent); }
 .desktop-workspace .project-heading, .desktop-workspace .project-name { min-height: 28px; }
 .desktop-workspace .expand-project { min-height: 28px; }
 .desktop-workspace .thread-button[aria-current="true"] .thread-title { font-weight: 400; color: var(--text); }
@@ -128,7 +128,7 @@
 .app-shell.desktop-workspace.show-chat .chat-pane { display: flex; }
 .desktop-workspace .chat-topbar { border-bottom: 0; }
 .desktop-workspace .chat-header { min-height: 56px; padding: 4px 20px; }
-.desktop-workspace .header-name h1 { font-size: 13px; font-weight: 600; }
+.desktop-workspace .header-name h1 { font-size: 13px; font-weight: 500; }
 .desktop-workspace .header-detail { font-size: 11px; line-height: 16px; color: var(--muted); }
 .desktop-workspace .header-actions .icon-button { width: 36px; height: 36px; border-radius: 8px; }
 .desktop-workspace .header-actions .icon-button:hover:not(:disabled) { background: var(--hover); }
@@ -170,10 +170,27 @@
 .desktop-workspace .composer .composer-input[data-empty="true"]::before { color: color-mix(in srgb, var(--muted) 48%, var(--page)); }
 .desktop-workspace .permission-control { font-size: 12px; }
 .desktop-workspace .permission-control > svg { display: none; }
-.desktop-workspace .activity-toggle, .desktop-workspace .activity-items .tool-card > summary { min-height: 32px; }
+.desktop-workspace .activity-toggle, .desktop-workspace .activity-items .tool-card > summary { min-height: 28px; }
+.desktop-workspace .activity-items .agent-row { margin-block: 8px 12px; }
+.desktop-workspace .activity-items .activity-group { margin-block: 4px 8px; }
+.desktop-workspace .activity-items .activity-items { margin-block: 4px 8px; }
+.desktop-workspace .activity-toggle, .desktop-workspace .tool-card > summary { gap: 8px; }
+.desktop-workspace .tool-icon { width: 16px; height: 16px; }
+.desktop-workspace .tool-icon svg { width: 15px; height: 15px; }
+.desktop-workspace .tool-card .disclosure-icon { flex: none; width: 11px; height: 11px; }
+.desktop-workspace .tool-title { flex: 0 1 auto; font-size: 13px; line-height: 20px; }
+.desktop-workspace .file-summary-live { margin-block: 4px 8px; }
+.desktop-workspace .file-summary-compact { min-height: 32px; padding-block: 4px; }
+:root[data-desktop-workspace] .file-summary-popover { scrollbar-width: none; }
+:root[data-desktop-workspace] .file-summary-popover::-webkit-scrollbar { display: none; }
 
 .desktop-workspace .composer .permission-control > span { display: inline; }
-.desktop-workspace .send-button::before { border-radius: 50%; }
+.desktop-workspace .send-button::before { inset: 8px; border-radius: 50%; }
+.desktop-workspace .send-button > svg { width: 16px; height: 16px; }
+.desktop-workspace .new-output-button { background: transparent; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; }
+.desktop-workspace .new-output-button::before { content: ''; position: absolute; inset: 6px; border: 1px solid var(--border); border-radius: 50%; background: var(--page); box-shadow: 0 2px 8px rgb(0 0 0 / .06); }
+.desktop-workspace .new-output-button > svg { position: relative; width: 16px; height: 16px; }
+.desktop-workspace .new-output-button:hover::before { background: var(--hover); }
 .desktop-workspace .desktop-empty {
   order: 3;
   display: grid;

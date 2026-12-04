@@ -10,10 +10,11 @@ import { assistantMessageText, browserActivity, chatCreationRequestText, fileCha
 import { isSubagentItem } from './subagentPresentation';
 import SubagentActivity from './SubagentActivity.vue';
 import FileDiff from './FileDiff.vue';
+import ActivityIcon from './ActivityIcon.vue';
 import CollapseMotion from '../../components/CollapseMotion.vue';
 import { useConversationDisclosure, useConversationItemDetail } from './useConversationHistory';
 import { useStreamText } from './useStreamText';
-import { ArrowDown, Connection, CopyDocument, EditPen, Monitor, Tools, Warning } from '@element-plus/icons-vue';
+import { ArrowDown, CopyDocument, Warning } from '@element-plus/icons-vue';
 
 const props = withDefaults(defineProps<{ item: ThreadItem; changePath?: string; threadId: string; theme: 'dark' | 'light'; streaming?: boolean; live?: boolean; arrive?: boolean; initiallyExpanded?: boolean; active?: boolean }>(), { live: true });
 const emit = defineEmits<{ rendered: [] }>();
@@ -206,7 +207,7 @@ async function copy(value: string) {
   <div v-else-if="change && previewFile(change.path)?.kind === 'disabled'" class="file-path inactive-file" :title="change.path">{{ fileChangeLabel(change) }} {{ label }}</div>
   <details v-else-if="item.type !== 'reasoning' && item.type !== 'steered'" class="tool-card" :open="detailsOpen" :data-expanded="!!open" @toggle="syncDetails">
     <summary ref="summary" :aria-expanded="!!open" :aria-controls="contentId" @click.prevent="open = !open">
-      <span class="tool-icon"><Connection v-if="awaitingSync" /><Warning v-else-if="itemFailed(props.item)" /><Monitor v-else-if="item.type === 'commandExecution'" /><EditPen v-else-if="item.type === 'fileChange'" /><Connection v-else-if="browserActivity(props.item) || isSubagentItem(item)" /><Tools v-else /></span>
+      <span class="tool-icon"><Warning v-if="!awaitingSync && itemFailed(props.item)" /><ActivityIcon v-else :kind="awaitingSync ? 'connection' : item.type === 'commandExecution' ? 'command' : item.type === 'fileChange' ? 'file' : browserActivity(props.item) || isSubagentItem(item) ? 'connection' : 'tool'" /></span>
       <span :class="['tool-title', { failed: toolStatus === '失败', 'execution-sheen': active && live && itemRunning(props.item) }]" :title="props.changePath || label"><span v-if="activityPrefix" class="activity-prefix">{{ activityPrefix }}</span><span :class="{ 'changed-file-name': change }">{{ label }}</span></span>
       <span v-if="change?.additions != null" class="file-counts"><span class="lines-added">+{{ change.additions }}</span><span class="lines-removed">−{{ change.deletions }}</span></span>
       <span v-if="duration" class="tool-duration">{{ duration }}</span><ArrowDown class="disclosure-icon" />

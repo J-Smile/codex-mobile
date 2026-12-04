@@ -922,23 +922,21 @@ async function chooseCreationSource(source: string) {
   finally { creationLoading.value = false; }
 }
 
-let bottomScroll: Promise<void> | undefined;
+let bottomScroll = 0;
 let bottomScrollKey = '';
 function scrollBottom(force = false) {
   if (force) stickToBottom.value = true;
-  const key = draftKey.value;
-  if (bottomScroll && bottomScrollKey === key) return bottomScroll;
-  bottomScrollKey = key;
-  const pending = nextTick(() => {
-    if (bottomScroll !== pending) return;
-    bottomScroll = undefined;
-    if (draftKey.value !== key || !scroller.value) return;
+  bottomScrollKey = draftKey.value;
+  if (bottomScroll) return;
+  // 同一帧的流式内容、正文排版和尺寸变化只测量一次滚动位置。
+  bottomScroll = requestAnimationFrame(() => {
+    bottomScroll = 0;
+    if (draftKey.value !== bottomScrollKey || !scroller.value) return;
     if (stickToBottom.value) {
       scroller.value.scrollTop = scroller.value.scrollHeight;
       newOutput.value = false;
     } else newOutput.value = true;
   });
-  return bottomScroll = pending;
 }
 
 function onScroll() {
@@ -1126,15 +1124,12 @@ watch([draftKey, draftText, view, () => interactionState.value.expanded], () => 
 watch([scroller, selectedId], ([element], _, cleanup) => {
   const content = element?.firstElementChild;
   if (!content) return;
-  // Markdown and images may finish layout after the Vue update that requested
-  // scrolling. Follow their actual height, while preserving an older reading spot.
-  let frame = 0;
+  // Markdown 和图片可能稍后完成排版；统一合并到滚动帧，保留上翻阅读位置。
   const observer = new ResizeObserver(() => {
-    cancelAnimationFrame(frame);
-    if (stickToBottom.value) frame = requestAnimationFrame(() => { if (stickToBottom.value) void scrollBottom(); });
+    if (stickToBottom.value) scrollBottom();
   });
   observer.observe(content);
-  cleanup(() => { cancelAnimationFrame(frame); observer.disconnect(); });
+  cleanup(() => observer.disconnect());
 }, { flush: 'post' });
 
 watch([chatPane, chatTopbar, composerRegion], ([pane, topbar, region], _, cleanup) => {
@@ -1514,6 +1509,7 @@ onMounted(() => {
   else void initializeConnection(props.initialSession);
 });
 onUnmounted(() => {
+  cancelAnimationFrame(bottomScroll);
   document.removeEventListener('pointerdown', updateFocusOrigin, true);
   document.removeEventListener('keydown', updateFocusOrigin, true);
   document.documentElement.removeAttribute('data-pointer-focus');
@@ -1752,7 +1748,7 @@ onUnmounted(() => {
       <div v-if="selectedId || newChat" ref="composerRegion" class="composer-region" :class="{ 'short-keyboard': shortKeyboardViewport, 'keyboard-open': keyboardOpen, 'question-mode': interactionState.expanded }">
         <Transition name="latest-output"><button v-if="newOutput && !latestInHeader" type="button" class="new-output-button" aria-label="回到最新消息" @mousedown.prevent @click="scrollBottom(true)"><ArrowDown /></button></Transition>
         <div class="composer-support">
-        <FileChangeSummary v-if="runningTurn && selectedId" :items="runningTurn.items" :turn-id="runningTurn.id" :thread-id="selectedId" :theme="theme" :cwd="selectedThread?.cwd" compact />
+        <FileChangeSummary v-if="desktopWorkspace && runningTurn && selectedId" :items="runningTurn.items" :turn-id="runningTurn.id" :thread-id="selectedId" :theme="theme" :cwd="selectedThread?.cwd" compact />
         <button v-if="goalSummary" v-show="!interactionState.expanded" type="button" class="goal-summary" :disabled="!capabilities.goals" :aria-label="'查看目标：' + goalSummary.objective" @click="openGoal"><Aim /><span><strong>{{ goalSummary.objective }}</strong><small>{{ goalStatusLabels[goalSummary.status] }} · {{ goalSummary.tokensUsed.toLocaleString('zh-CN') }} Token<template v-if="goalSummary.tokenBudget !== null"> / {{ goalSummary.tokenBudget.toLocaleString('zh-CN') }}</template></small></span><ArrowRight /></button>
         <p v-if="firstTurnPending" class="muted small" role="status">聊天已创建，等待官方首轮确认；不会重复创建。</p>
         <p v-else-if="selectedId && !capabilities.send" class="muted small" role="status">当前仅供阅读，草稿会保留。</p>

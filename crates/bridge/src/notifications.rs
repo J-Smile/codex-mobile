@@ -13,6 +13,10 @@ use std::{
 use tokio::sync::Mutex;
 use web_push_native::{jwt_simple::algorithms::ES256KeyPair, Auth as PushAuth, WebPushBuilder};
 
+#[cfg(test)]
+#[path = "../tests/support/notification_stream.rs"]
+mod tests;
+
 struct State {
     entries: HashMap<String, Value>,
     turns: HashMap<String, HashMap<String, String>>,

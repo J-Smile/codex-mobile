@@ -1231,10 +1231,24 @@ impl Bridge {
         let mut rotations = self.rotations.subscribe();
         self.spawn_work(async move{
             let _release_goals = release_goals;
-            let mut previous=initial;let mut previous_error=view.error.clone();let mut previous_queue=view.queue;let mut previous_queue_error=view.queue_error;let mut heartbeat=tokio::time::interval(Duration::from_secs(15));heartbeat.tick().await;
+            let mut previous=Arc::new(initial);let mut previous_error=view.error.clone();let mut previous_queue=view.queue;let mut previous_queue_error=view.queue_error;let mut heartbeat=tokio::time::interval(Duration::from_secs(15));heartbeat.tick().await;
+            let mut notification: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = None;
+            let mut pending_notification: Option<Arc<Value>> = None;
             loop{
+                if notification.is_none() {
+                    if let Some(snapshot) = pending_notification.take() {
+                        let this = this.clone();
+                        notification = Some(Box::pin(async move {
+                            this.notifications.observe(&snapshot).await;
+                        }));
+                    }
+                }
                 let changed=tokio::select!{
                     _=this.streams.cancelled()=>break,_=sender.closed()=>break,_=rotations.recv()=>break,
+                    _ = async { notification.as_mut().unwrap().await }, if notification.is_some() => {
+                        notification = None;
+                        continue;
+                    },
                     _=heartbeat.tick()=>{if sender.send(Ok(event("heartbeat",&json!({})))).await.is_err(){break;}previous["firstTurnPending"]==true},
                     changed=live.changed()=>{if changed.is_err(){break;}true},
                     changed=changes.recv()=>changed.is_ok_and(|id|id==thread),
@@ -1248,15 +1262,23 @@ impl Bridge {
                     let mut snapshot=this.enrich(&thread,view.snapshot.clone().unwrap_or_else(||history.clone()),&view).await;
                     snapshot["connection"]=json!("history");snapshot["capabilities"]["send"]=json!(false);
                     if sender.send(Ok(event("snapshot",&snapshot))).await.is_err(){break;}
-                    previous=snapshot;continue;
+                    previous=Arc::new(snapshot);continue;
                 }
-                let snapshot=this.enrich(&thread,view.snapshot.clone().unwrap_or_else(||history.clone()),&view).await;
+                let snapshot=Arc::new(this.enrich(&thread,view.snapshot.clone().unwrap_or_else(||history.clone()),&view).await);
                 if snapshot["capabilities"]!=previous["capabilities"] || snapshot["firstTurnPending"]!=previous["firstTurnPending"] || snapshot["syncError"]!=previous["syncError"] {
                     if sender.send(Ok(event("snapshot",&snapshot))).await.is_err(){break;}
                     previous=snapshot;continue;
                 }
                 if let Some(update)=stream_update(&previous,&snapshot,appends,changed_files.as_mut()){if sender.send(Ok(event("update",&update))).await.is_err(){break;}}
-                this.notifications.observe(&snapshot).await;previous=snapshot;
+                // 推送回执与聊天流并行；只保留一份最新快照，其他完成记录沿原历史通知补齐。
+                pending_notification=Some(snapshot.clone());previous=snapshot;
+            }
+            // 订阅关闭后仍完成已开始的通知，沿原工作生命周期处理服务退出。
+            if let Some(notification) = notification {
+                notification.await;
+            }
+            if let Some(snapshot) = pending_notification {
+                this.notifications.observe(&snapshot).await;
             }
         });
         let mut response = Sse::new(ReceiverStream::new(receiver)).into_response();

@@ -40,6 +40,7 @@ async function render(item) {
     './subagentPresentation': subagentPresentation,
     './SubagentActivity.vue': { default: empty },
     './FileDiff.vue': { default: empty },
+    './ActivityIcon.vue': { default: empty },
     '../../components/CollapseMotion.vue': { default: empty },
     './useConversationHistory': {
       useConversationDisclosure: () => ref(false),

@@ -62,7 +62,10 @@ try {
         lengths.push((await page.locator('#md-new-reply').innerText()).length);
         if ([0, 4, 11].includes(i)) await page.screenshot({ path: path.join(output, `stream-${viewport.width}-${reducedMotion}-${i}.png`) });
       }
-      if (reducedMotion === 'no-preference') assert.ok(new Set(lengths).size > 2, '正文应经过多个中间状态');
+      if (reducedMotion === 'no-preference') {
+        assert.ok(new Set(lengths).size > 2, '正文应经过多个中间状态');
+        assert.equal(lengths[5], lengths.at(-1), '收到的正文应在短暂渐显后追上，不继续积压动画');
+      }
       else assert.equal(new Set(lengths).size, 1, '减少动态效果立即完整显示');
       await page.locator('#md-new-reply strong').getByText('Markdown 排版').waitFor();
       await page.clock.runFor(100);
@@ -80,6 +83,40 @@ try {
       results.push({ feature: 'streaming', viewport, reducedMotion, lengths });
       await context.close();
     }
+  }
+  {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+    const page = await context.newPage();
+    page.on('pageerror', error => errors.push(error.message));
+    const body = '长回复 **已确认内容** 与 `代码标记`。\n\n'.repeat(150);
+    turns = [{ id: 'turn', status: 'inProgress', items: [{ id: 'long-reply', type: 'agentMessage', text: body }] }];
+    await page.goto(origin + '/?thread=' + thread.id);
+    await page.locator('#md-long-reply strong').first().waitFor();
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: 6 });
+    const scroller = page.locator('.conversation-scroll');
+    await scroller.evaluate(element => { element.scrollTop = 120; });
+    await page.getByRole('button', { name: '回到最新消息', exact: true }).waitFor();
+    const before = await scroller.evaluate(element => element.scrollTop);
+    const input = page.getByRole('textbox', { name: '消息内容', exact: true });
+    await input.fill('输出过程中保留的草稿');
+    for (let i = 0; i < 30; i++) {
+      const item = turns[0].items[0], text = `持续输出第${i}段🙂\n\n`, offset = item.text.length;
+      item.text += text;
+      stream.write('event: update\ndata: ' + JSON.stringify({ connection: 'live', updates: [], textAppends: [{ turnId: 'turn', itemId: item.id, offset, text }] }) + '\n\n');
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    await page.locator('#md-long-reply').getByText('持续输出第29段🙂', { exact: true }).waitFor();
+    assert.ok(Math.abs(await scroller.evaluate(element => element.scrollTop) - before) <= 2, '持续输出不能拉走上翻的阅读位置');
+    assert.equal(await input.innerText(), '输出过程中保留的草稿');
+    for (let i = 0; i < 30; i++) assert.equal(await page.locator('#md-long-reply').getByText(`持续输出第${i}段🙂`, { exact: true }).count(), 1, '追加片段不丢失、不重复');
+    await page.getByRole('button', { name: '回到最新消息', exact: true }).click();
+    await page.waitForFunction(() => { const el = document.querySelector('.conversation-scroll'); return el.scrollHeight - el.scrollTop - el.clientHeight < 3; });
+    turns[0].status = 'completed'; publish();
+    await page.waitForFunction(() => !document.querySelector('.working-indicator'));
+    await page.screenshot({ path: path.join(output, 'mobile-long-stream.png') });
+    results.push({ feature: 'long-stream-reading-position', updates: 30, cpuThrottling: 6, passed: true });
+    await context.close();
   }
   for (const viewport of [{ width: 1120, height: 820 }, { width: 800, height: 600 }, { width: 390, height: 640 }]) {
     const context = await browser.newContext({ viewport, reducedMotion: 'reduce', colorScheme: viewport.width === 800 ? 'dark' : 'light', serviceWorkers: 'block' });

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
-import { ArrowDown, ArrowUp, Delete, EditPen, Top, List, Loading, MoreFilled } from '@element-plus/icons-vue';
+import { ArrowDown, ArrowUp, Delete, EditPen, List, Loading, MoreFilled } from '@element-plus/icons-vue';
 import type { QueueSnapshot } from '../../types';
 import type { QueueActions } from './useMessageQueue';
 import { splitDraftContext } from './composerContext';
@@ -13,7 +13,7 @@ import NativeSheet from '../../components/NativeSheet.vue';
 const props = defineProps<{ threadId: string; queue: QueueSnapshot | null; loading: boolean; busy: boolean; error: string; actions: QueueActions; disabled?: boolean; compact?: boolean; desktop?: boolean; capabilities?: Record<string, boolean>; active?: boolean }>();
 const emit = defineEmits<{ reload: []; expand: [] }>();
 const id = useId();
-const expanded = ref(false);
+const expanded = ref(true);
 const queueElement = ref<HTMLElement>();
 const menu = ref<HTMLElement>();
 const menuMessage = ref('');
@@ -43,8 +43,9 @@ const rows = computed(() => (props.queue?.messages || []).map(message => ({ ...m
   imageUrls: (message.images || []).map(path => mediaUrl(threadUrl(props.threadId, 'attachment') + '?' + new URLSearchParams({ queueMessageId: message.id, path }))),
 })));
 const revealed = computed(() => (props.desktop || expanded.value) && !props.compact);
-watch(() => rows.value.map(message => message.id), ids => {
+watch(() => rows.value.map(message => message.id), (ids, previous) => {
   if (!ids.length) expanded.value = false;
+  else if (!previous.length) expanded.value = true;
   if (menuMessage.value && !ids.includes(menuMessage.value)) menu.value?.hidePopover();
   if (editing.value && !ids.includes(editing.value.id)) editing.value = undefined;
 });
@@ -90,31 +91,28 @@ function toggle() {
       <ArrowDown :class="{ expanded: revealed }" aria-hidden="true" />
     </button>
     <p v-if="loading" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</p>
-    <p v-if="error" class="error-text small" role="alert">{{ error }} <button type="button" class="text-button" :disabled="busy || loading" @click="emit('reload')">重新读取</button></p>
+    <p v-if="error" class="queue-error small" role="alert">{{ error }} <button type="button" class="text-button" :disabled="busy || loading" @click="emit('reload')">重新读取</button></p>
     <CollapseMotion :open="revealed">
       <ol :id="id" class="queue-list">
         <li v-for="(message, index) in rows" :key="message.id" class="queue-row">
-          <svg v-if="desktop" class="queue-row-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M4 3v8a2 2 0 0 0 2 2h9m-3-3 3 3-3 3M7 4h5M7 7h5" /></svg>
-          <div class="queued-content" :title="desktop ? message.preview.text : undefined">
+          <svg class="queue-row-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M4 3v8a2 2 0 0 0 2 2h9m-3-3 3 3-3 3M7 4h5M7 7h5" /></svg>
+          <div class="queued-content" :title="message.preview.text">
             <span v-for="context in message.preview.contexts" :key="context.mention" class="muted small">{{ context.label }} </span>
-            <p>{{ message.preview.text || (desktop && message.imageUrls.length ? message.imageUrls.length + ' 张图像' : '附件消息') }}</p>
+            <p>{{ message.preview.text || (message.imageUrls.length ? message.imageUrls.length + ' 张图像' : '附件消息') }}</p>
             <div v-if="message.imageUrls.length" class="queued-images"><img v-for="(url, index) in message.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" loading="lazy" /></div>
             <span v-if="message.attachmentCount" class="queued-attachment-count muted small">{{ message.attachmentCount }} 个附件</span>
           </div>
           <div class="queue-actions">
-            <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="disabled || busy || loading" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><svg v-if="desktop" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M4 4v6h11m-4-4 4 4-4 4" /></svg><Top v-else /><span v-if="desktop">{{ active ? '引导' : '执行' }}</span></button>
-            <button v-if="!desktop && capabilities?.queueEdit" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'编辑第 ' + (index + 1) + ' 条消息'" @click="edit(message)"><EditPen /></button>
-            <button v-if="!desktop && capabilities?.queueReorder && index > 0" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'上移第 ' + (index + 1) + ' 条消息'" @click="move(index)"><ArrowUp /></button>
+            <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="disabled || busy || loading" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M4 4v6h11m-4-4 4 4-4 4" /></svg><span>{{ active ? '引导' : '执行' }}</span></button>
             <button type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="actions.remove(message.id)"><Delete /></button>
-            <button v-if="desktop && (capabilities?.queueEdit || capabilities?.queueReorder && index > 0)" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><MoreFilled /></button>
+            <button v-if="capabilities?.queueEdit || capabilities?.queueReorder && index > 0" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><MoreFilled /></button>
           </div>
         </li>
       </ol>
-      <p v-if="!desktop" class="muted small">队列由电脑继续执行，手机断开不影响已提交的任务。</p>
     </CollapseMotion>
   </section>
   <Teleport to="body">
-    <div v-if="desktop" ref="menu" popover="auto" class="composer-menu queue-menu" role="menu" aria-label="待执行消息操作" :style="menuPosition" @toggle="($event as ToggleEvent).newState === 'closed' && (menuMessage = '')" @keydown="menuKeys">
+    <div ref="menu" popover="auto" class="composer-menu queue-menu" :class="{ 'desktop-queue-menu': desktop }" role="menu" aria-label="待执行消息操作" :style="menuPosition" @toggle="($event as ToggleEvent).newState === 'closed' && (menuMessage = '')" @keydown="menuKeys">
       <template v-if="menuRow">
         <button v-if="capabilities?.queueEdit" type="button" role="menuitem" @click="edit(menuRow)"><EditPen />编辑消息</button>
         <button v-if="capabilities?.queueReorder && menuIndex > 0" type="button" role="menuitem" @click="move(menuIndex)"><ArrowUp />上移消息</button>
@@ -127,7 +125,7 @@ function toggle() {
       <textarea v-model="editing.prompt" aria-label="待执行内容" class="queue-editor" :disabled="disabled || busy" />
       <div v-if="rows.find(message => message.id === editing?.id)?.imageUrls.length" class="queued-images"><img v-for="(url, index) in rows.find(message => message.id === editing?.id)?.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" /></div>
       <p class="muted small">已附图片保留。队列变化后请重新打开编辑。</p>
-      <p v-if="error" role="alert" class="error-text">{{ error }}</p>
+      <p v-if="error" role="alert" class="queue-error">{{ error }}</p>
       <button type="button" class="text-button" @click="editing = undefined">取消</button>
       <button type="submit" class="text-button" :disabled="disabled || busy">保存</button>
     </form>
@@ -135,39 +133,39 @@ function toggle() {
 </template>
 
 <style scoped>
-.message-queue { flex-shrink: 1; width: 100%; max-width: 780px; min-width: 0; margin: 0 auto 4px; padding: 0 8px; border-radius: 12px; background: var(--sidebar); color: var(--text); overflow: auto; max-height: 36dvh; }
-.queue-toggle { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 44px; padding: 8px 4px; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 13px; font-weight: 600; text-align: left; }
+.message-queue { flex-shrink: 1; width: calc(100% - 24px); max-width: 780px; min-width: 0; margin: 0 auto -1px; padding: 0 8px; border: 1px solid var(--border); border-bottom: 0; border-radius: 20px 20px 0 0; background: var(--page); color: var(--text); overflow: auto; max-height: 36dvh; }
+.queue-toggle { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 44px; padding: 8px 4px; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 13px; font-weight: 400; text-align: left; }
 .queue-toggle span { display: inline-flex; align-items: center; gap: 7px; }
 .queue-toggle svg { width: 16px; height: 16px; }
 .queue-toggle > svg { transition: transform .2s; }
 .queue-toggle > svg.expanded { transform: rotate(180deg); }
 .queue-count { color: var(--signal); font-variant-numeric: tabular-nums; }
 .queue-list { list-style: none; margin: 0; padding: 0; }
-.queue-row { display: flex; align-items: flex-start; gap: 8px; border-top: 1px solid var(--border); }
-.queue-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; max-width: 96px; }
-.queue-send:not(:disabled) { color: var(--accent-text); background: var(--accent); }
-.queue-send:not(:disabled):hover { color: var(--accent-text); background: var(--accent); }
+.queue-row { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+.queue-actions { display: flex; flex: none; flex-wrap: nowrap; justify-content: flex-end; gap: 0; }
+.queue-actions .icon-button { width: 44px; min-width: 44px; height: 44px; border-radius: 8px; color: var(--muted); }
+.queue-actions .icon-button > svg { width: 14px; height: 14px; }
+.queue-actions .queue-send { display: inline-flex; width: auto; gap: 4px; padding-inline: 8px; background: transparent; font: inherit; font-size: 12px; }
+.queue-actions .icon-button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.queue-error { color: var(--muted); }
 .queue-editor { width: 100%; min-height: 120px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--sidebar); color: var(--text); font: inherit; resize: vertical; }
-.queued-content { flex: 1; min-width: 0; padding: 10px 4px; overflow-wrap: anywhere; }
-.queued-content p { margin: 0; white-space: pre-wrap; font-size: 14px; line-height: 1.5; }
+.queued-content { display: flex; align-items: center; flex: 1; min-width: 0; gap: 8px; }
+.queued-content p { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; }
+.queued-content > .muted { display: none; }
 .queued-images { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
 .queued-images img { width: 80px; height: 80px; object-fit: cover; border: 1px solid var(--border); border-radius: 8px; }
 .message-queue > p, .message-queue .muted { overflow-wrap: anywhere; }
-.composer-region .message-queue.desktop-queue { width: calc(100% - 24px); margin-bottom: -1px; padding: 0 8px; border: 1px solid var(--border); border-bottom: 0; border-radius: 20px 20px 0 0; background: var(--page); box-shadow: none; backdrop-filter: none; }
-.desktop-queue .queue-row { align-items: center; gap: 8px; border: 0; min-height: 36px; }
+.desktop-queue .queue-row { min-height: 36px; }
 .queue-row-icon { flex: none; width: 16px; height: 16px; color: var(--muted); }
-.desktop-queue .queued-content { display: flex; align-items: center; gap: 8px; padding: 0; }
-.desktop-queue .queued-content p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
-.desktop-queue .queued-content > .muted { display: none; }
-.desktop-queue .queued-images { order: -1; flex: none; gap: 4px; margin: 0; }
-.desktop-queue .queued-images img { width: 24px; height: 24px; border-radius: 4px; }
-.desktop-queue .queued-images img:nth-child(n + 3) { display: none; }
-.desktop-queue .queue-actions { flex: none; flex-wrap: nowrap; max-width: none; gap: 0; }
-.desktop-queue .queue-actions .icon-button { width: 28px; min-width: 28px; height: 28px; border-radius: 6px; color: var(--muted); }
-.desktop-queue .queue-actions .icon-button > svg { width: 14px; height: 14px; }
-.desktop-queue .queue-actions .queue-send { display: inline-flex; width: auto; gap: 4px; padding-inline: 8px; background: transparent; font: inherit; font-size: 12px; }
-.desktop-queue .queue-actions .icon-button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.desktop-queue .queued-content p { font-size: 13px; }
+.queued-content .queued-images { order: -1; flex: none; gap: 4px; margin: 0; }
+.queued-content .queued-images img { width: 24px; height: 24px; border-radius: 4px; }
+.queued-content .queued-images img:nth-child(n + 3) { display: none; }
+.desktop-queue .queue-actions .icon-button { width: 28px; min-width: 28px; height: 28px; border-radius: 6px; }
+.desktop-queue .queue-actions .queue-send { width: auto; }
 .queue-menu.composer-menu { position: fixed; inset: auto; width: 208px; min-width: 0; max-height: calc(100dvh - 80px); margin: 0; padding: 4px; border: 1px solid var(--border); border-radius: 12px; background: var(--page); color: var(--text); box-shadow: 0 4px 20px rgb(0 0 0 / .1); backdrop-filter: none; }
-.queue-menu.composer-menu button { width: 100%; min-height: 40px; padding: 8px 12px; font-size: 13px; border-radius: 8px; }
+.queue-menu.composer-menu button { width: 100%; min-height: 44px; padding: 8px 12px; font-size: 13px; border-radius: 8px; }
+.desktop-queue-menu.composer-menu button { min-height: 40px; }
+@media (max-width: 360px) { .queue-send > span { display: none; } }
 @media (prefers-reduced-motion: reduce) { .queue-toggle > svg { transition: none; } }
 </style>

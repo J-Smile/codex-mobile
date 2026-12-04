@@ -355,6 +355,45 @@ test('后台静默超过三个心跳周期时直接恢复实时流，无需等�
   assert.equal(f.stream.status.value, 'connected');
 });
 
+test('手机后台静默一个心跳周期后回前台立即补快照，不再等45秒', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1_000 });
+  const f = fixture(t);
+  const first = f.sources[0];
+  first.emit('snapshot', { connection: 'live', turns: [{ id: 'previous' }] });
+  f.document.hidden = true;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  t.mock.timers.tick(20_000);
+  f.document.hidden = false;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  f.window.dispatchEvent(new Event('pageshow'));
+  f.window.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(f.sources.length, 2);
+  assert.ok(first.closed);
+  assert.deepEqual(f.snapshots.at(-1).turns, [{ id: 'previous' }], '补快照期间保留正文');
+  f.sources[1].emit('snapshot', { connection: 'live', turns: [{ id: 'latest' }] });
+  first.emit('snapshot', { connection: 'live', turns: [{ id: 'stale' }] });
+  assert.deepEqual(f.snapshots.at(-1).turns, [{ id: 'latest' }]);
+});
+
+test('手机后台仍收到心跳时保留健康连接，短暂离开也不重复订阅', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1_000 });
+  const f = fixture(t);
+  const first = f.sources[0];
+  first.emit('snapshot', { connection: 'live', turns: [] });
+  f.document.hidden = true;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  t.mock.timers.tick(20_000);
+  first.emit('heartbeat', {});
+  t.mock.timers.tick(5_000);
+  f.document.hidden = false;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  f.window.dispatchEvent(new Event('pageshow'));
+  await settle();
+  assert.equal(f.sources.length, 1);
+  assert.equal(first.closed, undefined);
+});
+
 test('队列错误与清空只更新队列，正文保持连接且旧聊天事件不能串入', async t => {
   const f = fixture(t);
   const first = f.sources[0];

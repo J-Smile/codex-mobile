@@ -987,10 +987,50 @@ async function verifyWebUpgrade(page) {
   assert.ok(retryBounds.y >= 0 && retryBounds.y + retryBounds.height <= viewport.height, '辅助状态仍可滚动到达并核对');
 }
 
+async function verifyFilePopover(page, viewport) {
+  const compact = page.locator('.composer-support .file-summary-compact');
+  await compact.waitFor();
+  assert.match(await compact.innerText(), /4 个文件已更改.*\+10.*−2/s);
+  const composer = await page.locator('form.composer').boundingBox();
+  const detailCalls = () => calls.filter(call => call.scenario === scenario.name && call.viewport === viewport.width && call.path.endsWith('/item')).length;
+  const beforeReads = detailCalls();
+  await compact.focus();
+  await compact.press('Enter');
+  const popup = page.getByRole('dialog', { name: '本轮文件改动列表' });
+  await popup.waitFor();
+  assert.equal(await popup.getByRole('listitem').count(), 4, '浮层列出全部文件');
+  assert.equal(detailCalls(), beforeReads, '仅展开列表不读取文件详情');
+  assert.equal(await popup.evaluate(element => getComputedStyle(element).colorScheme), 'dark', '浮层滚动条沿深色配色');
+  assert.equal(await popup.evaluate(element => getComputedStyle(element).scrollbarWidth), 'none', '桌面文件浮层隐藏滚动条');
+  assert.deepEqual(await page.locator('form.composer').boundingBox(), composer, '浮层不挤压输入框');
+  const bounds = await popup.boundingBox(), anchor = await compact.boundingBox();
+  assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= anchor.y - 7, '列表完整浮在摘要上方');
+  assert.ok(bounds.x >= 12 && bounds.x + bounds.width <= viewport.width - 12, '窄屏左右不溢出');
+  await page.waitForFunction(() => document.querySelector('.file-summary-popover') === document.activeElement);
+  await page.screenshot({ path: path.join(output, scenario.name + '-files-' + viewport.width + '.png') });
+  await popup.press('Escape');
+  await popup.waitFor({ state: 'hidden' });
+  await page.locator('.file-summary-popover[role="dialog"]').waitFor({ state: 'detached' });
+  assert.equal(await compact.evaluate(element => element === document.activeElement), true, 'Escape 返回入口焦点');
+  await compact.click();
+  await popup.getByRole('listitem').first().click();
+  assert.equal(await popup.locator('details, .diff-output').count(), 0, '浮层只展示名称与增删，不展开具体内容');
+  assert.equal(detailCalls(), beforeReads, '点击文件列表不读取代码内容');
+  await page.getByRole('textbox', { name: '消息内容' }).click();
+  await popup.waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => document.querySelector('.file-summary-compact')?.getAttribute('aria-expanded') === 'false');
+  await compact.click();
+  await popup.waitFor();
+  assert.equal(await popup.locator('.file-summary-entry[open], .tool-card').count(), 0);
+  assert.equal(detailCalls(), beforeReads);
+  await compact.click();
+  await popup.waitFor({ state: 'hidden' });
+}
+
 const viewports = [{ width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }];
 const webkitBrowser = await webkit.launch({ headless: true });
 try {
-  for (const [viewport, colorScheme] of [[{ width: 880, height: 580 }, 'dark'], [{ width: 1440, height: 900 }, 'light']]) {
+  for (const [viewport, colorScheme] of [[{ width: 880, height: 580 }, 'dark'], [{ width: 1440, height: 900 }, 'light'], [{ width: 2048, height: 1064 }, 'light']]) {
     scenario = { name: 'desktop-chat-workspace', width: viewport.width, desktopChat: true };
     const context = await browser.newContext({ viewport, colorScheme, serviceWorkers: 'block', reducedMotion: 'reduce' });
     const page = await context.newPage();
@@ -1030,7 +1070,7 @@ try {
       assert.equal(firstImage.height, 80);
       assert.ok(firstImage.width <= 160);
       assert.equal(firstImage.y, secondImage.y, '过程中的图片横向排列为小缩略图');
-      assert.equal(await page.locator('.tool-card').count(), 0, '完成的命令段仍收在可展开摘要中');
+      assert.equal(await page.locator('.tool-card').count(), 0, '完成的命令只显示概括摘要，具体内容点击后查看');
       await process.click();
       await page.locator('.agent-progress').waitFor({ state: 'detached' });
       const fileSummary = page.getByRole('region', { name: '本轮文件改动' });
@@ -1047,6 +1087,7 @@ try {
       assert.equal(await fileSummary.locator('.file-summary-entry').count(), 4);
       await fileSummary.getByRole('button', { name: '收起文件' }).click();
       const activeTurn = { id: 'desktop-active-turn', status: 'inProgress', items: [
+        { ...scenario.desktopSnapshot.turns[0].items.find(item => item.type === 'fileChange'), id: 'desktop-running-files' },
         { id: 'active-progress', type: 'agentMessage', phase: 'commentary', text: '正在检查下一轮构建。' },
         { id: 'previous-command', type: 'commandExecution', command: 'npm run build', status: 'completed' },
         { id: 'active-image', type: 'imageView', path: '/fixture/check.png' },
@@ -1059,9 +1100,9 @@ try {
       const activeProcess = page.locator('.turn').last().locator(':scope > .activity-group');
       await activeProcess.locator('.agent-progress').waitFor();
       assert.equal(await activeProcess.locator(':scope > .activity-toggle').count(), 0, '运行时去掉重复的顶部状态');
-      assert.equal(await activeProcess.locator('.tool-card').count(), 1, '当前工具独立展开，已完成的工具仍收起');
+      assert.equal(await activeProcess.locator('.tool-card').count(), 1, '当前执行项保持原呈现，已完成的具体命令仍收起');
       assert.equal(await activeProcess.locator('.activity-running > .activity-toggle').count(), 0, '正在运行的工具直接展示，避免重复执行摘要');
-      assert.match(await activeProcess.locator('.tool-card > summary').innerText(), /npm test/);
+      assert.match(await activeProcess.locator('.tool-card > summary').last().innerText(), /npm test/);
       const runningTitle = activeProcess.locator('.tool-title.execution-sheen');
       await page.emulateMedia({ reducedMotion: 'no-preference' });
       assert.match(await runningTitle.innerText(), /正在运行.*npm test/);
@@ -1072,9 +1113,26 @@ try {
       assert.notEqual(await runningTitle.evaluate(element => getComputedStyle(element).color), 'rgba(0, 0, 0, 0)');
       await page.emulateMedia({ reducedMotion: 'no-preference' });
       await page.screenshot({ path: path.join(output, 'desktop-active-' + viewport.width + '.png') });
+      await verifyFilePopover(page, viewport);
+      const edits = activeTurn.items.find(item => item.type === 'fileChange');
+      const originalChanges = edits.changes;
+      edits.changes = [...originalChanges, ...Array.from({ length: 16 }, (_, index) => ({ path: '/fixture/project/src/section-' + index + '.ts', additions: 1, deletions: 0 }))];
+      publishActive();
+      const compact = page.locator('.composer-support .file-summary-compact');
+      await compact.getByText('20 个文件已更改', { exact: true }).waitFor();
+      await compact.click();
+      const fileList = page.getByRole('dialog', { name: '本轮文件改动列表' });
+      assert.equal(await fileList.getByRole('listitem').count(), 20);
+      assert.equal(await fileList.evaluate(element => element.scrollHeight > element.clientHeight), true, '隐藏滚动条后仍可滚动');
+      await fileList.getByRole('listitem').last().scrollIntoViewIfNeeded();
+      assert.ok((await fileList.getByRole('listitem').last().boundingBox()).y < viewport.height, '最后一项可见');
+      await compact.click();
+      edits.changes = originalChanges; publishActive();
+      await page.locator('.composer-support .file-summary-compact').click();
       activeTurn.status = 'completed';
       activeTurn.items.at(-1).status = 'completed';
       publishActive();
+      await page.getByRole('dialog', { name: '本轮文件改动列表' }).waitFor({ state: 'detached' });
       await activeProcess.locator('.agent-progress').waitFor({ state: 'detached' });
       assert.equal(await activeProcess.locator(':scope > .activity-toggle').getAttribute('aria-expanded'), 'false', '实时完成后自动收起过程');
       assert.equal(await page.locator('.execution-sheen').count(), 0, '完成后不保留扫光');
@@ -1221,11 +1279,8 @@ try {
       assert.equal(await active.locator(':scope > .activity-group > .activity-toggle').count(), 0);
       assert.equal(await current.evaluate(element => getComputedStyle(element).animationName), 'execution-sheen');
       const compact = page.locator('.composer-support .file-summary-compact');
-      await compact.waitFor();
-      assert.match(await compact.innerText(), /4 个文件已更改.*\+10.*−2/s);
-      await compact.click();
-      assert.equal(await page.locator('.composer-support .file-summary-entry').count(), 3);
-      await compact.click();
+      assert.equal(await compact.count(), 0, '手机端不显示文件改动胶囊');
+      assert.equal(await page.locator('.file-summary-popover').count(), 0, '手机端不挂载文件浮层');
       await page.screenshot({ path: path.join(output, 'mobile-running-' + viewport.width + '.png') });
       publish('history');
       await active.getByText('等待同步', { exact: true }).waitFor();
@@ -1239,6 +1294,7 @@ try {
       assert.equal(await active.locator('.working-indicator > span').evaluate(element => getComputedStyle(element).animationName), 'none');
       turn.status = 'completed'; turn.durationMs = 2400; publish();
       await compact.waitFor({ state: 'detached' });
+      await page.getByRole('dialog', { name: '本轮文件改动列表' }).waitFor({ state: 'detached' });
       await active.getByText('用时 2 秒', { exact: true }).waitFor();
       assert.equal(await active.locator('.execution-sheen').count(), 0);
       assert.equal(await active.locator('.file-summary-entry').count(), 3);

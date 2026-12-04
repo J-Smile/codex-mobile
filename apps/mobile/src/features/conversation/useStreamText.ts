@@ -6,7 +6,7 @@ export function useStreamText(source: () => string, streaming: () => boolean, re
   const text = ref(arrive && !reduced.matches && !document.hidden ? '' : source());
   const segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let steps = 0;
+  let deadline = 0;
   let disposed = false;
 
   function update(next: string) {
@@ -22,21 +22,21 @@ export function useStreamText(source: () => string, streaming: () => boolean, re
   function reveal() {
     timer = undefined;
     const next = source();
-    const end = text.value.length + Math.max(1, Math.ceil((next.length - text.value.length) / steps--));
-    let length = text.value.length;
-    for (const part of segments.segment(next.slice(length))) {
-      length += part.segment.length;
-      if (length >= end) break;
-    }
+    const remainingSteps = Math.max(1, Math.ceil((deadline - Date.now()) / 32) + 1);
+    if (remainingSteps === 1) { update(next); return; }
+    const end = text.value.length + Math.max(1, Math.ceil((next.length - text.value.length) / remainingSteps));
+    const part = segments.segment(next).containing(end - 1)!;
+    const length = part.index + part.segment.length;
     update(next.slice(0, length));
     if (length < next.length) timer = setTimeout(reveal, 32);
   }
   watch([source, streaming], ([next, active], previous) => {
     if (reduced.matches || document.hidden || !next.startsWith(text.value)
       || (!active && !previous?.[1] && !timer && !arrive)) { finish(); return; }
-    if (next === text.value || timer) return;
-    // 每批最多约 384ms 追上实际输出，避免长回复留下漫长的打字等待。
-    steps = 12;
+    if (next === text.value) { finish(); return; }
+    if (timer) return;
+    // 128ms 内追上已收到的正文；主线程忙过截止点后直接补齐，不积压动画。
+    deadline = Date.now() + 128;
     timer = setTimeout(reveal, 32);
   }, { immediate: true });
   function preferenceChanged() { if (reduced.matches || document.hidden) finish(); }

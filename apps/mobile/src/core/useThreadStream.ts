@@ -179,12 +179,14 @@ export function useThreadStream(options: {
     };
   }
 
-  function resume() {
+  function resume(event?: Event) {
     if (document.hidden) {
       cancelSessionCheck();
       return;
     }
-    if (!stream || status.value === 'disconnected' || Date.now() - lastActivity >= quietTimeout) connect();
+    // 回前台时已有一个心跳周期没收到数据就补快照，避免等满静默断流时限。
+    const silenceLimit = event?.type === 'visibilitychange' || event?.type === 'pageshow' ? 15_000 : quietTimeout;
+    if (!stream || status.value === 'disconnected' || Date.now() - lastActivity >= silenceLimit) connect();
   }
 
   // 浏览器未报告断线时，连续三个心跳周期无响应也重新拉取快照。

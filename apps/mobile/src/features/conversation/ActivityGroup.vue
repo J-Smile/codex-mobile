@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, useId } from 'vue';
-import { ArrowDown, Connection, Tools, Warning } from '@element-plus/icons-vue';
+import { ArrowDown, Tools, Warning } from '@element-plus/icons-vue';
+import ActivityIcon from './ActivityIcon.vue';
 import ItemView from './ItemView.vue';
 import ImageGroup from './ImageGroup.vue';
 import CollapseMotion from '../../components/CollapseMotion.vue';
@@ -28,12 +29,14 @@ const label = computed(() => {
 const rows = computed(() => props.items.flatMap((item) => item.type === 'fileChange' && item.changes?.length
   ? item.changes.map((change: { path: string }) => ({ item, changePath: change.path, key: item.id + ':' + change.path }))
   : [{ item, changePath: undefined, key: item.id }]));
+const icon = computed(() => props.running && !props.live ? 'connection' : props.items.some(item => item.type === 'fileChange') ? 'file'
+  : props.items.some(item => item.type === 'commandExecution') ? 'command' : 'tool');
 </script>
 
 <template>
   <section :class="['activity-group', { 'activity-running': running, 'activity-failed': failed && !running, 'conversation-process': groupProgress, 'activity-inline': summaryHidden }]">
     <button v-if="!summaryHidden" ref="toggle" class="activity-toggle" :aria-expanded="expanded" :aria-controls="contentId" @click="expandedByUser = !expanded">
-      <Warning v-if="failed && !running" /><Connection v-else-if="(!running || !live) && !summary" />
+      <Warning v-if="failed && !running" /><ActivityIcon v-else-if="!summary" :kind="icon" />
       <span class="activity-label"><span class="activity-title">{{ label }}</span></span><ArrowDown :class="['activity-chevron', { expanded }]" />
     </button>
     <CollapseMotion :id="contentId" :open="expanded" :focus-target="toggle">

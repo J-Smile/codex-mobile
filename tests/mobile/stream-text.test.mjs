@@ -4,7 +4,7 @@ import { effectScope, nextTick, ref } from 'vue';
 import { useStreamText } from '../../apps/mobile/src/features/conversation/useStreamText.ts';
 
 function fixture(t, initial = '', arrive = false, reduce = false) {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000 });
   const reduced = new EventTarget(); reduced.matches = reduce;
   const document = new EventTarget(); document.hidden = false;
   const before = { matchMedia: globalThis.matchMedia, document: globalThis.document };
@@ -64,5 +64,41 @@ test('减少动态效果和页面隐藏时立即追上，恢复后不重播', as
   assert.equal(f.display.value, f.source.value);
   f.source.value += '下一段'; await nextTick();
   f.reduced.matches = true; f.reduced.dispatchEvent(new Event('change'));
+  assert.equal(f.display.value, f.source.value);
+});
+
+test('新片段在128毫秒内追上，持续输出和完成不积压动画', async t => {
+  const f = fixture(t, '历史');
+  for (let i = 0; i < 8; i++) {
+    const received = f.source.value + '新的正文片段🙂'.repeat(8);
+    f.source.value = received;
+    await nextTick();
+    await f.tick();
+    assert.ok(f.display.value.length < received.length, '保留分段出现');
+    await f.tick(3);
+    assert.equal(f.display.value, received, '不能为动画滞留已经收到的正文');
+  }
+  f.source.value += '结束'; f.active.value = false; await nextTick();
+  await f.tick(4);
+  assert.equal(f.display.value, f.source.value);
+});
+
+test('主线程繁忙错过展示帧后直接追上，不继续等待剩余动画步数', async t => {
+  const f = fixture(t, '起点');
+  f.source.value += '长回复内容'.repeat(100);
+  await nextTick();
+  t.mock.timers.setTime(1_200);
+  await f.tick();
+  assert.equal(f.display.value, f.source.value);
+});
+
+test('更正为当前已显示前缀时取消尾部动画，后续输出仍能继续', async t => {
+  const f = fixture(t, '历史');
+  f.source.value += '新正文'.repeat(40); await nextTick(); await f.tick();
+  f.source.value = f.display.value; await nextTick();
+  const corrected = f.source.value;
+  await f.tick(6);
+  assert.equal(f.display.value, corrected);
+  f.source.value += '继续'; await nextTick(); await f.tick(4);
   assert.equal(f.display.value, f.source.value);
 });
