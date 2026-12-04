@@ -142,7 +142,7 @@ test('手机短暂切换保留连接，真实会话过期停止重连并返回�
   assert.equal(f.sources.length, 1);
 });
 
-test('失败历史保留断线事实和正文，有心跳也能在前台恢复，关闭提示不影响重连', async t => {
+test('失败历史最多自动补订阅三次，持续失败保留正文，手动恢复不受关闭提示影响', async t => {
   t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1_000 });
   const f = fixture(t);
   const first = f.sources[0];
@@ -153,11 +153,14 @@ test('失败历史保留断线事实和正文，有心跳也能在前台恢复�
   assert.equal(f.stream.status.value, 'disconnected');
   assert.equal(f.stream.error.value, '聊天同步暂时失败');
   for (let index = 0; index < 12; index++) {
+    const current = f.sources.at(-1);
+    current.emit('desktop-error', { message: '聊天同步暂时失败' });
+    current.emit('snapshot', { connection: 'history', syncError: '聊天同步暂时失败', turns });
+    current.emit('heartbeat', {});
     t.mock.timers.tick(15_000);
-    first.emit('heartbeat', {});
     await settle();
   }
-  assert.equal(f.sources.length, 1, '错误和心跳不触发无限重试');
+  assert.equal(f.sources.length, 4, '首次连接加三次补订阅，持续失败不能无限重试');
   assert.deepEqual(f.snapshots.at(-1).turns, turns);
   f.stream.error.value = '';
   f.document.hidden = true;
@@ -168,11 +171,11 @@ test('失败历史保留断线事实和正文，有心跳也能在前台恢复�
   f.window.dispatchEvent(new Event('pageshow'));
   f.window.dispatchEvent(new Event('focus'));
   await settle();
-  assert.equal(f.sources.length, 2);
+  assert.equal(f.sources.length, 5);
   assert.ok(first.closed);
   first.emit('snapshot', { connection: 'history', syncError: '迟到旧错误', turns: [] });
   assert.equal(f.stream.error.value, '');
-  f.sources[1].emit('snapshot', { connection: 'live', syncError: null, turns });
+  f.sources.at(-1).emit('snapshot', { connection: 'live', syncError: null, turns });
   assert.equal(f.stream.status.value, 'connected');
   assert.equal(f.stream.error.value, '');
   assert.deepEqual(f.snapshots.at(-1).turns, turns);
@@ -419,4 +422,40 @@ test('队列错误与清空只更新队列，正文保持连接且旧聊天事�
   await nextTick();
   second.emit('queue-error', { message: '已注销错误' });
   assert.equal(f.queueErrors.length, 2);
+});
+
+test('core 订阅失败但心跳仍通时自动补订阅，恢复后不依赖切换页面', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1_000 });
+  const f = fixture(t);
+  const first = f.sources[0];
+  const turns = [{ id: 'ongoing', items: [{ id: 'answer', type: 'agentMessage', text: '已收到的正文' }] }];
+  first.emit('snapshot', { connection: 'live', turns });
+  first.emit('desktop-error', { message: '聊天订阅已结束' });
+  first.emit('heartbeat', {});
+  t.mock.timers.tick(5_000);
+  await settle();
+  assert.equal(f.sources.length, 2, '传输心跳不能掩盖 core 订阅失败');
+  assert.ok(first.closed);
+  assert.deepEqual(f.snapshots.at(-1).turns, turns);
+  f.sources[1].emit('snapshot', { connection: 'live', turns: [{ id: 'latest', items: [] }] });
+  t.mock.timers.tick(15_000);
+  await settle();
+  assert.equal(f.sources.length, 2);
+  assert.equal(f.stream.status.value, 'connected');
+  assert.equal(f.snapshots.at(-1).turns[0].id, 'latest');
+});
+
+test('紧凑工具更新按原 ID 替换并混合正文增量，保留历史顺序和轮次状态', () => {
+  const command = { id: 'command', type: 'commandExecution', status: 'inProgress', output: '' };
+  const answer = { id: 'answer', type: 'agentMessage', text: '正文' };
+  const turns = [{ id: 'old', status: 'completed', items: [] }, { id: 'current', status: 'inProgress', items: [command, answer] }];
+  const updated = { ...command, status: 'completed', output: '执行结束' };
+  const result = mergeStreamUpdate(turns, { connection: 'live', updates: [{ turnId: 'current', item: updated }],
+    textAppends: [{ turnId: 'current', itemId: 'answer', offset: 2, text: '继续' }] });
+  assert.equal(result[0], turns[0]);
+  assert.equal(result[1].status, 'inProgress');
+  assert.deepEqual(result[1].items.map(item => item.id), ['command', 'answer']);
+  assert.equal(result[1].items[0], updated);
+  assert.equal(result[1].items[1].text, '正文继续');
+  assert.equal(command.output, '');
 });

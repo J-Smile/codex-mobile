@@ -46,7 +46,7 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
 export function useThreadStream(options: {
   threadId: () => string;
   authenticated: () => boolean;
-  snapshot: (snapshot: StreamSnapshot) => void;
+  snapshot: (snapshot: StreamSnapshot, initial: boolean) => void;
   update: (update: StreamUpdate) => void;
   queue?: (queue: QueueSnapshot | null, threadId: string) => void;
   queueError?: (message: string | null, threadId: string) => void;
@@ -58,6 +58,7 @@ export function useThreadStream(options: {
   let stream: ReturnType<typeof desktopEvents> | undefined;
   let sessionCheck: AbortController | undefined;
   let lastActivity = Date.now();
+  let recoveryAttempts = 0;
   // 桌面每 15 秒发送心跳，留三个周期确认静默断流。
   const quietTimeout = 45_000;
 
@@ -110,6 +111,7 @@ export function useThreadStream(options: {
     close();
     if (document.hidden || !options.authenticated() || !options.threadId()) return;
     const threadId = options.threadId();
+    let initial = true;
     const current = desktopEvents(threadUrl(threadId, 'events') + '?textAppends=1&compactTextAppends=1');
     stream = current;
     lastActivity = Date.now();
@@ -117,7 +119,10 @@ export function useThreadStream(options: {
     error.value = '';
     const relevant = () => stream === current && options.threadId() === threadId;
     const received = (connection: string, syncError?: string | null) => {
-      if (connection === 'live') cancelSessionCheck();
+      if (connection === 'live') {
+        cancelSessionCheck();
+        recoveryAttempts = 0;
+      }
       lastActivity = Date.now();
       loading.value = false;
       if (connection === 'live' || syncError === null) {
@@ -135,7 +140,8 @@ export function useThreadStream(options: {
       if (!relevant()) return;
       const snapshot = JSON.parse((event as MessageEvent).data) as StreamSnapshot;
       received(snapshot.connection, snapshot.syncError);
-      options.snapshot(snapshot);
+      options.snapshot(snapshot, initial);
+      initial = false;
     });
     current.addEventListener('update', (event) => {
       if (!relevant()) return;
@@ -186,19 +192,29 @@ export function useThreadStream(options: {
     }
     // 回前台时已有一个心跳周期没收到数据就补快照，避免等满静默断流时限。
     const silenceLimit = event?.type === 'visibilitychange' || event?.type === 'pageshow' ? 15_000 : quietTimeout;
-    if (!stream || status.value === 'disconnected' || Date.now() - lastActivity >= silenceLimit) connect();
+    if (!stream || status.value === 'disconnected' || Date.now() - lastActivity >= silenceLimit) {
+      recoveryAttempts = 0;
+      connect();
+    }
   }
 
   // 浏览器未报告断线时，连续三个心跳周期无响应也重新拉取快照。
   const watchdog = setInterval(() => {
     if (document.hidden || !options.authenticated() || !options.threadId() || sessionCheck) return;
-    if (Date.now() - lastActivity < quietTimeout) return;
-    status.value = 'disconnected';
-    error.value = '连接已中断，正在重新同步…';
+    if (status.value === 'disconnected') {
+      // 中转心跳不代表 core 订阅仍在工作；有限补订阅，持续失败保留错误供手动重试。
+      if (recoveryAttempts >= 3) return;
+      recoveryAttempts++;
+    } else {
+      if (Date.now() - lastActivity < quietTimeout) return;
+      status.value = 'disconnected';
+      error.value = '连接已中断，正在重新同步…';
+    }
     void checkSession(true);
   }, 5_000);
 
   watch([options.threadId, options.authenticated], ([threadId, authenticated]) => {
+    recoveryAttempts = 0;
     loading.value = !!threadId && authenticated;
     connect();
   }, { immediate: true });

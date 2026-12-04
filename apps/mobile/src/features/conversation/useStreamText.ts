@@ -35,8 +35,8 @@ export function useStreamText(source: () => string, streaming: () => boolean, re
       || (!active && !previous?.[1] && !timer && !arrive)) { finish(); return; }
     if (next === text.value) { finish(); return; }
     if (timer) return;
-    // 128ms 内追上已收到的正文；主线程忙过截止点后直接补齐，不积压动画。
-    deadline = Date.now() + 128;
+    // 新段落首片用六帧进入，持续增量仍在 128ms 内追上；忙过截止点直接补齐。
+    deadline = Date.now() + (arrive && !text.value ? 192 : 128);
     timer = setTimeout(reveal, 32);
   }, { immediate: true });
   function preferenceChanged() { if (reduced.matches || document.hidden) finish(); }

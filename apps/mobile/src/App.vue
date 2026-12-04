@@ -74,7 +74,6 @@ const {
 } = useThreadCatalog({
   authenticated: () => authenticated.value,
   expired: expireConnection,
-  idleRefreshMs: props.desktopWorkspace ? 2_000 : undefined,
   previewCount: visibleProjectCount,
   capabilities: value => {
     capabilities.value = selectedId.value ? { ...capabilities.value, create: value.create, native: value.native, modelSelection: value.modelSelection } : value;
@@ -145,6 +144,8 @@ watch(search, () => {
 const projectsOpen = computed(() => search.value.trim() ? searchProjectsExpanded.value : projectsExpanded.value);
 // 快照、分页与流式合并都替换轮次数组，正文不需要深层响应式代理。
 const turns = shallowRef<Turn[]>([]);
+// 仅记录本次打开后新到的轮次，首次快照与历史翻页不重播正文。
+const arrivingTurns = new Set<string>();
 const runningTurn = computed(() => [...turns.value].reverse().find(turn => turn.status === 'inProgress'));
 const historyCursor = ref<string | null>(null);
 const changedFileCount = ref<number>();
@@ -1001,7 +1002,7 @@ function reconcilePending() {
   pendingMessages.value = pendingMessages.value.filter((message) => message.threadId !== selectedId.value || !acknowledged.has(message.requestId));
 }
 
-function applySnapshot(snapshot: StreamSnapshot) {
+function applySnapshot(snapshot: StreamSnapshot, initial = false) {
   if (snapshot.nextCursor !== undefined) {
     if (!turns.value.length) historyCursor.value = snapshot.nextCursor;
     else if (snapshot.nextCursor && snapshot.turns.length
@@ -1011,6 +1012,10 @@ function applySnapshot(snapshot: StreamSnapshot) {
       historyGap = { olderId: historyGap?.olderId || turns.value.at(-1)!.id,
         newerId: snapshot.turns[0]!.id, cursor: snapshot.nextCursor };
     }
+  }
+  if (!initial && snapshot.connection === 'live') {
+    const existing = new Set(turns.value.map(turn => turn.id));
+    for (const turn of snapshot.turns) if (!existing.has(turn.id)) arrivingTurns.add(turn.id);
   }
   turns.value = mergeTurns(turns.value, snapshot.turns);
   updateThread(snapshot.thread);
@@ -1034,6 +1039,10 @@ function applySnapshot(snapshot: StreamSnapshot) {
 }
 
 function applyUpdate(update: StreamUpdate) {
+  if (update.turns) {
+    const existing = new Set(turns.value.map(turn => turn.id));
+    for (const turn of update.turns) if (!existing.has(turn.id)) arrivingTurns.add(turn.id);
+  }
   turns.value = mergeStreamUpdate(turns.value, update);
   if (!update.turns) {
     void scrollBottom();
@@ -1048,6 +1057,7 @@ function applyUpdate(update: StreamUpdate) {
 }
 
 watch(selectedId, (threadId) => {
+  arrivingTurns.clear();
   cancelHistory();
   voice.clear();
   interactions.value = [];
@@ -1739,7 +1749,7 @@ onUnmounted(() => {
               <h2>还没有消息</h2>
               <p>{{ capabilities.send ? '在下方输入第一条消息。' : '尚无已保存的消息，请在官方 Codex 查看。' }}</p>
             </section>
-            <TurnView v-for="turn in turns" :key="turn.id" :turn="turn" :thread-id="selectedId" :theme="theme" :live="streamStatus === 'connected'" :cwd="selectedThread?.cwd" @rendered="scrollBottom()" />
+            <TurnView v-for="turn in turns" :key="turn.id" :turn="turn" :arrive="arrivingTurns.has(turn.id)" :thread-id="selectedId" :theme="theme" :live="streamStatus === 'connected'" :cwd="selectedThread?.cwd" @rendered="scrollBottom()" />
             <ItemView v-for="message in visiblePending" :key="message.requestId" class="message-arrival" :thread-id="selectedId" :theme="theme" :item="{ id: message.requestId, type: 'userMessage', content: [...(message.prompt ? [{ type: 'text', text: message.prompt }] : []), ...message.images.map(image => ({ type: 'image', url: image.url }))], pending: true, pendingLabel: message.accepted ? '已发送，等待同步…' : '正在发送…' }" />
           </template>
         </ImagePreview>

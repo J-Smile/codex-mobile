@@ -35,7 +35,7 @@ const server = http.createServer(async (request, response) => {
     const input = request.headers['content-type']?.includes('application/json') && bytes.length ? JSON.parse(bytes) : null;
     state.calls.push({ method: request.method, path: url.pathname, query: url.search, input });
     if (url.pathname === '/api/session') return json({ capabilities });
-    if (url.pathname === '/api/projects') return json({ projects: [project], capabilities: { native: capabilities.native, create: true, images: true } });
+    if (url.pathname === '/api/projects') return json({ projects: [project], capabilities });
     if (url.pathname === '/api/operations') return json({ operations: [], results: [] });
     if (url.pathname === '/api/update-settings') return json({ configured: false, version: '0.3.29' });
     if (url.pathname === '/api/threads') {

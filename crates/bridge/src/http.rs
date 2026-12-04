@@ -1579,14 +1579,21 @@ fn stream_update(
         value
     };
     let mut result = meta(snapshot);
-    if updates.is_empty()
-        && (text_appends.is_empty() || appends == TextAppends::Compact)
-        && result == meta(previous)
-    {
-        if text_appends.is_empty() {
+    if result == meta(previous) {
+        if updates.is_empty() && text_appends.is_empty() {
             return None;
         }
-        return Some(json!({"connection":result["connection"],"textAppends":text_appends}));
+        // 既有客户端可按条目 ID 替换；工具输出变化也无需重复发送整段历史顺序。
+        // 文件计数变化仍携带轮次状态，保持旧客户端的统计更新入口。
+        if appends == TextAppends::Compact
+            && changed_files.as_ref().map(|files| files.len()) == previous_file_count
+        {
+            let mut compact = json!({"connection":result["connection"],"textAppends":text_appends});
+            if !updates.is_empty() {
+                compact["updates"] = json!(updates);
+            }
+            return Some(compact);
+        }
     }
     result["updates"] = json!(updates);
     if let Some(count) = changed_files.map(|files| files.len()) {
@@ -1598,4 +1605,64 @@ fn stream_update(
         result["textAppends"] = json!(text_appends);
     }
     Some(result)
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn compact_tool_updates_do_not_repeat_history_but_keep_content_and_state_changes() {
+        let mut items: Vec<Value> = (0..700)
+            .map(|id| json!({"id":format!("history-item-{id:032}"),"type":"commandExecution","status":"completed"}))
+            .collect();
+        items.push(
+            json!({"id":"current","type":"commandExecution","status":"inProgress","output":""}),
+        );
+        let previous = json!({"thread":{"id":"chat"},"connection":"live","interactions":[],
+            "turns":[{"id":"turn","status":"inProgress","items":items}]});
+        let mut next = previous.clone();
+        next["turns"][0]["items"][700]["output"] = json!("new output");
+        let compact = stream_update(&previous, &next, TextAppends::Compact, None).unwrap();
+        let normal = stream_update(&previous, &next, TextAppends::WithTurnState, None).unwrap();
+        assert!(compact.get("turns").is_none());
+        assert_eq!(compact["updates"], normal["updates"]);
+        assert_eq!(compact["updates"][0]["item"]["output"], "new output");
+        assert!(compact.to_string().len() * 20 < normal.to_string().len());
+
+        next["turns"][0]["status"] = json!("completed");
+        let completed = stream_update(&previous, &next, TextAppends::Compact, None).unwrap();
+        assert_eq!(completed["turns"][0]["status"], "completed");
+        next["turns"][0]["status"] = json!("inProgress");
+        next["interactions"] = json!([{"id":"approval","type":"approval"}]);
+        let approval = stream_update(&previous, &next, TextAppends::Compact, None).unwrap();
+        assert_eq!(approval["interactions"][0]["id"], "approval");
+        next["interactions"] = json!([]);
+        next["turns"][0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"answer","type":"agentMessage","text":"answer"}));
+        let added = stream_update(&previous, &next, TextAppends::Compact, None).unwrap();
+        assert_eq!(
+            added["turns"][0]["itemOrder"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap(),
+            "answer"
+        );
+    }
+
+    #[test]
+    fn compact_file_completion_keeps_file_count_for_existing_clients() {
+        let previous = json!({"thread":{"id":"chat"},"connection":"live","turns":[{"id":"turn","status":"inProgress",
+            "items":[{"id":"file","type":"fileChange","status":"inProgress","changes":[{"path":"src/main.rs"}]}]}]});
+        let mut next = previous.clone();
+        next["turns"][0]["items"][0]["status"] = json!("completed");
+        let mut files = HashSet::new();
+        let update =
+            stream_update(&previous, &next, TextAppends::Compact, Some(&mut files)).unwrap();
+        assert_eq!(update["changedFileCount"], 1);
+        assert!(update.get("turns").is_some());
+    }
 }

@@ -77,7 +77,7 @@ export type StreamUpdate = {
   interactions?: PendingInteraction[];
 } | {
   turns?: never;
-  updates?: never;
+  updates?: { turnId: string; item: ThreadItem }[];
   textAppends: StreamTextAppend[];
 });
 import type { PendingInteraction } from './features/conversation/interactions';

@@ -29,7 +29,7 @@ function projectPreviews(threads: DesktopThread[], limit: number) {
   return groups;
 }
 
-export function useThreadCatalog(options: { authenticated: () => boolean; expired: () => void; capabilities?: (value: Record<string, boolean>) => void; idleRefreshMs?: number; previewCount?: number }) {
+export function useThreadCatalog(options: { authenticated: () => boolean; expired: () => void; capabilities?: (value: Record<string, boolean>) => void; previewCount?: number }) {
   const previewCount = options.previewCount ?? projectPreviewCount;
   const threads = ref<DesktopThread[]>([]);
   const projects = ref<Project[]>([]);
@@ -180,7 +180,7 @@ export function useThreadCatalog(options: { authenticated: () => boolean; expire
     await Promise.all([loadProjects(), loadThreads()]);
     clearTimeout(refreshTimer);
     if (!disposed && options.authenticated() && !document.hidden) {
-      refreshTimer = setTimeout(resume, knownThreads.value.some(threadActive) ? 2_000 : (options.idleRefreshMs ?? 30_000));
+      refreshTimer = setTimeout(resume, 2_000);
     }
   }
   function resume(event?: Event) {

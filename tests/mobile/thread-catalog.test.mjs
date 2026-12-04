@@ -134,7 +134,7 @@ test('前台持续打开时定期刷新，后台停止发请求，销毁后清�
   assert.equal(f.calls.length, count);
 });
 
-test('执行中的聊天两秒刷新完成与未读状态，空闲后恢复三十秒', async t => {
+test('手机聊天完成后继续两秒刷新，不因空闲延迟新任务状态', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fixture(t);
   let active = true;
@@ -152,15 +152,15 @@ test('执行中的聊天两秒刷新完成与未读状态，空闲后恢复三�
   assert.equal(f.catalog.threads.value[0].isUnread, true);
   t.mock.timers.tick(2_000);
   await settle();
-  assert.equal(reads, 2);
+  assert.equal(reads, 3);
   t.mock.timers.tick(28_000);
   await settle();
-  assert.equal(reads, 3);
+  assert.equal(reads, 4);
 });
 
-test('桌面未打开的聊天从空闲开始也两秒发现运行和完成，后台停止刷新', async t => {
+test('双端未打开的聊天从空闲开始也两秒发现运行和完成，后台停止刷新', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const f = fixture(t, { idleRefreshMs: 2_000 });
+  const f = fixture(t);
   let status = 'idle';
   let unread = false;
   const calls = [];

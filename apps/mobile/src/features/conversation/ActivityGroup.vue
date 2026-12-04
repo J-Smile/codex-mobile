@@ -9,8 +9,8 @@ import { activitySummary, conversationBlocks, itemFailed, itemRunning, runningAc
 import type { ThreadItem } from '../../types';
 import { useConversationDisclosure } from './useConversationHistory';
 
-const props = defineProps<{ items: ThreadItem[]; running: boolean; threadId: string; theme: 'dark' | 'light'; live: boolean; completed?: boolean; groupProgress?: boolean; summaryHidden?: boolean; summary?: string; activeItemId?: string }>();
-const emit = defineEmits<{ rendered: [] }>();
+const props = defineProps<{ items: ThreadItem[]; running: boolean; threadId: string; theme: 'dark' | 'light'; live: boolean; completed?: boolean; groupProgress?: boolean; summaryHidden?: boolean; summary?: string; activeItemId?: string; shownReplies?: ReadonlySet<string> }>();
+const emit = defineEmits<{ rendered: [itemId?: string] }>();
 const contentId = useId();
 const toggle = ref<HTMLButtonElement>();
 const expandedByUser = useConversationDisclosure(() => JSON.stringify([props.threadId, props.groupProgress ? 'process' : 'activity', props.items[0]?.id]));
@@ -45,7 +45,7 @@ const icon = computed(() => props.running && !props.live ? 'connection' : props.
           <template v-for="segment in segments" :key="segment.id">
             <ImageGroup v-if="segment.type === 'images'" :items="segment.items" :thread-id="threadId" :theme="theme" />
             <ActivityGroup v-else-if="segment.type === 'activity'" :items="segment.items" :running="running && segment.items.some(itemRunning)" :summary-hidden="running && segment.items.some(itemRunning)" :completed="!segment.items.some(itemRunning)" :active-item-id="latestRunning?.id" :thread-id="threadId" :theme="theme" :live="live" @rendered="running && emit('rendered')" />
-            <ItemView v-else :item="segment.items[0]!" :thread-id="threadId" :theme="theme" :live="live" :streaming="running" @rendered="running && emit('rendered')" />
+            <ItemView v-else :item="segment.items[0]!" :thread-id="threadId" :theme="theme" :live="live" :streaming="running" :arrive="running && live && !!shownReplies && !shownReplies.has(segment.id)" @rendered="emit('rendered', segment.id)" />
           </template>
         </template>
         <template v-else>

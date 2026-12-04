@@ -64,13 +64,70 @@ try {
       }
       if (reducedMotion === 'no-preference') {
         assert.ok(new Set(lengths).size > 2, '正文应经过多个中间状态');
-        assert.equal(lengths[5], lengths.at(-1), '收到的正文应在短暂渐显后追上，不继续积压动画');
+        assert.equal(lengths[7], lengths.at(-1), '收到的正文应在短暂渐显和 Markdown 排版后追上');
       }
       else assert.equal(new Set(lengths).size, 1, '减少动态效果立即完整显示');
       await page.locator('#md-new-reply strong').getByText('Markdown 排版').waitFor();
       await page.clock.runFor(100);
       await page.waitForFunction(() => document.querySelector('#md-new-reply')?.textContent?.includes('页面保持原来的阅读位置。'));
       await page.screenshot({ path: path.join(output, `stream-${viewport.width}-${reducedMotion}-settled.png`) });
+      for (const kind of ['progress', 'new-turn', 'blank-progress']) {
+        const item = { id: kind, type: 'agentMessage', phase: 'commentary', text: '检查消息到达后的逐步显示，执行过程和最终正文应保持相同的体验。🙂'.repeat(3) };
+        const target = kind === 'new-turn' ? { id: 'next-turn', status: 'inProgress', items: [item] } : turns.at(-1);
+        if (kind === 'new-turn') turns.push(target);
+        else target.items.push(kind === 'blank-progress' ? { ...item, text: ' ' } : item);
+        publish();
+        if (kind === 'blank-progress') {
+          await page.clock.runFor(64);
+          target.items[target.items.length - 1] = item;
+          publish();
+        }
+        const message = page.locator('#md-' + kind);
+        await message.waitFor({ state: 'attached' });
+        const frames = [];
+        for (let i = 0; i < 8; i++) {
+          await page.clock.runFor(32);
+          frames.push((await message.innerText()).length);
+        }
+        if (reducedMotion === 'no-preference') assert.ok(new Set(frames).size > 2, kind + ' 不能整段直接出现');
+        else assert.equal(new Set(frames).size, 1);
+        assert.equal(frames[6], frames[7], '新段落渐显后允许一帧 Markdown 排版，不积压正文');
+        results.push({ feature: kind, viewport, reducedMotion, lengths: frames });
+      }
+      const command = { id: 'live-command', type: 'commandExecution', command: 'npm test', status: 'inProgress' };
+      turns.at(-1).items.push(command); publish();
+      const sheen = page.locator('.tool-title.execution-sheen');
+      await sheen.waitFor();
+      const motion = await sheen.evaluate(element => {
+        const animation = element.getAnimations()[0];
+        if (animation) { animation.pause(); animation.currentTime = 0; }
+        const range = document.createRange(); range.selectNodeContents(element);
+        return { width: element.getBoundingClientRect().width, textWidth: range.getBoundingClientRect().width,
+          animation: getComputedStyle(element).animationName, position: getComputedStyle(element).backgroundPosition };
+      });
+      await page.clock.runFor(400);
+      if (reducedMotion === 'no-preference') {
+        assert.ok(motion.width <= motion.textWidth + 2, '扫光应贴合文字，不占满空白行');
+        assert.equal(motion.animation, 'execution-sheen');
+        assert.notEqual(await sheen.evaluate(element => {
+          element.getAnimations()[0].currentTime = 400;
+          return getComputedStyle(element).backgroundPosition;
+        }), motion.position, '扫光进入后即开始移动');
+        if (viewport.width === 390) await page.screenshot({ path: path.join(output, 'execution-sheen-mobile.png') });
+      } else assert.equal(motion.animation, 'none');
+      results.push({ feature: 'execution-sheen', viewport, reducedMotion, ...motion });
+      command.status = 'completed';
+      stream.write('event: update\ndata: ' + JSON.stringify({ connection: 'live', textAppends: [],
+        updates: [{ turnId: turns.at(-1).id, item: command }] }) + '\n\n');
+      await sheen.waitFor({ state: 'detached' });
+      turns.at(-1).status = 'completed'; publish();
+      await page.clock.runFor(350);
+      await page.locator('.turn').last().locator(':scope > .activity-group > .activity-toggle').click();
+      await page.clock.runFor(64);
+      const readProgress = await page.locator('#md-new-turn').innerText();
+      await page.clock.runFor(256);
+      assert.equal(await page.locator('#md-new-turn').innerText(), readProgress, '展开已读进度不重播渐显');
+      await page.screenshot({ path: path.join(output, `progress-${viewport.width}-${reducedMotion}.png`) });
       turns[0].status = 'completed';
       turns[0].items.push({ id: 'completion', type: 'agentMessage', text: '::browser-complete{title="Checked reference page availability"}' }); publish();
       await page.locator('#md-completion').waitFor({ state: 'attached' });
@@ -124,7 +181,7 @@ try {
       const metrics = { totalTokens: 123456, inputTokens: 100000, outputTokens: 23456, cachedInputTokens: 50000, cacheWriteInputTokens: null, reasoningOutputTokens: 12000 };
       const fixture = window.usageFixture = { calls: [], fail: false };
       window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
-        if (command === 'get_autostart') return false;
+        if (command === 'get_autostart' || command === 'plugin:window|is_maximized') return false;
         if (command === 'open_workspace' || command === 'hide_workspace' || command === 'set_workspace_theme') return null;
         if (command === 'status') return { version: '0.3.38', service: { running: true }, sync: { state: 'connected' }, relay: { state: 'online', name: '验收电脑', url: 'https://mobile.example', phones: [] }, update: { phase: 'idle' }, updateSettings: { mode: 'source' } };
         if (command !== 'read_usage') throw Error('未知命令 ' + command);

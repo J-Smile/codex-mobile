@@ -683,10 +683,11 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
     color: transparent;
     animation: execution-sheen 3.6s linear infinite;
   }
+  .tool-title.execution-sheen { flex: 0 1 auto; }
 }
 @keyframes execution-sheen {
-  0%, 18% { background-position: 100% 0; }
-  65%, 100% { background-position: 0 0; }
+  0% { background-position: 100% 0; }
+  45%, 100% { background-position: 0 0; }
 }
 .working-indicator > svg { width: 16px; height: 16px; flex: none; }
 .conversation-process > .collapse-motion > .collapse-clip > .activity-items, .activity-inline > .collapse-motion > .collapse-clip > .activity-items { border-left: 0; padding-left: 0; margin-left: 0; }
