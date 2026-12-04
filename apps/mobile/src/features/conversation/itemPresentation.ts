@@ -77,6 +77,8 @@ export function conversationBlocks(items: ThreadItem[], previousBlocks: Conversa
   const blocks: ConversationBlock[] = [];
   for (const item of items) {
     if (['reasoning', 'steered'].includes(item.type)) continue;
+    // 空进度和未收齐的客户端标记不占正文，也不拆开连续的执行记录。
+    if (item.type === 'agentMessage' && !assistantMessageText(item.text || '').trim()) continue;
     const progress = presentation === 'thread' && (item.type === 'imageView' || (item.type === 'agentMessage' && item.phase === 'commentary'));
     const type = presentation === 'process' && item.type === 'imageView' ? 'images' : !progress && (['userMessage', 'agentMessage', 'imageView', 'plan'].includes(item.type)
       || chatCreationRequestText(item) !== undefined) ? 'message' : 'activity';

@@ -34,6 +34,10 @@ async fn slow_push_does_not_block_next_turn_or_queue_and_survives_stream_close()
     let f = Fixture::new();
     let mock = MockDesktop::start_control_fixture(&f).await;
     let id = crate::native_test_support::CHAT;
+    rusqlite::Connection::open(f.paths.codex_home.join("state_5.sqlite"))
+        .unwrap()
+        .execute("INSERT INTO threads (id,title,cwd,thread_source) VALUES (?,'通知夹具','/fixture','user')", [id])
+        .unwrap();
     let active = support::official_thread(id, true);
     mock.set_thread(id, active.clone()).await;
     mock.native_threads
@@ -114,7 +118,9 @@ async fn slow_push_does_not_block_next_turn_or_queue_and_survives_stream_close()
         .unwrap();
     assert_eq!(response.status(), 200);
     let mut pending = String::new();
-    assert_eq!(next_event(&mut response, &mut pending).await.0, "snapshot");
+    let (kind, snapshot) = next_event(&mut response, &mut pending).await;
+    assert_eq!(kind, "snapshot");
+    assert_eq!(snapshot["thread"]["threadSource"], "user");
 
     let mut turn = active["thread"]["turns"][0].clone();
     mock.broadcasts
@@ -253,4 +259,89 @@ async fn slow_push_does_not_block_next_turn_or_queue_and_survives_stream_close()
         .await
         .unwrap();
     push_server.abort();
+}
+
+#[tokio::test]
+async fn subagent_completion_is_silent_in_live_and_history_notifications() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let f = Fixture::new();
+    let notices = Notifications::open(f.paths.data_home.clone()).unwrap();
+    let received = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/push", listener.local_addr().unwrap());
+    let count = received.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route(
+                "/push",
+                post(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::CREATED }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+    notices.state.lock().await.entries.insert(
+        endpoint.clone(),
+        json!({
+            "subscription":{"endpoint":endpoint,"keys":{
+                "p256dh":notices.public_key(),"auth":URL_SAFE_NO_PAD.encode([7u8;16])
+            }},"owner":"fixture","expiresAt":crate::now_ms()+60_000,
+            "origin":"https://phone.example","enabledAt":0
+        }),
+    );
+    let state = rusqlite::Connection::open(f.paths.codex_home.join("state_5.sqlite")).unwrap();
+    let history =
+        rusqlite::Connection::open(f.paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+    let reader = crate::history::History::new(f.paths.codex_home.clone());
+    for (index, source) in [
+        Some("user"),
+        Some("agent_created_thread"),
+        None,
+        Some("subagent"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("notice-{index}");
+        state.execute("INSERT INTO threads (id,title,cwd,source,thread_source) VALUES (?,'通知夹具','/fixture','vscode',?)", rusqlite::params![id, source]).unwrap();
+        let metadata = reader.metadata(&id, false).unwrap();
+        assert_eq!(metadata["threadSource"], json!(source));
+        for status in ["completed", "failed"] {
+            let mut snapshot = json!({"connection":"live","thread":metadata,"turns":[{"id":status,"status":"inProgress"}]});
+            notices.observe(&snapshot).await;
+            snapshot["turns"][0]["status"] = json!(status);
+            notices.observe(&snapshot).await;
+            notices.observe(&snapshot).await;
+            history
+                .execute(
+                    "INSERT INTO thread_turns VALUES (?,?,1,?,NULL,100,101)",
+                    rusqlite::params![id, status, status],
+                )
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        received.load(Ordering::SeqCst),
+        6,
+        "只有三个主聊天的完成和失败各通知一次"
+    );
+    let turns = reader.notification_turns(100).unwrap();
+    assert_eq!(turns.len(), 6, "未打开子对话时，历史补发也不能通知子任务");
+    notices.observe_history(&turns).await;
+    assert_eq!(received.load(Ordering::SeqCst), 6, "历史与实时继续共用去重");
+    notices.state.lock().await.completed.clear();
+    notices.observe_history(&turns).await;
+    assert_eq!(
+        received.load(Ordering::SeqCst),
+        12,
+        "历史入口仍为主聊天补发"
+    );
+    notices.baseline(&turns).await;
+    notices.observe_history(&turns).await;
+    assert_eq!(received.load(Ordering::SeqCst), 12);
+    server.abort();
 }

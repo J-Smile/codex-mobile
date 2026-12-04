@@ -32,7 +32,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
     openThread(threadId);
     requestedThread.value = '';
   }, { flush: 'post' });
-  const hint = supported ? '所有本机 Codex 对话的任务完成或失败时，发送系统通知，自动包含新对话。' : '请在 Safari 中添加到主屏幕，再从网页 App 开启通知（iOS 16.4 或更新版本）。';
+  const hint = supported ? '本机主对话的任务完成或失败时发送系统通知，自动包含新对话；子智能体任务不单独通知。' : '请在 Safari 中添加到主屏幕，再从网页 App 开启通知（iOS 16.4 或更新版本）。';
 
   async function registration(create = false) {
     const scope = desktop ? '/relay-push/' + account + '/' + desktop + '/' : undefined;

@@ -1267,6 +1267,10 @@ try {
       await files.locator('.file-summary-entry > summary').first().click();
       const turn = { id: 'mobile-running', status: 'inProgress', items: [
         { id: 'mobile-progress', type: 'agentMessage', phase: 'commentary', text: '核对手机端执行区。' },
+        ...Array.from({ length: 3 }, (_, index) => [
+          { id: 'mobile-done-' + index, type: 'commandExecution', command: 'node fixture-' + index, status: 'completed' },
+          { id: 'mobile-blank-' + index, type: 'agentMessage', phase: 'commentary', text: index === 1 ? ' \n ' : '' },
+        ]).flat(),
         { ...scenario.desktopSnapshot.turns[0].items.find(item => item.type === 'fileChange'), id: 'mobile-files' },
         { id: 'mobile-command', type: 'commandExecution', command: 'npm run build', status: 'inProgress' },
       ] };
@@ -1275,6 +1279,12 @@ try {
       const active = page.locator('.turn').last();
       const current = active.locator('.tool-title.execution-sheen');
       await current.waitFor();
+      assert.equal(await active.locator('[id^="md-mobile-blank-"]').count(), 0, '空进度不挂载 Markdown 或撑高布局');
+      const completedSummary = active.getByRole('button', { name: /运行了 3 个命令/ });
+      await completedSummary.waitFor();
+      assert.equal(await completedSummary.getAttribute('aria-expanded'), 'false');
+      const processHeight = await active.locator('.conversation-process').evaluate(element => element.getBoundingClientRect().height);
+      assert.ok(processHeight < 220, '进度、完成摘要与当前命令应紧凑呈现，实际高度 ' + processHeight);
       assert.match(await current.innerText(), /npm run build/);
       assert.equal(await active.locator(':scope > .activity-group > .activity-toggle').count(), 0);
       assert.equal(await current.evaluate(element => getComputedStyle(element).animationName), 'execution-sheen');

@@ -1052,7 +1052,7 @@ impl Bridge {
     async fn enrich(&self, id: &str, mut snapshot: Value, view: &LiveView) -> Value {
         snapshot["capabilities"] = self.session.capabilities();
         if let Ok(metadata) = self.history.metadata(id, false) {
-            for field in ["archived", "pinnedIndex", "isUnread"] {
+            for field in ["archived", "pinnedIndex", "isUnread", "threadSource"] {
                 snapshot["thread"][field] = metadata[field].clone();
             }
         }

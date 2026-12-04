@@ -233,9 +233,9 @@ impl History {
             .map(PathBuf::from))
     }
     pub fn metadata(&self, id: &str, include_mode: bool) -> Result<Value> {
-        let mut value=self.state()?.query_row("SELECT id,name,title,cwd,model,reasoning_effort,rollout_path,project_id,source,history_mode,COALESCE(archived,0) FROM threads WHERE id=?",[id],|row|{
+        let mut value=self.state()?.query_row("SELECT id,name,title,cwd,model,reasoning_effort,rollout_path,project_id,source,history_mode,COALESCE(archived,0),thread_source FROM threads WHERE id=?",[id],|row|{
             let name:Option<String>=row.get(1)?;let title:Option<String>=row.get(2)?;
-            Ok(json!({"id":row.get::<_,String>(0)?,"title":name.filter(|s|!s.is_empty()).or(title),"cwd":row.get::<_,String>(3)?,"model":row.get::<_,Option<String>>(4)?,"reasoningEffort":row.get::<_,Option<String>>(5)?,"rolloutPath":row.get::<_,Option<String>>(6)?,"projectId":row.get::<_,Option<String>>(7)?,"source":row.get::<_,Option<String>>(8)?,"historyMode":row.get::<_,Option<String>>(9)?,"archived":row.get::<_,bool>(10)?}))
+            Ok(json!({"id":row.get::<_,String>(0)?,"title":name.filter(|s|!s.is_empty()).or(title),"cwd":row.get::<_,String>(3)?,"model":row.get::<_,Option<String>>(4)?,"reasoningEffort":row.get::<_,Option<String>>(5)?,"rolloutPath":row.get::<_,Option<String>>(6)?,"projectId":row.get::<_,Option<String>>(7)?,"source":row.get::<_,Option<String>>(8)?,"historyMode":row.get::<_,Option<String>>(9)?,"archived":row.get::<_,bool>(10)?,"threadSource":row.get::<_,Option<String>>(11)?}))
         }).optional()?.ok_or_else(||BridgeError::new(404,"找不到这条 Codex 聊天。"))?;
         let project = self.project_state()?;
         assign_project(&project, &mut value);
@@ -637,7 +637,7 @@ impl History {
         for (thread, id, status, error, completed) in rows {
             let title: Option<String> = state
                 .query_row(
-                    "SELECT COALESCE(NULLIF(name,''),title,'') FROM threads WHERE id=?",
+                    "SELECT COALESCE(NULLIF(name,''),title,'') FROM threads WHERE id=? AND (thread_source IS NULL OR thread_source!='subagent')",
                     [&thread],
                     |r| r.get(0),
                 )

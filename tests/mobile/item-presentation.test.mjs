@@ -117,6 +117,20 @@ test('展开的桌面过程按进度、命令和图片分段，已完成批次�
   assert.equal(next.at(-1).items.length, 2);
 });
 
+test('空进度不拆散连续执行，后续收到正文时按原顺序显示', () => {
+  const command = { id: 'command', type: 'commandExecution', status: 'completed' };
+  const blank = { id: 'blank', type: 'agentMessage', phase: 'commentary', text: ' \n ' };
+  const next = { ...command, id: 'next' };
+  for (const presentation of [undefined, 'thread', 'process']) {
+    const blocks = conversationBlocks([command, blank, next], [], presentation);
+    assert.deepEqual(blocks.map(block => block.items.map(item => item.id)), [['command', 'next']]);
+    assert.equal(activitySummary(blocks[0].items), '运行了 2 个命令');
+    const changed = conversationBlocks([command, { ...blank, text: '检查完成' }, next], blocks, presentation);
+    assert.deepEqual(changed.flatMap(block => block.items.map(item => item.id)), ['command', 'blank', 'next']);
+  }
+  assert.deepEqual(conversationBlocks([{ ...blank, text: '::browser-complete{title="' }]), []);
+});
+
 test('浏览器完成事件显示可读状态，流式标记不泄露且代码示例保留', () => {
   const event = '::browser-complete{title="Checked reference page availability"}';
   for (let i = 1; i < event.length; i++) assert.equal(assistantMessageText(event.slice(0, i)), '');
