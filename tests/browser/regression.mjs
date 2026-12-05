@@ -1070,7 +1070,8 @@ try {
       assert.equal(firstImage.height, 80);
       assert.ok(firstImage.width <= 160);
       assert.equal(firstImage.y, secondImage.y, '过程中的图片横向排列为小缩略图');
-      assert.equal(await page.locator('.tool-card').count(), 0, '完成的命令只显示概括摘要，具体内容点击后查看');
+      assert.equal(await page.locator('.tool-card').count(), 1, '单个命令直接显示具体摘要');
+      assert.equal(await page.locator('.tool-card .tool-body').count(), 0, '命令输出仍按需展开');
       await process.click();
       await page.locator('.agent-progress').waitFor({ state: 'detached' });
       const fileSummary = page.getByRole('region', { name: '本轮文件改动' });
@@ -1100,7 +1101,8 @@ try {
       const activeProcess = page.locator('.turn').last().locator(':scope > .activity-group');
       await activeProcess.locator('.agent-progress').waitFor();
       assert.equal(await activeProcess.locator(':scope > .activity-toggle').count(), 0, '运行时去掉重复的顶部状态');
-      assert.equal(await activeProcess.locator('.tool-card').count(), 1, '当前执行项保持原呈现，已完成的具体命令仍收起');
+      assert.equal(await activeProcess.locator('.tool-card').count(), 2, '单条已完成命令直接显示摘要，当前运行项独立显示');
+      assert.equal(await activeProcess.locator('.tool-card[data-expanded="true"]').count(), 0, '命令输出默认收起');
       assert.equal(await activeProcess.locator('.activity-running > .activity-toggle').count(), 0, '正在运行的工具直接展示，避免重复执行摘要');
       assert.match(await activeProcess.locator('.tool-card > summary').last().innerText(), /npm test/);
       const runningTitle = activeProcess.locator('.tool-title.execution-sheen');
@@ -1145,9 +1147,12 @@ try {
       assert.equal(await failure.innerText(), activeTurn.error.message);
       assert.equal(await failure.locator('svg').count(), 1);
       assert.equal(await failure.evaluate(element => getComputedStyle(element).borderTopWidth), '1px');
-      await activeProcess.getByRole('button', { name: '查看执行过程 · 含失败记录', exact: true }).click();
+      await activeProcess.locator(':scope > .activity-toggle').click();
+      assert.match(await activeProcess.locator(':scope > .activity-toggle').innerText(), /1 项未成功/);
+      assert.doesNotMatch(await activeProcess.locator(':scope > .activity-toggle').innerText(), /查看执行过程/);
       const failedTitle = activeProcess.locator('.tool-title.failed');
       await failedTitle.waitFor();
+      await page.mouse.move(0, 0);
       assert.equal(await failedTitle.evaluate(element => getComputedStyle(element).color), await activeProcess.locator(':scope > .activity-toggle .activity-title').evaluate(element => getComputedStyle(element).color), '失败命令使用中性文字色');
       assert.equal(await activeProcess.locator(':scope > .activity-toggle > svg').first().evaluate(element => getComputedStyle(element).color), await activeProcess.locator(':scope > .activity-toggle .activity-title').evaluate(element => getComputedStyle(element).color), '失败图标不标红');
       assert.equal(await page.locator('.turn-time').count(), 0, '桌面不在连续轮次间插入居中时间分割');
@@ -1242,7 +1247,7 @@ try {
       await context.close();
     }
   }
-  for (const [viewport, colorScheme] of [[{ width: 390, height: 844 }, 'light'], [{ width: 844, height: 390 }, 'dark']]) {
+  for (const [viewport, colorScheme] of [[{ width: 320, height: 568 }, 'light'], [{ width: 390, height: 844 }, 'light'], [{ width: 844, height: 390 }, 'dark']]) {
     scenario = { name: 'mobile-execution-details', width: viewport.width, desktopChat: true };
     const context = await browser.newContext({ viewport, colorScheme, serviceWorkers: 'block', isMobile: true, hasTouch: true, reducedMotion: 'no-preference', permissions: ['clipboard-read', 'clipboard-write'] });
     const page = await context.newPage();
