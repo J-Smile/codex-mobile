@@ -28,6 +28,9 @@ jobs:
   preflight:
     name: Preflight
     runs-on: ubuntu-latest
+    # GitHub 仅向有写权限的令牌列出草稿；前置阶段只查询，检出不保留凭据。
+    permissions:
+      contents: write
     outputs:
       rust: ${{ steps.release.outputs.rust }}
     steps:
