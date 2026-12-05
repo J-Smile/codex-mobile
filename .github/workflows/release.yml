@@ -15,6 +15,25 @@ permissions:
   contents: read
 
 jobs:
+  browser:
+    name: Browser regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build browser regression image
+        run: docker build --file deploy/relay/Dockerfile --target browser-check --tag codex-mobile-browser-check .
+      - name: Run browser regression
+        run: |
+          mkdir -p "$RUNNER_TEMP/browser-results"
+          docker run --rm --init --network none --mount "type=bind,source=$RUNNER_TEMP/browser-results,target=/results" codex-mobile-browser-check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: browser-regression
+          path: ${{ runner.temp }}/browser-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
   build:
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
@@ -73,7 +92,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
-    needs: build
+    needs: [build, browser]
     runs-on: ubuntu-latest
     permissions:
       contents: write

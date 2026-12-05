@@ -638,6 +638,7 @@ async function verifyRecoveredCreation(page) {
   await page.getByRole('button', { name: '新聊天', exact: true }).click();
   await page.locator('dialog[open]').getByRole('button', { name: source.title }).click();
   await page.locator('dialog[open]').getByRole('button', { name: project.label }).click();
+  await page.locator('dialog[open]').waitFor({ state: 'hidden' });
   const input = page.getByRole('textbox', { name: '消息内容' });
   await input.waitFor();
   assert.equal(await input.innerText(), '恢复时保留的新草稿');
