@@ -2,24 +2,71 @@ name: Build and release
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
     inputs:
       publish:
-        description: '发布正式版本供桌面自动更新（版本号取自所选分支）'
+        description: '发布正式版本（请选择 main；不勾选则仅验证并打包）'
         type: boolean
         default: false
 
 permissions:
   contents: read
 
+# 自动验证保留同一分支/PR 的最新提交；正式发布独立串行，运行中不自动取消。
+concurrency:
+  group: ${{ github.workflow }}-${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish)) && 'publish' || (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && 'main' || format('manual-{0}', github.run_id))) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+
+env:
+  NODE_VERSION: '24.22.3'
+  RELEASE_PUBLISH: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+
 jobs:
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.release.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Check release versions and dependencies
+        run: npm run release:check
+      - name: Check release source and availability
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/ci.mjs preflight
+      - name: Type check
+        run: npm run typecheck
+      - name: Release tooling tests
+        run: node --test "tests/tooling/*.test.mjs"
+      - name: Install Rust toolchain
+        run: rustup toolchain install '${{ steps.release.outputs.rust }}' --profile minimal --component rustfmt --component clippy
+      - name: Rust format check
+        run: cargo fmt --all -- --check
+
   browser:
     name: Browser regression
+    needs: preflight
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Build browser regression image
         run: docker build --file deploy/relay/Dockerfile --target browser-check --tag codex-mobile-browser-check .
       - name: Run browser regression
@@ -36,9 +83,8 @@ jobs:
 
   build:
     name: Build ${{ matrix.platform }}
+    needs: preflight
     runs-on: ${{ matrix.runner }}
-    outputs:
-      tag: ${{ steps.version.outputs.tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -51,33 +97,39 @@ jobs:
             architecture: arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '24'
+          node-version: ${{ env.NODE_VERSION }}
           architecture: ${{ matrix.architecture }}
           cache: npm
-      - run: npm ci
-      - name: Check release versions
-        id: version
-        run: npm run release:check
+      - name: Install locked dependencies
+        run: npm ci
       - name: Install Rust toolchain
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install '${{ needs.preflight.outputs.rust }}' --profile minimal --component rustfmt --component clippy
       - name: Configure Windows release profile
         if: runner.os == 'Windows'
-        # 在恢复缓存前导出，让编译配置参与缓存键计算。
         run: Add-Content -LiteralPath $env:GITHUB_ENV -Value 'CARGO_PROFILE_RELEASE_LTO=false'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # Windows 旧缓存由取消的作业写入，缺少 release 编译产物。
           key: ${{ runner.os == 'Windows' && 'windows-x64-package' || matrix.platform }}
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-      - run: cargo fmt --all -- --check
-      - run: npm run test:native
-      - run: npm run test:relay
-      - run: cargo clippy --locked -p codex-mobile-bridge -p codex-mobile-relay --all-targets -- -D warnings
-      - run: npm run package
-      - run: cargo clippy --locked -p codex-mobile-desktop --all-targets -- -D warnings
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Web tests
+        run: npm run test:web
+      - name: Native compilation
+        run: npm run check:native
+      - name: Native tests
+        run: npm run test:rust
+      - name: Relay regression
+        run: npm run test:relay
+      - name: Native static checks
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Package and verify runtime
+        run: npm run package
+      - name: Upload platform packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: codex-mobile-${{ matrix.platform }}
           path: |
@@ -91,13 +143,21 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
-    needs: [build, browser]
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    needs: [preflight, browser, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Download this run's packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: codex-mobile-*
           path: dist/release
@@ -105,14 +165,8 @@ jobs:
       - name: Publish packages
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
         run: |
-          existing=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null || true)
-          if [ "$existing" = false ]; then
-            echo "::error::正式版本 $RELEASE_TAG 已发布。请提高版本号后重新运行，不能覆盖桌面已安装的同版本。"
-            exit 1
-          fi
-          cat > release-notes.md <<'EOF'
+          cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
           本次更新
 
           - 手机统一管理电脑绑定。确认扫码或连接链接后，同账号已授权电脑同步到桌面的“其他电脑”目录；旧绑定需在手机重新确认互访授权。
@@ -129,9 +183,25 @@ jobs:
 
           Windows 提供安装程序和免安装 ZIP，Apple 芯片 macOS 提供 DMG 和 ZIP。已安装客户端可通过“检查更新”获取新版。macOS 安装包使用 ad-hoc 签名，首次打开时系统可能要求手动允许。
           EOF
-          if [ "$existing" = true ]; then
-            gh release upload "$RELEASE_TAG" dist/release/* --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$RELEASE_TAG" dist/release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --generate-notes --notes-file release-notes.md --title "Codex Mobile $RELEASE_TAG"
-          fi
-          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          node scripts/ci.mjs publish "$RUNNER_TEMP/release-notes.md"
+
+  summary:
+    name: Summary
+    if: always()
+    needs: [preflight, browser, build, release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Summarize results and failures
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/ci.mjs summary

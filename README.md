@@ -205,16 +205,28 @@ git diff --check
 
 完整网页、Rust/relay、Clippy、浏览器回归和安装包检查由 [Build and release](https://github.com/J-Smile/codex-mobile/actions/workflows/release.yml) 执行，具体命令以[工作流源码](.github/workflows/release.yml)和 [package.json](package.json) 为准。测试使用隔离数据；静态检查、模拟协议、浏览器模拟、安装包和官方实例实测分别记录。
 
+PR 更新和 `main` 提交自动执行完整验证与双平台打包，成功后提供 Artifacts，不发布正式版。也可手动选择分支运行，保持 **publish** 未勾选。Artifacts 保留 7 天。
+
+工作流先核对版本、Tauri/浏览器配套依赖、类型与格式，再独立运行浏览器回归和 Windows/macOS 验证。桌面编译及 Clippy 在生成安装包前检查；一端失败仍保留另一端结果。在运行页面打开 **Summary** 作业可查看阶段、失败步骤、原始错误节选和下载入口；跳过的阶段不代表通过。
+
+CI 的 Node 版本由工作流指定，Rust 版本由 `rust-toolchain.toml` 指定；依赖沿用锁文件。工具链、Tauri API/Rust 库、Playwright 包/浏览器镜像升级通过正常提交验证，不在构建时自动升级。
+
 ### 版本与发布流程
 
 采用 `major.minor.patch` 正式版本号。当前 0.x 阶段，完整功能变化提高 minor，兼容修复提高 patch；版本必须高于已发布版本，同版本不覆盖。发布说明记录本次行为、迁移要求与实际验证范围，普通修复和验收流水不追加到 README。
 
 1. 执行 `npm run release:version -- 0.5.0`（示例），同步 npm、Cargo 与 Tauri 的版本。该命令不编译、不提交或推送。
-2. 更新工作流中的发布说明，运行 `npm run typecheck`、`npm run release:check` 及差异检查。改号前的 CI 结果不能替代最终源码验证。
-3. 按授权提交、推送，在 `main` 手动运行 **Build and release** 并勾选 **publish**。浏览器与 Windows/macOS 测试、打包全部通过后，工作流从该源码创建标签和正式 Release。也支持推送版本标签触发；同一版本选一种入口，避免重复构建。
-4. 核对源码 SHA、原始 CI 链接、Release 标签与附件。Windows EXE/ZIP、macOS DMG/ZIP 及各自 SHA-256 全部上传后才公开，桌面拉取更高正式版。
+2. 更新工作流中的发布说明，运行 `npm run typecheck`、`npm run release:check` 及差异检查。版本检查也会核对锁文件中的 Tauri 配套版本与 Playwright 镜像版本，不触发编译。
+3. 按授权提交、推送，在 `main` 手动运行 **Build and release** 并勾选 **publish**。系统先检查来源、版本及已有 Release，再重新验证和打包本次固定的源码 SHA；改号前或其他提交的 CI 结果不能替代本次结果。
+4. 浏览器与两个平台全部通过后，系统上传本次运行的 Windows EXE/ZIP、macOS DMG/ZIP 及四个 SHA-256 文件，核对完整性和 GitHub 附件校验值后公开。Release 说明附源码 SHA 和原始 CI 链接，桌面拉取更高正式版。
 
-PR 和未勾选 publish 的手动运行只生成 Artifacts（保留 7 天）；普通 main push 不打包。失败时先看具体作业和日志，源码未变可重跑失败作业；源码变更须重新验证。已发布版本不能覆盖附件。
+也支持推送与源码版本一致的 `v*` 标签触发正式发布，标签必须指向已进入 main 的提交；同一版本选一种发布入口。手动运行未勾选 publish 时，即使选择标签也只验证。普通验证允许沿用当前开发版本，正式发布必须提高版本号。
+
+失败后先看 Summary 和对应原始日志。源码变化后重新完整验证；明确的外部故障可重跑失败作业。测试重跑后通过仍保留之前的失败记录，不自动反复重试掩盖问题。成功平台的 Artifacts 可用于排查，不能代表本次整体通过。
+
+仅发布阶段失败时，使用 GitHub 的“重跑失败作业”恢复同一次运行的草稿和附件，无需重新编译；Artifacts 已过期则针对原源码重新完整运行。其他运行的草稿不会被自动接管，已公开附件不能覆盖；同次发布重试会核对已经公开的结果并返回链接。
+
+同一 PR 或 main 的新提交会取消过时的自动验证。正式发布独立串行，正在运行的发布不会被新提交取消；同时只保留最近一个未开始的发布请求，被替换的请求显示取消。
 
 工作流使用自带 `GITHUB_TOKEN`，无需上传个人 token。运行包只包含程序、网页资源和 README，隔离验证不读取个人历史。凭据、真实用量、浏览器资料、QA、缓存与本地配置不进入提交或发布包。
 
