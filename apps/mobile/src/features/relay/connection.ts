@@ -351,11 +351,14 @@ export class RelayConnection {
       const endpoint = '/relay/mobile/' + this.desktop.id;
       const response = await fetch(new URL(endpoint + '/session', this.origin), {
         method: 'POST',
-        headers: { accept: 'text/event-stream' },
+        headers: { accept: 'text/event-stream', ...(this.desktop.authorization === 'account'
+          ? { 'x-codex-client-key': Array.from(this.desktop.phone.publicKey, byte => byte.toString(16).padStart(2, '0')).join('') } : {}) },
         signal,
         redirect: 'error',
         cache: 'no-store',
       }).catch(() => { throw unavailable(); });
+      if (response.status === 403) throw new RelayError('请在手机上重新扫码授权这台电脑。', 403);
+      if (response.status === 409) throw new RelayError('请先更新目标电脑的 Codex Mobile，再重新连接。', 409);
       if (response.status === 404) throw new RelayError('这台电脑不在当前账号中，或暂时离线。', 404);
       if (response.status === 401) {
         this.accountExpired?.();

@@ -14,7 +14,7 @@ import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/fe
 // 直接编译页面的相关脚本与切换监听，验证真实接线，不另写一份历史或发送实现。
 const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
-const methods = new Set(['mergeTurns', 'cancelHistory', 'reconcilePending', 'applySnapshot', 'applyUpdate', 'loadOlder', 'activateConversation', 'openProjects', 'send', 'sendMessage', 'resumeTurn', 'scrollBottom', 'onScroll', 'canReloadApp', 'preserveBeforeReload', 'submissionContext', 'submissionReason']);
+const methods = new Set(['mergeTurns', 'cancelHistory', 'reconcilePending', 'applySnapshot', 'applyUpdate', 'loadOlder', 'activateConversation', 'openProjects', 'send', 'sendMessage', 'resumeTurn', 'scrollBottom', 'onScroll', 'canReloadApp', 'prepareDeviceSwitch', 'preserveBeforeReload', 'submissionContext', 'submissionReason']);
 const declarations = new Set(['turns', 'view', 'historyRequest', 'historyGap', 'restoringFrame', 'bottomScroll', 'bottomScrollKey', 'visibleConnectionError', 'projectError', 'visibleError', 'directSubagentInputError', 'subagentInputRejected', 'retryMessages', 'pendingSends', 'sending', 'draftKey', 'draft', 'hasMessage', 'active', 'resumableTurn', 'composerAction', 'conversationHistory', 'firstTurnPending', 'createdThread', 'createdDrafts', 'sendDisabledReason']);
 methods.add('captureDraft');
 declarations.add('arrivingTurns');
@@ -1021,4 +1021,19 @@ test('正文加载到当前可见聊天后才标记已读，后台和切换后�
   app.selectedId.value = 'other';
   await settled();
   assert.equal(app.readMarks.length, 1);
+});
+
+test('切换电脑保存草稿，未完成写入、内存图片或存储失败时保留原工作区', t => {
+  const app = fixture(t, () => assert.fail('切换检查不应发送请求'));
+  app.pendingSends.add('child');
+  assert.equal(app.prepareDeviceSwitch(), false);
+  app.pendingSends.clear();
+  app.attachments.canReload.value = false;
+  assert.equal(app.prepareDeviceSwitch(), false);
+  app.attachments.canReload.value = true;
+  app.attachments.saveDrafts = () => false;
+  assert.equal(app.prepareDeviceSwitch(), false);
+  assert.equal(app.draft.value, '未发送的草稿');
+  app.attachments.saveDrafts = () => true;
+  assert.equal(app.prepareDeviceSwitch(), true);
 });

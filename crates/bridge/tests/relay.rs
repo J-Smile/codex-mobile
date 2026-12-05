@@ -710,18 +710,32 @@ impl Phone {
         private: &[u8],
         ticket: &str,
     ) -> (Self, bool) {
+        Self::connect_as(origin, cookie, public, private, ticket, None).await
+    }
+
+    async fn connect_as(
+        origin: &str,
+        cookie: &str,
+        public: &[u8],
+        private: &[u8],
+        ticket: &str,
+        client_key: Option<&[u8]>,
+    ) -> (Self, bool) {
         let client = Client::new();
         let endpoint = format!(
             "{origin}/relay/mobile/{}",
             codex_mobile_bridge::digest(public)
         );
-        let response = client
+        let request = client
             .post(format!("{endpoint}/session"))
             .header("origin", origin)
-            .header("cookie", cookie)
-            .send()
-            .await
-            .unwrap();
+            .header("cookie", cookie);
+        let request = if let Some(key) = client_key {
+            request.header("x-codex-client-key", hex::encode(key))
+        } else {
+            request
+        };
+        let response = request.send().await.unwrap();
         let mut events = EventStream::new(response);
         let (ready, _, session) = events.next().await.unwrap();
         assert_eq!(ready, "ready");
@@ -1453,6 +1467,261 @@ async fn relay_serves_concurrent_mobile_clients() {
             host.stop().await.unwrap();
         }
         relay.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn phone_grants_device_access_and_removal_revokes_both_directions() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let accounts = Accounts::open(std::path::Path::new(":memory:")).unwrap();
+        let owner = accounts.create("电脑互访").unwrap();
+        let stranger = accounts.create("隔离用户").unwrap();
+        let (origin, server) = relay_server(accounts).await;
+        let client = Client::new();
+        let manager = login(&client, &origin, &owner.login_key).await;
+        let foreign = login(&client, &origin, &stranger.login_key).await;
+        let target_fixture = Fixture::new();
+        let (target, target_mock) =
+            desktop(&target_fixture, &origin, "目标电脑", &owner.desktop_key).await;
+        let (target_public, _) = invitation(&target).await;
+        let target_id = codex_mobile_bridge::digest(&target_public);
+        let source_fixture = Fixture::new();
+        let source_mock = MockDesktop::start(&source_fixture).await;
+        source_fixture.unpublish_runtime();
+        let source_port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        ServiceConfig {
+            bind: "127.0.0.1".into(),
+            port: source_port,
+            ..Default::default()
+        }
+        .save(&source_fixture.paths.data_home)
+        .unwrap();
+        let source = Host::open(source_fixture.paths.clone(), false).unwrap();
+        source
+            .configure_relay(&origin, "来源电脑", "")
+            .await
+            .unwrap();
+        let invite = source.link_relay_desktop().await.unwrap();
+        let url = reqwest::Url::parse(invite["link"].as_str().unwrap()).unwrap();
+        let payload: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(url.fragment().unwrap().strip_prefix("pair=").unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let source_public = hex::decode(payload["publicKey"].as_str().unwrap()).unwrap();
+        let source_id = codex_mobile_bridge::digest(&source_public);
+        assert_eq!(
+            client
+                .post(format!("{origin}/relay/account/desktop-link"))
+                .header("origin", &origin)
+                .header("cookie", &manager)
+                .json(&json!({"code":payload["claim"],"desktopId":source_id}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        wait_online(&source).await;
+        // 旧绑定不自动扩大权限，必须由手机确认授权。
+        assert!(source.relay_workspace_session(None).await.is_err());
+        let grant = |id: &str, public: &[u8], cookie: &str| {
+            client
+                .post(format!("{origin}/relay/account/desktops/{id}/access"))
+                .header("origin", &origin)
+                .header("cookie", cookie)
+                .json(&json!({"publicKey":hex::encode(public)}))
+        };
+        assert_eq!(
+            grant(&source_id, &source_public, &foreign)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            grant(&source_id, &target_public, &manager)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        assert_eq!(
+            grant(&source_id, &source_public, &manager)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        let (_, session) = source.relay_workspace_session(None).await.unwrap();
+        assert_eq!(
+            source
+                .relay_workspace_session(Some(session.clone()))
+                .await
+                .unwrap()
+                .1,
+            session
+        );
+        let cookie = format!("__Host-codex-relay={session}");
+        assert_eq!(
+            client
+                .post(format!("{origin}/relay/mobile/{target_id}/session"))
+                .header("origin", &origin)
+                .header("cookie", &cookie)
+                .header("x-codex-client-key", hex::encode(&source_public))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403,
+            "目标旧绑定也必须明确授权"
+        );
+        assert_eq!(
+            grant(&target_id, &target_public, &manager)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        let (_, target_session) = target
+            .relay_workspace_session(Some(session.clone()))
+            .await
+            .unwrap();
+        assert_ne!(session, target_session, "设备之间不能复用会话");
+        let target_cookie = format!("__Host-codex-relay={target_session}");
+        let view: Value = client
+            .get(format!("{origin}/relay/account"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(view["sourceDesktopId"], source_id);
+        assert_eq!(view["desktops"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            grant(&target_id, &target_public, &cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            client
+                .delete(format!("{origin}/relay/account/desktops/{target_id}"))
+                .header("origin", &origin)
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            client
+                .post(format!("{origin}/relay/account/desktop-link"))
+                .header("origin", &origin)
+                .header("cookie", &cookie)
+                .json(&json!({"code":"a".repeat(43),"desktopId":target_id}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            client
+                .post(format!("{origin}/relay/mobile/{target_id}/session"))
+                .header("origin", &origin)
+                .header("cookie", &foreign)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        let identity = snow::Builder::new(NOISE.parse().unwrap())
+            .generate_keypair()
+            .unwrap();
+        let (_, accepted) = Phone::connect_as(
+            &origin,
+            &cookie,
+            &target_public,
+            &identity.private,
+            "",
+            Some(&source_public),
+        )
+        .await;
+        assert!(!accepted, "必须核对连接中的实际 Noise 公钥");
+        let (mut peer, accepted) = Phone::connect_as(
+            &origin,
+            &cookie,
+            &target_public,
+            &identity.private,
+            "",
+            Some(&identity.public),
+        )
+        .await;
+        assert!(accepted);
+        assert_eq!(peer.request("/api/projects").await.0, 200);
+        assert_eq!(
+            target.status().await.unwrap()["relay"]["phones"],
+            json!([]),
+            "电脑访问不能留下长期手机信任"
+        );
+        let (mut inbound, accepted) = Phone::connect_as(
+            &origin,
+            &target_cookie,
+            &source_public,
+            &identity.private,
+            "",
+            Some(&identity.public),
+        )
+        .await;
+        assert!(accepted);
+        assert_eq!(
+            client
+                .delete(format!("{origin}/relay/account/desktops/{source_id}"))
+                .header("origin", &origin)
+                .header("cookie", &manager)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert!(peer.read().await.is_none());
+        assert!(inbound.read().await.is_none());
+        assert_eq!(
+            client
+                .get(format!("{origin}/relay/account"))
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert!(source.relay_workspace_session(Some(session)).await.is_err());
+        source.stop().await.unwrap();
+        target.stop().await.unwrap();
+        drop(source_mock);
+        drop(target_mock);
+        server.abort();
     })
     .await
     .unwrap();

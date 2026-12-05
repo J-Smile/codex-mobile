@@ -12,13 +12,13 @@ document.querySelector('#app')!.innerHTML = `
   <header class="desktop-toolbar" aria-label="客户端工具栏" data-tauri-drag-region="true">
     <div class="workspace-switch" role="group" aria-label="选择电脑">
       <button id="workspace-local" class="nav-button active" type="button" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><span>本机</span><small>直接连接</small></button>
-      <button id="workspace-remote" class="nav-button" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M7 18a5 5 0 0 1-1-10 6 6 0 0 1 11-2 6 6 0 0 1 1 12H7Z"/></svg><span>远程电脑</span></button>
+      <button id="workspace-remote" class="nav-button" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M7 18a5 5 0 0 1-1-10 6 6 0 0 1 11-2 6 6 0 0 1 1 12H7Z"/></svg><span>其他电脑</span></button>
     </div>
     <p id="workspace-feedback" class="workspace-feedback" role="status" aria-live="polite"></p>
     <nav aria-label="客户端功能">
       <button id="open-chat" class="nav-button" type="button" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>返回聊天</button>
       <button id="open-home" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m10 14 4-4m-6 6-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 10a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-1 1"/></svg>手机连接</button>
-      <button id="open-usage" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 20h16M6 16V9m6 7V4m6 12v-5"/></svg>Token 用量</button>
+      <button id="open-usage" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 20h16M6 16V9m6 7V4m6 12v-5"/></svg>本机用量</button>
       <button id="open-settings" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h10m6 0h2"/><circle cx="9" cy="7" r="3"/><circle cx="16" cy="17" r="3"/></svg>设置</button>
     </nav>
     <div id="window-controls" class="window-controls" role="group" aria-label="窗口操作" hidden>
@@ -36,7 +36,7 @@ document.querySelector('#app')!.innerHTML = `
       <p class="connection-summary" role="status"><span id="connection-dot" class="status-dot" aria-hidden="true"></span><span id="connection-summary">正在读取…</span></p>
       <section id="relay-access" class="relay-access" aria-labelledby="connect-title" data-feedback>
         <div class="connect-copy">
-          <h1 id="connect-title" tabindex="-1">手机与远程访问</h1>
+          <h1 id="connect-title" tabindex="-1">手机绑定</h1>
           <p id="connect-description" class="connect-description">正在读取连接配置…</p>
           <div class="connect-actions"><button id="link-phone" class="primary-button" type="button" disabled>添加手机</button><button id="copy-relay" class="quiet-button" type="button" hidden>复制连接链接</button></div>
           <p id="invite-hint" class="hint" hidden>手机网页 <strong id="mobile-address"></strong></p>
@@ -182,7 +182,7 @@ function render() {
   button('link-phone').disabled = busy;
   element('pair-art').hidden = invitation;
   element('invite-hint').hidden = !invitation;
-  statusText('connect-description', relay.url ? '让手机或其他电脑访问本机。用手机网页的「添加电脑」扫描二维码。' : '需要从其他设备访问本机时，再设置云连接。本机聊天始终直接连接。');
+  statusText('connect-description', relay.url ? '用手机网页的「添加电脑」扫描二维码。确认绑定后，本机可使用账号中的其他电脑。' : '需要从其他设备访问本机时，再设置云连接。本机聊天始终直接连接。');
   button('copy-relay').disabled = busy;
   button('copy-relay').hidden = !invitation;
   element('relay-invite').hidden = !invitation;
@@ -273,7 +273,7 @@ function renderWorkspace() {
   element('workspace-feedback').title = element('workspace-feedback').textContent || '';
   document.querySelector('.workspace-switch')!.setAttribute('aria-busy', String(openingWorkspace));
   button('workspace-local').title = '直接连接本机，不经过云端中转';
-  button('workspace-remote').title = relayUrl ? '连接 ' + new URL(relayUrl).host : '设置云连接后选择其他电脑';
+  button('workspace-remote').title = relayUrl ? '连接 ' + new URL(relayUrl).host : '手机绑定本机后同步其他电脑';
   for (const target of ['local', 'remote'] as const) {
     button('workspace-' + target).classList.toggle('active', activeWorkspace === target);
     button('workspace-' + target).setAttribute('aria-pressed', String(activeWorkspace === target));
@@ -300,6 +300,14 @@ async function openWorkspace(target: 'local' | 'remote') {
   } catch (error) {
     feedback.classList.add('error-text');
     feedback.textContent = errorMessage(error);
+    if (target === 'remote') {
+      await request('hide_workspace');
+      renderPage('home');
+      element('relay-access').append(element('notice'));
+      element('notice').textContent = errorMessage(error);
+      element('notice').hidden = false;
+      element('notice').classList.add('error-text');
+    }
   } finally {
     openingWorkspace = false;
     renderWorkspace();

@@ -98,6 +98,7 @@ async fn claim(
         return Err(StatusCode::FORBIDDEN);
     }
     let session = session_key(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    relay.require_manager(session)?;
     if !valid_key(&input.code) || !valid_id(&input.desktop_id) {
         return Err(StatusCode::BAD_REQUEST);
     }

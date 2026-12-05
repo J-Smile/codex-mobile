@@ -182,6 +182,12 @@ impl Host {
     pub async fn configure_relay(&self, url: &str, name: &str, token: &str) -> Result<()> {
         self.relay.configure(url, name, token).await
     }
+    pub async fn relay_workspace_session(
+        &self,
+        previous: Option<String>,
+    ) -> Result<(String, String)> {
+        self.relay.workspace_session(previous).await
+    }
     pub async fn relay_pairing(&self) -> Result<Value> {
         self.relay.pairing().await
     }

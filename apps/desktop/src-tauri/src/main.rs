@@ -70,9 +70,24 @@ async fn start_service(state: State<'_, AppState>) -> Result<Value> {
     state.host.status().await
 }
 #[tauri::command]
-async fn configure_relay(state: State<'_, AppState>, url: &str, name: &str) -> Result<Value> {
+async fn configure_relay(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    url: &str,
+    name: &str,
+) -> Result<Value> {
+    let _opening = state.workspace_open.lock().await;
+    let previous = state.host.status().await?;
     state.host.configure_relay(url, name, "").await?;
-    state.host.status().await
+    let current = state.host.status().await?;
+    if previous["relay"]["url"] != current["relay"]["url"] {
+        if let Some(view) = app.get_webview("workspace-remote") {
+            view.close().map_err(|error| {
+                codex_mobile_bridge::BridgeError::unavailable(error.to_string())
+            })?;
+        }
+    }
+    Ok(current)
 }
 #[tauri::command]
 async fn relay_approval(state: State<'_, AppState>, login_key: Option<&str>) -> Result<Value> {
