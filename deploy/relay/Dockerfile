@@ -18,7 +18,7 @@ FROM scratch AS frontend-export
 COPY --from=frontend /source/dist/ /dist/
 
 # 仅回归测试使用固定 Chromium 和 WebKit，产品镜像不包含浏览器或测试依赖。
-FROM mcr.microsoft.com/playwright:v1.56.1-noble AS browser-check
+FROM mcr.microsoft.com/playwright:v1.65.1-noble AS browser-check
 WORKDIR /source
 COPY --from=node-dependencies /usr/local/ /usr/local/
 COPY --from=node-dependencies /source/node_modules/ /source/node_modules/

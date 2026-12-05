@@ -9,7 +9,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use support::{Fixture, MockDesktop};
-use tokio::{io::AsyncWriteExt, net::TcpListener, task::JoinHandle};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+};
 
 const NOISE: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2b";
 const PROLOGUE: &[u8] = b"codex-mobile-relay/v1";
@@ -1062,15 +1066,20 @@ async fn relay_forwards_complete_frames_before_upload_finishes_and_keeps_partial
             .await
             .unwrap();
         assert_eq!(truncated.status(), 400);
-        let oversized = client
-            .post(&endpoint)
-            .bearer_auth(&owner.desktop_key)
-            .header(SESSION_HEADER, &session)
-            .body(vec![0; 8 * 65_537 + 1])
-            .send()
+        // 仅发送超限长度头，验证读取正文前拒绝；避免继续上传与提前关连接竞争。
+        let mut oversized = TcpStream::connect(origin.strip_prefix("http://").unwrap())
             .await
             .unwrap();
-        assert_eq!(oversized.status(), 413);
+        let headers = format!(
+            "POST /relay/desktop/{id}/send HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{SESSION_HEADER}: {session}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            origin.strip_prefix("http://").unwrap(),
+            owner.desktop_key,
+            8 * 65_537 + 1,
+        );
+        oversized.write_all(headers.as_bytes()).await.unwrap();
+        let mut status = String::new();
+        BufReader::new(oversized).read_line(&mut status).await.unwrap();
+        assert_eq!(status.split_whitespace().nth(1), Some("413"));
         let frame = Bytes::from([vec![255, 255], vec![7; 65_535]].concat());
         let chunks = std::iter::repeat_n(frame, 8).chain([Bytes::from_static(&[0])]);
         let overflow = tokio::spawn(
