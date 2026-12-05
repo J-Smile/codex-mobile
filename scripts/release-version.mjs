@@ -44,7 +44,7 @@ if (requested !== undefined) {
     `$1"${version}"`,
   );
   for (const [file, source] of Object.entries(sources)) fs.writeFileSync(path.join(root, file), source);
-  console.log(`发布版本已同步为 ${version}。请先运行 npm test 验证改号后的源码，再提交、推送并在 GitHub Actions 发布；此命令不执行测试或编译。`);
+  console.log(`发布版本已同步为 ${version}。请先运行 npm run typecheck 与 npm run release:check，再提交、推送并由 GitHub Actions 完成回归和发布；本机不编译或构建，此命令只同步版本。`);
 } else {
   for (const [file, actual] of Object.entries(versions)) {
     if (actual !== version) throw new Error(`${file} 的版本 ${actual} 与 package.json 的 ${version} 不一致。运行 npm run release:version -- ${version} 同步。`);
