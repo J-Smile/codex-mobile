@@ -299,10 +299,13 @@ impl Bridge {
     pub async fn usage(&self) -> Result<Arc<Usage>> {
         let mut service = self.usage.lock().await;
         if service.is_none() {
-            *service = Some(Usage::open(
-                self.paths.codex_home.clone(),
-                self.paths.data_home.clone(),
-            )?);
+            let home = self.paths.codex_home.clone();
+            let directory = self.paths.data_home.clone();
+            *service = Some(
+                tokio::task::spawn_blocking(move || Usage::open(home, directory))
+                    .await
+                    .map_err(|error| BridgeError::unavailable(error.to_string()))??,
+            );
         }
         Ok(service.as_ref().unwrap().clone())
     }
@@ -499,31 +502,36 @@ impl Bridge {
                 query.get("period").map(String::as_str).unwrap_or("all"),
                 query.get("timeZone").map(String::as_str).unwrap_or("UTC"),
                 chrono::Utc::now(),
-            )?;
+            )?
+            .on_day(query.get("date").map(String::as_str))?;
             let service = self.usage().await?;
-            let result = if route == "usage" && parts.get(2).is_some_and(|s| s == "threads") {
-                let limit = query
+            let list = route == "usage" && parts.get(2).is_some_and(|s| s == "threads");
+            let limit = if list {
+                query
                     .get("limit")
                     .map(|s| s.parse::<usize>())
                     .transpose()
                     .map_err(|_| BridgeError::invalid("每页条数无效。"))?
-                    .unwrap_or(30);
-                service.threads(
-                    &options,
-                    limit,
-                    query.get("search").map(String::as_str).unwrap_or(""),
-                    query.get("cursor").map(String::as_str),
-                )?
+                    .unwrap_or(30)
             } else {
-                service.overview(
-                    &options,
-                    if route == "threads" {
-                        parts.get(2).map(String::as_str)
-                    } else {
-                        None
-                    },
-                )?
+                30
             };
+            let search = query.get("search").cloned().unwrap_or_default();
+            let cursor = query.get("cursor").cloned();
+            let thread = if route == "threads" {
+                parts.get(2).cloned()
+            } else {
+                None
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                if list {
+                    service.threads(&options, limit, &search, cursor.as_deref())
+                } else {
+                    service.overview(&options, thread.as_deref())
+                }
+            })
+            .await
+            .map_err(|error| BridgeError::unavailable(error.to_string()))??;
             return Ok(json_response(200, result));
         }
         if route == "images" && parts.len() == 2 && method == Method::POST {

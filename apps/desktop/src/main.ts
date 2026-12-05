@@ -338,7 +338,7 @@ async function readUsage<T>(url: string, options: RequestOptions = {}): Promise<
     period: target.searchParams.get('period'), timeZone: target.searchParams.get('timeZone'),
     threads: target.pathname === '/api/usage/threads',
     threadId: target.pathname.startsWith('/api/threads/') ? decodeURIComponent(target.pathname.split('/')[3]!) : null,
-    search: target.searchParams.get('search'), cursor: target.searchParams.get('cursor'),
+    search: target.searchParams.get('search'), cursor: target.searchParams.get('cursor'), date: target.searchParams.get('date'),
   }).catch(failure => { throw new Error(errorMessage(failure)); });
   if (options.signal?.aborted) throw options.signal.reason;
   return result;

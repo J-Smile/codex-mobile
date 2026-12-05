@@ -6,6 +6,7 @@ import { chromium } from 'playwright-core';
 
 // 合成 HTTP/SSE 与 Tauri 边界，复用两端真实构建；不访问个人对话或用量。
 const output = path.resolve(process.argv[2] || '.local/ui-check/results');
+const usageOnly = process.argv.includes('--usage-only');
 fs.mkdirSync(output, { recursive: true });
 const thread = { id: 'stream-chat', title: '渐进正文验收', status: 'inProgress' };
 const historical = '这是已读历史，重新打开时应完整显示。';
@@ -80,6 +81,7 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
 try {
+  if (!usageOnly) {
   for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
     for (const reducedMotion of ['no-preference', 'reduce']) {
       const context = await browser.newContext({ viewport, reducedMotion, colorScheme: viewport.width === 390 ? 'dark' : 'light', serviceWorkers: 'block', hasTouch: true });
@@ -322,58 +324,128 @@ try {
     itemResponder = undefined;
     await context.close();
   }
-  for (const viewport of [{ width: 1120, height: 820 }, { width: 800, height: 600 }, { width: 390, height: 640 }]) {
-    const context = await browser.newContext({ viewport, reducedMotion: 'reduce', colorScheme: viewport.width === 800 ? 'dark' : 'light', serviceWorkers: 'block' });
-    await context.addInitScript(() => {
-      const metrics = { totalTokens: 123456, inputTokens: 100000, outputTokens: 23456, cachedInputTokens: 50000, cacheWriteInputTokens: null, reasoningOutputTokens: 12000 };
-      const fixture = window.usageFixture = { calls: [], fail: false };
-      window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
-        if (command === 'get_autostart' || command === 'plugin:window|is_maximized') return false;
-        if (command === 'open_workspace' || command === 'hide_workspace' || command === 'set_workspace_theme') return null;
-        if (command === 'status') return { version: '0.3.38', service: { running: true }, sync: { state: 'connected' }, relay: { state: 'online', name: '验收电脑', url: 'https://mobile.example', phones: [] }, update: { phase: 'idle' }, updateSettings: { mode: 'source' } };
-        if (command !== 'read_usage') throw Error('未知命令 ' + command);
-        fixture.calls.push(args);
-        if (fixture.fail) { fixture.fail = false; throw '合成读取失败，请重试。'; }
-        const coverage = { discoveredSources: 2, processedSources: 2, missingSources: 0, unreadableSources: 0, unassignedEvents: 0 };
-        if (args.threads) return { status: 'ready', coverage, items: [{ threadId: args.cursor ? 'second' : 'sample', title: args.search || '用量示例对话', metrics }], nextCursor: args.cursor ? null : 'page-2' };
-        return { status: 'ready', dataState: 'available', generatedAt: '2026-12-01T12:00:00Z', period: args.period, timeZone: args.timeZone,
-          scope: args.threadId ? { kind: 'thread', threadId: args.threadId, title: '用量示例对话' } : { kind: 'local' },
-          lifetime: metrics, today: metrics, selected: metrics, daily: [{ date: '2026-12-01', metrics }], models: [{ model: '示例模型', metrics }], coverage };
-      } };
-    });
-    const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
-    await page.goto(origin + '/desktop/');
-    await page.getByRole('button', { name: '本机用量', exact: true }).click();
-    await page.getByLabel('用量概览').waitFor();
-    await page.screenshot({ path: path.join(output, `desktop-usage-${viewport.width}.png`) });
-    assert.equal(await page.locator('#usage-page').evaluate(el => el.scrollWidth > el.clientWidth + 1), false);
-    await page.getByLabel('用量时间范围').selectOption('30d');
-    await page.getByRole('button', { name: '每日', exact: true }).click();
-    await page.getByLabel('每日用量').waitFor();
-    await page.getByRole('button', { name: '模型', exact: true }).click();
-    await page.getByLabel('模型用量').getByText('示例模型').waitFor();
-    await page.getByRole('button', { name: '对话', exact: true }).click();
-    await page.getByRole('button', { name: /用量示例对话/ }).click();
-    await page.getByLabel('用量概览').waitFor();
-    await page.getByRole('button', { name: '返回用量对话列表' }).click();
-    await page.getByRole('button', { name: '加载更多对话' }).click();
+  }
+  catalogEnabled = false;
+  turns = [];
+  for (const specimen of [
+    { surface: 'desktop', width: 1440, height: 900 },
+    { surface: 'desktop', width: 800, height: 600, dark: true, reduce: true },
+    { surface: 'desktop', width: 390, height: 640 },
+    { surface: 'mobile', width: 375, height: 812 },
+    { surface: 'mobile', width: 320, height: 568, reduce: true },
+    { surface: 'mobile', width: 390, height: 844, dark: true },
+    { surface: 'mobile', width: 844, height: 390, reduce: true },
+  ]) {
+    const { surface, width, height, dark, reduce } = specimen;
+    const desktop = surface === 'desktop';
+    const context = await browser.newContext({ viewport: { width, height }, reducedMotion: reduce ? 'reduce' : 'no-preference',
+      colorScheme: dark ? 'dark' : 'light', serviceWorkers: 'block', isMobile: !desktop, hasTouch: !desktop });
+    const page = await context.newPage();
+    page.on('pageerror', error => errors.push(error.message));
+    const fixture = { calls: [], fail: false, revision: 0, status: 'ready', empty: false };
+    const metrics = { totalTokens: 1234567, inputTokens: 1000000, outputTokens: 234567, cachedInputTokens: 50000, cacheWriteInputTokens: null, reasoningOutputTokens: 12000 };
+    function readUsage(args) {
+      fixture.calls.push(args);
+      if (fixture.fail) { fixture.fail = false; throw Error('合成读取失败，请重试。'); }
+      const active = fixture.empty ? { totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0 } : metrics;
+      const item = { threadId: args.cursor ? 'second' : 'sample', title: args.search || '用量示例对话', metrics: active };
+      const coverage = { discoveredSources: 2, processedSources: fixture.status === 'indexing' ? 1 : 2, missingSources: fixture.status === 'partial' ? 1 : 0, unreadableSources: 0, unassignedEvents: 0 };
+      const base = { status: fixture.status, generatedAt: `2026-12-05T00:00:0${fixture.revision}Z`, refreshing: false,
+        period: args.period, periodEnd: '2026-12-05', date: args.date || null, timeZone: args.timeZone, coverage };
+      if (args.threads) return { ...base, items: fixture.empty ? [] : [item], nextCursor: args.cursor || fixture.empty ? null : 'page-2' };
+      return { ...base, dataState: fixture.empty ? 'empty' : 'available',
+        scope: args.threadId ? { kind: 'thread', threadId: args.threadId, title: '用量示例对话' } : { kind: 'local' },
+        lifetime: active, today: active, selected: active,
+        daily: fixture.empty ? [] : [{ date: '2026-12-04', metrics: active }],
+        models: fixture.empty ? [] : [{ model: '示例模型', metrics: active }], topThreads: fixture.empty ? [] : [item] };
+    }
+    if (desktop) {
+      await page.exposeFunction('readFixtureUsage', readUsage);
+      await context.addInitScript(() => {
+        window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
+          if (command === 'get_autostart' || command === 'plugin:window|is_maximized') return false;
+          if (command === 'open_workspace' || command === 'hide_workspace' || command === 'set_workspace_theme') return null;
+          if (command === 'status') return { version: '0.4.4', service: { running: true }, sync: { state: 'connected' }, relay: { state: 'online', name: '验收电脑', url: 'https://mobile.example', phones: [] }, update: { phase: 'idle' }, updateSettings: { mode: 'source' } };
+          if (command !== 'read_usage') throw Error('未知命令 ' + command);
+          return window.readFixtureUsage(args);
+        } };
+      });
+    } else {
+      await page.route(/\/api\/(?:usage(?:\/threads)?|threads\/[^/]+\/usage)(?:\?|$)/, async route => {
+        const url = new URL(route.request().url());
+        const args = Object.fromEntries(url.searchParams);
+        args.threads = url.pathname === '/api/usage/threads';
+        if (url.pathname.startsWith('/api/threads/')) args.threadId = url.pathname.split('/')[3];
+        try { await route.fulfill({ json: readUsage(args) }); }
+        catch (error) { await route.fulfill({ status: 503, json: { message: error.message } }); }
+      });
+    }
+    await page.goto(origin + (desktop ? '/desktop/' : '/'));
+    await page.getByRole('button', { name: desktop ? '本机用量' : 'Codex Token 用量', exact: true }).click();
+    const pane = page.locator('.usage-pane');
+    await pane.locator('.usage-total-focus dd').getByText('1.23M', { exact: true }).waitFor();
+    await pane.getByLabel('模型用量').getByText('示例模型').waitFor();
+    await page.screenshot({ path: path.join(output, `${surface}-usage-${width}.png`) });
+    assert.equal(await pane.evaluate(el => el.scrollWidth > el.clientWidth + 1), false, '用量不能撑出容器');
+    assert.ok(await pane.locator('.usage-scroll').evaluate(el => el.getBoundingClientRect().bottom <= innerHeight + 1), '滚动容器不能超出窗口底部');
+    if (dark) assert.equal(await pane.evaluate(el => getComputedStyle(el).getPropertyValue('--usage-input').trim()), '#b0d3c8');
+    assert.equal(await pane.locator('.usage-scroll').evaluate(el => el.scrollWidth > el.clientWidth + 1), false, '只允许图表局部横向滚动');
+    const touch = await pane.locator('button, select, summary').evaluateAll(elements => elements
+      .filter(el => el.getClientRects().length)
+      .map(el => ({ text: el.textContent, width: el.getBoundingClientRect().width, height: el.getBoundingClientRect().height })));
+    assert.ok(touch.every(box => box.width >= 43.5 && box.height >= 43.5), JSON.stringify(touch));
+    await pane.getByText('查看精确数值', { exact: true }).click();
+    await pane.locator('.usage-exact dd').getByText('1,234,567', { exact: true }).first().waitFor();
+    await pane.locator('.usage-exact').getByText('未记录', { exact: true }).waitFor();
+    await pane.getByText('查看精确数值', { exact: true }).click();
+    await pane.getByLabel('用量时间范围').selectOption('30d');
+    await pane.getByRole('button', { name: /2026-12-04，/ }).click();
+    await pane.getByText('12/4 已选中', { exact: true }).waitFor();
+    await pane.getByRole('button', { name: '对话明细', exact: true }).click();
+    await pane.getByRole('button', { name: /用量示例对话/ }).click();
+    await pane.locator('.usage-total-focus').waitFor();
+    await pane.getByRole('button', { name: '返回用量对话列表', exact: true }).click();
+    await pane.getByRole('button', { name: '加载更多对话', exact: true }).click();
     await page.waitForFunction(() => document.querySelectorAll('.usage-thread-list li').length === 2);
-    await page.getByLabel('搜索用量对话').fill('匹配标题');
-    await page.getByRole('button', { name: /匹配标题/ }).waitFor();
-    await page.getByRole('button', { name: '设置', exact: true }).click();
-    await page.getByRole('button', { name: '本机用量', exact: true }).click();
-    assert.equal(await page.getByLabel('搜索用量对话').inputValue(), '匹配标题');
-    assert.equal(await page.getByLabel('用量时间范围').inputValue(), '30d');
-    await page.evaluate(() => { window.usageFixture.fail = true; });
-    await page.getByRole('button', { name: '刷新用量' }).click();
-    await page.getByRole('alert').getByText('合成读取失败，请重试。').waitFor();
-    await page.getByRole('button', { name: '重试', exact: true }).click();
-    await page.getByRole('alert').waitFor({ state: 'hidden' });
-    const calls = await page.evaluate(() => window.usageFixture.calls);
-    assert.ok(calls.some(call => call.threadId === 'sample'));
-    assert.ok(calls.some(call => call.cursor === 'page-2'));
-    assert.ok(calls.some(call => call.period === '30d' && call.search === '匹配标题'));
-    results.push({ feature: 'desktop-usage', viewport, passed: true });
+    const beforeReopen = fixture.calls.length;
+    if (desktop) {
+      await page.getByRole('button', { name: '设置', exact: true }).click();
+      fixture.revision++;
+      await page.getByRole('button', { name: '本机用量', exact: true }).click();
+    } else {
+      await pane.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
+      fixture.revision++;
+      await page.getByRole('button', { name: 'Codex Token 用量', exact: true }).click();
+    }
+    await pane.getByText('用量有更新，当前列表已保留。', { exact: true }).waitFor();
+    assert.equal(await pane.locator('.usage-thread-list li').count(), 2);
+    assert.ok(fixture.calls.slice(beforeReopen).every(args => args.threads && !args.cursor), '重开不串行重放已看页');
+    await pane.getByRole('button', { name: '刷新列表', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('.usage-thread-list li').length === 1);
+    await pane.getByLabel('搜索用量对话').fill('匹配标题');
+    await pane.getByRole('button', { name: /匹配标题/ }).waitFor();
+    assert.equal(await pane.getByLabel('用量时间范围').inputValue(), '30d');
+    fixture.fail = true;
+    await pane.getByRole('button', { name: '刷新用量', exact: true }).click();
+    await pane.getByRole('alert').getByText(/合成读取失败/).waitFor();
+    await pane.getByRole('button', { name: /匹配标题/ }).waitFor();
+    await pane.getByRole('button', { name: '重试', exact: true }).click();
+    await pane.getByRole('alert').waitFor({ state: 'hidden' });
+    fixture.status = 'indexing';
+    await pane.getByRole('button', { name: '概览', exact: true }).click();
+    await pane.getByText('正在整理用量记录', { exact: true }).waitFor();
+    fixture.status = 'ready';
+    await pane.locator('.usage-total-focus').waitFor({ timeout: 3000 });
+    fixture.status = 'partial';
+    await pane.getByRole('button', { name: '刷新用量', exact: true }).click();
+    await pane.getByText('部分历史记录不可用，以下显示已核验用量。详情见数据覆盖。', { exact: true }).waitFor();
+    fixture.status = 'ready'; fixture.empty = true;
+    await pane.getByRole('button', { name: '刷新用量', exact: true }).click();
+    await pane.getByText('这段时间暂无用量记录。', { exact: true }).waitFor();
+    assert.ok(fixture.calls.some(args => args.threadId === 'sample' && args.date === '2026-12-04'));
+    assert.ok(fixture.calls.some(args => args.cursor === 'page-2'));
+    assert.ok(fixture.calls.some(args => args.period === '30d' && args.search === '匹配标题'));
+    results.push({ feature: 'usage-a', specimen, passed: true });
     await context.close();
   }
 } finally {

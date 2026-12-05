@@ -193,7 +193,7 @@ details[open] > summary::before { transform: rotate(45deg); }
   --safe-top-visible: 0px;
   --safe-bottom-visible: 0px;
   height: calc(100dvh - 42px);
-  max-width: 900px;
+  max-width: 1168px;
   margin-inline: auto;
 }
 .desktop-usage .usage-pane { height: 100%; }
@@ -204,5 +204,5 @@ details[open] > summary::before { transform: rotate(45deg); }
 .desktop-usage .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .desktop-usage summary::before { display: none; }
 @media (max-width: 520px) {
-  .desktop-usage { --toolbar-padding: 16px; }
+  .desktop-usage { --toolbar-padding: 16px; height: calc(100dvh - 102px); }
 }
