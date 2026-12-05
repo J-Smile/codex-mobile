@@ -1543,10 +1543,26 @@ impl Bridge {
                     }
                 }
                 let view=live.borrow_and_update().clone();
+                // 队列单独发布且不推进正文版本；沿用正文基线，避免再次复制、摘要和扫描整段历史。
+                let queue_only = !enrich_required && !needs_baseline && previous["firstTurnPending"] != true
+                    && previous["connection"] == "live" && view.revision == previous_revision
+                    && view.error.is_none() && view.error == previous_error
+                    && this.session.capabilities() == previous["capabilities"];
                 if needs_baseline { changed_files = this.history.changed_files(&thread).ok(); }
                 if view.queue!=previous_queue{if sender.send(Ok(event("queue",&json!(view.queue)))).await.is_err(){break;}previous_queue=view.queue.clone();}
                 if view.queue_error!=previous_queue_error{if sender.send(Ok(event("queue-error",&json!({"message":view.queue_error})))).await.is_err(){break;}previous_queue_error=view.queue_error.clone();}
                 if view.error!=previous_error{if let Some(error)=&view.error{if sender.send(Ok(event("desktop-error",&json!({"message":error})))).await.is_err(){break;}}previous_error=view.error.clone();}
+                if queue_only {
+                    if resumable {
+                        let mut metadata = crate::state::select(&previous, &["thread", "connection", "interactions", "syncError", "capabilities", "firstTurnPending", "itemWindow"]);
+                        metadata["queue"] = json!(view.queue);
+                        metadata["queueError"] = json!(view.queue_error);
+                        checkpoint_context = self::checkpoint_context(&metadata);
+                        let ready = json!({"connection":"live","syncError":null,"checkpoint":format!("{epoch}:{}:{checkpoint_context}", view.revision)});
+                        if sender.send(Ok(event("ready", &ready))).await.is_err() { break; }
+                    }
+                    continue;
+                }
                 if view.error.is_some(){
                     let mut snapshot=this.enrich(&thread,view.snapshot.as_deref().cloned().unwrap_or_else(||history.clone()),&view).await;
                     snapshot["connection"]=json!("history");snapshot["capabilities"]["send"]=json!(false);
