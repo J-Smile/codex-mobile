@@ -154,14 +154,15 @@ async function verifyLegacyMigration() {
     evidence.blockedRequests = blockedRequests.filter(request => request.version === 'current-migration');
     await record(newer, 'new-page-offline-first-lazy');
     await newer.screenshot({ path: path.join(output, 'service-worker-legacy-new-page.png') });
-    assert.equal(lazy.error, undefined, 'v0.3.28活动Worker下，新页面首次离线读取已预缓存的新延迟模块应成功');
-    assert.equal(lazy.version, 'current-migration');
+    assert.equal(typeof lazy.error, 'string', '不再为旧 Worker 补写新资源；旧 Worker 下未缓存的新模块不能离线读取');
+    assert.equal(lazy.version, undefined);
+    assert.ok(!beforeOffline.caches[legacyCache].includes('/assets/lazy-current-migration.js'));
     networkUnavailable = false;
     await legacyContext.setOffline(false);
     await newer.evaluate(() => fetch('/api/threads').then(response => response.json()));
     assert.equal(await newer.evaluate(async () => !!await caches.match('/api/threads')), false);
     assert.equal(await newer.evaluate(() => localStorage.getItem('codex-mobile-pending-v2')), initial.pending);
-    report.passed.push('v0.3.28首次迁移的新页面离线延迟加载、API不缓存和身份隔离通过');
+    report.passed.push('安装不再向旧 Worker 补写新资源，API不缓存和身份隔离保持');
     await page.close();
     await newer.close();
     const deadline = Date.now() + 10000;

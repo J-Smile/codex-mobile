@@ -3,7 +3,7 @@ import { useId } from 'vue';
 import { ArrowRight, Check, Close, Monitor } from '@element-plus/icons-vue';
 import { formatRelayLatency } from './useRelayLatency';
 
-defineProps<{ name: string; status: string; online: boolean; paired: boolean; latency?: number | null; current?: boolean; disabled?: boolean; confirmRemoval?: boolean; removing?: boolean }>();
+defineProps<{ name: string; status: string; online: boolean; paired: boolean; latency?: number | null; current?: boolean; disabled?: boolean; confirmRemoval?: boolean; removing?: boolean; desktopWorkspace?: boolean }>();
 defineEmits<{ select: []; toggleRemoval: [event: MouseEvent]; cancelRemoval: []; forget: []; removeAccount: [] }>();
 const statusId = useId();
 const removalId = useId();
@@ -31,9 +31,9 @@ const removalId = useId();
         @click="$emit('toggleRemoval', $event)"><Close /></button>
     </div>
     <div v-if="confirmRemoval" :id="removalId" class="relay-remove">
-      <p class="muted">从云账号移除「{{ name }}」后，所有手机都将断开这台电脑，重新扫码才能添加。电脑上的聊天和文件保留。</p>
+      <p class="muted">从云账号移除「{{ name }}」后，所有客户端都将断开这台电脑。再次访问时需要重新配对。电脑上的聊天和文件保留。</p>
       <button type="button" class="text-button relay-confirm-removal" :disabled="disabled" @click="$emit('removeAccount')">{{ removing ? '正在移除…' : '从云账号移除' }}</button>
-      <button v-if="paired" type="button" class="text-button" :disabled="disabled" @click="$emit('forget')">仅移除此手机配对</button>
+      <button v-if="paired" type="button" class="text-button" :disabled="disabled" @click="$emit('forget')">{{ desktopWorkspace ? '仅移除此客户端配对' : '仅移除此手机配对' }}</button>
       <button type="button" class="text-button" :disabled="disabled" @click="$emit('cancelRemoval')">取消</button>
     </div>
   </div>

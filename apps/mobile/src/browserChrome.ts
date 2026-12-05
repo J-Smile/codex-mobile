@@ -28,13 +28,20 @@ export function useBrowserTheme(surface: () => Surface) {
   function refreshSystemTheme() {
     if (!document.hidden) systemDark.value = media.matches;
   }
+  function refreshStoredTheme(event: StorageEvent) {
+    if (event.key !== key) return;
+    preference.value = event.newValue === 'light' || event.newValue === 'dark' ? event.newValue : null;
+    refreshSystemTheme();
+  }
   media.addEventListener('change', refreshSystemTheme);
   document.addEventListener('visibilitychange', refreshSystemTheme);
   window.addEventListener('pageshow', refreshSystemTheme);
+  window.addEventListener('storage', refreshStoredTheme);
   onScopeDispose(() => {
     media.removeEventListener('change', refreshSystemTheme);
     document.removeEventListener('visibilitychange', refreshSystemTheme);
     window.removeEventListener('pageshow', refreshSystemTheme);
+    window.removeEventListener('storage', refreshStoredTheme);
   });
   watch([theme, surface], ([value, current]) => syncBrowserChrome(value, current), { immediate: true });
   return theme;

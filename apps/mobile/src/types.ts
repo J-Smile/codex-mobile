@@ -15,6 +15,7 @@ export interface DesktopThread {
   permissionProfile?: string | null;
   pinnedIndex?: number;
   archived?: boolean;
+  isUnread?: boolean;
   projectId?: string | null;
   updatedAt?: number;
   goal?: import('./features/goals/goals').ThreadGoal | null;
@@ -39,8 +40,10 @@ export interface Turn {
   status: string;
   startedAt?: number;
   completedAt?: number | null;
+  durationMs?: number | null;
   error?: unknown;
   items: ThreadItem[];
+  itemsPartial?: boolean;
 }
 
 export interface HistoryPage {
@@ -50,6 +53,7 @@ export interface HistoryPage {
 }
 
 export type StreamSnapshot = Omit<HistoryPage, 'nextCursor'> & {
+  checkpoint?: string;
   firstTurnPending?: boolean;
   syncMode?: 'desktop-poll';
   syncError?: string | null;
@@ -65,6 +69,7 @@ export type StreamSnapshot = Omit<HistoryPage, 'nextCursor'> & {
 type StreamTextAppend = { turnId: string; itemId: string; offset: number; text: string };
 
 export type StreamUpdate = {
+  checkpoint?: string;
   connection: StreamSnapshot['connection'];
 } & ({
   thread: DesktopThread;
@@ -75,7 +80,7 @@ export type StreamUpdate = {
   interactions?: PendingInteraction[];
 } | {
   turns?: never;
-  updates?: never;
+  updates?: { turnId: string; item: ThreadItem }[];
   textAppends: StreamTextAppend[];
 });
 import type { PendingInteraction } from './features/conversation/interactions';
@@ -87,5 +92,6 @@ export type QueuedMessage = {
   createdAt?: number;
   pausedReason?: string;
   attachmentCount?: number;
+  images?: string[];
 };
 export type QueueSnapshot = { revision: string; messages: QueuedMessage[] };

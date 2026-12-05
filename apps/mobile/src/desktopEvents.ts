@@ -1,29 +1,81 @@
 import { desktopFetch, relayMode } from './transport.ts';
 import { readSse } from './sse.ts';
 
-export function desktopEvents(url: string) {
-  if (!relayMode()) return new EventSource(url);
+// 同一订阅只暂存一份更新，完整组装后才交给业务层；重连丢弃半份基线。
+export function eventParts() {
+  let parts: string[] = [];
+  let name = '';
+  return {
+    reset() { parts = []; name = ''; },
+    receive(type: string, data: string): { type: string; data: string } | undefined {
+      if (type !== 'event-part') {
+        if (parts.length) throw new Error('消息分块不完整。');
+        return { type, data };
+      }
+      const part = JSON.parse(data) as { event: string; index: number; last: boolean; data: string };
+      if (part.index !== parts.length || typeof part.data !== 'string' || typeof part.last !== 'boolean'
+        || typeof part.event !== 'string' || part.event === 'event-part' || (parts.length && name !== part.event)) {
+        throw new Error('消息分块顺序无效。');
+      }
+      name = part.event;
+      parts.push(part.data);
+      if (!part.last) return;
+      const result = { type: name, data: parts.join('') };
+      JSON.parse(result.data);
+      this.reset();
+      return result;
+    },
+  };
+}
+
+export function desktopEvents(url: string | (() => string)) {
+  if (!relayMode() && typeof url === 'string') {
+    const source = new EventSource(url);
+    const parts = eventParts();
+    source.addEventListener('error', () => parts.reset());
+    source.addEventListener('event-part', event => {
+      try {
+        const value = parts.receive('event-part', (event as MessageEvent).data);
+        if (value) source.dispatchEvent(new MessageEvent(value.type, { data: value.data }));
+      } catch {
+        source.close();
+        source.dispatchEvent(new Event('error'));
+      }
+    });
+    return source;
+  }
   const target = new EventTarget();
   const controller = new AbortController();
   let retry: ReturnType<typeof setTimeout>;
   let delay = 800;
+  let lastEventId = '';
   const current = {
     addEventListener: target.addEventListener.bind(target),
     onerror: null as (() => void) | null,
     close() { clearTimeout(retry); controller.abort(); },
   };
   async function consume() {
+    const parts = eventParts();
     const request = new AbortController();
     const abort = () => request.abort();
     controller.signal.addEventListener('abort', abort, { once: true });
-    const timeout = setTimeout(abort, 35_000);
+    let timeout = setTimeout(abort, 35_000);
     try {
-      const response = await desktopFetch(url, { signal: request.signal });
+      const response = await desktopFetch(typeof url === 'function' ? url() : url, {
+        signal: request.signal,
+        ...(lastEventId ? { headers: { 'last-event-id': lastEventId } } : {}),
+      });
       clearTimeout(timeout);
-      for await (const { type, data } of readSse(response)) {
+      timeout = setTimeout(abort, 45_000);
+      for await (const { type, data, id } of readSse(response)) {
         if (controller.signal.aborted) return;
-        delay = 800;
-        target.dispatchEvent(new MessageEvent(type, { data }));
+        clearTimeout(timeout);
+        timeout = setTimeout(abort, 45_000);
+        if (type !== 'heartbeat' && type !== 'scope-error' && type !== 'desktop-error') delay = 800;
+        const complete = parts.receive(type, data);
+        if (!complete) continue;
+        target.dispatchEvent(new MessageEvent(complete.type, { data: complete.data }));
+        if (id !== undefined) lastEventId = id;
         if (controller.signal.aborted) return;
       }
     } catch {

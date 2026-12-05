@@ -17,7 +17,7 @@ RUN npm run build:web
 FROM scratch AS frontend-export
 COPY --from=frontend /source/dist/ /dist/
 
-# 仅回归测试使用固定 Chromium，产品镜像不包含浏览器或测试依赖。
+# 仅回归测试使用固定 Chromium 和 WebKit，产品镜像不包含浏览器或测试依赖。
 FROM mcr.microsoft.com/playwright:v1.65.1-noble AS browser-check
 WORKDIR /source
 COPY --from=node-dependencies /usr/local/ /usr/local/
@@ -59,10 +59,12 @@ ENV CARGO_TARGET_DIR=/build/target \
 FROM check-source AS check
 # 只让测试命令重新执行，保留依赖和编译缓存挂载。
 ARG CHECK_RUN
+# 源码层时间戳可能早于共享Cargo缓存，重编译项目包，继续复用依赖。
 RUN --mount=type=cache,id=codex-mobile-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=codex-mobile-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=codex-mobile-cargo-target,target=/build/target,sharing=locked \
-    npm run release:check \
+    touch crates/bridge/src/lib.rs crates/relay/src/lib.rs \
+    && npm run release:check \
     && cargo fmt --all -- --check \
     && npm run test:native \
     && npm run test:relay \

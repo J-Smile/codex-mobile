@@ -82,6 +82,7 @@ impl Fixture {
         std::fs::write(paths.codex_home.join(".codex-global-state.json"), json!({"unrelated":"preserved","queued-follow-ups":{"chat":[],"other":[{"id":"untouched"}]}}).to_string()).unwrap();
         let state = Connection::open(paths.codex_home.join("state_5.sqlite")).unwrap();
         state.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, cwd TEXT, model TEXT, reasoning_effort TEXT, rollout_path TEXT, history_mode TEXT, project_id TEXT, recency_at_ms INTEGER, updated_at_ms INTEGER, archived INTEGER, source TEXT, thread_source TEXT, tokens_used INTEGER, attached_thread_parent_id TEXT);").unwrap();
+        state.execute_batch("CREATE TABLE thread_read_receipts (thread_id TEXT PRIMARY KEY, first_unread_turn TEXT, revision TEXT NOT NULL, last_published_turn TEXT);").unwrap();
         state.execute_batch("CREATE TABLE projects (id TEXT PRIMARY KEY,name TEXT,metadata TEXT,position INTEGER,created_at_ms INTEGER,updated_at_ms INTEGER); CREATE TABLE project_roots (project_id TEXT,position INTEGER,path TEXT); INSERT INTO projects VALUES ('project','样例项目','{}',0,100,100); INSERT INTO project_roots VALUES ('project',0,'/fixture/project');").unwrap();
         for id in ["chat", "other"] {
             state.execute("INSERT INTO threads VALUES (?,NULL,?,?,'desktop-default','high',NULL,'paginated',NULL,100,100,0,'vscode','user',0,NULL)",params![id,format!("样例 {id}"),root.to_string_lossy()]).unwrap();
@@ -137,8 +138,10 @@ pub struct MockDesktop {
     pub pending_turn_threads: Mutex<HashSet<String>>,
     pub reject_queue_delete: AtomicBool,
     pub reject_queue_list: AtomicBool,
+    pub reject_thread_list: AtomicBool,
     pub reject_init: AtomicBool,
     pub native_images: AtomicBool,
+    pub catalog_events: AtomicBool,
     pub user_agent: Mutex<String>,
     pub missing_desktop_tools: AtomicBool,
     pub wrong_home: AtomicBool,
@@ -149,6 +152,7 @@ pub struct MockDesktop {
     pub broadcasts: broadcast::Sender<Value>,
     pub pending_requests: Mutex<HashMap<String, Value>>,
     pub unsubscribe_gate: Mutex<Option<Arc<Semaphore>>>,
+    pub queue_read_gate: Mutex<Option<Arc<Semaphore>>>,
     codex_home: PathBuf,
     other_home: PathBuf,
     next_turn: AtomicU64,
@@ -199,8 +203,10 @@ impl MockDesktop {
             pending_turn_threads: Mutex::new(HashSet::new()),
             reject_queue_delete: AtomicBool::new(false),
             reject_queue_list: AtomicBool::new(false),
+            reject_thread_list: AtomicBool::new(false),
             reject_init: AtomicBool::new(false),
             native_images: AtomicBool::new(false),
+            catalog_events: AtomicBool::new(false),
             user_agent: Mutex::new("Codex Desktop/0.171.0-alpha.13 (fixture)".into()),
             missing_desktop_tools: AtomicBool::new(false),
             wrong_home: AtomicBool::new(false),
@@ -211,6 +217,7 @@ impl MockDesktop {
             broadcasts,
             pending_requests: Mutex::new(HashMap::new()),
             unsubscribe_gate: Mutex::new(None),
+            queue_read_gate: Mutex::new(None),
             codex_home: fixture.paths.codex_home.clone(),
             other_home,
             next_turn: AtomicU64::new(1),
@@ -358,7 +365,7 @@ impl MockDesktop {
                 true
             );
             return Ok(Some(
-                json!({"userAgent":*self.user_agent.lock().await,"codexHome":if self.wrong_home.load(Ordering::Acquire){&self.other_home}else{&self.codex_home},"codexMobileNativeImages":self.native_images.load(Ordering::Acquire)}),
+                json!({"userAgent":*self.user_agent.lock().await,"codexHome":if self.wrong_home.load(Ordering::Acquire){&self.other_home}else{&self.codex_home},"codexMobileNativeImages":self.native_images.load(Ordering::Acquire),"codexMobileCatalogEvents":self.catalog_events.load(Ordering::Acquire)}),
             ));
         }
         let id = params["threadId"].as_str().unwrap_or("chat");
@@ -416,12 +423,18 @@ impl MockDesktop {
                 json!({"thread":self.threads.lock().await.get(id).ok_or_else(||"thread not found".to_owned())?["thread"]})
             }
             "thread/list" => {
+                if self.reject_thread_list.load(Ordering::Acquire) {
+                    return Err("fixture thread list rejected".into());
+                }
                 let threads = self.threads.lock().await;
                 let data: Vec<_> = threads
                     .values()
                     .filter(|state| {
                         state["thread"]["attachedToThreadId"] == params["attachedToThreadId"]
                             && (state["thread"]["archived"] == true) == (params["archived"] == true)
+                            && params["includedThreadIds"]
+                                .as_array()
+                                .is_none_or(|ids| ids.contains(&state["thread"]["id"]))
                     })
                     .map(|state| state["thread"].clone())
                     .collect();
@@ -834,6 +847,23 @@ async fn serve(
                 json!({"jsonrpc":"2.0","id":value["id"],"error":{"code":-32000,"message":message}})
             }
         };
+        if value["method"] == "thread/queue/list" {
+            let gate = mock.queue_read_gate.lock().await.clone();
+            if let Some(gate) = gate {
+                // 队列回执延迟时，官方仍可推送正文、任务完成和队列变化通知。
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        permit = gate.acquire() => { permit.unwrap().forget(); break; }
+                        event = events.recv() => {
+                            let Ok(event) = event else { return; };
+                            if event.is_null() { let _ = socket.close(None).await; return; }
+                            if socket.send(Message::Text(event.to_string().into())).await.is_err() { return; }
+                        }
+                    }
+                }
+            }
+        }
         if value["method"] == "thread/resume" && response.get("error").is_none() {
             let requests = mock
                 .pending_requests
@@ -946,6 +976,7 @@ pub fn app_tools_catalog() -> Value {
         ("create_thread", vec!["prompt", "target"]), ("list_projects", vec![]), ("list_threads", vec![]),
         ("navigate_to_codex_page", vec!["threadId"]),
         ("set_thread_title", vec!["title"]), ("set_thread_pinned", vec!["threadId","pinned"]),
+        ("set_thread_read_state", vec!["threadId","read"]),
         ("set_thread_archived", vec!["archived"]), ("delete_thread", vec!["threadId"])]
         .map(|(name, required)| {
             let mut properties = required.iter().map(|key| ((*key).into(), json!({"type":"string"}))).collect::<serde_json::Map<_,_>>();
@@ -953,11 +984,11 @@ pub fn app_tools_catalog() -> Value {
                 properties.insert("model".into(), json!({"type":"string"}));
                 properties.insert("thinking".into(), json!({"type":"string","enum":["low","high"]}));
             }
-            if matches!(name, "set_thread_title" | "set_thread_pinned" | "set_thread_archived" | "delete_thread") {
+            if matches!(name, "set_thread_title" | "set_thread_pinned" | "set_thread_read_state" | "set_thread_archived" | "delete_thread") {
                 properties.insert("threadId".into(), json!({"type":"string"}));
                 properties.insert("source".into(), json!({"type":"string","enum":["codex","chatgpt"]}));
                 properties.insert("hostId".into(), json!({"type":"string"}));
-                for field in ["pinned", "archived"] {
+                for field in ["pinned", "archived", "read"] {
                     if required.contains(&field) { properties.insert(field.into(), json!({"type":"boolean"})); }
                 }
             }

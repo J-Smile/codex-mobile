@@ -24,7 +24,10 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[derive(Clone, Default, Debug)]
 pub struct LiveView {
-    pub snapshot: Option<Value>,
+    pub epoch: String,
+    pub snapshot: Option<Arc<Value>>,
+    pub text_update: Option<Arc<Value>>,
+    pub revision: u64,
     pub queue: Option<Value>,
     pub queue_error: Option<String>,
     pub error: Option<String>,
@@ -83,6 +86,9 @@ pub struct Desktop {
     native_threads: RwLock<HashMap<String, Value>>,
     native_reads: NativeReads,
     catalog_instance: Mutex<Option<String>>,
+    catalog: std::sync::Mutex<
+        HashMap<crate::catalog::CatalogWindow, Arc<crate::catalog::CatalogFollow>>,
+    >,
     follows: std::sync::Mutex<HashMap<String, Arc<Follow>>>,
     queue_locks: Mutex<HashMap<String, Arc<Mutex<QueueState>>>>,
     cancel: CancellationToken,
@@ -112,6 +118,7 @@ impl Desktop {
             native_threads: RwLock::new(HashMap::new()),
             native_reads: std::sync::Mutex::new(HashMap::new()),
             catalog_instance: Mutex::new(None),
+            catalog: std::sync::Mutex::new(HashMap::new()),
             follows: std::sync::Mutex::new(HashMap::new()),
             queue_locks: Mutex::new(HashMap::new()),
             cancel: CancellationToken::new(),
@@ -138,6 +145,39 @@ impl Desktop {
             Some(error) => json!({"state":"error","message":error}),
         }
     }
+    pub(crate) fn subscribe_catalog(
+        self: &Arc<Self>,
+        window: crate::catalog::CatalogWindow,
+    ) -> Result<watch::Receiver<crate::catalog::CatalogView>> {
+        let mut current = self.catalog.lock().unwrap();
+        if let Some(follow) = current
+            .get(&window)
+            .filter(|follow| !follow.finished.load(Ordering::Acquire))
+        {
+            return Ok(follow.updates.subscribe());
+        }
+        let watcher = crate::native_events::CatalogWatch::open(&self.paths.codex_home)
+            .ok_or_else(|| BridgeError::unavailable("目录变化监听不可用，请刷新目录。"))?;
+        let (follow, receiver) = crate::catalog::CatalogFollow::new(window.clone());
+        current.insert(window, follow.clone());
+        self.tasks
+            .spawn(follow.run(self.clone(), watcher, self.cancel.clone()));
+        Ok(receiver)
+    }
+    pub(crate) fn release_catalog(&self, follow: &crate::catalog::CatalogFollow) -> bool {
+        let mut current = self.catalog.lock().unwrap();
+        if follow.updates.receiver_count() != 0 {
+            return false;
+        }
+        follow.finished.store(true, Ordering::Release);
+        if current
+            .get(&follow.window)
+            .is_some_and(|current| std::ptr::eq(current.as_ref(), follow))
+        {
+            current.remove(&follow.window);
+        }
+        true
+    }
     pub async fn probe(&self) -> Result<()> {
         if !crate::native::eligible(&self.paths) {
             return Err(
@@ -158,6 +198,53 @@ impl Desktop {
             .err()
             .map(|error: &BridgeError| error.message.clone());
         result
+    }
+    pub(crate) async fn apply_catalog_status(&self, page: &mut Value) -> Result<()> {
+        if self.session.capabilities()["readLive"] != true {
+            return Ok(());
+        }
+        let rows = page["threads"].as_array().unwrap();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let connection = self.session.connect().await?;
+        if connection.is_native() {
+            return Ok(());
+        }
+        let ids: Vec<_> = rows.iter().map(|row| row["id"].clone()).collect();
+        let mut statuses = HashMap::new();
+        // 目录身份与分页沿用历史来源；当前运行状态一次批量读取，不依赖是否打开聊天。
+        for batch in ids.chunks(100) {
+            let response = connection
+                .rpc(
+                    "thread/list",
+                    json!({"includedThreadIds":batch,"limit":100,"useStateDbOnly":true,
+                        "sourceKinds":["cli","vscode"],"archived":false}),
+                )
+                .await?;
+            let entries = response["data"]
+                .as_array()
+                .ok_or_else(|| BridgeError::unavailable("官方聊天状态格式无法识别。"))?;
+            for entry in entries {
+                let Some(id) = entry["id"].as_str() else {
+                    return Err(BridgeError::unavailable("官方聊天状态缺少编号。"));
+                };
+                if !batch.iter().any(|value| value == id) {
+                    continue;
+                }
+                let status = &entry["status"];
+                if !status.is_string() && !status["type"].is_string() {
+                    return Err(BridgeError::unavailable("官方聊天状态格式无法识别。"));
+                }
+                statuses.insert(id.to_owned(), status.clone());
+            }
+        }
+        for row in page["threads"].as_array_mut().unwrap() {
+            if let Some(status) = row["id"].as_str().and_then(|id| statuses.remove(id)) {
+                row["status"] = status;
+            }
+        }
+        Ok(())
     }
     pub async fn tools_call(
         &self,
@@ -393,6 +480,7 @@ impl Desktop {
         let (capability, tool, field) = match action {
             "rename" => ("threadRename", "set_thread_title", "title"),
             "pin" => ("threadPin", "set_thread_pinned", "pinned"),
+            "read" => ("threadReadState", "set_thread_read_state", "read"),
             "archive" => ("threadArchive", "set_thread_archived", "archived"),
             "delete" => ("threadDelete", "delete_thread", "confirm"),
             _ => return Err(BridgeError::invalid("聊天操作无效。").before_send()),
@@ -411,7 +499,7 @@ impl Desktop {
                     })?;
                 args[field] = json!(title);
             }
-            "pin" | "archive" if value.is_boolean() => args[field] = value.clone(),
+            "pin" | "archive" | "read" if value.is_boolean() => args[field] = value.clone(),
             "delete" if value == "delete-thread" => {}
             _ => return Err(BridgeError::invalid("请明确确认本次聊天操作。").before_send()),
         }
@@ -645,7 +733,10 @@ impl Desktop {
         if let Some(follow) = follows.get(id) {
             return follow.clone();
         }
-        let (updates, _) = watch::channel(LiveView::default());
+        let (updates, _) = watch::channel(LiveView {
+            epoch: uuid::Uuid::new_v4().to_string(),
+            ..LiveView::default()
+        });
         let follow = Arc::new(Follow {
             finished: AtomicBool::new(false),
             updates,
@@ -730,9 +821,17 @@ impl Desktop {
         .map_err(|_| BridgeError::unavailable("等待聊天同步超时，请检查桌面连接。").before_send())?
     }
     async fn publish(follow: &Follow) {
-        let snapshot = follow.state.read().await.snapshot();
+        let mut state = follow.state.write().await;
         follow.updates.send_modify(|view| {
-            view.snapshot = Some(snapshot);
+            view.text_update = view
+                .snapshot
+                .as_mut()
+                .filter(|_| state.has_text_update())
+                .map(|snapshot| Arc::new(state.text_update(Arc::make_mut(snapshot))));
+            if view.text_update.is_none() {
+                view.snapshot = Some(Arc::new(state.published_snapshot()));
+            }
+            view.revision += 1;
             view.error = None;
         });
     }
@@ -781,22 +880,32 @@ impl Desktop {
                     }
                 }
                 *follow.connection.write().await = Some(connection.clone());
-                follow.updates.send_modify(|view| {
+                follow.updates.send_if_modified(|view| {
+                    if view.owner.as_deref() == Some(&connection.id) && view.error.is_none() {
+                        return false;
+                    }
                     if view.owner.as_deref() != Some(&connection.id) {
                         view.queue = None;
                         view.queue_error = None;
                     }
                     view.owner = Some(connection.id.clone());
                     view.error = None;
+                    true
                 });
                 Self::publish(&follow).await;
-                let _ = Self::refresh_queue(&connection, &id, &follow).await;
-                let mut flush = tokio::time::interval(Duration::from_millis(40));
+                // 队列读取与正文通知并行，慢回执不能挡住任务完成或流式正文。
+                let mut queue_read = Some(Self::refresh_queue(&connection, &id, &follow).boxed());
+                let mut flush = tokio::time::interval(Duration::from_millis(16));
                 let mut idle = tokio::time::interval(Duration::from_secs(1));
                 idle.tick().await;
                 let mut dirty = false;
                 let mut queue_dirty = false;
+                let mut streaming_item = None;
                 loop {
+                    if queue_dirty && queue_read.is_none() {
+                        queue_dirty = false;
+                        queue_read = Some(Self::refresh_queue(&connection, &id, &follow).boxed());
+                    }
                     tokio::select! {
                         _=idle.tick()=>{
                             // 先撤销可用连接，再等待退订；重入者等待下一次同步，不能复用退出中的连接。
@@ -810,25 +919,43 @@ impl Desktop {
                             }
                         },
                         _=self.cancel.cancelled()=>return Ok::<(),BridgeError>(()),
-                        _=flush.tick(),if dirty||queue_dirty=>{
+                        _=flush.tick(),if dirty=>{
                             if dirty { dirty=false;Self::publish(&follow).await; }
-                            if queue_dirty { queue_dirty=false;let _=Self::refresh_queue(&connection,&id,&follow).await; }
+                        },
+                        _=async { queue_read.as_mut().unwrap().await },if queue_read.is_some()=>{
+                            queue_read=None;
                         },
                         event=events.recv()=>{
                             match event {
                                 Ok(AppServerEvent::Notification{message,sequence,..})=>{
-                                    if message["method"]=="codexMobile/resync" { return Err(BridgeError::unavailable("正在重新读取聊天状态。")); }
+                                    if message["method"]=="codexMobile/resync" { return Ok(()); }
                                     if message["params"]["threadId"]!=id { continue; }
                                     if message["method"]=="thread/queue/changed" { queue_dirty=true; }
-                                    dirty|=follow.state.write().await.apply(&message,sequence);
+                                    let applied = follow.state.write().await.apply(&message,sequence);
+                                    if applied {
+                                        dirty = true;
+                                        let method = message["method"].as_str().unwrap_or("");
+                                        let item = (message["params"]["turnId"].clone(), message["params"]["itemId"].clone());
+                                        let delta = method.ends_with("Delta") || method.ends_with("/delta");
+                                        let immediate = !delta || streaming_item.as_ref() != Some(&item);
+                                        streaming_item = delta.then_some(item);
+                                        if immediate {
+                                            dirty = false;
+                                            Self::publish(&follow).await;
+                                            flush.reset_after(Duration::from_millis(16));
+                                        }
+                                    }
                                 },
                                 Ok(AppServerEvent::ServerRequest{connection_id,message,..})=>{
                                     if message["params"]["threadId"]==id {
-                                        follow.state.write().await.server_request(&connection_id,message);dirty=true;
+                                        follow.state.write().await.server_request(&connection_id,message);
+                                        dirty = false;
+                                        Self::publish(&follow).await;
                                     }
                                 },
                                 Ok(AppServerEvent::Disconnected{error,..})=>return Err(error),
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>return Err(BridgeError::unavailable("正在补齐聊天状态。")),
+                                // 事件缺口只需沿同一 Follow 补快照，不把仍在线的连接公布为失败。
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>return Ok(()),
                                 Err(_)=>return Err(BridgeError::unavailable("聊天连接已断开。")),
                             }
                         }
@@ -850,7 +977,7 @@ impl Desktop {
                     .get(&id)
                     .is_some_and(|current| Arc::ptr_eq(current, &follow))
                 {
-                    // 退订完成前回来的消费者沿同一任务重新订阅；彻底空闲才从目录中移除。
+                    // 仍有消费者时沿同一 Follow 补快照或重新订阅；彻底空闲才移除。
                     if follow.updates.receiver_count() > 0 || Arc::strong_count(&follow) > 2 {
                         continue;
                     }
@@ -877,7 +1004,7 @@ impl Desktop {
                     view.owner = None;
                     view.error = Some(error.clone());
                     if let Some(snapshot) = view.snapshot.as_mut() {
-                        snapshot["connection"] = json!("history");
+                        Arc::make_mut(snapshot)["connection"] = json!("history");
                     }
                 });
                 if finished {
@@ -964,13 +1091,15 @@ impl Desktop {
     }
     fn publish_native(follow: &Follow, owner: &str, snapshot: Value) {
         follow.updates.send_if_modified(|view| {
-            if view.snapshot.as_ref() == Some(&snapshot)
+            if view.snapshot.as_deref() == Some(&snapshot)
                 && view.error.is_none()
                 && view.owner.as_deref() == Some(owner)
             {
                 return false;
             }
-            view.snapshot = Some(snapshot);
+            view.snapshot = Some(Arc::new(snapshot));
+            view.text_update = None;
+            view.revision += 1;
             view.error = None;
             if view.owner.as_deref() != Some(owner) {
                 view.queue = None;
@@ -989,6 +1118,74 @@ impl Desktop {
             .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
             .find(|item| item["id"] == item_id)
             .cloned()
+    }
+    pub(crate) async fn live_page_before(&self, id: &str, cursor: &Value) -> Option<Value> {
+        if cursor["threadId"] != id || cursor["window"] != 1 {
+            return None;
+        }
+        let follow = self.follows.lock().unwrap().get(id).cloned()?;
+        let state = follow.state.read().await;
+        let turn_index = state
+            .turns
+            .iter()
+            .position(|turn| turn["id"] == cursor["turnId"])?;
+        let item_index = if cursor["itemId"].is_null() {
+            0
+        } else {
+            state.turns[turn_index]["items"]
+                .as_array()?
+                .iter()
+                .position(|item| item["id"] == cursor["itemId"])?
+        };
+        let mut turns = vec![];
+        let mut remaining = crate::state::WINDOW_ITEMS + 1;
+        for (index, source) in state.turns[..turn_index + usize::from(item_index > 0)]
+            .iter()
+            .enumerate()
+            .rev()
+        {
+            let source_items = source["items"].as_array()?;
+            let end = if index == turn_index {
+                item_index
+            } else {
+                source_items.len()
+            };
+            let visible: Vec<_> = source_items[..end]
+                .iter()
+                .rev()
+                .filter(|item| {
+                    item["type"] != "reasoning"
+                        || item["summary"]
+                            .as_array()
+                            .is_some_and(|summary| !summary.is_empty())
+                })
+                .take(remaining)
+                .collect();
+            remaining -= visible.len().max(1);
+            let mut turn = Value::Object(
+                source
+                    .as_object()?
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "items")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            );
+            turn["items"] = json!(visible
+                .into_iter()
+                .rev()
+                .map(crate::state::summarize_item)
+                .collect::<Vec<_>>());
+            if index == turn_index {
+                turn["itemsPartial"] = json!(true);
+            }
+            turns.push(turn);
+            if remaining == 0 {
+                break;
+            }
+        }
+        turns.reverse();
+        let page = json!({"thread":state.thread,"turns":turns});
+        Some(crate::state::window_snapshot(page, None))
     }
     pub async fn settings(self: &Arc<Self>, id: &str) -> Result<Value> {
         let (follow, _) = self.connected_follow(id).await?;
@@ -1296,7 +1493,8 @@ impl Desktop {
     pub fn queue_snapshot(rows: &[Value]) -> Value {
         let messages:Vec<Value>=rows.iter().map(|row|json!({"id":row["id"],"clientUserMessageId":row["clientUserMessageId"],
             "prompt":row["input"].as_array().into_iter().flatten().filter(|item|item["type"]=="text").filter_map(|item|item["text"].as_str()).collect::<Vec<_>>().join("\n"),
-            "status":"queued","attachmentCount":row["input"].as_array().into_iter().flatten().filter(|item|item["type"]!="text").count()})).collect();
+            "status":"queued","attachmentCount":row["input"].as_array().into_iter().flatten().filter(|item|item["type"]!="text").count(),
+            "images":row["input"].as_array().into_iter().flatten().filter(|item|item["type"]=="localImage").filter_map(|item|item["path"].as_str()).collect::<Vec<_>>()})).collect();
         json!({"revision":crate::digest(serde_json::to_vec(rows).unwrap()),"messages":messages})
     }
     async fn read_queue(connection: &AppServerConnection, id: &str) -> Result<Value> {

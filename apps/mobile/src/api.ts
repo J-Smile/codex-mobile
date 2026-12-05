@@ -69,7 +69,7 @@ export function requestItem(threadId: string, itemId: string, version: string): 
   const key = JSON.stringify([threadId, itemId, version]);
   let pending = itemRequests.get(key);
   if (!pending) {
-    pending = request<{ item: ThreadItem }>(threadUrl(threadId, 'item') + '?itemId=' + encodeURIComponent(itemId))
+    pending = request<{ item: ThreadItem }>(threadUrl(threadId, 'item') + '?itemId=' + encodeURIComponent(itemId) + '&version=' + encodeURIComponent(version))
       .then((result) => result.item).finally(() => itemRequests.delete(key));
     itemRequests.set(key, pending);
   }

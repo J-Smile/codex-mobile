@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright-core';
+import { chromium, webkit } from 'playwright-core';
 
 // 本地模拟复用真实构建页面；HTTP、SSE、存储和附件仅使用合成资料。
 const webRoot = path.resolve('dist/mobile');
@@ -59,6 +59,7 @@ const server = http.createServer(async (request, response) => {
     const currentCapabilities = { ...capabilities, desktopNavigation: !!scenario.desktopNavigation, contextReferences: !!scenario.references,
       ...(scenario.historyOnly ? { native: false, readLive: false, send: false, create: false, images: false, modelSelection: false } : {}) };
     if (url.pathname === '/api/session') return json({ capabilities: currentCapabilities });
+    if (scenario.desktopChat && url.pathname.startsWith('/api/usage')) return json({ message: '合成用量暂不可用，请重试。' }, 503);
     if (url.pathname === '/api/update-settings') return json({
       version: scenario.version || '0.3.28', mode: 'automatic',
       update: scenario.update || { phase: 'idle', message: '' },
@@ -81,7 +82,7 @@ const server = http.createServer(async (request, response) => {
       scenario.closed = true;
       return json({ closed: true });
     }
-    if (url.pathname === '/api/projects') return json({ projects: url.searchParams.has('threadId') ? [project] : [], capabilities: currentCapabilities });
+    if (url.pathname === '/api/projects') return json({ projects: scenario.desktopChat || url.searchParams.has('threadId') ? [project, ...(scenario.desktopHistory ? [{ projectId: 'older-project', label: '较早项目', path: '/fixture/older' }] : [])] : [], capabilities: currentCapabilities });
     if (url.pathname === '/api/context') {
       if (scenario.contextFailure) return json({ message: '隔离文件查询暂时失败' }, 503);
       return json({ mode: 'references', plugins: [], browserTabs: [],
@@ -90,7 +91,11 @@ const server = http.createServer(async (request, response) => {
     }
     if (scenario.historyReturn && url.pathname === '/api/thread-catalog') return json({ threads: [source], nextCursor: null });
     if (url.pathname === '/api/threads') {
-      if (request.method === 'GET') return json({ threads: scenario.references ? [source, referencedChat] : [source], nextCursor: null });
+      if (request.method === 'GET' && scenario.desktopHistory && url.searchParams.get('cursor') === 'desktop-history') return json({ threads: Array.from({ length: 6 }, (_, index) => ({ id: 'past-' + index, title: '较早项目聊天 ' + index, projectId: 'older-project', updatedAt: 100 - index })), nextCursor: null });
+      if (request.method === 'GET') return json({ threads: scenario.desktopChat ? [
+        { ...source, projectId: project.projectId, cwd: project.path },
+        { ...referencedChat, projectId: project.projectId, pinnedIndex: 1, status: scenario.catalogStatus || 'idle', isUnread: !!scenario.catalogUnread },
+      ] : scenario.references ? [source, referencedChat] : [source], nextCursor: scenario.desktopHistory ? 'desktop-history' : null });
       scenario.createdInputs.push(input);
       return scenario.rejectCreation
         ? json({ message: '连接协议已更新，请保留草稿后刷新页面。', outcome: 'not-dispatched' }, 426)
@@ -105,20 +110,43 @@ const server = http.createServer(async (request, response) => {
       response.setHeader('content-type', 'image/png');
       return response.end(syntheticImage);
     }
+    if (scenario.desktopChat && url.pathname.endsWith('/attachment')) {
+      response.setHeader('content-type', 'image/png');
+      return response.end(syntheticImage);
+    }
+    if (scenario.desktopChat && url.pathname.endsWith('/item')) return json({ item: { id: url.searchParams.get('itemId'), type: 'fileChange', status: 'completed', changes: [{ path: '/fixture/project/src/main.ts', diff: '@@ -1 +1 @@\n-old\n+new', kind: { type: 'update' } }] } });
     if (url.pathname.endsWith('/events')) {
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       const thread = url.pathname.includes('fixture-created')
         ? { id: 'fixture-created', title: '已创建隔离聊天', projectId: project.projectId }
+        : scenario.desktopChat ? { ...source, projectId: project.projectId, cwd: project.path }
         : scenario.currentModel ? { ...source, model: 'gpt-6.2-sol', reasoningEffort: 'xhigh' } : source;
       const interactions = scenario.question ? [{
         id: 'question', kind: 'questions', source: 'app-server', title: '隔离测试问题', replySupported: !scenario.readonlyQuestion,
         skipSupported: !scenario.readonlyQuestion, questions: [{ id: 'choice', question: '选择测试项', header: '测试', options: [{ label: '继续', description: '合成选项说明' }] }],
       }] : [];
-      const turns = scenario.composerMenu ? [{
+      const turns = scenario.desktopChat ? [{
+        id: 'desktop-turn', status: 'completed', durationMs: 82000, items: [
+          { id: 'desktop-user', type: 'userMessage', content: [{ type: 'text', text: '检查项目首页的构建结果。' }] },
+          { id: 'desktop-progress', type: 'agentMessage', phase: 'commentary', text: '正在核对合成项目的构建记录。' },
+          { id: 'desktop-command', type: 'commandExecution', command: 'npm run build', status: 'completed', aggregatedOutput: '合成构建成功' },
+          { id: 'desktop-image', type: 'imageView', path: '/fixture/check.png' },
+          { id: 'desktop-image-2', type: 'imageView', path: '/fixture/second.png' },
+          { id: 'desktop-files', type: 'fileChange', status: 'completed', detailsAvailable: true, detailVersion: 'v1', changes: [
+            { path: '/fixture/project/src/main.ts', additions: 3, deletions: 1 },
+            { path: '/fixture/project/src/ui.css', additions: 2, deletions: 0 },
+            { path: '/fixture/project/README.md', additions: 1, deletions: 1 },
+            { path: '/fixture/project/config.json', additions: 4, deletions: 0 },
+          ] },
+          { id: 'desktop-answer', type: 'agentMessage', phase: 'final_answer', text: '项目已完成构建。下一步可以从左侧切换到另一条对话，继续检查其任务进度。' },
+        ],
+      }] : scenario.composerMenu || scenario.stickyCode ? [{
         id: 'fixture-code-turn', status: 'completed', items: [{
           id: 'fixture-code', type: 'agentMessage',
           text: [...Array.from({ length: 36 }, (_, index) => '代码块之前的合成正文 ' + (index + 1)),
-            '```bash\nprintf "composer menu"\n```',
+            scenario.stickyCode
+              ? ['```powershell', ...Array.from({ length: 50 }, (_, index) => 'Write-Output "合成代码行 ' + (index + 1) + '"'), '```'].join('\n')
+              : '```bash\nprintf "composer menu"\n```',
             ...Array.from({ length: 36 }, (_, index) => '代码块之后的合成正文 ' + (index + 1))].join('\n\n'),
         }],
       }] : scenario.connectionRecovery ? [{ id: 'recovery-turn', status: 'completed', items: [
@@ -128,6 +156,10 @@ const server = http.createServer(async (request, response) => {
         capabilities: { ...currentCapabilities, ...(scenario.failedCreation && thread.id === 'fixture-created' ? { send: false } : {}) },
         syncMode: 'desktop-poll', firstTurnPending: !!(scenario.restoreCreation || scenario.failedCreation) && thread.id === 'fixture-created', interactions };
       response.write('event: snapshot\ndata: ' + JSON.stringify(snapshot) + '\n\n');
+      if (scenario.desktopChat) {
+        scenario.desktopStream = response;
+        scenario.desktopSnapshot = snapshot;
+      }
       if (scenario.connectionRecovery) {
         scenario.recoveryStream = response;
         scenario.recoverySnapshot = snapshot;
@@ -186,8 +218,8 @@ const browser = await chromium.launch({ headless: true });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 
-async function pageFor(viewport) {
-  const context = await browser.newContext({ viewport, hasTouch: true, isMobile: viewport.width < 900,
+async function pageFor(viewport, engine = browser) {
+  const context = await engine.newContext({ viewport, hasTouch: true, isMobile: viewport.width < 900,
     serviceWorkers: scenario.webUpgrade ? 'allow' : 'block', reducedMotion: 'reduce' });
   await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   if (scenario.local) await context.addInitScript(({ target, requestId, current, once }) => {
@@ -317,6 +349,34 @@ async function verifyComposerMenu(page) {
   assert.equal(await input.innerText(), '打开菜单时保留草稿');
 }
 
+async function verifyStickyCode(page) {
+  await page.emulateMedia({ colorScheme: scenario.width === 844 ? 'light' : 'dark' });
+  await page.goto(origin + '/?thread=' + source.id);
+  const header = page.locator('.md-editor-code-head');
+  const code = page.locator('.md-editor-code pre');
+  await header.waitFor({ state: 'attached' });
+  if (!await code.isVisible()) await header.click({ position: { x: 16, y: 16 } });
+  await code.waitFor({ state: 'visible' });
+  const geometry = await header.evaluate(async head => {
+    const scroller = head.closest('.conversation-scroll');
+    const block = head.closest('.md-editor-code');
+    const topbar = document.querySelector('.chat-topbar');
+    scroller.scrollTop += block.getBoundingClientRect().top - scroller.getBoundingClientRect().top + 120;
+    await new Promise(requestAnimationFrame);
+    return {
+      topbarBottom: topbar.getBoundingClientRect().bottom,
+      headerTop: head.getBoundingClientRect().top,
+      blockTop: block.getBoundingClientRect().top,
+    };
+  });
+  assert.ok(geometry.blockTop < geometry.topbarBottom - 100, '已将展开的代码块滚过顶栏');
+  assert.ok(Math.abs(geometry.headerTop - geometry.topbarBottom) < 1,
+    '粘性代码标题须贴住顶栏，禁止正文从上方露出：' + JSON.stringify(geometry));
+  await page.screenshot({ path: path.join(output, 'sticky-code-webkit-pinned-' + scenario.width + '.png') });
+  await header.click({ position: { x: 16, y: 16 } });
+  await code.waitFor({ state: 'hidden' });
+}
+
 async function verifyCurrentModel(page) {
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.goto(origin + '/?thread=' + source.id);
@@ -326,7 +386,7 @@ async function verifyCurrentModel(page) {
   const effort = page.getByLabel('思考强度', { exact: true });
   const modelChoice = await model.locator('option:checked').textContent();
   const effortChoice = await effort.locator('option:checked').textContent();
-  assert.deepEqual([modelChoice, effortChoice], ['6.2 Sol（当前）', 'Xhigh（当前）']);
+  assert.deepEqual([modelChoice, effortChoice], ['6.2 Sol（当前）', '极高（当前）']);
   assert.deepEqual([await model.inputValue(), await effort.inputValue()], ['', '']);
   const dialog = page.locator('dialog[open].sheet-ready');
   await dialog.screenshot({ path: path.join(output, 'current-model-open-' + scenario.width + '.png'), animations: 'disabled' });
@@ -695,7 +755,7 @@ async function verifyFailedFirstTurn(page) {
   await page.waitForFunction(() => document.querySelector('[aria-label="发送消息"]')?.disabled === false);
   assert.equal(await input.innerText(), '核对首轮期间保留的新草稿', 'failed确认只释放首轮等待，不清当前聊天的新草稿');
   assert.equal(await options.getAttribute('title'), 'gpt-6.1-sol');
-  assert.match(await options.innerText(), /High/, '首轮失败不清下一次的显式模型选择');
+  assert.match(await options.innerText(), /高/, '首轮失败不清下一次的显式模型选择');
   assert.equal(await page.getByText('正在核对新聊天首轮，请稍候。', { exact: true }).count(), 0);
   assert.equal(await page.getByText('已找到创建的聊天，正在核对官方首轮状态；草稿已保留。', { exact: true }).count(), 0, '首轮failed已确认后不能残留核对中的提示');
   await page.screenshot({ path: path.join(output, `${scenario.name}-failure-confirmed-${scenario.width}.png`), animations: 'disabled' });
@@ -797,7 +857,7 @@ async function verifyContextReferences(page) {
   assert.equal(await page.locator('.composer-attachments img').count(), 1);
   await selectReference('review', referencedFile.label);
   assert.equal(await model.getAttribute('title'), 'gpt-6.1-sol');
-  assert.match(await model.innerText(), /High/);
+  assert.match(await model.innerText(), /高/);
   const expectedPrompt = '[参考 \\[聊天\\]](codex://threads/fixture-reference-chat)\n' + referencedFile.mention + '\n\n' + body;
   assert.equal(await page.evaluate(key => JSON.parse(sessionStorage.getItem('codex-mobile-drafts'))[key], target), expectedPrompt,
     '文字引用沿用原草稿格式与持久化入口');
@@ -902,7 +962,7 @@ async function verifyWebUpgrade(page) {
   await page.getByText('选择测试项', { exact: true }).waitFor();
   assert.equal(await input.innerText(), '网页升级必须保留的新草稿');
   assert.equal(await options.getAttribute('title'), 'gpt-6.1-sol');
-  assert.match(await options.innerText(), /High/);
+  assert.match(await options.innerText(), /高/);
   assert.equal(await page.locator('.composer-attachments img').count(), 1);
   assert.match(await page.locator('.composer-attachments img').getAttribute('src'), new RegExp(imageId.replace('.', '\\.')));
   assert.equal(await page.evaluate(() => localStorage.getItem('codex-mobile-pending-v2')), pendingBefore);
@@ -928,8 +988,335 @@ async function verifyWebUpgrade(page) {
   assert.ok(retryBounds.y >= 0 && retryBounds.y + retryBounds.height <= viewport.height, '辅助状态仍可滚动到达并核对');
 }
 
+async function verifyFilePopover(page, viewport) {
+  const compact = page.locator('.composer-support .file-summary-compact');
+  await compact.waitFor();
+  assert.match(await compact.innerText(), /4 个文件已更改.*\+10.*−2/s);
+  const composer = await page.locator('form.composer').boundingBox();
+  const detailCalls = () => calls.filter(call => call.scenario === scenario.name && call.viewport === viewport.width && call.path.endsWith('/item')).length;
+  const beforeReads = detailCalls();
+  await compact.focus();
+  await compact.press('Enter');
+  const popup = page.getByRole('dialog', { name: '本轮文件改动列表' });
+  await popup.waitFor();
+  assert.equal(await popup.getByRole('listitem').count(), 4, '浮层列出全部文件');
+  assert.equal(detailCalls(), beforeReads, '仅展开列表不读取文件详情');
+  assert.equal(await popup.evaluate(element => getComputedStyle(element).colorScheme), 'dark', '浮层滚动条沿深色配色');
+  assert.equal(await popup.evaluate(element => getComputedStyle(element).scrollbarWidth), 'none', '桌面文件浮层隐藏滚动条');
+  assert.deepEqual(await page.locator('form.composer').boundingBox(), composer, '浮层不挤压输入框');
+  const bounds = await popup.boundingBox(), anchor = await compact.boundingBox();
+  assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= anchor.y - 7, '列表完整浮在摘要上方');
+  assert.ok(bounds.x >= 12 && bounds.x + bounds.width <= viewport.width - 12, '窄屏左右不溢出');
+  await page.waitForFunction(() => document.querySelector('.file-summary-popover') === document.activeElement);
+  await page.screenshot({ path: path.join(output, scenario.name + '-files-' + viewport.width + '.png') });
+  await popup.press('Escape');
+  await popup.waitFor({ state: 'hidden' });
+  await page.locator('.file-summary-popover[role="dialog"]').waitFor({ state: 'detached' });
+  assert.equal(await compact.evaluate(element => element === document.activeElement), true, 'Escape 返回入口焦点');
+  await compact.click();
+  await popup.getByRole('listitem').first().click();
+  assert.equal(await popup.locator('details, .diff-output').count(), 0, '浮层只展示名称与增删，不展开具体内容');
+  assert.equal(detailCalls(), beforeReads, '点击文件列表不读取代码内容');
+  await page.getByRole('textbox', { name: '消息内容' }).click();
+  await popup.waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => document.querySelector('.file-summary-compact')?.getAttribute('aria-expanded') === 'false');
+  await compact.click();
+  await popup.waitFor();
+  assert.equal(await popup.locator('.file-summary-entry[open], .tool-card').count(), 0);
+  assert.equal(detailCalls(), beforeReads);
+  await compact.click();
+  await popup.waitFor({ state: 'hidden' });
+}
+
+const viewports = [{ width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }];
+const webkitBrowser = await webkit.launch({ headless: true });
 try {
-  for (const viewport of [{ width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
+  for (const [viewport, colorScheme] of [[{ width: 880, height: 580 }, 'dark'], [{ width: 1440, height: 900 }, 'light'], [{ width: 2048, height: 1064 }, 'light']]) {
+    scenario = { name: 'desktop-chat-workspace', width: viewport.width, desktopChat: true };
+    const context = await browser.newContext({ viewport, colorScheme, serviceWorkers: 'block', reducedMotion: 'reduce' });
+    const page = await context.newPage();
+    page.setDefaultTimeout(12_000);
+    page.on('pageerror', error => pageErrors.push({ scenario: scenario.name, width: viewport.width, message: error.message }));
+    const result = { scenario: scenario.name, ids: ['UI-009', 'UI-010', 'SEND-003'], viewport, status: 'passed' };
+    try {
+      await page.goto(origin + '/?workspace=desktop');
+      await page.getByRole('heading', { name: '一起完成下一件事' }).waitFor();
+      const row = page.locator('.navigation-pane .thread-button').filter({ hasText: source.title }).first();
+      await row.click();
+      const input = page.getByRole('textbox', { name: '消息内容' });
+      await input.waitFor();
+      await page.getByText('项目已完成构建。下一步可以从左侧切换到另一条对话，继续检查其任务进度。', { exact: true }).waitFor();
+      const unopenedRows = page.locator('.navigation-pane .thread-button').filter({ hasText: referencedChat.title });
+      assert.equal(await unopenedRows.count(), 3, '同一聊天在最近、项目和置顶中展示');
+      assert.equal(await unopenedRows.locator('.thread-executing').count(), 0);
+      scenario.catalogStatus = 'active';
+      await unopenedRows.locator('.thread-executing').first().waitFor({ state: 'attached', timeout: 5_000 });
+      assert.equal(await unopenedRows.locator('.thread-executing').count(), 3, '未打开聊天自动发现运行状态');
+      scenario.catalogStatus = 'idle';
+      scenario.catalogUnread = true;
+      await unopenedRows.locator('.thread-unread').first().waitFor({ state: 'attached', timeout: 5_000 });
+      assert.equal(await unopenedRows.locator('.thread-executing').count(), 0);
+      assert.equal(await unopenedRows.locator('.thread-unread').count(), 3, '完成后的真实未读回复同步到三处列表');
+      assert.equal(calls.some(call => call.scenario === scenario.name && call.viewport === viewport.width && call.path === '/api/threads/' + referencedChat.id + '/events'), false, '刷新目录不点击或订阅未打开聊天');
+      const process = page.locator('.turn > .activity-group > .activity-toggle');
+      assert.match(await process.innerText(), /用时 1 分钟 22 秒/);
+      assert.equal(await process.getAttribute('aria-expanded'), 'false', '完成的进度和工具图片默认收进过程');
+      assert.equal(await page.locator('.agent-progress').count(), 0);
+      await process.click();
+      await page.getByText('正在核对合成项目的构建记录。', { exact: true }).waitFor();
+      await page.getByRole('button', { name: '已查看 2 张图像', exact: true }).waitFor();
+      const gallery = page.locator('.image-group-grid .result-image');
+      assert.equal(await gallery.count(), 2);
+      const firstImage = await gallery.first().boundingBox(), secondImage = await gallery.nth(1).boundingBox();
+      assert.equal(firstImage.height, 80);
+      assert.ok(firstImage.width <= 160);
+      assert.equal(firstImage.y, secondImage.y, '过程中的图片横向排列为小缩略图');
+      assert.equal(await page.locator('.tool-card').count(), 0, '完成的命令只显示概括摘要，具体内容点击后查看');
+      await process.click();
+      await page.locator('.agent-progress').waitFor({ state: 'detached' });
+      const fileSummary = page.getByRole('region', { name: '本轮文件改动' });
+      await fileSummary.getByText('已编辑 4 个文件', { exact: true }).waitFor();
+      assert.equal(await fileSummary.locator('.file-summary-entry').count(), 3);
+      assert.match(await fileSummary.locator('.file-summary-heading').innerText(), /\+10.*−2/s);
+      assert.equal(calls.filter(call => call.scenario === scenario.name && call.viewport === viewport.width && call.path.endsWith('/item')).length, 0, '未展开文件时不读取详情');
+      await fileSummary.locator('.file-summary-entry > summary').first().click();
+      await fileSummary.locator('.diff-output').getByText('@@ -1 +1 @@\n-old\n+new', { exact: true }).waitFor();
+      await page.screenshot({ path: path.join(output, 'desktop-diff-' + viewport.width + '.png') });
+      assert.equal(calls.filter(call => call.scenario === scenario.name && call.viewport === viewport.width && call.path.endsWith('/item')).length, 1);
+      await fileSummary.locator('.file-summary-entry > summary').first().click();
+      await fileSummary.getByRole('button', { name: '再显示 1 个文件' }).click();
+      assert.equal(await fileSummary.locator('.file-summary-entry').count(), 4);
+      await fileSummary.getByRole('button', { name: '收起文件' }).click();
+      const activeTurn = { id: 'desktop-active-turn', status: 'inProgress', items: [
+        { ...scenario.desktopSnapshot.turns[0].items.find(item => item.type === 'fileChange'), id: 'desktop-running-files' },
+        { id: 'active-progress', type: 'agentMessage', phase: 'commentary', text: '正在检查下一轮构建。' },
+        { id: 'previous-command', type: 'commandExecution', command: 'npm run build', status: 'completed' },
+        { id: 'active-image', type: 'imageView', path: '/fixture/check.png' },
+        { id: 'current-command', type: 'commandExecution', command: 'npm test', status: 'inProgress' },
+      ] };
+      const publishActive = () => scenario.desktopStream.write('event: snapshot\ndata: ' + JSON.stringify({ ...scenario.desktopSnapshot,
+        turns: [...scenario.desktopSnapshot.turns, activeTurn],
+      }) + '\n\n');
+      publishActive();
+      const activeProcess = page.locator('.turn').last().locator(':scope > .activity-group');
+      await activeProcess.locator('.agent-progress').waitFor();
+      assert.equal(await activeProcess.locator(':scope > .activity-toggle').count(), 0, '运行时去掉重复的顶部状态');
+      assert.equal(await activeProcess.locator('.tool-card').count(), 1, '当前执行项保持原呈现，已完成的具体命令仍收起');
+      assert.equal(await activeProcess.locator('.activity-running > .activity-toggle').count(), 0, '正在运行的工具直接展示，避免重复执行摘要');
+      assert.match(await activeProcess.locator('.tool-card > summary').last().innerText(), /npm test/);
+      const runningTitle = activeProcess.locator('.tool-title.execution-sheen');
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+      assert.match(await runningTitle.innerText(), /正在运行.*npm test/);
+      assert.equal(await runningTitle.evaluate(element => getComputedStyle(element).animationName), 'execution-sheen');
+      assert.equal(await activeProcess.locator(':scope > .activity-toggle .thinking-dots').count(), 0);
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      assert.equal(await runningTitle.evaluate(element => getComputedStyle(element).animationName), 'none');
+      assert.notEqual(await runningTitle.evaluate(element => getComputedStyle(element).color), 'rgba(0, 0, 0, 0)');
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+      await page.screenshot({ path: path.join(output, 'desktop-active-' + viewport.width + '.png') });
+      await verifyFilePopover(page, viewport);
+      const edits = activeTurn.items.find(item => item.type === 'fileChange');
+      const originalChanges = edits.changes;
+      edits.changes = [...originalChanges, ...Array.from({ length: 16 }, (_, index) => ({ path: '/fixture/project/src/section-' + index + '.ts', additions: 1, deletions: 0 }))];
+      publishActive();
+      const compact = page.locator('.composer-support .file-summary-compact');
+      await compact.getByText('20 个文件已更改', { exact: true }).waitFor();
+      await compact.click();
+      const fileList = page.getByRole('dialog', { name: '本轮文件改动列表' });
+      assert.equal(await fileList.getByRole('listitem').count(), 20);
+      assert.equal(await fileList.evaluate(element => element.scrollHeight > element.clientHeight), true, '隐藏滚动条后仍可滚动');
+      await fileList.getByRole('listitem').last().scrollIntoViewIfNeeded();
+      assert.ok((await fileList.getByRole('listitem').last().boundingBox()).y < viewport.height, '最后一项可见');
+      await compact.click();
+      edits.changes = originalChanges; publishActive();
+      await page.locator('.composer-support .file-summary-compact').click();
+      activeTurn.status = 'completed';
+      activeTurn.items.at(-1).status = 'completed';
+      publishActive();
+      await page.getByRole('dialog', { name: '本轮文件改动列表' }).waitFor({ state: 'detached' });
+      await activeProcess.locator('.agent-progress').waitFor({ state: 'detached' });
+      assert.equal(await activeProcess.locator(':scope > .activity-toggle').getAttribute('aria-expanded'), 'false', '实时完成后自动收起过程');
+      assert.equal(await page.locator('.execution-sheen').count(), 0, '完成后不保留扫光');
+      activeTurn.status = 'failed';
+      activeTurn.items.at(-1).status = 'failed';
+      activeTurn.error = { message: 'exceeded retry limit, last status: 429 Too Many Requests' };
+      publishActive();
+      const failure = page.locator('.turn-failure');
+      await failure.waitFor();
+      assert.equal(await failure.innerText(), activeTurn.error.message);
+      assert.equal(await failure.locator('svg').count(), 1);
+      assert.equal(await failure.evaluate(element => getComputedStyle(element).borderTopWidth), '1px');
+      await activeProcess.getByRole('button', { name: '查看执行过程 · 含失败记录', exact: true }).click();
+      const failedTitle = activeProcess.locator('.tool-title.failed');
+      await failedTitle.waitFor();
+      assert.equal(await failedTitle.evaluate(element => getComputedStyle(element).color), await activeProcess.locator(':scope > .activity-toggle .activity-title').evaluate(element => getComputedStyle(element).color), '失败命令使用中性文字色');
+      assert.equal(await activeProcess.locator(':scope > .activity-toggle > svg').first().evaluate(element => getComputedStyle(element).color), await activeProcess.locator(':scope > .activity-toggle .activity-title').evaluate(element => getComputedStyle(element).color), '失败图标不标红');
+      assert.equal(await page.locator('.turn-time').count(), 0, '桌面不在连续轮次间插入居中时间分割');
+      await page.screenshot({ path: path.join(output, 'desktop-result-' + viewport.width + '.png') });
+      activeTurn.status = 'completed'; delete activeTurn.error; publishActive();
+      await failure.waitFor({ state: 'detached' });
+      await input.fill('');
+      const placeholder = await input.evaluate(element => ({
+        color: getComputedStyle(element, '::before').color,
+        muted: getComputedStyle(element).getPropertyValue('--muted').trim(),
+      }));
+      const resolvedMuted = await input.evaluate(element => {
+        const sample = document.createElement('span'); sample.style.color = 'var(--muted)'; element.append(sample);
+        const color = getComputedStyle(sample).color; sample.remove(); return color;
+      });
+      assert.notEqual(placeholder.color, resolvedMuted, '真实空输入状态采用更轻的占位颜色');
+      assert.equal(await page.locator('.chat-pane').evaluate(element => getComputedStyle(element).borderTopLeftRadius), '12px');
+      await page.getByRole('heading', { name: 'Codex Mobile', exact: true }).waitFor();
+      assert.equal(await page.locator('.chat-header .chat-host').innerText(), '本机');
+      assert.equal(await page.locator('.chat-header .cwd-label').innerText(), project.label);
+      assert.equal(await row.getAttribute('aria-current'), 'true');
+      const nav = await page.locator('.navigation-pane').boundingBox();
+      const chat = await page.locator('.chat-pane').boundingBox();
+      const compose = await input.boundingBox();
+      assert.ok(nav.x + nav.width <= chat.x && compose.x >= chat.x && compose.y + compose.height <= viewport.height);
+      assert.ok((await row.boundingBox()).height <= 33, '桌面聊天列表保持紧凑单行');
+      const projectHeading = page.locator('.project-heading').first();
+      await projectHeading.hover();
+      assert.equal(await projectHeading.locator('.project-create').evaluate(element => getComputedStyle(element).opacity), '1');
+      await page.locator('.chat-header').hover();
+      assert.equal(await projectHeading.locator('.project-create').evaluate(element => getComputedStyle(element).opacity), '0');
+      await projectHeading.locator('.project-create').focus();
+      assert.equal(await projectHeading.locator('.project-create').evaluate(element => getComputedStyle(element).opacity), '1', '键盘聚焦显示项目操作');
+      await input.fill('收起侧栏后保留的草稿');
+      await page.getByRole('button', { name: '收起对话列表', exact: true }).click();
+      assert.equal(await page.locator('.navigation-pane').isVisible(), false);
+      assert.equal(await input.innerText(), '收起侧栏后保留的草稿');
+      const expandedChat = await page.locator('.chat-pane').boundingBox();
+      assert.ok(expandedChat.width > chat.width, '收起列表后聊天区使用释放的空间');
+      await page.getByRole('button', { name: '展开对话列表', exact: true }).click();
+      assert.equal(await page.locator('.navigation-pane').isVisible(), true);
+      await page.getByRole('button', { name: '本机连接设置', exact: true }).click();
+      const settings = page.getByRole('dialog');
+      await settings.getByRole('heading', { name: '设置', exact: true }).waitFor();
+      await settings.getByRole('button', { name: /外观，切换到/ }).click();
+      assert.equal(await page.locator('html').getAttribute('data-theme'), colorScheme === 'dark' ? 'light' : 'dark');
+      await page.screenshot({ path: path.join(output, 'desktop-settings-' + viewport.width + '.png') });
+      await settings.getByRole('button', { name: /外观，切换到/ }).click();
+      await settings.getByRole('button', { name: '关闭设置', exact: true }).click();
+      await settings.waitFor({ state: 'hidden' });
+      assert.equal(await input.innerText(), '收起侧栏后保留的草稿');
+      const body = await page.locator('.conversation').boundingBox();
+      const composerBox = await page.locator('form.composer').boundingBox();
+      const gutter = await page.locator('.conversation').evaluate(element => parseFloat(getComputedStyle(element).paddingLeft));
+      assert.ok(Math.abs(body.x + gutter - composerBox.x) <= 2, '聊天正文和输入框左边缘对齐');
+      assert.ok(composerBox.y + composerBox.height <= viewport.height, '输入框整体留在窗口内');
+      assert.equal(await page.locator('.desktop-brand-mark').evaluate(image => image.complete && image.naturalWidth > 0), true);
+      await input.fill('桌面键盘发送回归');
+      const writes = page.waitForRequest(request => request.method() === 'POST' && request.url().endsWith('/messages'));
+      await input.press('Enter');
+      const request = await writes;
+      assert.match(request.url(), new RegExp('/threads/' + source.id + '/messages$'));
+      assert.equal(request.postDataJSON().prompt, '桌面键盘发送回归');
+      await page.waitForFunction(() => document.querySelector('[aria-label="消息内容"]').textContent === '');
+      await page.locator('.navigation-pane').getByRole('button', { name: '搜索聊天' }).click();
+      await page.getByRole('searchbox').waitFor();
+      assert.equal(await input.isVisible(), true);
+      await page.keyboard.press('Escape');
+      await page.getByRole('button', { name: 'Codex Token 用量', exact: true }).click();
+      await page.locator('.usage-pane').waitFor({ state: 'visible' });
+      await page.locator('.usage-pane').getByText('合成用量暂不可用，请重试。', { exact: true }).waitFor();
+      await page.locator('.usage-pane').getByRole('button', { name: /返回/ }).first().click();
+      await input.waitFor({ state: 'visible' });
+      const returnedChat = await page.locator('.chat-pane').boundingBox();
+      assert.ok(returnedChat.x >= nav.width && returnedChat.x + returnedChat.width <= viewport.width + 1, '从用量页返回后双栏仍完整可见');
+      await page.screenshot({ path: path.join(output, 'desktop-chat-' + viewport.width + '.png') });
+      scenario.desktopHistory = true;
+      await page.reload();
+      await input.waitFor();
+      const olderProject = page.locator('[data-project-id="older-project"]');
+      await olderProject.scrollIntoViewIfNeeded();
+      await olderProject.getByText('较早项目聊天 4', { exact: true }).waitFor();
+      assert.equal(await olderProject.locator('.thread-button').count(), 5, '在聊天视图也为可见项目补齐五条历史预览');
+      assert.equal(await olderProject.getByText('较早项目聊天 5', { exact: true }).count(), 0);
+      assert.equal(calls.filter(call => call.scenario === scenario.name && call.viewport === viewport.width && call.query === '?cursor=desktop-history').length, 1, '项目补页共享一个游标，不重复全量刷新');
+    } catch (error) {
+      result.status = 'failed';
+      result.error = error.stack || String(error);
+      console.error(result.error);
+    } finally {
+      results.push(result);
+      await context.close();
+    }
+  }
+  for (const [viewport, colorScheme] of [[{ width: 390, height: 844 }, 'light'], [{ width: 844, height: 390 }, 'dark']]) {
+    scenario = { name: 'mobile-execution-details', width: viewport.width, desktopChat: true };
+    const context = await browser.newContext({ viewport, colorScheme, serviceWorkers: 'block', isMobile: true, hasTouch: true, reducedMotion: 'no-preference', permissions: ['clipboard-read', 'clipboard-write'] });
+    const page = await context.newPage();
+    page.setDefaultTimeout(12_000);
+    page.on('pageerror', error => pageErrors.push({ scenario: scenario.name, width: viewport.width, message: error.message }));
+    const result = { scenario: scenario.name, ids: ['UI-018', 'UI-019', 'UI-020', 'UI-021'], viewport, status: 'passed' };
+    try {
+      await page.goto(origin + '/?thread=' + source.id);
+      await page.getByRole('textbox', { name: '消息内容' }).waitFor();
+      const finished = page.locator('.turn').first();
+      await finished.getByText('用时 1 分钟 22 秒', { exact: true }).waitFor();
+      const files = finished.getByRole('region', { name: '本轮文件改动' });
+      assert.equal(await files.locator('.file-summary-entry').count(), 3);
+      await files.locator('.file-summary-entry > summary').first().click();
+      await files.locator('.diff-added').waitFor();
+      assert.equal(await files.locator('.diff-added').getAttribute('data-line'), '1');
+      assert.equal(await files.locator('.diff-removed').getAttribute('data-line'), '1');
+      assert.equal(await files.locator('.diff-output code').textContent(), '@@ -1 +1 @@\n-old\n+new');
+      await files.getByRole('button', { name: '复制文件改动', exact: true }).click();
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), '@@ -1 +1 @@\n-old\n+new');
+      await page.screenshot({ path: path.join(output, 'mobile-diff-' + viewport.width + '.png') });
+      await files.locator('.file-summary-entry > summary').first().click();
+      const turn = { id: 'mobile-running', status: 'inProgress', items: [
+        { id: 'mobile-progress', type: 'agentMessage', phase: 'commentary', text: '核对手机端执行区。' },
+        ...Array.from({ length: 3 }, (_, index) => [
+          { id: 'mobile-done-' + index, type: 'commandExecution', command: 'node fixture-' + index, status: 'completed' },
+          { id: 'mobile-blank-' + index, type: 'agentMessage', phase: 'commentary', text: index === 1 ? ' \n ' : '' },
+        ]).flat(),
+        { ...scenario.desktopSnapshot.turns[0].items.find(item => item.type === 'fileChange'), id: 'mobile-files' },
+        { id: 'mobile-command', type: 'commandExecution', command: 'npm run build', status: 'inProgress' },
+      ] };
+      const publish = (connection = 'live') => scenario.desktopStream.write('event: snapshot\ndata: ' + JSON.stringify({ ...scenario.desktopSnapshot, connection, turns: [...scenario.desktopSnapshot.turns, turn] }) + '\n\n');
+      publish();
+      const active = page.locator('.turn').last();
+      const current = active.locator('.tool-title.execution-sheen');
+      await current.waitFor();
+      assert.equal(await active.locator('[id^="md-mobile-blank-"]').count(), 0, '空进度不挂载 Markdown 或撑高布局');
+      const completedSummary = active.getByRole('button', { name: /运行了 3 个命令/ });
+      await completedSummary.waitFor();
+      assert.equal(await completedSummary.getAttribute('aria-expanded'), 'false');
+      const processHeight = await active.locator('.conversation-process').evaluate(element => element.getBoundingClientRect().height);
+      assert.ok(processHeight < 220, '进度、完成摘要与当前命令应紧凑呈现，实际高度 ' + processHeight);
+      assert.match(await current.innerText(), /npm run build/);
+      assert.equal(await active.locator(':scope > .activity-group > .activity-toggle').count(), 0);
+      assert.equal(await current.evaluate(element => getComputedStyle(element).animationName), 'execution-sheen');
+      const compact = page.locator('.composer-support .file-summary-compact');
+      assert.equal(await compact.count(), 0, '手机端不显示文件改动胶囊');
+      assert.equal(await page.locator('.file-summary-popover').count(), 0, '手机端不挂载文件浮层');
+      await page.screenshot({ path: path.join(output, 'mobile-running-' + viewport.width + '.png') });
+      publish('history');
+      await active.getByText('等待同步', { exact: true }).waitFor();
+      assert.equal(await active.locator('.execution-sheen').count(), 0);
+      publish();
+      await current.waitFor();
+      turn.items.at(-1).status = 'completed'; publish();
+      await active.getByText('处理中', { exact: true }).waitFor();
+      assert.equal(await active.locator(':scope > .activity-group > .activity-toggle').count(), 0);
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      assert.equal(await active.locator('.working-indicator > span').evaluate(element => getComputedStyle(element).animationName), 'none');
+      turn.status = 'completed'; turn.durationMs = 2400; publish();
+      await compact.waitFor({ state: 'detached' });
+      await page.getByRole('dialog', { name: '本轮文件改动列表' }).waitFor({ state: 'detached' });
+      await active.getByText('用时 2 秒', { exact: true }).waitFor();
+      assert.equal(await active.locator('.execution-sheen').count(), 0);
+      assert.equal(await active.locator('.file-summary-entry').count(), 3);
+      await active.scrollIntoViewIfNeeded();
+      assert.equal(await page.locator('.chat-pane').evaluate(element => element.scrollWidth > element.clientWidth + 1), false);
+      await page.screenshot({ path: path.join(output, 'mobile-details-' + viewport.width + '.png') });
+    } catch (error) {
+      result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error);
+    } finally { results.push(result); await context.close(); }
+  }
+  for (const viewport of viewports) {
     for (const item of [...cases,
       { name: 'create-image-model-retry', ids: ['SEND-001', 'SEND-002', 'SEND-004', 'SEND-009', 'CONTROL-004'], creation: true },
       { name: 'upgrade-progress-keeps-draft', ids: ['UPDATE-002', 'UPDATE-003', 'UPDATE-006'], upgrade: true },
@@ -944,15 +1331,17 @@ try {
       { name: 'history-back-to-filtered-list', ids: ['RELAY-008'], historyReturn: true },
       { name: 'connection-recovery-preserves-unknown', ids: ['READ-003', 'READ-006', 'OPS-004'], connectionRecovery: true, historyReturn: true, local: true, terminal: 'unknown' },
       { name: 'composer-menu-over-markdown', ids: ['UI-005'], composerMenu: true },
+      { name: 'sticky-code-webkit', ids: ['UI-008'], stickyCode: true },
       { name: 'current-model-in-settings', ids: ['SEND-009', 'UI-006'], currentModel: true },
     ]) {
       scenario = { ...item, width: viewport.width, rejectCreation: !item.failedCreation && !item.referenceCreation, createdInputs: [] };
-      const { context, page } = await pageFor(viewport);
+      const { context, page } = await pageFor(viewport, item.stickyCode ? webkitBrowser : browser);
       const result = { scenario: item.name, ids: [...item.ids, 'UI-001'], viewport, status: 'passed' };
       try {
         if (item.connectionRecovery) await verifyConnectionRecovery(page);
         else if (item.historyReturn) await verifyHistoryReturn(page);
         else if (item.composerMenu) await verifyComposerMenu(page);
+        else if (item.stickyCode) await verifyStickyCode(page);
         else if (item.currentModel) await verifyCurrentModel(page);
         else if (item.webUpgrade) await verifyWebUpgrade(page);
         else if (item.references) await verifyContextReferences(page);
@@ -975,9 +1364,10 @@ try {
     }
   }
 } finally {
-  const report = { environment: 'Docker Chromium; synthetic localhost HTTP/SSE only', results, pageErrors, calls };
+  const report = { environment: 'Docker Chromium and WebKit; synthetic localhost HTTP/SSE only', results, pageErrors, calls };
   fs.writeFileSync(path.join(output, 'report.json'), JSON.stringify(report, null, 2));
   await browser.close();
+  await webkitBrowser.close();
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
 }

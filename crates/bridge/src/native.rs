@@ -209,12 +209,14 @@ pub(crate) fn management_supported(catalog: &Value, name: &str) -> bool {
     let required: &[&str] = match name {
         "set_thread_title" => &["title"],
         "set_thread_pinned" => &["threadId", "pinned"],
+        "set_thread_read_state" => &["threadId", "read"],
         "set_thread_archived" => &["archived"],
         _ => &["threadId"],
     };
     let fields: &[(&str, &str)] = match name {
         "set_thread_title" => &[("threadId", "string"), ("title", "string")],
         "set_thread_pinned" => &[("threadId", "string"), ("pinned", "boolean")],
+        "set_thread_read_state" => &[("threadId", "string"), ("read", "boolean")],
         "set_thread_archived" => &[("threadId", "string"), ("archived", "boolean")],
         "delete_thread" => &[("threadId", "string")],
         _ => return false,

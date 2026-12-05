@@ -9,6 +9,48 @@ use serde_json::{json, Value};
 use support::{Fixture, MockDesktop};
 
 #[test]
+fn official_read_receipts_flow_through_catalog_pins_and_metadata() {
+    let f = Fixture::new();
+    let history = codex_mobile_bridge::history::History::new(f.paths.codex_home.clone());
+    assert_eq!(history.metadata("chat", false).unwrap()["isUnread"], false);
+    let connection = Connection::open(f.paths.codex_home.join("state_5.sqlite")).unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO thread_read_receipts VALUES ('chat','turn-3','revision-1','turn-3');",
+        )
+        .unwrap();
+    std::fs::write(
+        f.paths.codex_home.join(".codex-global-state.json"),
+        json!({"pinned-thread-ids":["chat"]}).to_string(),
+    )
+    .unwrap();
+    for page in [
+        history.thread_list(None).unwrap(),
+        history.catalog(None, "", None, 30).unwrap(),
+    ] {
+        let rows = page["threads"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().find(|row| row["id"] == "chat").unwrap()["isUnread"],
+            true
+        );
+        assert_eq!(
+            rows.iter().find(|row| row["id"] == "other").unwrap()["isUnread"],
+            false
+        );
+    }
+    assert_eq!(history.metadata("chat", false).unwrap()["isUnread"], true);
+    connection
+        .execute(
+            "UPDATE thread_read_receipts SET first_unread_turn=NULL WHERE thread_id='chat'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(history.metadata("chat", false).unwrap()["isUnread"], false);
+    connection.execute("UPDATE thread_read_receipts SET first_unread_turn='turn-4',revision='revision-2' WHERE thread_id='chat'", []).unwrap();
+    assert_eq!(history.metadata("chat", false).unwrap()["isUnread"], true);
+}
+
+#[test]
 fn archived_catalog_preserves_archive_state_and_rejects_active_cursor() {
     let f = Fixture::new();
     let connection = Connection::open(f.paths.codex_home.join("state_5.sqlite")).unwrap();

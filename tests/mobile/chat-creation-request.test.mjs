@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { computed, createSSRApp, defineComponent, h, ref } from 'vue';
+import { createSSRApp, defineComponent, h, ref } from 'vue';
 import { renderToString } from '@vue/server-renderer';
 import { compileScript, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
@@ -39,12 +39,13 @@ async function render(item) {
     './itemPresentation': presentation,
     './subagentPresentation': subagentPresentation,
     './SubagentActivity.vue': { default: empty },
+    './FileDiff.vue': { default: empty },
+    './ActivityIcon.vue': { default: empty },
     '../../components/CollapseMotion.vue': { default: empty },
     './useConversationHistory': {
       useConversationDisclosure: () => ref(false),
       useConversationItemDetail: () => ({ detail: ref(), version: ref(), save() {} }),
     },
-    './useStreamText': { useStreamText: value => computed(value) },
   };
   const module = { exports: {} };
   new Function('require', 'module', 'exports', compiled)(

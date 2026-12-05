@@ -1,11 +1,54 @@
-import { onScopeDispose, ref, watch } from 'vue';
+import { onScopeDispose, ref, toRaw, watch } from 'vue';
 import { ApiError, request, threadUrl } from '../api.ts';
 import type { QueueSnapshot, StreamSnapshot, StreamUpdate, ThreadItem, Turn } from '../types';
 import { desktopEvents } from '../desktopEvents.ts';
 
 export class StreamBaselineError extends Error {}
 
+const turnPositions = new WeakMap<Turn[], Map<string, number>>();
+const itemPositions = new WeakMap<ThreadItem[], Map<string, number>>();
+
+function appendText(item: ThreadItem | undefined, offset: number, text: string): ThreadItem {
+  const deferred = item?.deferredText;
+  const length = deferred ? deferred.length + deferred.tail.length : item?.text?.length;
+  if (item?.type !== 'agentMessage' || length !== offset) throw new StreamBaselineError('消息已变化，正在重新同步…');
+  return deferred ? { ...item, deferredText: { ...deferred, tail: deferred.tail + text } } : { ...item, text: item.text + text };
+}
+
 export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
+  if (!update.turns) {
+    if (!update.updates?.length && !update.textAppends?.length) return turns;
+    const source = toRaw(turns);
+    const positions = turnPositions.get(source) ?? new Map(source.map((turn, index) => [turn.id, index]));
+    turnPositions.set(source, positions);
+    const result = source.slice();
+    const changed = new Set<number>();
+    function updateItem(turnId: string, itemId: string, replace: (item: ThreadItem) => ThreadItem) {
+      const position = positions.get(turnId);
+      const turn = position === undefined ? undefined : result[position];
+      if (!turn || position === undefined) throw new StreamBaselineError('消息已变化，正在重新同步…');
+      const items = toRaw(turn.items);
+      let indexes = itemPositions.get(items);
+      if (!indexes) {
+        indexes = new Map(items.map((item, index) => [item.id, index]));
+        itemPositions.set(items, indexes);
+      }
+      const index = indexes.get(itemId);
+      if (index === undefined) {
+        throw new StreamBaselineError('消息已变化，正在重新同步…');
+      }
+      if (!changed.has(position)) {
+        result[position] = { ...turn, items: items.slice() };
+        itemPositions.set(result[position]!.items, indexes);
+        changed.add(position);
+      }
+      result[position]!.items[index] = replace(items[index]!);
+    }
+    for (const { turnId, item } of update.updates || []) updateItem(turnId, item.id, () => item);
+    for (const append of update.textAppends || []) updateItem(append.turnId, append.itemId, item => appendText(item, append.offset, append.text));
+    turnPositions.set(result, positions);
+    return result;
+  }
   const values = new Map(turns.map((turn) => [turn.id, turn]));
   const changes = new Map<string, ThreadItem[]>();
   for (const { turnId, item } of update.updates ?? []) {
@@ -15,26 +58,21 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
   }
   for (const append of update.textAppends || []) {
     const original = values.get(append.turnId)?.items.find(item => item.id === append.itemId);
-    if (original?.type !== 'agentMessage' || typeof original.text !== 'string' || original.text.length !== append.offset) {
-      throw new StreamBaselineError('消息已变化，正在重新同步…');
-    }
     const items = changes.get(append.turnId) || [];
-    items.push({ ...original, text: original.text + append.text });
+    items.push(appendText(items.slice().reverse().find(item => item.id === append.itemId) || original, append.offset, append.text));
     changes.set(append.turnId, items);
-  }
-  if (!update.turns) {
-    for (const [turnId, replacements] of changes) {
-      const turn = values.get(turnId)!;
-      const byId = new Map(replacements.map(item => [item.id, item]));
-      values.set(turnId, { ...turn, items: turn.items.map(item => byId.get(item.id) ?? item) });
-    }
-    return [...values.values()];
   }
   for (const { itemOrder, ...meta } of update.turns) {
     const current = values.get(meta.id);
     const items = new Map((current?.items || []).map((item) => [item.id, item]));
     for (const item of changes.get(meta.id) || []) items.set(item.id, item);
     const ordered = itemOrder.map((id) => items.get(id)).filter((item): item is ThreadItem => !!item);
+    if (meta.itemsPartial && current) {
+      const incomingIds = new Set(itemOrder);
+      const first = current.items.findIndex(item => incomingIds.has(item.id));
+      if (first < 0 && current.items.length) throw new StreamBaselineError('消息已变化，正在重新同步…');
+      ordered.unshift(...current.items.slice(0, Math.max(first, 0)));
+    }
     // 未变化的轮次保留引用，避免流式输出使已完成的正文与执行分组重新计算。
     if (current && ordered.length === current.items.length && ordered.every((item, index) => item === current.items[index])
       && Object.entries(meta).every(([key, value]) => current[key as keyof Turn] === value)) continue;
@@ -46,7 +84,7 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
 export function useThreadStream(options: {
   threadId: () => string;
   authenticated: () => boolean;
-  snapshot: (snapshot: StreamSnapshot) => void;
+  snapshot: (snapshot: StreamSnapshot, initial: boolean) => void;
   update: (update: StreamUpdate) => void;
   queue?: (queue: QueueSnapshot | null, threadId: string) => void;
   queueError?: (message: string | null, threadId: string) => void;
@@ -58,6 +96,9 @@ export function useThreadStream(options: {
   let stream: ReturnType<typeof desktopEvents> | undefined;
   let sessionCheck: AbortController | undefined;
   let lastActivity = Date.now();
+  let recoveryAttempts = 0;
+  let checkpoint: string | undefined;
+  let returnedFromBackground = false;
   // 桌面每 15 秒发送心跳，留三个周期确认静默断流。
   const quietTimeout = 45_000;
 
@@ -110,14 +151,21 @@ export function useThreadStream(options: {
     close();
     if (document.hidden || !options.authenticated() || !options.threadId()) return;
     const threadId = options.threadId();
-    const current = desktopEvents(threadUrl(threadId, 'events') + '?textAppends=1&compactTextAppends=1');
+    let initial = true;
+    const url = checkpoint
+      ? '/api/events?scope=thread&items=1&parts=1&threadId=' + encodeURIComponent(threadId) + '&checkpoint=' + encodeURIComponent(checkpoint)
+      : threadUrl(threadId, 'events') + '?textAppends=1&compactTextAppends=1&resume=1&items=1&parts=1';
+    const current = desktopEvents(url);
     stream = current;
     lastActivity = Date.now();
     status.value = 'connecting';
     error.value = '';
     const relevant = () => stream === current && options.threadId() === threadId;
     const received = (connection: string, syncError?: string | null) => {
-      if (connection === 'live') cancelSessionCheck();
+      if (connection === 'live') {
+        cancelSessionCheck();
+        recoveryAttempts = 0;
+      }
       lastActivity = Date.now();
       loading.value = false;
       if (connection === 'live' || syncError === null) {
@@ -135,13 +183,24 @@ export function useThreadStream(options: {
       if (!relevant()) return;
       const snapshot = JSON.parse((event as MessageEvent).data) as StreamSnapshot;
       received(snapshot.connection, snapshot.syncError);
-      options.snapshot(snapshot);
+      options.snapshot(snapshot, initial);
+      checkpoint = snapshot.checkpoint;
+      initial = false;
+    });
+    current.addEventListener('ready', event => {
+      if (!relevant()) return;
+      const value = JSON.parse((event as MessageEvent).data) as Pick<StreamSnapshot, 'connection' | 'checkpoint' | 'syncError'>;
+      if (!checkpoint) { connect(); return; }
+      checkpoint = value.checkpoint;
+      received(value.connection, value.syncError);
+      initial = false;
     });
     current.addEventListener('update', (event) => {
       if (!relevant()) return;
       const update = JSON.parse((event as MessageEvent).data) as StreamUpdate;
       try {
         options.update(update);
+        if (update.checkpoint) checkpoint = update.checkpoint;
         received(update.connection);
       } catch (failure) {
         if (!(failure instanceof StreamBaselineError)) throw failure;
@@ -149,7 +208,8 @@ export function useThreadStream(options: {
         close();
         status.value = 'connecting';
         error.value = failure.message;
-        void checkSession(true);
+        checkpoint = undefined;
+        connect();
       }
     });
     current.addEventListener('desktop-error', (event) => {
@@ -179,24 +239,46 @@ export function useThreadStream(options: {
     };
   }
 
-  function resume() {
+  function resume(event?: Event) {
     if (document.hidden) {
+      returnedFromBackground = true;
       cancelSessionCheck();
       return;
     }
-    if (!stream || status.value === 'disconnected' || Date.now() - lastActivity >= quietTimeout) connect();
+    if (checkpoint && returnedFromBackground) {
+      returnedFromBackground = false;
+      recoveryAttempts = 0;
+      connect();
+      return;
+    }
+    // 回前台时已有一个心跳周期没收到数据就补快照，避免等满静默断流时限。
+    const silenceLimit = event?.type === 'visibilitychange' || event?.type === 'pageshow' ? 15_000 : quietTimeout;
+    if (!stream || status.value === 'disconnected' || Date.now() - lastActivity >= silenceLimit) {
+      recoveryAttempts = 0;
+      connect();
+    }
   }
 
   // 浏览器未报告断线时，连续三个心跳周期无响应也重新拉取快照。
   const watchdog = setInterval(() => {
     if (document.hidden || !options.authenticated() || !options.threadId() || sessionCheck) return;
-    if (Date.now() - lastActivity < quietTimeout) return;
-    status.value = 'disconnected';
-    error.value = '连接已中断，正在重新同步…';
-    void checkSession(true);
+    if (status.value === 'disconnected') {
+      // 中转心跳不代表 core 订阅仍在工作；有限补订阅，持续失败保留错误供手动重试。
+      if (recoveryAttempts >= 3) return;
+      recoveryAttempts++;
+    } else {
+      if (Date.now() - lastActivity < quietTimeout) return;
+      status.value = 'disconnected';
+      error.value = '连接已中断，正在重新同步…';
+    }
+    if (checkpoint) connect();
+    else void checkSession(true);
   }, 5_000);
 
   watch([options.threadId, options.authenticated], ([threadId, authenticated]) => {
+    recoveryAttempts = 0;
+    checkpoint = undefined;
+    returnedFromBackground = false;
     loading.value = !!threadId && authenticated;
     connect();
   }, { immediate: true });

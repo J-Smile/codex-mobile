@@ -1,15 +1,340 @@
 use crate::test_support as support;
 use codex_mobile_bridge::{
     app_server::AppServerConnection,
-    config::MessageModel,
+    config::{MessageModel, ServiceConfig},
     desktop::{Desktop, QueueChange},
     history::History,
+    http::Bridge,
     session::Session,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::{sync::Arc, time::Duration};
 use support::{Fixture, MockDesktop};
+
+#[tokio::test]
+async fn unopened_catalog_threads_use_batch_runtime_status_and_preserve_history_metadata() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let id = crate::native_test_support::CHAT;
+    let other = crate::native_test_support::OTHER;
+    let database = rusqlite::Connection::open(f.paths.codex_home.join("state_5.sqlite")).unwrap();
+    for (before, after) in [("chat", id), ("other", other)] {
+        database
+            .execute(
+                "UPDATE threads SET id=? WHERE id=?",
+                rusqlite::params![after, before],
+            )
+            .unwrap();
+    }
+    database
+        .execute(
+            "INSERT INTO thread_read_receipts VALUES (?,'unread-turn','1','unread-turn')",
+            [id],
+        )
+        .unwrap();
+    let history =
+        rusqlite::Connection::open(f.paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+    history
+        .execute(
+            "UPDATE thread_turns SET thread_id=? WHERE thread_id='chat'",
+            [id],
+        )
+        .unwrap();
+    history
+        .execute(
+            "UPDATE thread_items SET thread_id=? WHERE thread_id='chat'",
+            [id],
+        )
+        .unwrap();
+    std::fs::write(f.paths.codex_home.join(".codex-global-state.json"), json!({
+        "pinned-thread-ids":[id],"local-projects":{"desktop-project":{"name":"保留项目","rootPaths":["/fixture/project"]}},
+        "thread-project-assignments":{id:{"projectKind":"local","projectId":"desktop-project"}}
+    }).to_string()).unwrap();
+    mock.set_thread(id, support::official_thread(id, true))
+        .await;
+    mock.set_thread(other, support::official_thread(other, false))
+        .await;
+    mock.native_threads
+        .lock()
+        .await
+        .push(support::native_thread(id, json!("desktop-project")));
+    let app = Bridge::open(
+        f.paths.clone(),
+        ServiceConfig {
+            port: 0,
+            bind: "127.0.0.1".into(),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    app.session.enable_shared_fixture();
+    app.session.connect().await.unwrap();
+    let server = app.start().await.unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", server.address);
+    let login = client
+        .post(format!("{base}/api/login"))
+        .json(&json!({"accessKey":app.auth.lock().await.key()}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let before = app.history.thread_list(None).unwrap();
+    assert_eq!(before["threads"][0]["status"], "idle");
+    let paths = [
+        "threads",
+        "thread-catalog?projectId=desktop-project",
+        "thread-catalog?query=样例",
+    ];
+    for (index, route) in paths.iter().enumerate() {
+        let response = client
+            .get(format!("{base}/api/{route}"))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let page: Value = response.json().await.unwrap();
+        let row = page["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(row["status"]["type"], "active");
+        assert_eq!(row["projectId"], "desktop-project");
+        assert_eq!(row["isUnread"], true);
+        assert_eq!(row["title"], "样例 chat");
+        if index == 0 {
+            assert_eq!(row["pinnedIndex"], 1);
+            let mut original = before.clone();
+            for row in original["threads"].as_array_mut().unwrap() {
+                row["status"] =
+                    json!({"type":if row["id"] == id {"active"} else {"idle"},"activeFlags":[]});
+                if row["id"] == other {
+                    row["status"] = json!({"type":"idle"});
+                }
+            }
+            assert_eq!(page["threads"], original["threads"]);
+            assert_eq!(page["nextCursor"], before["nextCursor"]);
+        }
+        assert_eq!(mock.count("thread/list").await, index + 1);
+    }
+    assert_eq!(mock.count("thread/read").await, 0);
+    assert_eq!(mock.count("thread/resume").await, 0);
+    // 已打开的Follow仍为active，目录必须采用官方批量接口的新idle状态。
+    let follow = app.desktop.subscribe(id);
+    assert_eq!(
+        app.desktop.snapshot(id).await.unwrap()["thread"]["status"]["type"],
+        "active"
+    );
+    mock.set_thread(id, support::official_thread(id, false))
+        .await;
+    let page: Value = client
+        .get(format!("{base}/api/threads"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["threads"][0]["status"]["type"], "idle");
+    assert_eq!(
+        follow.borrow().snapshot.as_ref().unwrap()["thread"]["status"]["type"],
+        "active"
+    );
+    let reads = mock.count("thread/list").await;
+    let archived = client
+        .get(format!("{base}/api/thread-catalog?archived=true"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(archived.status(), 200);
+    assert_eq!(mock.count("thread/list").await, reads);
+    mock.reject_thread_list.store(true, Ordering::Release);
+    let failed = client
+        .get(format!("{base}/api/threads"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert!(!failed.status().is_success());
+    mock.reject_thread_list.store(false, Ordering::Release);
+    let recovered = client
+        .get(format!("{base}/api/threads"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recovered.status(), 200);
+    assert_eq!(mock.count("turn/start").await, 0);
+    assert_eq!(mock.count("turn/steer").await, 0);
+    drop(follow);
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn catalog_runtime_status_batches_pins_and_does_not_change_page_membership() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let desktop = desktop(&f).await;
+    let mut rows = Vec::new();
+    for index in 0..205 {
+        let id = uuid::Uuid::new_v4().to_string();
+        mock.set_thread(&id, support::official_thread(&id, index % 2 == 0))
+            .await;
+        rows.push(json!({"id":id,"status":"idle","title":"历史标题","pinnedIndex":index + 1,"isUnread":true}));
+    }
+    let mut page = json!({"threads":rows,"nextCursor":"preserved-cursor"});
+    let original = page.clone();
+    desktop.apply_catalog_status(&mut page).await.unwrap();
+    assert_eq!(mock.count("thread/list").await, 3);
+    assert_eq!(page["threads"].as_array().unwrap().len(), 205);
+    assert_eq!(page["nextCursor"], original["nextCursor"]);
+    for (index, row) in page["threads"].as_array().unwrap().iter().enumerate() {
+        let mut expected = original["threads"][index].clone();
+        expected["status"] = json!(if index % 2 == 0 {
+            json!({"type":"active","activeFlags":[]})
+        } else {
+            json!({"type":"idle"})
+        });
+        assert_eq!(row, &expected);
+    }
+    for call in mock
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| call["method"] == "thread/list")
+    {
+        assert!(
+            call["params"]["includedThreadIds"]
+                .as_array()
+                .unwrap()
+                .len()
+                <= 100
+        );
+        assert_eq!(call["params"]["useStateDbOnly"], true);
+    }
+    assert_eq!(mock.count("thread/read").await, 0);
+    assert_eq!(mock.count("thread/resume").await, 0);
+    desktop.close().await;
+    desktop.session.close().await;
+}
+
+#[tokio::test]
+async fn queued_images_use_existing_attachment_scope_and_expire_with_queue() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let app = Bridge::open(
+        f.paths.clone(),
+        ServiceConfig {
+            port: 0,
+            bind: "127.0.0.1".into(),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    app.session.enable_shared_fixture();
+    let server = app.start().await.unwrap();
+    let id = create(&app.desktop, &f, &mock).await;
+    let other = create(&app.desktop, &f, &mock).await;
+    let image = f.temp.path().join("queue.png");
+    std::fs::write(&image, b"synthetic-image").unwrap();
+    app.desktop
+        .enqueue(
+            &id,
+            "图片说明",
+            "queue-image",
+            &[json!({"localPath":image})],
+        )
+        .await
+        .unwrap();
+    let queue = app.desktop.queue(&id).await.unwrap();
+    assert_eq!(queue["messages"][0]["images"], json!([image]));
+    let message = queue["messages"][0]["id"].as_str().unwrap();
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", server.address);
+    let image_request = |thread: &str, message: &str, path: &str| {
+        http.get(format!("{base}/api/threads/{thread}/attachment"))
+            .query(&[("queueMessageId", message), ("path", path)])
+    };
+    assert_eq!(
+        image_request(&id, message, image.to_str().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let key = app.auth.lock().await.key().to_string();
+    let login = http
+        .post(format!("{base}/api/login"))
+        .json(&json!({"accessKey":key}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let response = image_request(&id, message, image.to_str().unwrap())
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(response.bytes().await.unwrap().as_ref(), b"synthetic-image");
+    for (thread, message, path) in [
+        (&id, message, "/unreferenced.png"),
+        (&other, message, image.to_str().unwrap()),
+        (&id, "missing", image.to_str().unwrap()),
+    ] {
+        assert_eq!(
+            image_request(thread, message, path)
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    app.desktop
+        .update_queue(
+            &id,
+            QueueChange::parse(
+                json!({"action":"delete","messageId":message,"revision":queue["revision"]}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        image_request(&id, message, image.to_str().unwrap())
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    server.stop().await.unwrap();
+}
 
 pub(super) async fn desktop(f: &Fixture) -> Arc<Desktop> {
     let session = Session::new(f.paths.clone());
@@ -57,6 +382,78 @@ async fn snapshot_matching(
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn burst_events_resync_without_readonly_state_or_replaying_tasks() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let desktop = desktop(&f).await;
+    let id = create(&desktop, &f, &mock).await;
+    let mut updates = desktop.subscribe(&id);
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        updates.wait_for(|view| view.owner.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let connection = desktop.session.connect().await.unwrap();
+    let owner = updates.borrow().owner.clone();
+    for round in 0..5 {
+        let mut latest = support::official_thread(&id, round < 4);
+        let text = format!("已补齐第{round}批正文🙂");
+        let status = if round < 4 { "inProgress" } else { "completed" };
+        latest["thread"]["turns"] = json!([{"id":"burst-turn","status":status,"items":[
+            {"id":"burst-reply","type":"agentMessage","text":text}
+        ]}]);
+        mock.set_thread(&id, latest).await;
+        // 模拟已实际观察到的突发事件超过接收缓冲，不依赖机器快慢制造落后。
+        for sequence in 0..if round < 4 { 512 } else { 1 } {
+            connection.events.send(codex_mobile_bridge::app_server::AppServerEvent::Notification {
+                connection_id: connection.id.clone(), sequence,
+                message: if round == 4 { json!({"method":"codexMobile/resync","params":{}}) }
+                else { json!({"method":"item/agentMessage/delta","params":{
+                    "threadId":id,"turnId":"burst-turn","itemId":"burst-reply","delta":"片段"
+                }}) },
+            }).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                updates.changed().await.unwrap();
+                let view = updates.borrow_and_update().clone();
+                assert!(
+                    view.error.is_none(),
+                    "事件补齐不应制造断线：{:?}",
+                    view.error
+                );
+                assert_eq!(view.owner, owner);
+                let snapshot = view.snapshot.unwrap();
+                assert_eq!(snapshot["connection"], "live");
+                if snapshot["turns"].as_array().unwrap().iter().any(|turn| {
+                    turn["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|item| item["text"] == text)
+                }) {
+                    assert_eq!(
+                        snapshot["turns"].as_array().unwrap().last().unwrap()["status"],
+                        status
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(mock.count("thread/resume").await, 6);
+    assert_eq!(mock.count("turn/start").await, 0);
+    assert_eq!(mock.count("turn/steer").await, 0);
+    assert_eq!(mock.count("thread/unsubscribe").await, 0);
+    desktop.close().await;
+    desktop.session.close().await;
 }
 
 #[tokio::test]
@@ -1230,6 +1627,129 @@ async fn queue_rejects_unowned_threads_and_malformed_edit_before_writing() {
     })).unwrap()).await.unwrap_err();
     assert!(failure.before_send);
     assert_eq!(mock.count("thread/queue/update").await, 0);
+    desktop.close().await;
+    desktop.session.close().await;
+}
+
+#[tokio::test]
+async fn slow_queue_reads_do_not_delay_turn_completion_or_lose_queue_changes() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let desktop = desktop(&f).await;
+    let id = create(&desktop, &f, &mock).await;
+    let active = support::official_thread(&id, true);
+    mock.set_thread(&id, active.clone()).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *mock.queue_read_gate.lock().await = Some(gate.clone());
+    let queued = json!({
+        "id":"queued","clientUserMessageId":"queued","input":[{"type":"text","text":"等待执行"}]
+    });
+    mock.queues
+        .lock()
+        .await
+        .insert(id.clone(), vec![queued.clone()]);
+    let mut updates = desktop.subscribe(&id);
+    let mut expected_reads = 1;
+    for initial in [true, false] {
+        let mut turn = active["thread"]["turns"][0].clone();
+        if !initial {
+            turn["id"] = json!("next-turn");
+            mock.queues
+                .lock()
+                .await
+                .insert(id.clone(), vec![queued.clone()]);
+            mock.broadcasts
+                .send(json!({"method":"turn/started","params":{
+                    "threadId":id,"turn":turn
+                }}))
+                .unwrap();
+            mock.broadcasts
+                .send(json!({"method":"thread/queue/changed","params":{"threadId":id}}))
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while mock.count("thread/queue/list").await < expected_reads {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let started = std::time::Instant::now();
+        let mut completed = turn;
+        completed["status"] = json!("completed");
+        completed["items"][0]["text"] = json!(if initial {
+            "首次读取期间已完成"
+        } else {
+            "刷新期间已完成"
+        });
+        mock.broadcasts
+            .send(json!({"method":"turn/completed","params":{"threadId":id,"turn":completed}}))
+            .unwrap();
+        mock.broadcasts.send(json!({"method":"thread/status/changed","params":{"threadId":id,"status":{"type":"idle"}}})).unwrap();
+        // 等待中的队列回执仍包含旧条目；新通知必须在其返回后再读取一次。
+        mock.queues.lock().await.insert(id.clone(), vec![]);
+        mock.broadcasts
+            .send(json!({"method":"thread/queue/changed","params":{"threadId":id}}))
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            updates.wait_for(|view| {
+                view.snapshot.as_ref().is_some_and(|snapshot| {
+                    let latest = snapshot["turns"]
+                        .as_array()
+                        .and_then(|turns| turns.last())
+                        .unwrap();
+                    snapshot["thread"]["status"]["type"] == "idle"
+                        && latest["status"] == "completed"
+                        && latest["items"][0]["text"] == completed["items"][0]["text"]
+                })
+            }),
+        )
+        .await
+        .expect("任务完成不能等待队列回执")
+        .unwrap();
+        eprintln!(
+            "queue-held completion: initial={initial}, elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+        assert!(updates.borrow().error.is_none());
+        assert_eq!(mock.count("thread/queue/list").await, expected_reads);
+        gate.add_permits(1);
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            updates.wait_for(|view| {
+                view.queue
+                    .as_ref()
+                    .is_some_and(|queue| queue["messages"][0]["id"] == "queued")
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        expected_reads += 1;
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while mock.count("thread/queue/list").await < expected_reads {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        gate.add_permits(1);
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            updates.wait_for(|view| {
+                view.queue
+                    .as_ref()
+                    .is_some_and(|queue| queue["messages"] == json!([]))
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        expected_reads += 1;
+    }
+    assert_eq!(mock.count("turn/start").await, 0);
+    assert_eq!(mock.count("turn/steer").await, 0);
     desktop.close().await;
     desktop.session.close().await;
 }

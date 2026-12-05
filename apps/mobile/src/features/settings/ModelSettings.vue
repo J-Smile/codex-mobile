@@ -20,7 +20,7 @@ const customModel = ref(false);
 const fieldsDisabled = computed(() => !loaded.value || loading.value || !props.connected);
 const inheritLabel = computed(() => props.newThread ? '桌面默认' : '沿用当前对话');
 const modelName = (value: string) => value.replace(/^gpt-/, '').replace(/(^|[- ])([a-z])/g, (_, prefix, char) => (prefix ? ' ' : '') + char.toUpperCase());
-const effortName = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
+const effortName = (value: string) => ({ none: '无', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高', ultra: '超高' }[value] || value);
 const currentModel = computed(() => props.newThread ? '' : props.thread?.model || '');
 const currentEffort = computed(() => props.newThread ? '' : props.thread?.reasoningEffort || '');
 const modelLabel = computed(() => modelName(props.selection.model || currentModel.value || (props.newThread ? '桌面默认' : 'Codex')));

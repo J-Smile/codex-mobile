@@ -116,6 +116,8 @@ async fn claim(
     if !linked {
         return Err(StatusCode::CONFLICT);
     }
+    let (account, _) = relay.mobile_session(session)?;
+    let _ = relay.account_changes.send(Some(account.id));
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -5,7 +5,67 @@ import { recentThreads, threadActive, useThreadCatalog } from '../../apps/mobile
 
 const settle = async () => { await new Promise((resolve) => setImmediate(resolve)); await nextTick(); };
 
-function fixture(t) {
+test('目录事件直接更新未打开聊天，健康一分钟没有轮询，回前台带版本核对', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  const calls = [], streams = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push(url);
+    if (url === '/api/projects') return Response.json({ projects: [], capabilities: { catalogEvents: true } });
+    if (url === '/api/session') return Response.json({ capabilities: { catalogEvents: true } });
+    if (url === '/api/threads') return Response.json({ threads: [], nextCursor: null });
+    assert.ok(url.startsWith('/api/events?scope=catalog&parts=1'));
+    const stream = {};
+    const body = new ReadableStream({ start(controller) {
+      stream.controller = controller;
+      options.signal.addEventListener('abort', () => { stream.closed = true; controller.close(); });
+    } });
+    streams.push(stream);
+    return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+  };
+  await f.catalog.refresh();
+  await settle();
+  const send = (value) => streams.at(-1).controller.enqueue(new TextEncoder().encode('event: scope\ndata: ' + JSON.stringify(value) + '\n\n'));
+  const data = { threads: [{ id: 'unopened', title: '其他聊天', status: 'active' }], projects: [], nextCursor: null, capabilities: { catalogEvents: true } };
+  send({ scope: 'catalog', epoch: 'instance', revision: 1, mode: 'snapshot', data });
+  await settle();
+  assert.equal(threadActive(f.catalog.threads.value[0]), true);
+  data.threads[0].status = 'idle';
+  send({ scope: 'catalog', epoch: 'instance', revision: 2, mode: 'snapshot', data });
+  await settle();
+  assert.equal(threadActive(f.catalog.threads.value[0]), false);
+  t.mock.timers.tick(30_000);
+  streams.at(-1).controller.enqueue(new TextEncoder().encode('event: heartbeat\ndata: {}\n\n'));
+  await settle();
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.deepEqual(calls, ['/api/projects', '/api/threads', '/api/events?scope=catalog&parts=1']);
+  const rows = f.catalog.threads.value;
+  f.document.hidden = true;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(streams[0].closed, true);
+  f.document.hidden = false;
+  for (const event of ['visibilitychange', 'pageshow', 'focus']) (event === 'visibilitychange' ? f.document : f.window).dispatchEvent(new Event(event));
+  await settle();
+  assert.equal(streams.length, 2);
+  assert.equal(calls.at(-1), '/api/events?scope=catalog&parts=1&epoch=instance&revision=2');
+  send({ scope: 'catalog', epoch: 'instance', revision: 2, mode: 'ready' });
+  await settle();
+  assert.equal(f.catalog.threads.value, rows);
+  t.mock.timers.tick(45_000);
+  await settle();
+  assert.equal(streams[1].closed, true, '静默断流由订阅入口恢复');
+  t.mock.timers.tick(800);
+  await settle();
+  assert.equal(streams.length, 3);
+  assert.equal(calls.at(-1), '/api/events?scope=catalog&parts=1&epoch=instance&revision=2');
+  f.authenticated.value = false;
+  await settle();
+  assert.equal(streams[2].closed, true);
+  assert.equal(f.catalog.threads.value.length, 0);
+});
+
+function fixture(t, options = {}) {
   const original = Object.fromEntries(['document', 'window', 'fetch'].map((key) => [key, globalThis[key]]));
   const document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => null });
   const window = new EventTarget();
@@ -22,7 +82,7 @@ function fixture(t) {
     throw new Error('旧游标或重复翻页：' + url);
   } });
   const scope = effectScope();
-  const catalog = scope.run(() => useThreadCatalog({ authenticated: () => authenticated.value,
+  const catalog = scope.run(() => useThreadCatalog({ ...options, authenticated: () => authenticated.value,
     expired: () => { expired++; authenticated.value = false; } }));
   t.after(() => {
     scope.stop();
@@ -100,8 +160,21 @@ test('多个项目共用历史游标，跳过空页并各自取按更新时间�
   assert.equal(f.catalog.hasMoreProjectHistory.value, false);
 });
 
+test('桌面项目预览保留五条，首屏刷新后历史预览与来源不丢失', async t => {
+  const f = fixture(t, { previewCount: 5 });
+  await f.catalog.refresh();
+  globalThis.fetch = async url => {
+    if (url === '/api/threads') return Response.json({ threads: [{ id: 'recent', projectId: 'project', updatedAt: 100 }], nextCursor: 'page-1' });
+    return Response.json({ threads: Array.from({ length: 6 }, (_, index) => ({ id: 'past-' + index, projectId: 'project', updatedAt: 99 - index })), nextCursor: null });
+  };
+  await f.catalog.loadProjectHistory();
+  await f.catalog.loadThreads();
+  assert.deepEqual(f.catalog.latestByProject.value.get('project').map(thread => thread.id), ['recent', 'past-0', 'past-1', 'past-2', 'past-3']);
+  assert.equal(f.catalog.hasMoreProjectHistory.value, false);
+});
+
 test('前台持续打开时定期刷新，后台停止发请求，销毁后清理监听', async (t) => {
-  t.mock.timers.enable({ apis: ['setInterval'] });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fixture(t);
   await f.catalog.refresh();
   f.publish();
@@ -119,6 +192,86 @@ test('前台持续打开时定期刷新，后台停止发请求，销毁后清�
   t.mock.timers.tick(30_000);
   await settle();
   assert.equal(f.calls.length, count);
+});
+
+test('手机聊天完成后继续两秒刷新，不因空闲延迟新任务状态', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  let active = true;
+  let reads = 0;
+  globalThis.fetch = async url => {
+    if (url === '/api/projects') return Response.json({ projects: [] });
+    reads++;
+    return Response.json({ threads: [{ id: 'chat', title: '运行状态', status: active ? 'active' : 'idle', isUnread: !active }], nextCursor: null });
+  };
+  await f.catalog.refresh();
+  active = false;
+  t.mock.timers.tick(2_000);
+  await settle();
+  assert.equal(reads, 2);
+  assert.equal(f.catalog.threads.value[0].isUnread, true);
+  t.mock.timers.tick(2_000);
+  await settle();
+  assert.equal(reads, 3);
+  t.mock.timers.tick(28_000);
+  await settle();
+  assert.equal(reads, 4);
+});
+
+test('双端未打开的聊天从空闲开始也两秒发现运行和完成，后台停止刷新', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  let status = 'idle';
+  let unread = false;
+  const calls = [];
+  globalThis.fetch = async url => {
+    calls.push(url);
+    if (url === '/api/projects') return Response.json({ projects: [{ projectId: 'project' }] });
+    assert.equal(url, '/api/threads', '状态刷新不打开或订阅任何聊天');
+    return Response.json({ threads: [{ id: 'unopened', title: '未打开的聊天', projectId: 'project', status, isUnread: unread }], nextCursor: null });
+  };
+  await f.catalog.refresh();
+  status = 'active';
+  t.mock.timers.tick(2_000);
+  await settle();
+  assert.equal(threadActive(f.catalog.knownThreads.value[0]), true);
+  assert.equal(threadActive(f.catalog.latestByProject.value.get('project')[0]), true);
+  status = 'idle';
+  unread = true;
+  t.mock.timers.tick(2_000);
+  await settle();
+  assert.equal(threadActive(f.catalog.knownThreads.value[0]), false);
+  assert.equal(f.catalog.latestByProject.value.get('project')[0].isUnread, true);
+  const count = calls.length;
+  f.document.hidden = true;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.equal(calls.length, count);
+});
+
+test('已读回执只更新未读标记，保留等待期间的标题和执行状态', async t => {
+  const f = fixture(t);
+  await f.catalog.refresh();
+  const thread = { ...f.catalog.threads.value[0], isUnread: true };
+  f.catalog.updateCatalogThread(thread);
+  let finish;
+  globalThis.fetch = async (url, options) => {
+    assert.equal(url, '/api/threads/recent/manage?action=read');
+    assert.deepEqual(JSON.parse(options.body), { read: true });
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const pending = f.catalog.markThreadRead(thread);
+  f.catalog.updateCatalogThread({ id: 'recent', title: '新标题', status: 'active' });
+  finish(Response.json({ threadId: 'recent', read: true }));
+  await pending;
+  assert.equal(f.catalog.threads.value[0].isUnread, false);
+  assert.equal(f.catalog.threads.value[0].title, '新标题');
+  assert.equal(f.catalog.threads.value[0].status, 'active');
+  f.catalog.updateCatalogThread({ id: 'recent', isUnread: true });
+  globalThis.fetch = async () => Response.json({ message: '官方未确认' }, { status: 503 });
+  await assert.rejects(f.catalog.markThreadRead(thread), /官方未确认/);
+  assert.equal(f.catalog.threads.value[0].isUnread, true);
 });
 
 test('多次恢复合并请求，刷新失败保留旧内容并允许重试', async (t) => {

@@ -8,8 +8,6 @@ type MessageInput = { prompt: string; images: string[] } & MessageModel;
 export interface OperationReceipt {
   threadId?: string;
   firstTurnAccepted?: boolean;
-  firstTurnPending?: boolean;
-  execution?: 'mobile';
   status?: string;
 }
 export interface PendingOperation {

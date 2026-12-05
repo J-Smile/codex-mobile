@@ -25,7 +25,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -46,6 +46,7 @@ struct Relay {
     approvals: desktop_approval::Approvals,
     desktop_links: desktop_link::DesktopLinks,
     online: OnlineDesktops,
+    account_changes: broadcast::Sender<Option<String>>,
 }
 
 struct Desktop {
@@ -58,6 +59,14 @@ struct MobileSession {
     sender: mpsc::Sender<Bytes>,
     key: SessionKey,
     closed: CancellationToken,
+    uploads: CancellationToken,
+}
+
+impl Drop for MobileSession {
+    fn drop(&mut self) {
+        // 显式关闭仍让SSE排空已提交帧，只取消尚未完成的上行HTTP读取。
+        self.uploads.cancel();
+    }
 }
 
 enum DesktopEvent {
@@ -82,6 +91,7 @@ impl Drop for DesktopRegistration {
             .is_some_and(|current| Arc::ptr_eq(current, &self.desktop))
         {
             online.remove(&self.key);
+            let _ = self.relay.account_changes.send(Some(self.key.0.clone()));
         }
     }
 }
@@ -191,6 +201,7 @@ impl Relay {
             account,
             desktops,
             has_passkey,
+            account_events: true,
         })
     }
 
@@ -217,6 +228,7 @@ impl Relay {
     }
 
     fn close_session(&self, key: SessionKey) {
+        let _ = self.account_changes.send(None);
         let online = self.online.lock().unwrap();
         for desktop in online.values() {
             for session in desktop.sessions.lock().unwrap().values() {
@@ -274,6 +286,57 @@ struct AccountView {
     desktops: Vec<ListedDesktop>,
     #[serde(rename = "hasPasskey")]
     has_passkey: bool,
+    #[serde(rename = "accountEvents")]
+    account_events: bool,
+}
+
+async fn account_events(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let key = session_key(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    // 先订阅再读基线，登记与初读交错时仍能补上变化。
+    let changes = relay.account_changes.subscribe();
+    let (account, _) = relay.mobile_session(key)?;
+    let owner = account.id.clone();
+    let initial = relay.account_view(account)?;
+    let initial = serde_json::to_string(&initial).unwrap();
+    let events = futures_util::stream::unfold(
+        (relay, changes, owner, Some(initial)),
+        move |(relay, mut changes, owner, initial)| async move {
+            if let Some(initial) = initial {
+                return Some((
+                    Event::default().event("account").data(initial),
+                    (relay, changes, owner, None),
+                ));
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                let changed = tokio::select! {
+                    change = changes.recv() => match change {
+                        Ok(Some(id)) if id != owner => continue,
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => true,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    },
+                    _ = tokio::time::sleep_until(deadline) => false,
+                };
+                let (account, _) = relay.mobile_session(key).ok()?;
+                if account.id != owner {
+                    return None;
+                }
+                let event = if changed {
+                    Event::default()
+                        .event("account")
+                        .data(serde_json::to_string(&relay.account_view(account).ok()?).ok()?)
+                } else {
+                    // 存活与会话校验不查询设备目录，不用心跳替代业务变化事件。
+                    Event::default().event("heartbeat").data("0")
+                };
+                return Some((event, (relay, changes, owner, None)));
+            }
+        },
+    );
+    Ok(event_stream(events))
 }
 
 async fn get_account(
@@ -334,9 +397,10 @@ async fn remove_desktop(
     {
         return Err(StatusCode::NOT_FOUND);
     }
-    if let Some(desktop) = online.remove(&(account.id, id)) {
+    if let Some(desktop) = online.remove(&(account.id.clone(), id)) {
         desktop.closed.cancel();
     }
+    let _ = relay.account_changes.send(Some(account.id));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -408,6 +472,7 @@ async fn desktop_events(
         Entry::Occupied(_) => return Err(StatusCode::CONFLICT),
     }
     let closed = desktop.closed.clone();
+    let _ = relay.account_changes.send(Some(key.0.clone()));
     let guard = DesktopRegistration {
         relay,
         key,
@@ -474,6 +539,7 @@ async fn mobile_events(
                 sender,
                 key,
                 closed: closed.clone(),
+                uploads: closed.child_token(),
             },
         );
         (close, remaining)
@@ -532,25 +598,71 @@ async fn mobile_send(
 async fn desktop_send(
     State(relay): State<Relay>,
     Path(id): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: axum::extract::Request,
 ) -> Result<StatusCode, StatusCode> {
-    let key = relay.desktop_key(&headers, id)?;
-    let session = session_id(&headers)?;
+    let key = relay.desktop_key(request.headers(), id)?;
+    let session = session_id(request.headers())?;
     let desktop = relay.desktop(&key)?;
-    let sender = desktop
+    let (sender, uploads) = desktop
         .sessions
         .lock()
         .unwrap()
         .get(&session)
         .filter(|session| !session.closed.is_cancelled())
-        .map(|session| session.sender.clone())
+        .map(|session| (session.sender.clone(), session.uploads.clone()))
         .ok_or(StatusCode::NOT_FOUND)?;
-    // 等待手机下行队列腾出空间只阻塞当前会话。
-    tokio::time::timeout(Duration::from_secs(10), sender.send(body))
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+    if request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|length| length > MAX_BATCH_BYTES)
+    {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let mut body = request.into_body().into_data_stream();
+    let mut pending = Vec::new();
+    let mut received = 0;
+    while let Some(chunk) = tokio::select! {
+        chunk = body.next() => chunk,
+        _ = uploads.cancelled() => return Err(StatusCode::NOT_FOUND),
+    } {
+        let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+        received += chunk.len();
+        if received > MAX_BATCH_BYTES {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        pending.extend_from_slice(&chunk);
+        let mut complete = 0;
+        while pending.len() - complete >= 2 {
+            let size = usize::from(u16::from_be_bytes([
+                pending[complete],
+                pending[complete + 1],
+            ]));
+            if size == 0 {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            if pending.len() - complete < size + 2 {
+                break;
+            }
+            complete += size + 2;
+        }
+        if complete > 0 {
+            // 仅转发完整密文帧；同批后续文件仍在上传时，小事件即可沿原SSE到达。
+            let frames = Bytes::copy_from_slice(&pending[..complete]);
+            pending.drain(..complete);
+            // 等待下行队列只阻塞当前手机，容量及原超时保持。
+            tokio::select! {
+                _ = uploads.cancelled() => return Err(StatusCode::NOT_FOUND),
+                sent = tokio::time::timeout(Duration::from_secs(10), sender.send(frames)) => sent,
+            }
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .map_err(|_| StatusCode::NOT_FOUND)?;
+        }
+    }
+    if !pending.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -575,6 +687,7 @@ pub fn router(origin: String, accounts: Accounts) -> Router {
         origin: origin.into(),
         accounts: Arc::new(accounts),
         online: Arc::default(),
+        account_changes: broadcast::channel(64).0,
     };
     Router::new()
         .route(
@@ -582,6 +695,7 @@ pub fn router(origin: String, accounts: Accounts) -> Router {
             get(get_account).post(login).delete(logout),
         )
         .merge(passkeys::routes())
+        .route("/relay/account/events", get(account_events))
         .route("/relay/account/desktops/{id}", delete(remove_desktop))
         .merge(desktop_approval::routes())
         .merge(desktop_link::routes())

@@ -38,6 +38,10 @@ const SUMMARY_FIELDS: &[&str] = &[
 
 pub struct History {
     pub codex_home: PathBuf,
+    #[cfg(test)]
+    pub(crate) metadata_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) body_reads: std::sync::atomic::AtomicUsize,
     mode_cache: Mutex<HashMap<String, CachedMode>>,
 }
 struct CachedMode {
@@ -99,10 +103,46 @@ pub fn decode_cursor(value: &str) -> Result<Value> {
     serde_json::from_slice(&bytes).map_err(|_| BridgeError::invalid("分页位置无效，请重新加载。"))
 }
 
+fn item_summary_sql() -> String {
+    let fields = SUMMARY_FIELDS
+        .iter()
+        .map(|field| format!("'$.{field}'"))
+        .chain(std::iter::once("'$.arguments.title'".into()))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("CASE WHEN item_type IN ('userMessage','agentMessage','plan') OR (item_type='functionCallOutput' AND json_extract(item_json,'$.name') IN ('create_thread','send_message_to_thread') AND json_extract(item_json,'$.namespace')='codex_app') THEN item_json WHEN item_type='reasoning' THEN json_object('id',item_id,'type',item_type,'summary',json_extract(item_json,'$.summary')) ELSE json_extract(item_json,{fields}) END")
+}
+
+fn item_summary(text: &str, ordinal: i64) -> Result<Value> {
+    let value: Value = serde_json::from_str(text)?;
+    let value = if let Some(fields) = value.as_array() {
+        let mut result = Value::Object(
+            SUMMARY_FIELDS
+                .iter()
+                .zip(fields)
+                .filter(|(_, value)| !value.is_null())
+                .map(|(key, value)| (key.to_string(), value.clone()))
+                .collect(),
+        );
+        if let Some(title) = fields.last().filter(|value| !value.is_null()) {
+            result["arguments"] = json!({"title":title});
+        }
+        result["detailVersion"] = json!(format!("history:{ordinal}"));
+        result
+    } else {
+        value
+    };
+    Ok(summarize_item(&value))
+}
+
 impl History {
     pub fn new(codex_home: PathBuf) -> Self {
         Self {
             codex_home,
+            #[cfg(test)]
+            metadata_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            body_reads: std::sync::atomic::AtomicUsize::new(0),
             mode_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -110,6 +150,9 @@ impl History {
         read_only(&self.codex_home.join("state_5.sqlite"))
     }
     fn history(&self) -> Result<Connection> {
+        #[cfg(test)]
+        self.body_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         read_only(&self.codex_home.join("thread_history_1.sqlite"))
     }
     pub fn default_thread_id(&self) -> Result<Option<String>> {
@@ -233,12 +276,16 @@ impl History {
             .map(PathBuf::from))
     }
     pub fn metadata(&self, id: &str, include_mode: bool) -> Result<Value> {
-        let mut value=self.state()?.query_row("SELECT id,name,title,cwd,model,reasoning_effort,rollout_path,project_id,source,history_mode,COALESCE(archived,0) FROM threads WHERE id=?",[id],|row|{
+        #[cfg(test)]
+        self.metadata_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut value=self.state()?.query_row("SELECT id,name,title,cwd,model,reasoning_effort,rollout_path,project_id,source,history_mode,COALESCE(archived,0),thread_source FROM threads WHERE id=?",[id],|row|{
             let name:Option<String>=row.get(1)?;let title:Option<String>=row.get(2)?;
-            Ok(json!({"id":row.get::<_,String>(0)?,"title":name.filter(|s|!s.is_empty()).or(title),"cwd":row.get::<_,String>(3)?,"model":row.get::<_,Option<String>>(4)?,"reasoningEffort":row.get::<_,Option<String>>(5)?,"rolloutPath":row.get::<_,Option<String>>(6)?,"projectId":row.get::<_,Option<String>>(7)?,"source":row.get::<_,Option<String>>(8)?,"historyMode":row.get::<_,Option<String>>(9)?,"archived":row.get::<_,bool>(10)?}))
+            Ok(json!({"id":row.get::<_,String>(0)?,"title":name.filter(|s|!s.is_empty()).or(title),"cwd":row.get::<_,String>(3)?,"model":row.get::<_,Option<String>>(4)?,"reasoningEffort":row.get::<_,Option<String>>(5)?,"rolloutPath":row.get::<_,Option<String>>(6)?,"projectId":row.get::<_,Option<String>>(7)?,"source":row.get::<_,Option<String>>(8)?,"historyMode":row.get::<_,Option<String>>(9)?,"archived":row.get::<_,bool>(10)?,"threadSource":row.get::<_,Option<String>>(11)?}))
         }).optional()?.ok_or_else(||BridgeError::new(404,"找不到这条 Codex 聊天。"))?;
         let project = self.project_state()?;
         assign_project(&project, &mut value);
+        self.apply_read_states(std::slice::from_mut(&mut value))?;
         value["pinnedIndex"] = json!(project
             .pins
             .iter()
@@ -324,6 +371,28 @@ impl History {
             limit,
             false,
         )
+    }
+    fn apply_read_states(&self, threads: &mut [Value]) -> Result<()> {
+        let connection = self.state()?;
+        let ids: Vec<_> = threads
+            .iter()
+            .filter_map(|thread| thread["id"].as_str())
+            .collect();
+        let mut statement = connection.prepare(
+            "SELECT thread_id, first_unread_turn IS NOT NULL FROM thread_read_receipts WHERE thread_id IN (SELECT value FROM json_each(?))",
+        )?;
+        let states = statement
+            .query_map([json!(ids).to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })?
+            .collect::<std::result::Result<HashMap<_, _>, _>>()?;
+        for thread in threads {
+            thread["isUnread"] = json!(states
+                .get(thread["id"].as_str().unwrap())
+                .copied()
+                .unwrap_or(false));
+        }
+        Ok(())
     }
     pub fn archived_catalog(
         &self,
@@ -414,6 +483,7 @@ impl History {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let more = rows.len() > limit;
         rows.truncate(limit);
+        self.apply_read_states(&mut rows)?;
         for row in &mut rows {
             assign_project(state, row);
             row["archived"] = json!(archived);
@@ -425,8 +495,11 @@ impl History {
         Ok(json!({"threads":rows,"nextCursor":next}))
     }
     pub fn thread_list(&self, cursor: Option<&str>) -> Result<Value> {
+        self.thread_list_window(cursor, 50)
+    }
+    pub(crate) fn thread_list_window(&self, cursor: Option<&str>, limit: usize) -> Result<Value> {
         let state = self.project_state()?;
-        let page = self.catalog_page(&state, None, "", cursor, 50, false)?;
+        let page = self.catalog_page(&state, None, "", cursor, limit, false)?;
         let mut entries = IndexMap::<String, Value>::new();
         if cursor.is_none() && !state.pins.is_empty() {
             let pins = &state.pins;
@@ -437,6 +510,7 @@ impl History {
             let mut threads = statement
                 .query_map([json!(pins).to_string()], catalog_row)?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            self.apply_read_states(&mut threads)?;
             threads.sort_by_key(|thread| pins.iter().position(|id| *id == thread["id"]));
             for mut thread in threads {
                 assign_project(&state, &mut thread);
@@ -510,13 +584,7 @@ impl History {
             .last()
             .filter(|_| more)
             .map(|r| encode_cursor(&json!({"threadId":id,"ordinal":r["ordinal"]})));
-        let fields = SUMMARY_FIELDS
-            .iter()
-            .map(|f| format!("'$.{f}'"))
-            .chain(std::iter::once("'$.arguments.title'".into()))
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut items=connection.prepare(&format!("SELECT updated_at_ordinal,CASE WHEN item_type IN ('userMessage','agentMessage','plan') OR (item_type='functionCallOutput' AND json_extract(item_json,'$.name') IN ('create_thread','send_message_to_thread') AND json_extract(item_json,'$.namespace')='codex_app') THEN item_json WHEN item_type='reasoning' THEN json_object('id',item_id,'type',item_type,'summary',json_extract(item_json,'$.summary')) ELSE json_extract(item_json,{fields}) END FROM thread_items WHERE thread_id=? AND turn_id=? ORDER BY rollout_ordinal ASC"))?;
+        let mut items=connection.prepare(&format!("SELECT updated_at_ordinal,{} FROM thread_items WHERE thread_id=? AND turn_id=? ORDER BY rollout_ordinal ASC", item_summary_sql()))?;
         for turn in &mut turns {
             let rows = items
                 .query_map(params![id, turn["id"].as_str().unwrap()], |r| {
@@ -525,28 +593,11 @@ impl History {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let mut values = vec![];
             for (ordinal, text) in rows {
-                let value: Value = serde_json::from_str(&text)?;
-                let value = if let Some(fields) = value.as_array() {
-                    let mut result = Value::Object(
-                        SUMMARY_FIELDS
-                            .iter()
-                            .zip(fields)
-                            .filter(|(_, v)| !v.is_null())
-                            .map(|(k, v)| (k.to_string(), v.clone()))
-                            .collect(),
-                    );
-                    if let Some(title) = fields.last().filter(|v| !v.is_null()) {
-                        result["arguments"] = json!({"title":title});
-                    }
-                    result["detailVersion"] = json!(format!("history:{ordinal}"));
-                    result
-                } else {
-                    value
-                };
+                let value = item_summary(&text, ordinal)?;
                 if value["type"] != "reasoning"
                     || value["summary"].as_array().is_some_and(|s| !s.is_empty())
                 {
-                    values.push(summarize_item(&value));
+                    values.push(value);
                 }
             }
             turn["items"] = json!(values);
@@ -559,6 +610,119 @@ impl History {
         };
         Ok(json!({"thread":thread,"turns":turns,"nextCursor":next}))
     }
+
+    pub fn item_page(&self, id: &str, cursor: Option<&str>) -> Result<Value> {
+        use crate::state::{WINDOW_BYTES, WINDOW_ITEMS};
+        let connection = self.history()?;
+        // 游标定位与取页使用同一只读事务，不能把两个不同提交的顺序拼成一页。
+        let transaction = connection.unchecked_transaction()?;
+        let mut boundary = None;
+        let mut item_boundary = None;
+        let mut boundary_turn = None;
+        if let Some(cursor) = cursor {
+            let cursor = decode_cursor(cursor)?;
+            if cursor["threadId"] != id {
+                return Err(BridgeError::invalid("消息分页位置无效，请刷新聊天。"));
+            }
+            if cursor["window"] == 1 {
+                let turn = cursor["turnId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| BridgeError::invalid("消息分页位置无效，请刷新聊天。"))?;
+                boundary = Some(transaction.query_row("SELECT rollout_ordinal FROM thread_turns WHERE thread_id=? AND turn_id=?", params![id,turn], |row| row.get::<_,i64>(0))
+                    .optional()?.ok_or_else(|| BridgeError::new(404,"消息尚未保存，请稍后重试。"))?);
+                if let Some(item) = cursor["itemId"].as_str() {
+                    item_boundary = Some(transaction.query_row("SELECT rollout_ordinal FROM thread_items WHERE thread_id=? AND turn_id=? AND item_id=?", params![id,turn,item], |row| row.get::<_,i64>(0))
+                        .optional()?.ok_or_else(|| BridgeError::new(404,"消息尚未保存，请稍后重试。"))?);
+                }
+                boundary_turn = Some(turn.to_owned());
+            } else {
+                boundary = Some(
+                    cursor["ordinal"]
+                        .as_i64()
+                        .filter(|value| *value >= 0)
+                        .ok_or_else(|| BridgeError::invalid("消息分页位置无效，请刷新聊天。"))?,
+                );
+            }
+        }
+        let mut statement = transaction.prepare(&format!(
+            "SELECT t.turn_id,t.status,t.error_json,t.started_at,t.completed_at,i.item_id,i.updated_at_ordinal,{}
+             FROM thread_turns t LEFT JOIN thread_items i ON i.thread_id=t.thread_id AND i.turn_id=t.turn_id
+               AND (i.item_type<>'reasoning' OR json_array_length(json_extract(i.item_json,'$.summary'))>0)
+             WHERE t.thread_id=?1 AND (?2 IS NULL OR t.rollout_ordinal<?2 OR (t.rollout_ordinal=?2 AND i.rollout_ordinal<?3))
+             ORDER BY t.rollout_ordinal DESC,i.rollout_ordinal DESC LIMIT ?4", item_summary_sql()))?;
+        let mut rows = statement.query(params![
+            id,
+            boundary,
+            item_boundary,
+            (WINDOW_ITEMS + 1) as i64
+        ])?;
+        let mut turns = IndexMap::<String, Value>::new();
+        let mut count = 0;
+        let mut bytes = 0;
+        let mut more = false;
+        let mut first = Value::Null;
+        while let Some(row) = rows.next()? {
+            let turn_id: String = row.get(0)?;
+            let item_id: Option<String> = row.get(5)?;
+            let item = if item_id.is_some() {
+                Some(item_summary(&row.get::<_, String>(7)?, row.get(6)?)?)
+            } else {
+                None
+            };
+            let size = item.as_ref().map_or(0, |item| item.to_string().len());
+            if count == WINDOW_ITEMS || (bytes > 0 && bytes + size > WINDOW_BYTES) {
+                more = true;
+                if let Some(turn) = turns.get_mut(&turn_id) {
+                    turn["itemsPartial"] = json!(true);
+                }
+                break;
+            }
+            count += 1;
+            bytes += size;
+            first = json!({"window":1,"threadId":id,"turnId":turn_id,"itemId":item_id});
+            if !turns.contains_key(&turn_id) {
+                let error: Option<String> = row.get(2)?;
+                let mut turn = json!({"id":turn_id,"status":row.get::<_,String>(1)?,"error":error.and_then(|error|serde_json::from_str::<Value>(&error).ok()),
+                    "startedAt":row.get::<_,Option<i64>>(3)?,"completedAt":row.get::<_,Option<i64>>(4)?,"items":[]});
+                if boundary_turn.as_ref() == Some(&turn_id) {
+                    turn["itemsPartial"] = json!(true);
+                }
+                turns.insert(turn_id.clone(), turn);
+            }
+            if let Some(item) = item {
+                turns[&turn_id]["items"].as_array_mut().unwrap().push(item);
+            }
+        }
+        let turns: Vec<_> = turns
+            .into_values()
+            .rev()
+            .map(|mut turn| {
+                turn["items"].as_array_mut().unwrap().reverse();
+                turn
+            })
+            .collect();
+        Ok(
+            json!({"thread":self.metadata(id,true)?,"turns":turns,"nextCursor":more.then(||encode_cursor(&first)),"itemWindow":true}),
+        )
+    }
+    pub(crate) fn window_history_cursor(&self, snapshot: &Value) -> Result<Option<String>> {
+        let Some(first) = snapshot["turns"].as_array().and_then(|turns| turns.first()) else {
+            return Ok(None);
+        };
+        let id = snapshot["thread"]["id"].as_str().unwrap();
+        let turn = first["id"].as_str().unwrap();
+        let item = first["items"][0]["id"].as_str();
+        let connection = self.history()?;
+        let older: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM thread_turns older JOIN thread_turns current ON current.thread_id=older.thread_id
+             WHERE current.thread_id=?1 AND current.turn_id=?2 AND older.rollout_ordinal<current.rollout_ordinal)
+             OR EXISTS(SELECT 1 FROM thread_items older JOIN thread_items current ON current.thread_id=older.thread_id AND current.turn_id=older.turn_id
+             WHERE current.thread_id=?1 AND current.turn_id=?2 AND current.item_id=?3 AND older.rollout_ordinal<current.rollout_ordinal)", params![id,turn,item], |row| row.get(0))?;
+        Ok(older
+            .then(|| encode_cursor(&json!({"window":1,"threadId":id,"turnId":turn,"itemId":item}))))
+    }
+
     pub fn changed_files(&self, id: &str) -> Result<HashSet<String>> {
         let connection = self.history()?;
         let mut statement = connection.prepare(
@@ -612,7 +776,7 @@ impl History {
         for (thread, id, status, error, completed) in rows {
             let title: Option<String> = state
                 .query_row(
-                    "SELECT COALESCE(NULLIF(name,''),title,'') FROM threads WHERE id=?",
+                    "SELECT COALESCE(NULLIF(name,''),title,'') FROM threads WHERE id=? AND (thread_source IS NULL OR thread_source!='subagent')",
                     [&thread],
                     |r| r.get(0),
                 )

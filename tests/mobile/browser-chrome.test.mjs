@@ -36,6 +36,15 @@ test('网页主题跟随页面和系统，恢复前台后同步并保留手动�
   await nextTick();
   assert.equal(meta.get('meta[name="theme-color"]'), '#1c1c1e');
 
+  window.dispatchEvent(Object.assign(new Event('storage'), { key: 'codex-mobile-theme', newValue: 'light' }));
+  await nextTick();
+  assert.equal(theme.value, 'light', '客户端设置可同步到现有聊天，无需重建页面');
+  media.matches = true;
+  window.dispatchEvent(Object.assign(new Event('storage'), { key: 'codex-mobile-theme', newValue: null }));
+  await nextTick();
+  assert.equal(theme.value, 'dark', '清除手动外观后恢复系统主题');
+  media.matches = false;
+
   document.hidden = true;
   media.matches = false;
   media.dispatchEvent(new Event('change'));

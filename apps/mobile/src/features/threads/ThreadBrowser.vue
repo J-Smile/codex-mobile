@@ -2,10 +2,11 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { ArrowLeft, ArrowRight, ChatDotRound, Close, Loading, Refresh, Search } from '@element-plus/icons-vue';
 import { request } from '../../api';
+import { desktopEvents } from '../../desktopEvents';
 import type { DesktopThread, Project } from '../../types';
 import { threadActive } from './useThreadCatalog';
 
-const props = defineProps<{ project: Project | null; initialQuery?: string; archived?: boolean }>();
+const props = defineProps<{ project: Project | null; initialQuery?: string; archived?: boolean; realtime?: boolean }>();
 const emit = defineEmits<{ back: []; select: [thread: DesktopThread] }>();
 const query = ref(props.initialQuery || '');
 const entries = ref<DesktopThread[]>([]);
@@ -24,9 +25,66 @@ const end = computed(() => Math.min(entries.value.length, Math.ceil((scrollTop.v
 const visibleEntries = computed(() => entries.value.slice(start.value, end.value));
 let controller: AbortController | undefined;
 let debounce: ReturnType<typeof setTimeout> | undefined;
+let stream: ReturnType<typeof desktopEvents> | undefined;
+let limit = 30;
+let baseline: { epoch: string; revision: number } | undefined;
+
+function subscribe() {
+  stream?.close();
+  stream = undefined;
+  if (document.hidden) return;
+  const params = new URLSearchParams({ scope: 'catalog', window: '1', parts: '1', limit: String(limit) });
+  if (props.archived) params.set('archived', 'true');
+  if (props.project) params.set('projectId', props.project.projectId);
+  if (query.value.trim()) params.set('query', query.value.trim());
+  const current = desktopEvents(() => '/api/events?' + params + (baseline ? '&epoch=' + encodeURIComponent(baseline.epoch) + '&revision=' + baseline.revision : ''));
+  stream = current;
+  current.addEventListener('scope', event => {
+    if (stream !== current) return;
+    const value = JSON.parse((event as MessageEvent).data);
+    if (value.mode === 'snapshot') {
+      const anchor = entries.value[Math.floor(scrollTop.value / rowHeight)]?.id;
+      const inset = scrollTop.value % rowHeight;
+      entries.value = value.data.threads;
+      nextCursor.value = value.data.nextCursor;
+      const position = anchor ? entries.value.findIndex(entry => entry.id === anchor) : -1;
+      if (position >= 0 && scrollTop.value > 0) {
+        scrollTop.value = position * rowHeight + inset;
+        if (list.value) list.value.scrollTop = scrollTop.value;
+      }
+    } else if (!baseline || value.epoch !== baseline.epoch || value.revision !== baseline.revision) {
+      baseline = undefined;
+      subscribe();
+      return;
+    }
+    baseline = { epoch: value.epoch, revision: value.revision };
+    loading.value = false;
+    error.value = '';
+    void nextTick(onScroll);
+  });
+  current.addEventListener('scope-error', event => {
+    if (stream !== current) return;
+    error.value = JSON.parse((event as MessageEvent).data).message;
+    loading.value = false;
+    retryFromStart.value = false;
+  });
+  current.onerror = () => { if (stream === current) { error.value = '聊天列表连接已中断，正在恢复…'; loading.value = false; } };
+}
 
 async function load(reset = false) {
   if (!reset && (loading.value || !nextCursor.value)) return;
+  if (props.realtime) {
+    if (reset) {
+      limit = 30;
+      scrollTop.value = 0;
+      if (list.value) list.value.scrollTop = 0;
+    } else if (!error.value) limit += 30;
+    baseline = undefined;
+    loading.value = true;
+    error.value = '';
+    subscribe();
+    return;
+  }
   controller?.abort();
   const pending = new AbortController();
   controller = pending;
@@ -75,6 +133,9 @@ function clearSearch() {
   searchInput.value?.focus({ preventScroll: true });
 }
 watch(query, () => {
+  stream?.close();
+  stream = undefined;
+  baseline = undefined;
   controller?.abort();
   controller = undefined;
   clearTimeout(debounce);
@@ -93,7 +154,13 @@ watch(list, (element, _, cleanup) => {
   onScroll();
   cleanup(() => observer.disconnect());
 }, { flush: 'post' });
-onBeforeUnmount(() => { controller?.abort(); clearTimeout(debounce); });
+function visibility() {
+  if (!props.realtime) return;
+  if (document.hidden) { stream?.close(); stream = undefined; }
+  else if (!stream) subscribe();
+}
+if (props.realtime) document.addEventListener('visibilitychange', visibility);
+onBeforeUnmount(() => { controller?.abort(); clearTimeout(debounce); stream?.close(); if (props.realtime) document.removeEventListener('visibilitychange', visibility); });
 void load(true);
 </script>
 
@@ -115,6 +182,7 @@ void load(true);
           <ChatDotRound class="browser-thread-icon" aria-hidden="true" />
           <span class="thread-title">{{ thread.title || '未命名聊天' }}</span>
           <span v-if="threadActive(thread)" class="thread-executing">执行中</span>
+          <span v-else-if="thread.isUnread" class="thread-unread" title="有未读回复"><span class="sr-only">有未读回复</span></span>
           <ArrowRight class="browser-thread-arrow" aria-hidden="true" />
         </button>
       </nav>

@@ -28,6 +28,7 @@ use axum::{
     },
     Json, Router,
 };
+use futures_util::StreamExt;
 use indexmap::IndexMap;
 use serde_json::{json, Value};
 use std::{
@@ -285,6 +286,9 @@ impl Bridge {
     }
     pub async fn pairing(&self) -> Value {
         json!({"accessKey":self.auth.lock().await.key(),"urls":crate::auth::network_urls(self.config.port),"publicUrl":self.config.public_url})
+    }
+    pub async fn native_workspace_session(&self, cookie: Option<String>) -> Result<Option<String>> {
+        self.auth.lock().await.native_session(cookie)
     }
     pub async fn rotate_local(&self) -> Result<String> {
         let key = self.auth.lock().await.rotate_local()?;
@@ -591,6 +595,71 @@ impl Bridge {
             };
             return Ok(json_response(200, result));
         }
+        if route == "events" && method == Method::GET {
+            if query.get("scope").map(String::as_str) == Some("thread") {
+                let id = query
+                    .get("threadId")
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| BridgeError::invalid("请选择要订阅的聊天。"))?;
+                self.desktop.metadata(id).await?;
+                return self
+                    .events(
+                        id,
+                        TextAppends::Compact,
+                        Some(
+                            request
+                                .headers()
+                                .get("last-event-id")
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned)
+                                .or_else(|| query.get("checkpoint").cloned())
+                                .unwrap_or_default(),
+                        ),
+                        query.get("items").is_some_and(|value| value == "1"),
+                        query.get("parts").is_some_and(|value| value == "1"),
+                    )
+                    .await;
+            }
+            if query.get("scope").map(String::as_str) != Some("catalog") {
+                return Err(BridgeError::invalid("订阅范围无效。"));
+            }
+            if !self.session.catalog_events_supported() {
+                return Err(BridgeError::new(409, "当前官方连接尚未提供目录事件。"));
+            }
+            let window = if query
+                .get("window")
+                .is_some_and(|value| value == "1" || value == "recent")
+            {
+                let limit = query
+                    .get("limit")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(30);
+                if !(1..=10_000).contains(&limit) {
+                    return Err(BridgeError::invalid("目录窗口大小无效。"));
+                }
+                crate::catalog::CatalogWindow {
+                    recent: query.get("window").is_some_and(|value| value == "recent"),
+                    project_id: query.get("projectId").filter(|id| !id.is_empty()).cloned(),
+                    query: query
+                        .get("query")
+                        .map(|value| value.trim().chars().take(200).collect())
+                        .unwrap_or_default(),
+                    archived: query.get("archived").is_some_and(|value| value == "true"),
+                    cursor: query.get("cursor").cloned(),
+                    limit,
+                }
+            } else {
+                crate::catalog::CatalogWindow::default()
+            };
+            return self
+                .catalog_events(
+                    query.get("epoch").cloned(),
+                    query.get("revision").and_then(|value| value.parse().ok()),
+                    query.get("parts").is_some_and(|value| value == "1"),
+                    window,
+                )
+                .await;
+        }
         if route == "projects" && method == Method::GET {
             return Ok(json_response(
                 200,
@@ -696,6 +765,7 @@ impl Bridge {
                     30,
                 )?;
                 page["historyOnly"] = json!(true);
+                self.desktop.apply_catalog_status(&mut page).await?;
                 return Ok(json_response(200, page));
             }
             let project = if let Some(id) = query.get("projectId").filter(|s| !s.is_empty()) {
@@ -788,6 +858,7 @@ impl Bridge {
                 "manage" => match query.get("action").map(String::as_str) {
                     Some("rename") => "threadRename",
                     Some("pin") => "threadPin",
+                    Some("read") => "threadReadState",
                     Some("archive") => "threadArchive",
                     Some("delete") => "threadDelete",
                     _ => "unsupported",
@@ -861,16 +932,24 @@ impl Bridge {
                     )
                     .await?,
             )),
-            ("history", Method::GET) => Ok(json_response(
-                200,
-                self.enrich(
-                    id,
-                    self.thread_page(id, query.get("cursor").map(String::as_str))
+            ("history", Method::GET) => {
+                let mut page = self
+                    .enrich(
+                        id,
+                        self.thread_page(
+                            id,
+                            query.get("cursor").map(String::as_str),
+                            query.get("items").is_some_and(|value| value == "1"),
+                        )
                         .await?,
-                    &LiveView::default(),
-                )
-                .await,
-            )),
+                        &LiveView::default(),
+                    )
+                    .await;
+                if query.get("parts").is_some_and(|value| value == "1") {
+                    crate::state::defer_snapshot(&mut page, None);
+                }
+                Ok(json_response(200, page))
+            }
             ("events", Method::GET) => {
                 let appends = match (
                     query.get("textAppends").map(String::as_str),
@@ -880,7 +959,23 @@ impl Bridge {
                     (Some("1"), _) => TextAppends::WithTurnState,
                     _ => TextAppends::Disabled,
                 };
-                self.events(id, appends).await
+                let checkpoint = query.get("resume").filter(|value| *value == "1").map(|_| {
+                    request
+                        .headers()
+                        .get("last-event-id")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned)
+                        .or_else(|| query.get("checkpoint").cloned())
+                        .unwrap_or_default()
+                });
+                self.events(
+                    id,
+                    appends,
+                    checkpoint,
+                    query.get("items").is_some_and(|value| value == "1"),
+                    query.get("parts").is_some_and(|value| value == "1"),
+                )
+                .await
             }
             ("queue", Method::GET) => Ok(json_response(200, self.desktop.queue(id).await?)),
             ("queue", Method::POST) => Ok(json_response(
@@ -970,13 +1065,24 @@ impl Bridge {
                     None => self.history.item(id, item_id)?,
                 }
                 .ok_or_else(|| BridgeError::new(404, "该输出还未保存，请稍后重试。"))?;
+                let item =
+                    crate::state::item_at_version(item, query.get("version").map(String::as_str))?;
                 Ok(json_response(200, json!({"item":item})))
             }
             ("attachment", Method::GET | Method::HEAD) => {
                 let item_id = query.get("itemId").map(String::as_str).unwrap_or("");
-                let item = match self.desktop.live_item(id, item_id).await {
-                    Some(item) => Some(item),
-                    None => self.history.item(id, item_id)?,
+                let item = if let Some(message_id) = query.get("queueMessageId") {
+                    // 仅允许当前聊天的官方队列实际引用的图片，沿用原附件校验与响应。
+                    let queue = self.desktop.queue(id).await?;
+                    queue["messages"].as_array().into_iter().flatten()
+                        .find(|message| message["id"].as_str() == Some(message_id.as_str()))
+                        .map(|message| json!({"input":message["images"].as_array().into_iter().flatten()
+                            .map(|path|json!({"type":"localImage","path":path})).collect::<Vec<_>>()}))
+                } else {
+                    match self.desktop.live_item(id, item_id).await {
+                        Some(item) => Some(item),
+                        None => self.history.item(id, item_id)?,
+                    }
                 }
                 .ok_or_else(|| BridgeError::new(403, "聊天中没有引用这个附件。"))?;
                 let path = query.get("path").map(String::as_str).unwrap_or("");
@@ -1029,15 +1135,65 @@ impl Bridge {
         if self.session.capabilities()["catalog"] != true {
             let mut page = self.history.thread_list(cursor)?;
             page["historyOnly"] = json!(true);
+            self.desktop.apply_catalog_status(&mut page).await?;
             return Ok(page);
         }
         let result = crate::catalog::thread_list(&self.desktop, cursor).await?;
         Ok(result)
     }
+    async fn catalog_events(
+        self: &Arc<Self>,
+        epoch: Option<String>,
+        revision: Option<u64>,
+        parts: bool,
+        window: crate::catalog::CatalogWindow,
+    ) -> Result<Response<Body>> {
+        let mut catalog = self.desktop.subscribe_catalog(window)?;
+        let (sender, receiver) = mpsc::channel::<std::result::Result<ViewEvent, Infallible>>(1);
+        let this = self.clone();
+        let mut rotations = self.rotations.subscribe();
+        self.spawn_work(async move {
+            let mut baseline = epoch.zip(revision);
+            let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+            heartbeat.tick().await;
+            loop {
+                let view = catalog.borrow_and_update().clone();
+                if let Some(error) = view.error {
+                    if sender.send(Ok(event("scope-error", &json!({"scope":"catalog","message":error})))).await.is_err() { break; }
+                    break;
+                } else if let Some(data) = view.data {
+                    let same = baseline.as_ref().is_some_and(|(epoch, revision)| *epoch == view.epoch && *revision == view.revision);
+                    let mut payload = json!({"scope":"catalog","epoch":view.epoch,"revision":view.revision,"mode":if same {"ready"} else {"snapshot"}});
+                    if !same { payload["data"] = data.as_ref().clone(); }
+                    if sender.send(Ok(event("scope", &payload))).await.is_err() { break; }
+                    baseline = Some((view.epoch, view.revision));
+                }
+                loop {
+                    tokio::select! {
+                        _ = this.streams.cancelled() => return,
+                        _ = rotations.recv() => return,
+                        _ = sender.closed() => return,
+                        changed = catalog.changed() => { if changed.is_err() { return; } break; },
+                        _ = heartbeat.tick() => {
+                            if sender.send(Ok(event("heartbeat", &json!({})))).await.is_err() { return; }
+                        },
+                    }
+                }
+            }
+        });
+        let mut response = event_response(receiver, parts);
+        response
+            .headers_mut()
+            .insert("cache-control", "no-cache, no-transform".parse().unwrap());
+        response
+            .headers_mut()
+            .insert("x-accel-buffering", "no".parse().unwrap());
+        Ok(response)
+    }
     async fn enrich(&self, id: &str, mut snapshot: Value, view: &LiveView) -> Value {
         snapshot["capabilities"] = self.session.capabilities();
         if let Ok(metadata) = self.history.metadata(id, false) {
-            for field in ["archived", "pinnedIndex"] {
+            for field in ["archived", "pinnedIndex", "isUnread", "threadSource"] {
                 snapshot["thread"][field] = metadata[field].clone();
             }
         }
@@ -1079,32 +1235,117 @@ impl Bridge {
             .await;
         summarize_snapshot(snapshot)
     }
-    async fn thread_page(self: &Arc<Self>, id: &str, cursor: Option<&str>) -> Result<Value> {
-        match self.history.page(id, cursor, 5) {
+    async fn thread_page(
+        self: &Arc<Self>,
+        id: &str,
+        cursor: Option<&str>,
+        item_window: bool,
+    ) -> Result<Value> {
+        if item_window {
+            if let Some(cursor) = cursor {
+                let cursor = crate::history::decode_cursor(cursor)?;
+                if let Some(mut page) = self.desktop.live_page_before(id, &cursor).await {
+                    if page["turns"]
+                        .as_array()
+                        .is_some_and(|turns| !turns.is_empty())
+                    {
+                        if page["nextCursor"].is_null() {
+                            page["nextCursor"] =
+                                json!(self.history.window_history_cursor(&page)?);
+                        }
+                        return Ok(page);
+                    }
+                }
+            }
+        }
+        let page = if item_window {
+            self.history.item_page(id, cursor)
+        } else {
+            self.history.page(id, cursor, 5)
+        };
+        match page {
             Ok(page) => Ok(page),
+            Err(error) if error.status == 404 && item_window && cursor.is_some() => self
+                .desktop
+                .live_page_before(id, &crate::history::decode_cursor(cursor.unwrap())?)
+                .await
+                .ok_or(error),
             Err(error) if error.status == 404 && cursor.is_none() => {
                 let mut snapshot = self.desktop.snapshot(id).await?;
                 snapshot["nextCursor"] = Value::Null;
-                Ok(snapshot)
+                Ok(if item_window {
+                    crate::state::window_snapshot(snapshot, None)
+                } else {
+                    snapshot
+                })
             }
             Err(error) => Err(error),
         }
     }
-    async fn events(self: &Arc<Self>, id: &str, appends: TextAppends) -> Result<Response<Body>> {
+    async fn events(
+        self: &Arc<Self>,
+        id: &str,
+        appends: TextAppends,
+        checkpoint: Option<String>,
+        item_window: bool,
+        parts: bool,
+    ) -> Result<Response<Body>> {
         let capabilities = self.session.capabilities();
         let native = capabilities["native"] == true;
-        let mut history = if native {
+        let mut subscription =
+            (capabilities["readLive"] == true).then(|| self.desktop.subscribe(id));
+        let existing = subscription
+            .as_mut()
+            .map(|live| live.borrow_and_update().clone());
+        let mut resumed = None;
+        if let Some(view) = existing.as_ref().filter(|view| view.error.is_none()) {
+            if let Some(snapshot) = view
+                .snapshot
+                .as_ref()
+                .filter(|snapshot| snapshot["connection"] == "live")
+            {
+                let version = format!("{}:{}:", view.epoch, view.revision);
+                if checkpoint
+                    .as_ref()
+                    .is_some_and(|checkpoint| checkpoint.starts_with(&version))
+                {
+                    // 同版本只核对授权、队列及元数据，不克隆、摘要或读取正文历史。
+                    let mut metadata = Value::Object(
+                        snapshot
+                            .as_object()
+                            .unwrap()
+                            .iter()
+                            .filter(|(key, _)| key.as_str() != "turns")
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect(),
+                    );
+                    if item_window {
+                        metadata["itemWindow"] = json!(true);
+                    }
+                    metadata = self.enrich(id, metadata, view).await;
+                    let current = format!("{version}{}", checkpoint_context(&metadata));
+                    if checkpoint.as_deref() == Some(current.as_str()) {
+                        resumed = Some(metadata);
+                    }
+                }
+            }
+        }
+        let needs_baseline = resumed.is_some();
+        let mut history = if native || needs_baseline {
             Value::Null
         } else {
-            let mut page = self.thread_page(id, None).await?;
+            let mut page = self.thread_page(id, None, item_window).await?;
             if page.get("connection").is_none() {
                 page["connection"] = json!("history");
             }
             page
         };
         if capabilities["readLive"] != true {
-            let initial = self.enrich(id, history, &LiveView::default()).await;
-            let (sender, receiver) = mpsc::channel::<std::result::Result<Event, Infallible>>(4);
+            let mut initial = self.enrich(id, history, &LiveView::default()).await;
+            if parts {
+                crate::state::defer_snapshot(&mut initial, None);
+            }
+            let (sender, receiver) = mpsc::channel::<std::result::Result<ViewEvent, Infallible>>(4);
             sender.send(Ok(event("snapshot", &initial))).await.unwrap();
             let this = self.clone();
             let thread = id.to_string();
@@ -1121,10 +1362,11 @@ impl Bridge {
                         _ = refresh.tick() => {
                             // 连接恢复后由现有 SSE 重连进入实时订阅，避免永久停在历史模式。
                             if this.session.capabilities()["readLive"] == true { break; }
-                            match this.history.page(&thread, None, 5) {
+                            match if item_window { this.history.item_page(&thread, None) } else { this.history.page(&thread, None, 5) } {
                                 Ok(page) => {
                                     let mut snapshot = this.enrich(&thread, page, &LiveView::default()).await;
                                     snapshot["connection"] = json!("history");
+                                    if parts { crate::state::defer_snapshot(&mut snapshot, Some(&previous)); }
                                     if let Ok(files) = this.history.changed_files(&thread) { snapshot["changedFileCount"] = json!(files.len()); }
                                     if snapshot != previous {
                                         if sender.send(Ok(event("snapshot", &snapshot))).await.is_err() { break; }
@@ -1141,10 +1383,12 @@ impl Bridge {
                     }
                 }
             });
-            return Ok(Sse::new(ReceiverStream::new(receiver)).into_response());
+            return Ok(event_response(receiver, parts));
         }
-        let mut live = self.desktop.subscribe(id);
-        let view = if native {
+        let mut live = subscription.take().unwrap();
+        let view = if needs_baseline {
+            existing.unwrap()
+        } else if native {
             // 同一聊天的订阅共用已校验归属的首帧。
             tokio::select! {
                 _ = self.streams.cancelled() => return Err(BridgeError::unavailable("手机服务正在停止。")),
@@ -1155,18 +1399,22 @@ impl Bridge {
         } else {
             live.borrow_and_update().clone()
         };
-        if native {
+        if native && !needs_baseline {
             history = match &view.snapshot {
-                Some(snapshot) => snapshot.clone(),
+                Some(snapshot) => snapshot.as_ref().clone(),
                 None => {
-                    let mut page = self.thread_page(id, None).await?;
+                    let mut page = self.thread_page(id, None, item_window).await?;
                     page["connection"] = json!("history");
                     page
                 }
             };
         }
-        let mut initial = history.clone();
-        if let Some(snapshot) = view.snapshot.as_ref().filter(|_| !native) {
+        let mut initial = resumed.unwrap_or_else(|| history.clone());
+        if let Some(snapshot) = view
+            .snapshot
+            .as_ref()
+            .filter(|_| !native && !needs_baseline)
+        {
             let mut turns = IndexMap::<String, Value>::new();
             for turn in history["turns"]
                 .as_array()
@@ -1178,13 +1426,19 @@ impl Bridge {
                     turns.insert(id.into(), turn.clone());
                 }
             }
-            initial = snapshot.clone();
+            initial = snapshot.as_ref().clone();
             initial["turns"] = json!(turns.into_values().collect::<Vec<_>>());
             initial["nextCursor"] = history["nextCursor"].clone();
         }
-        initial = self.enrich(id, initial, &view).await;
+        if !needs_baseline {
+            initial = self.enrich(id, initial, &view).await;
+        }
         // 统计已落库的全部改动，再纳入实时窗口中尚未落库的成功记录。
-        let mut changed_files = self.history.changed_files(id).ok();
+        let mut changed_files = if needs_baseline {
+            None
+        } else {
+            self.history.changed_files(id).ok()
+        };
         if let Some(files) = &mut changed_files {
             for turn in initial["turns"].as_array().into_iter().flatten() {
                 for item in turn["items"].as_array().into_iter().flatten() {
@@ -1193,8 +1447,37 @@ impl Bridge {
             }
             initial["changedFileCount"] = json!(files.len());
         }
-        let (sender, receiver) = mpsc::channel::<std::result::Result<Event, Infallible>>(4);
-        sender.send(Ok(event("snapshot", &initial))).await.unwrap();
+        if item_window && !needs_baseline {
+            initial = crate::state::window_snapshot(initial, None);
+            if initial["nextCursor"].is_null() {
+                initial["nextCursor"] =
+                    json!(self.history.window_history_cursor(&initial).ok().flatten());
+            }
+        }
+        if parts {
+            crate::state::defer_snapshot(&mut initial, None);
+        }
+        let (sender, receiver) = mpsc::channel::<std::result::Result<ViewEvent, Infallible>>(4);
+        let resumable = checkpoint.is_some();
+        let context = checkpoint_context(&initial);
+        if resumable
+            && view.snapshot.is_some()
+            && view.error.is_none()
+            && initial["connection"] == "live"
+        {
+            initial["checkpoint"] = json!(format!("{}:{}:{context}", view.epoch, view.revision));
+        }
+        if checkpoint.as_deref() == initial["checkpoint"].as_str() && resumable {
+            sender
+                .send(Ok(event(
+                    "ready",
+                    &crate::state::select(&initial, &["connection", "syncError", "checkpoint"]),
+                )))
+                .await
+                .unwrap();
+        } else {
+            sender.send(Ok(event("snapshot", &initial))).await.unwrap();
+        }
         if let Some(error) = &view.error {
             sender
                 .send(Ok(event("desktop-error", &json!({"message":error}))))
@@ -1216,35 +1499,105 @@ impl Bridge {
         let mut rotations = self.rotations.subscribe();
         self.spawn_work(async move{
             let _release_goals = release_goals;
-            let mut previous=initial;let mut previous_error=view.error.clone();let mut previous_queue=view.queue;let mut previous_queue_error=view.queue_error;let mut heartbeat=tokio::time::interval(Duration::from_secs(15));heartbeat.tick().await;
+            let mut needs_baseline = needs_baseline;
+            let mut checkpoint_context = context;
+            let epoch = view.epoch.clone();
+            let mut previous=Arc::new(initial);let mut previous_revision=view.revision;let mut text_positions=text_positions_for_snapshot(&previous);let mut previous_error=view.error.clone();let mut previous_queue=view.queue;let mut previous_queue_error=view.queue_error;let mut heartbeat=tokio::time::interval(Duration::from_secs(15));heartbeat.tick().await;
+            let mut notification: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = None;
+            let mut pending_notification: Option<Arc<Value>> = None;
             loop{
+                if notification.is_none() {
+                    if let Some(snapshot) = pending_notification.take() {
+                        let this = this.clone();
+                        notification = Some(Box::pin(async move {
+                            this.notifications.observe(&snapshot).await;
+                        }));
+                    }
+                }
+                let mut enrich_required = false;
                 let changed=tokio::select!{
                     _=this.streams.cancelled()=>break,_=sender.closed()=>break,_=rotations.recv()=>break,
-                    _=heartbeat.tick()=>{if sender.send(Ok(event("heartbeat",&json!({})))).await.is_err(){break;}previous["firstTurnPending"]==true},
+                    _ = async { notification.as_mut().unwrap().await }, if notification.is_some() => {
+                        notification = None;
+                        continue;
+                    },
+                    _=heartbeat.tick()=>{enrich_required=true;if sender.send(Ok(event("heartbeat",&json!({})))).await.is_err(){break;}previous["firstTurnPending"]==true},
                     changed=live.changed()=>{if changed.is_err(){break;}true},
-                    changed=changes.recv()=>changed.is_ok_and(|id|id==thread),
+                    changed=changes.recv()=>{enrich_required=true;changed.is_ok_and(|id|id==thread)},
                 };
                 if !changed{continue;}
+                let text_update = {
+                    let view = live.borrow_and_update();
+                    (!enrich_required && previous["firstTurnPending"] != true && appends == TextAppends::Compact && view.error.is_none() && view.revision == previous_revision + 1
+                        && view.queue == previous_queue && view.queue_error == previous_queue_error && view.error == previous_error)
+                        .then(|| view.text_update.clone().map(|update| (view.revision, update)))
+                        .flatten()
+                };
+                if let Some((revision, update)) = text_update {
+                    if needs_baseline || apply_text_update(Arc::make_mut(&mut previous), &update, &text_positions) {
+                        previous_revision = revision;
+                        let mut update = update.as_ref().clone();
+                        if resumable { update["checkpoint"] = json!(format!("{epoch}:{revision}:{checkpoint_context}")); }
+                        if sender.send(Ok(event("update", &update))).await.is_err() { break; }
+                        continue;
+                    }
+                }
                 let view=live.borrow_and_update().clone();
+                if needs_baseline { changed_files = this.history.changed_files(&thread).ok(); }
                 if view.queue!=previous_queue{if sender.send(Ok(event("queue",&json!(view.queue)))).await.is_err(){break;}previous_queue=view.queue.clone();}
                 if view.queue_error!=previous_queue_error{if sender.send(Ok(event("queue-error",&json!({"message":view.queue_error})))).await.is_err(){break;}previous_queue_error=view.queue_error.clone();}
                 if view.error!=previous_error{if let Some(error)=&view.error{if sender.send(Ok(event("desktop-error",&json!({"message":error})))).await.is_err(){break;}}previous_error=view.error.clone();}
                 if view.error.is_some(){
-                    let mut snapshot=this.enrich(&thread,view.snapshot.clone().unwrap_or_else(||history.clone()),&view).await;
+                    let mut snapshot=this.enrich(&thread,view.snapshot.as_deref().cloned().unwrap_or_else(||history.clone()),&view).await;
                     snapshot["connection"]=json!("history");snapshot["capabilities"]["send"]=json!(false);
+                    if item_window { snapshot = crate::state::window_snapshot(snapshot, Some(&previous)); }
+                    if parts { crate::state::defer_snapshot(&mut snapshot, Some(&previous)); }
+                    checkpoint_context = self::checkpoint_context(&snapshot);
+                    if resumable { snapshot["checkpoint"] = json!(format!("{epoch}:{}:{checkpoint_context}", view.revision)); }
                     if sender.send(Ok(event("snapshot",&snapshot))).await.is_err(){break;}
+                    needs_baseline=false;previous_revision=view.revision;text_positions=text_positions_for_snapshot(&snapshot);previous=Arc::new(snapshot);continue;
+                }
+                let mut snapshot=this.enrich(&thread,view.snapshot.as_deref().cloned().unwrap_or_else(||history.clone()),&view).await;
+                let notification_snapshot = item_window.then(|| Arc::new(snapshot.clone()));
+                if item_window {
+                    if let Some(files) = &mut changed_files {
+                        for turn in snapshot["turns"].as_array().into_iter().flatten() {
+                            for item in turn["items"].as_array().into_iter().flatten() { record_file_change(files, item); }
+                        }
+                        snapshot["changedFileCount"] = json!(files.len());
+                    }
+                    snapshot = crate::state::window_snapshot(snapshot, Some(&previous));
+                }
+                if parts { crate::state::defer_snapshot(&mut snapshot, Some(&previous)); }
+                checkpoint_context = self::checkpoint_context(&snapshot);
+                if resumable { snapshot["checkpoint"] = json!(format!("{epoch}:{}:{checkpoint_context}", view.revision)); }
+                let snapshot=Arc::new(snapshot);
+                pending_notification=Some(notification_snapshot.unwrap_or_else(||snapshot.clone()));
+                previous_revision=view.revision;
+                text_positions=text_positions_for_snapshot(&snapshot);
+                if needs_baseline || snapshot["capabilities"]!=previous["capabilities"] || snapshot["firstTurnPending"]!=previous["firstTurnPending"] || snapshot["syncError"]!=previous["syncError"] {
+                    if sender.send(Ok(event("snapshot",&snapshot))).await.is_err(){break;}
+                    needs_baseline=false;
                     previous=snapshot;continue;
                 }
-                let snapshot=this.enrich(&thread,view.snapshot.clone().unwrap_or_else(||history.clone()),&view).await;
-                if snapshot["capabilities"]!=previous["capabilities"] || snapshot["firstTurnPending"]!=previous["firstTurnPending"] || snapshot["syncError"]!=previous["syncError"] {
-                    if sender.send(Ok(event("snapshot",&snapshot))).await.is_err(){break;}
-                    previous=snapshot;continue;
+                if let Some(mut update)=stream_update(&previous,&snapshot,appends,changed_files.as_mut()){
+                    if resumable { update["checkpoint"] = snapshot["checkpoint"].clone(); }
+                    if sender.send(Ok(event("update",&update))).await.is_err(){break;}
+                } else if resumable && sender.send(Ok(event("ready", &crate::state::select(&snapshot, &["connection", "syncError", "checkpoint"])))).await.is_err() {
+                    break;
                 }
-                if let Some(update)=stream_update(&previous,&snapshot,appends,changed_files.as_mut()){if sender.send(Ok(event("update",&update))).await.is_err(){break;}}
-                this.notifications.observe(&snapshot).await;previous=snapshot;
+                // 推送回执与聊天流并行；只保留一份最新快照，其他完成记录沿原历史通知补齐。
+                previous=snapshot;
+            }
+            // 订阅关闭后仍完成已开始的通知，沿原工作生命周期处理服务退出。
+            if let Some(notification) = notification {
+                notification.await;
+            }
+            if let Some(snapshot) = pending_notification {
+                this.notifications.observe(&snapshot).await;
             }
         });
-        let mut response = Sse::new(ReceiverStream::new(receiver)).into_response();
+        let mut response = event_response(receiver, parts);
         response
             .headers_mut()
             .insert("cache-control", "no-cache, no-transform".parse().unwrap());
@@ -1452,12 +1805,74 @@ async fn file_response(
     let body = if head {
         Body::empty()
     } else {
-        Body::from_stream(tokio_util::io::ReaderStream::new(file))
+        Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024))
     };
     Ok(builder.body(body).unwrap())
 }
-fn event(name: &str, value: &Value) -> Event {
-    Event::default().event(name).data(value.to_string())
+// 响应体读取时才产生分片，有界通道保留完整更新，不预先排入全部分片。
+struct ViewEvent {
+    name: String,
+    data: String,
+    checkpoint: Option<String>,
+}
+fn event(name: &str, value: &Value) -> ViewEvent {
+    ViewEvent {
+        name: name.into(),
+        data: value.to_string(),
+        checkpoint: value["checkpoint"].as_str().map(str::to_owned),
+    }
+}
+impl ViewEvent {
+    fn parts(self, enabled: bool) -> impl Iterator<Item = Event> {
+        let split = enabled && self.data.len() > 15 * 1024;
+        let mut offset = 0;
+        let mut index = 0;
+        let mut finished = false;
+        std::iter::from_fn(move || {
+            if finished {
+                return None;
+            }
+            let (name, data, last) = if split {
+                let mut escaped = 0;
+                let mut end = offset;
+                for character in self.data[offset..].chars() {
+                    let bytes = match character {
+                        '"' | '\\' => 2,
+                        '\u{0}'..='\u{1f}' => 6,
+                        _ => character.len_utf8(),
+                    };
+                    if escaped + bytes > 15 * 1024 {
+                        break;
+                    }
+                    escaped += bytes;
+                    end += character.len_utf8();
+                }
+                let last = end == self.data.len();
+                let data = json!({"event":self.name,"index":index,"last":last,"data":&self.data[offset..end]}).to_string();
+                offset = end;
+                index += 1;
+                ("event-part", data, last)
+            } else {
+                (self.name.as_str(), self.data.clone(), true)
+            };
+            finished = last;
+            let event = Event::default().event(name).data(data);
+            // 半份基线不推进恢复点，断线后沿上一个完整版本恢复。
+            Some(match self.checkpoint.as_ref().filter(|_| last) {
+                Some(id) => event.id(id),
+                None => event,
+            })
+        })
+    }
+}
+fn event_response(
+    receiver: mpsc::Receiver<std::result::Result<ViewEvent, Infallible>>,
+    parts: bool,
+) -> Response<Body> {
+    Sse::new(ReceiverStream::new(receiver).flat_map(move |event| {
+        futures_util::stream::iter(event.unwrap().parts(parts).map(Ok::<_, Infallible>))
+    }))
+    .into_response()
 }
 fn record_file_change(files: &mut HashSet<String>, item: &Value) {
     if item["type"] != "fileChange" || item["status"] != "completed" {
@@ -1472,6 +1887,113 @@ fn record_file_change(files: &mut HashSet<String>, item: &Value) {
         }
     }
 }
+
+type TextPositions = HashMap<(String, String), (usize, usize)>;
+
+fn checkpoint_context(snapshot: &Value) -> String {
+    crate::digest(
+        crate::state::select(
+            snapshot,
+            &[
+                "thread",
+                "connection",
+                "interactions",
+                "queue",
+                "queueError",
+                "syncError",
+                "capabilities",
+                "firstTurnPending",
+                "itemWindow",
+            ],
+        )
+        .to_string(),
+    )
+}
+
+fn text_positions_for_snapshot(snapshot: &Value) -> TextPositions {
+    let mut positions = HashMap::new();
+    for (turn_index, turn) in snapshot["turns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        for (item_index, item) in turn["items"].as_array().into_iter().flatten().enumerate() {
+            if item["id"].is_string() {
+                positions.insert(
+                    (
+                        turn["id"].as_str().unwrap().to_owned(),
+                        item["id"].as_str().unwrap().to_owned(),
+                    ),
+                    (turn_index, item_index),
+                );
+            }
+        }
+    }
+    positions
+}
+
+fn apply_text_update(snapshot: &mut Value, update: &Value, positions: &TextPositions) -> bool {
+    let appends = update["textAppends"].as_array().unwrap();
+    let keys: Vec<_> = appends
+        .iter()
+        .map(|append| {
+            (
+                append["turnId"].as_str().unwrap().to_owned(),
+                append["itemId"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    if keys.iter().any(|key| !positions.contains_key(key)) {
+        return false;
+    }
+    let updates: Vec<_> = update["updates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|update| {
+            (
+                (
+                    update["turnId"].as_str().unwrap().to_owned(),
+                    update["item"]["id"].as_str().unwrap().to_owned(),
+                ),
+                &update["item"],
+            )
+        })
+        .collect();
+    if updates.iter().any(|(key, _)| !positions.contains_key(key)) {
+        return false;
+    }
+    // 积压到窗口预算后更新正文引用，避免轻量条目的尾巴无限增长。
+    for (key, append) in keys.iter().zip(appends) {
+        let &(turn, item) = &positions[key];
+        let item = &snapshot["turns"][turn]["items"][item];
+        if item.get("deferredText").is_some()
+            && item["deferredText"]["tail"].as_str().unwrap().len()
+                + append["text"].as_str().unwrap().len()
+                > crate::state::WINDOW_BYTES
+        {
+            return false;
+        }
+    }
+    for (key, append) in keys.iter().zip(appends) {
+        let &(turn, item) = &positions[key];
+        let item = &mut snapshot["turns"][turn]["items"][item];
+        let target = if item.get("deferredText").is_some() {
+            &mut item["deferredText"]["tail"]
+        } else {
+            &mut item["text"]
+        };
+        if let Value::String(text) = target {
+            text.push_str(append["text"].as_str().unwrap());
+        }
+    }
+    for (key, value) in updates {
+        let &(turn, item) = &positions[&key];
+        snapshot["turns"][turn]["items"][item] = value.clone();
+    }
+    true
+}
 fn stream_update(
     previous: &Value,
     snapshot: &Value,
@@ -1483,7 +2005,13 @@ fn stream_update(
         TextAppends::WithTurnState => Some(512),
         TextAppends::Compact => Some(0),
     };
-    let previous_file_count = changed_files.as_ref().map(|files| files.len());
+    let previous_file_count = if snapshot["itemWindow"] == true {
+        previous["changedFileCount"]
+            .as_u64()
+            .map(|count| count as usize)
+    } else {
+        changed_files.as_ref().map(|files| files.len())
+    };
     let mut old = HashMap::new();
     for turn in previous["turns"].as_array().into_iter().flatten() {
         for item in turn["items"].as_array().into_iter().flatten() {
@@ -1542,14 +2070,24 @@ fn stream_update(
         value
     };
     let mut result = meta(snapshot);
-    if updates.is_empty()
-        && (text_appends.is_empty() || appends == TextAppends::Compact)
-        && result == meta(previous)
-    {
-        if text_appends.is_empty() {
+    if result == meta(previous) {
+        if updates.is_empty()
+            && text_appends.is_empty()
+            && changed_files.as_ref().map(|files| files.len()) == previous_file_count
+        {
             return None;
         }
-        return Some(json!({"connection":result["connection"],"textAppends":text_appends}));
+        // 既有客户端可按条目 ID 替换；工具输出变化也无需重复发送整段历史顺序。
+        // 文件计数变化仍携带轮次状态，保持旧客户端的统计更新入口。
+        if appends == TextAppends::Compact
+            && changed_files.as_ref().map(|files| files.len()) == previous_file_count
+        {
+            let mut compact = json!({"connection":result["connection"],"textAppends":text_appends});
+            if !updates.is_empty() {
+                compact["updates"] = json!(updates);
+            }
+            return Some(compact);
+        }
     }
     result["updates"] = json!(updates);
     if let Some(count) = changed_files.map(|files| files.len()) {
@@ -1561,4 +2099,116 @@ fn stream_update(
         result["textAppends"] = json!(text_appends);
     }
     Some(result)
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn large_events_are_bounded_and_only_final_part_advances_checkpoint() {
+        let original =
+            json!({"text":"中文👩🏽‍💻é\n\\\"".repeat(100_000),"checkpoint":"instance:2:metadata"});
+        let (sender, receiver) = mpsc::channel(1);
+        sender.send(Ok(event("snapshot", &original))).await.unwrap();
+        drop(sender);
+        let response = event_response(receiver, true);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        let mut joined = String::new();
+        let messages: Vec<_> = body
+            .split("\n\n")
+            .filter(|message| !message.is_empty())
+            .collect();
+        assert!(messages.len() > 4, "首包超过通道容量仍应正常返回");
+        for (index, message) in messages.iter().enumerate() {
+            assert!(message.len() + 2 <= 16 * 1024);
+            let data = message
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            let part: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(part["index"], index);
+            assert_eq!(part["event"], "snapshot");
+            assert_eq!(part["last"], index + 1 == messages.len());
+            assert_eq!(
+                message.lines().any(|line| line.starts_with("id:")),
+                index + 1 == messages.len()
+            );
+            joined.push_str(part["data"].as_str().unwrap());
+        }
+        assert_eq!(serde_json::from_str::<Value>(&joined).unwrap(), original);
+        assert_eq!(event("snapshot", &original).parts(false).count(), 1);
+        assert_eq!(event("heartbeat", &json!({})).parts(true).count(), 1);
+    }
+
+    #[test]
+    fn item_window_reports_file_completion_outside_visible_items() {
+        let previous = json!({"thread":{"id":"chat"},"connection":"live","itemWindow":true,"changedFileCount":0,
+            "turns":[{"id":"turn","status":"inProgress","itemsPartial":true,"items":[{"id":"visible","type":"agentMessage","text":"正文"}]}]});
+        let mut next = previous.clone();
+        next["changedFileCount"] = json!(1);
+        let mut files = HashSet::from(["fixture.rs".to_owned()]);
+        let update =
+            stream_update(&previous, &next, TextAppends::Compact, Some(&mut files)).unwrap();
+        assert_eq!(update["changedFileCount"], 1);
+        assert!(update["turns"].is_array());
+        assert_eq!(update["updates"], json!([]));
+        assert!(stream_update(&next, &next, TextAppends::Compact, Some(&mut files)).is_none());
+    }
+
+    #[test]
+    fn compact_tool_updates_do_not_repeat_history_but_keep_content_and_state_changes() {
+        let mut items: Vec<Value> = (0..700)
+            .map(|id| json!({"id":format!("history-item-{id:032}"),"type":"commandExecution","status":"completed"}))
+            .collect();
+        items.push(
+            json!({"id":"current","type":"commandExecution","status":"inProgress","output":""}),
+        );
+        let previous = json!({"thread":{"id":"chat"},"connection":"live","interactions":[],
+            "turns":[{"id":"turn","status":"inProgress","items":items}]});
+        let mut next = previous.clone();
+        next["turns"][0]["items"][700]["output"] = json!("new output");
+        let compact = stream_update(&previous, &next, TextAppends::Compact, None).unwrap();
+        let normal = stream_update(&previous, &next, TextAppends::WithTurnState, None).unwrap();
+        assert!(compact.get("turns").is_none());
+        assert_eq!(compact["updates"], normal["updates"]);
+        assert_eq!(compact["updates"][0]["item"]["output"], "new output");
+        assert!(compact.to_string().len() * 20 < normal.to_string().len());
+
+        next["turns"][0]["status"] = json!("completed");
+        let completed = stream_update(&previous, &next, TextAppends::Compact, None).unwrap();
+        assert_eq!(completed["turns"][0]["status"], "completed");
+        next["turns"][0]["status"] = json!("inProgress");
+        next["interactions"] = json!([{"id":"approval","type":"approval"}]);
+        let approval = stream_update(&previous, &next, TextAppends::Compact, None).unwrap();
+        assert_eq!(approval["interactions"][0]["id"], "approval");
+        next["interactions"] = json!([]);
+        next["turns"][0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"answer","type":"agentMessage","text":"answer"}));
+        let added = stream_update(&previous, &next, TextAppends::Compact, None).unwrap();
+        assert_eq!(
+            added["turns"][0]["itemOrder"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap(),
+            "answer"
+        );
+    }
+
+    #[test]
+    fn compact_file_completion_keeps_file_count_for_existing_clients() {
+        let previous = json!({"thread":{"id":"chat"},"connection":"live","turns":[{"id":"turn","status":"inProgress",
+            "items":[{"id":"file","type":"fileChange","status":"inProgress","changes":[{"path":"src/main.rs"}]}]}]});
+        let mut next = previous.clone();
+        next["turns"][0]["items"][0]["status"] = json!("completed");
+        let mut files = HashSet::new();
+        let update =
+            stream_update(&previous, &next, TextAppends::Compact, Some(&mut files)).unwrap();
+        assert_eq!(update["changedFileCount"], 1);
+        assert!(update.get("turns").is_some());
+    }
 }

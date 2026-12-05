@@ -13,6 +13,10 @@ use std::{
 use tokio::sync::Mutex;
 use web_push_native::{jwt_simple::algorithms::ES256KeyPair, Auth as PushAuth, WebPushBuilder};
 
+#[cfg(test)]
+#[path = "../tests/support/notification_stream.rs"]
+mod tests;
+
 struct State {
     entries: HashMap<String, Value>,
     turns: HashMap<String, HashMap<String, String>>,
@@ -262,7 +266,7 @@ impl Notifications {
             .filter(|e| e["owner"] == owner)
             .cloned()
             .ok_or_else(|| BridgeError::invalid("请先开启所有对话通知。"))?;
-        self.send(&entry,&json!({"title":"Codex 通知已连接","body":"所有对话的任务完成或失败后，会在这里通知你。","tag":"codex-mobile-test"})).await
+        self.send(&entry,&json!({"title":"Codex 通知已连接","body":"主对话的任务完成或失败后，会在这里通知你；子智能体任务不单独通知。","tag":"codex-mobile-test"})).await
     }
     pub async fn baseline(&self, turns: &[Value]) {
         let mut state = self.state.lock().await;
@@ -312,7 +316,10 @@ impl Notifications {
         }
     }
     pub async fn observe(&self, snapshot: &Value) {
-        if snapshot["connection"] != "live" || !self.has_subscriptions().await {
+        if snapshot["connection"] != "live"
+            || snapshot["thread"]["threadSource"] == "subagent"
+            || !self.has_subscriptions().await
+        {
             return;
         }
         let id = snapshot["thread"]["id"].as_str().unwrap_or("");

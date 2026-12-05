@@ -9,21 +9,34 @@ const savedTheme = localStorage.getItem('codex-mobile-desktop-theme');
 const systemTheme = matchMedia('(prefers-color-scheme: dark)');
 document.documentElement.dataset.theme = savedTheme || (systemTheme.matches ? 'dark' : 'light');
 document.querySelector('#app')!.innerHTML = `
-  <aside class="sidebar" aria-label="桌面导航">
-    <div class="brand"><img src="/icon.svg" width="26" height="26" alt="">Codex Mobile</div>
-    <div class="side-computer"><span class="monitor-symbol" aria-hidden="true"></span><div><strong id="device-label">我的电脑</strong></div></div>
-    <nav aria-label="主导航">
-      <button id="open-home" class="nav-button active" aria-current="page" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m10 14 4-4m-6 6-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 10a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-1 1"/></svg>手机连接</button>
+  <header class="desktop-toolbar" aria-label="客户端工具栏" data-tauri-drag-region="true">
+    <div class="workspace-switch" role="group" aria-label="选择电脑">
+      <button id="workspace-local" class="nav-button active" type="button" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><span>本机</span><small>直接连接</small></button>
+      <button id="workspace-remote" class="nav-button" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M7 18a5 5 0 0 1-1-10 6 6 0 0 1 11-2 6 6 0 0 1 1 12H7Z"/></svg><span>远程电脑</span></button>
+    </div>
+    <p id="workspace-feedback" class="workspace-feedback" role="status" aria-live="polite"></p>
+    <nav aria-label="客户端功能">
+      <button id="open-chat" class="nav-button" type="button" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>返回聊天</button>
+      <button id="open-home" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m10 14 4-4m-6 6-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 10a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-1 1"/></svg>手机连接</button>
       <button id="open-usage" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 20h16M6 16V9m6 7V4m6 12v-5"/></svg>Token 用量</button>
       <button id="open-settings" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h10m6 0h2"/><circle cx="9" cy="7" r="3"/><circle cx="16" cy="17" r="3"/></svg>设置</button>
     </nav>
-    <p class="connection-summary" role="status"><span id="connection-dot" class="status-dot" aria-hidden="true"></span><span id="connection-summary">正在读取…</span></p>
-  </aside>
+    <div id="window-controls" class="window-controls" role="group" aria-label="窗口操作" hidden>
+      <button id="window-minimize" type="button" aria-label="最小化" title="最小化"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
+      <button id="window-maximize" type="button" aria-label="最大化" title="最大化"><svg viewBox="0 0 16 16" aria-hidden="true"><rect class="maximize-symbol" x="3.5" y="3.5" width="9" height="9"/><path class="restore-symbol" d="M5.5 5.5v-3h8v8h-3m-8-5h8v8h-8Z"/></svg></button>
+      <button id="window-close" type="button" aria-label="关闭窗口" title="关闭窗口，连接服务继续运行"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 3.5 9 9m0-9-9 9"/></svg></button>
+    </div>
+  </header>
   <main class="workspace">
-    <div id="connection-page" class="content-page">
+    <section id="chat-page" class="content-page" aria-labelledby="workspace-title">
+      <h1 id="workspace-title" tabindex="-1">正在打开本机聊天</h1>
+      <p class="workspace-intro">直接连接这台电脑上的 Codex。</p>
+    </section>
+    <div id="connection-page" class="content-page" hidden>
+      <p class="connection-summary" role="status"><span id="connection-dot" class="status-dot" aria-hidden="true"></span><span id="connection-summary">正在读取…</span></p>
       <section id="relay-access" class="relay-access" aria-labelledby="connect-title" data-feedback>
         <div class="connect-copy">
-          <h1 id="connect-title" tabindex="-1">添加手机</h1>
+          <h1 id="connect-title" tabindex="-1">手机与远程访问</h1>
           <p id="connect-description" class="connect-description">正在读取连接配置…</p>
           <div class="connect-actions"><button id="link-phone" class="primary-button" type="button" disabled>添加手机</button><button id="copy-relay" class="quiet-button" type="button" hidden>复制连接链接</button></div>
           <p id="invite-hint" class="hint" hidden>手机网页 <strong id="mobile-address"></strong></p>
@@ -50,11 +63,11 @@ document.querySelector('#app')!.innerHTML = `
     <section id="settings-page" class="content-page settings-page" aria-labelledby="settings-title" hidden>
       <h1 id="settings-title" tabindex="-1">设置</h1>
       <section class="preferences-section" aria-labelledby="connection-settings-title">
-        <h2 id="connection-settings-title">连接</h2>
+        <h2 id="connection-settings-title">远程访问</h2>
         <form id="relay-form" class="relay-form" data-feedback>
           <label for="relay-name">电脑名称<input id="relay-name" type="text" maxlength="48" placeholder="Codex 电脑" autocomplete="off"></label>
-          <label for="relay-url">手机网页地址<input id="relay-url" type="url" placeholder="https://mobile.example.com" autocomplete="off" spellcheck="false" aria-describedby="relay-url-hint"></label>
-          <p id="relay-url-hint" class="hint">填写手机上打开的 HTTPS 网页地址；清空并保存可关闭云连接。</p>
+          <label for="relay-url">云连接地址<input id="relay-url" type="url" placeholder="https://mobile.example.com" autocomplete="off" spellcheck="false" aria-describedby="relay-url-hint"></label>
+          <p id="relay-url-hint" class="hint">用于手机和其他电脑的远程访问，本机聊天无需配置。清空并保存可关闭云连接。</p>
           <button id="save-relay" class="primary-button" type="submit" disabled>保存连接</button>
         </form>
       </section>
@@ -147,7 +160,9 @@ function render() {
   button('apply-update').disabled = busy;
   field('launch-on-login').disabled = busy || startupEnabled === undefined;
   if (!busy) field('launch-on-login').checked = startupEnabled === true;
-  if (restartRequired && !busy && !reminder.open && !localStorage.getItem(reminderKey)) reminder.showModal();
+  if (restartRequired && !busy && !reminder.open && !localStorage.getItem(reminderKey)) {
+    void showPage('home').then(() => { if (!reminder.open) reminder.showModal(); });
+  }
   const relay = state.relay;
   statusText('relay-state', ({
     disabled: '未启用', stopped: '等待启动服务', unlinked: '待手机扫码', connecting: '连接中…', online: '已连接',
@@ -156,10 +171,9 @@ function render() {
   const relayIssue = !!relay.url && ['connecting', 'offline', 'stopped'].includes(relay.state);
   element('relay-issue').hidden = !relayIssue;
   element('connection-issues').hidden = running && synced && !relayIssue;
-  const ready = running && synced && relay.state === 'online';
+  const ready = running && synced;
   element('connection-dot').classList.toggle('connected', ready);
-  statusText('connection-summary', !running ? '连接服务未启动' : !synced ? syncLabel : !relay.url ? '待配置手机网页' : relay.state === 'unlinked' ? '待添加手机' : ready ? '连接就绪' : '手机连接恢复中');
-  element('device-label').textContent = relay.name || '我的电脑';
+  statusText('connection-summary', !running ? '本机连接服务未启动' : !synced ? syncLabel : '本机已连接');
   button('save-relay').disabled = busy;
   for (const id of ['relay-url', 'relay-name']) field(id).disabled = button('save-relay').getAttribute('aria-busy') === 'true';
   const invitation = !!relayPairing && relay.linkExpiresAt === relayPairing.expiresAt && relayPairing.expiresAt > Date.now();
@@ -168,7 +182,7 @@ function render() {
   button('link-phone').disabled = busy;
   element('pair-art').hidden = invitation;
   element('invite-hint').hidden = !invitation;
-  statusText('connect-description', relay.url ? '用手机网页的「添加电脑」扫描二维码。' : '填写手机网页地址，开始连接。');
+  statusText('connect-description', relay.url ? '让手机或其他电脑访问本机。用手机网页的「添加电脑」扫描二维码。' : '需要从其他设备访问本机时，再设置云连接。本机聊天始终直接连接。');
   button('copy-relay').disabled = busy;
   button('copy-relay').hidden = !invitation;
   element('relay-invite').hidden = !invitation;
@@ -248,6 +262,48 @@ async function refresh(initial = false) {
     field('relay-name').value = state.relay.name;
   }
   render();
+  renderWorkspace();
+}
+
+let openingWorkspace = false;
+let activeWorkspace: 'local' | 'remote' = 'local';
+function renderWorkspace() {
+  const relayUrl = state?.relay.url;
+  document.querySelectorAll<HTMLButtonElement>('.desktop-toolbar .nav-button').forEach(button => { button.disabled = openingWorkspace; });
+  element('workspace-feedback').title = element('workspace-feedback').textContent || '';
+  document.querySelector('.workspace-switch')!.setAttribute('aria-busy', String(openingWorkspace));
+  button('workspace-local').title = '直接连接本机，不经过云端中转';
+  button('workspace-remote').title = relayUrl ? '连接 ' + new URL(relayUrl).host : '设置云连接后选择其他电脑';
+  for (const target of ['local', 'remote'] as const) {
+    button('workspace-' + target).classList.toggle('active', activeWorkspace === target);
+    button('workspace-' + target).setAttribute('aria-pressed', String(activeWorkspace === target));
+  }
+}
+
+async function openWorkspace(target: 'local' | 'remote') {
+  if (target === 'remote' && !state?.relay.url) {
+    await showPage('settings');
+    field('relay-url').focus();
+    return;
+  }
+  if (openingWorkspace) return;
+  const feedback = element('workspace-feedback');
+  openingWorkspace = true;
+  feedback.classList.remove('error-text');
+  feedback.textContent = target === 'local' ? '正在连接本机…' : '正在打开远程电脑…';
+  renderWorkspace();
+  try {
+    await request('open_workspace', { target, theme: themeSelect.value });
+    activeWorkspace = target;
+    renderPage('chat');
+    feedback.textContent = '';
+  } catch (error) {
+    feedback.classList.add('error-text');
+    feedback.textContent = errorMessage(error);
+  } finally {
+    openingWorkspace = false;
+    renderWorkspace();
+  }
 }
 async function run(id: string, message: string, action: () => Promise<void>) {
   if (busy) return;
@@ -280,16 +336,19 @@ async function readUsage<T>(url: string, options: RequestOptions = {}): Promise<
   return result;
 }
 let usageMounted = false;
-function showPage(page: 'home' | 'usage' | 'settings') {
+function renderPage(page: 'chat' | 'home' | 'usage' | 'settings') {
+  element('chat-page').hidden = page !== 'chat';
+  if (page === 'chat') renderWorkspace();
   element('connection-page').hidden = page !== 'home';
   element('settings-page').hidden = page !== 'settings';
   element('usage-page').hidden = page !== 'usage';
   usageVisible.value = page === 'usage';
+  button('open-chat').hidden = page === 'chat';
   if (usageVisible.value && !usageMounted) {
     createApp({ render: () => h(UsagePanel, { visible: usageVisible.value, embedded: true, request: readUsage }) }).mount(element('usage-page'));
     usageMounted = true;
   }
-  for (const name of ['home', 'usage', 'settings']) {
+  for (const name of ['chat', 'home', 'usage', 'settings']) {
     const target = button('open-' + name);
     target.classList.toggle('active', name === page);
     if (name === page) target.setAttribute('aria-current', 'page');
@@ -300,11 +359,31 @@ function showPage(page: 'home' | 'usage' | 'settings') {
     heading.tabIndex = -1;
     heading.focus();
   });
-  else element(page === 'settings' ? 'settings-title' : 'connect-title').focus();
+  else if (page !== 'chat') element(page === 'settings' ? 'settings-title' : 'connect-title').focus();
 }
-button('open-settings').addEventListener('click', () => showPage('settings'));
-button('open-home').addEventListener('click', () => showPage('home'));
-button('open-usage').addEventListener('click', () => showPage('usage'));
+async function showPage(page: 'chat' | 'home' | 'usage' | 'settings') {
+  if (page === 'chat') return openWorkspace(activeWorkspace);
+  if (openingWorkspace) return;
+  openingWorkspace = true;
+  renderWorkspace();
+  try {
+    await request('hide_workspace');
+    renderPage(page);
+    element('workspace-feedback').textContent = '';
+  } catch (error) {
+    element('workspace-feedback').classList.add('error-text');
+    element('workspace-feedback').textContent = errorMessage(error);
+  } finally {
+    openingWorkspace = false;
+    renderWorkspace();
+  }
+}
+button('open-chat').addEventListener('click', () => { void showPage('chat'); });
+button('workspace-local').addEventListener('click', () => { void openWorkspace('local'); });
+button('workspace-remote').addEventListener('click', () => { void openWorkspace('remote'); });
+button('open-settings').addEventListener('click', () => { void showPage('settings'); });
+button('open-home').addEventListener('click', () => { void showPage('home'); });
+button('open-usage').addEventListener('click', () => { void showPage('usage'); });
 for (const event of ['submit', 'cancel']) {
   reminder.addEventListener(event, () => localStorage.setItem(reminderKey, 'acknowledged'));
 }
@@ -323,7 +402,7 @@ element('relay-form').addEventListener('submit', event => {
 });
 on('link-phone', '正在打开二维码…', async () => {
   if (!state?.relay.url) {
-    showPage('settings');
+    await showPage('settings');
     field('relay-url').focus();
     feedback('');
     return;
@@ -355,6 +434,7 @@ const themeSelect = element<HTMLSelectElement>('theme');
 themeSelect.value = savedTheme || 'system';
 function applyTheme() {
   document.documentElement.dataset.theme = themeSelect.value === 'system' ? (systemTheme.matches ? 'dark' : 'light') : themeSelect.value;
+  void request('set_workspace_theme', { theme: themeSelect.value }).catch(error => feedback(errorMessage(error), true));
 }
 themeSelect.addEventListener('change', () => {
   if (themeSelect.value === 'system') localStorage.removeItem('codex-mobile-desktop-theme');
@@ -373,8 +453,29 @@ on('check-update','正在检查并准备更新…', async () => { state=await re
 on('apply-update','正在完成当前请求并切换版本…', async () => { await request('apply_update'); });
 on('release-page','', async () => { await request('open_external',{destination:'releases'}); });
 
+if (navigator.userAgent.includes('Windows')) {
+  element('window-controls').hidden = false;
+  document.documentElement.dataset.customTitlebar = '';
+  const updateWindowState = async () => {
+    const maximized = await request<boolean>('plugin:window|is_maximized', { label: 'main' });
+    button('window-maximize').classList.toggle('is-maximized', maximized);
+    button('window-maximize').setAttribute('aria-label', maximized ? '还原窗口' : '最大化');
+    button('window-maximize').title = maximized ? '还原窗口' : '最大化';
+  };
+  for (const [id, command] of [['minimize', 'minimize'], ['maximize', 'toggle_maximize'], ['close', 'close']]) {
+    button('window-' + id).addEventListener('click', () => {
+      void request('plugin:window|' + command, { label: 'main' }).catch(error => {
+        statusText('workspace-feedback', errorMessage(error));
+      });
+    });
+  }
+  window.addEventListener('resize', () => { void updateWindowState(); });
+  await updateWindowState();
+}
+
 try { await refresh(true); }
 catch (error) { feedback(errorMessage(error), true); statusText('connection-summary', '无法读取桌面状态'); }
 try { startupEnabled = await request<boolean>('get_autostart');render(); }
 catch (error) { element('startup-hint').textContent=errorMessage(error);element('startup-hint').hidden=false;element('startup-hint').classList.add('error-text'); }
+if (state && !reminder.open) await openWorkspace('local');
 setInterval(() => { if ((!busy || button('check-update').getAttribute('aria-busy') === 'true') && !document.hidden) void refresh(!state).catch(error => feedback(errorMessage(error), true)); }, 2500);

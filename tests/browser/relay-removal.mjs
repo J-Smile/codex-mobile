@@ -6,11 +6,19 @@ import { chromium } from 'playwright-core';
 
 const root=path.resolve('dist/mobile'), output=path.resolve(process.argv[2]);
 let desktops, fail, removes;
+let accountEvents = false, accountReads = 0;
+const accountStreams = new Set();
+const accountDirectory = () => ({ id: 'synthetic-account', name: '验收账号', hasPasskey: false, accountEvents, desktops });
 const results=[], errors=[];
 const server=http.createServer((request,response)=>{
   const url=new URL(request.url,'http://localhost');
   const json=(value,status=200)=>{response.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});response.end(JSON.stringify(value));};
-  if(url.pathname==='/relay/account')return json({id:'synthetic-account',name:'验收账号',hasPasskey:false,desktops});
+  if(url.pathname==='/relay/account'){ accountReads++; return json(accountDirectory()); }
+  if(url.pathname==='/relay/account/events'){
+    response.writeHead(200, {'content-type':'text/event-stream','cache-control':'no-store'});
+    response.write('event: account\ndata: '+JSON.stringify(accountDirectory())+'\n\n');
+    accountStreams.add(response);response.on('close',()=>accountStreams.delete(response));return;
+  }
   if(url.pathname==='/relay/health')return json({ok:true});
   if(request.method==='DELETE'&&url.pathname.startsWith('/relay/account/desktops/')){
     removes++;const id=url.pathname.split('/').at(-1);
@@ -28,17 +36,23 @@ const server=http.createServer((request,response)=>{
   let bytes=fs.readFileSync(file);if(file.endsWith('index.html'))bytes=Buffer.from(bytes.toString().replace('<head>','<head><meta name="codex-mobile-relay">'));
   response.end(bytes);
 });
-async function verifyOfflineDesktop(browser, viewport) {
+async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false) {
   const [a, b] = ['a'.repeat(64), 'b'.repeat(64)];
   desktops = [{ id: a, name: '工作电脑 A', online: false }, { id: b, name: '备用电脑 B', online: true }];
   const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
   const page = await context.newPage();
   page.on('pageerror', error => errors.push(String(error)));
   const origin = 'http://127.0.0.1:' + server.address().port;
+  const entry = origin + (desktopWorkspace ? '/?workspace=desktop' : '');
   const selectionKey = 'codex-mobile-active-desktop:synthetic-account';
   try {
-    await page.goto(origin);
+    await page.goto(entry);
     await page.getByRole('button', { name: '工作电脑 A', exact: true }).waitFor();
+    if (desktopWorkspace) {
+      await page.getByRole('button', { name: '添加电脑', exact: true }).click();
+      await page.getByLabel('电脑端复制的连接链接').waitFor();
+      await page.getByRole('button', { name: '关闭设备列表' }).click();
+    }
     await page.evaluate(async ({ rows, selectionKey }) => {
       await new Promise((resolve, reject) => {
         const open = indexedDB.open('codex-mobile-relay:synthetic-account');
@@ -82,8 +96,9 @@ async function verifyOfflineDesktop(browser, viewport) {
     await sheet.getByRole('button', { name: '备用电脑 B', exact: true }).click();
     await page.getByRole('heading', { name: '备用电脑 B' }).waitFor();
     assert.equal(new URL(page.url()).searchParams.get('desktop'), b);
+    if (desktopWorkspace) assert.equal(new URL(page.url()).searchParams.get('workspace'), 'desktop');
     assert.equal(await page.evaluate(key => localStorage.getItem(key), selectionKey), b);
-    await page.goto(origin);
+    await page.goto(entry);
     await page.getByRole('heading', { name: '备用电脑 B' }).waitFor();
     assert.equal(new URL(page.url()).searchParams.get('desktop'), b);
   } finally { await context.close(); }
@@ -119,6 +134,32 @@ try {
     await context.close();
     await verifyOfflineDesktop(browser, viewport);
     results.push({viewport,passed:true,removes,offlineSelection:true});
+  }
+  const desktopViewport = { width: 1440, height: 900 };
+  await verifyOfflineDesktop(browser, desktopViewport, true);
+  results.push({ id: 'RELAY-010', viewport: desktopViewport, passed: true, desktopWorkspace: true });
+  for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 900 }]) {
+    accountEvents = true; accountReads = 0;
+    desktops = [{ id: 'a'.repeat(64), name: '实时电脑', online: true }];
+    const context = await browser.newContext({ viewport });
+    const page = await context.newPage();
+    page.on('pageerror', error => errors.push(String(error)));
+    try {
+      await page.clock.install();
+      await page.goto(`http://127.0.0.1:${server.address().port}/`);
+      await page.getByText('在线', { exact: true }).waitFor();
+      assert.equal(accountStreams.size, 1);
+      desktops[0].online = false;
+      for (const stream of accountStreams) stream.write('event: account\ndata: ' + JSON.stringify(accountDirectory()) + '\n\n');
+      await page.getByText('离线', { exact: true }).waitFor();
+      await page.clock.runFor(60_000);
+      assert.equal(accountReads, 1, '健康设备订阅只在初始化读取一次账号，没有十秒轮询');
+      desktops[0].online = true;
+      for (const stream of accountStreams) stream.write('event: account\ndata: ' + JSON.stringify(accountDirectory()) + '\n\n');
+      await page.getByText('在线', { exact: true }).waitFor();
+      await page.screenshot({ path: path.join(output, 'realtime-devices-' + viewport.width + '.png') });
+      results.push({ id: 'READ-046', viewport, passed: true, accountReads, activeSubscriptions: accountStreams.size });
+    } finally { await context.close(); }
   }
 } finally {
   fs.writeFileSync(path.join(output,'relay-removal-report.json'),JSON.stringify({results,errors},null,2));

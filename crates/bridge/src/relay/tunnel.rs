@@ -10,7 +10,7 @@ use axum::{
     http::{Method, Request, Uri},
 };
 use bytes::{Buf, Bytes, BytesMut};
-use futures_util::StreamExt;
+use futures_util::{future::BoxFuture, FutureExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
@@ -20,7 +20,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const CHUNK: usize = 48 * 1024;
+// 保留原帧协议；小片段让历史/图片和实时事件可以交替发送。
+// 两片数据与窗口确认可共用16KiB批次，避免一个小确认挤掉整片文件。
+// 两片文件为同批正文事件预留空间，仍使用原16KiB实时预算。
+const CHUNK: usize = 8 * 1024 - 512;
+const LIVE_BATCH_BYTES: usize = 16 * 1024;
 const AUTH: u8 = 1;
 const AUTH_RESULT: u8 = 2;
 const REQUEST: u8 = 3;
@@ -158,6 +162,7 @@ pub(super) async fn serve(
 struct Active {
     cancel: CancellationToken,
     credit: Arc<Semaphore>,
+    realtime: bool,
 }
 
 async fn requests(
@@ -169,23 +174,64 @@ async fn requests(
     mut frames: Frames,
     phone: RelayPhone,
 ) -> Result<()> {
-    let (responses, mut output) = mpsc::channel::<Vec<u8>>(16);
+    let (responses, mut output) = mpsc::channel::<Outgoing>(16);
+    let (events, mut event_output) = mpsc::channel::<Outgoing>(16);
     let mut incoming = HashMap::<u32, Incoming>::new();
     let mut active = HashMap::<u32, Active>::new();
     let mut tasks = JoinSet::<u32>::new();
     let mut plaintext = vec![0; FRAME_LIMIT];
+    let mut sending: Option<BoxFuture<'static, Result<()>>> = None;
+    let mut pending_response: Option<Outgoing> = None;
+    let mut pending_event: Option<Outgoing> = None;
     loop {
         let ciphertext = tokio::select! {
             frame = frames.next() => frame?,
-            Some(message) = output.recv() => {
-                let mut batch = Vec::new();
-                encrypt_record(&mut cipher, &message, &mut batch)?;
-                // 同一会话串行提交，把已经就绪的帧合入一个 POST。
-                for _ in 1..BATCH_RECORDS {
-                    let Ok(message) = output.try_recv() else { break; };
-                    encrypt_record(&mut cipher, &message, &mut batch)?;
+            result = async { sending.as_mut().unwrap().await }, if sending.is_some() => {
+                result?;
+                sending = None;
+                continue;
+            }
+            message = async {
+                tokio::select! {
+                    biased;
+                    message = async { pending_event.take().unwrap() }, if pending_event.is_some() => message,
+                    Some(message) = event_output.recv() => message,
+                    message = async { pending_response.take().unwrap() }, if pending_response.is_some() => message,
+                    Some(message) = output.recv() => message,
                 }
-                sender.send(session, batch).await?;
+            }, if sending.is_none() => {
+                let mut batch = Vec::new();
+                if !message.cancel.is_cancelled() {
+                    encrypt_record(&mut cipher, &message.bytes, &mut batch)?;
+                }
+                // 实时优先，但每批也给大响应进展机会；调度发生在分配 nonce 之前。
+                let batch_limit = if active.values().any(|request| request.realtime) { LIVE_BATCH_BYTES } else { BATCH_RECORDS * (CHUNK + 23) };
+                for _ in 1..BATCH_RECORDS {
+                    let mut appended = false;
+                    for realtime in [false, true] {
+                        let message = if realtime {
+                            pending_event.take().or_else(|| event_output.try_recv().ok())
+                        } else {
+                            pending_response.take().or_else(|| output.try_recv().ok())
+                        };
+                        let Some(message) = message else { continue; };
+                        if message.cancel.is_cancelled() { continue; }
+                        // 文件放不下时保留原通道顺序，剩余空间继续装小事件。
+                        if batch.len() + message.bytes.len() + 18 > batch_limit {
+                            if realtime { pending_event = Some(message); } else { pending_response = Some(message); }
+                            continue;
+                        }
+                        encrypt_record(&mut cipher, &message.bytes, &mut batch)?;
+                        appended = true;
+                        break;
+                    }
+                    if !appended { break; }
+                }
+                if !batch.is_empty() {
+                    let sender = sender.clone();
+                    let session = session.to_owned();
+                    sending = Some(async move { sender.send(&session, batch).await }.boxed());
+                }
                 continue;
             }
             Some(task) = tasks.join_next(), if !tasks.is_empty() => {
@@ -203,9 +249,12 @@ async fn requests(
         match kind {
             REQUEST if !incoming.contains_key(&id) && !active.contains_key(&id) => {
                 if incoming.len() + active.len() >= 48 {
-                    let mut batch = Vec::new();
-                    encrypt_record(&mut cipher, &record(RESPONSE_ERROR, id, &[]), &mut batch)?;
-                    sender.send(session, batch).await?;
+                    events
+                        .try_send(Outgoing {
+                            bytes: record(RESPONSE_ERROR, id, &[]),
+                            cancel: CancellationToken::new(),
+                        })
+                        .map_err(protocol_error)?;
                     continue;
                 }
                 incoming.insert(id, Incoming::start(data)?);
@@ -245,27 +294,43 @@ async fn requests(
         {
             let request = incoming.remove(&id).unwrap();
             let credit = Arc::new(Semaphore::new(request.head.response_window));
+            let realtime = request
+                .head
+                .path
+                .split('?')
+                .next()
+                .is_some_and(|path| path.ends_with("/events"));
             let request = request.request(origin);
             let app = app.clone();
             let phone = phone.clone();
-            let responses = responses.clone();
+            let responses = if realtime {
+                events.clone()
+            } else {
+                responses.clone()
+            };
             let cancel = CancellationToken::new();
             active.insert(
                 id,
                 Active {
                     cancel: cancel.clone(),
                     credit: credit.clone(),
+                    realtime,
                 },
             );
             tasks.spawn(async move {
                 tokio::select! {
                     _ = cancel.cancelled() => {},
-                    _ = respond(app, request, phone, id, responses, credit) => {},
+                    _ = respond(app, request, phone, id, responses, credit, cancel.clone()) => {},
                 }
                 id
             });
         }
     }
+}
+
+struct Outgoing {
+    bytes: Vec<u8>,
+    cancel: CancellationToken,
 }
 
 fn encrypt_record(
@@ -286,8 +351,9 @@ async fn respond(
     request: Result<Request<Body>>,
     phone: RelayPhone,
     id: u32,
-    responses: mpsc::Sender<Vec<u8>>,
+    responses: mpsc::Sender<Outgoing>,
     credit: Arc<Semaphore>,
+    cancel: CancellationToken,
 ) -> Result<()> {
     use axum::response::IntoResponse;
     let response = match request {
@@ -307,14 +373,20 @@ async fn respond(
         .collect();
     let head = serde_json::to_vec(&json!({"status":parts.status.as_u16(),"headers":headers}))?;
     responses
-        .send(record(RESPONSE, id, &head))
+        .send(Outgoing {
+            bytes: record(RESPONSE, id, &head),
+            cancel: cancel.clone(),
+        })
         .await
         .map_err(protocol_error)?;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
         let Ok(chunk) = chunk else {
             responses
-                .send(record(RESPONSE_ERROR, id, &[]))
+                .send(Outgoing {
+                    bytes: record(RESPONSE_ERROR, id, &[]),
+                    cancel: cancel.clone(),
+                })
                 .await
                 .map_err(protocol_error)?;
             return Ok(());
@@ -322,13 +394,19 @@ async fn respond(
         for part in chunk.chunks(CHUNK) {
             credit.acquire().await.map_err(protocol_error)?.forget();
             responses
-                .send(record(RESPONSE_DATA, id, part))
+                .send(Outgoing {
+                    bytes: record(RESPONSE_DATA, id, part),
+                    cancel: cancel.clone(),
+                })
                 .await
                 .map_err(protocol_error)?;
         }
     }
     responses
-        .send(record(RESPONSE_END, id, &[]))
+        .send(Outgoing {
+            bytes: record(RESPONSE_END, id, &[]),
+            cancel,
+        })
         .await
         .map_err(protocol_error)?;
     Ok(())
@@ -343,6 +421,7 @@ struct RequestHead {
     content_type: Option<String>,
     contract: Option<String>,
     range: Option<String>,
+    last_event_id: Option<String>,
     file_name: Option<String>,
     #[serde(default)]
     response_window: usize,
@@ -370,7 +449,7 @@ impl Incoming {
         })
     }
     fn append(&mut self, data: &[u8]) -> Result<()> {
-        if data.len() > CHUNK || self.body.len() + data.len() > self.head.length {
+        if data.len() > 48 * 1024 || self.body.len() + data.len() > self.head.length {
             return Err(protocol_error("invalid request chunk"));
         }
         self.body.extend_from_slice(data);
@@ -411,6 +490,9 @@ impl Incoming {
         if let Some(range) = self.head.range {
             builder = builder.header("range", range);
         }
+        if let Some(last_event_id) = self.head.last_event_id {
+            builder = builder.header("last-event-id", last_event_id);
+        }
         builder
             .body(Body::from(self.body.freeze()))
             .map_err(protocol_error)
@@ -434,4 +516,260 @@ fn decode(message: &[u8]) -> Result<(u8, u32, &[u8])> {
         u32::from_be_bytes(head[1..].try_into().unwrap()),
         data,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_clients_can_upload_full_size_frames_to_the_smaller_batch_sender() {
+        let mut request = Incoming::start(
+            &serde_json::to_vec(
+                &json!({"method":"POST","path":"/api/images","length":96*1024,"responseWindow":8}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        request.append(&vec![7; 48 * 1024]).unwrap();
+        request.append(&vec![8; 48 * 1024]).unwrap();
+        assert_eq!(request.body.len(), 96 * 1024);
+        assert!(request.append(&[1]).is_err());
+    }
+    use crate::{
+        config::ServiceConfig,
+        test_support::{Fixture, MockDesktop},
+    };
+    use axum::{http::StatusCode, routing::post, Router};
+    use std::time::Duration;
+
+    #[tokio::test]
+    #[ignore = "通过 npm run test:relay 使用实际手机客户端和隔离 core"]
+    async fn realtime_large_transfers_keep_text_events_flowing() {
+        use tokio::io::AsyncWriteExt;
+        let shaped = std::env::var_os("CODEX_MOBILE_TEST_SHAPED").is_some();
+        tokio::time::timeout(Duration::from_secs(if shaped { 600 } else { 30 }), async {
+            let accounts = codex_mobile_relay::Accounts::open(std::path::Path::new(":memory:")).unwrap();
+            let keys = accounts.create("实时压力夹具").unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let mut router = codex_mobile_relay::router(origin.clone(), accounts);
+            if shaped {
+                // 每次请求入口及响应头各延迟50ms，各流单独限速；不模拟公网共享带宽或SSE逐消息传播时延。
+                router = router.layer(axum::middleware::from_fn(|request: Request<Body>, next: axum::middleware::Next| async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let (head, body) = request.into_parts();
+                    let body = Body::from_stream(body.into_data_stream().then(|chunk| async move {
+                        if let Ok(bytes) = &chunk { tokio::time::sleep(Duration::from_secs_f64(bytes.len() as f64 / 250_000.0)).await; }
+                        chunk
+                    }));
+                    let response = next.run(Request::from_parts(head, body)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let (head, body) = response.into_parts();
+                    axum::http::Response::from_parts(head, Body::from_stream(body.into_data_stream().then(|chunk| async move {
+                        if let Ok(bytes) = &chunk { tokio::time::sleep(Duration::from_secs_f64(bytes.len() as f64 / 250_000.0)).await; }
+                        chunk
+                    })))
+                }));
+            }
+            let relay = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let login = reqwest::Client::new().post(format!("{origin}/relay/account")).header("origin", &origin).json(&json!({"loginKey":keys.login_key})).send().await.unwrap();
+            assert_eq!(login.status(), 200);
+            let cookie = login.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+            let fixture = Fixture::new();
+            let mock = MockDesktop::start_control_fixture(&fixture).await;
+            let id = crate::native_test_support::CHAT;
+            let thread = crate::test_support::official_thread(id, true);
+            mock.set_thread(id, thread).await;
+            mock.native_threads.lock().await.push(crate::test_support::native_thread(id, json!("project")));
+            rusqlite::Connection::open(fixture.paths.codex_home.join("state_5.sqlite")).unwrap()
+                .execute("INSERT INTO threads (id,title,cwd,thread_source) VALUES (?,'实时压力夹具','/fixture','user')", [id]).unwrap();
+            let access = Arc::new(RemoteAccess::open(fixture.paths.data_home.clone()).unwrap());
+            access.configure(&origin, "隔离电脑", &keys.desktop_key).await.unwrap();
+            let app = Bridge::open_with_host(fixture.paths.clone(), ServiceConfig { port: 0, bind: "127.0.0.1".into(), ..Default::default() }, false, std::sync::Weak::new(), access.clone()).unwrap();
+            app.session.enable_shared_fixture();
+            app.session.connect().await.unwrap();
+            let server = app.start().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while access.status().await["state"] != "online" { tokio::time::sleep(Duration::from_millis(10)).await; }
+            }).await.unwrap();
+            let invitation = access.pairing().await.unwrap()["link"].clone();
+            // 注入端与客户端读取使用同一 Node 单调时钟；不把结果当作公网或 paint 延迟。
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let probe_url = format!("http://{}/probe", listener.local_addr().unwrap());
+            let events = mock.broadcasts.clone();
+            let probe = tokio::spawn(async move {
+                axum::serve(listener, Router::new().route("/probe", post(move |axum::Json(value): axum::Json<Value>| {
+                    let events = events.clone();
+                    async move {
+                        if value["id"] == 1 { events.send(json!({"method":"item/started","params":{"threadId":id,"turnId":format!("turn-{id}"),"item":{"id":"relay-probe","type":"agentMessage","text":""}}})).unwrap(); }
+                        events.send(json!({"method":"item/agentMessage/delta","params":{"threadId":id,"turnId":format!("turn-{id}"),"itemId":"relay-probe","delta":format!("probe:{} ", value["id"].as_u64().unwrap())}})).unwrap();
+                        StatusCode::NO_CONTENT
+                    }
+                }))).await.unwrap();
+            });
+            let node = std::env::var_os("CODEX_MOBILE_TEST_NODE").expect("请运行 npm run test:relay");
+            let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let mut child = tokio::process::Command::new(node).args(["--disable-warning=ExperimentalWarning", "tests/fixtures/relay-realtime-client.mjs"]).current_dir(project)
+                .stdin(std::process::Stdio::piped()).stdout(if shaped { std::process::Stdio::inherit() } else { std::process::Stdio::piped() }).stderr(if shaped { std::process::Stdio::inherit() } else { std::process::Stdio::piped() }).kill_on_drop(true).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(&serde_json::to_vec(&json!({"origin":origin,"cookie":cookie,"invitation":invitation,"probeUrl":probe_url,"threadId":id})).unwrap()).await.unwrap();
+            let output = child.wait_with_output().await.unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+            assert_eq!(mock.count("thread/resume").await, 1);
+            assert_eq!(mock.count("turn/start").await, 0);
+            server.stop().await.unwrap();
+            probe.abort();
+            relay.abort();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_post_keeps_receiving_cancel_and_releases_core_subscription() {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let fixture = Fixture::new();
+            let mock = MockDesktop::start_control_fixture(&fixture).await;
+            let id = crate::native_test_support::CHAT;
+            let mut thread = crate::test_support::official_thread(id, true);
+            thread["thread"]["turns"][0]["items"][0]["text"] = json!("实时正文".repeat(16 * 1024));
+            mock.set_thread(id, thread).await;
+            mock.native_threads.lock().await.push(crate::test_support::native_thread(id, json!("project")));
+            let app = Bridge::open(fixture.paths.clone(), ServiceConfig { port: 0, bind: "127.0.0.1".into(), ..Default::default() }, false).unwrap();
+            app.session.enable_shared_fixture();
+            app.session.connect().await.unwrap();
+            let server = app.start().await.unwrap();
+            let mut image = vec![7; 256 * 1024];
+            image[..8].copy_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+            let image = (crate::images::Images { directory: fixture.paths.data_home.join("images") })
+                .save(&image, "并发取消.png").unwrap();
+            let (posted, mut received) = mpsc::channel::<Bytes>(8);
+            let release = Arc::new(Semaphore::new(0));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let sink = {
+                let release = release.clone();
+                tokio::spawn(async move {
+                    axum::serve(listener, Router::new().route("/send", post(move |body: Bytes| {
+                        let posted = posted.clone();
+                        let release = release.clone();
+                        async move {
+                            posted.send(body).await.unwrap();
+                            release.acquire().await.unwrap().forget();
+                            StatusCode::NO_CONTENT
+                        }
+                    }))).await.unwrap();
+                })
+            };
+            let builder = || snow::Builder::new(NOISE.parse().unwrap());
+            let desktop_key = builder().generate_keypair().unwrap();
+            let phone_key = builder().generate_keypair().unwrap();
+            let mut phone = builder().local_private_key(&phone_key.private).unwrap().remote_public_key(&desktop_key.public).unwrap().build_initiator().unwrap();
+            let mut desktop = builder().local_private_key(&desktop_key.private).unwrap().build_responder().unwrap();
+            let mut input = [0; 256];
+            let mut output = [0; 256];
+            let length = phone.write_message(&[], &mut input).unwrap();
+            desktop.read_message(&input[..length], &mut output).unwrap();
+            let length = desktop.write_message(&[], &mut input).unwrap();
+            phone.read_message(&input[..length], &mut output).unwrap();
+            let mut phone = phone.into_transport_mode().unwrap();
+            let (send, incoming) = mpsc::channel(8);
+            let sender = DesktopSender::new(endpoint, "fixture").unwrap();
+            let task = tokio::spawn(async move {
+                requests(app, &sender, "fixture", "http://localhost", desktop.into_transport_mode().unwrap(), Frames { incoming, batch: Bytes::new() }, RelayPhone::new("fixture")).await
+            });
+            let mut batch = Vec::new();
+            encrypt_record(&mut phone, &record(REQUEST, 1, &serde_json::to_vec(&json!({"method":"GET","path":format!("/api/threads/{id}/events"),"length":0,"responseWindow":8})).unwrap()), &mut batch).unwrap();
+            send.send(batch.into()).await.unwrap();
+            let mut posted = received.recv().await.unwrap();
+            assert_eq!(release.available_permits(), 0);
+
+            // 第一份实时POST被扣住时开始文件读取，让两个有界通道都持续有数据。
+            let mut batch = Vec::new();
+            encrypt_record(&mut phone, &record(REQUEST, 2, &serde_json::to_vec(&json!({"method":"GET","path":image["url"],"length":0,"responseWindow":8})).unwrap()), &mut batch).unwrap();
+            send.send(batch.into()).await.unwrap();
+            let decode_batch = |phone: &mut snow::TransportState, mut batch: Bytes| {
+                assert!(batch.len() <= LIVE_BATCH_BYTES, "实际密文批次不能超过实时预算");
+                let mut records = Vec::new();
+                let mut plaintext = vec![0; FRAME_LIMIT];
+                while !batch.is_empty() {
+                    let length = usize::from(batch.get_u16());
+                    let ciphertext = batch.split_to(length);
+                    let length = phone.read_message(&ciphertext, &mut plaintext).expect("所有批次必须保持连续nonce");
+                    let (kind, request, data) = decode(&plaintext[..length]).unwrap();
+                    records.push((kind, request, data.to_vec()));
+                }
+                assert!(records.len() <= BATCH_RECORDS);
+                records
+            };
+            let mut file_bytes = Vec::new();
+            let mut progress = Vec::new();
+            let mut realtime_batches = 0;
+            let mut file_batches = 0;
+            loop {
+                let records = decode_batch(&mut phone, posted);
+                let mut credits = [0_u8; 3];
+                let mut full_file_parts = 0;
+                for (kind, request, data) in records {
+                    assert!(request == 1 || request == 2);
+                    if kind == RESPONSE {
+                        assert_eq!(serde_json::from_slice::<Value>(&data).unwrap()["status"], 200);
+                    }
+                    if kind == RESPONSE_DATA {
+                        credits[request as usize] += 1;
+                        if request == 2 {
+                            full_file_parts += usize::from(data.len() == CHUNK);
+                            file_bytes.extend_from_slice(&data);
+                        }
+                    }
+                }
+                if credits[1] > 0 { realtime_batches += 1; progress.push(1); }
+                if credits[2] > 0 { file_batches += 1; progress.push(2); }
+                if realtime_batches >= 2 && file_batches >= 3 && full_file_parts == 2 {
+                    // 两片满帧已用尽预算；同一次64KiB读取的后续帧已排队，下一片由pending保留。
+                    break;
+                }
+                let mut batch = Vec::new();
+                for (request, &credit) in credits.iter().enumerate().skip(1) {
+                    if credit > 0 {
+                        encrypt_record(&mut phone, &record(RESPONSE_NEXT, request as u32, &[credit]), &mut batch).unwrap();
+                    }
+                }
+                if !batch.is_empty() { send.send(batch.into()).await.unwrap(); }
+                release.add_permits(1);
+                posted = received.recv().await.unwrap();
+            }
+            assert!(progress.contains(&1) && progress.contains(&2), "实时与文件必须都持续前进");
+            assert!(file_bytes.len() < 256 * 1024, "文件仍在传输才能验收取消");
+            assert_eq!(&file_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+            assert!(file_bytes[8..].iter().all(|byte| *byte == 7));
+
+            let mut batch = Vec::new();
+            encrypt_record(&mut phone, &record(CANCEL, 2, &[]), &mut batch).unwrap();
+            encrypt_record(&mut phone, &record(CANCEL, 1, &[]), &mut batch).unwrap();
+            encrypt_record(&mut phone, &record(REQUEST, 3, &serde_json::to_vec(&json!({"method":"GET","path":"/api/session","length":0,"responseWindow":8})).unwrap()), &mut batch).unwrap();
+            send.send(batch.into()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while mock.count("thread/unsubscribe").await == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("发送回执未完成时也必须处理取消并释放原 core 订阅");
+            assert_eq!(release.available_permits(), 0);
+            release.add_permits(1);
+            loop {
+                let records = decode_batch(&mut phone, received.recv().await.unwrap());
+                assert!(records.iter().all(|record| record.1 == 3), "取消后的pending和排队数据不得再加密发送");
+                let finished = records.iter().any(|record| record.0 == RESPONSE_END);
+                for (kind, _, data) in records {
+                    if kind == RESPONSE { assert_eq!(serde_json::from_slice::<Value>(&data).unwrap()["status"], 200); }
+                }
+                release.add_permits(1);
+                if finished { break; }
+            }
+            assert_eq!(mock.count("turn/start").await, 0);
+            drop(send);
+            let _ = task.await.unwrap();
+            server.stop().await.unwrap();
+            sink.abort();
+        }).await.unwrap();
+    }
 }

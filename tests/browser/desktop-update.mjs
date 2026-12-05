@@ -21,7 +21,7 @@ const server = http.createServer((request, response) => {
 const browser = await chromium.launch({ headless: true });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
-const context = await browser.newContext({ viewport: { width: 1120, height: 820 }, reducedMotion: 'reduce' });
+const context = await browser.newContext({ viewport: { width: 1120, height: 820 }, reducedMotion: 'reduce', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/141.0.0.0 Safari/537.36' });
 await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
 await context.addInitScript(() => {
   const status = {
@@ -38,8 +38,13 @@ await context.addInitScript(() => {
   window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
     fixture.calls.push(command);
     fixture.requests.push({ command, args });
+    if (command === 'plugin:window|is_maximized') return !!fixture.maximized;
+    if (command === 'plugin:window|toggle_maximize') { fixture.maximized = !fixture.maximized; window.dispatchEvent(new Event('resize')); return; }
+    if (command === 'plugin:window|minimize' || command === 'plugin:window|close') return;
     if (fixture.failure === command) { fixture.failure = ''; throw new Error('合成保存失败，请重试。'); }
     if (command === 'status') return structuredClone(status);
+    if (command === 'open_workspace' && fixture.holdWorkspace) return new Promise(resolve => { fixture.finishWorkspace = resolve; });
+    if (command === 'open_workspace' || command === 'hide_workspace' || command === 'set_workspace_theme') return null;
     if (command === 'get_autostart') return fixture.startup;
     if (command === 'set_autostart') return fixture.startup = args.enabled;
     if (command === 'configure_relay') {
@@ -72,6 +77,20 @@ page.on('pageerror', error => errors.push(error.message));
 try {
   await page.clock.install();
   await page.goto(origin);
+  await page.waitForFunction(() => window.updateFixture.requests.some(item => item.command === 'open_workspace'));
+  await page.getByRole('button', { name: '最大化', exact: true }).click();
+  await page.getByRole('button', { name: '还原窗口', exact: true }).waitFor();
+  await page.getByRole('button', { name: '还原窗口', exact: true }).click();
+  await page.getByRole('button', { name: '最大化', exact: true }).waitFor();
+  await page.getByRole('button', { name: '最小化', exact: true }).click();
+  await page.getByRole('button', { name: '关闭窗口', exact: true }).click();
+  results.push({ id: 'HOST-019', scenario: 'unified-titlebar-window-actions', status: 'passed' });
+  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.find(item => item.command === 'open_workspace')?.args), { target: 'local', theme: 'system' });
+  assert.equal(await page.locator('.sidebar').count(), 0);
+  assert.match(await page.locator('#workspace-local').innerText(), /直接连接/);
+  await page.locator('#workspace-remote').click();
+  assert.equal(await page.locator('#relay-url').evaluate(input => input === document.activeElement), true);
+  await page.locator('#open-home').click();
   assert.equal(await page.locator('#open-codex, #open-codex-action, footer').count(), 0);
   assert.equal(await page.locator('#retry-sync').isVisible(), false);
   await page.clock.runFor(300);
@@ -133,6 +152,32 @@ try {
   assert.equal(await page.locator('#save-relay').isEnabled(), true);
   await page.locator('#save-relay').click();
   assert.equal(await page.locator('#relay-url').inputValue(), 'https://mobile.example.com');
+  await page.locator('#open-chat').click();
+  await page.locator('#workspace-remote').click();
+  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'open_workspace').map(item => item.args)), [
+    { target: 'local', theme: 'system' }, { target: 'local', theme: 'system' }, { target: 'remote', theme: 'system' },
+  ]);
+  assert.ok(await page.evaluate(() => window.updateFixture.calls.includes('hide_workspace')));
+  results.push({ id: 'HOST-015', scenario: 'single-window-local-first-and-remote-switch', status: 'passed' });
+  await page.evaluate(() => { window.updateFixture.failure = 'open_workspace'; });
+  await page.locator('#workspace-local').click();
+  assert.equal(await page.locator('.desktop-toolbar #workspace-feedback').isVisible(), true);
+  assert.match(await page.locator('#workspace-feedback').innerText(), /合成保存失败/);
+  assert.equal(await page.locator('#workspace-remote').getAttribute('aria-pressed'), 'true');
+  await page.evaluate(() => { window.updateFixture.holdWorkspace = true; });
+  await page.locator('#workspace-local').click();
+  assert.equal(await page.locator('#open-settings').isDisabled(), true);
+  assert.equal(await page.locator('#workspace-remote').isDisabled(), true);
+  await page.evaluate(() => { window.updateFixture.holdWorkspace = false; window.updateFixture.finishWorkspace(null); });
+  await page.waitForFunction(() => !document.querySelector('#open-settings').disabled);
+  assert.equal(await page.locator('#workspace-local').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('#workspace-feedback').innerText(), '');
+  await page.evaluate(() => { window.updateFixture.failure = 'hide_workspace'; });
+  await page.locator('#open-settings').click();
+  assert.equal(await page.locator('.desktop-toolbar #workspace-feedback').isVisible(), true);
+  assert.equal(await page.locator('#settings-page').isVisible(), false);
+  results.push({ id: 'HOST-018', scenario: 'switch-failure-visible-and-retry-preserves-target', status: 'passed' });
+  await page.locator('#open-settings').click();
   assert.equal(await page.locator('#relay-name').inputValue(), '测试电脑');
   await page.locator('#open-home').click();
   await page.clock.runFor(100);
@@ -166,6 +211,7 @@ try {
   const reopened = await context.newPage();
   await reopened.clock.install();
   await reopened.goto(origin);
+  await reopened.locator('#open-home').click();
   await reopened.evaluate(() => { window.updateFixture.status.sync = { state: 'error', message: '再次读取相同状态', restartRequired: true }; });
   await reopened.clock.runFor(2500);
   assert.equal(await reopened.locator('#restart-reminder').isVisible(), false, '重新打开也不重复自动提醒');
@@ -177,6 +223,7 @@ try {
   await page.evaluate(() => { window.updateFixture.status.sync = { state: 'connected', message: '模拟已连接' }; });
   await page.clock.runFor(2500);
   results.push({ id: 'HOST-011', scenario: 'restart-reminder-once-after-confirmation-and-manual-reopen', status: 'passed' });
+  await page.locator('#open-settings').click();
   await page.locator('#theme').selectOption('dark');
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   assert.equal(await page.evaluate(() => localStorage.getItem('codex-mobile-desktop-theme')), 'dark');
@@ -244,7 +291,7 @@ try {
   await page.clock.runFor(2500);
   assert.match(await page.locator('#notice').innerText(), /配对成功/);
   assert.equal(await page.locator('#connection-issues').isVisible(), false);
-  assert.equal(await page.locator('#connection-summary').innerText(), '连接就绪');
+  assert.equal(await page.locator('#connection-summary').innerText(), '本机已连接');
   await page.screenshot({ path: path.join(output, 'desktop-connected-home.png') });
   await page.getByRole('button', { name: '撤销 测试手机', exact: true }).click();
   await page.getByRole('button', { name: '取消', exact: true }).click();

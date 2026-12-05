@@ -8,14 +8,6 @@ self.addEventListener('install', (event) => {
     const cache = await caches.open(cacheName);
     try {
       await cache.addAll(['/', '/startup.js', '/icon.svg', '/icon-192.png', '/manifest.webmanifest', ...buildAssets]);
-      // 仅迁移旧布局：旧 Worker 只查自己的缓存；v2 已能跨缓存读取，不再互相复制。
-      const previousCaches = (await caches.keys()).filter((key) => key.startsWith('codex-mobile-shell-') && !key.startsWith('codex-mobile-shell-v2-'));
-      await Promise.all(previousCaches.map(async (key) => {
-        const previous = await caches.open(key);
-        for (const asset of buildAssets.filter((path) => path.startsWith('/assets/'))) {
-          await previous.put(asset, await cache.match(asset));
-        }
-      }));
     } catch (cause) {
       // 失败候选没有页面可用，只释放本次资源；旧页面仍使用原来的缓存。
       await caches.delete(cacheName);

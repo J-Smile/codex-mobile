@@ -566,6 +566,75 @@ fn history_pages_are_read_only_and_keep_full_items_available() {
         .is_err());
 }
 
+#[test]
+fn item_history_pages_walk_one_long_turn_without_duplicates_or_missing_items() {
+    let f = Fixture::new();
+    let history = History::new(f.paths.codex_home.clone());
+    let db =
+        rusqlite::Connection::open(f.paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO thread_turns VALUES ('chat','long',100,'completed',NULL,4,5)",
+        [],
+    )
+    .unwrap();
+    for index in 0..103 {
+        let item = json!({"id":format!("item-{index}"),"type":"agentMessage","text":"完整🙂"});
+        db.execute(
+            "INSERT INTO thread_items VALUES ('chat','long',?,?,?,'agentMessage',?)",
+            rusqlite::params![
+                format!("item-{index}"),
+                101 + index,
+                item.to_string(),
+                101 + index
+            ],
+        )
+        .unwrap();
+    }
+    let first = history.item_page("chat", None).unwrap();
+    assert_eq!(first["turns"][0]["items"][0]["id"], "item-63");
+    assert_eq!(first["turns"][0]["items"].as_array().unwrap().len(), 40);
+    assert_eq!(first["turns"][0]["itemsPartial"], true);
+    assert!(history
+        .item_page("other", first["nextCursor"].as_str())
+        .is_err());
+    let second = history
+        .item_page("chat", first["nextCursor"].as_str())
+        .unwrap();
+    assert_eq!(second["turns"][0]["items"][0]["id"], "item-23");
+    let third = history
+        .item_page("chat", second["nextCursor"].as_str())
+        .unwrap();
+    assert!(third["nextCursor"].is_null());
+    assert_eq!(third["turns"][0]["id"], "turn-1");
+    let all: Vec<_> = [&third, &second, &first]
+        .into_iter()
+        .flat_map(|page| page["turns"].as_array().unwrap())
+        .filter(|turn| turn["id"] == "long")
+        .flat_map(|turn| turn["items"].as_array().unwrap())
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        all,
+        (0..103)
+            .map(|index| format!("item-{index}"))
+            .collect::<Vec<_>>()
+    );
+    // 新内容追加后，旧游标仍从原条目前取页，不按长度漂移。
+    db.execute("INSERT INTO thread_items VALUES ('chat','long','new',999,'{\"id\":\"new\",\"type\":\"agentMessage\",\"text\":\"新\"}','agentMessage',999)",[]).unwrap();
+    assert_eq!(
+        history
+            .item_page("chat", first["nextCursor"].as_str())
+            .unwrap(),
+        second
+    );
+    let legacy = history.page("chat", None, 2).unwrap();
+    assert_eq!(legacy["turns"][1]["items"].as_array().unwrap().len(), 104);
+    let legacy_next = history
+        .item_page("chat", legacy["nextCursor"].as_str())
+        .unwrap();
+    assert_eq!(legacy_next["turns"][0]["id"], "turn-1");
+}
+
 #[tokio::test]
 async fn session_ping_requires_authentication_but_does_not_read_codex_state() {
     let f = Fixture::new();

@@ -441,7 +441,7 @@ async fn official_control_http_queue_interrupt_and_resume() {
     let queue_turn = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let view = events.borrow_and_update().clone();
-            std::fs::write(artifact.join("official-reconnect-view.json"), serde_json::to_vec_pretty(&json!({"previousOwner":control.id,"owner":view.owner,"error":view.error,"snapshot":view.snapshot})).unwrap()).unwrap();
+            std::fs::write(artifact.join("official-reconnect-view.json"), serde_json::to_vec_pretty(&json!({"previousOwner":control.id,"owner":view.owner,"error":view.error,"snapshot":view.snapshot.as_deref()})).unwrap()).unwrap();
             if view.owner.as_deref().is_some_and(|owner| owner != control.id) {
                 if let Some(turn) = view
                     .snapshot
