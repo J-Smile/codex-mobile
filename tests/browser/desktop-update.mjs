@@ -144,7 +144,11 @@ try {
   await page.locator('#relay-url').fill('https://mobile.example.com/');
   await page.locator('#relay-name').fill('  测试电脑  ');
   await page.clock.runFor(2500);
-  assert.equal(await page.locator('#relay-name').inputValue(), '  测试电脑  ', '轮询不覆盖配置草稿');
+  await page.locator('[data-setting="appearance"]').click();
+  assert.equal(await page.locator('.settings-panel:visible').count(), 1);
+  assert.equal(await page.locator('#relay-url').isVisible(), false);
+  await page.locator('[data-setting="remote"]').click();
+  assert.equal(await page.locator('#relay-name').inputValue(), '  测试电脑  ', '轮询和分类切换不覆盖配置草稿');
   await page.evaluate(() => { window.updateFixture.failure = 'configure_relay'; });
   await page.locator('#save-relay').click();
   assert.match(await page.locator('#notice').innerText(), /合成保存失败/);
@@ -186,6 +190,7 @@ try {
   await page.locator('#relay-url').fill('');
   await page.locator('#save-relay').click();
   assert.equal(await page.evaluate(() => window.updateFixture.status.relay.state), 'disabled');
+  await page.locator('[data-setting="appearance"]').click();
   await page.locator('#open-home').click();
   await page.clock.runFor(100);
   await page.locator('#link-phone').click();
@@ -194,6 +199,7 @@ try {
   assert.equal(await page.evaluate(() => window.updateFixture.calls.includes('link_relay_desktop')), false);
   results.push({ id: 'HOST-010', scenario: 'connection-config-draft-failure-retry-normalization-disable', status: 'passed' });
 
+  await page.locator('[data-setting="general"]').click();
   await page.evaluate(() => { window.updateFixture.failure = 'set_autostart'; });
   await page.locator('#launch-on-login').click();
   assert.equal(await page.locator('#launch-on-login').isChecked(), false);
@@ -224,23 +230,39 @@ try {
   await page.clock.runFor(2500);
   results.push({ id: 'HOST-011', scenario: 'restart-reminder-once-after-confirmation-and-manual-reopen', status: 'passed' });
   await page.locator('#open-settings').click();
-  await page.locator('#theme').selectOption('dark');
+  await page.locator('[data-setting="appearance"]').click();
+  await page.getByRole('radio', { name: '深色', exact: true }).check();
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   assert.equal(await page.evaluate(() => localStorage.getItem('codex-mobile-desktop-theme')), 'dark');
   await page.emulateMedia({ colorScheme: 'light' });
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   await page.clock.runFor(300);
   await page.screenshot({ path: path.join(output, 'desktop-settings-dark.png') });
-  await page.locator('#theme').selectOption('system');
+  await page.getByRole('radio', { name: '跟随系统', exact: true }).check();
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
   assert.equal(await page.evaluate(() => localStorage.getItem('codex-mobile-desktop-theme')), null);
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
-  await page.locator('#theme').selectOption('light');
+  await page.getByRole('radio', { name: '浅色', exact: true }).check();
+  assert.equal(await page.locator('#theme-current').innerText(), '当前：浅色');
+  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'set_workspace_theme').at(-1).args), { theme: 'light' });
+  await page.getByRole('radio', { name: '浅色', exact: true }).focus();
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.getByRole('radio', { name: '深色', exact: true }).isChecked(), true);
+  await page.getByRole('radio', { name: '浅色', exact: true }).check();
   results.push({ id: 'HOST-010', scenario: 'startup-failure-reverts-theme-follows-user-choice', status: 'passed' });
 
-  for (const viewport of [{ width: 1000, height: 840 }, { width: 720, height: 580 }, { width: 390, height: 844 }, { width: 844, height: 390 }]) {
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 1000, height: 840 }, { width: 720, height: 580 }, { width: 390, height: 844 }, { width: 320, height: 720 }, { width: 844, height: 390 }]) {
     await page.setViewportSize(viewport);
+    for (const section of ['remote', 'general', 'appearance', 'updates']) {
+      await page.locator('[data-setting="' + section + '"]').click();
+      assert.equal(await page.locator('.settings-panel:visible').count(), 1);
+      assert.equal(await page.locator('#settings-' + section).isVisible(), true);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    }
+    await page.locator('[data-setting="appearance"]').click();
+    await page.screenshot({ path: path.join(output, `desktop-appearance-${viewport.width}x${viewport.height}.png`) });
+    await page.locator('[data-setting="remote"]').click();
     await page.locator('#relay-url').scrollIntoViewIfNeeded();
     assert.equal(await page.locator('#settings-page').evaluate(el => el.scrollWidth <= el.clientWidth), true);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
@@ -252,7 +274,7 @@ try {
     await page.clock.runFor(300);
     await page.screenshot({ path: path.join(output, `desktop-settings-${viewport.width}x${viewport.height}.png`) });
   }
-  results.push({ id: 'UI-007', scenario: 'desktop-settings-four-viewports-no-clipped-actions', status: 'passed' });
+  results.push({ id: 'UI-007', scenario: 'desktop-settings-six-viewports-categories-and-no-clipped-actions', status: 'passed' });
   await page.setViewportSize({ width: 1000, height: 840 });
   await page.locator('#open-home').click();
   assert.equal(await page.locator('#connect-title').evaluate(el => document.activeElement === el), true);
@@ -310,6 +332,7 @@ try {
   await page.setViewportSize({ width: 1000, height: 840 });
   results.push({ id: 'HOST-012', scenario: 'pairing-completion-revoke-cancel-failure-retry-and-home-viewports', status: 'passed' });
   await page.locator('#open-settings').click();
+  await page.locator('[data-setting="updates"]').click();
   const check = page.locator('#check-update');
   assert.equal(await page.locator('#update-settings, #token-form, #token-help').count(), 0);
   assert.doesNotMatch(await page.locator('#settings-page').innerText(), /GitHub token|更新来源/);
@@ -317,6 +340,8 @@ try {
   await page.screenshot({ path: path.join(output, 'desktop-public-update.png') });
   results.push({ id: 'UPDATE-011', scenario: 'public-update-without-source-or-token-settings', status: 'passed' });
   await check.click();
+  await page.locator('[data-setting="remote"]').click();
+  await page.locator('[data-setting="updates"]').click();
   assert.equal(await check.isDisabled(), true);
   await check.evaluate(element => element.click());
   for (const [stage, message] of [
