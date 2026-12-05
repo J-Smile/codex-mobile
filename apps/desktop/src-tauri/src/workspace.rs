@@ -132,7 +132,12 @@ pub(crate) async fn open_workspace(
                     ensure_remote_session(&view, &state, &url).await?
                 };
                 if renewed {
-                    view.navigate(if bridge.is_some() { current } else { url.clone() }).map_err(window_error)?;
+                    view.navigate(if bridge.is_some() {
+                        current
+                    } else {
+                        url.clone()
+                    })
+                    .map_err(window_error)?;
                 }
                 for other in WORKSPACES.into_iter().filter(|other| *other != label) {
                     if let Some(other) = app.get_webview(other) {
