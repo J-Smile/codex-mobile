@@ -185,3 +185,22 @@ test('原始错误节选保留失败断言和测试名，不把成功记录当�
   assert.match(excerpt, /Elapsed/);
   assert.doesNotMatch(excerpt, /happy_path/);
 });
+
+test('浏览器断言和 Node 测试异常保留原因与首个位置，不只显示退出码', () => {
+  const excerpt = failureExcerpt([
+    '2026-12-05T10:10:39.282Z passed: happy_path',
+    '2026-12-05T10:10:39.283Z AssertionError [ERR_ASSERTION]: [{"text":"概览","width":30,"height":44}]',
+    '2026-12-05T10:10:39.284Z     at file:///source/tests/browser/usage-streaming.mjs:396:12',
+    '2026-12-05T10:10:39.285Z     at process.processImmediate (node:internal/timers:541:9)',
+    '2026-12-05T10:10:39.286Z \u001b[31m✖ releases recover after an interrupted upload (10ms)\u001b[0m',
+    '2026-12-05T10:10:39.287Z   TypeError: fetch failed',
+    '2026-12-05T10:10:39.288Z     at publishRelease (file:///source/scripts/ci.mjs:120:5)',
+    '2026-12-05T10:10:39.289Z ##[error]Process completed with exit code 1.',
+  ].join('\n'));
+  assert.match(excerpt, /AssertionError \[ERR_ASSERTION\].*"width":30/);
+  assert.match(excerpt, /usage-streaming\.mjs:396:12/);
+  assert.match(excerpt, /✖ releases recover after an interrupted upload/);
+  assert.match(excerpt, /TypeError: fetch failed/);
+  assert.match(excerpt, /ci\.mjs:120:5/);
+  assert.doesNotMatch(excerpt, /happy_path|node:internal|\u001b/);
+});

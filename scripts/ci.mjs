@@ -148,9 +148,11 @@ export function latestJobs(jobs) {
 }
 
 export function failureExcerpt(log) {
+  const failure = /^(?:not ok |✖ |[A-Za-z]*Error(?: \[[A-Z_\d]+\])?:|error(?:\[|:)|thread .*panicked|assertion |called .*Err|test .*FAILED)|##\[error\]/;
   return log.replace(/\u001b\[[0-9;]*m/g, '').split(/\r?\n/)
     .map(line => line.replace(/^\d{4}-\d{2}-\d{2}T\S+\s+/, ''))
-    .filter(line => /^(?:not ok |error(?:\[|:)|Error:|thread .*panicked|assertion |called .*Err|test .*FAILED)|##\[error\]/.test(line))
+    .filter((line, index, lines) => failure.test(line.trimStart())
+      || (/^\s*at /.test(line) && index > 0 && failure.test(lines[index - 1].trimStart())))
     .slice(-10).map(line => line.slice(0, 1200)).join('\n');
 }
 
