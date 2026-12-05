@@ -343,7 +343,7 @@ try {
     });
     const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
     await page.goto(origin + '/desktop/');
-    await page.getByRole('button', { name: 'Token 用量', exact: true }).click();
+    await page.getByRole('button', { name: '本机用量', exact: true }).click();
     await page.getByLabel('用量概览').waitFor();
     await page.screenshot({ path: path.join(output, `desktop-usage-${viewport.width}.png`) });
     assert.equal(await page.locator('#usage-page').evaluate(el => el.scrollWidth > el.clientWidth + 1), false);
@@ -361,7 +361,7 @@ try {
     await page.getByLabel('搜索用量对话').fill('匹配标题');
     await page.getByRole('button', { name: /匹配标题/ }).waitFor();
     await page.getByRole('button', { name: '设置', exact: true }).click();
-    await page.getByRole('button', { name: 'Token 用量', exact: true }).click();
+    await page.getByRole('button', { name: '本机用量', exact: true }).click();
     assert.equal(await page.getByLabel('搜索用量对话').inputValue(), '匹配标题');
     assert.equal(await page.getByLabel('用量时间范围').inputValue(), '30d');
     await page.evaluate(() => { window.usageFixture.fail = true; });

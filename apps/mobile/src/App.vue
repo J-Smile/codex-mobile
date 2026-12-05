@@ -256,7 +256,7 @@ const voice = useVoiceInput({
   },
 });
 function canReloadApp(switchingDevice = false) {
-  return (switchingDevice || !props.devicePickerOpen) && !booting.value && !pendingSends.size && !stopping.value && !voice.busy.value && !settingsOpen.value && !updateSettingsOpen.value && !goalOpen.value && !modeBusy.value
+  return (switchingDevice || !props.devicePickerOpen) && (switchingDevice || !booting.value) && !pendingSends.size && !stopping.value && !voice.busy.value && !settingsOpen.value && !updateSettingsOpen.value && !goalOpen.value && !modeBusy.value
     && !pendingMessages.value.length && !scanOpen.value && !projectPickerOpen.value
     && !notifications.busy.value && !delegationOpen.value && !contextOpen.value && !queueBusy.value && !interactions.value.some(entry => entry.replySupported)
     && attachments.canReload.value
@@ -1791,7 +1791,7 @@ onUnmounted(() => {
         </ImagePreview>
         <FilePreview :key="selectedId" ref="filePreview" :theme="theme" />
       </div>
-      <div v-if="selectedId || newChat" ref="composerRegion" class="composer-region" :class="{ 'short-keyboard': shortKeyboardViewport, 'keyboard-open': keyboardOpen, 'question-mode': interactionState.expanded }">
+      <div v-if="selectedId || newChat" ref="composerRegion" class="composer-region" :class="{ 'short-keyboard': shortKeyboardViewport, 'keyboard-open': keyboardOpen, 'question-mode': interactionState.expanded && !desktopWorkspace }">
         <Transition name="latest-output"><button v-if="newOutput && !latestInHeader" type="button" class="new-output-button" aria-label="回到最新消息" @mousedown.prevent @click="scrollBottom(true)"><ArrowDown /></button></Transition>
         <div class="composer-support">
         <FileChangeSummary v-if="desktopWorkspace && runningTurn && selectedId" :items="runningTurn.items" :turn-id="runningTurn.id" :thread-id="selectedId" :theme="theme" :cwd="selectedThread?.cwd" compact />
@@ -1820,7 +1820,7 @@ onUnmounted(() => {
           </div>
         </Transition>
         </div>
-        <div class="composer-dock" :inert="interactionState.expanded && !!(capabilities.interactions || capabilities.asyncReplies)" :aria-hidden="interactionState.expanded && !!(capabilities.interactions || capabilities.asyncReplies) || undefined"><div class="composer-dock-content">
+        <div class="composer-dock" :inert="!desktopWorkspace && interactionState.expanded && !!(capabilities.interactions || capabilities.asyncReplies)" :aria-hidden="!desktopWorkspace && interactionState.expanded && !!(capabilities.interactions || capabilities.asyncReplies) || undefined"><div class="composer-dock-content">
         <form class="composer" :class="{ expanded: composerExpanded, 'has-message': hasMessage, 'task-active': active }" @submit.prevent="send()" @click.self="voice.clear(); composer?.focus()">
           <input ref="imagePicker" class="hidden-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple aria-label="选择发送的图片" @change="addImages" />
           <div class="composer-content" @input="($event as InputEvent).isComposing && resizeComposer()">

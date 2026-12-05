@@ -1023,8 +1023,10 @@ test('正文加载到当前可见聊天后才标记已读，后台和切换后�
   assert.equal(app.readMarks.length, 1);
 });
 
-test('切换电脑保存草稿，未完成写入、内存图片或存储失败时保留原工作区', t => {
+test('连接等待中可切换电脑并保存草稿，未完成写入、内存图片或存储失败时保留原工作区', t => {
   const app = fixture(t, () => assert.fail('切换检查不应发送请求'));
+  app.booting.value = true;
+  assert.equal(app.canReloadApp(), false, '连接初始化仍阻止自动刷新');
   app.pendingSends.add('child');
   assert.equal(app.prepareDeviceSwitch(), false);
   app.pendingSends.clear();
