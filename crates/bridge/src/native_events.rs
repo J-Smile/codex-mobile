@@ -5,12 +5,10 @@ use tokio::sync::watch;
 pub(crate) struct RolloutWatch {
     path: PathBuf,
     changes: watch::Receiver<bool>,
-    #[cfg(windows)]
     _watcher: notify::RecommendedWatcher,
 }
 
 impl RolloutWatch {
-    #[cfg(windows)]
     pub(crate) fn open(path: PathBuf) -> Option<Self> {
         use notify::{EventKind, RecursiveMode, Watcher};
 
@@ -45,11 +43,6 @@ impl RolloutWatch {
         })
     }
 
-    #[cfg(not(windows))]
-    pub(crate) fn open(_path: PathBuf) -> Option<Self> {
-        None
-    }
-
     pub(crate) fn file_exists(&self) -> bool {
         self.path.is_file()
     }
@@ -59,7 +52,50 @@ impl RolloutWatch {
     }
 }
 
-#[cfg(all(test, windows))]
+/// 目录只监听官方索引及项目设置；文件通知只触发只读核对。
+pub(crate) struct CatalogWatch {
+    changes: watch::Receiver<bool>,
+    _watcher: notify::RecommendedWatcher,
+}
+
+impl CatalogWatch {
+    pub(crate) fn open(home: &std::path::Path) -> Option<Self> {
+        use notify::{EventKind, RecursiveMode, Watcher};
+        let (updates, changes) = watch::channel(true);
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if let Ok(event) = &event {
+                    if !event.need_rescan()
+                        && (matches!(event.kind, EventKind::Access(_))
+                            || !event.paths.iter().any(|path| {
+                                let name = path
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("");
+                                ["state_5.sqlite", ".codex-global-state.sqlite"].iter().any(
+                                    |source| name == *source || name == format!("{source}-wal"),
+                                ) || name == ".codex-global-state.json"
+                            }))
+                    {
+                        return;
+                    }
+                }
+                updates.send_modify(|valid| *valid &= event.is_ok());
+            })
+            .ok()?;
+        watcher.watch(home, RecursiveMode::NonRecursive).ok()?;
+        Some(Self {
+            changes,
+            _watcher: watcher,
+        })
+    }
+
+    pub(crate) async fn changed(&mut self) -> bool {
+        self.changes.changed().await.is_ok() && *self.changes.borrow_and_update()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, time::Duration};

@@ -24,6 +24,7 @@ interface AccountDirectory {
   id: string;
   name: string;
   hasPasskey?: boolean;
+  accountEvents?: boolean;
   desktops: { id: string; name: string; online: boolean }[];
 }
 const account = shallowRef<AccountDirectory>();
@@ -94,37 +95,63 @@ watch(
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let request: AbortController | undefined;
+    let events: EventSource | undefined;
+    function apply(current: AccountDirectory | undefined) {
+      if (stopped) return;
+      if (!current || current.id !== accountId) { location.reload(); return; }
+      account.value = current;
+      statusKnown.value = true;
+      if (active.value && !current.desktops.some(item => item.id === active.value?.id)) {
+        releaseConnection?.();
+        choose();
+      }
+    }
     async function refresh() {
+      if (stopped || request) return;
       const controller = new AbortController();
       request = controller;
       const deadline = setTimeout(() => controller.abort(), 8_000);
       try {
         const current = await readAccount(controller.signal);
-        if (stopped) return;
-        if (!current || current.id !== accountId) {
-          location.reload();
-          return;
-        }
-        account.value = current;
-        statusKnown.value = true;
-        if (active.value && !current.desktops.some(item => item.id === active.value?.id)) {
-          releaseConnection?.();
-          choose();
-        }
+        if (controller.signal.aborted) return;
+        if (events && !current?.accountEvents) { events.close(); events = undefined; }
+        apply(current);
+        if (current?.accountEvents) subscribe();
       } catch {
-        if (!stopped) statusKnown.value = false;
+        if (!stopped && request === controller) statusKnown.value = false;
       } finally {
         clearTimeout(deadline);
-        if (!stopped) timer = setTimeout(refresh, 10_000);
+        if (request === controller) request = undefined;
+        if (!stopped && !events) timer = setTimeout(refresh, 10_000);
       }
+    }
+
+    function subscribe() {
+      if (stopped || events) return;
+      clearTimeout(timer);
+      const current = new EventSource(accountPath + '/events');
+      events = current;
+      current.addEventListener('account', event => {
+        if (stopped || events !== current) return;
+        request?.abort();
+        request = undefined;
+        apply(JSON.parse((event as MessageEvent).data));
+      });
+      current.onerror = () => {
+        if (stopped || events !== current) return;
+        statusKnown.value = false;
+        void refresh();
+      };
     }
 
     onCleanup(() => {
       stopped = true;
       request?.abort();
       clearTimeout(timer);
+      events?.close();
     });
-    void refresh();
+    if (account.value?.accountEvents) subscribe();
+    else void refresh();
   },
 );
 

@@ -73,6 +73,14 @@ impl DesktopSender {
     }
 
     pub(super) async fn send(&self, session: &str, batch: Vec<u8>) -> Result<()> {
+        // 保留一个有序POST，按已有帧边界写入，首帧无需等待同批文件字节。
+        let body = futures_util::stream::unfold(Bytes::from(batch), |mut remaining| async {
+            if remaining.is_empty() {
+                return None;
+            }
+            let size = usize::from(u16::from_be_bytes([remaining[0], remaining[1]])) + 2;
+            Some((Ok::<_, std::io::Error>(remaining.split_to(size)), remaining))
+        });
         let response = self
             .client
             .post(format!("{}/send", self.endpoint))
@@ -80,7 +88,7 @@ impl DesktopSender {
             .header(SESSION_HEADER, session)
             .header("content-type", "application/octet-stream")
             .timeout(CONNECT_TIMEOUT)
-            .body(batch)
+            .body(reqwest::Body::wrap_stream(body))
             .send()
             .await?;
         if response.status().is_success() {

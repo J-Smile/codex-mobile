@@ -6,7 +6,6 @@ import ts from 'typescript';
 import * as vue from 'vue';
 import * as presentation from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import * as subagentPresentation from '../../apps/mobile/src/features/conversation/subagentPresentation.ts';
-import { useStreamText } from '../../apps/mobile/src/features/conversation/useStreamText.ts';
 
 const compiled = Object.fromEntries(['ActivityGroup', 'ItemView', 'TurnView'].map(name => {
   const source = readFileSync(new URL('../../apps/mobile/src/features/conversation/' + name + '.vue', import.meta.url), 'utf8');
@@ -14,7 +13,7 @@ const compiled = Object.fromEntries(['ActivityGroup', 'ItemView', 'TurnView'].ma
   return [name, ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText];
 }));
 
-function fixture(t, component, input) {
+function fixture(t, component, input, requestItem) {
   const previous = { matchMedia: globalThis.matchMedia, document: globalThis.document };
   globalThis.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
   globalThis.document = Object.assign(new EventTarget(), { hidden: false });
@@ -24,11 +23,14 @@ function fixture(t, component, input) {
     if (name === 'vue') return { ...vue, useId: () => 'activity-test', onUnmounted: callback => cleanup.push(callback) };
     if (name === './itemPresentation') return presentation;
     if (name === './subagentPresentation') return subagentPresentation;
-    if (name === './useStreamText') return { useStreamText };
     if (name === './useConversationHistory') return {
       useConversationDisclosure: () => vue.ref(),
-      useConversationItemDetail: () => ({ detail: vue.ref(), version: vue.ref(), save() {} }),
+      useConversationItemDetail: () => {
+        const detail = vue.ref(), version = vue.ref();
+        return { detail, version, save(item, nextVersion) { detail.value = item; version.value = nextVersion; } };
+      },
     };
+    if (name === '../../api') return { requestItem };
     return {};
   }, module, module.exports);
   const scope = vue.effectScope();
@@ -56,6 +58,38 @@ test('断线的执行摘要等待同步，保持缓存状态和展开选择，�
   assert.equal(app.label.value, '运行了 1 个命令');
   props.items[0].status = 'failed';
   assert.equal(app.label.value, '执行遇到问题');
+});
+
+test('长正文自动读取全文，追加不重取，迟到更正版本和切聊天回执被丢弃', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = [];
+  const make = version => ({ id: 'answer', type: 'agentMessage', text: '预览', detailsAvailable: true, detailVersion: version,
+    deferredText: { version, length: 10, tail: '' } });
+  const { app, props } = fixture(t, 'ItemView', { item: make('v1') }, (...args) => new Promise(resolve => pending.push({ args, resolve })));
+  const settle = async () => { await Promise.resolve(); await vue.nextTick(); };
+  t.mock.timers.tick(0);
+  assert.equal(pending.length, 1);
+  props.item.deferredText.tail = '🙂';
+  pending[0].resolve({ id: 'answer', type: 'agentMessage', text: '完整正文' });
+  await settle();
+  assert.equal(app.displayText.value, '完整正文🙂');
+  t.mock.timers.tick(1000);
+  assert.equal(pending.length, 1);
+  props.item = make('v2');
+  await settle();
+  t.mock.timers.tick(0);
+  props.item = make('v3');
+  await settle();
+  pending[1].resolve({ id: 'answer', type: 'agentMessage', text: '旧更正' });
+  await settle();
+  assert.equal(app.displayText.value, '预览');
+  t.mock.timers.tick(0);
+  assert.equal(pending[2].args[2], 'v3');
+  props.threadId = 'another';
+  props.item = { id: 'answer', type: 'agentMessage', text: '新聊天' };
+  pending[2].resolve({ id: 'answer', type: 'agentMessage', text: '上个聊天' });
+  await settle();
+  assert.equal(app.displayText.value, '新聊天');
 });
 
 test('工具等待同步不清空输出或详情展开，恢复连接后使用实际完成状态', async t => {

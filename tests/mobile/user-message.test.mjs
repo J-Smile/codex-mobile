@@ -27,12 +27,32 @@ test('多题回复保留题目与答案的对应关系', () => {
   ]))]), '在哪台设备？\n手机\n\n何时发生？\n关闭面板后');
 });
 
+test('转义回执和损坏内部ID显示答案，保留尾部补充正文', () => {
+  const value = '\\<send_user_message_question_reply>\\\n'
+    + '[{"questionItemId":"["request_user_input_async","call_fixture",0]","question":"空","answer":"空"}]\\\n'
+    + '\\</send_user_message_question_reply> 这个也要优化一下';
+  assert.equal(display([text(value)]), '空\n\n这个也要优化一下');
+  assert.equal(display([text(reply([{ answer: '手机' }]) + '继续检查\n保留这行')]), '手机\n\n继续检查\n保留这行');
+});
+
+test('回执中的答案不反转义，多个损坏ID仍保留题目和答案', () => {
+  const entries = [
+    { questionItemId: '["request_user_input_async","call_first",0]', question: '设备？', answer: '手机\n路径 C:\\work\\file 和 \u0060&lt;tag&gt;\u0060' },
+    { questionItemId: '["request_user_input_async","call_second",1]', question: '现象？', answer: '"连接中" 与 \\<示例\\>' },
+  ];
+  const damaged = reply(entries).replaceAll('\\"request_user_input_async\\",\\"call_', '"request_user_input_async","call_')
+    .replaceAll('\\",0]', '",0]').replaceAll('\\",1]', '",1]');
+  assert.equal(display([text(damaged)]), entries.map(entry => entry.question + '\n' + entry.answer).join('\n\n'));
+});
+
 test('普通消息、代码示例与无法识别的回复保持原文', () => {
   const values = [
     '普通消息\n{"answer":"这仍是原始 JSON"}',
     '```xml\n' + reply([{ answer: '示例回答' }]) + '```',
     '<send_user_message_question_reply>\n不是 JSON\n</send_user_message_question_reply>',
     reply([]), reply([{ question: '缺少答案' }]), reply([{ answer: { value: '未知结构' } }]),
+    '这是示例：\n' + reply([{ answer: '示例回答' }]),
+    '<send_user_message_question_reply>[{"questionItemId":"["unknown","call_fixture",0]","answer":"未知结构"}]</send_user_message_question_reply>',
   ];
   for (const value of values) assert.equal(display([text(value)]), value);
 });
@@ -41,6 +61,8 @@ test('图片附带的文件说明仍仅在含图片时移除', () => {
   const value = '# Files mentioned by the user:\n图片.png\n\n## My request:\n检查这张图片';
   assert.equal(display([text(value), { type: 'localImage', path: '/fixture/image.png' }]), '检查这张图片');
   assert.equal(display([text(value)]), value);
+  const wrappedReply = value.replace('检查这张图片', reply([{ answer: '检查这张图片' }]) + '还有这条');
+  assert.equal(display([text(wrappedReply), { type: 'localImage', path: '/fixture/image.png' }]), '检查这张图片\n\n还有这条');
 });
 
 test('附件包装中的前导空格实体被清理，正文代码不解码，原包装可供编辑保留', () => {

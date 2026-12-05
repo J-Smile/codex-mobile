@@ -22,10 +22,11 @@ function fixture(fail = false) {
   const module = { exports: {} };
   new Function('require', 'module', 'exports', compiled)(name => {
     if (name === 'vue') return vue;
+    if (name === './markdownCache') return { cacheMarkdownInlines() {} };
     calls.push(name);
     if (name === 'md-editor-v3') {
       if (fail) throw new Error('模块请求失败');
-      return { MdPreview: renderer };
+      return { MdPreview: renderer, config() {} };
     }
     return {};
   }, module, module.exports);

@@ -5,6 +5,66 @@ import { recentThreads, threadActive, useThreadCatalog } from '../../apps/mobile
 
 const settle = async () => { await new Promise((resolve) => setImmediate(resolve)); await nextTick(); };
 
+test('目录事件直接更新未打开聊天，健康一分钟没有轮询，回前台带版本核对', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  const calls = [], streams = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push(url);
+    if (url === '/api/projects') return Response.json({ projects: [], capabilities: { catalogEvents: true } });
+    if (url === '/api/session') return Response.json({ capabilities: { catalogEvents: true } });
+    if (url === '/api/threads') return Response.json({ threads: [], nextCursor: null });
+    assert.ok(url.startsWith('/api/events?scope=catalog&parts=1'));
+    const stream = {};
+    const body = new ReadableStream({ start(controller) {
+      stream.controller = controller;
+      options.signal.addEventListener('abort', () => { stream.closed = true; controller.close(); });
+    } });
+    streams.push(stream);
+    return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+  };
+  await f.catalog.refresh();
+  await settle();
+  const send = (value) => streams.at(-1).controller.enqueue(new TextEncoder().encode('event: scope\ndata: ' + JSON.stringify(value) + '\n\n'));
+  const data = { threads: [{ id: 'unopened', title: '其他聊天', status: 'active' }], projects: [], nextCursor: null, capabilities: { catalogEvents: true } };
+  send({ scope: 'catalog', epoch: 'instance', revision: 1, mode: 'snapshot', data });
+  await settle();
+  assert.equal(threadActive(f.catalog.threads.value[0]), true);
+  data.threads[0].status = 'idle';
+  send({ scope: 'catalog', epoch: 'instance', revision: 2, mode: 'snapshot', data });
+  await settle();
+  assert.equal(threadActive(f.catalog.threads.value[0]), false);
+  t.mock.timers.tick(30_000);
+  streams.at(-1).controller.enqueue(new TextEncoder().encode('event: heartbeat\ndata: {}\n\n'));
+  await settle();
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.deepEqual(calls, ['/api/projects', '/api/threads', '/api/events?scope=catalog&parts=1']);
+  const rows = f.catalog.threads.value;
+  f.document.hidden = true;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(streams[0].closed, true);
+  f.document.hidden = false;
+  for (const event of ['visibilitychange', 'pageshow', 'focus']) (event === 'visibilitychange' ? f.document : f.window).dispatchEvent(new Event(event));
+  await settle();
+  assert.equal(streams.length, 2);
+  assert.equal(calls.at(-1), '/api/events?scope=catalog&parts=1&epoch=instance&revision=2');
+  send({ scope: 'catalog', epoch: 'instance', revision: 2, mode: 'ready' });
+  await settle();
+  assert.equal(f.catalog.threads.value, rows);
+  t.mock.timers.tick(45_000);
+  await settle();
+  assert.equal(streams[1].closed, true, '静默断流由订阅入口恢复');
+  t.mock.timers.tick(800);
+  await settle();
+  assert.equal(streams.length, 3);
+  assert.equal(calls.at(-1), '/api/events?scope=catalog&parts=1&epoch=instance&revision=2');
+  f.authenticated.value = false;
+  await settle();
+  assert.equal(streams[2].closed, true);
+  assert.equal(f.catalog.threads.value.length, 0);
+});
+
 function fixture(t, options = {}) {
   const original = Object.fromEntries(['document', 'window', 'fetch'].map((key) => [key, globalThis[key]]));
   const document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => null });

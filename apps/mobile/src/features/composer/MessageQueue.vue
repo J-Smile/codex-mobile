@@ -4,7 +4,7 @@ import { ArrowDown, ArrowUp, Delete, EditPen, List, Loading, MoreFilled } from '
 import type { QueueSnapshot } from '../../types';
 import type { QueueActions } from './useMessageQueue';
 import { splitDraftContext } from './composerContext';
-import { userMessageContent } from '../conversation/itemPresentation';
+import { questionReplyText, userMessageContent } from '../conversation/itemPresentation';
 import { threadUrl } from '../../api';
 import { mediaUrl } from '../../relayMedia';
 import CollapseMotion from '../../components/CollapseMotion.vue';
@@ -39,7 +39,7 @@ function move(index: number) {
   void props.actions.reorder?.(ids, props.queue.revision);
 }
 const rows = computed(() => (props.queue?.messages || []).map(message => ({ ...message,
-  preview: splitDraftContext(userMessageContent(message.prompt, !!message.attachmentCount).text),
+  preview: splitDraftContext(questionReplyText(userMessageContent(message.prompt, !!message.attachmentCount).text)),
   imageUrls: (message.images || []).map(path => mediaUrl(threadUrl(props.threadId, 'attachment') + '?' + new URLSearchParams({ queueMessageId: message.id, path }))),
 })));
 const revealed = computed(() => (props.desktop || expanded.value) && !props.compact);

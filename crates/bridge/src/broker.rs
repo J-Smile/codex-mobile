@@ -28,6 +28,29 @@ struct Client {
     cancel: CancellationToken,
     attached: bool,
 }
+
+/// 目录消费者只接收白名单元数据，不能借目录订阅读取正文或回复审批。
+fn catalog_notification(message: &Value) -> Option<Value> {
+    if message.get("id").is_some() {
+        return None;
+    }
+    let method = message["method"].as_str()?;
+    let params = &message["params"];
+    let id = if method == "thread/started" {
+        params["thread"]["id"].as_str()?
+    } else {
+        params["threadId"].as_str()?
+    };
+    let mut change = json!({"threadId":id});
+    match method {
+        "thread/status/changed" => change["status"] = params["status"].clone(),
+        "thread/name/updated" => change["title"] = params["threadName"].clone(),
+        "thread/started" | "thread/closed" | "thread/archived" | "thread/unarchived"
+        | "turn/started" | "turn/completed" => {}
+        _ => return None,
+    }
+    Some(json!({"method":"codexMobile/catalog/changed","params":change}))
+}
 struct Pending {
     client: Option<String>,
     id: Value,
@@ -111,6 +134,7 @@ impl Router {
                             .cloned()
                             .map(|mut value| {
                                 value["codexMobileNativeImages"] = json!(true);
+                                value["codexMobileCatalogEvents"] = json!(true);
                                 Ok(value)
                             })
                             .unwrap_or_else(|| Err("官方桌面尚未完成初始化。")),
@@ -294,6 +318,17 @@ impl Router {
     }
     fn incoming(&mut self, mut message: Value) -> Option<Value> {
         if message["method"].is_string() {
+            if let Some(metadata) = catalog_notification(&message) {
+                let recipients: Vec<_> = self
+                    .clients
+                    .iter()
+                    .filter(|(_, client)| client.attached)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for recipient in recipients {
+                    self.deliver(&recipient, metadata.clone());
+                }
+            }
             if message["method"] == "serverRequest/resolved" {
                 self.server_requests
                     .remove(&message["params"]["requestId"].to_string());
@@ -306,7 +341,9 @@ impl Router {
                                 != message["params"]["turn"]["id"])
                 });
             }
-            let thread = message["params"]["threadId"].as_str();
+            let thread = message["params"]["threadId"]
+                .as_str()
+                .or_else(|| message["params"]["thread"]["id"].as_str());
             let recipients: Vec<String> = self
                 .clients
                 .iter()
@@ -760,6 +797,42 @@ mod tests {
             )
             .is_none());
     }
+
+    #[test]
+    fn unopened_catalog_gets_only_metadata_and_never_private_items_or_approvals() {
+        let mut router = Router::new("instance".into());
+        let (peer, mut replies) = client();
+        router.clients.insert("phone".into(), peer);
+        let status = json!({"method":"thread/status/changed","params":{"threadId":"unopened","status":{"type":"active"},"private":"hidden"}});
+        assert_eq!(router.incoming(status.clone()), Some(status));
+        assert_eq!(
+            replies.try_recv().unwrap(),
+            json!({"method":"codexMobile/catalog/changed","params":{"threadId":"unopened","status":{"type":"active"}}})
+        );
+        assert!(replies.try_recv().is_err());
+        for event in [
+            json!({"method":"thread/started","params":{"thread":{"id":"unopened","turns":[{"private":"body"}]}}}),
+            json!({"method":"turn/completed","params":{"threadId":"unopened","turn":{"id":"turn","items":[{"text":"private"}]}}}),
+        ] {
+            router.incoming(event);
+            assert_eq!(
+                replies.try_recv().unwrap(),
+                json!({"method":"codexMobile/catalog/changed","params":{"threadId":"unopened"}})
+            );
+            assert!(replies.try_recv().is_err());
+        }
+        for event in [
+            json!({"method":"item/agentMessage/delta","params":{"threadId":"unopened","delta":"private"}}),
+            json!({"id":10,"method":"item/commandExecution/requestApproval","params":{"threadId":"unopened"}}),
+        ] {
+            router.incoming(event);
+            assert!(replies.try_recv().is_err());
+        }
+        assert!(router.clients["phone"].subscribed.is_empty());
+        assert!(!router.server_requests["10"]
+            .recipients
+            .contains(&Some("phone".into())));
+    }
     #[test]
     fn pending_approval_is_restored_for_the_new_subscription_only() {
         let mut router = Router::new("instance".into());
@@ -894,7 +967,7 @@ mod tests {
         );
         assert_eq!(
             replies.try_recv().unwrap()["result"],
-            json!({"codexMobileNativeImages":true})
+            json!({"codexMobileNativeImages":true,"codexMobileCatalogEvents":true})
         );
         // 完成 attach 不授予此前没有收到的服务请求回复权。
         assert!(router
@@ -1070,6 +1143,7 @@ mod tests {
             .unwrap();
         let mut expected = initialized["result"].clone();
         expected["codexMobileNativeImages"] = json!(true);
+        expected["codexMobileCatalogEvents"] = json!(true);
         assert_eq!(phone.initialized, expected);
         assert_eq!(
             phone
@@ -1248,6 +1322,7 @@ mod tests {
             .unwrap();
         let mut expected = initialized["result"].clone();
         expected["codexMobileNativeImages"] = json!(true);
+        expected["codexMobileCatalogEvents"] = json!(true);
         assert_eq!(phone.initialized, expected);
         let phone_loaded = phone.rpc("thread/loaded/list", json!({})).await.unwrap();
         assert_eq!(phone_loaded["data"], json!([]));

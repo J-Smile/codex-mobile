@@ -17,7 +17,14 @@ async fn next_event(response: &mut reqwest::Response, pending: &mut String) -> (
                 let kind = event.lines().find_map(|line| line.strip_prefix("event: "));
                 let data = event.lines().find_map(|line| line.strip_prefix("data: "));
                 if let (Some(kind), Some(data)) = (kind, data) {
-                    return (kind.to_owned(), serde_json::from_str(data).unwrap());
+                    let data: Value = serde_json::from_str(data).unwrap();
+                    if let Some(checkpoint) = data["checkpoint"].as_str() {
+                        assert_eq!(
+                            event.lines().find_map(|line| line.strip_prefix("id: ")),
+                            Some(checkpoint)
+                        );
+                    }
+                    return (kind.to_owned(), data);
                 }
             } else {
                 let chunk = response.chunk().await.unwrap().expect("事件流不能提前结束");
@@ -27,6 +34,537 @@ async fn next_event(response: &mut reqwest::Response, pending: &mut String) -> (
     })
     .await
     .expect("对话事件不能等待系统推送回执")
+}
+
+#[tokio::test]
+#[ignore = "六组各60秒的隔离实时负载，单独记录性能指标"]
+async fn realtime_history_consumer_load_matrix() {
+    use std::sync::{atomic::Ordering, Mutex};
+    use tokio::time::Instant;
+    for history_count in [700, 7000] {
+        for consumers in [1, 2, 10] {
+            let f = Fixture::new();
+            let mock = MockDesktop::start_control_fixture(&f).await;
+            let id = crate::native_test_support::CHAT;
+            rusqlite::Connection::open(f.paths.codex_home.join("state_5.sqlite")).unwrap()
+                .execute("INSERT INTO threads (id,title,cwd,thread_source) VALUES (?,'隔离性能夹具','/fixture','user')", [id]).unwrap();
+            mock.native_threads
+                .lock()
+                .await
+                .push(support::native_thread(id, json!("project")));
+            let mut source = support::official_thread(id, true);
+            let items: Vec<_> = (0..history_count).map(|index| json!({"id":format!("history-{index}"),"type":"agentMessage","text":"h".repeat(512)})).collect();
+            source["thread"]["turns"][0]["items"] = json!(items);
+            mock.set_thread(id, source).await;
+            let app = Bridge::open(
+                f.paths.clone(),
+                ServiceConfig {
+                    port: 0,
+                    bind: "127.0.0.1".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+            app.session.enable_shared_fixture();
+            app.session.connect().await.unwrap();
+            let mut live = app.desktop.subscribe(id);
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                live.wait_for(|view| view.snapshot.is_some() && view.queue.is_some()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            mock.broadcasts.send(json!({"method":"item/started","params":{"threadId":id,"turnId":format!("turn-{id}"),"item":{"id":"answer","type":"agentMessage","text":""}}})).unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                live.wait_for(|view| {
+                    view.snapshot.as_ref().is_some_and(|snapshot| {
+                        snapshot["turns"][0]["items"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|item| item["id"] == "answer")
+                    })
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let server = app.start().await.unwrap();
+            let client = reqwest::Client::new();
+            let base = format!("http://{}", server.address);
+            let login = client
+                .post(format!("{base}/api/login"))
+                .json(&json!({"accessKey":app.auth.lock().await.key()}))
+                .send()
+                .await
+                .unwrap();
+            let cookie = login.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            app.goals
+                .request(id, "thread/goal/get", json!({}))
+                .await
+                .unwrap();
+            let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+            let mut readers = vec![];
+            for _ in 0..consumers {
+                let mut response = client.get(format!("{base}/api/threads/{id}/events?textAppends=1&compactTextAppends=1&resume=1&items=1"))
+                    .header("cookie", cookie).send().await.unwrap();
+                let mut pending = String::new();
+                assert_eq!(next_event(&mut response, &mut pending).await.0, "snapshot");
+                let times = times.clone();
+                readers.push(tokio::spawn(async move {
+                    let mut received = 0;
+                    let mut latencies = vec![];
+                    while received < 3000 * 512 {
+                        let (kind, update) = next_event(&mut response, &mut pending).await;
+                        if kind != "update" {
+                            continue;
+                        }
+                        assert!(update.get("turns").is_none(), "稳定负载不能重传历史顺序");
+                        for append in update["textAppends"].as_array().unwrap() {
+                            assert_eq!(append["offset"], received);
+                            let text = append["text"].as_str().unwrap();
+                            assert!(text.bytes().all(|byte| byte == b'x'));
+                            let arrived = Instant::now();
+                            let sent = times.lock().unwrap();
+                            for index in received / 512..(received + text.len()) / 512 {
+                                latencies.push((arrived - sent[index]).as_micros() as u64);
+                            }
+                            received += text.len();
+                        }
+                    }
+                    latencies
+                }));
+            }
+            let reads = app.history.metadata_reads.load(Ordering::Relaxed);
+            let started = Instant::now();
+            for index in 0..3000 {
+                tokio::time::sleep_until(started + Duration::from_millis(index * 20)).await;
+                times.lock().unwrap().push(Instant::now());
+                mock.broadcasts.send(json!({"method":"item/agentMessage/delta","params":{"threadId":id,"turnId":format!("turn-{id}"),"itemId":"answer","delta":"x".repeat(512)}})).unwrap();
+            }
+            let mut report = vec![];
+            for reader in readers {
+                let mut latencies = reader.await.unwrap();
+                assert_eq!(latencies.len(), 3000);
+                latencies.sort_unstable();
+                report.push(json!({"samples":latencies.len(),"p50_us":latencies[1499],"p95_us":latencies[2849],"p99_us":latencies[2969],"max_us":latencies[2999]}));
+            }
+            let metadata_reads = app.history.metadata_reads.load(Ordering::Relaxed) - reads;
+            assert_eq!(metadata_reads, 0);
+            assert_eq!(mock.count("thread/resume").await, 1);
+            assert_eq!(mock.count("turn/start").await, 0);
+            println!(
+                "REALTIME_LOAD {}",
+                json!({"history":history_count,"consumers":consumers,"duration_ms":started.elapsed().as_millis(),"metadata_reads":metadata_reads,"resume":1,"writes":0,"clients":report,"boundary":"mock official notification to HTTP SSE parsed; excludes browser, encryption and paint"})
+            );
+            drop(live);
+            server.stop().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn item_window_stream_and_live_history_preserve_unpersisted_items_and_completion() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let id = crate::native_test_support::CHAT;
+    rusqlite::Connection::open(f.paths.codex_home.join("state_5.sqlite")).unwrap()
+        .execute("INSERT INTO threads (id,title,cwd,thread_source) VALUES (?,'窗口夹具','/fixture','user')", [id]).unwrap();
+    mock.native_threads
+        .lock()
+        .await
+        .push(support::native_thread(id, json!("project")));
+    let mut source = support::official_thread(id, true);
+    source["thread"]["turns"][0]["items"] = json!((0..103)
+        .map(|index| json!({"id":format!("item-{index}"),"type":"agentMessage","text":"正文🙂"}))
+        .collect::<Vec<_>>());
+    mock.set_thread(id, source).await;
+    let app = Bridge::open(
+        f.paths.clone(),
+        ServiceConfig {
+            port: 0,
+            bind: "127.0.0.1".into(),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    app.session.enable_shared_fixture();
+    app.session.connect().await.unwrap();
+    let mut live = app.desktop.subscribe(id);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        live.wait_for(|view| view.snapshot.is_some() && view.queue.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let server = app.start().await.unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", server.address);
+    let login = client
+        .post(format!("{base}/api/login"))
+        .json(&json!({"accessKey":app.auth.lock().await.key()}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let mut response = client
+        .get(format!(
+            "{base}/api/threads/{id}/events?textAppends=1&compactTextAppends=1&resume=1&items=1"
+        ))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    let mut pending = String::new();
+    let (kind, initial) = next_event(&mut response, &mut pending).await;
+    assert_eq!(kind, "snapshot");
+    assert_eq!(initial["turns"][0]["items"].as_array().unwrap().len(), 40);
+    assert_eq!(initial["turns"][0]["items"][0]["id"], "item-63");
+    let mut cursor = initial["nextCursor"].as_str().unwrap().to_owned();
+    let mut pages = vec![];
+    loop {
+        let page: Value = client
+            .get(format!(
+                "{base}/api/threads/{id}/history?items=1&cursor={cursor}"
+            ))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let next = page["nextCursor"].as_str().map(str::to_owned);
+        pages.push(page);
+        let Some(next) = next else {
+            break;
+        };
+        cursor = next;
+        assert!(pages.len() < 4);
+    }
+    let ids: Vec<_> = pages
+        .iter()
+        .rev()
+        .chain(std::iter::once(&initial))
+        .flat_map(|page| page["turns"].as_array().unwrap())
+        .flat_map(|turn| turn["items"].as_array().unwrap())
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        (0..103)
+            .map(|index| format!("item-{index}"))
+            .collect::<Vec<_>>()
+    );
+    mock.broadcasts.send(json!({"method":"item/started","params":{"threadId":id,"turnId":format!("turn-{id}"),"item":{"id":"latest","type":"agentMessage","text":"继续"}}})).unwrap();
+    let latest = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (_, update) = next_event(&mut response, &mut pending).await;
+            if update["updates"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["item"]["id"] == "latest"))
+            {
+                break update;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        latest["turns"][0]["itemOrder"].as_array().unwrap().len(),
+        41
+    );
+    assert_eq!(latest["turns"][0]["itemOrder"][0], "item-63");
+    assert_eq!(latest["turns"][0]["itemsPartial"], true);
+    mock.broadcasts.send(json!({"method":"turn/completed","params":{"threadId":id,"turn":{"id":format!("turn-{id}"),"status":"completed"}}})).unwrap();
+    loop {
+        let (_, update) = next_event(&mut response, &mut pending).await;
+        if update["turns"][0]["status"] == "completed" {
+            assert_eq!(update["turns"][0]["itemOrder"][0], "item-63");
+            break;
+        }
+    }
+    assert!(!mock
+        .calls
+        .lock()
+        .await
+        .iter()
+        .any(|call| call["method"] == "turn/start"));
+    drop(response);
+    let large_text = "完整长正文🙂".repeat(60_000);
+    mock.broadcasts.send(json!({"method":"turn/started","params":{"threadId":id,"turn":{"id":"large-turn","status":"inProgress","items":[]}}})).unwrap();
+    mock.broadcasts.send(json!({"method":"item/started","params":{"threadId":id,"turnId":"large-turn","item":{"id":"large-answer","type":"agentMessage","text":large_text}}})).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        live.wait_for(|view| {
+            view.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot["turns"].as_array().unwrap().iter().any(|turn| {
+                    turn["id"] == "large-turn"
+                        && turn["items"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|item| item["id"] == "large-answer")
+                })
+            })
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut large = client
+        .get(format!(
+            "{base}/api/events?scope=thread&threadId={id}&items=1&parts=1"
+        ))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    let (_, initial) = next_event(&mut large, &mut String::new()).await;
+    let item = &initial["turns"].as_array().unwrap().last().unwrap()["items"][0];
+    let version = item["detailVersion"].as_str().unwrap();
+    assert!(item["text"].as_str().unwrap().len() < 16 * 1024);
+    mock.broadcasts.send(json!({"method":"item/agentMessage/delta","params":{"threadId":id,"turnId":"large-turn","itemId":"large-answer","delta":"尾部"}})).unwrap();
+    let mut pending = String::new();
+    loop {
+        let (_, update) = next_event(&mut large, &mut pending).await;
+        if update["textAppends"][0]["text"] == "尾部" {
+            assert_eq!(
+                update["textAppends"][0]["offset"],
+                large_text.encode_utf16().count()
+            );
+            break;
+        }
+    }
+    let url = format!("{base}/api/threads/{id}/item?itemId=large-answer&version={version}");
+    let detail: Value = client
+        .get(&url)
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["item"]["text"], large_text);
+    mock.broadcasts.send(json!({"method":"item/completed","params":{"threadId":id,"turnId":"large-turn","item":{"id":"large-answer","type":"agentMessage","text":"最终更正"}}})).unwrap();
+    loop {
+        let (_, update) = next_event(&mut large, &mut pending).await;
+        if update["updates"].as_array().is_some_and(|updates| {
+            updates
+                .iter()
+                .any(|entry| entry["item"]["text"] == "最终更正")
+        }) {
+            break;
+        }
+    }
+    assert_eq!(
+        client
+            .get(&url)
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(mock.count("turn/start").await, 0);
+    drop(large);
+    drop(live);
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_checkpoint_skips_unchanged_body_and_changed_text_requires_snapshot() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let id = crate::native_test_support::CHAT;
+    rusqlite::Connection::open(f.paths.codex_home.join("state_5.sqlite")).unwrap()
+        .execute("INSERT INTO threads (id,title,cwd,thread_source) VALUES (?,'版本核对夹具','/fixture','user')", [id]).unwrap();
+    mock.native_threads
+        .lock()
+        .await
+        .push(support::native_thread(id, json!("project")));
+    mock.set_thread(id, support::official_thread(id, true))
+        .await;
+    let app = Bridge::open(
+        f.paths.clone(),
+        ServiceConfig {
+            port: 0,
+            bind: "127.0.0.1".into(),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    app.session.enable_shared_fixture();
+    app.session.connect().await.unwrap();
+    let mut live = app.desktop.subscribe(id);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        live.wait_for(|view| view.snapshot.is_some() && view.queue.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let server = app.start().await.unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", server.address);
+    let login = client
+        .post(format!("{base}/api/login"))
+        .json(&json!({"accessKey":app.auth.lock().await.key()}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let url = format!("{base}/api/threads/{id}/events?textAppends=1&compactTextAppends=1&resume=1");
+    app.goals
+        .request(id, "thread/goal/get", json!({}))
+        .await
+        .unwrap();
+    let mut response = client
+        .get(&url)
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    let mut pending = String::new();
+    let (kind, initial) = next_event(&mut response, &mut pending).await;
+    assert_eq!(kind, "snapshot");
+    let checkpoint = initial["checkpoint"].as_str().unwrap();
+    let body_reads = app
+        .history
+        .body_reads
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let mut reopened = client
+        .get(format!("{url}&checkpoint={checkpoint}"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    let (kind, ready) = next_event(&mut reopened, &mut String::new()).await;
+    assert_eq!(kind, "ready", "基线与恢复结果：{initial} / {ready}");
+    assert!(ready.get("turns").is_none());
+    assert_eq!(ready["checkpoint"], checkpoint);
+    assert_eq!(
+        app.history
+            .body_reads
+            .load(std::sync::atomic::Ordering::Relaxed),
+        body_reads,
+        "同版本恢复不能再读取正文与文件历史"
+    );
+    mock.broadcasts.send(json!({"method":"item/started","params":{"threadId":id,"turnId":format!("turn-{id}"),"item":{"id":"new-answer","type":"agentMessage","text":""}}})).unwrap();
+    mock.broadcasts.send(json!({"method":"item/agentMessage/delta","params":{"threadId":id,"turnId":format!("turn-{id}"),"itemId":"new-answer","delta":"中文🙂"}})).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        live.wait_for(|view| {
+            view.snapshot.as_ref().is_some_and(|value| {
+                value["turns"][0]["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["id"] == "new-answer" && item["text"] == "中文🙂")
+            })
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut changed = client
+        .get(format!("{url}&checkpoint={checkpoint}"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    let (kind, snapshot) = next_event(&mut changed, &mut String::new()).await;
+    assert_eq!(kind, "snapshot");
+    assert_ne!(snapshot["checkpoint"], checkpoint);
+    assert!(snapshot["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|turn| turn["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["text"] == "中文🙂")));
+    let reads = app
+        .history
+        .metadata_reads
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let mut bytes = 0;
+    let mut changed_pending = String::new();
+    let mut latest_checkpoint = snapshot["checkpoint"].as_str().unwrap().to_owned();
+    for index in 0..32 {
+        mock.broadcasts.send(json!({"method":"item/agentMessage/delta","params":{"threadId":id,"turnId":format!("turn-{id}"),"itemId":"new-answer","delta":"🙂"}})).unwrap();
+        loop {
+            let (kind, update) = next_event(&mut changed, &mut changed_pending).await;
+            if kind != "update" {
+                continue;
+            }
+            assert!(update.get("turns").is_none(), "连续正文不能重发历史顺序");
+            assert_eq!(update["textAppends"][0]["offset"], 4 + index * 2);
+            assert_eq!(update["textAppends"][0]["text"], "🙂");
+            bytes += update.to_string().len();
+            latest_checkpoint = update["checkpoint"].as_str().unwrap().to_owned();
+            break;
+        }
+    }
+    assert!(bytes < 16 * 1024);
+    assert_eq!(
+        app.history
+            .metadata_reads
+            .load(std::sync::atomic::Ordering::Relaxed),
+        reads,
+        "连续正文不能触发元数据读取"
+    );
+    assert_eq!(mock.count("thread/resume").await, 1);
+    assert_eq!(mock.count("turn/start").await, 0);
+    for url in [
+        format!("{url}&checkpoint={checkpoint}"),
+        format!("{base}/api/events?scope=thread&threadId={id}&checkpoint={checkpoint}"),
+    ] {
+        let mut automatic = client
+            .get(url)
+            .header("cookie", cookie)
+            .header("last-event-id", &latest_checkpoint)
+            .send()
+            .await
+            .unwrap();
+        let (kind, ready) = next_event(&mut automatic, &mut String::new()).await;
+        assert_eq!(kind, "ready", "自动重连必须优先核对最后成功消费的版本");
+        assert_eq!(ready["checkpoint"], latest_checkpoint);
+        assert!(ready.get("turns").is_none());
+    }
+    drop(response);
+    drop(reopened);
+    drop(changed);
+    drop(live);
+    server.stop().await.unwrap();
 }
 
 #[tokio::test]

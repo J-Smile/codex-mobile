@@ -531,6 +531,47 @@ try {
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
     finally { result.calls = state.calls; results.push(result); await context.close(); }
   }
+  for (const desktop of [false, true]) {
+    const viewport = desktop ? { width: 1280, height: 900 } : { width: 390, height: 844 };
+    Object.assign(capabilities, { native: true, interactions: true, asyncReplies: true, queue: true, queueEdit: true, queueStart: true });
+    const prompt = '\\<send_user_message_question_reply>\\\n'
+      + '[{"questionItemId":"["request_user_input_async","call_fixture",0]","question":"空","answer":"空"}]\\\n'
+      + '\\</send_user_message_question_reply> 这个也要优化一下';
+    state = { calls: [], streams: new Map(), interactions: [], turns: [],
+      queue: { revision: 'question-reply', messages: [{ id: 'question-reply-row', prompt, status: 'queued' }] } };
+    const context = await browser.newContext({ viewport, isMobile: !desktop, hasTouch: !desktop, serviceWorkers: 'block', reducedMotion: 'reduce' });
+    await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+    const page = await context.newPage(); page.setDefaultTimeout(12000);
+    page.on('pageerror', error => errors.push({ viewport, message: error.message }));
+    const result = { viewport, desktop, ids: ['READ-067'], status: 'passed' };
+    try {
+      await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
+      await page.locator('.queued-content p').waitFor();
+      assert.equal(await page.locator('.queued-content').getAttribute('title'), '空\n\n这个也要优化一下');
+      assert.doesNotMatch(await page.locator('.queued-content').innerText(), /send_user_message|questionItemId|call_fixture/);
+      const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
+      await composer.fill('保留回执检查草稿');
+      await page.screenshot({ path: path.join(output, 'reply-queue-' + (desktop ? 'desktop' : 'mobile') + '.png'), animations: 'disabled' });
+      await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).click();
+      await page.getByRole('menuitem', { name: '编辑消息', exact: true }).click();
+      assert.equal(await page.getByRole('textbox', { name: '待执行内容', exact: true }).inputValue(), prompt);
+      await page.getByRole('button', { name: '保存', exact: true }).click();
+      await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+      assert.equal(state.queue.messages[0].prompt, prompt, '展示清洗不改变保存的原始协议');
+      await page.getByRole('button', { name: '立即发送第 1 条消息', exact: true }).click();
+      await page.locator('.message-queue').waitFor({ state: 'hidden' });
+      await page.locator('.user-message-text').getByText('这个也要优化一下', { exact: true }).waitFor();
+      assert.doesNotMatch(await page.locator('.user-message-text').innerText(), /send_user_message|questionItemId|call_fixture/);
+      assert.equal(state.turns.at(-1).items[0].content[0].text, prompt);
+      assert.equal(await composer.innerText(), '保留回执检查草稿');
+      await page.screenshot({ path: path.join(output, 'reply-message-' + (desktop ? 'desktop' : 'mobile') + '.png'), animations: 'disabled' });
+      await page.reload();
+      await page.locator('.user-message-text').getByText('这个也要优化一下', { exact: true }).waitFor();
+      assert.equal(state.calls.filter(call => call.path.endsWith('/queue') && call.input?.action === 'send').length, 1);
+      assert.equal(state.calls.filter(call => call.path.endsWith('/messages') && call.method === 'POST').length, 0);
+    } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
+    finally { result.calls = state.calls; results.push(result); await context.close(); }
+  }
 } finally {
   fs.writeFileSync(path.join(output, 'managed-controls.json'), JSON.stringify({ environment: 'Docker Chromium with synthetic HTTP/SSE', results, errors }, null, 2));
   await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));

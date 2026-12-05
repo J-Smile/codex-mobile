@@ -43,6 +43,7 @@ export interface Turn {
   durationMs?: number | null;
   error?: unknown;
   items: ThreadItem[];
+  itemsPartial?: boolean;
 }
 
 export interface HistoryPage {
@@ -52,6 +53,7 @@ export interface HistoryPage {
 }
 
 export type StreamSnapshot = Omit<HistoryPage, 'nextCursor'> & {
+  checkpoint?: string;
   firstTurnPending?: boolean;
   syncMode?: 'desktop-poll';
   syncError?: string | null;
@@ -67,6 +69,7 @@ export type StreamSnapshot = Omit<HistoryPage, 'nextCursor'> & {
 type StreamTextAppend = { turnId: string; itemId: string; offset: number; text: string };
 
 export type StreamUpdate = {
+  checkpoint?: string;
   connection: StreamSnapshot['connection'];
 } & ({
   thread: DesktopThread;

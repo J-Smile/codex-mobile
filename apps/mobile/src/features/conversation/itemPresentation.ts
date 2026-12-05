@@ -29,13 +29,17 @@ export function chatCreationRequestText(item: ThreadItem): string | undefined {
 }
 
 export function questionReplyText(text: string) {
-  const reply = /^\s*<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>\s*$/.exec(text);
+  const reply = /^\s*\\?<send_user_message_question_reply>\\?\s*([\s\S]*?)\\?\s*\\?<\/send_user_message_question_reply>\\?([\s\S]*)$/.exec(text);
   if (reply) {
     try {
-      const answers = JSON.parse(reply[1]!);
+      // 复制回执可能丢失内部 ID 的引号转义，仅修复已知格式的展示副本。
+      const body = reply[1]!.replace(/("questionItemId"\s*:\s*)"(\["request_user_input_async"\s*,\s*"call_[\w-]+"\s*,\s*\d+\])"(?=\s*[,}])/g,
+        (_, prefix: string, id: string) => prefix + JSON.stringify(id));
+      const answers = JSON.parse(body);
       if (Array.isArray(answers) && answers.length && answers.every(answer => typeof answer?.answer === 'string')) {
-        return answers.map(answer => answers.length > 1 && typeof answer.question === 'string'
+        const answerText = answers.map(answer => answers.length > 1 && typeof answer.question === 'string'
           ? answer.question + '\n' + answer.answer : answer.answer).join('\n\n');
+        return [answerText, reply[2]!.trim()].filter(Boolean).join('\n\n');
       }
     } catch { /* 无法识别的回复仍按原文展示。 */ }
   }

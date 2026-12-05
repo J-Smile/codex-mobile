@@ -8,8 +8,10 @@ type Bytes = Uint8Array<ArrayBuffer>;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const prologue = encoder.encode('codex-mobile-relay/v1');
-const chunkSize = 48 * 1024;
+// 两片上传给窗口确认留出空间，仍保持原16KiB批次上限。
+const chunkSize = 8 * 1024 - 64;
 const batchRecords = 8;
+const batchBytes = 16 * 1024;
 const receiveWindow = 8;
 const sessionHeader = 'x-codex-relay-session';
 const maxBody = 20 * 1024 * 1024;
@@ -62,7 +64,9 @@ async function* relayFrames(events: ReturnType<typeof readSse>, onActivity: () =
 }
 
 class Uplink {
-  private readonly queue: { data: Bytes; resolve: () => void; reject: (error: unknown) => void }[] = [];
+  private readonly queue: { data: Bytes; priority: boolean; id?: number; resolve: () => void; reject: (error: unknown) => void }[] = [];
+  cipher?: Cipher;
+  realtime = () => false;
   private sending = false;
   private readonly endpoint: URL;
   private readonly session: string;
@@ -74,10 +78,18 @@ class Uplink {
     this.controller = controller;
   }
 
-  send(data: Bytes) {
+  send(data: Bytes, priority = false, id?: number) {
     return new Promise<void>((resolve, reject) => {
       this.controller.signal.throwIfAborted();
-      this.queue.push({ data, resolve, reject });
+      if (this.cipher && data[0] === frame.cancel) {
+        // 已取出的批次按 nonce 顺序完成；只移除尚未加密的上传片段。
+        for (let index = this.queue.length - 1; index >= 0; index--) {
+          if (this.queue[index].id === id && this.queue[index].data[0] === frame.requestData) {
+            this.queue.splice(index, 1)[0].resolve();
+          }
+        }
+      }
+      this.queue.push({ data, priority, id, resolve, reject });
       if (this.sending) return;
       this.sending = true;
       queueMicrotask(() => { void this.flush(); });
@@ -87,13 +99,31 @@ class Uplink {
   private async flush() {
     const signal = this.controller.signal;
     while (this.queue.length) {
-      const batch = this.queue.splice(0, batchRecords);
+      const batch: typeof this.queue = [];
+      const limit = this.realtime() ? batchBytes : batchRecords * (chunkSize + 23);
+      let bytes = 0;
+      while (this.queue.length && batch.length < batchRecords) {
+        // 控制消息先行，每批也允许一片上传前进；同请求仍保持顺序。
+        let index = this.queue.findIndex(entry => entry.priority === (batch.length !== 1));
+        if (index < 0) index = 0;
+        const selected = this.queue[index];
+        const preceding = this.queue.findIndex(entry => entry.id === selected.id);
+        if (preceding >= 0 && preceding < index) index = preceding;
+        const size = this.queue[index].data.byteLength + 18;
+        if (batch.length && bytes + size > limit) break;
+        batch.push(this.queue.splice(index, 1)[0]);
+        bytes += size;
+      }
       const timeout = setTimeout(() => this.controller.abort(unavailable()), 12_000);
       try {
         const response = await fetch(this.endpoint, {
           method: 'POST',
           headers: { 'content-type': 'application/octet-stream', [sessionHeader]: this.session },
-          body: encodeBatch(batch.map(frame => frame.data)),
+          body: encodeBatch(batch.map(entry => {
+            if (!this.cipher) return entry.data;
+            if (this.cipher.nonce >= maxCounter) throw unavailable();
+            return this.cipher.encrypt(entry.data);
+          })),
           signal,
           redirect: 'error',
         });
@@ -124,6 +154,7 @@ export function createPhoneIdentity(): PhoneIdentity {
 }
 
 interface Pending {
+  realtime: boolean;
   head: (status: number, headers: Record<string, string>) => void;
   chunk: (bytes: Bytes) => void;
   finish: () => void;
@@ -144,6 +175,8 @@ class Channel {
   }
 
   close() { this.closeTransport(); }
+
+  hasRealtime() { return [...this.pending.values()].some(request => request.realtime); }
 
   fail(error: RelayError) {
     for (const pending of this.pending.values()) pending.fail(error);
@@ -192,6 +225,7 @@ class Channel {
   }
 
   async request(path: string, options: RequestInit): Promise<Response> {
+    if (this.pending.size >= 48) throw new RelayError('请求较多，请稍后重试。', 503);
     const method = (options.method || 'GET').toUpperCase();
     const headers = new Headers(options.headers);
     const input = options.body;
@@ -231,6 +265,7 @@ class Channel {
         cancelRemote();
       };
       const pending: Pending = {
+        realtime: path.split('?')[0].endsWith('/events'),
         head: (status, responseHeaders) => {
           const readable = method === 'HEAD' || [204, 205, 304].includes(status) ? null : new ReadableStream<Bytes>({
             start(controller) { stream = controller; },
@@ -238,7 +273,8 @@ class Channel {
               const available = (controller.desiredSize ?? 0) - credit;
               if (finished || available <= 0 || (credit > 0 && available < receiveWindow / 2)) return;
               credit += available;
-              return this.send(frame.responseNext, id, Uint8Array.of(available)).catch(pending.fail);
+              // 窗口额度已计入排队；回执等待不能挡住后续消费后的补充。
+              void this.send(frame.responseNext, id, Uint8Array.of(available)).catch(pending.fail);
             },
             cancel,
           }, { highWaterMark: receiveWindow });
@@ -271,6 +307,7 @@ class Channel {
         contract: headers.get('x-codex-mobile-contract'),
         fileName: headers.get('x-file-name'),
         range: headers.get('range'),
+        lastEventId: headers.get('last-event-id'),
         responseWindow: receiveWindow,
       }))).then(() => {
         if (length) return this.upload(id, body, length);
@@ -341,13 +378,14 @@ export class RelayConnection {
       if (handshake.recv(serverHello.value).byteLength) throw new Error('invalid handshake');
       const outgoing = new Cipher(handshake.tx);
       const incoming = new Cipher(handshake.rx);
+      uplink.cipher = outgoing;
       const send: Sender = (kind, id, data) => {
         if (signal.aborted) return Promise.reject(signal.reason);
         if (outgoing.nonce >= maxCounter) {
           controller.abort(unavailable());
           return Promise.reject(signal.reason);
         }
-        return uplink.send(outgoing.encrypt(record(kind, id, data)));
+        return uplink.send(record(kind, id, data), kind !== frame.requestData, id);
       };
       await send(frame.auth, 0, encoder.encode(JSON.stringify({ name, ticket })));
       const authentication = await packets.next();
@@ -360,6 +398,7 @@ export class RelayConnection {
       if (decoder.decode(result.subarray(5)) !== 'ok') throw rejected();
 
       const channel = new Channel(() => controller.abort(unavailable()), send);
+      uplink.realtime = () => channel.hasRealtime();
       const disconnected = () => channel.fail(signal.reason);
       signal.throwIfAborted();
       signal.addEventListener('abort', disconnected, { once: true });

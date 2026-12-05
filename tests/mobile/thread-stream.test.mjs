@@ -5,6 +5,131 @@ import { mergeStreamUpdate, useThreadStream, StreamBaselineError } from '../../a
 
 const settle = async () => { await new Promise((resolve) => setImmediate(resolve)); await nextTick(); };
 
+test('延迟全文期间的追加按原 UTF-16 坐标保留，重复偏移不能改写已读数据', () => {
+  const item = { id: 'answer', type: 'agentMessage', text: '预览', deferredText: { version: 'body-v1', length: 1000000, tail: '' } };
+  const turns = [{ id: 'turn', status: 'inProgress', items: [item] }];
+  const update = { connection: 'live', textAppends: [{ turnId: 'turn', itemId: 'answer', offset: 1000000, text: '🙂' }] };
+  const next = mergeStreamUpdate(turns, update);
+  assert.equal(next[0].items[0].deferredText.tail, '🙂');
+  assert.equal(next[0].items[0].text, '预览');
+  assert.equal(item.deferredText.tail, '');
+  assert.throws(() => mergeStreamUpdate(next, update), StreamBaselineError);
+  const second = mergeStreamUpdate(next, { connection: 'live', textAppends: [{ turnId: 'turn', itemId: 'answer', offset: 1000002, text: '完成' }] });
+  assert.equal(second[0].items[0].deferredText.tail, '🙂完成');
+});
+
+test('窗口状态更新保留用户加载的较早条目，当前范围的替换仍移除临时条目', () => {
+  const earlier = { id: 'earlier', type: 'agentMessage', text: '历史' };
+  const turns = [{ id: 'turn', status: 'inProgress', items: [earlier, { id: 'anchor', type: 'agentMessage', text: '窗口首条' }, { id: 'pending', type: 'userMessage' }] }];
+  const update = { connection: 'live', thread: { id: 'chat' },
+    turns: [{ id: 'turn', status: 'completed', itemsPartial: true, itemOrder: ['anchor', 'confirmed'] }],
+    updates: [{ turnId: 'turn', item: { id: 'confirmed', type: 'userMessage', clientId: 'pending' } }],
+  };
+  const merged = mergeStreamUpdate(turns, update);
+  assert.deepEqual(merged[0].items.map(item => item.id), ['earlier', 'anchor', 'confirmed']);
+  assert.equal(merged[0].items[0], earlier);
+  assert.equal(merged[0].status, 'completed');
+  assert.throws(() => mergeStreamUpdate(turns, { ...update, turns: [{ ...update.turns[0], itemOrder: ['confirmed'] }] }), StreamBaselineError);
+});
+
+test('长轮次窗口完成只扫描一次顺序表，保留较早历史与官方新顺序', t => {
+  const items = Array.from({ length: 2000 }, (_, index) => ({ id: 'item-' + index, type: 'agentMessage', text: '历史' }));
+  let orderReads = 0;
+  const itemOrder = Array.from({ length: 1000 }, (_, index) => 'item-' + (1999 - index));
+  itemOrder.forEach((value, index) => Object.defineProperty(itemOrder, index, { get() { orderReads++; return value; } }));
+  const original = { id: 'turn', status: 'inProgress', items };
+  const corrected = { ...items[1500], text: '官方最终更正' };
+  const merged = mergeStreamUpdate([original], { connection: 'live',
+    turns: [{ id: 'turn', status: 'completed', itemsPartial: true, itemOrder }],
+    updates: [{ turnId: 'turn', item: corrected }],
+  });
+  assert.ok(orderReads <= 3000, `窗口顺序表不能被每个历史条目重复扫描，实际读取 ${orderReads} 次`);
+  t.diagnostic(`1000条较早历史与1000条完成窗口：顺序表读取 ${orderReads} 次`);
+  assert.deepEqual(merged[0].items.map(item => item.id), [...items.slice(0, 1000).map(item => item.id), ...itemOrder]);
+  assert.equal(merged[0].items[0], items[0]);
+  assert.equal(merged[0].items.find(item => item.id === corrected.id), corrected);
+  assert.equal(merged[0].status, 'completed');
+  assert.equal(original.items[1500].text, '历史');
+});
+
+test('连续紧凑正文复用条目索引，保留历史引用并在坏基线时原子拒绝', () => {
+  let idReads = 0;
+  const history = Array.from({ length: 7000 }, (_, index) => ({ get id() { idReads++; return 'old-' + index; }, type: 'agentMessage', text: '历史' }));
+  let turns = [{ id: 'turn', status: 'inProgress', items: [...history, { id: 'active', type: 'agentMessage', text: '' }] }];
+  for (let index = 0; index < 100; index++) {
+    turns = mergeStreamUpdate(turns, { connection: 'live', textAppends: [{ turnId: 'turn', itemId: 'active', offset: index * 2, text: '🙂' }] });
+  }
+  assert.equal(idReads, 7000);
+  assert.equal(turns[0].items[0], history[0]);
+  assert.equal(turns[0].items.at(-1).text, '🙂'.repeat(100));
+  assert.throws(() => mergeStreamUpdate(turns, { connection: 'live', textAppends: [
+    { turnId: 'turn', itemId: 'active', offset: 200, text: '继续' },
+    { turnId: 'turn', itemId: 'missing', offset: 0, text: '缺口' },
+  ] }), StreamBaselineError);
+  assert.equal(turns[0].items.at(-1).text, '🙂'.repeat(100));
+});
+
+test('连续工具输出和正文混合更新复用索引，完成与坏基线保留既有条目', () => {
+  let idReads = 0;
+  const history = Array.from({ length: 7000 }, (_, index) => ({ get id() { idReads++; return 'old-' + index; }, type: 'agentMessage', text: '历史' }));
+  const earlier = { id: 'earlier', status: 'completed', items: [{ id: 'earlier-answer', type: 'agentMessage', text: '上一轮' }] };
+  let turns = [earlier, { id: 'turn', status: 'inProgress', items: [...history,
+    { id: 'tool', type: 'commandExecution', status: 'inProgress', detailVersion: 'live:connection:0' },
+    { id: 'active', type: 'agentMessage', text: '' },
+  ] }];
+  for (let index = 0; index < 100; index++) {
+    turns = mergeStreamUpdate(turns, { connection: 'live',
+      updates: [{ turnId: 'turn', item: { id: 'tool', type: 'commandExecution', status: 'inProgress', detailVersion: `live:connection:${index + 1}` } }],
+      textAppends: [{ turnId: 'turn', itemId: 'active', offset: index * 2, text: '🙂' }],
+    });
+  }
+  assert.equal(idReads, 7000, '工具和正文混合增量不能每片重新遍历历史条目');
+  assert.equal(turns[0], earlier);
+  assert.equal(turns[1].items[0], history[0]);
+  assert.equal(turns[1].items.at(-1).text, '🙂'.repeat(100));
+  const previous = turns;
+  const completed = { id: 'tool', type: 'commandExecution', status: 'failed', detailVersion: 'final-output' };
+  turns = mergeStreamUpdate(turns, { connection: 'live', updates: [{ turnId: 'turn', item: completed }] });
+  assert.equal(idReads, 7000, '独立工具更新继续复用相同索引');
+  assert.equal(turns[1].items.at(-2), completed);
+  assert.equal(previous[1].items.at(-2).status, 'inProgress');
+  assert.throws(() => mergeStreamUpdate(turns, { connection: 'live', updates: [
+    { turnId: 'turn', item: { ...completed, status: 'completed' } },
+    { turnId: 'turn', item: { id: 'missing', type: 'commandExecution' } },
+  ] }), StreamBaselineError);
+  assert.equal(turns[1].items.at(-2), completed, '坏基线不修改已读工具状态');
+  assert.throws(() => mergeStreamUpdate(turns, { connection: 'live', updates: [{ turnId: 'missing', item: completed }] }), StreamBaselineError);
+  const corrected = mergeStreamUpdate(turns, { connection: 'live',
+    updates: [{ turnId: 'turn', item: { id: 'active', type: 'agentMessage', text: '更正' } }],
+    textAppends: [{ turnId: 'turn', itemId: 'active', offset: 2, text: '🙂' }, { turnId: 'turn', itemId: 'active', offset: 4, text: '继续' }],
+  });
+  assert.equal(corrected[1].items.at(-1).text, '更正🙂继续', '同批先应用更正，再按顺序追加同条消息');
+  assert.equal(turns[1].items.at(-1).text, '🙂'.repeat(100));
+});
+
+test('支持版本核对的聊天短暂回前台立即验证，相同基线不重传正文也不重播动效', async t => {
+  const f = fixture(t);
+  let checks = 0;
+  globalThis.fetch = async () => { checks++; return Response.json({ local: true }); };
+  f.sources[0].emit('snapshot', { connection: 'live', checkpoint: 'epoch:1:metadata', turns: [{ id: 'turn', items: [] }] });
+  f.document.hidden = true;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  f.document.hidden = false;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  f.window.dispatchEvent(new Event('pageshow'));
+  f.window.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(f.sources.length, 2);
+  assert.ok(f.sources[1].url.includes('checkpoint=epoch%3A1%3Ametadata'));
+  f.sources[1].emit('ready', { connection: 'live', checkpoint: 'epoch:1:metadata', syncError: null });
+  assert.equal(f.snapshots.length, 1);
+  assert.equal(f.stream.status.value, 'connected');
+  assert.equal(checks, 0, '版本核对无需先请求 session');
+  f.threadId.value = 'second';
+  await nextTick();
+  assert.equal(f.sources[2].url.includes('checkpoint='), false);
+});
+
 function fixture(t, onUpdate) {
   const original = Object.fromEntries(['document', 'window', 'EventSource', 'fetch'].map((key) => [key, globalThis[key]]));
   const document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => null });
@@ -100,7 +225,7 @@ test('追加基线不匹配时关闭旧连接并通过新快照恢复', async (t
 test('首包直接初始化，切换聊天后忽略旧连接，销毁时释放连接和监听', async (t) => {
   const f = fixture(t);
   const first = f.sources[0];
-  assert.equal(first.url, '/api/threads/first/events?textAppends=1&compactTextAppends=1');
+  assert.equal(first.url, '/api/threads/first/events?textAppends=1&compactTextAppends=1&resume=1&items=1&parts=1');
   assert.equal(f.stream.loading.value, true);
   first.emit('snapshot', { connection: 'history', turns: [], nextCursor: 'older' });
   assert.equal(f.stream.loading.value, false);

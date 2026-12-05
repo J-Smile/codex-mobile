@@ -75,8 +75,9 @@ const {
   authenticated: () => authenticated.value,
   expired: expireConnection,
   previewCount: visibleProjectCount,
+  events: () => capabilities.value.catalogEvents === true,
   capabilities: value => {
-    capabilities.value = selectedId.value ? { ...capabilities.value, create: value.create, native: value.native, modelSelection: value.modelSelection } : value;
+    capabilities.value = selectedId.value ? { ...capabilities.value, create: value.create, native: value.native, modelSelection: value.modelSelection, catalogEvents: value.catalogEvents } : value;
   },
 });
 const hasProjects = computed(() => projects.value.length > 0 || !!capabilities.value.catalog);
@@ -152,7 +153,7 @@ const changedFileCount = ref<number>();
 const loadingHistory = ref(false);
 const historyError = ref('');
 let historyRequest: AbortController | undefined;
-let historyGap: { olderId: string; newerId: string; cursor: string } | undefined;
+let historyGap: { olderId: string; olderItemId?: string; newerId: string; newerItemId?: string; cursor: string } | undefined;
 let restoringFrame: ConversationFrame | undefined;
 const pendingSends = submissions.pendingSends;
 const stopping = ref(false);
@@ -218,7 +219,9 @@ const conversationHistory = useConversationHistory({
   capture: () => selectedId.value ? {
     threadId: selectedId.value, projectId: selectedProjectId.value, thread: selectedThread.value,
     // 未补齐的尾部不写入阅读缓存，返回后仍从连续的已读范围继续同步。
-    turns: historyGap ? turns.value.slice(0, turns.value.findIndex(turn => turn.id === historyGap?.olderId) + 1) : turns.value,
+    turns: historyGap ? turns.value.slice(0, turns.value.findIndex(turn => turn.id === historyGap?.olderId) + 1).map(turn =>
+      historyGap?.olderItemId && turn.id === historyGap.olderId
+        ? { ...turn, items: turn.items.slice(0, turn.items.findIndex(item => item.id === historyGap?.olderItemId) + 1) } : turn) : turns.value,
     historyCursor: historyCursor.value, changedFileCount: changedFileCount.value, scrollTop: scroller.value?.scrollTop || 0,
     stickToBottom: stickToBottom.value, newOutput: newOutput.value,
   } : undefined,
@@ -976,7 +979,13 @@ function mergeTurns(earlier: Turn[], later: Turn[]) {
     const existing = order.indexOf(turn.id);
     if (existing >= 0) position = existing;
     else order.splice(position, 0, turn.id);
-    values.set(turn.id, turn);
+    const current = values.get(turn.id);
+    if (turn.itemsPartial && current) {
+      const incoming = new Set(turn.items.map(item => item.id));
+      const overlap = current.items.findIndex(item => incoming.has(item.id));
+      values.set(turn.id, { ...current, ...turn, itemsPartial: !!current.itemsPartial,
+        items: [...(overlap < 0 ? current.items : current.items.slice(0, overlap)), ...turn.items] });
+    } else values.set(turn.id, turn);
   }
   return order.map(id => values.get(id)!);
 }
@@ -1010,7 +1019,18 @@ function applySnapshot(snapshot: StreamSnapshot, initial = false) {
       historyRequest?.abort();
       historyRequest = undefined;
       historyGap = { olderId: historyGap?.olderId || turns.value.at(-1)!.id,
-        newerId: snapshot.turns[0]!.id, cursor: snapshot.nextCursor };
+        olderItemId: historyGap?.olderItemId || turns.value.at(-1)!.items.at(-1)?.id,
+        newerId: snapshot.turns[0]!.id, newerItemId: snapshot.turns[0]!.items[0]?.id, cursor: snapshot.nextCursor };
+    } else if (snapshot.nextCursor && snapshot.turns[0]?.itemsPartial) {
+      const first = snapshot.turns[0];
+      const cached = turns.value.find(turn => turn.id === first.id);
+      const cachedIds = new Set(cached?.items.map(item => item.id));
+      if (cached?.items.length && !first.items.some(item => cachedIds.has(item.id))) {
+        historyRequest?.abort();
+        historyRequest = undefined;
+        historyGap = { olderId: first.id, olderItemId: historyGap?.olderItemId || cached.items.at(-1)!.id,
+          newerId: first.id, newerItemId: first.items[0]?.id, cursor: snapshot.nextCursor };
+      }
     }
   }
   if (!initial && snapshot.connection === 'live') {
@@ -1090,15 +1110,22 @@ async function loadOlder() {
   try {
     do {
       const cursor = gap?.cursor || historyCursor.value!;
-      const page = await request<HistoryPage>(threadUrl(threadId, 'history') + '?cursor=' + encodeURIComponent(cursor), { signal: controller.signal });
+      const page = await request<HistoryPage>(threadUrl(threadId, 'history') + '?items=1&parts=1&cursor=' + encodeURIComponent(cursor), { signal: controller.signal });
       if (!relevant()) return;
       if (gap) {
-        const boundary = page.turns.findIndex(turn => turn.id === gap.olderId);
+        const boundary = page.turns.findIndex(turn => turn.id === gap.olderId && (!gap.olderItemId || turn.items.some(item => item.id === gap.olderItemId)));
         const additions = boundary >= 0 ? page.turns.slice(boundary) : page.turns;
         const position = turns.value.findIndex(turn => turn.id === gap.newerId);
-        turns.value = mergeTurns(mergeTurns(turns.value.slice(0, position), additions), turns.value.slice(position));
+        if (gap.olderItemId) {
+          const older = turns.value.findIndex(turn => turn.id === gap.olderId);
+          const beforeGap = turns.value.slice(0, older + 1).map(turn => turn.id === gap.olderId
+            ? { ...turn, items: turn.items.slice(0, turn.items.findIndex(item => item.id === gap.olderItemId) + 1) } : turn);
+          const afterGap = turns.value.slice(position).map(turn => turn.id === gap.newerId && gap.newerItemId
+            ? { ...turn, itemsPartial: true, items: turn.items.slice(turn.items.findIndex(item => item.id === gap.newerItemId)) } : turn);
+          turns.value = mergeTurns(mergeTurns(beforeGap, additions), afterGap);
+        } else turns.value = mergeTurns(mergeTurns(turns.value.slice(0, position), additions), turns.value.slice(position));
         if (boundary >= 0 || !page.nextCursor) historyGap = undefined;
-        else { gap.cursor = page.nextCursor; gap.newerId = page.turns[0]!.id; }
+        else { gap.cursor = page.nextCursor; gap.newerId = page.turns[0]!.id; gap.newerItemId = page.turns[0]!.items[0]?.id; }
       } else {
         turns.value = mergeTurns(page.turns, turns.value);
         historyCursor.value = page.nextCursor;
@@ -1573,7 +1600,7 @@ onUnmounted(() => {
   <div v-else ref="shell" :class="['app-shell', { 'desktop-workspace': desktopWorkspace, 'desktop-sidebar-collapsed': desktopWorkspace && desktopSidebarCollapsed, 'show-chat': view === 'chat', 'usage-visible': usagePresented, 'usage-from-projects': usagePresented && !usageReturnToChat, 'has-conversation': selectedId || newChat }]" @scroll.passive="onNavigationScroll" @scrollend.passive="onNavigationScrollEnd" @pointerdown.passive="onNavigationPointerDown" @touchstart.passive="onBackSwipeStart" @touchend="onBackSwipeEnd" @touchcancel.passive="onNavigationTouchEnd" @keydown.esc="composerMenu = false; chatMenu = false">
     <UsagePanel ref="usagePanel" :visible="usageOpen" :initial-thread-id="usageThreadId" :initial-title="usageThreadTitle" :return-to-chat="usageReturnToChat" @back="closeUsage" @expired="expireConnection" />
     <aside id="conversation-navigation" class="navigation-pane" :inert="desktopWorkspace ? desktopSidebarCollapsed : view !== 'projects'">
-      <Transition name="catalog-view" @before-leave="element => (element as HTMLElement).inert = true"><ThreadBrowser v-if="catalogScope !== undefined" :key="archivedCatalog ? 'archived' : catalogScope?.projectId || 'all'" :project="catalogScope" :archived="archivedCatalog" :initial-query="search" @back="closeCatalog" @select="openThread" /></Transition>
+      <Transition name="catalog-view" @before-leave="element => (element as HTMLElement).inert = true"><ThreadBrowser v-if="catalogScope !== undefined" :key="archivedCatalog ? 'archived' : catalogScope?.projectId || 'all'" :project="catalogScope" :archived="archivedCatalog" :realtime="capabilities.catalogEvents === true" :initial-query="search" @back="closeCatalog" @select="openThread" /></Transition>
       <div v-show="catalogScope === undefined" class="navigation-content">
       <header class="navigation-header">
         <div class="navigation-toolbar">

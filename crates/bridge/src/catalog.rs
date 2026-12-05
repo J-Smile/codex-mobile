@@ -8,6 +8,248 @@ use std::{collections::HashSet, future::Future};
 const NATIVE_PAGE_LIMIT: usize = 50;
 const FILTERED_PAGE_READS: usize = 2;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct CatalogWindow {
+    pub recent: bool,
+    pub project_id: Option<String>,
+    pub query: String,
+    pub archived: bool,
+    pub cursor: Option<String>,
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CatalogView {
+    pub epoch: String,
+    pub revision: u64,
+    pub data: Option<std::sync::Arc<Value>>,
+    pub error: Option<String>,
+}
+
+pub(crate) struct CatalogFollow {
+    pub window: CatalogWindow,
+    pub updates: tokio::sync::watch::Sender<CatalogView>,
+    pub finished: std::sync::atomic::AtomicBool,
+}
+
+struct CatalogRead {
+    data: Value,
+    refreshed: HashSet<String>,
+}
+
+impl CatalogFollow {
+    pub fn new(
+        window: CatalogWindow,
+    ) -> (
+        std::sync::Arc<Self>,
+        tokio::sync::watch::Receiver<CatalogView>,
+    ) {
+        let (updates, receiver) = tokio::sync::watch::channel(CatalogView {
+            epoch: uuid::Uuid::new_v4().to_string(),
+            revision: 0,
+            data: None,
+            error: None,
+        });
+        (
+            std::sync::Arc::new(Self {
+                window,
+                updates,
+                finished: std::sync::atomic::AtomicBool::new(false),
+            }),
+            receiver,
+        )
+    }
+
+    fn publish(&self, data: Value) {
+        self.updates.send_if_modified(|view| {
+            if view.data.as_deref() == Some(&data) && view.error.is_none() {
+                return false;
+            }
+            view.data = Some(std::sync::Arc::new(data));
+            view.error = None;
+            view.revision += 1;
+            true
+        });
+    }
+
+    pub async fn run(
+        self: std::sync::Arc<Self>,
+        desktop: std::sync::Arc<Desktop>,
+        mut watcher: crate::native_events::CatalogWatch,
+        cancel: tokio_util::sync::CancellationToken,
+    ) {
+        use crate::app_server::AppServerEvent;
+        use futures_util::future::BoxFuture;
+        use std::{collections::HashMap, sync::atomic::Ordering, time::Duration};
+        use tokio::{
+            sync::broadcast::error::RecvError,
+            time::{sleep_until, Instant},
+        };
+        // 监听与事件订阅均先于读取，读取中的失效只留下一个待处理标记。
+        let mut events = desktop.session.events.subscribe();
+        let mut connections = desktop.session.connections.subscribe();
+        let mut generation = String::new();
+        let mut reading: Option<BoxFuture<'static, Result<CatalogRead>>> = None;
+        let mut dirty = true;
+        let mut next_read = Instant::now();
+        let mut metadata = HashMap::<String, Value>::new();
+        let mut status_queries = HashSet::<String>::new();
+        let mut current = json!({});
+        loop {
+            if dirty && reading.is_none() && Instant::now() >= next_read {
+                dirty = false;
+                next_read = Instant::now() + Duration::from_millis(50);
+                let desktop = desktop.clone();
+                let window = self.window.clone();
+                let refresh_status = std::mem::take(&mut status_queries);
+                for id in &refresh_status {
+                    if let Some(fields) = metadata.get_mut(id) {
+                        fields.as_object_mut().unwrap().shift_remove("status");
+                    }
+                }
+                let known: HashSet<String> = current["threads"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                    .collect();
+                reading = Some(Box::pin(async move {
+                    let history = desktop.history.clone();
+                    let mut data = tokio::task::spawn_blocking(move || {
+                        let mut data = if window.limit == 0 || window.recent {
+                            history.thread_list_window(
+                                None,
+                                if window.limit == 0 { 50 } else { window.limit },
+                            )?
+                        } else if window.archived {
+                            history.archived_catalog(
+                                &window.query,
+                                window.cursor.as_deref(),
+                                window.limit,
+                            )?
+                        } else {
+                            history.catalog(
+                                window.project_id.as_deref(),
+                                &window.query,
+                                window.cursor.as_deref(),
+                                window.limit,
+                            )?
+                        };
+                        data["projects"] = json!(history.projects()?);
+                        Ok::<_, BridgeError>(data)
+                    })
+                    .await
+                    .map_err(|error| BridgeError::unavailable(error.to_string()))??;
+                    // 已有目录行以本实例的事件状态为准，仅新行需要一次官方状态基线。
+                    let mut added = json!({"threads":data["threads"].as_array().unwrap().iter().filter(|row| !known.contains(row["id"].as_str().unwrap()) || refresh_status.contains(row["id"].as_str().unwrap())).cloned().collect::<Vec<_>>()});
+                    desktop.apply_catalog_status(&mut added).await?;
+                    for row in data["threads"].as_array_mut().unwrap() {
+                        if let Some(official) = added["threads"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|official| official["id"] == row["id"])
+                        {
+                            row["status"] = official["status"].clone();
+                        }
+                    }
+                    data["capabilities"] = desktop.session.capabilities();
+                    Ok(CatalogRead {
+                        data,
+                        refreshed: refresh_status,
+                    })
+                }));
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = self.updates.closed() => { if desktop.release_catalog(&self) { break; } },
+                _ = sleep_until(next_read), if dirty && reading.is_none() => {},
+                changed = watcher.changed() => {
+                    if !changed {
+                        self.updates.send_modify(|view| view.error = Some("目录变化监听已中断，请刷新目录。".into()));
+                        break;
+                    }
+                    dirty = true;
+                },
+                connected = connections.recv() => {
+                    if let Ok(connection) = connected {
+                        if generation != connection.id {
+                            generation = connection.id.clone();
+                            metadata.clear();
+                            status_queries.clear();
+                            current = json!({});
+                            reading = None;
+                            dirty = true;
+                            next_read = Instant::now();
+                        }
+                    }
+                },
+                event = events.recv() => match event {
+                    Ok(AppServerEvent::Notification { connection_id, message, .. }) => {
+                        if message["method"] == "codexMobile/resync" {
+                            metadata.clear(); status_queries.clear(); current = json!({}); reading = None; dirty = true;
+                        } else if message["method"] == "codexMobile/catalog/changed" {
+                            if !generation.is_empty() && generation != connection_id { continue; }
+                            generation = connection_id;
+                            let change = &message["params"];
+                            if let Some(id) = change["threadId"].as_str() {
+                                if change.get("status").is_some() { status_queries.remove(id); }
+                                else if change.get("title").is_none() { status_queries.insert(id.to_owned()); }
+                                let fields = metadata.entry(id.to_owned()).or_insert_with(|| json!({}));
+                                for name in ["status", "title"] { if let Some(value) = change.get(name) { fields[name] = value.clone(); } }
+                                if let Some(row) = current["threads"].as_array_mut().and_then(|rows| rows.iter_mut().find(|row| row["id"] == id)) {
+                                    for (name, value) in fields.as_object().unwrap() { row[name] = value.clone(); }
+                                    self.publish(current.clone());
+                                }
+                                // 元数据事件还可能改变排序、未读或最近窗口；沿官方索引补齐。
+                                dirty = true;
+                            }
+                        }
+                    },
+                    Ok(AppServerEvent::Disconnected { connection_id, .. }) => {
+                        if generation.is_empty() || generation == connection_id {
+                            self.updates.send_modify(|view| view.error = Some("官方连接已断开，正在等待恢复。".into()));
+                            reading = None;
+                            dirty = false;
+                        }
+                    },
+                    Err(RecvError::Lagged(_)) => { metadata.clear(); status_queries.clear(); current = json!({}); reading = None; dirty = true; },
+                    Err(RecvError::Closed) => break,
+                    _ => {},
+                },
+                result = async { reading.as_mut().unwrap().await }, if reading.is_some() => {
+                    reading = None;
+                    match result {
+                        Ok(CatalogRead { mut data, refreshed }) => {
+                            for row in data["threads"].as_array_mut().unwrap() {
+                                let id = row["id"].as_str().unwrap().to_owned();
+                                if !refreshed.contains(&id) {
+                                    if let Some(old) = current["threads"].as_array().and_then(|rows| rows.iter().find(|old| old["id"] == id)) { row["status"] = old["status"].clone(); }
+                                }
+                                if let Some(fields) = metadata.get_mut(&id) {
+                                    if fields.get("title") == row.get("title") { fields.as_object_mut().unwrap().shift_remove("title"); }
+                                    for (name, value) in fields.as_object().unwrap() { row[name] = value.clone(); }
+                                }
+                            }
+                            metadata.retain(|id, _| data["threads"].as_array().unwrap().iter().any(|row| row["id"] == *id));
+                            current = data;
+                            self.publish(current.clone());
+                        },
+                        Err(error) => {
+                            self.updates.send_modify(|view| view.error = Some(error.message));
+                            current = json!({});
+                            // 失败重试只恢复原读取，不发送业务动作。
+                            dirty = true;
+                            next_read = Instant::now() + Duration::from_secs(2);
+                        },
+                    }
+                },
+            }
+        }
+        self.finished.store(true, Ordering::Release);
+    }
+}
+
 pub async fn projects(desktop: &Desktop) -> Result<Vec<Value>> {
     normalize_projects(
         desktop
@@ -307,6 +549,242 @@ fn invalid_native() -> BridgeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn filtered_archived_and_loaded_catalog_windows_follow_source_changes() {
+        use crate::{
+            history::History,
+            test_support::{Fixture, MockDesktop},
+        };
+        use std::{sync::atomic::Ordering, time::Duration};
+        let fixture = Fixture::new();
+        let database =
+            rusqlite::Connection::open(fixture.paths.codex_home.join("state_5.sqlite")).unwrap();
+        database.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        for index in 0..65 {
+            database.execute("INSERT INTO threads (id,title,cwd,source,thread_source,archived,recency_at_ms) VALUES (?,?,'/fixture','cli','user',0,?)", rusqlite::params![format!("window-{index}"),format!("筛选 {index}"),1000 + index]).unwrap();
+        }
+        let mock = MockDesktop::start_control_fixture(&fixture).await;
+        mock.catalog_events.store(true, Ordering::Release);
+        let desktop = Desktop::new(
+            fixture.paths.clone(),
+            Arc::new(History::new(fixture.paths.codex_home.clone())),
+        );
+        desktop.session.enable_shared_fixture();
+        desktop.session.connect().await.unwrap();
+        let window = CatalogWindow {
+            query: "筛选".into(),
+            limit: 60,
+            ..Default::default()
+        };
+        let mut current = desktop.subscribe_catalog(window.clone()).unwrap();
+        let shared = desktop.subscribe_catalog(window).unwrap();
+        let mut archived = desktop
+            .subscribe_catalog(CatalogWindow {
+                query: "筛选".into(),
+                archived: true,
+                limit: 30,
+                ..Default::default()
+            })
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            current.wait_for(|view| view.data.is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            archived.wait_for(|view| view.data.is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(current.borrow().epoch, shared.borrow().epoch);
+        assert_eq!(
+            current.borrow().data.as_ref().unwrap()["threads"]
+                .as_array()
+                .unwrap()
+                .len(),
+            60
+        );
+        assert!(archived.borrow().data.as_ref().unwrap()["threads"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        database
+            .execute("UPDATE threads SET archived=1 WHERE id='window-10'", [])
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            archived.wait_for(|view| {
+                view.data.as_ref().is_some_and(|data| {
+                    data["threads"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["id"] == "window-10")
+                })
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            current.wait_for(|view| {
+                view.data.as_ref().is_some_and(|data| {
+                    !data["threads"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["id"] == "window-10")
+                })
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        mock.broadcasts.send(json!({"method":"codexMobile/catalog/changed","params":{"threadId":"window-11","status":"active"}})).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            current.wait_for(|view| {
+                view.data.as_ref().is_some_and(|data| {
+                    data["threads"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["id"] == "window-11" && row["status"] == "active")
+                })
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(mock.count("thread/resume").await, 0);
+        assert_eq!(mock.count("turn/start").await, 0);
+        drop(current);
+        drop(shared);
+        drop(archived);
+        desktop.close().await;
+    }
+
+    #[tokio::test]
+    async fn shared_catalog_pushes_unopened_status_and_committed_index_without_polling() {
+        use crate::{
+            history::History,
+            test_support::{Fixture, MockDesktop},
+        };
+        use std::{
+            sync::{atomic::Ordering, Arc},
+            time::Duration,
+        };
+        let fixture = Fixture::new();
+        let database =
+            rusqlite::Connection::open(fixture.paths.codex_home.join("state_5.sqlite")).unwrap();
+        database.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        let mock = MockDesktop::start_control_fixture(&fixture).await;
+        mock.catalog_events.store(true, Ordering::Release);
+        let desktop = Desktop::new(
+            fixture.paths.clone(),
+            Arc::new(History::new(fixture.paths.codex_home.clone())),
+        );
+        desktop.session.enable_shared_fixture();
+        desktop.session.connect().await.unwrap();
+        let mut first = desktop.subscribe_catalog(CatalogWindow::default()).unwrap();
+        let others: Vec<_> = (0..9)
+            .map(|_| desktop.subscribe_catalog(CatalogWindow::default()).unwrap())
+            .collect();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            first.wait_for(|view| view.data.is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(mock.count("thread/list").await, 1);
+        let epoch = first.borrow().epoch.clone();
+        assert!(others.iter().all(|view| view.borrow().epoch == epoch));
+        assert_eq!(mock.count("thread/resume").await, 0);
+        mock.broadcasts.send(json!({"method":"codexMobile/catalog/changed","params":{"threadId":"other","status":"active"}})).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            first.wait_for(|view| {
+                view.data.as_ref().is_some_and(|data| {
+                    data["threads"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["id"] == "other" && row["status"] == "active")
+                })
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // 旧索引内容不能覆盖刚收到的 core 状态；事务未提交时不能提前显示新标题。
+        database
+            .execute_batch("BEGIN; UPDATE threads SET title='已提交标题' WHERE id='other';")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(first.borrow().data.as_ref().unwrap()["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["title"] != "已提交标题"));
+        database.execute_batch("COMMIT;").unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            first.wait_for(|view| {
+                view.data.as_ref().is_some_and(|data| {
+                    data["threads"].as_array().unwrap().iter().any(|row| {
+                        row["id"] == "other"
+                            && row["title"] == "已提交标题"
+                            && row["status"] == "active"
+                    })
+                })
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let reads = mock.count("thread/list").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(mock.count("thread/list").await, reads);
+        assert_eq!(reads, 1);
+        mock.broadcasts
+            .send(json!({"method":"codexMobile/catalog/changed","params":{"threadId":"other"}}))
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            first.wait_for(|view| {
+                view.data.as_ref().is_some_and(|data| {
+                    data["threads"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["id"] == "other" && row["status"]["type"] == "idle")
+                })
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            mock.count("thread/list").await,
+            2,
+            "缺少状态的官方通知只补读受影响的目录行"
+        );
+        assert_eq!(mock.count("turn/start").await, 0);
+        drop(first);
+        drop(others);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let next = desktop.subscribe_catalog(CatalogWindow::default()).unwrap();
+        assert_ne!(next.borrow().epoch, epoch);
+        drop(next);
+        desktop.close().await;
+    }
     use std::sync::{Arc, Mutex};
 
     fn thread(id: &str, project_id: Value, title: &str) -> Value {

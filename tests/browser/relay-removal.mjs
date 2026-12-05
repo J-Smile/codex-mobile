@@ -6,11 +6,19 @@ import { chromium } from 'playwright-core';
 
 const root=path.resolve('dist/mobile'), output=path.resolve(process.argv[2]);
 let desktops, fail, removes;
+let accountEvents = false, accountReads = 0;
+const accountStreams = new Set();
+const accountDirectory = () => ({ id: 'synthetic-account', name: '验收账号', hasPasskey: false, accountEvents, desktops });
 const results=[], errors=[];
 const server=http.createServer((request,response)=>{
   const url=new URL(request.url,'http://localhost');
   const json=(value,status=200)=>{response.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});response.end(JSON.stringify(value));};
-  if(url.pathname==='/relay/account')return json({id:'synthetic-account',name:'验收账号',hasPasskey:false,desktops});
+  if(url.pathname==='/relay/account'){ accountReads++; return json(accountDirectory()); }
+  if(url.pathname==='/relay/account/events'){
+    response.writeHead(200, {'content-type':'text/event-stream','cache-control':'no-store'});
+    response.write('event: account\ndata: '+JSON.stringify(accountDirectory())+'\n\n');
+    accountStreams.add(response);response.on('close',()=>accountStreams.delete(response));return;
+  }
   if(url.pathname==='/relay/health')return json({ok:true});
   if(request.method==='DELETE'&&url.pathname.startsWith('/relay/account/desktops/')){
     removes++;const id=url.pathname.split('/').at(-1);
@@ -130,6 +138,29 @@ try {
   const desktopViewport = { width: 1440, height: 900 };
   await verifyOfflineDesktop(browser, desktopViewport, true);
   results.push({ id: 'RELAY-010', viewport: desktopViewport, passed: true, desktopWorkspace: true });
+  for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 900 }]) {
+    accountEvents = true; accountReads = 0;
+    desktops = [{ id: 'a'.repeat(64), name: '实时电脑', online: true }];
+    const context = await browser.newContext({ viewport });
+    const page = await context.newPage();
+    page.on('pageerror', error => errors.push(String(error)));
+    try {
+      await page.clock.install();
+      await page.goto(`http://127.0.0.1:${server.address().port}/`);
+      await page.getByText('在线', { exact: true }).waitFor();
+      assert.equal(accountStreams.size, 1);
+      desktops[0].online = false;
+      for (const stream of accountStreams) stream.write('event: account\ndata: ' + JSON.stringify(accountDirectory()) + '\n\n');
+      await page.getByText('离线', { exact: true }).waitFor();
+      await page.clock.runFor(60_000);
+      assert.equal(accountReads, 1, '健康设备订阅只在初始化读取一次账号，没有十秒轮询');
+      desktops[0].online = true;
+      for (const stream of accountStreams) stream.write('event: account\ndata: ' + JSON.stringify(accountDirectory()) + '\n\n');
+      await page.getByText('在线', { exact: true }).waitFor();
+      await page.screenshot({ path: path.join(output, 'realtime-devices-' + viewport.width + '.png') });
+      results.push({ id: 'READ-046', viewport, passed: true, accountReads, activeSubscriptions: accountStreams.size });
+    } finally { await context.close(); }
+  }
 } finally {
   fs.writeFileSync(path.join(output,'relay-removal-report.json'),JSON.stringify({results,errors},null,2));
   await browser.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));

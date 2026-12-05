@@ -6,6 +6,43 @@ import { createPhoneIdentity, RelayConnection } from '../../apps/mobile/src/feat
 import { readSse, SseReadError } from '../../apps/mobile/src/sse.ts';
 import { bindRelayDesktop, RelayError } from '../../apps/mobile/src/transport.ts';
 import { request } from '../../apps/mobile/src/api.ts';
+import { desktopEvents } from '../../apps/mobile/src/desktopEvents.ts';
+
+test('SSE 自动重连传递最后事件版本，心跳不抹掉版本，重试沿原退避', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const originalDocument = globalThis.document;
+  globalThis.document = { querySelector: () => null };
+  t.after(() => { globalThis.document = originalDocument; });
+  const calls = [], sources = [], received = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push({ url, headers: new Headers(options.headers) });
+    let controller;
+    const body = new ReadableStream({ start(value) { controller = value; } });
+    sources.push(controller);
+    return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const stream = desktopEvents(() => '/api/events?scope=thread&threadId=fixture&checkpoint=old');
+  t.after(() => stream.close());
+  stream.addEventListener('update', event => received.push(JSON.parse(event.data)));
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  await settle();
+  sources[0].enqueue(Buffer.from('id: epoch:2\nevent: update\ndata: {"checkpoint":"epoch:2"}\n\nevent: heartbeat\ndata: {}\n\n'));
+  sources[0].close();
+  await settle();
+  assert.deepEqual(received, [{ checkpoint: 'epoch:2' }]);
+  t.mock.timers.tick(799);
+  await settle();
+  assert.equal(calls.length, 1);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(calls[1].headers.get('last-event-id'), 'epoch:2');
+  sources[1].enqueue(Buffer.from('id:\nevent: ready\ndata: {}\n\n'));
+  sources[1].close();
+  await settle();
+  t.mock.timers.tick(800);
+  await settle();
+  assert.equal(calls[2].headers.has('last-event-id'), false, '空 id 按 SSE 协议清除恢复位置');
+});
 
 const origin = 'http://localhost';
 const transportError = { message: /无法通过云中转连接电脑/ };
@@ -15,12 +52,12 @@ const packetTypes = {
 };
 const networkReset = () => new TypeError('fixture network reset');
 
-function relay(t, { startup, disconnect } = {}) {
+function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, responseGate, responseCredit } = {}) {
   const desktop = new Noise('IK', false).s;
   const connection = new RelayConnection({
     id: 'a'.repeat(64), publicKey: desktop.publicKey.toString('hex'), name: '隔离电脑', phone: createPhoneIdentity(),
   }, origin);
-  const requests = [], requestHeads = [];
+  const requests = [], requestHeads = [], packets = [], batches = [], batchPackets = [], uploads = new Map();
   let attempts = 0;
   let session;
   t.after(() => connection.close());
@@ -64,6 +101,10 @@ function relay(t, { startup, disconnect } = {}) {
     }
 
     const batch = Buffer.from(options.body);
+    batches.push(batch.length);
+    let uploaded = false, credited = false;
+    const kinds = [];
+    batchPackets.push(kinds);
     for (let start = 0; start < batch.length;) {
       const end = start + 2 + batch.readUInt16BE(start);
       const encrypted = batch.subarray(start + 2, end);
@@ -83,10 +124,31 @@ function relay(t, { startup, disconnect } = {}) {
       }
       const plaintext = current.incoming.decrypt(encrypted);
       const kind = plaintext[0];
+      kinds.push(kind);
       const id = plaintext.readUInt32BE(1);
+      packets.push({ kind, id, bytes: plaintext.length - 5 });
       if (kind === packetTypes.auth) {
         if (attempt === 1 && startup === 'auth-eof') controller.close();
         else send(packetTypes.authenticated, 0, attempt === 1 && startup === 'revoked' ? 'revoked' : 'ok');
+        continue;
+      }
+      if (kind === 4) {
+        const upload = uploads.get(id);
+        if (!upload) continue;
+        uploaded = true;
+        upload.received += plaintext.length - 5;
+        if (upload.received === upload.length) {
+          send(packetTypes.response, id, JSON.stringify({ status: 201, headers: {} }));
+          send(packetTypes.responseEnd, id);
+        }
+        continue;
+      }
+      if (kind === 5) { uploads.delete(id); cancelled?.(); continue; }
+      if (kind === 10 && responseGate) {
+        credited = true;
+        const count = plaintext[5];
+        for (let index = 0; index < count; index++) send(packetTypes.responseData, id, 'next');
+        responseCredit?.(count);
         continue;
       }
       if (kind !== packetTypes.request) continue;
@@ -94,7 +156,12 @@ function relay(t, { startup, disconnect } = {}) {
       const { method, path } = head;
       requestHeads.push(head);
       requests.push({ attempt, method, path });
-      if (path.endsWith('/events')) {
+      if (path === '/api/images') {
+        uploads.set(id, { length: head.length, received: 0 });
+      } else if (path === '/api/download' && responseGate) {
+        send(packetTypes.response, id, JSON.stringify({ status: 200, headers: {} }));
+        for (let index = 0; index < 8; index++) send(packetTypes.responseData, id, 'initial');
+      } else if (path.endsWith('/events')) {
         send(packetTypes.response, id, JSON.stringify({ status: 200, headers: { 'content-type': 'text/event-stream' } }));
         send(packetTypes.responseData, id, 'event: snapshot\ndata: {"ok":true}\n\n');
       } else if (method === 'POST' && attempt === 1 && disconnect) {
@@ -108,11 +175,98 @@ function relay(t, { startup, disconnect } = {}) {
         send(packetTypes.responseEnd, id);
       }
     }
+    if (uploaded) { uploadStarted?.(); await uploadGate; }
+    if (credited) await responseGate;
     return new Response(null, { status: 204 });
   });
 
-  return { connection, requests, requestHeads, attempts: () => attempts };
+  return { connection, requests, requestHeads, packets, batches, batchPackets, attempts: () => attempts };
 }
+
+test('窗口确认已送达但HTTP回执未返回时，继续消费会立即补充下一份额度', async t => {
+  const gate = Promise.withResolvers(), granted = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  const { connection, packets, batchPackets } = relay(t, { responseGate: gate.promise, responseCredit: granted.resolve });
+  const response = await connection.request('/api/download');
+  const reader = response.body.getReader();
+  for (let index = 0; index < 4; index++) assert.equal((await reader.read()).done, false);
+  const firstGrant = await granted.promise;
+  assert.ok(firstGrant > 0 && firstGrant <= 8);
+  // 排空初始窗口及服务器已按第一次确认发回的数据，POST仍被夹具扣住。
+  for (let index = 4; index < 8 + firstGrant; index++) assert.equal((await reader.read()).done, false);
+  const next = reader.read();
+  assert.equal(packets.filter(packet => packet.kind === 10).length, 1, '单个在途POST保持');
+  const control = connection.request('/api/session');
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  assert.equal((await next).done, false);
+  assert.deepEqual(await (await control).json(), { connected: true });
+  await reader.cancel();
+  assert.ok(packets.filter(packet => packet.kind === 10).length >= 2);
+  assert.ok(batchPackets.some(kinds => kinds.includes(10) && kinds.includes(3)), '已消费窗口的确认应提前排队，与下一批控制请求一起发送');
+});
+
+test('上传等待回执时控制请求优先，取消只移除未加密片段且 nonce 连续', async t => {
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers(), cancelled = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  const { connection, packets, attempts } = relay(t, {
+    uploadGate: gate.promise, uploadStarted: entered.resolve, cancelled: cancelled.resolve,
+  });
+  await connection.request('/api/threads/fixture/events');
+  const controller = new AbortController();
+  const uploading = connection.request('/api/images', {
+    method: 'POST', body: new Blob([new Uint8Array(256 * 1024)]), signal: controller.signal,
+  });
+  const stopped = assert.rejects(uploading, { name: 'AbortError' });
+  await entered.promise;
+  const before = packets.filter(packet => packet.kind === 4).length;
+  assert.ok(before >= 1 && before <= 2, '单个上传批次不能占住全部窗口');
+  const control = connection.request('/api/session');
+  controller.abort();
+  gate.resolve();
+  assert.deepEqual(await (await control).json(), { connected: true });
+  await Promise.all([stopped, cancelled.promise]);
+  assert.equal(packets.filter(packet => packet.kind === 4).length, before);
+  assert.equal(attempts(), 1, '控制调度不能通过重建加密连接绕过 nonce 顺序');
+});
+
+test('实时订阅启停切换上传批次预算，取消订阅后恢复吞吐且 nonce 不重置', async t => {
+  const { connection, batches, attempts } = relay(t);
+  async function upload() {
+    const start = batches.length;
+    const response = await connection.request('/api/images', { method: 'POST', body: new Blob([new Uint8Array(256 * 1024)]) });
+    await response.arrayBuffer();
+    return Math.max(...batches.slice(start));
+  }
+  assert.ok(await upload() > 16 * 1024, '没有实时订阅时恢复原较大批次');
+  const stream = await connection.request('/api/threads/fixture/events');
+  assert.ok(await upload() <= 16 * 1024, '实时订阅期间上传不能占住大批次');
+  await stream.body.cancel();
+  assert.ok(await upload() > 16 * 1024, '最后订阅关闭后不残留低吞吐模式');
+  assert.equal(attempts(), 1);
+});
+
+test('实时订阅期间两片上传与窗口确认共用16KiB批次，不增加密文队列或重置连接', async t => {
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  const { connection, batches, batchPackets, attempts } = relay(t, {
+    uploadGate: gate.promise, uploadStarted: entered.resolve, responseGate: Promise.resolve(),
+  });
+  const events = await connection.request('/api/threads/fixture/events');
+  const download = await connection.request('/api/download');
+  const reader = download.body.getReader();
+  const upload = connection.request('/api/images', { method: 'POST', body: new Blob([new Uint8Array(256 * 1024)]) });
+  await entered.promise;
+  for (let index = 0; index < 4; index++) await reader.read();
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  assert.equal((await upload).status, 201);
+  await reader.cancel();
+  await events.body.cancel();
+  assert.ok(batchPackets.some(kinds => kinds.includes(10) && kinds.filter(kind => kind === 4).length === 2));
+  assert.ok(batches.every(bytes => bytes <= 16 * 1024));
+  assert.equal(attempts(), 1);
+});
 
 test('新建和追加消息经过加密云连接时保留 API 协议版本', async t => {
   const { connection, requestHeads } = relay(t);
@@ -129,8 +283,9 @@ test('新建和追加消息经过加密云连接时保留 API 协议版本', asy
   }
   await connection.request('/api/session');
   assert.equal(requestHeads.at(-1).contract, null);
-  await connection.request('/api/session', { headers: { 'x-codex-mobile-contract': '1' } });
+  await connection.request('/api/session', { headers: { 'x-codex-mobile-contract': '1', 'last-event-id': 'fixture:42:metadata' } });
   assert.equal(requestHeads.at(-1).contract, '1');
+  assert.equal(requestHeads.at(-1).lastEventId, 'fixture:42:metadata');
 });
 
 test('云端请求或握手读取中断后重新握手，不误报加密校验失败', async t => {

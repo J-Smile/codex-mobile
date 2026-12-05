@@ -216,7 +216,8 @@ impl Session {
             return json!({"native":status["native"]==true,"create":status["native"]==true,"asyncReplies":status["native"]==true,
                 "readLive":available,"send":available,"images":available,
                 "queue":available,"queueStart":available,"queueReorder":available,"queueEdit":available,
-                "interrupt":available,"interactions":available,"resume":available,"settings":available,"goals":available});
+                "interrupt":available,"interactions":available,"resume":available,"settings":available,"goals":available,
+                "catalogEvents":self.catalog_events_supported()});
         }
         let native = status["native"] == true;
         let connected = native && status["connected"] == true;
@@ -247,6 +248,7 @@ impl Session {
         };
         // 全局桌面目录没有无上下文入口，不借任意聊天或临时控制线程代替。
         json!({"readLive":connected,"send":connected,"queue":controls,"catalog":false,
+            "catalogEvents":connected && self.catalog_events_supported(),
             "native":native,"create":native,"images":controls && self.current.read().unwrap().as_ref()
                 .is_some_and(|connection| connection.initialized["codexMobileNativeImages"] == true),
             "imageReferences":false,
@@ -260,6 +262,15 @@ impl Session {
             "resume":connected && native,"resumeInterrupted":connected && native,"asyncReplies":connected && native,
             "queueStart":controls,"queueReorder":controls,"queueEdit":controls,
             "interrupt":controls,"interactions":controls,"settings":controls,"goals":controls})
+    }
+    pub(crate) fn catalog_events_supported(&self) -> bool {
+        self.current
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|connection| {
+                connection.is_alive() && connection.initialized["codexMobileCatalogEvents"] == true
+            })
     }
     pub fn model_efforts(&self) -> Option<Vec<String>> {
         self.current

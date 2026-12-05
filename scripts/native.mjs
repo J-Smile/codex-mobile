@@ -152,6 +152,9 @@ if (mode === 'dev-assets' || mode === 'build-assets') {
   run(cargo, ['test', '--locked', '-p', 'codex-mobile-bridge', '--test', 'relay', '--', '--include-ignored', '--nocapture'], {
     env: { ...env, CODEX_MOBILE_TEST_NODE: process.execPath },
   });
+  run(cargo, ['test', '--locked', '-p', 'codex-mobile-bridge', '--lib', 'realtime_large_transfers', '--', '--ignored', '--nocapture'], {
+    env: { ...env, CODEX_MOBILE_TEST_NODE: process.execPath },
+  });
 } else if (mode === 'check') {
   npm('build:web');
   prepare(false);

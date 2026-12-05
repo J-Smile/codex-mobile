@@ -13,14 +13,11 @@ import FileDiff from './FileDiff.vue';
 import ActivityIcon from './ActivityIcon.vue';
 import CollapseMotion from '../../components/CollapseMotion.vue';
 import { useConversationDisclosure, useConversationItemDetail } from './useConversationHistory';
-import { useStreamText } from './useStreamText';
 import { ArrowDown, CopyDocument, Warning } from '@element-plus/icons-vue';
 
 const props = withDefaults(defineProps<{ item: ThreadItem; changePath?: string; threadId: string; theme: 'dark' | 'light'; streaming?: boolean; live?: boolean; arrive?: boolean; initiallyExpanded?: boolean; active?: boolean }>(), { live: true });
 const emit = defineEmits<{ rendered: [] }>();
-const displayText = useStreamText(() => props.item.type === 'agentMessage' ? assistantMessageText(props.item.text || '') : props.item.text || '',
-  () => props.item.type === 'agentMessage' && !!props.streaming && props.live,
-  () => emit('rendered'), props.item.type === 'agentMessage' && !!props.arrive);
+const displayText = computed(() => assistantMessageText(item.value.text || ''));
 const copied = ref(false);
 const copyError = ref('');
 const expandedByUser = useConversationDisclosure(() => JSON.stringify([props.threadId, props.initiallyExpanded ? 'file-summary' : 'item', props.item.id, props.changePath]));
@@ -40,7 +37,12 @@ const detail = savedDetail.detail;
 const detailError = ref('');
 const loading = ref(false);
 const retry = ref(0);
-const item = computed(() => detail.value ? { ...props.item, ...detail.value } : props.item);
+const deferred = computed(() => !!props.item.deferredText || !!props.item.deferredBody);
+const item = computed(() => {
+  if (!props.item.detailsAvailable || !detail.value || (deferred.value && savedDetail.version.value !== props.item.detailVersion)) return props.item;
+  if (props.item.deferredText) return { ...props.item, text: detail.value.text + props.item.deferredText.tail };
+  return { ...props.item, ...detail.value };
+});
 const creationRequest = computed(() => chatCreationRequestText(item.value));
 const change = computed(() => props.item.changes?.find((entry: { path: string }) => entry.path === props.changePath));
 const changes = computed(() => (item.value.changes || [])
@@ -55,7 +57,7 @@ let disposed = false;
 // 流式更新合并到同一个读取流程，执行结束时立即补取最终输出。
 function scheduleDetails() {
   clearTimeout(detailTimer);
-  if (disposed || !open.value || !props.item.detailsAvailable || loading.value || savedDetail.version.value === props.item.detailVersion) return;
+  if (disposed || (!open.value && !deferred.value) || !props.item.detailsAvailable || loading.value || savedDetail.version.value === props.item.detailVersion) return;
   const delay = itemRunning(props.item) ? Math.max(0, 250 - (Date.now() - lastRequestAt)) : 0;
   detailTimer = setTimeout(loadDetails, delay);
 }
@@ -69,11 +71,11 @@ async function loadDetails() {
   detailError.value = '';
   try {
     const result = await requestItem(threadId, itemId, version);
-    if (!disposed && threadId === props.threadId && itemId === props.item.id) {
+    if (!disposed && threadId === props.threadId && itemId === props.item.id && version === props.item.detailVersion) {
       savedDetail.save(result, version);
     }
   } catch (failure) {
-    if (!disposed && threadId === props.threadId && itemId === props.item.id) detailError.value = (failure as Error).message;
+    if (!disposed && threadId === props.threadId && itemId === props.item.id && version === props.item.detailVersion) detailError.value = (failure as Error).message;
   } finally {
     loading.value = false;
     if (!detailError.value) scheduleDetails();
@@ -118,8 +120,8 @@ function markdown(text: string) {
 
 const userText = computed(() => (item.value.content || [])
   .filter((part: any) => part.type === 'text' || part.type === 'inputText')
-  .map((part: any) => userMessageContent(questionReplyText(part.text || ''),
-    (item.value.content || []).some((entry: any) => ['localImage', 'image'].includes(entry.type))).text).join('\n'));
+  .map((part: any) => questionReplyText(userMessageContent(part.text || '',
+    (item.value.content || []).some((entry: any) => ['localImage', 'image'].includes(entry.type))).text)).join('\n'));
 const userImages = computed(() => (item.value.content || []).flatMap((part: any) => {
   if (part.type === 'localImage' && part.path) return [assetUrl(part.path)];
   if (part.type === 'image' && /^(data:image\/|https?:\/\/)/.test(part.url || part.imageUrl || '')) return [part.url || part.imageUrl];
@@ -187,6 +189,7 @@ async function copy(value: string) {
       <div v-if="userImages.length" class="user-attachments">
         <img v-for="(image, index) in userImages" :key="index" :src="mediaUrl(image)" class="result-image" alt="消息图片" loading="lazy" role="button" tabindex="0" aria-label="查看消息图片" aria-haspopup="dialog" />
       </div>
+      <button v-if="detailError && deferred" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
       <Transition name="pending-label" mode="out-in">
         <span v-if="item.pending" :key="item.pendingLabel || '正在发送…'" class="message-pending">{{ item.pendingLabel || '正在发送…' }}</span>
       </Transition>
@@ -199,7 +202,8 @@ async function copy(value: string) {
     </div>
   </article>
   <article v-else-if="item.type === 'agentMessage'" :class="['agent-row', { 'agent-progress': item.phase === 'commentary' }]">
-    <MdPreview :id="'md-' + item.id" :model-value="markdown(displayText)" :theme="theme" assistant preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
+    <MdPreview :id="'md-' + item.id" :model-value="markdown(displayText)" :theme="theme" assistant :streaming="streaming" :live="live" :arrive="arrive" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
+    <button v-if="detailError && deferred" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
   </article>
   <article v-else-if="item.type === 'imageView'" class="agent-row">
     <img :src="mediaUrl(assetUrl(item.path))" class="result-image" alt="Codex 输出图片" loading="lazy" role="button" tabindex="0" aria-label="查看 Codex 输出图片" aria-haspopup="dialog" />

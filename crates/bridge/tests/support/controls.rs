@@ -385,6 +385,78 @@ async fn snapshot_matching(
 }
 
 #[tokio::test]
+async fn burst_events_resync_without_readonly_state_or_replaying_tasks() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let desktop = desktop(&f).await;
+    let id = create(&desktop, &f, &mock).await;
+    let mut updates = desktop.subscribe(&id);
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        updates.wait_for(|view| view.owner.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let connection = desktop.session.connect().await.unwrap();
+    let owner = updates.borrow().owner.clone();
+    for round in 0..5 {
+        let mut latest = support::official_thread(&id, round < 4);
+        let text = format!("已补齐第{round}批正文🙂");
+        let status = if round < 4 { "inProgress" } else { "completed" };
+        latest["thread"]["turns"] = json!([{"id":"burst-turn","status":status,"items":[
+            {"id":"burst-reply","type":"agentMessage","text":text}
+        ]}]);
+        mock.set_thread(&id, latest).await;
+        // 模拟已实际观察到的突发事件超过接收缓冲，不依赖机器快慢制造落后。
+        for sequence in 0..if round < 4 { 512 } else { 1 } {
+            connection.events.send(codex_mobile_bridge::app_server::AppServerEvent::Notification {
+                connection_id: connection.id.clone(), sequence,
+                message: if round == 4 { json!({"method":"codexMobile/resync","params":{}}) }
+                else { json!({"method":"item/agentMessage/delta","params":{
+                    "threadId":id,"turnId":"burst-turn","itemId":"burst-reply","delta":"片段"
+                }}) },
+            }).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                updates.changed().await.unwrap();
+                let view = updates.borrow_and_update().clone();
+                assert!(
+                    view.error.is_none(),
+                    "事件补齐不应制造断线：{:?}",
+                    view.error
+                );
+                assert_eq!(view.owner, owner);
+                let snapshot = view.snapshot.unwrap();
+                assert_eq!(snapshot["connection"], "live");
+                if snapshot["turns"].as_array().unwrap().iter().any(|turn| {
+                    turn["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|item| item["text"] == text)
+                }) {
+                    assert_eq!(
+                        snapshot["turns"].as_array().unwrap().last().unwrap()["status"],
+                        status
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(mock.count("thread/resume").await, 6);
+    assert_eq!(mock.count("turn/start").await, 0);
+    assert_eq!(mock.count("turn/steer").await, 0);
+    assert_eq!(mock.count("thread/unsubscribe").await, 0);
+    desktop.close().await;
+    desktop.session.close().await;
+}
+
+#[tokio::test]
 async fn independent_disconnects_reset_follow_recovery_budget() {
     let f = Fixture::new();
     let mock = MockDesktop::start_control_fixture(&f).await;

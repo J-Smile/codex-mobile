@@ -16,6 +16,87 @@ const PROLOGUE: &[u8] = b"codex-mobile-relay/v1";
 const SESSION_HEADER: &str = "x-codex-relay-session";
 
 #[tokio::test]
+async fn account_events_push_device_lifecycle_and_close_on_logout() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let directory = tempfile::tempdir().unwrap();
+        let accounts = Accounts::open(&directory.path().join("accounts.db")).unwrap();
+        let owner = accounts.create("目录推送验收").unwrap();
+        let other = accounts.create("隔离账号").unwrap();
+        let (origin, server) = relay_server(accounts).await;
+        let client = Client::new();
+        let cookie = login(&client, &origin, &owner.login_key).await;
+        let other_cookie = login(&client, &origin, &other.login_key).await;
+        let endpoint = format!("{origin}/relay/account/events");
+        assert_eq!(client.get(&endpoint).send().await.unwrap().status(), 401);
+        let mut events = EventStream::new(
+            client
+                .get(&endpoint)
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap(),
+        );
+        let initial = events.next().await.unwrap();
+        assert_eq!(initial.0, "account");
+        assert_eq!(
+            serde_json::from_str::<Value>(&initial.2).unwrap()["desktops"],
+            json!([])
+        );
+        let mut isolated = EventStream::new(
+            client
+                .get(&endpoint)
+                .header("cookie", &other_cookie)
+                .send()
+                .await
+                .unwrap(),
+        );
+        isolated.next().await.unwrap();
+        let id = "e".repeat(64);
+        let desktop = register(&client, &origin, &id, &owner.desktop_key, "实时电脑").await;
+        let online: Value = serde_json::from_str(&events.next().await.unwrap().2).unwrap();
+        assert_eq!(online["accountEvents"], true);
+        assert_eq!(online["desktops"][0]["id"], id);
+        assert_eq!(online["desktops"][0]["online"], true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), isolated.next())
+                .await
+                .is_err()
+        );
+        drop(desktop);
+        let offline: Value = serde_json::from_str(&events.next().await.unwrap().2).unwrap();
+        assert_eq!(offline["desktops"][0]["online"], false);
+        assert_eq!(
+            client
+                .delete(format!("{origin}/relay/account/desktops/{id}"))
+                .header("origin", &origin)
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        let removed: Value = serde_json::from_str(&events.next().await.unwrap().2).unwrap();
+        assert_eq!(removed["desktops"], json!([]));
+        assert_eq!(
+            client
+                .delete(format!("{origin}/relay/account"))
+                .header("origin", &origin)
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert!(events.next().await.is_none());
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn account_removal_revokes_online_and_offline_devices_until_a_new_scan() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let directory = tempfile::tempdir().unwrap();
@@ -897,6 +978,190 @@ async fn encrypted_relay_rejects_tampering_replay_and_revoked_phones() {
         assert_eq!(reconnected.request("/api/session").await.0, 200);
         a.stop().await.unwrap();
         b.stop().await.unwrap();
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn relay_forwards_complete_frames_before_upload_finishes_and_keeps_partial_frames_private() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (origin, server, owner) = relay().await;
+        let client = Client::new();
+        let cookie = login(&client, &origin, &owner.login_key).await;
+        let id = "f".repeat(64);
+        let mut desktop = register(&client, &origin, &id, &owner.desktop_key, "逐帧转发验收").await;
+        let mut mobile = EventStream::new(
+            client
+                .post(format!("{origin}/relay/mobile/{id}/session"))
+                .header("origin", &origin)
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap(),
+        );
+        let (_, _, session) = mobile.next().await.unwrap();
+        assert_eq!(desktop.next().await.unwrap().0, "open");
+        let (send, receive) =
+            tokio::sync::mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(4);
+        let endpoint = format!("{origin}/relay/desktop/{id}/send");
+        let posting = tokio::spawn(
+            client
+                .post(&endpoint)
+                .bearer_auth(&owner.desktop_key)
+                .header(SESSION_HEADER, &session)
+                .body(reqwest::Body::wrap_stream(
+                    tokio_stream::wrappers::ReceiverStream::new(receive),
+                ))
+                .send(),
+        );
+        // 两字节长度可跨HTTP块；完整首帧到达后，第二帧和POST结束仍由测试扣住。
+        send.send(Ok(Bytes::from_static(&[0]))).await.unwrap();
+        send.send(Ok(Bytes::from_static(&[3, 11, 12, 13, 0, 4, 21])))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), mobile.frame())
+            .await
+            .expect("首帧不能等待同一POST后续文件内容")
+            .unwrap();
+        assert_eq!(first.as_ref(), &[11, 12, 13]);
+        assert!(!posting.is_finished());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), mobile.frame())
+                .await
+                .is_err(),
+            "半帧不能送给Noise解密"
+        );
+        send.send(Ok(Bytes::from_static(&[22, 23, 24])))
+            .await
+            .unwrap();
+        assert_eq!(mobile.frame().await.unwrap().as_ref(), &[21, 22, 23, 24]);
+        drop(send);
+        assert_eq!(posting.await.unwrap().unwrap().status(), 204);
+        let truncated = client
+            .post(&endpoint)
+            .bearer_auth(&owner.desktop_key)
+            .header(SESSION_HEADER, &session)
+            .body(vec![0, 4, 31])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(truncated.status(), 400);
+        let oversized = client
+            .post(&endpoint)
+            .bearer_auth(&owner.desktop_key)
+            .header(SESSION_HEADER, &session)
+            .body(vec![0; 8 * 65_537 + 1])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), 413);
+        let frame = Bytes::from([vec![255, 255], vec![7; 65_535]].concat());
+        let chunks = std::iter::repeat_n(frame, 8).chain([Bytes::from_static(&[0])]);
+        let overflow = tokio::spawn(
+            client
+                .post(&endpoint)
+                .bearer_auth(&owner.desktop_key)
+                .header(SESSION_HEADER, &session)
+                .body(reqwest::Body::wrap_stream(futures_util::stream::iter(
+                    chunks.map(Ok::<_, std::io::Error>),
+                )))
+                .send(),
+        );
+        for _ in 0..8 {
+            assert_eq!(mobile.frame().await.unwrap().len(), 65_535);
+        }
+        assert_eq!(
+            overflow.await.unwrap().unwrap().status(),
+            413,
+            "无长度头时也按已接收字节限制整批大小"
+        );
+        let (unfinished, receiver) =
+            tokio::sync::mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(1);
+        let pending = tokio::spawn(
+            client
+                .post(&endpoint)
+                .bearer_auth(&owner.desktop_key)
+                .header(SESSION_HEADER, &session)
+                .body(reqwest::Body::wrap_stream(
+                    tokio_stream::wrappers::ReceiverStream::new(receiver),
+                ))
+                .send(),
+        );
+        unfinished
+            .send(Ok(Bytes::from_static(&[0, 1, 41, 0, 1, 42])))
+            .await
+            .unwrap();
+        assert_eq!(mobile.frame().await.unwrap().as_ref(), &[41]);
+        assert_eq!(
+            client
+                .post(format!("{origin}/relay/desktop/{id}/close"))
+                .bearer_auth(&owner.desktop_key)
+                .header(SESSION_HEADER, &session)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), pending)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .status(),
+            404,
+            "显式关闭后未完成的POST不能继续等待请求尾部"
+        );
+        assert_eq!(
+            mobile.frame().await.unwrap().as_ref(),
+            &[42],
+            "关闭仍排空已经提交的完整帧"
+        );
+        assert!(mobile.next().await.is_none());
+        drop(unfinished);
+
+        let mut mobile = EventStream::new(
+            client
+                .post(format!("{origin}/relay/mobile/{id}/session"))
+                .header("origin", &origin)
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap(),
+        );
+        let (_, _, session) = mobile.next().await.unwrap();
+        assert_eq!(desktop.next().await.unwrap().0, "open");
+        let (unfinished, receiver) =
+            tokio::sync::mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(1);
+        let pending = tokio::spawn(
+            client
+                .post(&endpoint)
+                .bearer_auth(&owner.desktop_key)
+                .header(SESSION_HEADER, &session)
+                .body(reqwest::Body::wrap_stream(
+                    tokio_stream::wrappers::ReceiverStream::new(receiver),
+                ))
+                .send(),
+        );
+        unfinished
+            .send(Ok(Bytes::from_static(&[0, 1, 43])))
+            .await
+            .unwrap();
+        assert_eq!(mobile.frame().await.unwrap().as_ref(), &[43]);
+        drop(mobile);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), pending)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(desktop.next().await.unwrap().0, "close");
         server.abort();
     })
     .await

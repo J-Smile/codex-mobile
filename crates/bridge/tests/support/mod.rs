@@ -141,6 +141,7 @@ pub struct MockDesktop {
     pub reject_thread_list: AtomicBool,
     pub reject_init: AtomicBool,
     pub native_images: AtomicBool,
+    pub catalog_events: AtomicBool,
     pub user_agent: Mutex<String>,
     pub missing_desktop_tools: AtomicBool,
     pub wrong_home: AtomicBool,
@@ -205,6 +206,7 @@ impl MockDesktop {
             reject_thread_list: AtomicBool::new(false),
             reject_init: AtomicBool::new(false),
             native_images: AtomicBool::new(false),
+            catalog_events: AtomicBool::new(false),
             user_agent: Mutex::new("Codex Desktop/0.171.0-alpha.13 (fixture)".into()),
             missing_desktop_tools: AtomicBool::new(false),
             wrong_home: AtomicBool::new(false),
@@ -363,7 +365,7 @@ impl MockDesktop {
                 true
             );
             return Ok(Some(
-                json!({"userAgent":*self.user_agent.lock().await,"codexHome":if self.wrong_home.load(Ordering::Acquire){&self.other_home}else{&self.codex_home},"codexMobileNativeImages":self.native_images.load(Ordering::Acquire)}),
+                json!({"userAgent":*self.user_agent.lock().await,"codexHome":if self.wrong_home.load(Ordering::Acquire){&self.other_home}else{&self.codex_home},"codexMobileNativeImages":self.native_images.load(Ordering::Acquire),"codexMobileCatalogEvents":self.catalog_events.load(Ordering::Acquire)}),
             ));
         }
         let id = params["threadId"].as_str().unwrap_or("chat");
