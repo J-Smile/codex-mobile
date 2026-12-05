@@ -373,7 +373,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
 .usage-scope { min-width: 0; }
 .usage-updated { flex: none; font-variant-numeric: tabular-nums; }
 .usage-tabs { display: flex; gap: 26px; margin-bottom: 22px; border-bottom: 1px solid var(--border); }
-.usage-tabs button { min-height: 44px; padding: 10px 1px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--muted); font-size: 14px; }
+.usage-tabs button { min-width: 44px; min-height: 44px; padding: 10px 1px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--muted); font-size: 14px; }
 .usage-tabs button[aria-current] { border-bottom-color: var(--text); color: var(--text); font-weight: 600; }
 .usage-pane .text-button { display: inline-flex; align-items: center; gap: 6px; min-width: 44px; min-height: 44px; border: 0; background: transparent; color: var(--muted); font-size: 14px; }
 .text-button svg { width: 14px; height: 14px; }
