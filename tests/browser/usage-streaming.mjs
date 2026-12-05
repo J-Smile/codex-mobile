@@ -385,6 +385,11 @@ try {
     const pane = page.locator('.usage-pane');
     await pane.locator('.usage-total-focus dd').getByText('1.23M', { exact: true }).waitFor();
     await pane.getByLabel('模型用量').getByText('示例模型').waitFor();
+    // 导航结束后再记录画面，避免把上一页的滑动过程当作用量截图。
+    await page.waitForFunction(() => {
+      const box = document.querySelector('.usage-pane')?.getBoundingClientRect();
+      return box && box.left >= -1 && box.right <= innerWidth + 1;
+    });
     await page.screenshot({ path: path.join(output, `${surface}-usage-${width}.png`) });
     assert.equal(await pane.evaluate(el => el.scrollWidth > el.clientWidth + 1), false, '用量不能撑出容器');
     assert.ok(await pane.locator('.usage-scroll').evaluate(el => el.getBoundingClientRect().bottom <= innerHeight + 1), '滚动容器不能超出窗口底部');

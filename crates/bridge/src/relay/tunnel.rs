@@ -71,6 +71,8 @@ impl Frames {
     }
 }
 
+// 参数对应现有加密会话边界，peer 仅增加本次设备授权，不另建状态包装。
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve(
     app: Arc<Bridge>,
     access: &RemoteAccess,
