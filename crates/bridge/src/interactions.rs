@@ -39,7 +39,16 @@ fn fields(schema: &Value) -> Option<Vec<Value>> {
             }
             let mut f = select(
                 p,
-                &["minLength", "maxLength", "minimum", "maximum", "format"],
+                &[
+                    "minLength",
+                    "maxLength",
+                    "minimum",
+                    "maximum",
+                    "format",
+                    "pattern",
+                    "minItems",
+                    "maxItems",
+                ],
             );
             f["name"] = json!(name);
             f["type"] = json!(kind);
@@ -513,22 +522,27 @@ fn form_response(params: &Value, input: &Value) -> Result<Value> {
             let len = s.encode_utf16().count() as u64;
             if p["minLength"].as_u64().is_some_and(|min| len < min)
                 || p["maxLength"].as_u64().is_some_and(|max| len > max)
-                || p["pattern"].as_str().is_some_and(|pattern| {
-                    regex::Regex::new(pattern).map_or(true, |re| !re.is_match(s))
-                })
             {
-                return Err(BridgeError::invalid(format!("请检查“{label}”的格式。")));
+                return Err(BridgeError::invalid(format!("请检查“{label}”的文字长度。")));
+            }
+            if let Some(pattern) = p["pattern"].as_str() {
+                if regex::Regex::new(pattern).map_or(true, |re| !re.is_match(s)) {
+                    return Err(BridgeError::invalid(format!(
+                        "“{label}”的格式不符，请按规则填写：{pattern}"
+                    )));
+                }
             }
         }
         if let Some(a) = value.as_array() {
-            if p["minItems"]
-                .as_u64()
-                .is_some_and(|min| a.len() < (min as usize))
-                || p["maxItems"]
-                    .as_u64()
-                    .is_some_and(|max| a.len() > (max as usize))
-            {
-                return Err(BridgeError::invalid(format!("请检查“{label}”的选项数量。")));
+            if let Some(min) = p["minItems"].as_u64().filter(|min| a.len() < *min as usize) {
+                return Err(BridgeError::invalid(format!(
+                    "“{label}”至少选择 {min} 项。"
+                )));
+            }
+            if let Some(max) = p["maxItems"].as_u64().filter(|max| a.len() > *max as usize) {
+                return Err(BridgeError::invalid(format!(
+                    "“{label}”最多选择 {max} 项。"
+                )));
             }
         }
     }

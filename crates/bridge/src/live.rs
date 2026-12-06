@@ -271,6 +271,18 @@ impl LiveState {
                 self.settings = p["threadSettings"].clone();
                 self.sync_thread_settings();
             }
+            "turn/plan/updated" | "model/rerouted" => {
+                let Some(turn) = p["turnId"].as_str().filter(|id| !id.is_empty()) else {
+                    return false;
+                };
+                if method == "turn/plan/updated" {
+                    self.turn(turn)["plan"] =
+                        json!({"explanation":p["explanation"],"steps":p["plan"]});
+                } else {
+                    self.turn(turn)["modelReroute"] =
+                        state::select(p, &["fromModel", "toModel", "reason"]);
+                }
+            }
             "turn/started" | "turn/completed" => {
                 let id = p["turn"]["id"].as_str().unwrap_or("");
                 if id.is_empty() {
@@ -574,6 +586,12 @@ fn merge_turn(
     observed: &HashSet<(String, String)>,
     persisted: bool,
 ) -> Value {
+    // 官方轮次快照不含这两类通知，保留当前聊天已收到的轮次信息。
+    for key in ["plan", "modelReroute"] {
+        if let Some(value) = previous.get(key) {
+            incoming[key] = value.clone();
+        }
+    }
     if persisted
         && incoming["status"] != "inProgress"
         && incoming["itemsView"] != "notLoaded"

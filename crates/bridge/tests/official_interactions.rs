@@ -1,10 +1,63 @@
-use codex_mobile_bridge::interactions::app_server_reply;
+use codex_mobile_bridge::interactions::{app_server_reply, normalize};
 use serde_json::{json, Value};
 
 fn request(method: &str, params: Value) -> Value {
     let mut params = params;
     params["threadId"] = json!("chat");
     json!({"id":731,"method":method,"params":params})
+}
+
+#[test]
+fn form_rules_are_visible_and_rejections_identify_the_required_format_or_count() {
+    let form = request(
+        "mcpServer/elicitation/request",
+        json!({
+            "serverName":"fixture","mode":"form","message":"填写发布目标",
+            "requestedSchema":{"type":"object","required":["targets","label"],"properties":{
+                "targets":{"type":"array","title":"目标","minItems":2,"maxItems":3,
+                    "items":{"type":"string","enum":["a","b","c","d"]}},
+                "label":{"type":"string","title":"标识","pattern":"^[a-z]+$"}
+            }}
+        }),
+    );
+    let normalized = normalize(&form).unwrap();
+    let fields = normalized["fields"].as_array().unwrap();
+    let targets = fields
+        .iter()
+        .find(|field| field["name"] == "targets")
+        .unwrap();
+    assert_eq!(targets["minItems"], 2);
+    assert_eq!(targets["maxItems"], 3);
+    assert_eq!(
+        fields
+            .iter()
+            .find(|field| field["name"] == "label")
+            .unwrap()["pattern"],
+        "^[a-z]+$"
+    );
+    for (targets, label, error) in [
+        (json!(["a"]), "valid", "至少选择 2 项"),
+        (json!(["a", "b", "c", "d"]), "valid", "最多选择 3 项"),
+        (json!(["a", "b"]), "Invalid", "^[a-z]+$"),
+    ] {
+        let input = json!({"action":"accept","content":{"targets":targets,"label":label}});
+        assert!(app_server_reply(&form, &input)
+            .unwrap_err()
+            .to_string()
+            .contains(error));
+    }
+    for targets in [json!(["a", "b"]), json!(["a", "b", "c"])] {
+        let content = json!({"targets":targets,"label":"valid"});
+        assert_eq!(
+            app_server_reply(&form, &json!({"action":"accept","content":content})).unwrap()
+                ["content"],
+            content
+        );
+    }
+    assert_eq!(
+        app_server_reply(&form, &json!({"action":"decline"})).unwrap()["action"],
+        "decline"
+    );
 }
 
 #[test]

@@ -41,6 +41,102 @@ fn answer(state: &LiveState) -> Value {
 }
 
 #[test]
+fn plan_updates_keep_items_and_survive_completion_and_same_thread_reconnect() {
+    let mut state = LiveState::default();
+    let items = vec![user_message()];
+    state
+        .hydrate(&response(items.clone(), "inProgress"), "connection", 0)
+        .unwrap();
+    let plan = |status| {
+        event(
+            "turn/plan/updated",
+            json!({
+                "turnId":"turn","explanation":"先检查，再修复。","items":[],
+                "plan":[{"step":"检查","status":status},{"step":"修复","status":"pending"}]
+            }),
+        )
+    };
+    assert!(state.apply(&plan("inProgress"), 1));
+    assert_eq!(state.snapshot()["turns"][0]["items"], json!(items));
+    assert!(state.apply(&plan("completed"), 2));
+    assert!(!state.apply(&plan("inProgress"), 1));
+    assert_eq!(
+        state.snapshot()["turns"][0]["plan"]["steps"][0]["status"],
+        "completed"
+    );
+    let mut unrelated = plan("inProgress");
+    unrelated["params"]["threadId"] = json!("another-chat");
+    assert!(!state.apply(&unrelated, 3));
+    assert!(state.apply(
+        &event(
+            "turn/completed",
+            json!({
+                "turn":{"id":"turn","status":"completed","items":items}
+            })
+        ),
+        4
+    ));
+    state
+        .hydrate(&response(items.clone(), "completed"), "reconnected", 0)
+        .unwrap();
+    assert_eq!(
+        state.snapshot()["turns"][0]["plan"]["explanation"],
+        "先检查，再修复。"
+    );
+    assert_eq!(
+        state.snapshot()["turns"][0]["plan"]["steps"][0]["status"],
+        "completed"
+    );
+    assert_eq!(state.snapshot()["turns"][0]["items"], json!(items));
+    assert!(state.apply(
+        &event("turn/plan/updated", json!({"turnId":"turn","plan":[]})),
+        1
+    ));
+    assert_eq!(state.snapshot()["turns"][0]["plan"]["steps"], json!([]));
+}
+
+#[test]
+fn model_reroute_belongs_to_one_turn_and_never_changes_requested_settings() {
+    let mut state = LiveState::default();
+    let original = response(vec![user_message()], "inProgress");
+    state.hydrate(&original, "connection", 0).unwrap();
+    let reroute = json!({"fromModel":"gpt-6.1-sol","toModel":"alternate-model","reason":"highRiskCyberActivity"});
+    let mut params = reroute.clone();
+    params["turnId"] = json!("turn");
+    assert!(state.apply(&event("model/rerouted", params), 1));
+    assert!(state.apply(
+        &event(
+            "turn/completed",
+            json!({"turn":{"id":"turn","status":"completed","items":[]}})
+        ),
+        2
+    ));
+    state
+        .hydrate(
+            &response(vec![user_message()], "completed"),
+            "reconnected",
+            0,
+        )
+        .unwrap();
+    assert_eq!(state.snapshot()["turns"][0]["modelReroute"], reroute);
+    assert_eq!(state.snapshot()["thread"]["model"], original["model"]);
+    assert_eq!(state.settings["model"], original["model"]);
+    assert!(state.apply(
+        &event(
+            "turn/started",
+            json!({"turn":{"id":"next","status":"inProgress","items":[]}})
+        ),
+        1
+    ));
+    assert!(state.snapshot()["turns"][1]["modelReroute"].is_null());
+    let mut another = original;
+    another["thread"]["id"] = json!("another-chat");
+    state.hydrate(&another, "another-connection", 0).unwrap();
+    assert!(state.snapshot()["turns"][0]["modelReroute"].is_null());
+    assert!(state.snapshot()["turns"][0]["plan"].is_null());
+}
+
+#[test]
 fn reconnect_keeps_seen_partial_until_full_completion_replaces_the_gap() {
     let mut state = LiveState::default();
     state

@@ -192,7 +192,6 @@ const interactions = ref<PendingInteraction[]>([]);
 const interactionReplies = ref(new InteractionReplyState());
 const interactionsReady = ref(false);
 const interactionState = ref({ expanded: false, pending: false });
-const pendingPanel = ref<{ minimize: () => void }>();
 const notice = ref('');
 watch(notice, (value, _, cleanup) => {
   if (!value) return;
@@ -1030,6 +1029,8 @@ function mergeTurns(earlier: Turn[], later: Turn[]) {
       const overlap = current.items.findIndex(item => incoming.has(item.id));
       values.set(turn.id, { ...current, ...turn, itemsPartial: !!current.itemsPartial,
         items: [...(overlap < 0 ? current.items : current.items.slice(0, overlap)), ...turn.items] });
+    } else if ((current?.plan && turn.plan === undefined) || (current?.modelReroute && turn.modelReroute === undefined)) {
+      values.set(turn.id, { ...turn, plan: turn.plan ?? current?.plan, modelReroute: turn.modelReroute ?? current?.modelReroute });
     } else values.set(turn.id, turn);
   }
   return order.map(id => values.get(id)!);
@@ -1849,8 +1850,8 @@ onUnmounted(() => {
         </div>
         <p v-if="currentCreation" class="muted small" role="status">聊天已创建，草稿已保留。 <button type="button" class="text-button" @click="restoreCreation(currentCreation)">查看原聊天</button></p>
         <p v-if="modelSelection.model || modelSelection.thinking" class="muted small" role="status">已选择下次发送的模型选项；发送后由桌面确认。</p>
-        <MessageQueue v-if="selectedId && capabilities.queue" :key="selectedId" :thread-id="selectedId" :desktop="desktopWorkspace" :queue="queueState" :loading="queueLoading" :busy="queueBusy" :error="queueError" :actions="messageQueue" :capabilities="capabilities" :active="active" :compact="interactionState.expanded" :disabled="!capabilities.queue || sending || streamStatus !== 'connected'" @reload="messageQueue.reload" @expand="pendingPanel?.minimize()" />
-        <PendingInteractions v-if="selectedId" ref="pendingPanel" :state="interactionReplies" :ready="interactionsReady" :keyboard-open="keyboardOpen" :thread-id="selectedId" :interactions="interactions" :desktop-supported="!!capabilities.desktopNavigation" :disabled="!(capabilities.interactions || capabilities.asyncReplies) || streamStatus !== 'connected'" :unavailable-reason="!(capabilities.interactions || capabilities.asyncReplies) ? '当前连接不支持回复此请求，请在电脑上的 Codex 处理。' : '连接恢复后可回复，已填写的答案会保留。'" @state="interactionState = $event" @expand="composer?.blur()" @desktop="openDesktop" />
+        <MessageQueue v-if="selectedId && capabilities.queue" :key="selectedId" :thread-id="selectedId" :desktop="desktopWorkspace" :queue="queueState" :loading="queueLoading" :busy="queueBusy" :error="queueError" :actions="messageQueue" :capabilities="capabilities" :active="active" :disabled="!capabilities.queue || sending || streamStatus !== 'connected'" @reload="messageQueue.reload" />
+        <PendingInteractions v-if="selectedId" :state="interactionReplies" :ready="interactionsReady" :keyboard-open="keyboardOpen" :thread-id="selectedId" :interactions="interactions" :desktop-supported="!!capabilities.desktopNavigation" :disabled="!(capabilities.interactions || capabilities.asyncReplies) || streamStatus !== 'connected'" :unavailable-reason="!(capabilities.interactions || capabilities.asyncReplies) ? '当前连接不支持回复此请求，请在电脑上的 Codex 处理。' : '连接恢复后可回复，已填写的答案会保留。'" @state="interactionState = $event" @expand="composer?.blur()" @desktop="openDesktop" />
         <Transition name="composer-notice">
           <div v-if="(visibleNotice || subagentInputRejected) && !interactionState.expanded" class="composer-notice" role="status">
             <template v-if="subagentInputRejected">

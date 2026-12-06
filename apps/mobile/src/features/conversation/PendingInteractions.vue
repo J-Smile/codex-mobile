@@ -3,7 +3,7 @@ import { computed, nextTick, reactive, ref, useId, watch } from 'vue';
 import { ArrowDown, ArrowLeft, ArrowRight, ChatDotRound, Check, Close, EditPen, Loading } from '@element-plus/icons-vue';
 import { request, threadUrl } from '../../api';
 import CollapseMotion from '../../components/CollapseMotion.vue';
-import { InteractionReplyState, questionAnswers, replyQuestions, type InteractionDraft, type PendingInteraction } from './interactions';
+import { InteractionReplyState, questionAnswers, replyQuestions, type InteractionDraft, type InteractionField, type PendingInteraction } from './interactions';
 
 const props = defineProps<{ threadId: string; interactions: PendingInteraction[]; state?: InteractionReplyState; ready?: boolean; disabled?: boolean; unavailableReason?: string; desktopSupported?: boolean; compact?: boolean; keyboardOpen?: boolean }>();
 const emit = defineEmits<{ desktop: []; expand: []; state: [value: { expanded: boolean; pending: boolean }] }>();
@@ -41,7 +41,19 @@ watch([active, minimized, () => props.disabled, () => draft.value?.deliveryStatu
   if (!active.value || minimized.value) replying.value = false;
   emit('state', { pending: !!active.value, expanded: !!active.value?.replySupported && !props.disabled && !minimized.value && !draft.value?.deliveryStatus && !draft.value?.busy });
 }, { immediate: true });
-defineExpose({ minimize });
+
+function fieldRule(field: InteractionField) {
+  const rules: string[] = [];
+  if (field.type === 'array') {
+    if (field.minItems !== undefined && field.minItems === field.maxItems) rules.push(`请选择 ${field.minItems} 项`);
+    else {
+      if (field.minItems !== undefined) rules.push(`至少选择 ${field.minItems} 项`);
+      if (field.maxItems !== undefined) rules.push(`最多选择 ${field.maxItems} 项`);
+    }
+  }
+  if (field.type === 'string' && field.pattern) rules.push(`格式规则：${field.pattern}`);
+  return rules.join('；');
+}
 
 function afterClose() {
   if (!active.value) { entry.value = undefined; draft.value = undefined; }
@@ -220,20 +232,21 @@ function advance() {
           <p v-if="entry.message" class="interaction-message">{{ entry.message }}</p>
           <pre v-if="entry.detail" class="interaction-detail">{{ entry.detail }}</pre>
           <template v-if="entry.kind === 'form'">
-            <fieldset v-for="field in entry.fields" :key="field.name" :disabled="inactive">
+            <fieldset v-for="(field, fieldIndex) in entry.fields" :key="field.name" :disabled="inactive">
               <legend>{{ field.label }}<span v-if="!field.required" class="field-optional">（选填）</span></legend>
               <p v-if="field.description" class="field-description">{{ field.description }}</p>
+              <p v-if="fieldRule(field)" :id="prefix + '-rule-' + fieldIndex" class="field-description field-rule">{{ fieldRule(field) }}</p>
               <template v-if="field.type === 'boolean'">
                 <button v-if="!field.required && draft.fields[field.name] !== undefined" type="button" class="text-button" @click="delete draft.fields[field.name]">清除选择</button>
                 <label class="interaction-choice"><input v-model="draft.fields[field.name]" type="radio" :name="prefix + entry.id + field.name" :value="true" :required="field.required" /><span>是</span></label>
                 <label class="interaction-choice"><input v-model="draft.fields[field.name]" type="radio" :name="prefix + entry.id + field.name" :value="false" :required="field.required" /><span>否</span></label>
               </template>
-              <select v-else-if="field.options" v-model="draft.fields[field.name]" :multiple="field.type === 'array'" :required="field.required" :aria-label="field.label">
+              <select v-else-if="field.options" v-model="draft.fields[field.name]" :multiple="field.type === 'array'" :required="field.required" :aria-label="field.label" :aria-describedby="fieldRule(field) ? prefix + '-rule-' + fieldIndex : undefined">
                 <option v-if="field.type !== 'array'" :value="undefined" :disabled="field.required">请选择</option>
                 <option v-for="(option, index) in field.options" :key="option" :value="option">{{ field.optionNames?.[index] || option }}</option>
               </select>
               <input v-else-if="field.type === 'number' || field.type === 'integer'" v-model="draft.fields[field.name]" type="number" :step="field.type === 'integer' ? 1 : 'any'" :min="field.minimum" :max="field.maximum" :required="field.required" :aria-label="field.label" />
-              <input v-else v-model="draft.fields[field.name]" :type="field.format === 'email' ? 'email' : 'text'" :minlength="field.minLength" :maxlength="field.maxLength" :required="field.required" :aria-label="field.label" autocomplete="off" />
+              <input v-else v-model="draft.fields[field.name]" :type="field.format === 'email' ? 'email' : 'text'" :minlength="field.minLength" :maxlength="field.maxLength" :required="field.required" :aria-label="field.label" :aria-describedby="fieldRule(field) ? prefix + '-rule-' + fieldIndex : undefined" autocomplete="off" />
             </fieldset>
           </template>
           </div>
@@ -318,6 +331,7 @@ textarea::placeholder, input::placeholder { color: var(--muted); }
 .custom-answer.chosen { color: var(--text); }
 .field-description, .field-optional { font-size: 12px; font-weight: 400; color: var(--muted); }
 .field-description { line-height: 1.6; margin: 0 0 8px; }
+.field-rule { overflow-wrap: anywhere; white-space: pre-wrap; }
 .interaction-status { font-size: 12px; color: var(--muted); margin: 8px 0; }
 .interaction-actions { display: flex; flex: none; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 2px; }
 .question-footer .interaction-actions { flex: none; width: 100%; margin: 0; }

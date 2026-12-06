@@ -42,6 +42,11 @@ export interface Turn {
   completedAt?: number | null;
   durationMs?: number | null;
   error?: unknown;
+  plan?: {
+    explanation?: string | null;
+    steps: { step: string; status: 'pending' | 'inProgress' | 'completed' }[];
+  };
+  modelReroute?: { fromModel: string; toModel: string; reason: string };
   items: ThreadItem[];
   itemsPartial?: boolean;
 }

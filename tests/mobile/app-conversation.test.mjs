@@ -91,6 +91,27 @@ function turns(from, through, prefix = 'turn-') {
   return Array.from({ length: through - from + 1 }, (_, index) => ({ id: prefix + (from + index), status: 'completed', items: [] }));
 }
 const ids = entries => entries.map(entry => entry.id);
+
+test('轮次补页和重连保留已收到的计划及模型通知，更新和清空仍以新事件为准', t => {
+  const app = fixture(t, () => assert.fail('合并不发送请求'));
+  const plan = { explanation: '先检查再修复', steps: [{ step: '检查', status: 'inProgress' }] };
+  const modelReroute = { fromModel: 'requested', toModel: 'actual', reason: 'service reason' };
+  const current = { id: 'current', status: 'inProgress', items: [{ id: 'body', type: 'agentMessage', text: '正文' }], plan, modelReroute };
+  const completed = { id: 'current', status: 'completed', items: [{ id: 'answer', type: 'agentMessage', text: '完成' }] };
+  const merged = app.mergeTurns([current], [completed]);
+  assert.deepEqual(merged[0].plan, plan);
+  assert.deepEqual(merged[0].modelReroute, modelReroute);
+  assert.deepEqual(merged[0].items, completed.items, '只保留事件元数据，不保留已被最终正文替代的条目');
+  const changed = mergeStreamUpdate(merged, { connection: 'live', thread: { id: 'child' },
+    turns: [{ id: 'current', status: 'completed', itemOrder: ['answer'], plan: { steps: [] }, modelReroute }], updates: [] });
+  assert.deepEqual(changed[0].plan.steps, []);
+  const next = { id: 'next', status: 'inProgress', items: [] };
+  const withNext = app.mergeTurns(changed, [next]);
+  assert.equal(withNext[1], next, '没有补充元数据时保留原轮次引用');
+  assert.equal(withNext[1].modelReroute, undefined);
+  assert.equal(current.status, 'inProgress', '不修改之前的阅读快照');
+});
+
 const page = (from, through, nextCursor) => ({ thread: { id: 'parent', title: '父对话' }, turns: turns(from, through), nextCursor });
 
 test('同轮大窗口重连缺口判断只扫描一次旧条目，保留历史并启动原补页', t => {

@@ -1,16 +1,29 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, useId, watch } from 'vue';
 import ActivityGroup from './ActivityGroup.vue';
 import ItemView from './ItemView.vue';
 import ImageGroup from './ImageGroup.vue';
 import FileChangeSummary from './FileChangeSummary.vue';
 import ActivityIcon from './ActivityIcon.vue';
-import { Warning } from '@element-plus/icons-vue';
+import { ArrowDown, Check, Warning } from '@element-plus/icons-vue';
+import CollapseMotion from '../../components/CollapseMotion.vue';
+import { useConversationDisclosure } from './useConversationHistory';
 import { assistantMessageText, conversationBlocks, itemRunning, turnDuration, type ConversationBlock } from './itemPresentation';
 import type { Turn } from '../../types';
 
 const props = defineProps<{ turn: Turn; threadId: string; theme: 'dark' | 'light'; live: boolean; cwd?: string; arrive?: boolean }>();
 const emit = defineEmits<{ rendered: [] }>();
+const planId = useId();
+const planToggle = ref<HTMLButtonElement>();
+const planExpanded = useConversationDisclosure(() => JSON.stringify([props.threadId, 'plan', props.turn.id]));
+const planSteps = computed(() => props.turn.plan?.steps || []);
+const completedSteps = computed(() => planSteps.value.filter(step => step.status === 'completed').length);
+const currentStep = computed(() => planSteps.value.find(step => step.status === 'inProgress'));
+const stepStatus = computed(() => ({ pending: '待开始', completed: '已完成',
+  inProgress: props.turn.status !== 'inProgress' ? '未完成' : props.live ? '进行中' : '等待同步' }));
+const rerouteReason = computed(() => props.turn.modelReroute?.reason === 'highRiskCyberActivity'
+  ? '服务端检测到高风险网络安全活动，因此为本轮切换了模型。' : props.turn.modelReroute?.reason);
+watch([() => props.turn.plan, () => props.turn.modelReroute, planExpanded], () => emit('rendered'), { flush: 'post' });
 const blocks = computed<ConversationBlock[]>(previous => conversationBlocks(props.turn.items, previous, 'thread'));
 const duration = computed(() => turnDuration(props.turn));
 const summaryIndex = computed(() => {
@@ -33,13 +46,34 @@ function rendered(itemId?: string) {
 </script>
 
 <template>
-  <section v-if="blocks.length || turn.status === 'inProgress' || failed || turn.status === 'interrupted'" class="turn">
+  <section v-if="blocks.length || planSteps.length || turn.modelReroute || turn.status === 'inProgress' || failed || turn.status === 'interrupted'" class="turn">
     <template v-for="(block, index) in blocks" :key="block.id">
       <div v-if="duration && index === summaryIndex" class="turn-duration">{{ duration }}</div>
       <ActivityGroup v-if="block.type === 'activity'" :items="block.items" :shown-replies="shownReplies" :running="turn.status === 'inProgress' && index === blocks.length - 1 && block.items.some(itemRunning)" :completed="turn.status === 'completed'" :summary-hidden="turn.status === 'inProgress' && index === blocks.length - 1 && block.items.some(itemRunning)" :thread-id="threadId" :theme="theme" :live="live" @rendered="rendered" />
       <ImageGroup v-else-if="block.type === 'images'" :items="block.items" :thread-id="threadId" :theme="theme" />
       <ItemView v-else :item="block.items[0]!" :thread-id="threadId" :theme="theme" :streaming="turn.status === 'inProgress'" :live="live" :arrive="live && !shownReplies.has(block.id)" @rendered="rendered(block.id)" />
     </template>
+    <div v-if="turn.modelReroute" class="turn-model-notice" role="status">
+      <p>本轮模型已切换：{{ turn.modelReroute.fromModel }} → {{ turn.modelReroute.toModel }}</p>
+      <p v-if="rerouteReason">{{ rerouteReason }}</p>
+    </div>
+    <div v-if="planSteps.length" class="turn-plan">
+      <button ref="planToggle" type="button" class="turn-plan-toggle" :aria-expanded="!!planExpanded" :aria-controls="planId" @click="planExpanded = !planExpanded">
+        <span class="turn-plan-label"><span>执行计划 · 已完成 {{ completedSteps }}/{{ planSteps.length }}</span><span v-if="currentStep" class="turn-plan-current">{{ currentStep.step }}</span></span>
+        <ArrowDown aria-hidden="true" :class="{ expanded: planExpanded }" />
+      </button>
+      <CollapseMotion :id="planId" :open="!!planExpanded" :focus-target="planToggle">
+        <div class="turn-plan-details">
+          <p v-if="turn.plan?.explanation" class="turn-plan-explanation">{{ turn.plan.explanation }}</p>
+          <ol class="turn-plan-steps">
+            <li v-for="(step, index) in planSteps" :key="index" :class="{ 'plan-step-current': step.status === 'inProgress' && turn.status === 'inProgress' && live }">
+              <span class="plan-step-index"><Check v-if="step.status === 'completed'" aria-hidden="true" /><template v-else>{{ index + 1 }}</template></span>
+              <span class="plan-step-text">{{ step.step }}</span><span class="plan-step-status">{{ stepStatus[step.status] }}</span>
+            </li>
+          </ol>
+        </div>
+      </CollapseMotion>
+    </div>
     <Transition name="working-indicator">
       <div v-if="turn.status === 'inProgress' && !blocks.at(-1)?.items.some(itemRunning)" class="working-indicator" role="status"><ActivityIcon kind="tool" /><span :class="{ 'execution-sheen': live }">{{ live ? '处理中' : '等待连接同步…' }}</span></div>
     </Transition>
@@ -51,3 +85,28 @@ function rendered(itemId?: string) {
     <FileChangeSummary v-if="turn.status !== 'inProgress'" :items="turn.items" :turn-id="turn.id" :thread-id="threadId" :theme="theme" :cwd="cwd" />
   </section>
 </template>
+
+<style scoped>
+.turn-model-notice { margin-block: 12px; color: var(--muted); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.turn-model-notice p { margin: 4px 0; white-space: pre-wrap; }
+.turn-plan { margin-block: 12px; min-width: 0; }
+.turn-plan-toggle { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 44px; padding: 8px 0; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 13px; text-align: start; cursor: pointer; }
+.turn-plan-toggle:hover { color: var(--text); }
+.turn-plan-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 6px; }
+.turn-plan-label { display: grid; gap: 4px; min-width: 0; flex: 1; font-variant-numeric: tabular-nums; }
+.turn-plan-current { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.turn-plan-toggle > svg { width: 16px; height: 16px; flex: none; transition: transform .24s var(--motion-ease); }
+.turn-plan-toggle > svg.expanded { transform: rotate(180deg); }
+.turn-plan-details { padding-block: 4px 8px; }
+.turn-plan-explanation { margin: 0 0 12px; color: var(--muted); font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.turn-plan-steps { list-style: none; margin: 0; padding: 0; }
+.turn-plan-steps li { display: flex; align-items: flex-start; gap: 8px; padding-block: 6px; font-size: 13px; line-height: 20px; color: var(--muted); }
+.turn-plan-steps .plan-step-current { color: var(--text); }
+.plan-step-index { width: 20px; flex: none; text-align: center; font-variant-numeric: tabular-nums; }
+.plan-step-index svg { width: 16px; height: 16px; vertical-align: middle; }
+.plan-step-text { min-width: 0; flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; }
+.plan-step-status { flex: none; font-size: 12px; }
+@media (prefers-reduced-motion: reduce) {
+  .turn-plan-toggle > svg { transition: none; }
+}
+</style>

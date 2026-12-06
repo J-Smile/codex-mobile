@@ -1,20 +1,17 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
-import { ArrowDown, ArrowUp, Close, Delete, EditPen, List, Loading, MoreFilled } from '@element-plus/icons-vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { ArrowUp, Close, Delete, EditPen, Loading, MoreFilled } from '@element-plus/icons-vue';
 import type { QueueSnapshot } from '../../types';
 import type { QueueActions } from './useMessageQueue';
 import { composeDraftContext, splitDraftContext, type DraftContext } from './composerContext';
 import { questionReplyText, userMessageContent } from '../conversation/itemPresentation';
 import { threadUrl } from '../../api';
 import { mediaUrl } from '../../relayMedia';
-import CollapseMotion from '../../components/CollapseMotion.vue';
 import NativeSheet from '../../components/NativeSheet.vue';
 import { menuKeys } from '../../components/menuKeys';
 
-const props = defineProps<{ threadId: string; queue: QueueSnapshot | null; loading: boolean; busy: boolean; error: string; actions: QueueActions; disabled?: boolean; compact?: boolean; desktop?: boolean; capabilities?: Record<string, boolean>; active?: boolean }>();
-const emit = defineEmits<{ reload: []; expand: [] }>();
-const id = useId();
-const expanded = ref(true);
+const props = defineProps<{ threadId: string; queue: QueueSnapshot | null; loading: boolean; busy: boolean; error: string; actions: QueueActions; disabled?: boolean; desktop?: boolean; capabilities?: Record<string, boolean>; active?: boolean }>();
+const emit = defineEmits<{ reload: [] }>();
 const queueElement = ref<HTMLElement>();
 const menu = ref<HTMLElement>();
 const menuMessage = ref('');
@@ -63,10 +60,7 @@ const rows = computed(() => (props.queue?.messages || []).map(message => ({ ...m
   preview: splitDraftContext(questionReplyText(userMessageContent(message.prompt, !!message.attachmentCount).text)),
   imageUrls: (message.images || []).map(path => mediaUrl(threadUrl(props.threadId, 'attachment') + '?' + new URLSearchParams({ queueMessageId: message.id, path }))),
 })));
-const revealed = computed(() => (props.desktop || expanded.value) && !props.compact);
-watch(() => rows.value.map(message => message.id), (ids, previous) => {
-  if (!ids.length) expanded.value = false;
-  else if (!previous.length) expanded.value = true;
+watch(() => rows.value.map(message => message.id), (ids) => {
   if (menuMessage.value && !ids.includes(menuMessage.value)) menu.value?.hidePopover();
 });
 function closeMenu() { menu.value?.hidePopover(); }
@@ -86,48 +80,32 @@ async function openMenu(messageId: string, event: MouseEvent) {
   menu.value?.showPopover();
   menu.value?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
 }
-watch(() => props.disabled || props.busy || props.loading || props.compact, disabled => { if (disabled) closeMenu(); });
+watch(() => props.disabled || props.busy || props.loading, disabled => { if (disabled) closeMenu(); });
 window.addEventListener('resize', closeMenu);
 window.addEventListener('scroll', onScroll, true);
 onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.removeEventListener('scroll', onScroll, true); });
-async function toggle() {
-  if (props.compact) {
-    emit('expand'); expanded.value = true;
-    if (props.desktop) {
-      await nextTick();
-      queueElement.value?.querySelector<HTMLButtonElement>('.queue-row button:not(:disabled)')?.focus({ preventScroll: true });
-    }
-  }
-  else expanded.value = !expanded.value;
-}
 </script>
 
 <template>
   <section v-if="rows.length || loading || error" ref="queueElement" class="message-queue" :class="{ 'desktop-queue': desktop }" aria-label="待执行消息">
-    <button v-if="!desktop || compact" type="button" class="queue-toggle" :aria-expanded="revealed" :aria-controls="id" @click="toggle">
-      <span><List aria-hidden="true" />待执行 <span class="queue-count">{{ rows.length }}</span></span>
-      <ArrowDown :class="{ expanded: revealed }" aria-hidden="true" />
-    </button>
     <p v-if="loading" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</p>
     <p v-if="error" class="queue-error small" role="alert">{{ error }} <button type="button" class="text-button" :disabled="busy || loading" @click="emit('reload')">重新读取</button></p>
-    <CollapseMotion :open="revealed">
-      <ol :id="id" class="queue-list">
-        <li v-for="(message, index) in rows" :key="message.id" class="queue-row">
-          <svg class="queue-row-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M4 3v8a2 2 0 0 0 2 2h9m-3-3 3 3-3 3M7 4h5M7 7h5" /></svg>
-          <div class="queued-content" :title="message.preview.text">
-            <div v-if="message.preview.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in message.preview.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
-            <p>{{ message.preview.text || (message.imageUrls.length ? message.imageUrls.length + ' 张图像' : '附件消息') }}</p>
-            <div v-if="message.imageUrls.length" class="queued-images"><img v-for="(url, index) in message.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" loading="lazy" /></div>
-            <span v-if="message.attachmentCount && message.attachmentCount > Math.min(message.imageUrls.length, 2)" class="queued-attachment-count muted small">{{ message.attachmentCount }} 个附件</span>
-          </div>
-          <div class="queue-actions">
-            <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="disabled || busy || loading" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M4 4v6h11m-4-4 4 4-4 4" /></svg><span>{{ active ? '引导' : '执行' }}</span></button>
-            <button type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="actions.remove(message.id)"><Delete /></button>
-            <button v-if="capabilities?.queueEdit || capabilities?.queueReorder && index > 0" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><MoreFilled /></button>
-          </div>
-        </li>
-      </ol>
-    </CollapseMotion>
+    <ol class="queue-list">
+      <li v-for="(message, index) in rows" :key="message.id" class="queue-row">
+        <svg class="queue-row-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M4 3v8a2 2 0 0 0 2 2h9m-3-3 3 3-3 3M7 4h5M7 7h5" /></svg>
+        <div class="queued-content" :title="message.preview.text">
+          <div v-if="message.preview.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in message.preview.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
+          <p>{{ message.preview.text || (message.imageUrls.length ? message.imageUrls.length + ' 张图像' : '附件消息') }}</p>
+          <div v-if="message.imageUrls.length" class="queued-images"><img v-for="(url, index) in message.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" loading="lazy" /></div>
+          <span v-if="message.attachmentCount && message.attachmentCount > Math.min(message.imageUrls.length, 2)" class="queued-attachment-count muted small">{{ message.attachmentCount }} 个附件</span>
+        </div>
+        <div class="queue-actions">
+          <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="disabled || busy || loading" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M4 4v6h11m-4-4 4 4-4 4" /></svg><span>{{ active ? '引导' : '执行' }}</span></button>
+          <button type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="actions.remove(message.id)"><Delete /></button>
+          <button v-if="capabilities?.queueEdit || capabilities?.queueReorder && index > 0" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><MoreFilled /></button>
+        </div>
+      </li>
+    </ol>
   </section>
   <Teleport to="body">
     <div ref="menu" popover="auto" class="composer-menu queue-menu" :class="{ 'desktop-queue-menu': desktop }" role="menu" aria-label="待执行消息操作" :style="menuPosition" @toggle="($event as ToggleEvent).newState === 'closed' && (menuMessage = '')" @keydown="menuKeys">
@@ -162,13 +140,7 @@ async function toggle() {
 </template>
 
 <style scoped>
-.message-queue { flex-shrink: 1; width: calc(100% - 24px); max-width: 780px; min-width: 0; margin: 0 auto -1px; padding: 0 8px; border: 1px solid var(--border); border-bottom: 0; border-radius: 20px 20px 0 0; background: var(--page); color: var(--text); overflow: auto; max-height: 36dvh; }
-.queue-toggle { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 44px; padding: 8px 4px; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 13px; font-weight: 400; text-align: left; }
-.queue-toggle span { display: inline-flex; align-items: center; gap: 7px; }
-.queue-toggle svg { width: 16px; height: 16px; }
-.queue-toggle > svg { transition: transform .2s; }
-.queue-toggle > svg.expanded { transform: rotate(180deg); }
-.queue-count { color: var(--signal); font-variant-numeric: tabular-nums; }
+.message-queue { flex-shrink: 1; width: calc(100% - 24px); max-width: 780px; min-width: 0; min-height: 44px; margin: 0 auto -1px; padding: 0 8px; border: 1px solid var(--border); border-bottom: 0; border-radius: 20px 20px 0 0; background: var(--page); color: var(--text); overflow: auto; max-height: 36dvh; }
 .queue-list { list-style: none; margin: 0; padding: 0; }
 .queue-row { display: flex; align-items: center; gap: 8px; min-height: 44px; }
 .queue-actions { display: flex; flex: none; flex-wrap: nowrap; justify-content: flex-end; gap: 0; }
@@ -198,7 +170,7 @@ async function toggle() {
 .queued-images { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
 .queued-images img { width: 80px; height: 80px; object-fit: cover; border: 1px solid var(--border); border-radius: 8px; }
 .message-queue > p, .message-queue .muted { overflow-wrap: anywhere; }
-.desktop-queue .queue-row { min-height: 36px; }
+.desktop-queue, .desktop-queue .queue-row { min-height: 36px; }
 .queue-row-icon { flex: none; width: 16px; height: 16px; color: var(--muted); }
 .desktop-queue .queued-content p { font-size: 13px; }
 .queued-content .queued-images { order: -1; flex: none; gap: 4px; margin: 0; }
@@ -210,8 +182,8 @@ async function toggle() {
 .queue-menu.composer-menu button { width: 100%; min-height: 44px; padding: 8px 12px; font-size: 13px; border-radius: 8px; }
 .desktop-queue-menu.composer-menu button { min-height: 40px; }
 @media (max-width: 360px) { .queue-send > span { display: none; } }
-@media (prefers-reduced-motion: reduce) { .queue-toggle > svg { transition: none; } }
 @media (pointer: coarse) {
+  .desktop-queue { min-height: 44px; }
   .desktop-queue .queue-actions .icon-button { min-width: 44px; min-height: 44px; }
   .desktop-queue-menu.composer-menu button { min-height: 44px; }
 }

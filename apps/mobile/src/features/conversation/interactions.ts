@@ -20,6 +20,9 @@ export interface InteractionField {
   minimum?: number;
   maximum?: number;
   format?: string;
+  pattern?: string;
+  minItems?: number;
+  maxItems?: number;
 }
 
 export interface PendingInteraction {
