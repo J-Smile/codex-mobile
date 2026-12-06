@@ -1,276 +1,173 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { ArrowLeft, ArrowRight, ChatDotRound, Close, EditPen, Loading, Refresh, Search } from '@element-plus/icons-vue';
-import { request } from '../../api';
-import { desktopEvents } from '../../desktopEvents';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { ArrowDown, ArrowRight, ChatDotRound, Close, Loading, MoreFilled, Search } from '@element-plus/icons-vue';
 import type { DesktopThread, Project } from '../../types';
-import { threadActive } from './useThreadCatalog';
+import { relativeTime, threadActive, type ThreadCatalog } from './useThreadCatalog';
 
-const props = defineProps<{ project: Project | null; initialQuery?: string; archived?: boolean; realtime?: boolean; selectedId?: string; desktop?: boolean; searchMode?: boolean; canCreate?: boolean; projects?: Project[] }>();
-const emit = defineEmits<{ back: []; select: [thread: DesktopThread]; manage: [thread: DesktopThread]; create: [] }>();
-const query = ref(props.initialQuery || '');
-const entries = ref<DesktopThread[]>([]);
-const nextCursor = ref<string | null>(null);
-const loading = ref(false);
-const error = ref('');
-const retryFromStart = ref(true);
+const props = defineProps<{ catalog: ThreadCatalog; active: boolean; project?: Project | null; unassigned?: boolean; archived?: boolean; selectedId?: string; desktop?: boolean; searchMode?: boolean; query?: string; autofocus?: boolean; canCreate?: boolean; projects: Project[]; pinnedOpen?: boolean }>();
+const emit = defineEmits<{ back: []; select: [thread: DesktopThread]; manage: [thread: DesktopThread]; create: []; all: []; 'update:query': [value: string]; 'update:pinnedOpen': [value: boolean] }>();
+const { threads, nextCursor, loading, error, stale, pending, position: scrollTop, resetVersion } = props.catalog;
 const list = ref<HTMLElement>();
 const searchInput = ref<HTMLInputElement>();
-const createButton = ref<HTMLButtonElement>();
-const title = computed(() => props.archived ? '已归档聊天' : props.project?.label || '全部聊天');
-const rowHeight = computed(() => props.desktop ? 48 : 56);
-const scrollTop = ref(0);
 const viewportHeight = ref(0);
+const rowHeight = computed(() => props.desktop ? 52 : 64);
+const projectLabels = computed(() => new Map(props.projects.map(project => [project.projectId, project.label])));
+const pins = computed(() => !props.searchMode && !props.archived ? threads.value.filter(thread => typeof thread.pinnedIndex === 'number').sort((a,b) => a.pinnedIndex! - b.pinnedIndex!) : []);
+const rows = computed(() => {
+  const pinnedIds = new Set(pins.value.map(thread => thread.id));
+  const result: ({ kind: 'heading'; id: string } | { kind: 'thread'; id: string; thread: DesktopThread })[] = [];
+  if (pins.value.length) {
+    result.push({ kind: 'heading', id: 'pinned-heading' });
+    if (props.pinnedOpen !== false) result.push(...pins.value.map(thread => ({ kind: 'thread' as const, id: thread.id, thread })));
+  }
+  result.push(...threads.value.filter(thread => !pinnedIds.has(thread.id)).map(thread => ({ kind: 'thread' as const, id: thread.id, thread })));
+  return result;
+});
 const start = computed(() => Math.max(0, Math.floor(scrollTop.value / rowHeight.value) - 5));
-const end = computed(() => Math.min(entries.value.length, Math.ceil((scrollTop.value + viewportHeight.value) / rowHeight.value) + 5));
-const visibleEntries = computed(() => entries.value.slice(start.value, end.value));
-let controller: AbortController | undefined;
-let debounce: ReturnType<typeof setTimeout> | undefined;
-let stream: ReturnType<typeof desktopEvents> | undefined;
-let limit = 30;
-let baseline: { epoch: string; revision: number } | undefined;
-
-function subscribe() {
-  stream?.close();
-  stream = undefined;
-  if (document.hidden) return;
-  const params = new URLSearchParams({ scope: 'catalog', window: '1', parts: '1', limit: String(limit) });
-  if (props.archived) params.set('archived', 'true');
-  if (props.project) params.set('projectId', props.project.projectId);
-  if (query.value.trim()) params.set('query', query.value.trim());
-  const current = desktopEvents(() => '/api/events?' + params + (baseline ? '&epoch=' + encodeURIComponent(baseline.epoch) + '&revision=' + baseline.revision : ''));
-  stream = current;
-  current.addEventListener('scope', event => {
-    if (stream !== current) return;
-    const value = JSON.parse((event as MessageEvent).data);
-    if (value.mode === 'snapshot') {
-      const anchor = entries.value[Math.floor(scrollTop.value / rowHeight.value)]?.id;
-      const inset = scrollTop.value % rowHeight.value;
-      entries.value = value.data.threads;
-      nextCursor.value = value.data.nextCursor;
-      const position = anchor ? entries.value.findIndex(entry => entry.id === anchor) : -1;
-      if (position >= 0 && scrollTop.value > 0) {
-        scrollTop.value = position * rowHeight.value + inset;
-        if (list.value) list.value.scrollTop = scrollTop.value;
-      }
-    } else if (!baseline || value.epoch !== baseline.epoch || value.revision !== baseline.revision) {
-      baseline = undefined;
-      subscribe();
-      return;
-    }
-    baseline = { epoch: value.epoch, revision: value.revision };
-    loading.value = false;
-    error.value = '';
-    void nextTick(onScroll);
-  });
-  current.addEventListener('scope-error', event => {
-    if (stream !== current) return;
-    error.value = JSON.parse((event as MessageEvent).data).message;
-    loading.value = false;
-    retryFromStart.value = !baseline;
-  });
-  current.onerror = () => { if (stream === current) { error.value = '聊天列表连接已中断，正在恢复…'; loading.value = false; } };
-}
-
-async function load(reset = false) {
-  if (!reset && (loading.value || (!nextCursor.value && !error.value))) return;
-  if (props.realtime) {
-    if (reset) {
-      limit = 30;
-      scrollTop.value = 0;
-      if (list.value) list.value.scrollTop = 0;
-    } else if (!error.value) limit += 30;
-    baseline = undefined;
-    loading.value = true;
-    error.value = '';
-    subscribe();
-    return;
-  }
-  controller?.abort();
-  const pending = new AbortController();
-  controller = pending;
-  loading.value = true;
-  error.value = '';
-  const params = new URLSearchParams();
-  if (props.archived) params.set('archived', 'true');
-  if (props.project) params.set('projectId', props.project.projectId);
-  if (query.value.trim()) params.set('query', query.value.trim());
-  if (!reset && nextCursor.value) params.set('cursor', nextCursor.value);
-  try {
-    const result = await request<{ threads: DesktopThread[]; nextCursor: string | null }>('/api/thread-catalog?' + params, { signal: pending.signal });
-    if (pending.signal.aborted) return;
-    if (reset) {
-      scrollTop.value = 0;
-      if (list.value) list.value.scrollTop = 0;
-    }
-    const known = new Set(reset ? [] : entries.value.map(entry => entry.id));
-    entries.value = [...(reset ? [] : entries.value), ...result.threads.filter(entry => !known.has(entry.id))];
-    nextCursor.value = result.nextCursor;
-    await nextTick();
-    if (reset && list.value) list.value.scrollTop = 0;
-  } catch (failure) {
-    if (!pending.signal.aborted) {
-      error.value = (failure as Error).message;
-      retryFromStart.value = reset;
-    }
-  }
-  finally {
-    if (controller === pending) {
-      loading.value = false;
-      await nextTick();
-      onScroll();
-    }
-  }
+const end = computed(() => Math.min(rows.value.length, Math.ceil((scrollTop.value + viewportHeight.value) / rowHeight.value) + 5));
+const visibleRows = computed(() => rows.value.slice(start.value, end.value));
+const waitingForQuery = computed(() => props.searchMode && !props.query?.trim());
+let pressed = false;
+const composing = ref(false);
+let pullStart: { x: number; y: number } | undefined;
+function updateBrowsing() {
+  props.catalog.setBrowsing(scrollTop.value > 4 || pressed || !!list.value?.contains(document.activeElement));
 }
 function onScroll() {
   const element = list.value;
-  if (!element) return;
+  if (!element || !props.active || !element.clientHeight) return;
   scrollTop.value = element.scrollTop;
   viewportHeight.value = element.clientHeight;
-  if (!error.value && element.scrollHeight - element.scrollTop - element.clientHeight < 300) void load();
+  updateBrowsing();
+  if (!waitingForQuery.value && !stale.value && !error.value && !loading.value && nextCursor.value
+    && threads.value.length > 0 && element.scrollHeight - element.scrollTop - element.clientHeight < 240) void props.catalog.load();
 }
-function clearSearch() {
-  query.value = '';
-  searchInput.value?.focus({ preventScroll: true });
+function select(thread: DesktopThread) { if (!stale.value) emit('select', thread); }
+function clearSearch() { emit('update:query', ''); searchInput.value?.focus({ preventScroll: true }); }
+function pullBegin(event: TouchEvent) {
+  pressed = true; updateBrowsing();
+  pullStart = !props.desktop && !props.searchMode && list.value?.scrollTop === 0 && event.touches.length === 1 ? { x: event.touches[0]!.clientX, y: event.touches[0]!.clientY } : undefined;
 }
-watch(query, () => {
-  stream?.close();
-  stream = undefined;
-  baseline = undefined;
-  controller?.abort();
-  controller = undefined;
-  clearTimeout(debounce);
-  entries.value = [];
-  nextCursor.value = null;
-  error.value = '';
-  scrollTop.value = 0;
-  if (list.value) list.value.scrollTop = 0;
-  loading.value = true;
-  debounce = setTimeout(() => void load(true), 250);
-});
-watch(list, (element, _, cleanup) => {
-  if (!element) return;
-  const observer = new ResizeObserver(onScroll);
-  observer.observe(element);
-  onScroll();
-  cleanup(() => observer.disconnect());
-}, { flush: 'post' });
-function visibility() {
-  if (!props.realtime) return;
-  if (document.hidden) { stream?.close(); stream = undefined; }
-  else if (!stream) subscribe();
+function pullEnd(event: TouchEvent) {
+  pressed = false; updateBrowsing();
+  const touch = event.changedTouches[0];
+  if (pullStart && touch && touch.clientY - pullStart.y > 80 && Math.abs(touch.clientX - pullStart.x) < 30) void props.catalog.refresh(true);
+  pullStart = undefined;
 }
-if (props.realtime) document.addEventListener('visibilitychange', visibility);
-onBeforeUnmount(() => { controller?.abort(); clearTimeout(debounce); stream?.close(); if (props.realtime) document.removeEventListener('visibilitychange', visibility); });
 function resultKeys(event: KeyboardEvent) {
-  if (event.isComposing || event.keyCode === 229) return;
-  if (event.key === 'Enter' && event.target === searchInput.value && props.searchMode) {
-    event.preventDefault();
-    if (createButton.value) emit('create');
-    else if (!loading.value && entries.value[0]) emit('select', entries.value[0]);
+  if (stale.value || event.isComposing || event.keyCode === 229) return;
+  const selectable = rows.value.flatMap((row,index) => row.kind === 'thread' ? [index] : []);
+  if (event.key === 'Enter' && event.target === searchInput.value) {
+    const first = rows.value[selectable[0]!];
+    if (first?.kind === 'thread') { event.preventDefault(); select(first.thread); }
     return;
   }
   if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-  if (event.key === 'ArrowDown' && event.target === searchInput.value && createButton.value) {
-    event.preventDefault();
-    createButton.value.focus();
-    return;
-  }
-  if (event.key === 'ArrowUp' && event.target === createButton.value) {
-    event.preventDefault();
-    searchInput.value?.focus();
-    return;
-  }
-  const current = document.activeElement instanceof HTMLElement ? document.activeElement.closest<HTMLButtonElement>('.browser-thread') : null;
+  const current = document.activeElement instanceof HTMLElement ? document.activeElement.closest<HTMLElement>('[data-row-index]') : null;
   if (!current && event.key !== 'ArrowDown') return;
   event.preventDefault();
-  const rendered = [...(list.value?.querySelectorAll<HTMLButtonElement>('.browser-thread') || [])];
-  const currentId = current ? visibleEntries.value[rendered.indexOf(current)]?.id : undefined;
-  const index = entries.value.findIndex(entry => entry.id === currentId);
-  if (event.key === 'ArrowUp' && index === 0 && props.searchMode) {
-    (createButton.value || searchInput.value)?.focus();
-    return;
-  }
-  const next = event.key === 'Home' ? 0 : event.key === 'End' ? entries.value.length - 1 : Math.min(entries.value.length - 1, Math.max(0, index + (event.key === 'ArrowDown' ? 1 : -1)));
-  if (next < 0 || !list.value) return;
-  if (next * rowHeight.value < list.value.scrollTop || (next + 1) * rowHeight.value > list.value.scrollTop + list.value.clientHeight) list.value.scrollTop = next * rowHeight.value;
+  const index = selectable.indexOf(Number(current?.dataset.rowIndex ?? -1));
+  if (event.key === 'ArrowUp' && index === 0 && props.searchMode) { searchInput.value?.focus(); return; }
+  const target = event.key === 'Home' ? 0 : event.key === 'End' ? selectable.length - 1 : Math.min(selectable.length - 1, Math.max(0, index + (event.key === 'ArrowDown' ? 1 : -1)));
+  const row = selectable[target];
+  if (row === undefined || !list.value) return;
+  if (row * rowHeight.value < list.value.scrollTop || (row + 1) * rowHeight.value > list.value.scrollTop + list.value.clientHeight) list.value.scrollTop = row * rowHeight.value;
   onScroll();
-  void nextTick(() => list.value?.querySelectorAll<HTMLButtonElement>('.browser-thread')[next - start.value]?.focus({ preventScroll: true }));
+  void nextTick(() => list.value?.querySelector<HTMLButtonElement>('[data-row-index="' + row + '"]')?.focus({ preventScroll: true }));
 }
-onMounted(() => { if (props.searchMode) searchInput.value?.focus({ preventScroll: true }); });
-void load(true);
+watch(list, (element, _, cleanup) => {
+  if (!element) return;
+  element.scrollTop = scrollTop.value;
+  const observer = new ResizeObserver(onScroll); observer.observe(element);
+  onScroll(); cleanup(() => observer.disconnect());
+}, { flush: 'post' });
+watch(resetVersion, () => { scrollTop.value = 0; if (list.value) list.value.scrollTop = 0; });
+watch(() => threads.value.length, () => { if (props.active) void nextTick(onScroll); });
+watch(() => props.active, active => {
+  if (!active) { pressed = false; return; }
+  void nextTick(() => { if (list.value) list.value.scrollTop = scrollTop.value; onScroll(); });
+});
+onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.focus({ preventScroll: true }); });
 </script>
 
 <template>
-  <section :class="['thread-browser', { 'desktop-catalog': desktop, 'search-catalog': searchMode }]" :style="{ '--catalog-row-height': rowHeight + 'px' }" aria-label="聊天历史" @keydown.esc.stop.prevent="emit('back')">
-    <header v-if="!searchMode" class="browser-header">
-      <button type="button" class="icon-button" aria-label="返回项目列表" @click="emit('back')"><ArrowLeft /></button>
-      <h1>{{ title }}</h1>
-      <button type="button" class="icon-button" aria-label="刷新聊天历史" :disabled="loading" @click="load(true)"><Refresh :class="{ 'is-spin': loading }" /></button>
-    </header>
-    <div class="browser-search">
-      <Search v-if="!searchMode" aria-hidden="true" />
-      <input ref="searchInput" v-model="query" type="search" :autofocus="searchMode" autocomplete="off" :aria-label="project ? '搜索项目聊天' : '搜索全部聊天'" placeholder="搜索聊天" maxlength="200" @keydown="resultKeys" />
+  <section :class="['thread-browser', { 'desktop-catalog': desktop, 'search-catalog': searchMode }]" :style="{ '--catalog-row-height': rowHeight + 'px' }" :aria-label="searchMode ? '搜索聊天' : archived ? '已归档聊天' : '聊天列表'" @keydown.esc.stop.prevent="searchMode && emit('back')">
+    <div v-if="searchMode" class="browser-search">
+      <input ref="searchInput" :value="query" type="search" :autofocus="autofocus" autocomplete="off" :aria-label="archived ? '搜索归档聊天' : '搜索聊天'" :placeholder="archived ? '搜索归档聊天' : '搜索聊天'" maxlength="200" @compositionstart="composing = true" @compositionend="composing = false; emit('update:query', ($event.target as HTMLInputElement).value)" @input="!composing && emit('update:query', ($event.target as HTMLInputElement).value)" @keydown="resultKeys" />
       <button v-if="query" type="button" class="icon-button" aria-label="清空聊天搜索" @mousedown.prevent @click="clearSearch"><Close /></button>
-      <button v-if="searchMode" type="button" class="icon-button search-close" aria-label="关闭搜索" @click="emit('back')"><Close /></button>
+      <button type="button" :autofocus="!autofocus" class="icon-button search-close" aria-label="关闭搜索" @click="emit('back')"><Close /></button>
     </div>
-    <section v-if="searchMode && canCreate && !query.trim()" class="search-actions" aria-label="快捷操作">
-      <h2>快捷操作</h2>
-      <button ref="createButton" type="button" class="search-create" @keydown="resultKeys" @click="emit('create')"><EditPen aria-hidden="true" /><span>新聊天</span></button>
-    </section>
-    <h2 v-if="searchMode" class="search-results-heading">聊天</h2>
-    <div ref="list" class="browser-list" :aria-busy="loading" @scroll.passive="onScroll">
-      <nav aria-label="历史聊天列表" :style="{ paddingTop: start * rowHeight + 'px', paddingBottom: (entries.length - end) * rowHeight + 'px' }">
-        <button v-for="thread in visibleEntries" :key="thread.id" type="button" :class="['thread-button', 'browser-thread', { selected: selectedId === thread.id }]" :aria-current="selectedId === thread.id ? 'true' : undefined" :title="thread.title" @contextmenu.prevent="emit('manage', thread)" @keydown="resultKeys" @click="emit('select', thread)">
-          <ChatDotRound class="browser-thread-icon" aria-hidden="true" />
-          <span class="browser-thread-copy"><span class="thread-title">{{ thread.title || '未命名聊天' }}</span><small>{{ projects?.find(project => project.projectId === thread.projectId)?.label || thread.cwd || '未分配项目' }}</small></span>
-          <span v-if="threadActive(thread)" class="thread-executing">执行中</span>
-          <span v-else-if="thread.isUnread" class="thread-unread" title="有未读回复"><span class="sr-only">有未读回复</span></span>
-          <ArrowRight class="browser-thread-arrow" aria-hidden="true" />
-        </button>
+    <p v-if="searchMode" class="search-scope">当前电脑 · 全部项目 · {{ archived ? '已归档' : '未归档' }}</p>
+    <div v-if="!searchMode" class="catalog-status-bar"><button v-if="pending && !stale" class="catalog-update text-button" type="button" @click="catalog.applyPending()">列表有更新<ArrowDown aria-hidden="true" /></button><span v-else>{{ archived ? '已归档' : '最近活动' }}</span></div>
+    <p v-if="stale && !error" class="browser-status" role="status">正在搜索…</p>
+    <div ref="list" class="browser-list" :aria-busy="loading || stale" @scroll.passive="onScroll" @focusin="updateBrowsing" @focusout="nextTick(updateBrowsing)" @pointerdown="pressed = true; updateBrowsing()" @pointerup="pressed = false; updateBrowsing()" @pointercancel="pressed = false; updateBrowsing()" @touchstart.passive="pullBegin" @touchend.passive="pullEnd" @touchcancel.passive="pullStart = undefined; pressed = false; updateBrowsing()">
+      <p v-if="waitingForQuery" class="browser-status">输入聊天名称</p>
+      <nav v-else aria-label="聊天列表" :class="{ 'results-stale': stale }" :inert="stale" :style="{ paddingTop: start * rowHeight + 'px', paddingBottom: Math.max(0, rows.length - end) * rowHeight + 'px' }">
+        <template v-for="(row, index) in visibleRows" :key="row.id">
+          <button v-if="row.kind === 'heading'" type="button" class="pinned-heading" :aria-expanded="pinnedOpen !== false" @click="emit('update:pinnedOpen', pinnedOpen === false)"><span>置顶</span><ArrowRight :class="{ expanded: pinnedOpen !== false }" aria-hidden="true" /></button>
+          <div v-else class="catalog-row">
+            <button type="button" :data-row-index="start + index" :class="['thread-button', 'browser-thread', { selected: desktop && selectedId === row.thread.id }]" :aria-current="desktop && selectedId === row.thread.id ? 'true' : undefined" :title="row.thread.title" @contextmenu.prevent="!stale && emit('manage', row.thread)" @keydown="resultKeys" @click="select(row.thread)">
+              <ChatDotRound class="browser-thread-icon" aria-hidden="true" />
+              <span class="browser-thread-copy"><span class="thread-title">{{ row.thread.title || '未命名聊天' }}</span><small v-if="searchMode || (!project && !unassigned)">{{ projectLabels.get(row.thread.projectId || '') || '未分配项目' }}</small></span>
+              <span class="browser-thread-detail"><span v-if="threadActive(row.thread)" class="thread-executing">执行中</span><span v-if="row.thread.isUnread" class="thread-unread" title="有未读回复"><span class="sr-only">有未读回复</span></span><time v-if="row.thread.updatedAt">{{ relativeTime(row.thread.updatedAt) }}</time></span>
+            </button>
+            <button v-if="desktop" type="button" class="icon-button catalog-manage" :aria-label="'管理聊天：' + row.thread.title" @click="emit('manage', row.thread)"><MoreFilled /></button>
+          </div>
+        </template>
       </nav>
-      <div v-if="error" class="browser-state browser-error">
-        <p role="alert">{{ error }}</p>
-        <button type="button" class="secondary-button" :disabled="loading" @click="load(retryFromStart)">{{ retryFromStart ? '重新读取' : '继续加载' }}</button>
+      <div v-if="error" class="browser-state browser-error"><p role="alert">{{ error }}{{ stale ? '，结果尚未更新' : '' }}</p><button type="button" class="secondary-button" :disabled="loading" @click="catalog.load(catalog.retryFromStart.value)">重试</button></div>
+      <p v-else-if="loading && !stale" class="browser-status" role="status"><Loading class="is-spin" />{{ threads.length ? '正在加载…' : '正在读取聊天…' }}</p>
+      <div v-else-if="!waitingForQuery && !stale && !threads.length && !nextCursor" class="browser-state">
+        <component :is="searchMode ? Search : ChatDotRound" aria-hidden="true" />
+        <p role="status">{{ searchMode ? '没有找到匹配的聊天' : archived ? '没有已归档聊天' : project || unassigned ? '这个项目还没有聊天' : '还没有聊天' }}</p>
+        <button v-if="!searchMode && !archived && canCreate" type="button" class="secondary-button" @click="emit('create')">新聊天</button>
+        <p v-else-if="!searchMode && !archived && !canCreate">请在桌面 Codex 中创建聊天。</p>
+        <button v-if="project || unassigned" type="button" class="text-button" @click="emit('all')">查看全部项目</button>
       </div>
-      <p v-else-if="loading" class="browser-status" role="status"><Loading class="is-spin" />{{ entries.length ? '正在加载…' : '正在读取聊天…' }}</p>
-      <div v-else-if="!entries.length" class="browser-state">
-        <component :is="query ? Search : ChatDotRound" aria-hidden="true" />
-        <p role="status">{{ query ? '没有找到匹配的聊天' : '暂无聊天' }}</p>
-        <button v-if="query" class="secondary-button" type="button" @click="clearSearch">返回全部结果</button>
-      </div>
-      <p v-else-if="!nextCursor" class="browser-status">已显示全部聊天</p>
+      <button v-else-if="!waitingForQuery && !stale && nextCursor && !loading" class="browser-status text-button load-more" type="button" @click="catalog.load()">继续查看更早聊天</button>
+      <p v-else-if="!waitingForQuery && !stale && threads.length && !nextCursor" class="browser-status">已显示全部聊天</p>
     </div>
-    <footer v-if="searchMode" class="search-footer"><span>搜索全部聊天</span><span class="search-keyboard-hint"><kbd>↑</kbd><kbd>↓</kbd> 选择 <kbd>Enter</kbd> 打开 <kbd>Esc</kbd> 关闭</span></footer>
+    <footer v-if="searchMode" class="search-footer"><span>仅搜索聊天名称</span><span class="search-keyboard-hint"><kbd>↑</kbd><kbd>↓</kbd> 选择 <kbd>Enter</kbd> 打开 <kbd>Esc</kbd> 关闭</span></footer>
   </section>
 </template>
 
 <style scoped>
+.catalog-row { display: flex; align-items: center; flex: none; height: var(--catalog-row-height); }
+.catalog-row > .browser-thread { flex: 1; min-width: 0; }
+.browser-list nav { display: flex; flex-direction: column; }
+.browser-thread-detail { display: flex; flex: none; flex-direction: column; align-items: flex-end; gap: 3px; }
+.browser-thread-icon { width: 18px; height: 18px; flex: none; }
+.browser-thread-detail time { color: var(--muted); font-size: 10px; font-weight: 400; }
+.browser-thread-detail .thread-executing { width: auto; font-size: 11px; }
+.catalog-manage { flex: none; }
+.pinned-heading { display: flex; align-items: center; justify-content: space-between; height: var(--catalog-row-height); width: 100%; padding: 8px 10px; border: 0; background: transparent; color: var(--muted); text-align: left; font-size: 13px; flex: none; }
+.pinned-heading svg { width: 14px; height: 14px; }
+.pinned-heading .expanded { transform: rotate(90deg); }
+.search-scope { margin: 0; padding: 10px 24px; color: var(--muted); font-size: 12px; }
+.results-stale { opacity: .55; }
+.catalog-status-bar { display: flex; align-items: center; min-height: 44px; padding-inline: var(--catalog-inset); color: var(--muted); font-size: 12px; flex: none; }
+.catalog-update { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; flex: none; }
+.catalog-update svg { width: 14px; height: 14px; }
+.load-more { width: 100%; }
+@media (pointer: fine) { .catalog-manage { display: none; } }
+
 .browser-thread-copy { flex: 1; display: grid; min-width: 0; gap: 2px; text-align: start; }
 .browser-thread-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; font-weight: 400; }
-.desktop-catalog { --catalog-inset: 12px; }
-.desktop-catalog h1 { font-size: 15px; }
-.desktop-catalog .browser-list { margin-top: 8px; }
+.thread-browser.desktop-catalog { --catalog-inset: 8px; }
+.desktop-catalog .browser-list { margin-top: 0; }
 .thread-browser { --catalog-inset: clamp(16px, 5vw, 24px); display: flex; flex: 1; flex-direction: column; min-height: 0; height: 100%; background: var(--sidebar); }
-.browser-header { display: flex; align-items: center; gap: 12px; padding: calc(var(--safe-top-visible) + var(--toolbar-padding)) var(--catalog-inset) var(--toolbar-padding); }
-.browser-header .icon-button { background: var(--panel); color: var(--text); outline-offset: -3px; }
-.browser-header .icon-button:hover:not(:disabled) { background: var(--hover); }
-h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 21px; font-weight: 650; }
 .browser-search { display: flex; align-items: center; gap: 8px; min-height: 46px; margin: 6px var(--catalog-inset) 0; padding-left: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--page); color: var(--muted); }
 .browser-search > svg { width: 16px; height: 16px; }
 .browser-search input { flex: 1; min-width: 0; width: 100%; min-height: 44px; padding: 8px 12px 8px 0; border: 0; outline: 0; background: transparent; color: var(--text); font-size: 16px; }
 input::-webkit-search-cancel-button { display: none; }
 .browser-search:focus-within { border-color: var(--signal); outline: 2px solid var(--signal); outline-offset: 1px; }
 .browser-search input:focus-visible { outline: 0; }
-.browser-list { flex: 1; min-height: 0; overflow-y: auto; margin-top: 14px; padding: 0 var(--catalog-inset) max(12px, var(--safe-bottom-visible)); overscroll-behavior-y: contain; overflow-anchor: none; }
-.browser-list nav { display: flex; flex-direction: column; }
-.browser-list .browser-thread { position: relative; flex: none; height: var(--catalog-row-height); min-height: var(--catalog-row-height); max-height: var(--catalog-row-height); padding-inline: 10px; }
-.browser-thread + .browser-thread::before { content: ''; position: absolute; inset: 0 10px auto; border-top: 1px solid var(--border); }
+.browser-list { flex: 1; min-height: 0; overflow-y: auto; margin-top: 0; padding: 0 var(--catalog-inset) max(12px, var(--safe-bottom-visible)); overscroll-behavior-y: contain; overflow-anchor: none; }
+.browser-list .browser-thread { position: relative; flex: 1; height: var(--catalog-row-height); min-height: var(--catalog-row-height); max-height: var(--catalog-row-height); padding-inline: 10px; }
 .browser-thread:focus-visible { outline-offset: -3px; }
 .browser-thread.selected { background: var(--signal-soft); color: var(--signal); }
-.browser-thread :is(.browser-thread-icon, .browser-thread-arrow) { color: var(--muted); }
-.browser-thread.selected :is(.browser-thread-icon, .browser-thread-arrow) { color: var(--signal); }
-.browser-thread-arrow { width: 14px; height: 14px; }
+.browser-thread .browser-thread-icon { color: var(--muted); }
+.browser-thread.selected .browser-thread-icon { color: var(--signal); }
 .browser-state { display: grid; justify-items: start; gap: 12px; padding: clamp(12px, 5vw, 24px) 12px; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
 .browser-state p { margin: 0; }
 .browser-state > svg { width: 38px; height: 38px; padding: 10px; border-radius: 12px; background: var(--signal-soft); color: var(--signal); }
@@ -284,20 +181,11 @@ input::-webkit-search-cancel-button { display: none; }
 .search-catalog .browser-search input { padding-block: 12px; font-size: 20px; }
 .search-catalog .browser-search input:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 6px; }
 .search-catalog .browser-search .icon-button { color: var(--muted); }
-.search-actions { flex: none; padding: 12px 8px 0; }
-.search-actions h2, .search-results-heading { margin: 0; padding: 8px 16px; color: var(--muted); font-size: 13px; font-weight: 500; }
-.search-results-heading { flex: none; padding: 16px 24px 8px; }
-.search-create { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 44px; padding: 10px 16px; border: 0; border-radius: 10px; background: transparent; color: var(--text); text-align: left; font-size: 16px; }
-.search-create svg { width: 20px; height: 20px; flex: none; }
-.search-create:hover, .search-create:focus-visible { background: var(--hover); }
-.search-create:focus-visible { outline-offset: -2px; }
 .search-catalog .browser-list { margin: 0; padding: 0 8px 8px; }
 .search-catalog .browser-thread { gap: 12px; padding-inline: 16px; border-radius: 10px; }
-.search-catalog .browser-thread + .browser-thread::before { content: none; }
 .search-catalog .browser-thread-copy { display: flex; align-items: center; gap: 20px; }
 .search-catalog .thread-title { flex: 1; min-width: 0; font-size: 15px; font-weight: 400; }
 .search-catalog .browser-thread-copy small { max-width: 28%; font-size: 12px; }
-.search-catalog .browser-thread-arrow { display: none; }
 .search-catalog .browser-thread.selected { background: var(--signal-soft); color: var(--text); }
 .search-catalog .browser-thread:hover, .search-catalog .browser-thread:focus-visible { background: var(--hover); }
 .search-catalog .browser-thread-icon { width: 18px; height: 18px; flex: none; }
@@ -309,8 +197,6 @@ input::-webkit-search-cancel-button { display: none; }
   .search-catalog .browser-search input { font-size: 18px; }
   .search-catalog .browser-thread-copy { display: grid; gap: 2px; }
   .search-catalog .browser-thread-copy small { max-width: 100%; }
-  .search-actions h2, .search-results-heading { padding-inline: 16px; }
-  .search-catalog .browser-thread, .search-create { padding-inline: 8px; }
   .search-footer { padding-inline: 16px; }
   .search-keyboard-hint { display: none; }
 }

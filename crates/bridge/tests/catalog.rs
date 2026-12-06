@@ -339,3 +339,62 @@ async fn unscoped_desktop_tools_do_not_borrow_or_create_a_control_chat() {
     assert!(mock.calls.lock().await.is_empty());
     desktop.close().await;
 }
+
+#[test]
+fn navigation_catalog_keeps_pins_and_filters_archived_and_unassigned_by_membership() {
+    let fixture = Fixture::new();
+    let database = Connection::open(fixture.paths.codex_home.join("state_5.sqlite")).unwrap();
+    database.execute_batch("UPDATE threads SET archived=0, recency_at_ms=1000; UPDATE threads SET recency_at_ms=1 WHERE id='chat';").unwrap();
+    for index in 0..60 {
+        database.execute("INSERT INTO threads (id,title,cwd,source,thread_source,archived,recency_at_ms) VALUES (?,?,'/fixture/project','cli','user',0,?)", rusqlite::params![format!("navigation-{index}"),format!("列表 {index}"),2000 + index]).unwrap();
+    }
+    std::fs::write(
+        fixture.paths.codex_home.join(".codex-global-state.json"),
+        json!({
+            "pinned-thread-ids":["chat"],
+            "local-projects":{"A":{"name":"同名项目","rootPaths":["/fixture/project"]},"B":{"name":"同名项目","rootPaths":["/fixture/project"]}},
+            "thread-project-assignments":{"chat":{"projectKind":"local","projectId":"A"},"other":{"projectKind":"local","projectId":"B"}},
+        }).to_string(),
+    ).unwrap();
+    let history = codex_mobile_bridge::history::History::new(fixture.paths.codex_home.clone());
+    let page = history
+        .navigation_catalog(None, "", None, 30, false)
+        .unwrap();
+    let rows = page["threads"].as_array().unwrap();
+    assert_eq!(rows.len(), 31);
+    assert_eq!(rows[0]["id"], "chat");
+    assert_eq!(rows[0]["pinnedIndex"], 1);
+    assert!(page["nextCursor"].is_string());
+    let project = history
+        .navigation_catalog(Some("A"), "", None, 30, false)
+        .unwrap();
+    assert_eq!(project["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(project["threads"][0]["id"], "chat");
+    let unassigned = history
+        .navigation_catalog(Some(""), "", None, 30, false)
+        .unwrap();
+    assert!(unassigned["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["projectId"].is_null()));
+    assert!(history
+        .navigation_catalog(None, "", unassigned["nextCursor"].as_str(), 30, false)
+        .is_err());
+    database
+        .execute(
+            "UPDATE threads SET archived=1 WHERE id IN ('chat','other','navigation-0')",
+            [],
+        )
+        .unwrap();
+    let archived = history
+        .navigation_catalog(Some("A"), "", None, 30, true)
+        .unwrap();
+    assert_eq!(archived["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(archived["threads"][0]["id"], "chat");
+    assert_eq!(archived["threads"][0]["archived"], true);
+    let unassigned_archive = history
+        .navigation_catalog(Some(""), "", None, 30, true)
+        .unwrap();
+    assert_eq!(unassigned_archive["threads"][0]["id"], "navigation-0");
+}

@@ -144,6 +144,7 @@ function fixture(t, onUpdate) {
   Object.assign(globalThis, { document, window, EventSource, fetch: async () => Response.json({ local: true }) });
   const threadId = ref('first');
   const authenticated = ref(true);
+  const active = ref(true);
   const snapshots = [];
   const updates = [];
   const queues = [];
@@ -151,7 +152,7 @@ function fixture(t, onUpdate) {
   let expired = 0;
   const scope = effectScope();
   const stream = scope.run(() => useThreadStream({
-    threadId: () => threadId.value, authenticated: () => authenticated.value,
+    threadId: () => threadId.value, active: () => active.value, authenticated: () => authenticated.value,
     snapshot: (value) => snapshots.push(value), update: (value) => { onUpdate?.(value); updates.push(value); },
     queue: (value, thread) => queues.push({ value, thread }),
     queueError: (message, thread) => queueErrors.push({ message, thread }),
@@ -164,7 +165,7 @@ function fixture(t, onUpdate) {
       else globalThis[key] = value;
     }
   });
-  return { scope, stream, document, window, sources, threadId, authenticated, snapshots, updates, queues, queueErrors, expired: () => expired };
+  return { scope, stream, document, window, sources, threadId, authenticated, active, snapshots, updates, queues, queueErrors, expired: () => expired };
 }
 
 test('增量只更新变化轮次，保留更早历史及正文引用，确认消息后清理临时条目', () => {
@@ -583,4 +584,21 @@ test('紧凑工具更新按原 ID 替换并混合正文增量，保留历史顺�
   assert.equal(result[1].items[0], updated);
   assert.equal(result[1].items[1].text, '正文继续');
   assert.equal(command.output, '');
+});
+
+
+test('返回列表关闭正文订阅，隐藏期间无排版更新，重新打开沿检查点恢复', async t => {
+  const f = fixture(t); await settle();
+  f.sources[0].emit('snapshot', { thread: { id: 'first' }, turns: [], connection: 'live', checkpoint: 'saved-checkpoint' });
+  f.active.value = false; await settle();
+  assert.equal(f.sources[0].closed, true);
+  for (let i = 0; i < 20; i++) f.sources[0].emit('update', { connection: 'live', textAppends: [] });
+  assert.equal(f.updates.length, 0);
+  f.window.dispatchEvent(new Event('focus')); await settle();
+  assert.equal(f.sources.length, 1);
+  f.active.value = true; await settle();
+  assert.equal(f.sources.length, 2);
+  assert.match(f.sources[1].url, /checkpoint=saved-checkpoint/);
+  f.sources[1].emit('ready', { connection: 'live', checkpoint: 'saved-checkpoint' });
+  assert.equal(f.stream.status.value, 'connected');
 });

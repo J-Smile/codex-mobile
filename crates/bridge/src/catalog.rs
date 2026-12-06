@@ -121,18 +121,13 @@ impl CatalogFollow {
                                 None,
                                 if window.limit == 0 { 50 } else { window.limit },
                             )?
-                        } else if window.archived {
-                            history.archived_catalog(
-                                &window.query,
-                                window.cursor.as_deref(),
-                                window.limit,
-                            )?
                         } else {
-                            history.catalog(
+                            history.navigation_catalog(
                                 window.project_id.as_deref(),
                                 &window.query,
                                 window.cursor.as_deref(),
                                 window.limit,
+                                window.archived,
                             )?
                         };
                         data["projects"] = json!(history.projects()?);
@@ -315,14 +310,38 @@ pub async fn catalog(
     cursor: Option<&str>,
     limit: usize,
 ) -> Result<Value> {
-    read_catalog(
-        Scope::new(project, query)?,
-        cursor,
-        limit,
-        FILTERED_PAGE_READS,
-        |args| desktop.tools_call("list_threads", args, None, None),
-    )
-    .await
+    let scope = Scope::new(project, query)?;
+    let mut page = read_catalog(scope.clone(), cursor, limit, FILTERED_PAGE_READS, |args| {
+        desktop.tools_call("list_threads", args, None, None)
+    })
+    .await?;
+    let pins: Vec<Value> = normalize_recent(
+        desktop
+            .tools_call(
+                "list_threads",
+                json!({"mode":"recent","limit":1}),
+                None,
+                None,
+            )
+            .await?,
+    )?
+    .into_iter()
+    .filter(|thread| thread["pinnedIndex"].is_number())
+    .collect();
+    for thread in page["threads"].as_array_mut().unwrap() {
+        if let Some(pin) = pins.iter().find(|pin| pin["id"] == thread["id"]) {
+            thread["pinnedIndex"] = pin["pinnedIndex"].clone();
+        }
+    }
+    if cursor.is_none() && query.is_empty() {
+        page["threads"] = json!(merge_recent(
+            pins.into_iter()
+                .filter(|thread| scope.matches(thread))
+                .collect(),
+            page["threads"].as_array().unwrap()
+        ));
+    }
+    Ok(page)
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

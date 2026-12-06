@@ -647,7 +647,11 @@ impl Bridge {
                 }
                 crate::catalog::CatalogWindow {
                     recent: query.get("window").is_some_and(|value| value == "recent"),
-                    project_id: query.get("projectId").filter(|id| !id.is_empty()).cloned(),
+                    project_id: if query.get("unassigned").is_some_and(|value| value == "true") {
+                        Some(String::new())
+                    } else {
+                        query.get("projectId").filter(|id| !id.is_empty()).cloned()
+                    },
                     query: query
                         .get("query")
                         .map(|value| value.trim().chars().take(200).collect())
@@ -752,28 +756,28 @@ impl Bridge {
             if search.encode_utf16().count() > 200 {
                 return Err(BridgeError::invalid("搜索内容请控制在 200 字以内。"));
             }
-            if query.get("archived").is_some_and(|value| value == "true") {
-                return Ok(json_response(
-                    200,
-                    self.history.archived_catalog(
-                        search,
-                        query.get("cursor").map(String::as_str),
-                        30,
-                    )?,
-                ));
-            }
-            if self.session.capabilities()["catalog"] != true {
-                let mut page = self.history.catalog(
-                    query
-                        .get("projectId")
-                        .map(String::as_str)
-                        .filter(|id| !id.is_empty()),
+            let archived = query.get("archived").is_some_and(|value| value == "true");
+            let unassigned = query.get("unassigned").is_some_and(|value| value == "true");
+            let project_id = if unassigned {
+                Some("")
+            } else {
+                query
+                    .get("projectId")
+                    .map(String::as_str)
+                    .filter(|id| !id.is_empty())
+            };
+            if archived || unassigned || self.session.capabilities()["catalog"] != true {
+                let mut page = self.history.navigation_catalog(
+                    project_id,
                     search,
                     query.get("cursor").map(String::as_str),
                     30,
+                    archived,
                 )?;
-                page["historyOnly"] = json!(true);
-                self.desktop.apply_catalog_status(&mut page).await?;
+                page["historyOnly"] = json!(self.session.capabilities()["catalog"] != true);
+                if !archived {
+                    self.desktop.apply_catalog_status(&mut page).await?;
+                }
                 return Ok(json_response(200, page));
             }
             let project = if let Some(id) = query.get("projectId").filter(|s| !s.is_empty()) {

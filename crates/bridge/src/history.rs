@@ -372,6 +372,63 @@ impl History {
             false,
         )
     }
+    pub fn navigation_catalog(
+        &self,
+        project_id: Option<&str>,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        archived: bool,
+    ) -> Result<Value> {
+        let state = self.project_state()?;
+        let mut page = self.catalog_page(&state, project_id, query, cursor, limit, archived)?;
+        if !archived && query.is_empty() && cursor.is_none() {
+            let mut entries = IndexMap::<String, Value>::new();
+            for thread in self.pinned_threads(&state)? {
+                let matches = match project_id {
+                    None => true,
+                    Some("") => thread["projectId"].is_null(),
+                    Some(id) => thread["projectId"] == id,
+                };
+                if matches {
+                    entries.insert(thread["id"].as_str().unwrap().into(), thread);
+                }
+            }
+            for thread in page["threads"].as_array().unwrap() {
+                entries
+                    .entry(thread["id"].as_str().unwrap().into())
+                    .or_insert_with(|| thread.clone());
+            }
+            page["threads"] = json!(entries.into_values().collect::<Vec<_>>());
+        }
+        Ok(page)
+    }
+    fn pinned_threads(&self, state: &ProjectState) -> Result<Vec<Value>> {
+        if state.pins.is_empty() {
+            return Ok(vec![]);
+        }
+        let connection = self.state()?;
+        let mut statement = connection.prepare(
+            "SELECT id,name,title,cwd,model,reasoning_effort,project_id,recency_at_ms,source,history_mode FROM threads WHERE archived=0 AND source IN ('vscode','cli') AND (thread_source IN ('user','agent_created_thread') OR thread_source IS NULL) AND id IN (SELECT value FROM json_each(?))",
+        )?;
+        let mut threads = statement
+            .query_map([json!(state.pins).to_string()], catalog_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.apply_read_states(&mut threads)?;
+        threads.sort_by_key(|thread| state.pins.iter().position(|id| *id == thread["id"]));
+        for thread in &mut threads {
+            assign_project(state, thread);
+            thread["pinnedIndex"] = json!(
+                state
+                    .pins
+                    .iter()
+                    .position(|id| *id == thread["id"])
+                    .unwrap()
+                    + 1
+            );
+        }
+        Ok(threads)
+    }
     fn apply_read_states(&self, threads: &mut [Value]) -> Result<()> {
         let connection = self.state()?;
         let ids: Vec<_> = threads
@@ -418,7 +475,25 @@ impl History {
         ];
         let mut params: Vec<SqlValue> = vec![];
         let mut project_path = "";
-        if let Some(id) = project_id {
+        // 空字符串只在 HTTP 边界由 unassigned=true 转入，表示真实的未分配归属。
+        if project_id == Some("") {
+            clauses.push("(id IN (SELECT value FROM json_each(?)) OR (id NOT IN (SELECT value FROM json_each(?)) AND (project_id IS NULL OR project_id NOT IN (SELECT value FROM json_each(?)))))");
+            let unassigned = state
+                .assignments
+                .iter()
+                .filter(|(_, project)| project.is_none())
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>();
+            params.extend([
+                json!(unassigned).to_string().into(),
+                json!(state.assignments.keys().collect::<Vec<_>>())
+                    .to_string()
+                    .into(),
+                json!(state.desktop_ids.keys().collect::<Vec<_>>())
+                    .to_string()
+                    .into(),
+            ]);
+        } else if let Some(id) = project_id {
             let project = state
                 .projects
                 .get(id)
@@ -443,7 +518,16 @@ impl History {
                     .map_or(SqlValue::Null, SqlValue::Text),
             ]);
         }
-        let mut scope = json!([project_id.unwrap_or(""), project_path, query]).to_string();
+        let mut scope = json!([
+            if project_id == Some("") {
+                "__unassigned__"
+            } else {
+                project_id.unwrap_or("")
+            },
+            project_path,
+            query
+        ])
+        .to_string();
         if archived {
             scope.push_str(":archived");
         }
@@ -487,6 +571,9 @@ impl History {
         for row in &mut rows {
             assign_project(state, row);
             row["archived"] = json!(archived);
+            if let Some(index) = state.pins.iter().position(|id| *id == row["id"]) {
+                row["pinnedIndex"] = json!(index + 1);
+            }
         }
         let next = rows
             .last()
@@ -501,21 +588,8 @@ impl History {
         let state = self.project_state()?;
         let page = self.catalog_page(&state, None, "", cursor, limit, false)?;
         let mut entries = IndexMap::<String, Value>::new();
-        if cursor.is_none() && !state.pins.is_empty() {
-            let pins = &state.pins;
-            let connection = self.state()?;
-            let mut statement = connection.prepare(
-                    "SELECT id,name,title,cwd,model,reasoning_effort,project_id,recency_at_ms,source,history_mode FROM threads WHERE archived=0 AND source IN ('vscode','cli') AND (thread_source IN ('user','agent_created_thread') OR thread_source IS NULL) AND id IN (SELECT value FROM json_each(?))",
-                )?;
-            let mut threads = statement
-                .query_map([json!(pins).to_string()], catalog_row)?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            self.apply_read_states(&mut threads)?;
-            threads.sort_by_key(|thread| pins.iter().position(|id| *id == thread["id"]));
-            for mut thread in threads {
-                assign_project(&state, &mut thread);
-                thread["pinnedIndex"] =
-                    json!(pins.iter().position(|id| *id == thread["id"]).unwrap() + 1);
+        if cursor.is_none() {
+            for thread in self.pinned_threads(&state)? {
                 entries.insert(thread["id"].as_str().unwrap().into(), thread);
             }
         }

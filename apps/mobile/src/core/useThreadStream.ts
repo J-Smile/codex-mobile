@@ -84,6 +84,7 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
 export function useThreadStream(options: {
   threadId: () => string;
   authenticated: () => boolean;
+  active?: () => boolean;
   snapshot: (snapshot: StreamSnapshot, initial: boolean) => void;
   update: (update: StreamUpdate) => void;
   queue?: (queue: QueueSnapshot | null, threadId: string) => void;
@@ -149,7 +150,7 @@ export function useThreadStream(options: {
 
   function connect() {
     close();
-    if (document.hidden || !options.authenticated() || !options.threadId()) return;
+    if (document.hidden || options.active?.() === false || !options.authenticated() || !options.threadId()) return;
     const threadId = options.threadId();
     let initial = true;
     const url = checkpoint
@@ -240,6 +241,7 @@ export function useThreadStream(options: {
   }
 
   function resume(event?: Event) {
+    if (options.active?.() === false) { close(); return; }
     if (document.hidden) {
       returnedFromBackground = true;
       cancelSessionCheck();
@@ -261,7 +263,7 @@ export function useThreadStream(options: {
 
   // 浏览器未报告断线时，连续三个心跳周期无响应也重新拉取快照。
   const watchdog = setInterval(() => {
-    if (document.hidden || !options.authenticated() || !options.threadId() || sessionCheck) return;
+    if (document.hidden || options.active?.() === false || !options.authenticated() || !options.threadId() || sessionCheck) return;
     if (status.value === 'disconnected') {
       // 中转心跳不代表 core 订阅仍在工作；有限补订阅，持续失败保留错误供手动重试。
       if (recoveryAttempts >= 3) return;
@@ -282,6 +284,10 @@ export function useThreadStream(options: {
     loading.value = !!threadId && authenticated;
     connect();
   }, { immediate: true });
+  if (options.active) watch(options.active, active => {
+    if (!active) { close(); loading.value = false; }
+    else resume();
+  });
   document.addEventListener('visibilitychange', resume);
   window.addEventListener('online', resume);
   window.addEventListener('pageshow', resume);

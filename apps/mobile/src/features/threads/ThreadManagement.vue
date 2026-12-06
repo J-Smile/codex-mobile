@@ -46,6 +46,7 @@ async function apply(action: 'rename' | 'pin' | 'read' | 'archive' | 'delete') {
 <template>
   <NativeSheet :open="open" :labelledby="titleId" :dismissible="!busy" panel-class="settings-modal thread-management" @close="emit('close')" @after-close="emit('after-close')">
     <section>
+      <p class="management-title">{{ thread?.title || '未命名聊天' }}</p>
       <header class="modal-heading"><h2 :id="titleId">管理聊天</h2><button type="button" class="icon-button" aria-label="关闭聊天管理" :disabled="!!busy" @click="emit('close')"><Close /></button></header>
       <template v-if="thread">
         <form v-if="capabilities.threadRename" class="thread-rename" @submit.prevent="apply('rename')">
@@ -72,6 +73,7 @@ async function apply(action: 'rename' | 'pin' | 'read' | 'archive' | 'delete') {
 </template>
 
 <style scoped>
+.management-title { margin: 0 0 12px; overflow-wrap: anywhere; color: var(--muted); font-size: 14px; }
 .thread-rename { display: flex; flex-wrap: wrap; gap: 8px; padding-block: 12px; }
 .thread-rename label { width: 100%; margin: 0; font-size: 14px; }
 .thread-rename input { flex: 1; min-width: 0; min-height: 44px; font-size: 16px; }

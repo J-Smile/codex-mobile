@@ -285,7 +285,6 @@ async function verifyConnectionRecovery(page) {
   await recovered(3);
   await fail();
   await page.getByRole('button', { name: '返回项目与聊天' }).click();
-  await page.getByRole('button', { name: '查看全部聊天' }).click();
   await page.locator('.browser-thread').filter({ has: page.getByText(source.title, { exact: true }) }).click();
   await recovered(4);
   await fail();
@@ -298,10 +297,10 @@ async function verifyConnectionRecovery(page) {
 
 async function verifyHistoryReturn(page) {
   await page.goto(origin);
-  await page.getByRole('button', { name: '查看全部聊天' }).click();
-  const query = page.getByRole('searchbox', { name: '搜索全部聊天' });
+  await page.getByRole('button', { name: '搜索聊天', exact: true }).click();
+  const query = page.getByRole('searchbox', { name: '搜索聊天', exact: true });
   await query.fill('隔离');
-  const row = page.locator('.browser-thread').filter({ has: page.getByText(source.title, { exact: true }) });
+  const row = page.getByRole('dialog', { name: '搜索聊天', exact: true }).locator('.browser-thread').filter({ has: page.getByText(source.title, { exact: true }) });
   await row.click();
   const back = page.getByRole('button', { name: '返回项目与聊天' });
   await back.waitFor();
@@ -317,7 +316,7 @@ async function verifyHistoryReturn(page) {
   await row.click();
   await page.reload();
   await back.click();
-  await page.getByRole('button', { name: '查看全部聊天' }).waitFor();
+  await page.getByRole('button', { name: '搜索聊天', exact: true }).waitFor();
   assert.equal(new URL(page.url()).searchParams.has('thread'), false);
 }
 
@@ -1058,16 +1057,16 @@ try {
       await input.waitFor();
       await page.getByText('项目已完成构建。下一步可以从左侧切换到另一条对话，继续检查其任务进度。', { exact: true }).waitFor();
       const unopenedRows = page.locator('.navigation-pane .thread-button').filter({ hasText: referencedChat.title });
-      assert.equal(await unopenedRows.count(), 3, '同一聊天在最近、项目和置顶中展示');
+      assert.equal(await unopenedRows.count(), 1, '同一聊天只展示一次');
       assert.equal(await unopenedRows.locator('.thread-executing').count(), 0);
       scenario.catalogStatus = 'active';
       await unopenedRows.locator('.thread-executing').first().waitFor({ state: 'attached', timeout: 5_000 });
-      assert.equal(await unopenedRows.locator('.thread-executing').count(), 3, '未打开聊天自动发现运行状态');
+      assert.equal(await unopenedRows.locator('.thread-executing').count(), 1, '未打开聊天自动发现运行状态');
       scenario.catalogStatus = 'idle';
       scenario.catalogUnread = true;
       await unopenedRows.locator('.thread-unread').first().waitFor({ state: 'attached', timeout: 5_000 });
       assert.equal(await unopenedRows.locator('.thread-executing').count(), 0);
-      assert.equal(await unopenedRows.locator('.thread-unread').count(), 3, '完成后的真实未读回复同步到三处列表');
+      assert.equal(await unopenedRows.locator('.thread-unread').count(), 1, '完成后的真实未读回复同步到列表');
       assert.equal(calls.some(call => call.scenario === scenario.name && call.viewport === viewport.width && call.path === '/api/threads/' + referencedChat.id + '/events'), false, '刷新目录不点击或订阅未打开聊天');
       await page.locator('.turn-duration').getByText('用时 1 分钟 22 秒', { exact: true }).waitFor();
       await page.getByText('正在核对合成项目的构建记录。', { exact: true }).waitFor();
@@ -1380,6 +1379,7 @@ try {
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
 }
+await import('./chat-list.mjs');
 await import('./desktop-update.mjs');
 await import('./usage-streaming.mjs');
 await import('./service-worker-update.mjs');

@@ -403,7 +403,7 @@ try {
       await page.getByRole('menuitem',{name:'管理聊天',exact:true}).click();
       await page.getByRole('button',{name:'归档聊天',exact:true}).click();
       await page.locator('.thread-management').waitFor({state:'hidden'});
-      await page.getByRole('button',{name:'已归档聊天',exact:true}).click();
+      await page.getByRole('button',{name:'已归档',exact:true}).click();
       await page.locator('.thread-browser').getByRole('button').filter({hasText:thread.title}).click();
       await page.getByRole('heading',{name:'合成重命名',exact:true}).waitFor();
       await page.getByRole('button',{name:'对话更多操作',exact:true}).click();
@@ -493,14 +493,12 @@ try {
       await composer.fill('保留的桌面草稿');
       const searchTrigger = page.getByRole('button', { name: '搜索聊天', exact: true });
       await searchTrigger.click();
-      const searchDialog = page.getByRole('dialog', { name: '搜索全部聊天', exact: true });
-      const searchInput = searchDialog.getByRole('searchbox', { name: '搜索全部聊天', exact: true });
+      const searchDialog = page.getByRole('dialog', { name: '搜索聊天', exact: true });
+      const searchInput = searchDialog.getByRole('searchbox', { name: '搜索聊天', exact: true });
       await searchInput.waitFor();
-      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '搜索全部聊天');
-      await page.keyboard.press('ArrowDown');
-      assert.equal(await searchDialog.getByRole('button', { name: '新聊天', exact: true }).evaluate(el => el === document.activeElement), true);
-      await page.keyboard.press('ArrowUp');
-      assert.equal(await searchInput.evaluate(el => el === document.activeElement), true);
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '搜索聊天');
+      assert.equal(await searchDialog.getByText('输入聊天名称', { exact: true }).count(), 1);
+      assert.equal(await searchDialog.getByRole('button', { name: '新聊天', exact: true }).count(), 0);
       await searchInput.fill('Mobile');
       await searchDialog.locator('.browser-thread').first().waitFor();
       assert.ok(state.calls.some(call => call.path === '/api/thread-catalog' && new URLSearchParams(call.query).get('query') === 'Mobile'));
