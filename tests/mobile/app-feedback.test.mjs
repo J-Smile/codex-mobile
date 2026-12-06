@@ -1,3 +1,4 @@
+import { InteractionReplyState } from '../../apps/mobile/src/features/conversation/interactions.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -20,7 +21,7 @@ function fixture(t, request) {
     stopping: ref(false), streamStatus: ref('connected'), error: ref(''), capabilities: ref({ desktopNavigation: false }),
     usageOpen: ref(false), historyCursor: ref('older'), changedFileCount: ref(3), newChat: ref(false),
     connectionError: ref(''), composerMenu: ref(false), chatMenu: ref(false), contextOpen: ref(false), notice: ref(''),
-    interactions: ref([{ id: 'question' }]), interactionState: ref({ expanded: true, pending: true }),
+    interactionReplies: ref(new InteractionReplyState()), interactions: ref([{ id: 'question' }]), interactionState: ref({ expanded: true, pending: true }),
     delegationOpen: ref(false), threads: ref([{ id: 'fixture-chat' }]),
     pendingMessages: ref([]), drafts: { 'fixture-chat': '保留的草稿' }, modelDrafts: { 'fixture-chat': {model:'selected-model'} },
   };
@@ -28,7 +29,7 @@ function fixture(t, request) {
   let entries = 0;
   const submissions = submissionFixture(t, call => emptyOperations(call.url));
   submissions.operationsReady.value = true;
-  const bindings = { ...state, submissions, request, ApiError, threadUrl, nextTick, enterApp: async () => { entries++; },
+  const bindings = { ...state, InteractionReplyState, submissions, request, ApiError, threadUrl, nextTick, enterApp: async () => { entries++; },
     voice: { clear: () => cleared.push('voice') }, conversationHistory: { clear: () => cleared.push('history') },
     goalDrafts: { clear() {} }, createdDrafts: new Map(), attachments: { clearAll: () => cleared.push('attachments') } };
   const actions = new Function(...Object.keys(bindings), compiled + '\nreturn { login, disconnectBrowser, stopTurn, openDesktop };')(...Object.values(bindings));

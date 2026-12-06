@@ -286,7 +286,7 @@ async function verifyConnectionRecovery(page) {
   await fail();
   await page.getByRole('button', { name: '返回项目与聊天' }).click();
   await page.getByRole('button', { name: '查看全部聊天' }).click();
-  await page.getByRole('button', { name: source.title, exact: true }).click();
+  await page.locator('.browser-thread').filter({ has: page.getByText(source.title, { exact: true }) }).click();
   await recovered(4);
   await fail();
   await page.reload();
@@ -301,7 +301,7 @@ async function verifyHistoryReturn(page) {
   await page.getByRole('button', { name: '查看全部聊天' }).click();
   const query = page.getByRole('searchbox', { name: '搜索全部聊天' });
   await query.fill('隔离');
-  const row = page.getByRole('button', { name: source.title, exact: true });
+  const row = page.locator('.browser-thread').filter({ has: page.getByText(source.title, { exact: true }) });
   await row.click();
   const back = page.getByRole('button', { name: '返回项目与聊天' });
   await back.waitFor();
@@ -1105,7 +1105,8 @@ try {
       }) + '\n\n');
       publishActive();
       const activeProcess = page.locator('.turn').last();
-      await activeProcess.locator('.agent-progress').waitFor();
+      await activeProcess.getByText('正在检查下一轮构建。', { exact: true }).waitFor();
+      await activeProcess.locator('.tool-title.execution-sheen').waitFor();
       assert.equal(await activeProcess.locator(':scope > .activity-group.activity-running > .activity-toggle').count(), 0, '运行时去掉重复的顶部状态');
       assert.equal(await activeProcess.locator('.tool-card').count(), 2, '单条已完成命令直接显示摘要，当前运行项独立显示');
       assert.equal(await activeProcess.locator('.tool-card[data-expanded="true"]').count(), 0, '命令输出默认收起');
@@ -1314,6 +1315,7 @@ try {
       await compact.waitFor({ state: 'detached' });
       await page.getByRole('dialog', { name: '本轮文件改动列表' }).waitFor({ state: 'detached' });
       await active.getByText('用时 2 秒', { exact: true }).waitFor();
+      await active.locator('.working-indicator').waitFor({ state: 'detached' });
       assert.equal(await active.locator('.execution-sheen').count(), 0);
       assert.equal(await active.locator('.file-summary-entry').count(), 3);
       await active.scrollIntoViewIfNeeded();

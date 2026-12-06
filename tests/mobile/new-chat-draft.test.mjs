@@ -28,7 +28,7 @@ function fixture(t, respond = async () => ({ threadId: 'created-chat' })) {
     modelDrafts: reactive({}), operationsReady: ref(true), unresolvedOperations: ref([]),
     imagesUploading: ref(false), imageErrors: ref(false), streamStatus: ref('connected'),
     active: ref(false), queueState: ref(null), pendingMessages: ref([]),
-    turns: ref([]), historyCursor: ref(null), changedFileCount: ref(0), interactions: ref([]),
+    turns: ref([]), historyCursor: ref(null), changedFileCount: ref(0), interactions: ref([]), interactionsReady: ref(false),
     error: ref(''), threads: ref([]), capabilities: ref({create:false, images:true}), notice:ref(''),
   };
   const images = ref([{ id: 'a'.repeat(32) + '.png', name: '手机截图.png', url: '/api/images/test' }]);

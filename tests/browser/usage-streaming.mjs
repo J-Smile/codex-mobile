@@ -164,17 +164,17 @@ try {
       await sheen.waitFor({ state: 'detached' });
       turns.at(-1).status = 'completed'; publish();
       await page.clock.runFor(350);
-      await page.locator('.turn').last().locator(':scope > .activity-group > .activity-toggle').click();
+      await page.locator('.turn').last().locator('.working-indicator').waitFor({ state: 'detached' });
       await page.clock.runFor(64);
       const readProgress = await page.locator('#md-new-turn').innerText();
       await page.clock.runFor(256);
-      assert.equal(await page.locator('#md-new-turn').innerText(), readProgress, '展开已读进度不重播渐显');
+      assert.equal(await page.locator('#md-new-turn').innerText(), readProgress, '完成后的已读进度保留正文且不重播渐显');
       await page.screenshot({ path: path.join(output, `progress-${viewport.width}-${reducedMotion}.png`) });
       turns[0].status = 'completed';
       turns[0].items.push({ id: 'completion', type: 'agentMessage', text: '::browser-complete{title="Checked reference page availability"}' }); publish();
-      await page.locator('#md-completion').waitFor({ state: 'attached' });
+      await page.locator('.completion-status').waitFor({ state: 'attached' });
       await page.clock.runFor(450);
-      assert.equal((await page.locator('#md-completion').innerText()).trim(), '浏览器操作已结束。');
+      assert.equal((await page.locator('.completion-status').innerText()).trim(), 'Checked reference page availability');
       if (viewport.width < 1000) {
         await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
         await page.clock.runFor(350);
