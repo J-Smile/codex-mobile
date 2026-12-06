@@ -1718,7 +1718,7 @@ onUnmounted(() => {
                 </span>
                 <ArrowRight class="work-thread-chevron" aria-hidden="true" />
               </button>
-              <button type="button" class="list-manage icon-button" :aria-label="'管理聊天：' + thread.title" @click="manageFromList(thread)"><MoreFilled /></button>
+              <button v-if="desktopWorkspace" type="button" class="list-manage icon-button" :aria-label="'管理聊天：' + thread.title" @click="manageFromList(thread)"><MoreFilled /></button>
             </motion.div>
           </AnimatePresence>
           <p v-else-if="loadingThreads" class="empty-list navigation-list-state muted" role="status"><Loading class="is-spin" aria-hidden="true" />正在读取聊天…</p>
