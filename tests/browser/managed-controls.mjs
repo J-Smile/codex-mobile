@@ -92,7 +92,7 @@ const server = http.createServer(async (request, response) => {
     }
     if (url.pathname.endsWith('/history')) return json(snapshot());
     if (url.pathname.includes('/interactions/')) {
-      if (state.formError) return json({ message: state.formError }, 400);
+      if (state.formError) return json({ message: state.formError, outcome: 'not-dispatched' }, 400);
       if (state.confirmReply) {
         state.interactions[0].deliveryStatus = 'confirming'; state.interactions[0].replySupported = false;
         publish(); return json({ resolved: false });
