@@ -18,6 +18,7 @@ export interface Desktop {
   publicKey: string;
   name: string;
   phone: PhoneIdentity;
+  authorization?: 'account';
 }
 export type PairingTarget = Pick<Desktop, 'id' | 'name'>;
 export type PairingInvitation = Invitation & { id: string };
@@ -103,4 +104,13 @@ export async function linkDesktop(desktopId: string, code: string) {
   if (response.status === 401) throw new Error('登录已过期，请重新登录后扫码。');
   if (response.status === 409 || response.status === 410) throw new Error('二维码已用过或过期，请在电脑上重新生成。');
   if (!response.ok) throw new Error('暂时无法添加这台电脑，请重试。');
+}
+
+export async function grantDesktopAccess(id: string, publicKey: string) {
+  const response = await fetch('/relay/account/desktops/' + encodeURIComponent(id) + '/access', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ publicKey }), cache: 'no-store', redirect: 'error',
+  });
+  if (response.status === 401) throw new Error('登录已过期，请重新登录后授权。');
+  if (!response.ok) throw new Error('手机已配对，但电脑互访授权未完成。请确认云中转已更新，再重新扫码。');
 }

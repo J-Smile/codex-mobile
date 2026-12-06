@@ -23,6 +23,7 @@ async fn status(state: State<'_, AppState>) -> Result<Value> {
     state.host.status().await
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // 保持现有 Tauri 命令参数，日期筛选为可选扩展。
 async fn read_usage(
     state: State<'_, AppState>,
     period: &str,
@@ -31,18 +32,27 @@ async fn read_usage(
     threads: bool,
     search: Option<&str>,
     cursor: Option<&str>,
+    date: Option<&str>,
 ) -> Result<Value> {
     let app =
         state.host.app().await.ok_or_else(|| {
             BridgeError::unavailable("连接服务未启动，请在手机连接页启动后重试。")
         })?;
-    let query = UsageQuery::parse(period, time_zone, std::time::SystemTime::now().into())?;
+    let query =
+        UsageQuery::parse(period, time_zone, std::time::SystemTime::now().into())?.on_day(date)?;
     let usage = app.usage().await?;
-    if threads {
-        usage.threads(&query, 30, search.unwrap_or(""), cursor)
-    } else {
-        usage.overview(&query, thread_id)
-    }
+    let thread = thread_id.map(str::to_string);
+    let search = search.unwrap_or("").to_string();
+    let cursor = cursor.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        if threads {
+            usage.threads(&query, 30, &search, cursor.as_deref())
+        } else {
+            usage.overview(&query, thread.as_deref())
+        }
+    })
+    .await
+    .map_err(|error| BridgeError::unavailable(error.to_string()))?
 }
 #[tauri::command]
 fn get_autostart(app: tauri::AppHandle) -> Result<bool> {
@@ -70,9 +80,24 @@ async fn start_service(state: State<'_, AppState>) -> Result<Value> {
     state.host.status().await
 }
 #[tauri::command]
-async fn configure_relay(state: State<'_, AppState>, url: &str, name: &str) -> Result<Value> {
+async fn configure_relay(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    url: &str,
+    name: &str,
+) -> Result<Value> {
+    let _opening = state.workspace_open.lock().await;
+    let previous = state.host.status().await?;
     state.host.configure_relay(url, name, "").await?;
-    state.host.status().await
+    let current = state.host.status().await?;
+    if previous["relay"]["url"] != current["relay"]["url"] {
+        if let Some(view) = app.get_webview("workspace-remote") {
+            view.close().map_err(|error| {
+                codex_mobile_bridge::BridgeError::unavailable(error.to_string())
+            })?;
+        }
+    }
+    Ok(current)
 }
 #[tauri::command]
 async fn relay_approval(state: State<'_, AppState>, login_key: Option<&str>) -> Result<Value> {
@@ -374,6 +399,13 @@ fn main() {
                 let _ = workspace::resize(window);
             }
         })
-        .run(tauri::generate_context!())
-        .expect("无法启动 Codex Mobile 桌面程序");
+        .build(tauri::generate_context!())
+        .expect("无法启动 Codex Mobile 桌面程序")
+        .run(|_app, _event| {
+            // macOS 点击已运行应用的图标不会再启动进程，需要单独恢复窗口。
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                open_mobile(_app);
+            }
+        });
 }

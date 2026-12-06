@@ -42,7 +42,7 @@ function fixture(t, component, input, requestItem) {
 test('断线的执行摘要等待同步，保持缓存状态和展开选择，恢复后重新显示执行状态', t => {
   const item = { id: 'cmd', type: 'commandExecution', command: 'npm test', status: 'inProgress' };
   const { app, props } = fixture(t, 'ActivityGroup', { items: [item], running: true });
-  assert.equal(app.label.value, '正在运行命令');
+  assert.equal(app.label.value, '正在运行 npm test');
   assert.equal(app.expanded.value, true);
   props.live = false;
   assert.equal(app.label.value, '等待连接同步…');
@@ -50,14 +50,14 @@ test('断线的执行摘要等待同步，保持缓存状态和展开选择，�
   assert.equal(props.items[0].status, 'inProgress');
   app.expandedByUser.value = false;
   props.live = true;
-  assert.equal(app.label.value, '正在运行命令');
+  assert.equal(app.label.value, '正在运行 npm test');
   assert.equal(app.expanded.value, false);
   props.items[0].status = 'completed';
   props.running = false;
   props.live = false;
-  assert.equal(app.label.value, '运行了 1 个命令');
+  assert.equal(app.label.value, '已运行 npm test');
   props.items[0].status = 'failed';
-  assert.equal(app.label.value, '执行遇到问题');
+  assert.equal(app.label.value, '未成功 npm test');
 });
 
 test('长正文自动读取全文，追加不重取，迟到更正版本和切聊天回执被丢弃', async t => {
@@ -142,10 +142,12 @@ test('桌面过程完成后默认收起，失败自动展开，用户选择在�
   assert.equal(app.rows.value.length, 3);
   props.items[1].status = 'failed';
   assert.equal(app.expanded.value, true);
-  assert.equal(app.label.value, '执行遇到问题');
+  assert.equal(app.label.value, '运行了命令 · 已查看 1 张图像');
+  assert.equal(app.failureCount.value, 1);
   props.completed = true;
   assert.equal(app.expanded.value, false, '整轮完成后，过程中的失败记录仍可从摘要展开');
-  assert.equal(app.label.value, '查看执行过程 · 含失败记录');
+  assert.equal(app.label.value, '运行了命令 · 已查看 1 张图像');
+  assert.equal(app.failureCount.value, 1);
   app.expandedByUser.value = true;
   assert.equal(app.expanded.value, true);
   app.expandedByUser.value = false;
@@ -173,7 +175,8 @@ test('桌面完成耗时放在回复前，过程摘要保留失败记录而不�
   assert.equal(app.duration.value, '用时 1 分钟 22 秒');
   const { app: group } = fixture(t, 'ActivityGroup', { running: false, completed: true, summary: app.duration.value,
     items: [{ id: 'cmd', type: 'commandExecution', status: 'failed' }] });
-  assert.equal(group.label.value, '用时 1 分钟 22 秒 · 含失败记录');
+  assert.equal(group.label.value, '用时 1 分钟 22 秒');
+  assert.equal(group.failureCount.value, 1);
   assert.equal(group.expanded.value, false);
 });
 

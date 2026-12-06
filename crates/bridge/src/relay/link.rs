@@ -115,10 +115,19 @@ impl DesktopSender {
 
 pub(super) enum DesktopEvent {
     Ready,
-    Open(String),
-    Batch { session: String, bytes: Bytes },
+    Open {
+        session: String,
+        peer: Option<String>,
+    },
+    Batch {
+        session: String,
+        bytes: Bytes,
+    },
     Close(String),
-    Approval { request: String, proof: Vec<u8> },
+    Approval {
+        request: String,
+        proof: Vec<u8>,
+    },
 }
 
 pub(super) struct DesktopLink {
@@ -138,6 +147,7 @@ impl DesktopLink {
             .get(sender.endpoint.as_ref())
             .bearer_auth(sender.token.as_ref())
             .header("x-codex-desktop-name", URL_SAFE_NO_PAD.encode(name))
+            .header("x-codex-workspace", "1")
             .send()
             .await?;
         if response.status() == reqwest::StatusCode::FORBIDDEN {
@@ -185,10 +195,23 @@ impl DesktopLink {
                     "ready" => return Ok(DesktopEvent::Ready),
                     "open" | "close" if valid_session(data) => {
                         return Ok(if event == "open" {
-                            DesktopEvent::Open(data.into())
+                            DesktopEvent::Open {
+                                session: data.into(),
+                                peer: None,
+                            }
                         } else {
                             DesktopEvent::Close(data.into())
                         })
+                    }
+                    "workspace-open"
+                        if valid_session(id)
+                            && data.len() == 64
+                            && data.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+                    {
+                        return Ok(DesktopEvent::Open {
+                            session: id.into(),
+                            peer: Some(data.into()),
+                        });
                     }
                     "frame" if valid_session(id) => {
                         return Ok(DesktopEvent::Batch {

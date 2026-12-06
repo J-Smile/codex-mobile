@@ -10,7 +10,7 @@ import RelayDeviceRow from './RelayDeviceRow.vue';
 import RelayServerLatency from './RelayServerLatency.vue';
 import RelayWelcomePreview from './RelayWelcomePreview.vue';
 import { requestDesktopApproval } from './desktopApproval';
-import { forgetDesktop, linkDesktop, loadDesktops, readPairingInvitation, removeAccountDesktop, saveDesktop, type Desktop, type PairingInvitation, type PairingTarget } from './devices';
+import { forgetDesktop, grantDesktopAccess, linkDesktop, loadDesktops, readPairingInvitation, removeAccountDesktop, saveDesktop, type Desktop, type PairingInvitation, type PairingTarget } from './devices';
 import { createPasskey, signInWithPasskey, signUpWithPasskey, supportsPasskeys } from './passkeys';
 import { useRelayLatency } from './useRelayLatency';
 
@@ -25,12 +25,14 @@ interface AccountDirectory {
   name: string;
   hasPasskey?: boolean;
   accountEvents?: boolean;
-  desktops: { id: string; name: string; online: boolean }[];
+  sourceDesktopId?: string;
+  desktops: { id: string; name: string; online: boolean; publicKey?: string }[];
 }
 const account = shallowRef<AccountDirectory>();
 const directoryHeading = ref<HTMLElement>();
 const desktops = shallowRef<Desktop[]>([]);
 const active = shallowRef<Desktop>();
+const workspaceApp = ref<{ prepareDeviceSwitch: () => boolean }>();
 const pickerOpen = ref(false);
 const scanOpen = ref(false);
 const pairingTarget = shallowRef<PairingTarget>();
@@ -60,9 +62,15 @@ const remove = ref('');
 const removing = ref('');
 const pageVisible = ref(!document.hidden);
 const statusKnown = ref(false);
+const workspaceIdentity = props.desktopWorkspace ? createPhoneIdentity() : undefined;
+const connectionDesktops = computed<Desktop[]>(() => {
+  if (!account.value?.sourceDesktopId || !workspaceIdentity) return desktops.value;
+  return account.value.desktops.flatMap(device => device.publicKey && device.id !== account.value?.sourceDesktopId
+    ? [{ id: device.id, name: device.name, publicKey: device.publicKey, phone: workspaceIdentity, authorization: 'account' as const }] : []);
+});
 const deviceRows = computed(() => {
-  const paired = new Map(desktops.value.map(desktop => [desktop.id, desktop]));
-  return (account.value?.desktops || []).map(({ id, name, online }) => ({
+  const paired = new Map(connectionDesktops.value.map(desktop => [desktop.id, desktop]));
+  return (account.value?.desktops || []).filter(device => device.id !== account.value?.sourceDesktopId).map(({ id, name, online }) => ({
     id, name, paired: paired.get(id),
     online: statusKnown.value && online,
     status: statusKnown.value ? (online ? '在线' : '离线') : '状态未知',
@@ -98,7 +106,7 @@ watch(
     let events: EventSource | undefined;
     function apply(current: AccountDirectory | undefined) {
       if (stopped) return;
-      if (!current || current.id !== accountId) { location.reload(); return; }
+      if (!current || current.id !== accountId) { releaseConnection?.(); active.value = undefined; account.value = undefined; location.reload(); return; }
       account.value = current;
       statusKnown.value = true;
       if (active.value && !current.desktops.some(item => item.id === active.value?.id)) {
@@ -230,6 +238,7 @@ async function signOut() {
 
 function choose(desktop?: Desktop, accountId = account.value?.id) {
   if (!accountId) return;
+  if (desktop && active.value && !workspaceApp.value?.prepareDeviceSwitch()) { closePicker(); return; }
   const key = selectionKey(accountId);
   if (desktop) localStorage.setItem(key, desktop.id);
   else localStorage.removeItem(key);
@@ -241,16 +250,17 @@ function choose(desktop?: Desktop, accountId = account.value?.id) {
 function directoryUrl() {
   const url = new URL('/', location.origin);
   if (props.desktopWorkspace) url.searchParams.set('workspace', 'desktop');
+  if (new URL(location.href).searchParams.get('client') === 'native') url.searchParams.set('client', 'native');
   return url;
 }
 
 function selectDesktop(target: PairingTarget, desktop?: Desktop) {
   if (removing.value) return;
   if (!desktop) {
+    if (props.desktopWorkspace) { error.value = '请在手机上重新扫描这台电脑的二维码，确认允许账号内电脑互访。'; return; }
     error.value = '';
     pairingTarget.value = target;
-    if (props.desktopWorkspace) pickerOpen.value = true;
-    else scanOpen.value = true;
+    scanOpen.value = true;
   } else if (desktop.id === active.value?.id) {
     if (account.value) localStorage.setItem(selectionKey(account.value.id), desktop.id);
     closePicker();
@@ -259,8 +269,10 @@ function selectDesktop(target: PairingTarget, desktop?: Desktop) {
   }
 }
 
-async function add(value: string | PairingInvitation = link.value) {
-  if (pairing.value || removing.value) return;
+const binding = shallowRef<PairingInvitation>();
+
+async function add(value: string | PairingInvitation = link.value, confirmed = false) {
+  if (props.desktopWorkspace || pairing.value || removing.value) return;
   scanOpen.value = false;
   error.value = '';
   accountError.value = '';
@@ -268,6 +280,7 @@ async function add(value: string | PairingInvitation = link.value) {
   let pending: RelayConnection | undefined;
   try {
     const invitation = typeof value === 'string' ? await readPairingInvitation(value, pairingTarget.value) : value;
+    if (invitation.expiresAt <= Date.now()) throw new Error('二维码已过期，请在电脑上重新生成。');
     const { id } = invitation;
     const currentAccount = account.value?.id;
     const accountId = invitation.version === 2 ? invitation.accountId : currentAccount;
@@ -278,9 +291,15 @@ async function add(value: string | PairingInvitation = link.value) {
     if (currentAccount && currentAccount !== accountId) {
       throw new Error('这台电脑属于其他账号，请退出当前账号后重试。');
     }
+    if (!confirmed) {
+      binding.value = invitation;
+      pickerOpen.value = false;
+      return;
+    }
+    binding.value = undefined;
     const saved = (currentAccount ? desktops.value : await loadDesktops(accountId)).find(desktop => desktop.id === id);
     const desktop: Desktop = { id, publicKey: invitation.publicKey, name: invitation.name, phone: saved?.phone || createPhoneIdentity() };
-    const name = props.desktopWorkspace ? 'Codex Mobile 桌面' : /iPhone/i.test(navigator.userAgent) ? 'iPhone' : /iPad/i.test(navigator.userAgent) ? 'iPad'
+    const name = /iPhone/i.test(navigator.userAgent) ? 'iPhone' : /iPad/i.test(navigator.userAgent) ? 'iPad'
       : /Android/i.test(navigator.userAgent) ? 'Android 手机' : '网页设备';
     if (invitation.version === 2) {
       approvalRequest = new AbortController();
@@ -317,6 +336,8 @@ async function add(value: string | PairingInvitation = link.value) {
       }
     }
     await saveDesktop(accountId, desktop);
+    desktops.value = [...desktops.value.filter(item => item.id !== id), desktop];
+    await grantDesktopAccess(id, invitation.publicKey);
     if (invitation.version === 2) localStorage.setItem(accountChangeKey, crypto.randomUUID());
     link.value = '';
     choose(desktop, accountId);
@@ -338,6 +359,7 @@ async function add(value: string | PairingInvitation = link.value) {
 }
 
 function incomingLink() {
+  if (props.desktopWorkspace) return false;
   const url = new URL(location.href);
   if (pairing.value || !new URLSearchParams(url.hash.slice(1)).has('pair')) return false;
   const invitation = url.href;
@@ -432,7 +454,8 @@ async function initialize() {
         if (navigator.serviceWorker.controller) ready();
       });
     }
-    desktops.value = await loadDesktops(current.id);
+    if (props.desktopWorkspace && !current.sourceDesktopId) throw new Error('请返回客户端，通过手机扫码绑定本机后再打开电脑列表。');
+    desktops.value = current.sourceDesktopId ? [] : await loadDesktops(current.id);
     account.value = current;
     statusKnown.value = true;
     if (incomingLink()) return;
@@ -445,7 +468,7 @@ async function initialize() {
     }
     const url = new URL(location.href);
     const requested = url.searchParams.get('desktop') || localStorage.getItem(selectionKey(current.id));
-    const desktop = desktops.value.find(item => item.id === requested);
+    const desktop = connectionDesktops.value.find(item => item.id === requested);
     const listed = current.desktops.find(item => item.id === desktop?.id);
     if (desktop && listed) {
       url.searchParams.set('desktop', desktop.id);
@@ -485,8 +508,7 @@ function scanForDesktop() {
   if (removing.value) return;
   error.value = '';
   pairingTarget.value = undefined;
-  if (props.desktopWorkspace) pickerOpen.value = true;
-  else scanOpen.value = true;
+  scanOpen.value = true;
 }
 
 function closePicker() {
@@ -530,14 +552,14 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <App v-if="active" :desktop-workspace="desktopWorkspace" :desktop-name="active.name" :desktop-status="desktopStatus" :device-picker-open="pickerOpen || scanOpen" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened" />
+  <App v-if="active" ref="workspaceApp" :desktop-workspace="desktopWorkspace" :desktop-name="active.name" :desktop-status="desktopStatus" :device-picker-open="pickerOpen || scanOpen || !!binding || pairing" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened" />
   <main v-else class="login-screen relay-entry" :class="{ 'relay-welcome': showingWelcome, 'relay-directory': account }">
     <section class="login-card relay-card">
       <header class="relay-intro">
         <div class="relay-brand"><img src="/icon.svg" alt="" width="28" height="28" /><span v-if="account">Codex Mobile</span></div>
-        <h1 ref="directoryHeading" tabindex="-1">{{ account ? '电脑' : 'Codex Mobile' }}</h1>
+        <h1 ref="directoryHeading" tabindex="-1">{{ account ? (desktopWorkspace ? '其他电脑' : '电脑') : 'Codex Mobile' }}</h1>
         <p v-if="!account && !approval && pendingPairingLink">登录后会继续连接「{{ pendingPairingLink.name }}」。</p>
-        <p v-else-if="showingWelcome">{{ desktopWorkspace ? '登录后选择一台电脑，继续其中的 Codex 对话。' : '在手机上继续电脑里的 Codex 对话。' }}</p>
+        <p v-else-if="showingWelcome">{{ desktopWorkspace ? '用手机绑定本机后，这里会同步账号中的其他电脑。' : '在手机上继续电脑里的 Codex 对话。' }}</p>
       </header>
       <RelayWelcomePreview v-if="showingWelcome && !desktopWorkspace" />
       <div class="relay-body">
@@ -548,8 +570,8 @@ onUnmounted(() => {
           <RelayServerLatency :sample="serverLatency" />
           <div v-if="!deviceRows.length" class="relay-directory-empty">
             <div class="relay-guide-icons" aria-hidden="true"><span><Monitor /></span><i></i><span><Iphone /></span></div>
-            <h2>连接第一台电脑</h2>
-            <p>{{ desktopWorkspace ? '在目标电脑的 Codex Mobile 中生成连接链接，然后粘贴到这里。' : '在电脑端点「手机扫码连接」，再用手机扫描显示的二维码。' }}</p>
+            <h2>{{ desktopWorkspace ? '暂无其他电脑' : '连接第一台电脑' }}</h2>
+            <p>{{ desktopWorkspace ? '在手机上添加其他电脑，这里会自动显示。' : '在电脑端点「手机连接 → 生成二维码」，再用手机扫描。' }}</p>
           </div>
           <section v-else class="relay-directory-list" aria-labelledby="relay-directory-title">
             <div class="relay-directory-heading"><h2 id="relay-directory-title">已添加</h2><span>{{ deviceRows.length }} 台</span></div>
@@ -561,12 +583,14 @@ onUnmounted(() => {
                 @toggle-removal="toggleRemoval(id, $event)" @cancel-removal="cancelRemoval" @forget="paired && forget(paired)" @remove-account="removeFromAccount(id)" />
             </div>
           </section>
-          <button class="primary-button relay-primary" type="button" :disabled="pairing || changingAccount || !!removing" :aria-busy="pairing" @click="scanForDesktop">
-            <Loading v-if="pairing" class="is-spin" aria-hidden="true" /><Monitor v-else-if="desktopWorkspace" aria-hidden="true" /><FullScreen v-else aria-hidden="true" />{{ pairing ? '正在连接电脑…' : '添加电脑' }}
+          <button v-if="!desktopWorkspace" class="primary-button relay-primary" type="button" :disabled="pairing || changingAccount || !!removing" :aria-busy="pairing" @click="scanForDesktop">
+            <Loading v-if="pairing" class="is-spin" aria-hidden="true" /><FullScreen v-else aria-hidden="true" />{{ pairing ? '正在连接电脑…' : '添加电脑' }}
           </button>
+          <button v-if="!desktopWorkspace" class="text-button" type="button" @click="openPicker">使用连接链接</button>
+          <p v-else class="relay-feedback muted">电脑由手机统一添加和移除。</p>
           <div class="relay-account-row">
             <span class="relay-account-name">{{ accountLabel }}</span>
-            <div class="relay-account-actions">
+            <div v-if="!desktopWorkspace" class="relay-account-actions">
               <button v-if="passkeysSupported && !hasPasskey" class="text-button" type="button" :disabled="changingAccount || pairing" @click="enrollPasskey">{{ accountAction === 'create' ? '正在创建…' : '创建通行密钥' }}</button>
               <button class="text-button" type="button" :disabled="changingAccount || pairing" @click="signOut">{{ accountAction === 'sign-out' ? '正在退出…' : '退出账号' }}</button>
             </div>
@@ -574,6 +598,10 @@ onUnmounted(() => {
           <p v-if="passkeyCreated" class="relay-feedback muted" role="status">通行密钥已创建，下次可用设备解锁登录。</p>
           <p v-if="passkeyError" class="relay-feedback error-text" role="alert">{{ passkeyError }}</p>
         </template>
+        <div v-else-if="desktopWorkspace" class="relay-login">
+          <p class="relay-feedback">在客户端点「手机连接 → 生成二维码」，用手机扫码并确认绑定，然后重新打开「其他电脑」。</p>
+          <p v-if="accountError" class="relay-feedback error-text" role="alert">{{ accountError }}</p>
+        </div>
         <div v-else class="relay-login" :aria-busy="changingAccount || pairing">
           <template v-if="passkeysSupported">
             <button class="primary-button relay-primary" type="button" :disabled="changingAccount || pairing" @click="signIn('sign-up')">
@@ -607,47 +635,55 @@ onUnmounted(() => {
       </div>
     </section>
   </main>
-  <NativeSheet v-if="account" :open="pickerOpen" labelledby="desktop-picker-title" panel-class="settings-modal app-settings" @close="closePicker">
-    <div class="modal-heading relay-sheet-heading">
-      <h2 id="desktop-picker-title">{{ active ? '切换电脑' : '电脑' }}</h2>
-      <button class="icon-button" type="button" aria-label="关闭设备列表" @click="closePicker"><Close /></button>
-    </div>
-    <p v-if="error" ref="pickerFeedback" class="relay-feedback relay-picker-feedback error-text" tabindex="-1" role="alert">{{ error }}</p>
-    <RelayServerLatency class="relay-picker-latency" :sample="serverLatency" />
-    <div v-if="deviceRows.length" class="relay-device-list">
-      <RelayDeviceRow v-for="{ id, name, paired, online, status } in deviceRows" :key="id"
-        :desktop-workspace="desktopWorkspace"
-        :name="name" :paired="!!paired" :online="online" :status="status" :latency="desktopLatency.get(id)" :current="id === active?.id"
-        :disabled="pairing || changingAccount || !!removing" :confirm-removal="remove === id" :removing="removing === id"
-        @select="selectDesktop({ id, name }, paired)" @toggle-removal="toggleRemoval(id, $event)" @cancel-removal="cancelRemoval"
-        @forget="paired && forget(paired)" @remove-account="removeFromAccount(id)" />
-    </div>
-    <div class="relay-picker-actions">
-      <DesktopApprovalStatus v-if="approval" v-bind="approval" @cancel="cancelWithFeedback" />
-      <template v-else>
-        <button v-if="!desktopWorkspace" class="primary-button relay-primary" type="button" :disabled="pairing || changingAccount || !!removing" :aria-busy="pairing" @click="scanOpen = true">
-          <Loading v-if="pairing" class="is-spin" aria-hidden="true" /><FullScreen v-else aria-hidden="true" />
-          {{ pairing ? '正在连接电脑…' : pairingTarget ? '扫码配对「' + pairingTarget.name + '」' : '扫码添加电脑' }}
-        </button>
-        <details class="relay-link-disclosure" :open="desktopWorkspace || undefined">
-          <summary>{{ pairingTarget && desktopWorkspace ? '连接「' + pairingTarget.name + '」' : '使用连接链接' }}<ArrowDown aria-hidden="true" /></summary>
-          <form class="relay-pair-form" @submit.prevent="add()">
-            <label for="cloud-pair-link">电脑端复制的连接链接</label>
-            <input id="cloud-pair-link" v-model="link" type="password" autocomplete="off" inputmode="url" :readonly="pairing" maxlength="1500" />
-            <button class="secondary-button" type="submit" :disabled="pairing || changingAccount || !link.trim()">通过链接连接</button>
-          </form>
-        </details>
-      </template>
-    </div>
-    <div v-if="active" class="relay-account-row">
-      <span class="relay-account-name">{{ accountLabel }}</span>
-      <div class="relay-account-actions">
-        <button v-if="passkeysSupported && !hasPasskey" class="text-button" type="button" :disabled="changingAccount || pairing" @click="enrollPasskey">{{ accountAction === 'create' ? '正在创建…' : '创建通行密钥' }}</button>
-        <button class="text-button" type="button" :disabled="changingAccount || pairing" @click="signOut">{{ accountAction === 'sign-out' ? '正在退出…' : '退出账号' }}</button>
+  <NativeSheet v-if="account || binding" :open="pickerOpen || !!binding" :labelledby="binding ? 'binding-title' : 'desktop-picker-title'" panel-class="settings-modal app-settings" @close="binding ? binding = undefined : closePicker()">
+    <template v-if="binding">
+      <div class="modal-heading"><h2 id="binding-title">绑定「{{ binding?.name }}」</h2><button class="icon-button" type="button" aria-label="取消绑定" @click="binding = undefined"><Close /></button></div>
+      <p>绑定到{{ accountLabel || '你的账号' }}后，手机可以访问这台电脑，账号中的电脑也可以互相访问对话和文件。</p>
+      <p class="muted">仅绑定你信任的电脑。之后可在手机的电脑列表中移除，立即撤销双向访问。</p>
+      <button class="primary-button relay-primary" type="button" @click="binding && add(binding, true)">确认绑定并允许互访</button>
+    </template>
+    <template v-else>
+      <div class="modal-heading relay-sheet-heading">
+        <h2 id="desktop-picker-title">{{ active ? '切换电脑' : '电脑' }}</h2>
+        <button class="icon-button" type="button" aria-label="关闭设备列表" @click="closePicker"><Close /></button>
       </div>
-    </div>
-    <p v-if="active && passkeyCreated" class="relay-feedback muted" role="status">通行密钥已创建，下次可用设备解锁登录。</p>
-    <p v-if="active && passkeyError" class="relay-feedback error-text" role="alert">{{ passkeyError }}</p>
+      <p v-if="error" ref="pickerFeedback" class="relay-feedback relay-picker-feedback error-text" tabindex="-1" role="alert">{{ error }}</p>
+      <RelayServerLatency class="relay-picker-latency" :sample="serverLatency" />
+      <div v-if="deviceRows.length" class="relay-device-list">
+        <RelayDeviceRow v-for="{ id, name, paired, online, status } in deviceRows" :key="id"
+          :desktop-workspace="desktopWorkspace"
+          :name="name" :paired="!!paired" :online="online" :status="status" :latency="desktopLatency.get(id)" :current="id === active?.id"
+          :disabled="pairing || changingAccount || !!removing" :confirm-removal="remove === id" :removing="removing === id"
+          @select="selectDesktop({ id, name }, paired)" @toggle-removal="toggleRemoval(id, $event)" @cancel-removal="cancelRemoval"
+          @forget="paired && forget(paired)" @remove-account="removeFromAccount(id)" />
+      </div>
+      <div v-if="!desktopWorkspace" class="relay-picker-actions">
+        <DesktopApprovalStatus v-if="approval" v-bind="approval" @cancel="cancelWithFeedback" />
+        <template v-else>
+          <button class="primary-button relay-primary" type="button" :disabled="pairing || changingAccount || !!removing" :aria-busy="pairing" @click="scanOpen = true">
+            <Loading v-if="pairing" class="is-spin" aria-hidden="true" /><FullScreen v-else aria-hidden="true" />
+            {{ pairing ? '正在连接电脑…' : pairingTarget ? '扫码配对「' + pairingTarget.name + '」' : '扫码添加电脑' }}
+          </button>
+          <details class="relay-link-disclosure">
+            <summary>使用连接链接<ArrowDown aria-hidden="true" /></summary>
+            <form class="relay-pair-form" @submit.prevent="add()">
+              <label for="cloud-pair-link">电脑端复制的连接链接</label>
+              <input id="cloud-pair-link" v-model="link" type="password" autocomplete="off" inputmode="url" :readonly="pairing" maxlength="1500" />
+              <button class="secondary-button" type="submit" :disabled="pairing || changingAccount || !link.trim()">通过链接连接</button>
+            </form>
+          </details>
+        </template>
+      </div>
+      <div v-if="active" class="relay-account-row">
+        <span class="relay-account-name">{{ accountLabel }}</span>
+        <div v-if="!desktopWorkspace" class="relay-account-actions">
+          <button v-if="passkeysSupported && !hasPasskey" class="text-button" type="button" :disabled="changingAccount || pairing" @click="enrollPasskey">{{ accountAction === 'create' ? '正在创建…' : '创建通行密钥' }}</button>
+          <button class="text-button" type="button" :disabled="changingAccount || pairing" @click="signOut">{{ accountAction === 'sign-out' ? '正在退出…' : '退出账号' }}</button>
+        </div>
+      </div>
+      <p v-if="active && passkeyCreated" class="relay-feedback muted" role="status">通行密钥已创建，下次可用设备解锁登录。</p>
+      <p v-if="active && passkeyError" class="relay-feedback error-text" role="alert">{{ passkeyError }}</p>
+    </template>
   </NativeSheet>
   <QrConnect v-if="scanOpen" relay :login="!account" :target="pairingTarget" @close="scanOpen = false" @pair="add" />
 </template>

@@ -58,17 +58,13 @@ fn empty_metrics() -> Value {
             .collect(),
     )
 }
-fn aggregate<'a>(events: impl Iterator<Item = &'a UsageEvent>) -> Value {
-    let mut result = empty_metrics();
-    for event in events {
-        for key in FIELDS {
-            result[key] = match (result[key].as_i64(), event.metrics[key].as_i64()) {
-                (Some(a), Some(b)) => json!(a + b),
-                _ => Value::Null,
-            };
-        }
+fn add_metrics(result: &mut Value, metrics: &Value) {
+    for key in FIELDS {
+        result[key] = match (result[key].as_i64(), metrics[key].as_i64()) {
+            (Some(a), Some(b)) => json!(a + b),
+            _ => Value::Null,
+        };
     }
-    result
 }
 fn agrees(a: &Value, b: &Value) -> bool {
     a["totalTokens"] == b["totalTokens"]
@@ -257,6 +253,17 @@ struct Snapshot {
     threads: HashMap<String, UsageThread>,
     index_unavailable: bool,
     discovery_errors: u64,
+    timestamps: Vec<DateTime<Utc>>,
+    by_thread: HashMap<String, Vec<usize>>,
+    present: HashSet<String>,
+    gaps: HashSet<String>,
+    coverage: Value,
+    queries: Mutex<Vec<Arc<Aggregation>>>,
+}
+struct Aggregation {
+    key: String,
+    overview: Value,
+    threads: Vec<Value>,
 }
 #[derive(Default)]
 struct Status {
@@ -279,6 +286,7 @@ pub struct Usage {
 pub struct UsageQuery {
     pub period: String,
     pub time_zone: String,
+    pub date: Option<String>,
     today: String,
     start: Option<String>,
     zone: chrono_tz::Tz,
@@ -305,19 +313,25 @@ impl UsageQuery {
         Ok(Self {
             period: period.into(),
             time_zone: time_zone.into(),
+            date: None,
             today,
             start,
             zone,
         })
     }
-    fn day(&self, event: &UsageEvent) -> String {
-        DateTime::parse_from_rfc3339(&event.timestamp)
-            .map(|d| d.with_timezone(&self.zone).date_naive().to_string())
-            .unwrap_or_default()
+    pub fn on_day(mut self, date: Option<&str>) -> Result<Self> {
+        if let Some(date) = date {
+            let parsed = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .map_err(|_| BridgeError::invalid("日期无效。"))?;
+            if parsed.to_string() != date || !self.includes(date) {
+                return Err(BridgeError::invalid("日期不在所选范围内。"));
+            }
+            self.date = Some(date.to_string());
+        }
+        Ok(self)
     }
-    fn selected(&self, event: &UsageEvent) -> bool {
-        let day = self.day(event);
-        self.start.as_ref().is_none_or(|start| day >= *start) && day <= self.today
+    fn includes(&self, day: &str) -> bool {
+        self.start.as_deref().is_none_or(|start| day >= start) && day <= self.today.as_str()
     }
 }
 
@@ -353,7 +367,17 @@ fn load_snapshot(db: &Connection) -> Result<Snapshot> {
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut events = vec![];
+    let mut timestamps = vec![];
+    let mut by_thread = HashMap::<String, Vec<usize>>::new();
     for (fingerprint, thread_id, timestamp, model, metrics) in rows {
+        timestamps.push(
+            DateTime::parse_from_rfc3339(&timestamp)
+                .map_err(|_| BridgeError::unavailable("用量索引中的日期无效。"))?
+                .with_timezone(&Utc),
+        );
+        if let Some(id) = &thread_id {
+            by_thread.entry(id.clone()).or_default().push(events.len());
+        }
         events.push(UsageEvent {
             fingerprint,
             thread_id,
@@ -396,7 +420,7 @@ fn load_snapshot(db: &Connection) -> Result<Snapshot> {
             ))
         })?
         .collect::<std::result::Result<HashMap<_, _>, _>>()?;
-    Ok(Snapshot {
+    let mut snapshot = Snapshot {
         generated: meta(db, "generatedAt")?
             .as_str()
             .map(str::to_string)
@@ -406,7 +430,16 @@ fn load_snapshot(db: &Connection) -> Result<Snapshot> {
         threads,
         index_unavailable: meta(db, "indexUnavailable")? == true,
         discovery_errors: meta(db, "discoveryErrors")?.as_u64().unwrap_or(0),
-    })
+        timestamps,
+        by_thread,
+        present: HashSet::new(),
+        gaps: HashSet::new(),
+        coverage: Value::Null,
+        queries: Mutex::new(vec![]),
+    };
+    (snapshot.present, snapshot.gaps) = source_sets(&snapshot);
+    snapshot.coverage = coverage(Some(&snapshot), None, 0, 0);
+    Ok(snapshot)
 }
 impl Usage {
     pub fn open(home: PathBuf, directory: PathBuf) -> Result<Arc<Self>> {
@@ -450,7 +483,7 @@ impl Usage {
             || (!force
                 && state
                     .last_scan
-                    .is_some_and(|time| time.elapsed().as_secs_f64() < 1.0))
+                    .is_some_and(|time| time.elapsed().as_secs_f64() < 5.0))
         {
             return;
         }
@@ -463,7 +496,7 @@ impl Usage {
             let mut state = this.status.lock().unwrap();
             match result {
                 Ok((snapshot, fatal)) => {
-                    state.snapshot = Some(Arc::new(snapshot));
+                    state.snapshot = Some(snapshot);
                     state.fatal = fatal;
                 }
                 Err(error) => state.fatal = Some(error.message),
@@ -499,9 +532,18 @@ impl Usage {
             notified.await;
         }
     }
-    fn scan(&self) -> Result<(Snapshot, Option<String>)> {
+    fn scan(&self) -> Result<(Arc<Snapshot>, Option<String>)> {
         let mut db = Connection::open(&self.database)?;
+        let complete = meta(&db, "complete")? == true;
         save_meta(&db, "complete", json!(false))?;
+        let before = db.total_changes();
+        let previous = self
+            .status
+            .lock()
+            .unwrap()
+            .snapshot
+            .clone()
+            .filter(|_| complete);
         let mut sources = HashMap::<String, Option<String>>::new();
         let mut index_unavailable = false;
         let mut discovery_errors = 0u64;
@@ -555,7 +597,7 @@ impl Usage {
                         .and_then(|s| s["subagent"]["thread_spawn"]["parent_thread_id"].as_str())
                         .map(str::to_string)
                 });
-                transaction.execute("INSERT INTO usage_threads VALUES (?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET title=excluded.title,parent_thread_id=excluded.parent_thread_id,tokens_used=excluded.tokens_used",params![id,name.filter(|s|!s.is_empty()).or(title).unwrap_or_else(||"未命名对话".into()),parent,tokens])?;
+                transaction.execute("INSERT INTO usage_threads VALUES (?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET title=excluded.title,parent_thread_id=excluded.parent_thread_id,tokens_used=excluded.tokens_used WHERE usage_threads.title IS NOT excluded.title OR usage_threads.parent_thread_id IS NOT excluded.parent_thread_id OR usage_threads.tokens_used IS NOT excluded.tokens_used",params![id,name.filter(|s|!s.is_empty()).or(title).unwrap_or_else(||"未命名对话".into()),parent,tokens])?;
                 if let Some(path) = path.filter(|s| !s.is_empty()) {
                     sources.insert(normalized(Path::new(&path)), Some(id));
                 }
@@ -607,6 +649,15 @@ impl Usage {
             self.read_source(&mut db, Path::new(path), expected.as_deref())?;
             self.status.lock().unwrap().processed += 1;
         }
+        if let Some(snapshot) = previous.filter(|snapshot| {
+            db.total_changes() == before
+                && snapshot.index_unavailable == index_unavailable
+                && snapshot.discovery_errors == discovery_errors
+        }) {
+            save_meta(&db, "complete", json!(true))?;
+            let fatal = meta(&db, "fatalError")?.as_str().map(str::to_string);
+            return Ok((snapshot, fatal));
+        }
         save_meta(&db, "indexUnavailable", json!(index_unavailable))?;
         save_meta(&db, "discoveryErrors", json!(discovery_errors))?;
         save_meta(
@@ -632,7 +683,7 @@ impl Usage {
         };
         save_meta(&db, "fatalError", json!(fatal))?;
         save_meta(&db, "complete", json!(true))?;
-        Ok((snapshot, fatal))
+        Ok((Arc::new(snapshot), fatal))
     }
     fn read_source(&self, db: &mut Connection, path: &Path, expected: Option<&str>) -> Result<()> {
         struct Old {
@@ -661,7 +712,7 @@ impl Usage {
                 } else {
                     "unreadable"
                 };
-                db.execute("INSERT INTO usage_sources(path,thread_id,expected_thread_id,state,status) VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET status=excluded.status,expected_thread_id=COALESCE(excluded.expected_thread_id,usage_sources.expected_thread_id)",params![key,old.as_ref().and_then(|o|o.thread_id.as_deref()).or(expected),expected,state,status])?;
+                db.execute("INSERT INTO usage_sources(path,thread_id,expected_thread_id,state,status) VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET status=excluded.status,expected_thread_id=COALESCE(excluded.expected_thread_id,usage_sources.expected_thread_id) WHERE usage_sources.status IS NOT excluded.status OR (excluded.expected_thread_id IS NOT NULL AND usage_sources.expected_thread_id IS NOT excluded.expected_thread_id)",params![key,old.as_ref().and_then(|o|o.thread_id.as_deref()).or(expected),expected,state,status])?;
                 return Ok(());
             }
         };
@@ -862,12 +913,13 @@ impl Usage {
         {
             return Err(BridgeError::new(404, "找不到这条对话的用量记录。"));
         }
-        let coverage = coverage(
-            snapshot.as_deref(),
-            thread,
-            state.discovered,
-            state.processed,
-        );
+        let (discovered, processed, refreshing) =
+            (state.discovered, state.processed, state.refreshing);
+        drop(state);
+        let coverage = match (&snapshot, thread) {
+            (Some(snapshot), None) => snapshot.coverage.clone(),
+            _ => coverage(snapshot.as_deref(), thread, discovered, processed),
+        };
         let partial = [
             "missingSources",
             "unreadableSources",
@@ -880,7 +932,7 @@ impl Usage {
         .any(|key| coverage[*key].as_u64().unwrap_or(0) > 0)
             || coverage["indexUnavailable"] == true;
         Ok((
-            json!({"status":if snapshot.is_none(){"indexing"}else if partial{"partial"}else{"ready"},"generatedAt":snapshot.as_ref().map(|s|s.generated.clone()).unwrap_or_else(||Utc::now().to_rfc3339_opts(SecondsFormat::Millis,true)),"period":query.period,"timeZone":query.time_zone,"coverage":coverage,"refreshing":state.refreshing}),
+            json!({"status":if snapshot.is_none(){"indexing"}else if partial{"partial"}else{"ready"},"generatedAt":snapshot.as_ref().map(|s|s.generated.clone()).unwrap_or_else(||Utc::now().to_rfc3339_opts(SecondsFormat::Millis,true)),"period":query.period,"periodEnd":query.today,"timeZone":query.time_zone,"coverage":coverage,"refreshing":refreshing,"date":query.date}),
             snapshot,
         ))
     }
@@ -891,78 +943,34 @@ impl Usage {
         } else {
             json!({"kind":"local"})
         };
-        let events = snapshot
-            .as_ref()
-            .map(|s| {
-                s.events
-                    .iter()
-                    .filter(|e| {
-                        e.thread_id.is_some()
-                            && thread.is_none_or(|id| e.thread_id.as_deref() == Some(id))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let unavailable = snapshot.is_some()
-            && events.is_empty()
-            && result["coverage"]["unavailableThreads"]
-                .as_u64()
-                .unwrap_or(0)
-                > 0;
-        if snapshot.is_none() || unavailable {
-            result["dataState"] = json!(if unavailable {
-                "unavailable"
-            } else {
-                "indexing"
-            });
+        let Some(snapshot) = snapshot else {
+            result["dataState"] = json!("indexing");
             for key in ["lifetime", "today", "selected"] {
                 result[key] = Value::Null;
             }
             result["daily"] = json!([]);
             result["models"] = json!([]);
+            result["topThreads"] = json!([]);
             return Ok(result);
+        };
+        let aggregate = snapshot.aggregate(query, thread);
+        for (key, value) in aggregate.overview.as_object().unwrap() {
+            result[key] = value.clone();
         }
-        result["dataState"] = json!(if events.is_empty() {
-            "empty"
-        } else {
-            "available"
-        });
-        result["lifetime"] = aggregate(events.iter().copied());
-        result["today"] = aggregate(
-            events
-                .iter()
-                .copied()
-                .filter(|e| query.day(e) == query.today),
-        );
-        let selected = events
-            .iter()
-            .copied()
-            .filter(|e| query.selected(e))
-            .collect::<Vec<_>>();
-        result["selected"] = aggregate(selected.iter().copied());
-        let mut days = BTreeMap::<String, Vec<&UsageEvent>>::new();
-        let mut models = BTreeMap::<Option<String>, Vec<&UsageEvent>>::new();
-        for event in selected {
-            days.entry(query.day(event)).or_default().push(event);
-            models.entry(event.model.clone()).or_default().push(event);
+        if result["dataState"] == "empty"
+            && result["coverage"]["unavailableThreads"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        {
+            result["dataState"] = json!("unavailable");
+            for key in ["lifetime", "today", "selected"] {
+                result[key] = Value::Null;
+            }
         }
-        result["daily"] = json!(days
-            .into_iter()
-            .map(|(date, entries)| json!({"date":date,"metrics":aggregate(entries.into_iter())}))
-            .collect::<Vec<_>>());
-        let mut models = models
-            .into_iter()
-            .map(|(model, entries)| json!({"model":model,"metrics":aggregate(entries.into_iter())}))
-            .collect::<Vec<_>>();
-        models.sort_by(|a, b| {
-            b["metrics"]["totalTokens"]
-                .as_i64()
-                .cmp(&a["metrics"]["totalTokens"].as_i64())
-                .then_with(|| a["model"].to_string().cmp(&b["model"].to_string()))
-        });
-        result["models"] = json!(models);
         Ok(result)
     }
+
     pub fn threads(
         self: &Arc<Self>,
         query: &UsageQuery,
@@ -973,7 +981,14 @@ impl Usage {
         if !(1..=100).contains(&limit) || search.encode_utf16().count() > 200 {
             return Err(BridgeError::invalid("每页条数或搜索内容无效。"));
         }
-        let key = json!([query.period, query.time_zone, query.today, search]).to_string();
+        let key = json!([
+            query.period,
+            query.time_zone,
+            query.today,
+            query.date,
+            search
+        ])
+        .to_string();
         let after = cursor.map(decode_cursor).transpose()?;
         if after.as_ref().is_some_and(|c| {
             c["key"] != key
@@ -989,33 +1004,24 @@ impl Usage {
             result["coverage"]["unavailableThreads"] = json!(0);
             return Ok(result);
         };
-        let mut groups = HashMap::<String, Vec<&UsageEvent>>::new();
-        for event in &snapshot.events {
-            if let Some(id) = &event.thread_id {
-                groups.entry(id.clone()).or_default().push(event);
-            }
-        }
-        let (present, gaps) = source_sets(&snapshot);
-        let mut unavailable = 0;
-        let mut items = vec![];
-        for (id, thread) in &snapshot.threads {
-            if !thread.title.to_lowercase().contains(&search.to_lowercase()) {
-                continue;
-            }
-            let events = groups.get(id).cloned().unwrap_or_default();
-            let missing = events.is_empty()
-                && (thread.tokens > 0 || !present.contains(id) || gaps.contains(id));
-            if missing {
-                unavailable += 1;
-            }
-            items.push(json!({"threadId":id,"title":thread.title,"parentThreadId":thread.parent,"metrics":if missing{Value::Null}else{aggregate(events.iter().copied().filter(|e|query.selected(e)))},"status":if missing{"unavailable"}else if events.is_empty(){"empty"}else{"available"},"lastRecordedAt":events.iter().map(|e|&e.timestamp).max()}));
-        }
+        let aggregate = snapshot.aggregate(query, None);
+        let search = search.to_lowercase();
+        let mut items = aggregate
+            .threads
+            .iter()
+            .filter(|item| {
+                item["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&search)
+            })
+            .collect::<Vec<_>>();
+        let unavailable = items
+            .iter()
+            .filter(|item| item["status"] == "unavailable")
+            .count();
         let tokens = |item: &Value| item["metrics"]["totalTokens"].as_i64().unwrap_or(-1);
-        items.sort_by(|a, b| {
-            tokens(b)
-                .cmp(&tokens(a))
-                .then_with(|| a["threadId"].as_str().cmp(&b["threadId"].as_str()))
-        });
         if let Some(after) = after {
             let count = after["tokens"].as_i64().unwrap();
             let id = after["threadId"].as_str().unwrap();
@@ -1033,6 +1039,121 @@ impl Usage {
         Ok(result)
     }
 }
+impl Snapshot {
+    fn aggregate(&self, query: &UsageQuery, thread: Option<&str>) -> Arc<Aggregation> {
+        let key = json!([
+            query.period,
+            query.time_zone,
+            query.today,
+            query.date,
+            thread
+        ])
+        .to_string();
+        let mut cached = self.queries.lock().unwrap();
+        if let Some(result) = cached.iter().find(|entry| entry.key == key) {
+            return result.clone();
+        }
+        let mut lifetime = empty_metrics();
+        let mut today = empty_metrics();
+        let mut selected = empty_metrics();
+        let mut days = BTreeMap::<String, Value>::new();
+        let mut models = BTreeMap::<Option<String>, Value>::new();
+        let mut thread_metrics = HashMap::<String, Value>::new();
+        let mut last_recorded = HashMap::<String, &str>::new();
+        let indices: Box<dyn Iterator<Item = usize> + '_> = match thread {
+            Some(id) => Box::new(self.by_thread.get(id).into_iter().flatten().copied()),
+            None => Box::new(0..self.events.len()),
+        };
+        let mut count = 0;
+        for index in indices {
+            let event = &self.events[index];
+            let Some(id) = &event.thread_id else { continue };
+            count += 1;
+            let last = last_recorded.entry(id.clone()).or_insert(&event.timestamp);
+            if event.timestamp.as_str() > *last {
+                *last = &event.timestamp;
+            }
+            let day = self.timestamps[index]
+                .with_timezone(&query.zone)
+                .date_naive()
+                .to_string();
+            add_metrics(&mut lifetime, &event.metrics);
+            if day == query.today {
+                add_metrics(&mut today, &event.metrics);
+            }
+            if !query.includes(&day) {
+                continue;
+            }
+            add_metrics(
+                days.entry(day.clone()).or_insert_with(empty_metrics),
+                &event.metrics,
+            );
+            if query.date.as_ref().is_some_and(|date| *date != day) {
+                continue;
+            }
+            add_metrics(&mut selected, &event.metrics);
+            add_metrics(
+                models
+                    .entry(event.model.clone())
+                    .or_insert_with(empty_metrics),
+                &event.metrics,
+            );
+            if thread.is_none() {
+                add_metrics(
+                    thread_metrics
+                        .entry(id.clone())
+                        .or_insert_with(empty_metrics),
+                    &event.metrics,
+                );
+            }
+        }
+        let mut models = models
+            .into_iter()
+            .map(|(model, metrics)| json!({"model":model,"metrics":metrics}))
+            .collect::<Vec<_>>();
+        models.sort_by(|a, b| {
+            b["metrics"]["totalTokens"]
+                .as_i64()
+                .cmp(&a["metrics"]["totalTokens"].as_i64())
+                .then_with(|| a["model"].to_string().cmp(&b["model"].to_string()))
+        });
+        let mut threads = vec![];
+        if thread.is_none() {
+            for (id, entry) in &self.threads {
+                let recorded = self.by_thread.contains_key(id);
+                let missing = !recorded
+                    && (entry.tokens > 0 || !self.present.contains(id) || self.gaps.contains(id));
+                threads.push(json!({"threadId":id,"title":entry.title,"parentThreadId":entry.parent,
+                    "metrics":if missing {Value::Null} else {thread_metrics.remove(id).unwrap_or_else(empty_metrics)},
+                    "status":if missing {"unavailable"} else if recorded {"available"} else {"empty"},
+                    "lastRecordedAt":last_recorded.get(id)}));
+            }
+            threads.sort_by(|a, b| {
+                b["metrics"]["totalTokens"]
+                    .as_i64()
+                    .unwrap_or(-1)
+                    .cmp(&a["metrics"]["totalTokens"].as_i64().unwrap_or(-1))
+                    .then_with(|| a["threadId"].as_str().cmp(&b["threadId"].as_str()))
+            });
+        }
+        let overview = json!({"dataState":if count == 0 {"empty"} else {"available"},
+            "lifetime":lifetime,"today":today,"selected":selected,
+            "daily":days.into_iter().map(|(date,metrics)|json!({"date":date,"metrics":metrics})).collect::<Vec<_>>(),
+            "models":models,"topThreads":threads.iter().filter(|entry|entry["metrics"]["totalTokens"].as_i64().is_some_and(|tokens|tokens>0)).take(3).collect::<Vec<_>>()});
+        let result = Arc::new(Aggregation {
+            key,
+            overview,
+            threads,
+        });
+        // 仅保留最近四个范围，快照替换时整体失效；搜索和翻页共享同一份聚合。
+        if cached.len() == 4 {
+            cached.remove(0);
+        }
+        cached.push(result.clone());
+        result
+    }
+}
+
 fn checkpoint(file: &mut fs::File, offset: u64, prefix_length: usize) -> Result<(String, String)> {
     let mut prefix = vec![0; prefix_length];
     file.seek(SeekFrom::Start(0))?;
@@ -1132,24 +1253,28 @@ fn coverage(
         .iter()
         .filter(|s| thread.is_none_or(|id| s.thread_id.as_deref() == Some(id)))
         .collect::<Vec<_>>();
-    let (present, gaps) = source_sets(snapshot);
-    let events = snapshot
-        .events
-        .iter()
-        .filter(|e| {
-            e.thread_id.is_some() && thread.is_none_or(|id| e.thread_id.as_deref() == Some(id))
-        })
-        .collect::<Vec<_>>();
-    let recorded = events
-        .iter()
-        .filter_map(|e| e.thread_id.as_ref())
-        .collect::<HashSet<_>>();
+    let (present, gaps) = (&snapshot.present, &snapshot.gaps);
+    let events = if let Some(id) = thread {
+        snapshot
+            .by_thread
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|index| &snapshot.events[*index])
+            .collect::<Vec<_>>()
+    } else {
+        snapshot
+            .events
+            .iter()
+            .filter(|event| event.thread_id.is_some())
+            .collect::<Vec<_>>()
+    };
     let unavailable = snapshot
         .threads
         .iter()
         .filter(|(id, t)| {
             thread.is_none_or(|i| *id == i)
-                && !recorded.contains(id)
+                && !snapshot.by_thread.contains_key(*id)
                 && (t.tokens > 0 || !present.contains(*id) || gaps.contains(*id))
         })
         .count();

@@ -56,6 +56,6 @@ export function subagentLabel(item: ThreadItem) {
     const agent = subagents(item)[0];
     return agent ? label + ' · ' + agent.name : label;
   }
-  if (item.tool === 'wait') return item.status === 'inProgress' ? '正在等待子智能体' : '等待子智能体结束';
+  if (item.tool === 'wait') return item.status === 'inProgress' || item.status === 'running' ? '正在等待子智能体' : '已结束等待';
   return '子智能体协作';
 }

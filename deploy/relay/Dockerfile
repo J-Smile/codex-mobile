@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim AS node-dependencies
+FROM node:24.22.3-bookworm-slim AS node-dependencies
 WORKDIR /source
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,id=codex-mobile-npm,target=/root/.npm npm ci --no-audit --no-fund

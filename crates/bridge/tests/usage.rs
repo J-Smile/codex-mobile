@@ -223,3 +223,174 @@ async fn missing_history_and_cumulative_baselines_are_not_reported_as_zero_or_ne
     assert!(missing["lifetime"].is_null());
     service.close().await;
 }
+
+#[tokio::test]
+async fn overview_ranking_pages_and_day_filter_share_the_same_usage_semantics() {
+    let f = fixture();
+    records(
+        &f,
+        "A",
+        &[
+            meta("A"),
+            context("a-first", "M1"),
+            token("2026-11-10T15:59:00Z", vector(100, 20), vector(100, 20)),
+            context("a-second", "M2"),
+            token("2026-11-10T16:01:00Z", vector(300, 50), vector(200, 30)),
+        ],
+    );
+    records(
+        &f,
+        "B",
+        &[
+            meta("B"),
+            context("b-first", "M1"),
+            token("2026-11-10T15:00:00Z", vector(200, 20), vector(200, 20)),
+        ],
+    );
+    let service = Usage::open(f.paths.codex_home.clone(), f.paths.data_home.clone()).unwrap();
+    service.refresh().await.unwrap();
+    let all = query();
+    let overview = service.overview(&all, None).unwrap();
+    assert_eq!(overview["selected"]["totalTokens"], 570);
+    let first = service.threads(&all, 1, "", None).unwrap();
+    assert_eq!(first["items"][0], overview["topThreads"][0]);
+    let next = service
+        .threads(&all, 1, "", first["nextCursor"].as_str())
+        .unwrap();
+    assert_eq!(next["items"][0], overview["topThreads"][1]);
+    assert!(next["nextCursor"].is_null());
+    let found = service.threads(&all, 30, "样例 B", None).unwrap();
+    assert_eq!(found["items"].as_array().unwrap().len(), 1);
+    assert_eq!(found["items"][0]["metrics"]["totalTokens"], 220);
+
+    let day = all.clone().on_day(Some("2026-11-10")).unwrap();
+    let selected = service.overview(&day, None).unwrap();
+    assert_eq!(selected["selected"]["totalTokens"], 340);
+    assert_eq!(selected["today"]["totalTokens"], 230);
+    assert_eq!(selected["lifetime"]["totalTokens"], 570);
+    assert_eq!(selected["daily"], overview["daily"], "点选日期保留整段趋势");
+    assert_eq!(selected["topThreads"][0]["threadId"], "B");
+    assert_eq!(selected["models"].as_array().unwrap().len(), 1);
+    let day_page = service.threads(&day, 1, "", None).unwrap();
+    assert_eq!(day_page["items"][0], selected["topThreads"][0]);
+    assert!(service
+        .threads(&day, 1, "", first["nextCursor"].as_str())
+        .is_err());
+    let thread = service.overview(&day, Some("A")).unwrap();
+    assert_eq!(thread["selected"]["totalTokens"], 120);
+    assert_eq!(thread["lifetime"]["totalTokens"], 350);
+
+    let utc = UsageQuery::parse("all", "UTC", "2026-11-11T04:00:00Z".parse().unwrap())
+        .unwrap()
+        .on_day(Some("2026-11-10"))
+        .unwrap();
+    assert_eq!(
+        service.overview(&utc, None).unwrap()["selected"]["totalTokens"],
+        570
+    );
+    let tomorrow = UsageQuery::parse(
+        "today",
+        "Asia/Shanghai",
+        "2026-11-11T16:00:00Z".parse().unwrap(),
+    )
+    .unwrap();
+    let new_day = service.overview(&tomorrow, None).unwrap();
+    assert_eq!(new_day["today"]["totalTokens"], 0);
+    assert_eq!(new_day["periodEnd"], "2026-11-12");
+    assert_eq!(
+        new_day["generatedAt"], overview["generatedAt"],
+        "日期变化独立于快照变化"
+    );
+    service.close().await;
+}
+
+#[test]
+fn selected_day_must_be_a_calendar_date_inside_the_requested_period() {
+    let today = UsageQuery::parse(
+        "today",
+        "Asia/Shanghai",
+        "2026-11-11T04:00:00Z".parse().unwrap(),
+    )
+    .unwrap();
+    for date in [
+        "2026-11-10",
+        "2026-11-12",
+        "2026-02-30",
+        "2026-1-1",
+        "",
+        "not-a-date",
+    ] {
+        assert!(today.clone().on_day(Some(date)).is_err(), "{date}");
+    }
+    assert!(today.on_day(Some("2026-11-11")).is_ok());
+    assert!(query().on_day(Some("2026-11-10")).is_ok());
+}
+
+#[tokio::test]
+async fn repeated_reads_keep_null_metrics_and_refresh_picks_up_events_titles_and_coverage() {
+    let f = fixture();
+    let incomplete = json!({"total_tokens":120,"input_tokens":100,"output_tokens":20});
+    let path = records(
+        &f,
+        "A",
+        &[
+            meta("A"),
+            context("a-one", "M1"),
+            token("2026-11-10T14:00:00Z", incomplete.clone(), incomplete),
+        ],
+    );
+    let service = Usage::open(f.paths.codex_home.clone(), f.paths.data_home.clone()).unwrap();
+    service.refresh().await.unwrap();
+    let before = service.overview(&query(), None).unwrap();
+    assert!(before["selected"]["cachedInputTokens"].is_null());
+    assert!(before["models"][0]["metrics"]["cachedInputTokens"].is_null());
+    service.refresh().await.unwrap();
+    let unchanged = service.overview(&query(), None).unwrap();
+    assert_eq!(unchanged["generatedAt"], before["generatedAt"]);
+    assert_eq!(unchanged["selected"], before["selected"]);
+
+    Connection::open(f.paths.codex_home.join("state_5.sqlite"))
+        .unwrap()
+        .execute("UPDATE threads SET title='新标题' WHERE id='A'", [])
+        .unwrap();
+    let suffix = format!(
+        "{}\n{}\n",
+        context("a-two", "M2"),
+        token("2026-11-11T01:00:00Z", vector(110, 25), vector(10, 5))
+    );
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(suffix.as_bytes())
+        .unwrap();
+    service.refresh().await.unwrap();
+    let changed = service.overview(&query(), None).unwrap();
+    assert_eq!(changed["selected"]["totalTokens"], 135);
+    assert!(
+        changed["selected"]["cachedInputTokens"].is_null(),
+        "部分记录缺字段不能当作零"
+    );
+    assert_eq!(changed["topThreads"][0]["title"], "新标题");
+    assert_eq!(
+        service.threads(&query(), 30, "新标题", None).unwrap()["items"][0]["metrics"]
+            ["totalTokens"],
+        135
+    );
+
+    std::fs::remove_file(&path).unwrap();
+    service.refresh().await.unwrap();
+    let missing = service.overview(&query(), None).unwrap();
+    assert_eq!(missing["status"], "partial");
+    assert_eq!(missing["coverage"]["missingSources"], 1);
+    assert_eq!(
+        missing["selected"]["totalTokens"], 135,
+        "原文件缺失仍保留已核验用量"
+    );
+    service.refresh().await.unwrap();
+    assert_eq!(
+        service.overview(&query(), None).unwrap()["generatedAt"],
+        missing["generatedAt"]
+    );
+    service.close().await;
+}

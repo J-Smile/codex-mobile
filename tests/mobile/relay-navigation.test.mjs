@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import ts from 'typescript';
-import { ref, watch, effectScope, nextTick } from 'vue';
+import { ref, computed, watch, effectScope, nextTick } from 'vue';
 
 const source = fs.readFileSync(new URL('../../apps/mobile/src/features/relay/RelayHome.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('RelayHome.ts', source, ts.ScriptTarget.Latest, true);
@@ -54,10 +54,10 @@ test('账号目录推送取消迟到检查，多次断线只有一次读取，�
 });
 function fixture(url) {
   const saved = new Map([['active:account', 'previous']]);
-  const state = { loading: ref(false), accountError: ref(''), account: ref(), desktops: ref([]), active: ref(), statusKnown: ref(false), pendingPairingLink: ref(), pickerOpen: ref(true), scanOpen: ref(true), pairingTarget: ref({}), remove: ref('previous') };
+  const state = { workspaceApp: ref({ prepareDeviceSwitch: () => true }), loading: ref(false), accountError: ref(''), account: ref(), desktops: ref([]), active: ref(), statusKnown: ref(false), pendingPairingLink: ref(), pickerOpen: ref(true), scanOpen: ref(true), pairingTarget: ref({}), remove: ref('previous') };
   const location = { href: url, origin: 'https://mobile.example', replace(href) { this.href = href; }, reload() {} };
   const history = { state: {}, replaceState(_, __, href) { location.href = href; } };
-  const bindings = { ...state, location, history, props: { desktopWorkspace: false }, window: { isSecureContext: true }, navigator: { serviceWorker: { controller: {}, register: async () => {} } },
+  const bindings = { ...state, location, history, props: { desktopWorkspace: false }, connectionDesktops: computed(() => state.desktops.value), window: { isSecureContext: true }, navigator: { serviceWorker: { controller: {}, register: async () => {} } },
     selectionKey: id => 'active:' + id, localStorage: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key) },
     readAccount: async () => ({ id: 'account', desktops: [{ id: 'current', name: '当前电脑' }, { id: 'previous', name: '原电脑' }] }),
     loadDesktops: async () => [{ id: 'current' }, { id: 'previous' }], incomingLink: () => false,
@@ -88,4 +88,17 @@ test('通知进入清理电脑列表、扫码和移除状态，保留当前配�
   f.choose({ id: 'previous' });
   assert.equal(new URL(f.location.href).searchParams.get('desktop'), 'previous');
   assert.equal(f.saved.get('active:account'), 'previous');
+});
+
+test('未完成操作阻止切换电脑，不改变选择缓存或地址', async () => {
+  const f = fixture('https://mobile.example/?desktop=current&client=native');
+  await f.initialize();
+  f.workspaceApp.value.prepareDeviceSwitch = () => false;
+  f.choose({ id: 'previous' });
+  assert.equal(new URL(f.location.href).searchParams.get('desktop'), 'current');
+  assert.equal(f.saved.get('active:account'), 'current');
+  f.workspaceApp.value.prepareDeviceSwitch = () => true;
+  f.choose({ id: 'previous' });
+  assert.equal(new URL(f.location.href).searchParams.get('client'), 'native');
+  assert.equal(new URL(f.location.href).searchParams.get('desktop'), 'previous');
 });

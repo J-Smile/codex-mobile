@@ -23,10 +23,13 @@ export type UsageCoverage = {
 export type UsageOverview = {
   status: 'indexing' | 'ready' | 'partial';
   refreshing?: boolean;
-  dataState?: 'available' | 'empty' | 'unavailable';
+  dataState?: 'available' | 'empty' | 'unavailable' | 'indexing';
+  date?: string | null;
+  topThreads?: UsageThread[];
   generatedAt: string;
   timeZone: string;
   period: UsagePeriod;
+  periodEnd?: string;
   scope: { kind: 'local' } | { kind: 'thread'; threadId: string; title: string };
   lifetime: UsageMetrics | null;
   today: UsageMetrics | null;
@@ -36,4 +39,4 @@ export type UsageOverview = {
   coverage: UsageCoverage;
 };
 export type UsageThread = { threadId: string; title: string; metrics: UsageMetrics | null; status?: string; lastRecordedAt?: string | null; parentThreadId?: string | null };
-export type UsageThreads = { status: UsageOverview['status']; items: UsageThread[]; nextCursor: string | null; coverage: UsageCoverage };
+export type UsageThreads = { status: UsageOverview['status']; generatedAt?: string; refreshing?: boolean; period?: UsagePeriod; periodEnd?: string; date?: string | null; items: UsageThread[]; nextCursor: string | null; coverage: UsageCoverage };

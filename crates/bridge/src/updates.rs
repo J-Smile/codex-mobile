@@ -16,6 +16,8 @@ use std::{
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod windows;
 
@@ -476,6 +478,48 @@ pub fn acknowledge(args: &[String]) -> Result<()> {
         )?,
     )
 }
+enum LaunchedApplication {
+    Process(tokio::process::Child),
+    #[cfg(target_os = "macos")]
+    Macos(objc2::rc::Retained<objc2_app_kit::NSRunningApplication>),
+}
+impl LaunchedApplication {
+    fn failure(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        match self {
+            Self::Process(child) => Ok(child.try_wait()?.filter(|status| !status.success())),
+            #[cfg(target_os = "macos")]
+            Self::Macos(_) => Ok(None),
+        }
+    }
+    async fn stop(&mut self) -> Result<()> {
+        match self {
+            Self::Process(child) => {
+                if child.try_wait()?.is_none() {
+                    child.kill().await?;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Self::Macos(app) => {
+                let pid = app.processIdentifier();
+                if pid > 0 && process_alive(pid as u32) {
+                    if !app.forceTerminate() {
+                        return Err(BridgeError::unavailable("未能关闭启动失败的桌面程序。"));
+                    }
+                    // 系统终止为异步操作，等待候选退出后才能让回滚版本接管单实例入口。
+                    for _ in 0..50 {
+                        if !process_alive(pid as u32) {
+                            return Ok(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    return Err(BridgeError::unavailable("启动失败的桌面程序尚未退出。"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn launch_ready(
     candidate: &Candidate,
     data: &Path,
@@ -511,16 +555,23 @@ async fn launch_ready(
     command.process_group(0);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
-    let mut child = command.spawn()?;
+    #[cfg(target_os = "macos")]
+    let mut child = match macos::launch(&command, launch.background).await? {
+        Some(app) => LaunchedApplication::Macos(app),
+        None => LaunchedApplication::Process(command.spawn()?),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut child = LaunchedApplication::Process(command.spawn()?);
+    // 单实例副本可能先正常退出，由已运行的主实例异步回写就绪回执。
     for _ in 0..300 {
-        let status = child.try_wait()?;
+        let status = child.failure()?;
         match read_json_optional(&marker) {
             Ok(Some(value)) if value["run"] == run && value["version"] == candidate.version => {
                 let _ = std::fs::remove_file(&marker);
                 return Ok(());
             }
             Err(error) => {
-                child.kill().await?;
+                child.stop().await?;
                 return Err(error);
             }
             _ => {}
@@ -532,7 +583,7 @@ async fn launch_ready(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    child.kill().await?;
+    child.stop().await?;
     Err(BridgeError::unavailable("桌面程序启动超时。"))
 }
 pub async fn apply_handoff(plan: &Path) -> Result<()> {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activitySummary, conversationBlocks, fileChangeLabel, itemLabel, webCitationText, assistantMessageText, turnDuration, turnFileChanges, diffRows } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { activityIconKind, activityPrefix, runningActivityLabel, activitySummary, conversationBlocks, fileChangeLabel, itemLabel, webCitationText, assistantMessageText, turnDuration, turnFileChanges, diffRows } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 
 test('文件差异按段头恢复行号，不把文件头当增删行，原文可完整复制', () => {
   const text = '--- a/test.ts\n+++ b/test.ts\n@@ -12,2 +14,2 @@\n context\n-old\n+new\n@@ -30 +32 @@\n-last\n+next';
@@ -60,7 +60,7 @@ test('执行分组保留消息顺序，新的正文分隔操作，实时追加�
   assert.equal(next.at(-1).id, 'file');
   assert.equal(next.at(-1).items.length, 2);
   assert.equal(blocks.at(-1).items.length, 1);
-  assert.equal(activitySummary(blocks[1].items), '使用了浏览器 · 运行了 1 个命令');
+  assert.equal(activitySummary(blocks[1].items), '使用了浏览器 · 运行了命令');
   assert.equal(fileChangeLabel(items[5].changes[0]), '已创建');
 });
 
@@ -71,7 +71,7 @@ test('执行组按子线程计数，启动和完成事件不重复计算', () =>
   assert.equal(activitySummary([started, completed, other]), '调用了 2 个子智能体');
   assert.equal(itemLabel(started), '已启动子智能体 · research');
   assert.equal(itemLabel(completed), '子智能体已完成 · research');
-  assert.equal(itemLabel({ id: 'read', type: 'commandExecution', commandActions: [{ type: 'read', name: 'README.md' }] }), '读取 README.md');
+  assert.equal(itemLabel({ id: 'read', type: 'commandExecution', commandActions: [{ type: 'read', name: 'README.md' }] }), 'README.md');
 });
 
 test('桌面把明确标注的进度和工具图片收进过程，保留追加消息、最终回复和旧版未知阶段正文', () => {
@@ -90,7 +90,7 @@ test('桌面把明确标注的进度和工具图片收进过程，保留追加�
     ['message', ['user']], ['activity', ['progress', 'command', 'image']], ['message', ['followup']],
     ['activity', ['next-progress']], ['message', ['final']], ['message', ['legacy']],
   ]);
-  assert.equal(activitySummary(desktop[1].items), '运行了 1 个命令');
+  assert.equal(activitySummary(desktop[1].items), '运行了命令 · 已查看 1 张图像');
   assert.equal(activitySummary(desktop[3].items), '查看执行过程');
   assert.deepEqual(desktop.flatMap(block => block.items), items);
   const mobile = conversationBlocks(items);
@@ -137,4 +137,28 @@ test('浏览器完成事件显示可读状态，流式标记不泄露且代码�
   assert.equal(assistantMessageText(event), '浏览器操作已结束。');
   assert.equal(assistantMessageText('```text\n' + event + '\n```'), '```text\n' + event + '\n```');
   assert.equal(assistantMessageText('普通回复'), '普通回复');
+});
+
+
+test('单个命令摘要保留命令，同类文件动作才用读取摘要，混合脚本不误报成读取', () => {
+  const command = { id: 'cmd', type: 'commandExecution', status: 'completed', command: "python3 - <<'PY'\nprint(\"fixture\")\nPY" };
+  assert.equal(activitySummary([command]), "已运行 python3 - <<'PY' print(\"fixture\") PY");
+  const reading = { ...command, commandActions: [{ type: 'read', name: 'README.md' }, { type: 'read', name: 'package.json' }] };
+  assert.equal(activitySummary([reading]), '已读取 README.md、package.json');
+  assert.equal(activityIconKind(reading), 'read');
+  assert.equal(activityPrefix({ ...reading, status: 'running' }), '正在读取');
+  const mixed = { ...command, commandActions: [{ type: 'read', name: 'README.md' }, { type: 'unknown', command: 'npm test' }] };
+  assert.equal(activitySummary([mixed]), activitySummary([command]));
+  assert.equal(activityIconKind(mixed), 'command');
+  assert.equal(activitySummary([reading, command]), '已读取文件 · 运行了命令');
+  assert.equal(activitySummary([{ ...command, status: 'failed', exitCode: 1 }]), "未成功 python3 - <<'PY' print(\"fixture\") PY");
+});
+
+test('运行摘要与图标跟随最新实际操作，旧命令不遮盖后续读取或协作', () => {
+  const first = { id: 'old', type: 'commandExecution', status: 'inProgress', command: 'npm test' };
+  const current = { id: 'current', type: 'commandExecution', status: 'inProgress', commandActions: [{ type: 'read', name: 'README.md' }] };
+  assert.equal(runningActivityLabel([first, current]), '正在读取 README.md');
+  assert.equal(activityIconKind(current), 'read');
+  assert.equal(runningActivityLabel([first, { id: 'wait', type: 'collabAgentToolCall', tool: 'wait', status: 'inProgress' }]), '正在等待子智能体');
+  assert.equal(activityIconKind({ type: 'collabAgentToolCall' }), 'connection');
 });

@@ -293,6 +293,45 @@ impl RemoteAccess {
         Ok(())
     }
 
+    pub async fn workspace_session(&self, previous: Option<String>) -> Result<(String, String)> {
+        let settings =
+            self.settings.borrow().clone().ok_or_else(|| {
+                BridgeError::invalid("请先在手机连接中配置云连接地址并扫码绑定。")
+            })?;
+        let id = Identity::open(&self.directory)?.id()?;
+        let response = reqwest::Client::builder()
+            .timeout(link::CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?
+            .post(settings.http(&format!("/relay/desktop/{id}/workspace")))
+            .bearer_auth(&settings.token)
+            .json(&json!({ "previous": previous }))
+            .send()
+            .await?;
+        if response.status() == reqwest::StatusCode::FORBIDDEN {
+            return Err(BridgeError::new(
+                403,
+                "请用手机扫描本机二维码，确认允许本机访问账号中的其他电脑。",
+            ));
+        }
+        if !response.status().is_success() {
+            return Err(BridgeError::unavailable(
+                "无法同步电脑列表，请确认云中转已更新并可连接。",
+            ));
+        }
+        let body: Value = response.json().await?;
+        let session = body["session"]
+            .as_str()
+            .filter(|value| {
+                value.len() == 43
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+            })
+            .ok_or_else(|| link::protocol_error("workspace session"))?;
+        Ok((settings.url, session.to_owned()))
+    }
+
     pub async fn link_from_phone(&self) -> Result<Value> {
         let mut trust = self.trust.lock().await;
         let settings =
@@ -508,7 +547,7 @@ impl RemoteAccess {
                 DesktopEvent::Ready => {
                     return Err(link::protocol_error("duplicate registration event"))
                 }
-                DesktopEvent::Open(session) => {
+                DesktopEvent::Open { session, peer } => {
                     let (tx, rx) = mpsc::channel(8);
                     sessions.insert(session.clone(), tx);
                     let app = app.clone();
@@ -517,9 +556,10 @@ impl RemoteAccess {
                     let sender = sender.clone();
                     let origin = settings.url.clone();
                     peers.spawn(async move {
-                        let _ =
-                            tunnel::serve(app, &access, &identity, &sender, &session, &origin, rx)
-                                .await;
+                        let _ = tunnel::serve(
+                            app, &access, &identity, &sender, &session, &origin, rx, peer,
+                        )
+                        .await;
                         sender.close(&session).await;
                         session
                     });

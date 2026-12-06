@@ -179,6 +179,8 @@ watch(notice, (value, _, cleanup) => {
   cleanup(() => clearTimeout(timer));
 });
 const pendingMessages = ref<{ threadId: string; requestId: string; prompt: string; images: UploadedImage[]; accepted: boolean }[]>([]);
+const draftsStorageKey = desktopStorageKey('codex-mobile-drafts');
+const modelDraftsStorageKey = desktopStorageKey('codex-mobile-model-drafts');
 const drafts = reactive<Record<string, string>>(readDrafts());
 const modelDrafts = reactive<Record<string, MessageModel>>(readModelDrafts());
 const error = ref('');
@@ -253,12 +255,12 @@ const voice = useVoiceInput({
     void nextTick(resizeComposer);
   },
 });
-function canReloadApp() {
-  return !props.devicePickerOpen && !booting.value && !pendingSends.size && !stopping.value && !voice.busy.value && !settingsOpen.value && !updateSettingsOpen.value && !goalOpen.value && !modeBusy.value
+function canReloadApp(switchingDevice = false) {
+  return (switchingDevice || !props.devicePickerOpen) && (switchingDevice || !booting.value) && !pendingSends.size && !stopping.value && !voice.busy.value && !settingsOpen.value && !updateSettingsOpen.value && !goalOpen.value && !modeBusy.value
     && !pendingMessages.value.length && !scanOpen.value && !projectPickerOpen.value
     && !notifications.busy.value && !delegationOpen.value && !contextOpen.value && !queueBusy.value && !interactions.value.some(entry => entry.replySupported)
     && attachments.canReload.value
-    && !document.querySelector('dialog[open]');
+    && !document.querySelector(switchingDevice ? 'dialog[open]:not([aria-labelledby="desktop-picker-title"])' : 'dialog[open]');
 }
 function openConversationLink(event: MouseEvent) {
   const target = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('button.file-preview-link') : null;
@@ -275,6 +277,13 @@ function preserveBeforeReload() {
   updateAddress(navigationOpen.value ? '' : selectedId.value);
   return true;
 }
+function prepareDeviceSwitch() {
+  if (!canReloadApp(true)) { error.value = '请先完成当前操作，再切换电脑。'; return false; }
+  if (!preserveBeforeReload()) { error.value = '草稿暂时无法保存，请先复制草稿。'; return false; }
+  return true;
+}
+defineExpose({ prepareDeviceSwitch });
+
 const appUpdate = useAppUpdate({ enabled: import.meta.env.PROD, canReload: canReloadApp, beforeReload: preserveBeforeReload });
 const desktopUpgrade = useDesktopUpgrade(result => {
   if (result.failed) error.value = result.message;
@@ -437,18 +446,18 @@ function dismissChatError() {
 
 function readDrafts(): Record<string, string> {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(desktopStorageKey('codex-mobile-drafts')) || '{}');
+    const saved = JSON.parse(sessionStorage.getItem(draftsStorageKey) || '{}');
     return Object.fromEntries(Object.entries(saved).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
   } catch { return {}; }
 }
 function saveDrafts() {
-  try { sessionStorage.setItem(desktopStorageKey('codex-mobile-drafts'), JSON.stringify(drafts)); return true; }
+  try { sessionStorage.setItem(draftsStorageKey, JSON.stringify(drafts)); return true; }
   catch { return false; }
 }
 watch(drafts, saveDrafts, { deep: true, flush: 'sync' });
 function readModelDrafts(): Record<string, MessageModel> {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(desktopStorageKey('codex-mobile-model-drafts')) || '{}');
+    const saved = JSON.parse(sessionStorage.getItem(modelDraftsStorageKey) || '{}');
     return Object.fromEntries(Object.entries(saved).flatMap(([key, value]) => {
       if (!value || typeof value !== 'object') return [];
       const { model, thinking } = value as MessageModel;
@@ -458,7 +467,7 @@ function readModelDrafts(): Record<string, MessageModel> {
   } catch { return {}; }
 }
 function saveModelDrafts() {
-  try { sessionStorage.setItem(desktopStorageKey('codex-mobile-model-drafts'), JSON.stringify(modelDrafts)); return true; }
+  try { sessionStorage.setItem(modelDraftsStorageKey, JSON.stringify(modelDrafts)); return true; }
   catch { return false; }
 }
 watch(modelDrafts, saveModelDrafts, { deep: true, flush: 'sync' });
@@ -1782,7 +1791,7 @@ onUnmounted(() => {
         </ImagePreview>
         <FilePreview :key="selectedId" ref="filePreview" :theme="theme" />
       </div>
-      <div v-if="selectedId || newChat" ref="composerRegion" class="composer-region" :class="{ 'short-keyboard': shortKeyboardViewport, 'keyboard-open': keyboardOpen, 'question-mode': interactionState.expanded }">
+      <div v-if="selectedId || newChat" ref="composerRegion" class="composer-region" :class="{ 'short-keyboard': shortKeyboardViewport, 'keyboard-open': keyboardOpen, 'question-mode': interactionState.expanded && !desktopWorkspace }">
         <Transition name="latest-output"><button v-if="newOutput && !latestInHeader" type="button" class="new-output-button" aria-label="回到最新消息" @mousedown.prevent @click="scrollBottom(true)"><ArrowDown /></button></Transition>
         <div class="composer-support">
         <FileChangeSummary v-if="desktopWorkspace && runningTurn && selectedId" :items="runningTurn.items" :turn-id="runningTurn.id" :thread-id="selectedId" :theme="theme" :cwd="selectedThread?.cwd" compact />
@@ -1811,7 +1820,7 @@ onUnmounted(() => {
           </div>
         </Transition>
         </div>
-        <div class="composer-dock" :inert="interactionState.expanded && !!(capabilities.interactions || capabilities.asyncReplies)" :aria-hidden="interactionState.expanded && !!(capabilities.interactions || capabilities.asyncReplies) || undefined"><div class="composer-dock-content">
+        <div class="composer-dock" :inert="!desktopWorkspace && interactionState.expanded && !!(capabilities.interactions || capabilities.asyncReplies)" :aria-hidden="!desktopWorkspace && interactionState.expanded && !!(capabilities.interactions || capabilities.asyncReplies) || undefined"><div class="composer-dock-content">
         <form class="composer" :class="{ expanded: composerExpanded, 'has-message': hasMessage, 'task-active': active }" @submit.prevent="send()" @click.self="voice.clear(); composer?.focus()">
           <input ref="imagePicker" class="hidden-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple aria-label="选择发送的图片" @change="addImages" />
           <div class="composer-content" @input="($event as InputEvent).isComposing && resizeComposer()">

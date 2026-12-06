@@ -65,13 +65,44 @@ export function browserActivity(item: ThreadItem) {
   return ['cua_repl', 'browser'].includes(item.server) || /browser|cua_repl/.test(item.tool || '');
 }
 
+// 只有明确且同类的命令动作才概括为读取或搜索，混合脚本保留命令本身。
+function commandActionType(item: ThreadItem): string | undefined {
+  if (item.type !== 'commandExecution' || !item.commandActions?.length) return;
+  const type = item.commandActions[0].type;
+  return item.commandActions.every((action: { type: string }) => action.type === type) ? type : undefined;
+}
+
+export function activityIconKind(item: ThreadItem) {
+  if (isSubagentItem(item) || browserActivity(item)) return 'connection';
+  if (item.type === 'commandExecution') {
+    const action = commandActionType(item);
+    return action === 'read' ? 'read' : action === 'search' ? 'search' : action === 'listFiles' ? 'file' : 'command';
+  }
+  if (item.type === 'fileChange') return 'file';
+  if (item.type === 'imageView') return 'image';
+  if (item.type === 'webSearch') return 'search';
+  return 'tool';
+}
+
+export function activityPrefix(item: ThreadItem) {
+  if (item.type === 'error' || isSubagentItem(item)) return '';
+  if (itemFailed(item)) return '未成功';
+  const running = itemRunning(item);
+  if (item.type === 'commandExecution') {
+    const action = commandActionType(item);
+    if (action === 'read') return running ? '正在读取' : '已读取';
+    if (action === 'search') return running ? '正在搜索' : '已搜索';
+    if (action === 'listFiles') return running ? '正在查看' : '已查看';
+    return running ? '正在运行' : '已运行';
+  }
+  if (item.type === 'fileChange') return running ? '正在编辑' : '已编辑';
+  if (browserActivity(item) && item.arguments?.title) return '';
+  return running ? '正在使用' : item.status === 'completed' ? '已使用' : '';
+}
+
 export function runningActivityLabel(items: ThreadItem[]) {
   const running = [...items].reverse().find(itemRunning);
-  if (running?.type === 'commandExecution') return '正在运行命令';
-  if (running?.type === 'fileChange') return '正在修改文件';
-  if (running && browserActivity(running)) return '正在操作浏览器';
-  if (running?.type === 'webSearch') return '正在搜索网页';
-  if (running) return '正在执行操作';
+  if (running) return [activityPrefix(running), itemLabel(running)].filter(Boolean).join(' ');
   return items.at(-1)?.type === 'agentMessage' ? '正在回复' : '正在思考';
 }
 
@@ -104,15 +135,27 @@ export function conversationBlocks(items: ThreadItem[], previousBlocks: Conversa
 }
 
 export function activitySummary(items: ThreadItem[]) {
+  if (items.length === 1 && items[0]!.type === 'commandExecution') {
+    return [activityPrefix(items[0]!), itemLabel(items[0]!)].join(' ');
+  }
   const parts: string[] = [];
   if (items.some(browserActivity)) parts.push('使用了浏览器');
-  const files = new Set(items.filter((item) => item.type === 'fileChange').flatMap((item) => (item.changes || []).map((change: any) => change.path)));
+  const files = new Set(items.filter(item => item.type === 'fileChange').flatMap(item => (item.changes || []).map((change: { path: string }) => change.path)));
   if (files.size) parts.push('编辑了 ' + files.size + ' 个文件');
-  const commands = items.filter((item) => item.type === 'commandExecution').length;
-  if (commands) parts.push('运行了 ' + commands + ' 个命令');
-  const agents = new Set(items.flatMap((item) => subagents(item).map((agent) => agent.id)));
+  const commands = items.filter(item => item.type === 'commandExecution');
+  const reads = commands.filter(item => commandActionType(item) === 'read').length;
+  const searches = commands.filter(item => commandActionType(item) === 'search').length;
+  const lists = commands.filter(item => commandActionType(item) === 'listFiles').length;
+  if (reads) parts.push('已读取文件');
+  if (searches) parts.push('已搜索文件');
+  if (lists) parts.push('已查看文件列表');
+  const executions = commands.length - reads - searches - lists;
+  if (executions) parts.push(executions === 1 ? '运行了命令' : '运行了 ' + executions + ' 个命令');
+  const images = items.filter(item => item.type === 'imageView').length;
+  if (images) parts.push('已查看 ' + images + ' 张图像');
+  const agents = new Set(items.flatMap(item => subagents(item).map(agent => agent.id)));
   if (agents.size) parts.push('调用了 ' + agents.size + ' 个子智能体');
-  if (!parts.length && items.some(item => item.type === 'imageView' || item.type === 'agentMessage')) return '查看执行过程';
+  if (!parts.length && items.some(item => item.type === 'agentMessage')) return '查看执行过程';
   return parts.join(' · ') || (items.length === 1 ? itemLabel(items[0]!) : '执行了 ' + items.length + ' 项操作');
 }
 
@@ -170,10 +213,10 @@ export function itemLabel(item: ThreadItem): string {
   if (chatCreationRequestText(item) !== undefined) return item.name === 'create_thread' ? '创建聊天请求' : '用户追加消息';
   if (isSubagentItem(item)) return subagentLabel(item);
   if (item.type === 'commandExecution') {
-    const action = item.commandActions?.[0];
-    if (action?.type === 'read') return '读取 ' + action.name;
-    if (action?.type === 'listFiles') return '查看文件列表';
-    if (action?.type === 'search') return '搜索 ' + (action.query || '文件内容');
+    const action = commandActionType(item);
+    if (action === 'read') return item.commandActions.map((entry: { name?: string; path?: string }) => entry.name || entry.path || '文件').join('、');
+    if (action === 'listFiles') return '文件列表';
+    if (action === 'search') return item.commandActions.map((entry: { query?: string }) => entry.query || '文件内容').join('、');
     const command = String(item.command || '');
     let core = /(?:^|\s)-Command\s+([\s\S]+)$/i.exec(command)?.[1]?.trim() || command;
     if ((core[0] === '"' || core[0] === "'") && core.at(-1) === core[0]) core = core.slice(1, -1);

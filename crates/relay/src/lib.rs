@@ -2,6 +2,7 @@ mod accounts;
 mod desktop_approval;
 mod desktop_link;
 mod passkeys;
+mod workspace;
 
 use accounts::{digest, random_key, Account, ListedDesktop, SessionKey, SESSION_SECONDS};
 pub use accounts::{AccountKeys, Accounts};
@@ -51,6 +52,7 @@ struct Relay {
 
 struct Desktop {
     events: mpsc::Sender<DesktopEvent>,
+    workspace: bool,
     sessions: Mutex<HashMap<Uuid, MobileSession>>,
     closed: CancellationToken,
 }
@@ -58,6 +60,7 @@ struct Desktop {
 struct MobileSession {
     sender: mpsc::Sender<Bytes>,
     key: SessionKey,
+    source_desktop: Option<String>,
     closed: CancellationToken,
     uploads: CancellationToken,
 }
@@ -70,7 +73,7 @@ impl Drop for MobileSession {
 }
 
 enum DesktopEvent {
-    Open(Uuid),
+    Open(Uuid, Option<String>),
     Batch(Uuid, Bytes),
     Close(Uuid),
     Approval { request: Uuid, proof: String },
@@ -183,7 +186,7 @@ impl Relay {
             .ok_or(StatusCode::NOT_FOUND)
     }
 
-    fn account_view(&self, account: Account) -> Result<AccountView, StatusCode> {
+    fn account_view(&self, account: Account, key: SessionKey) -> Result<AccountView, StatusCode> {
         let mut desktops = self
             .accounts
             .desktops(&account.id)
@@ -202,6 +205,7 @@ impl Relay {
             desktops,
             has_passkey,
             account_events: true,
+            source_desktop_id: self.accounts.device_session(key).map_err(database_error)?,
         })
     }
 
@@ -222,7 +226,7 @@ impl Relay {
                 ),
                 (header::CACHE_CONTROL, "private, no-store".parse().unwrap()),
             ],
-            Json(self.account_view(account)?),
+            Json(self.account_view(account, digest(key))?),
         )
             .into_response())
     }
@@ -288,6 +292,8 @@ struct AccountView {
     has_passkey: bool,
     #[serde(rename = "accountEvents")]
     account_events: bool,
+    #[serde(rename = "sourceDesktopId", skip_serializing_if = "Option::is_none")]
+    source_desktop_id: Option<String>,
 }
 
 async fn account_events(
@@ -299,7 +305,7 @@ async fn account_events(
     let changes = relay.account_changes.subscribe();
     let (account, _) = relay.mobile_session(key)?;
     let owner = account.id.clone();
-    let initial = relay.account_view(account)?;
+    let initial = relay.account_view(account, key)?;
     let initial = serde_json::to_string(&initial).unwrap();
     let events = futures_util::stream::unfold(
         (relay, changes, owner, Some(initial)),
@@ -327,7 +333,7 @@ async fn account_events(
                 let event = if changed {
                     Event::default()
                         .event("account")
-                        .data(serde_json::to_string(&relay.account_view(account).ok()?).ok()?)
+                        .data(serde_json::to_string(&relay.account_view(account, key).ok()?).ok()?)
                 } else {
                     // 存活与会话校验不查询设备目录，不用心跳替代业务变化事件。
                     Event::default().event("heartbeat").data("0")
@@ -347,7 +353,7 @@ async fn get_account(
     let (account, _) = relay.mobile_session(key)?;
     Ok((
         [(header::CACHE_CONTROL, "private, no-store")],
-        Json(relay.account_view(account)?),
+        Json(relay.account_view(account, key)?),
     ))
 }
 
@@ -389,6 +395,7 @@ async fn remove_desktop(
     }
     let key = session_key(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let (account, _) = relay.mobile_session(key)?;
+    relay.require_manager(key)?;
     let mut online = relay.online.lock().unwrap();
     if !relay
         .accounts
@@ -397,9 +404,17 @@ async fn remove_desktop(
     {
         return Err(StatusCode::NOT_FOUND);
     }
-    if let Some(desktop) = online.remove(&(account.id.clone(), id)) {
+    if let Some(desktop) = online.remove(&(account.id.clone(), id.clone())) {
         desktop.closed.cancel();
     }
+    for (_, desktop) in online.iter().filter(|((owner, _), _)| owner == &account.id) {
+        for session in desktop.sessions.lock().unwrap().values() {
+            if session.source_desktop.as_deref() == Some(&id) {
+                session.closed.cancel();
+            }
+        }
+    }
+    drop(online);
     let _ = relay.account_changes.send(Some(account.id));
     Ok(StatusCode::NO_CONTENT)
 }
@@ -456,6 +471,9 @@ async fn desktop_events(
     let (events, receiver) = mpsc::channel(128);
     let desktop = Arc::new(Desktop {
         events,
+        workspace: headers
+            .get("x-codex-workspace")
+            .is_some_and(|value| value == "1"),
         sessions: Mutex::default(),
         closed: CancellationToken::new(),
     });
@@ -481,7 +499,13 @@ async fn desktop_events(
     let events = ReceiverStream::new(receiver).map(move |event| {
         let _registration = &guard;
         match event {
-            DesktopEvent::Open(id) => Event::default().event("open").data(id.simple().to_string()),
+            DesktopEvent::Open(id, None) => {
+                Event::default().event("open").data(id.simple().to_string())
+            }
+            DesktopEvent::Open(id, Some(peer)) => Event::default()
+                .event("workspace-open")
+                .id(id.simple().to_string())
+                .data(peer),
             DesktopEvent::Batch(id, bytes) => Event::default()
                 .event("frame")
                 .id(id.simple().to_string())
@@ -512,7 +536,29 @@ async fn mobile_events(
     }
     let key = session_key(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let (account, _) = relay.mobile_session(key)?;
+    let source_desktop = relay.accounts.device_session(key).map_err(database_error)?;
+    let peer = if source_desktop.is_some() {
+        if !relay
+            .accounts
+            .has_device_access(&account.id, &id)
+            .map_err(database_error)?
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Some(
+            headers
+                .get("x-codex-client-key")
+                .and_then(|value| value.to_str().ok())
+                .and_then(workspace::public_key_id)
+                .ok_or(StatusCode::BAD_REQUEST)?,
+        )
+    } else {
+        None
+    };
     let desktop = relay.desktop(&(account.id, id))?;
+    if peer.is_some() && !desktop.workspace {
+        return Err(StatusCode::CONFLICT);
+    }
     let session = Uuid::new_v4();
     let (sender, receiver) = mpsc::channel(8);
     let closed = desktop.closed.child_token();
@@ -531,13 +577,14 @@ async fn mobile_events(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         desktop
             .events
-            .try_send(DesktopEvent::Open(session))
+            .try_send(DesktopEvent::Open(session, peer))
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         sessions.insert(
             session,
             MobileSession {
                 sender,
                 key,
+                source_desktop,
                 closed: closed.clone(),
                 uploads: closed.child_token(),
             },
@@ -699,6 +746,7 @@ pub fn router(origin: String, accounts: Accounts) -> Router {
         .route("/relay/account/desktops/{id}", delete(remove_desktop))
         .merge(desktop_approval::routes())
         .merge(desktop_link::routes())
+        .merge(workspace::routes())
         .route("/relay/desktop/{id}", get(desktop_events))
         .route("/relay/desktop/{id}/send", post(desktop_send))
         .route("/relay/desktop/{id}/close", post(desktop_close))

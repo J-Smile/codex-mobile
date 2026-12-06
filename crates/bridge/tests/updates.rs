@@ -185,6 +185,109 @@ async fn launcher_follows_installation_and_falls_back_when_current_is_missing() 
         .contains("源码运行"));
 }
 
+#[tokio::test]
+async fn successful_single_instance_exit_waits_for_the_primary_ready_receipt() {
+    let fixture = tempfile::tempdir().unwrap();
+    let data = fixture.path().join("data");
+    let old = candidate(&fixture.path().join("old"), "ready-0.3.0", "0.3.0");
+    let new = candidate(&fixture.path().join("new"), "delayed-ready", "0.4.0");
+    let plan = data.join("updates/native/handoff.json");
+    write_private(
+        &plan,
+        &serde_json::to_vec(&Handoff {
+            parent_pid: 0,
+            current: old.clone(),
+            candidate: new,
+            data_home: data.clone(),
+            launch: Default::default(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    updates::apply_handoff(&plan).await.unwrap();
+    let state = updates::installed(&data).unwrap().unwrap();
+    assert_eq!(state.current.version, "0.4.0");
+    assert!(state.failed_version.is_none());
+    assert!(!old.executable.with_extension("launched").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_bundle_update_uses_launch_services_and_stops_unready_candidate() {
+    let fixture = tempfile::tempdir().unwrap();
+    let data = fixture.path().join("data");
+    let old = candidate(&fixture.path().join("old"), "ready-0.3.0", "0.3.0");
+    let bundle = fixture.path().join("Update Fixture.app");
+    let executable = support::process::child(&bundle.join("Contents/MacOS"), "ready-0.4.0");
+    write_private(&bundle.join("release.json"), br#"{"runtimeBoundary":2}"#).unwrap();
+    std::fs::write(bundle.join("Contents/Info.plist"), format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.jsmile.codex-mobile.update-test.{}</string><key>CFBundleExecutable</key><string>ready-0.4.0</string><key>CFBundlePackageType</key><string>APPL</string><key>LSBackgroundOnly</key><true/></dict></plist>"#, uuid::Uuid::new_v4())).unwrap();
+    let plan = data.join("updates/native/handoff.json");
+    write_private(
+        &plan,
+        &serde_json::to_vec(&Handoff {
+            parent_pid: 0,
+            current: old.clone(),
+            candidate: Candidate {
+                root: bundle,
+                executable: executable.clone(),
+                version: "0.4.0".into(),
+                archive_executable: None,
+            },
+            data_home: data.clone(),
+            launch: LaunchOptions {
+                background: true,
+                resume_service: true,
+            },
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    updates::apply_handoff(&plan).await.unwrap();
+    let state = updates::installed(&data).unwrap().unwrap();
+    assert_eq!(state.current.version, "0.4.0");
+    let process = std::fs::read_to_string(executable.with_extension("process")).unwrap();
+    assert_eq!(
+        process.lines().nth(1),
+        Some("1"),
+        "新版由系统独立启动，不作为旧版子进程"
+    );
+    assert_eq!(
+        std::fs::read_to_string(executable.with_extension("home")).unwrap(),
+        data.to_string_lossy()
+    );
+    let arguments = std::fs::read_to_string(executable.with_extension("launched")).unwrap();
+    assert_eq!(
+        arguments.lines().skip(3).collect::<Vec<_>>(),
+        ["--autostart", "--resume-service", "--update-handoff"]
+    );
+    std::fs::write(executable.with_extension("unready"), b"wait").unwrap();
+    write_private(
+        &plan,
+        &serde_json::to_vec(&Handoff {
+            parent_pid: 0,
+            current: old,
+            candidate: Candidate {
+                version: "0.5.0".into(),
+                ..state.current
+            },
+            data_home: data.clone(),
+            launch: Default::default(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    updates::apply_handoff(&plan).await.unwrap();
+    let state = updates::installed(&data).unwrap().unwrap();
+    assert_eq!(state.current.version, "0.3.0");
+    assert_eq!(state.failed_version.as_deref(), Some("0.5.0"));
+    let process = std::fs::read_to_string(executable.with_extension("process")).unwrap();
+    let pid = process.lines().next().unwrap().parse().unwrap();
+    assert!(
+        !codex_mobile_bridge::runtime::process_alive(pid),
+        "未就绪候选应先退出，旧版再接管"
+    );
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_upgrades_keep_the_listener_path_and_restore_it_on_failure() {

@@ -126,10 +126,18 @@ pub(crate) async fn open_workspace(
     if let Some(view) = app.get_webview(label) {
         if let Ok(current) = view.url() {
             if current.origin() == origin {
-                if let Some(bridge) = &bridge {
-                    if ensure_local_session(&view, bridge, &url).await? {
-                        view.navigate(current).map_err(window_error)?;
-                    }
+                let renewed = if let Some(bridge) = &bridge {
+                    ensure_local_session(&view, bridge, &url).await?
+                } else {
+                    ensure_remote_session(&view, &state, &url).await?
+                };
+                if renewed {
+                    view.navigate(if bridge.is_some() {
+                        current
+                    } else {
+                        url.clone()
+                    })
+                    .map_err(window_error)?;
                 }
                 for other in WORKSPACES.into_iter().filter(|other| *other != label) {
                     if let Some(other) = app.get_webview(other) {
@@ -147,12 +155,8 @@ pub(crate) async fn open_workspace(
         view.close().map_err(window_error)?;
     }
 
-    // 工作区没有 main 的 Tauri 权限。引导本机登录时只把会话写入 WebView Cookie。
-    let initial_url = if bridge.is_some() {
-        Url::parse("about:blank").map_err(window_error)?
-    } else {
-        url.clone()
-    };
+    // 工作区没有 main 的 Tauri 权限，本机和云端都只通过 Cookie 引导会话。
+    let initial_url = Url::parse("about:blank").map_err(window_error)?;
     let opener = app.clone();
     let mut builder = WebviewBuilder::new(label, WebviewUrl::External(initial_url))
         .on_navigation(move |next| next.origin() == origin || next.as_str() == "about:blank")
@@ -186,8 +190,10 @@ pub(crate) async fn open_workspace(
     let result = async {
         if let Some(bridge) = bridge {
             ensure_local_session(&view, &bridge, &url).await?;
-            view.navigate(url).map_err(window_error)?;
+        } else {
+            ensure_remote_session(&view, &state, &url).await?;
         }
+        view.navigate(url).map_err(window_error)?;
         for other in WORKSPACES.into_iter().filter(|other| *other != label) {
             if let Some(other) = app.get_webview(other) {
                 other.hide().map_err(window_error)?;
@@ -201,6 +207,34 @@ pub(crate) async fn open_workspace(
         let _ = view.close();
     }
     result
+}
+
+async fn ensure_remote_session(view: &tauri::Webview, state: &AppState, url: &Url) -> Result<bool> {
+    let saved = view
+        .cookies_for_url(url.clone())
+        .map_err(window_error)?
+        .into_iter()
+        .find(|cookie| cookie.name() == "__Host-codex-relay")
+        .map(|cookie| cookie.value().to_owned());
+    let (origin, session) = state.host.relay_workspace_session(saved.clone()).await?;
+    if Url::parse(&origin).map_err(window_error)?.origin() != url.origin() {
+        return Err(BridgeError::unavailable(
+            "云连接地址已变化，请重新打开电脑列表。",
+        ));
+    }
+    if saved.as_deref() == Some(&session) {
+        return Ok(false);
+    }
+    // 会话只写入 HttpOnly Cookie，宿主凭据和私钥不进入网页。
+    let cookie = Cookie::build(("__Host-codex-relay", session))
+        .domain(url.host_str().unwrap_or_default().to_owned())
+        .path("/")
+        .secure(true)
+        .http_only(true)
+        .same_site(tauri::webview::cookie::SameSite::Strict)
+        .build();
+    view.set_cookie(cookie).map_err(window_error)?;
+    Ok(true)
 }
 
 async fn ensure_local_session(

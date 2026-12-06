@@ -12,13 +12,13 @@ document.querySelector('#app')!.innerHTML = `
   <header class="desktop-toolbar" aria-label="客户端工具栏" data-tauri-drag-region="true">
     <div class="workspace-switch" role="group" aria-label="选择电脑">
       <button id="workspace-local" class="nav-button active" type="button" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><span>本机</span><small>直接连接</small></button>
-      <button id="workspace-remote" class="nav-button" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M7 18a5 5 0 0 1-1-10 6 6 0 0 1 11-2 6 6 0 0 1 1 12H7Z"/></svg><span>远程电脑</span></button>
+      <button id="workspace-remote" class="nav-button" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M7 18a5 5 0 0 1-1-10 6 6 0 0 1 11-2 6 6 0 0 1 1 12H7Z"/></svg><span>其他电脑</span></button>
     </div>
     <p id="workspace-feedback" class="workspace-feedback" role="status" aria-live="polite"></p>
     <nav aria-label="客户端功能">
       <button id="open-chat" class="nav-button" type="button" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>返回聊天</button>
       <button id="open-home" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m10 14 4-4m-6 6-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 10a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-1 1"/></svg>手机连接</button>
-      <button id="open-usage" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 20h16M6 16V9m6 7V4m6 12v-5"/></svg>Token 用量</button>
+      <button id="open-usage" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 20h16M6 16V9m6 7V4m6 12v-5"/></svg>本机用量</button>
       <button id="open-settings" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h10m6 0h2"/><circle cx="9" cy="7" r="3"/><circle cx="16" cy="17" r="3"/></svg>设置</button>
     </nav>
     <div id="window-controls" class="window-controls" role="group" aria-label="窗口操作" hidden>
@@ -36,7 +36,7 @@ document.querySelector('#app')!.innerHTML = `
       <p class="connection-summary" role="status"><span id="connection-dot" class="status-dot" aria-hidden="true"></span><span id="connection-summary">正在读取…</span></p>
       <section id="relay-access" class="relay-access" aria-labelledby="connect-title" data-feedback>
         <div class="connect-copy">
-          <h1 id="connect-title" tabindex="-1">手机与远程访问</h1>
+          <h1 id="connect-title" tabindex="-1">手机绑定</h1>
           <p id="connect-description" class="connect-description">正在读取连接配置…</p>
           <div class="connect-actions"><button id="link-phone" class="primary-button" type="button" disabled>添加手机</button><button id="copy-relay" class="quiet-button" type="button" hidden>复制连接链接</button></div>
           <p id="invite-hint" class="hint" hidden>手机网页 <strong id="mobile-address"></strong></p>
@@ -60,26 +60,54 @@ document.querySelector('#app')!.innerHTML = `
       <p id="background-hint" class="footer-note" hidden>关闭窗口后，连接服务继续运行。</p>
     </div>
     <div id="usage-page" class="desktop-usage" hidden></div>
-    <section id="settings-page" class="content-page settings-page" aria-labelledby="settings-title" hidden>
-      <h1 id="settings-title" tabindex="-1">设置</h1>
-      <section class="preferences-section" aria-labelledby="connection-settings-title">
-        <h2 id="connection-settings-title">远程访问</h2>
-        <form id="relay-form" class="relay-form" data-feedback>
-          <label for="relay-name">电脑名称<input id="relay-name" type="text" maxlength="48" placeholder="Codex 电脑" autocomplete="off"></label>
-          <label for="relay-url">云连接地址<input id="relay-url" type="url" placeholder="https://mobile.example.com" autocomplete="off" spellcheck="false" aria-describedby="relay-url-hint"></label>
-          <p id="relay-url-hint" class="hint">用于手机和其他电脑的远程访问，本机聊天无需配置。清空并保存可关闭云连接。</p>
-          <button id="save-relay" class="primary-button" type="submit" disabled>保存连接</button>
-        </form>
-      </section>
-      <section class="preferences-section" aria-labelledby="general-title">
-        <h2 id="general-title">偏好</h2>
-        <div class="preference-group" data-feedback><label class="startup-row" for="launch-on-login"><span><strong id="startup-title">登录时启动</strong><span id="startup-hint" class="hint" hidden></span></span><span class="startup-switch"><input id="launch-on-login" type="checkbox" role="switch" aria-labelledby="startup-title" aria-describedby="startup-hint" disabled><span class="startup-track" aria-hidden="true"></span></span></label></div>
-        <div class="desktop-row"><label for="theme">外观</label><select id="theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></div>
-      </section>
-      <section class="preferences-section" aria-labelledby="updates-title">
-        <div class="section-heading"><h2 id="updates-title">软件更新</h2><span id="version" class="version"></span></div>
-        <div class="update-main" data-feedback><p id="update-status" class="hint" role="status">正在读取版本信息…</p><div class="inline-actions"><button id="check-update" class="secondary-button" type="button" disabled>检查更新</button><button id="apply-update" class="primary-button" type="button" hidden>安装并重启</button></div><details id="release-preview" hidden><summary><span id="release-title">更新内容</span></summary><div class="details-body"><p id="release-date" class="hint"></p><div id="release-notes" class="release-notes"></div><button id="release-page" class="quiet-button" type="button">在 GitHub 查看版本</button></div></details></div>
-      </section>
+    <section id="settings-page" class="settings-page" aria-labelledby="settings-title" hidden>
+      <aside class="settings-sidebar">
+        <h1 id="settings-title" tabindex="-1">设置</h1>
+        <nav class="settings-navigation" aria-label="设置分类">
+          <button type="button" data-setting="remote" aria-current="page" aria-controls="settings-remote"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 14 4-4m-6 6-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 10a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-1 1"/></svg><span>远程访问</span></button>
+          <button type="button" data-setting="general" aria-controls="settings-general"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h10m6 0h2"/><circle cx="9" cy="7" r="3"/><circle cx="16" cy="17" r="3"/></svg><span>通用</span></button>
+          <button type="button" data-setting="appearance" aria-controls="settings-appearance"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4v16"/></svg><span>外观</span></button>
+          <button type="button" data-setting="updates" aria-controls="settings-updates"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 10a7 7 0 1 0 0 5M19 4v6h-6"/></svg><span>软件更新</span></button>
+        </nav>
+        <p class="settings-scope">Codex Mobile<span>应用偏好保存在这台电脑</span></p>
+      </aside>
+      <div class="settings-content">
+        <section id="settings-remote" class="settings-panel" aria-labelledby="connection-settings-title">
+          <header class="settings-heading"><h2 id="connection-settings-title">远程访问</h2><p>让手机和其他电脑访问这台电脑上的 Codex。</p></header>
+          <form id="relay-form" class="relay-form" data-feedback>
+            <div class="settings-group">
+              <div class="settings-field"><div><label for="relay-name">电脑名称</label><p class="hint">在其他设备上辨认这台电脑</p></div><input id="relay-name" type="text" maxlength="48" placeholder="Codex 电脑" autocomplete="off"></div>
+              <div class="settings-field"><div><label for="relay-url">云连接地址</label><p class="hint">手机访问的网页地址</p></div><div><input id="relay-url" type="url" placeholder="https://mobile.example.com" autocomplete="off" spellcheck="false" aria-describedby="relay-url-hint"><p id="relay-url-hint" class="hint">本机聊天无需配置。清空并保存可关闭云连接。</p></div></div>
+            </div>
+            <button id="save-relay" class="primary-button" type="submit" disabled>保存连接</button>
+          </form>
+        </section>
+        <section id="settings-general" class="settings-panel" aria-labelledby="general-title" hidden>
+          <header class="settings-heading"><h2 id="general-title">通用</h2><p>设置 Codex Mobile 在这台电脑上的启动方式。</p></header>
+          <div class="settings-group" data-feedback><label class="startup-row" for="launch-on-login"><span><strong id="startup-title">登录时启动</strong><span class="hint">登录电脑后自动启动 Codex Mobile。</span><span id="startup-hint" class="hint" hidden></span></span><span class="startup-switch"><input id="launch-on-login" type="checkbox" role="switch" aria-labelledby="startup-title" aria-describedby="startup-hint" disabled><span class="startup-track" aria-hidden="true"></span></span></label></div>
+        </section>
+        <section id="settings-appearance" class="settings-panel" aria-labelledby="appearance-title" hidden>
+          <header class="settings-heading"><h2 id="appearance-title">外观</h2><p>选择这台电脑上 Codex Mobile 的显示方式。</p></header>
+          <div id="theme-preferences" class="settings-group" data-feedback>
+            <fieldset class="theme-options"><legend>主题</legend><div class="theme-choices">
+              ${[['light', '浅色', '明亮的阅读界面'], ['dark', '深色', '柔和的深色界面'], ['system', '跟随系统', '随系统外观切换']].map(([value, label, description]) => `
+                <label class="theme-choice">
+                  <input type="radio" name="theme" value="${value}" aria-label="${label}" ${value === 'system' ? 'checked' : ''}>
+                  <span class="theme-swatch"><span class="theme-preview-pair" aria-hidden="true">${(value === 'system' ? ['light', 'dark'] : [value]).map(mode => `<span class="theme-preview theme-preview-${mode}"><span class="theme-preview-sidebar"><i></i><i></i><i></i><i></i></span><span class="theme-preview-chat"><span class="theme-preview-bubble"></span><span class="theme-preview-lines"><i></i><i></i><i></i></span><span class="theme-preview-composer"></span></span></span>`).join('')}</span></span>
+                  <span class="theme-choice-name">${label}<span class="theme-radio" aria-hidden="true"></span></span><span class="theme-choice-description">${description}</span>
+                </label>`).join('')}
+            </div></fieldset>
+            <div class="theme-footnote"><p>跟随系统时，界面会随系统的浅色或深色设置切换。</p><span id="theme-current" role="status">当前：跟随系统</span></div>
+          </div>
+        </section>
+        <section id="settings-updates" class="settings-panel" aria-labelledby="updates-title" hidden>
+          <header class="settings-heading"><h2 id="updates-title">软件更新</h2><p>查看版本并检查可用更新。</p></header>
+          <div class="settings-group update-main" data-feedback>
+            <div class="update-identity"><img src="/icon.svg" alt=""><div><h3>Codex Mobile</h3><span id="version" class="version"></span></div></div>
+            <p id="update-status" class="hint" role="status">正在读取版本信息…</p><div class="inline-actions"><button id="check-update" class="secondary-button" type="button" disabled>检查更新</button><button id="apply-update" class="primary-button" type="button" hidden>安装并重启</button></div><details id="release-preview" hidden><summary><span id="release-title">更新内容</span></summary><div class="details-body"><p id="release-date" class="hint"></p><div id="release-notes" class="release-notes"></div><button id="release-page" class="quiet-button" type="button">在 GitHub 查看版本</button></div></details>
+          </div>
+        </section>
+      </div>
     </section>
   </main>
   <dialog id="restart-reminder" aria-labelledby="reminder-title" aria-describedby="reminder-copy"><span class="monitor-symbol" aria-hidden="true"></span><h2 id="reminder-title">重开一次 Codex</h2><p id="reminder-copy">请在当前任务结束后，正常重开一次 Codex。以后 Codex 和 Mobile 可按任意顺序打开。</p><form method="dialog"><button class="primary-button" autofocus>知道了</button></form></dialog>`;
@@ -182,7 +210,7 @@ function render() {
   button('link-phone').disabled = busy;
   element('pair-art').hidden = invitation;
   element('invite-hint').hidden = !invitation;
-  statusText('connect-description', relay.url ? '让手机或其他电脑访问本机。用手机网页的「添加电脑」扫描二维码。' : '需要从其他设备访问本机时，再设置云连接。本机聊天始终直接连接。');
+  statusText('connect-description', relay.url ? '用手机网页的「添加电脑」扫描二维码。确认绑定后，本机可使用账号中的其他电脑。' : '需要从其他设备访问本机时，再设置云连接。本机聊天始终直接连接。');
   button('copy-relay').disabled = busy;
   button('copy-relay').hidden = !invitation;
   element('relay-invite').hidden = !invitation;
@@ -273,7 +301,7 @@ function renderWorkspace() {
   element('workspace-feedback').title = element('workspace-feedback').textContent || '';
   document.querySelector('.workspace-switch')!.setAttribute('aria-busy', String(openingWorkspace));
   button('workspace-local').title = '直接连接本机，不经过云端中转';
-  button('workspace-remote').title = relayUrl ? '连接 ' + new URL(relayUrl).host : '设置云连接后选择其他电脑';
+  button('workspace-remote').title = relayUrl ? '连接 ' + new URL(relayUrl).host : '手机绑定本机后同步其他电脑';
   for (const target of ['local', 'remote'] as const) {
     button('workspace-' + target).classList.toggle('active', activeWorkspace === target);
     button('workspace-' + target).setAttribute('aria-pressed', String(activeWorkspace === target));
@@ -283,6 +311,7 @@ function renderWorkspace() {
 async function openWorkspace(target: 'local' | 'remote') {
   if (target === 'remote' && !state?.relay.url) {
     await showPage('settings');
+    selectSettings('remote');
     field('relay-url').focus();
     return;
   }
@@ -293,13 +322,21 @@ async function openWorkspace(target: 'local' | 'remote') {
   feedback.textContent = target === 'local' ? '正在连接本机…' : '正在打开远程电脑…';
   renderWorkspace();
   try {
-    await request('open_workspace', { target, theme: themeSelect.value });
+    await request('open_workspace', { target, theme: currentTheme() });
     activeWorkspace = target;
     renderPage('chat');
     feedback.textContent = '';
   } catch (error) {
     feedback.classList.add('error-text');
     feedback.textContent = errorMessage(error);
+    if (target === 'remote') {
+      await request('hide_workspace');
+      renderPage('home');
+      element('relay-access').append(element('notice'));
+      element('notice').textContent = errorMessage(error);
+      element('notice').hidden = false;
+      element('notice').classList.add('error-text');
+    }
   } finally {
     openingWorkspace = false;
     renderWorkspace();
@@ -330,7 +367,7 @@ async function readUsage<T>(url: string, options: RequestOptions = {}): Promise<
     period: target.searchParams.get('period'), timeZone: target.searchParams.get('timeZone'),
     threads: target.pathname === '/api/usage/threads',
     threadId: target.pathname.startsWith('/api/threads/') ? decodeURIComponent(target.pathname.split('/')[3]!) : null,
-    search: target.searchParams.get('search'), cursor: target.searchParams.get('cursor'),
+    search: target.searchParams.get('search'), cursor: target.searchParams.get('cursor'), date: target.searchParams.get('date'),
   }).catch(failure => { throw new Error(errorMessage(failure)); });
   if (options.signal?.aborted) throw options.signal.reason;
   return result;
@@ -378,6 +415,17 @@ async function showPage(page: 'chat' | 'home' | 'usage' | 'settings') {
     renderWorkspace();
   }
 }
+function selectSettings(section: string) {
+  for (const item of document.querySelectorAll<HTMLButtonElement>('[data-setting]')) {
+    if (item.dataset.setting === section) item.setAttribute('aria-current', 'page');
+    else item.removeAttribute('aria-current');
+  }
+  for (const panel of document.querySelectorAll<HTMLElement>('.settings-panel')) panel.hidden = panel.id !== 'settings-' + section;
+  element('settings-page').querySelector('.settings-content')!.scrollTop = 0;
+}
+for (const item of document.querySelectorAll<HTMLButtonElement>('[data-setting]')) {
+  item.addEventListener('click', () => selectSettings(item.dataset.setting!));
+}
 button('open-chat').addEventListener('click', () => { void showPage('chat'); });
 button('workspace-local').addEventListener('click', () => { void openWorkspace('local'); });
 button('workspace-remote').addEventListener('click', () => { void openWorkspace('remote'); });
@@ -403,6 +451,7 @@ element('relay-form').addEventListener('submit', event => {
 on('link-phone', '正在打开二维码…', async () => {
   if (!state?.relay.url) {
     await showPage('settings');
+    selectSettings('remote');
     field('relay-url').focus();
     feedback('');
     return;
@@ -430,15 +479,28 @@ button('retry-sync').addEventListener('click', () => {
   if (state?.sync.restartRequired) reminder.showModal();
   else void run('retry-sync', '正在重新连接 Codex…', async () => { state = await request<Status>('retry_sync'); feedback(''); });
 });
-const themeSelect = element<HTMLSelectElement>('theme');
-themeSelect.value = savedTheme || 'system';
-function applyTheme() {
-  document.documentElement.dataset.theme = themeSelect.value === 'system' ? (systemTheme.matches ? 'dark' : 'light') : themeSelect.value;
-  void request('set_workspace_theme', { theme: themeSelect.value }).catch(error => feedback(errorMessage(error), true));
+const themeInputs = document.querySelectorAll<HTMLInputElement>('input[name="theme"]');
+for (const input of themeInputs) input.checked = input.value === (savedTheme || 'system');
+function currentTheme() {
+  return document.querySelector<HTMLInputElement>('input[name="theme"]:checked')!.value;
 }
-themeSelect.addEventListener('change', () => {
-  if (themeSelect.value === 'system') localStorage.removeItem('codex-mobile-desktop-theme');
-  else localStorage.setItem('codex-mobile-desktop-theme', themeSelect.value);
+function applyTheme() {
+  const theme = currentTheme();
+  document.documentElement.dataset.theme = theme === 'system' ? (systemTheme.matches ? 'dark' : 'light') : theme;
+  void request('set_workspace_theme', { theme }).catch(error => {
+    element('theme-preferences').append(element('notice'));
+    feedback(errorMessage(error), true);
+  });
+}
+function renderThemeChoice() {
+  const selected = document.querySelector<HTMLInputElement>('input[name="theme"]:checked')!;
+  statusText('theme-current', '当前：' + selected.getAttribute('aria-label'));
+}
+renderThemeChoice();
+for (const input of themeInputs) input.addEventListener('change', () => {
+  if (input.value === 'system') localStorage.removeItem('codex-mobile-desktop-theme');
+  else localStorage.setItem('codex-mobile-desktop-theme', input.value);
+  renderThemeChoice();
   applyTheme();
 });
 systemTheme.addEventListener('change', applyTheme);

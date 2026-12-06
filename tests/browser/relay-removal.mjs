@@ -7,8 +7,9 @@ import { chromium } from 'playwright-core';
 const root=path.resolve('dist/mobile'), output=path.resolve(process.argv[2]);
 let desktops, fail, removes;
 let accountEvents = false, accountReads = 0;
+let sourceDesktopId;
 const accountStreams = new Set();
-const accountDirectory = () => ({ id: 'synthetic-account', name: '验收账号', hasPasskey: false, accountEvents, desktops });
+const accountDirectory = () => ({ id: 'synthetic-account', name: '验收账号', hasPasskey: false, accountEvents, sourceDesktopId, desktops });
 const results=[], errors=[];
 const server=http.createServer((request,response)=>{
   const url=new URL(request.url,'http://localhost');
@@ -38,23 +39,23 @@ const server=http.createServer((request,response)=>{
 });
 async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false) {
   const [a, b] = ['a'.repeat(64), 'b'.repeat(64)];
-  desktops = [{ id: a, name: '工作电脑 A', online: false }, { id: b, name: '备用电脑 B', online: true }];
+  sourceDesktopId = desktopWorkspace ? 'c'.repeat(64) : undefined;
+  desktops = [{ id: a, name: '工作电脑 A', online: false, publicKey: a }, { id: b, name: '备用电脑 B', online: true, publicKey: b }];
   const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
   const page = await context.newPage();
   page.on('pageerror', error => errors.push(String(error)));
   const origin = 'http://127.0.0.1:' + server.address().port;
-  const entry = origin + (desktopWorkspace ? '/?workspace=desktop' : '');
+  const entry = origin + (desktopWorkspace ? '/?workspace=desktop&client=native' : '');
   const selectionKey = 'codex-mobile-active-desktop:synthetic-account';
   try {
     await page.goto(entry);
     await page.getByRole('button', { name: '工作电脑 A', exact: true }).waitFor();
     if (desktopWorkspace) {
-      await page.getByRole('button', { name: '添加电脑', exact: true }).click();
-      await page.getByLabel('电脑端复制的连接链接').waitFor();
-      await page.getByRole('button', { name: '关闭设备列表' }).click();
+      assert.equal(await page.getByRole('button', { name: '添加电脑', exact: true }).count(), 0, '桌面沿用手机管理设备的入口约定');
+      assert.equal(await page.getByLabel('电脑端复制的连接链接').count(), 0);
     }
-    await page.evaluate(async ({ rows, selectionKey }) => {
-      await new Promise((resolve, reject) => {
+    await page.evaluate(async ({ rows, selectionKey, desktopWorkspace }) => {
+      if (!desktopWorkspace) await new Promise((resolve, reject) => {
         const open = indexedDB.open('codex-mobile-relay:synthetic-account');
         open.onsuccess = () => {
           const db = open.result;
@@ -68,7 +69,7 @@ async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false)
         open.onerror = () => reject(open.error);
       });
       localStorage.setItem(selectionKey, rows[0].id);
-    }, { rows: desktops, selectionKey });
+    }, { rows: desktops, selectionKey, desktopWorkspace });
     const attempts = [];
     page.on('request', request => {
       if (request.url().endsWith('/session')) attempts.push(new URL(request.url()).pathname);
@@ -96,12 +97,15 @@ async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false)
     await sheet.getByRole('button', { name: '备用电脑 B', exact: true }).click();
     await page.getByRole('heading', { name: '备用电脑 B' }).waitFor();
     assert.equal(new URL(page.url()).searchParams.get('desktop'), b);
-    if (desktopWorkspace) assert.equal(new URL(page.url()).searchParams.get('workspace'), 'desktop');
+    if (desktopWorkspace) {
+      assert.equal(new URL(page.url()).searchParams.get('workspace'), 'desktop');
+      assert.equal(new URL(page.url()).searchParams.get('client'), 'native');
+    }
     assert.equal(await page.evaluate(key => localStorage.getItem(key), selectionKey), b);
     await page.goto(entry);
     await page.getByRole('heading', { name: '备用电脑 B' }).waitFor();
     assert.equal(new URL(page.url()).searchParams.get('desktop'), b);
-  } finally { await context.close(); }
+  } finally { await context.close(); sourceDesktopId = undefined; }
 }
 
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));

@@ -9,6 +9,11 @@ export function cacheMarkdownInlines(md: MarkdownIt) {
   let bytes = 0;
   const parse = md.parse.bind(md);
   const inline = md.inline.parse.bind(md.inline);
+  function context(environment: Record<string, unknown>) {
+    // MdPreview 的 srcLines 每次追加都会变化，仅围栏块规则使用它，不参与行内解析。
+    const { srcLines, ...inlineEnvironment } = environment;
+    return JSON.stringify(inlineEnvironment);
+  }
   function copy(tokens: Token[]): Token[] {
     return tokens.map(token => {
       const clone = Object.assign(Object.create(Object.getPrototypeOf(token)), token) as Token;
@@ -32,15 +37,15 @@ export function cacheMarkdownInlines(md: MarkdownIt) {
       inline(source, parser, environment, tokens);
       return;
     }
-    const context = JSON.stringify(environment);
+    const signature = context(environment);
     const cached = previous.get(source) || current.get(source);
-    if (cached?.environment === context) tokens.push(...copy(cached.tokens));
+    if (cached?.environment === signature) tokens.push(...copy(cached.tokens));
     else {
       inline(source, parser, environment, tokens);
       // 脚注等会写入解析环境，必须重新执行这些规则，不能只复用输出。
-      if (JSON.stringify(environment) !== context) return;
+      if (context(environment) !== signature) return;
     }
-    current.set(source, cached?.environment === context ? cached : { environment: context, tokens: copy(tokens) });
+    current.set(source, cached?.environment === signature ? cached : { environment: signature, tokens: copy(tokens) });
     bytes += source.length * 2;
   };
 }

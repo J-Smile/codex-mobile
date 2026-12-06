@@ -6,7 +6,7 @@ import { copyText } from './clipboard';
 import { requestItem, threadUrl } from '../../api';
 import { mediaUrl } from '../../relayMedia';
 import { previewFile } from './preview/filePreview';
-import { assistantMessageText, browserActivity, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning, questionReplyText, userMessageContent } from './itemPresentation';
+import { activityIconKind, activityPrefix as itemActivityPrefix, assistantMessageText, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning, questionReplyText, userMessageContent } from './itemPresentation';
 import { isSubagentItem } from './subagentPresentation';
 import SubagentActivity from './SubagentActivity.vue';
 import FileDiff from './FileDiff.vue';
@@ -141,13 +141,9 @@ const resultImages = computed(() => {
 const awaitingSync = computed(() => !props.live && itemRunning(props.item));
 const toolStatus = computed(() => itemFailed(props.item) ? '失败' : awaitingSync.value ? '等待同步' : itemRunning(props.item) ? '进行中' : props.item.status === 'completed' ? '完成' : '');
 const activityPrefix = computed(() => {
-  if (props.item.type === 'error' || isSubagentItem(props.item)) return '';
-  if (itemFailed(props.item)) return '未成功';
   if (awaitingSync.value) return '等待同步';
-  if (props.item.type === 'commandExecution') return itemRunning(props.item) ? '正在运行' : '已运行';
-  if (props.item.type === 'fileChange') return itemRunning(props.item) ? '正在编辑' : change.value ? fileChangeLabel(change.value) : '已编辑';
-  if (browserActivity(props.item) && props.item.arguments?.title) return '';
-  return itemRunning(props.item) ? '正在使用' : props.item.status === 'completed' ? '已使用' : '';
+  if (change.value && !itemRunning(props.item) && !itemFailed(props.item)) return fileChangeLabel(change.value);
+  return itemActivityPrefix(props.item);
 });
 const duration = computed(() => typeof props.item.durationMs === 'number' ? (props.item.durationMs < 1000 ? '<1s' : Math.round(props.item.durationMs / 1000) + 's') : '');
 const commandOutput = computed(() => item.value.aggregatedOutput || item.value.output?.text || (typeof item.value.output === 'string' ? item.value.output : ''));
@@ -211,7 +207,7 @@ async function copy(value: string) {
   <div v-else-if="change && previewFile(change.path)?.kind === 'disabled'" class="file-path inactive-file" :title="change.path">{{ fileChangeLabel(change) }} {{ label }}</div>
   <details v-else-if="item.type !== 'reasoning' && item.type !== 'steered'" class="tool-card" :open="detailsOpen" :data-expanded="!!open" @toggle="syncDetails">
     <summary ref="summary" :aria-expanded="!!open" :aria-controls="contentId" @click.prevent="open = !open">
-      <span class="tool-icon"><Warning v-if="!awaitingSync && itemFailed(props.item)" /><ActivityIcon v-else :kind="awaitingSync ? 'connection' : item.type === 'commandExecution' ? 'command' : item.type === 'fileChange' ? 'file' : browserActivity(props.item) || isSubagentItem(item) ? 'connection' : 'tool'" /></span>
+      <span class="tool-icon"><Warning v-if="!awaitingSync && itemFailed(props.item)" /><ActivityIcon v-else :kind="awaitingSync ? 'connection' : activityIconKind(item)" /></span>
       <span :class="['tool-title', { failed: toolStatus === '失败', 'execution-sheen': active && live && itemRunning(props.item) }]" :title="props.changePath || label"><span v-if="activityPrefix" class="activity-prefix">{{ activityPrefix }}</span><span :class="{ 'changed-file-name': change }">{{ label }}</span></span>
       <span v-if="change?.additions != null" class="file-counts"><span class="lines-added">+{{ change.additions }}</span><span class="lines-removed">−{{ change.deletions }}</span></span>
       <span v-if="duration" class="tool-duration">{{ duration }}</span><ArrowDown class="disclosure-icon" />

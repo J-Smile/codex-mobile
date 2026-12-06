@@ -16,13 +16,16 @@ function fixture(t) {
     fs.rmSync(root, { recursive: true, force: true });
   });
   fs.mkdirSync(path.join(root, 'apps/desktop/src-tauri'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'deploy/relay'), { recursive: true });
   const files = {
     'package.json': JSON.stringify({ name: 'codex-mobile', version: '0.3.0', scripts: { test: 'unchanged' } }),
-    'package-lock.json': JSON.stringify({ version: '0.3.0', lockfileVersion: 3, packages: { '': { version: '0.3.0' }, 'node_modules/example': { version: '1.2.3' } } }),
+    'package-lock.json': JSON.stringify({ version: '0.3.0', lockfileVersion: 3, packages: { '': { version: '0.3.0' }, 'node_modules/example': { version: '1.2.3' }, 'node_modules/@tauri-apps/api': { version: '2.11.1' }, 'node_modules/playwright-core': { version: '1.56.1' } } }),
     'Cargo.toml': '[workspace.package]\nversion = "0.3.0"\nedition = "2021"\n',
     'Cargo.lock': 'version = 4\n\n[[package]]\nname = "codex-mobile-bridge"\nversion = "0.3.0"\n\n[[package]]\nname = "codex-mobile-desktop"\nversion = "0.3.0"\n\n[[package]]\nname = "codex-mobile-relay"\nversion = "0.3.0"\n\n[[package]]\nname = "serde"\nversion = "1.0.229"\n',
     'apps/desktop/src-tauri/tauri.conf.json': JSON.stringify({ version: '0.3.0', productName: 'Codex Mobile' }),
+    'deploy/relay/Dockerfile': 'FROM mcr.microsoft.com/playwright:v1.56.1-noble AS browser-check\n',
   };
+  files['Cargo.lock'] += '\n[[package]]\nname = "tauri"\nversion = "2.11.6"\n';
   for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(root, file), text);
   const run = (args = [], env = {}) => spawnSync(process.execPath, [script, ...args], {
     cwd: root, encoding: 'utf8', windowsHide: true,
@@ -64,4 +67,17 @@ test('不接受预发布或无效版本，失败时保留原元数据', t => {
     assert.notEqual(f.run([version]).status, 0);
   }
   for (const [file, source] of Object.entries(f.files)) assert.equal(f.read(file), source);
+});
+
+test('发布检查在编译前拒绝 Tauri 和浏览器镜像的配套版本冲突', t => {
+  const f = fixture(t);
+  const lock = JSON.parse(f.read('package-lock.json'));
+  lock.packages['node_modules/@tauri-apps/api'].version = '2.13.0';
+  fs.writeFileSync(path.join(f.root, 'package-lock.json'), JSON.stringify(lock));
+  assert.match(f.run().stderr, /Tauri 配套版本不一致/);
+  lock.packages['node_modules/@tauri-apps/api'].version = '2.11.9';
+  fs.writeFileSync(path.join(f.root, 'package-lock.json'), JSON.stringify(lock));
+  assert.equal(f.run().status, 0);
+  fs.writeFileSync(path.join(f.root, 'deploy/relay/Dockerfile'), 'FROM mcr.microsoft.com/playwright:v1.65.1-noble AS browser-check\n');
+  assert.match(f.run().stderr, /浏览器回归版本不一致/);
 });
