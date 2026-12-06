@@ -164,8 +164,16 @@ function toggleSearch() {
   search.value = ''; searchArchived.value = archivedCatalog.value; returnToSearch.value = false; searchAutofocus.value = true; searchOpen.value = true;
 }
 function closeSearch() { searchOpen.value = false; returnToSearch.value = false; search.value = ''; }
+let pendingSearchThread: DesktopThread | undefined;
 function selectSearchThread(thread: DesktopThread) {
+  pendingSearchThread = thread;
   searchOpen.value = false;
+}
+function finishSearchClose() {
+  const thread = pendingSearchThread;
+  pendingSearchThread = undefined;
+  if (!thread) return;
+  // 先关闭模态层并恢复焦点，再切换横向页面，避免浏览器把聊天滚回列表。
   returnToSearch.value = !props.desktopWorkspace;
   openThread(thread);
   if (props.desktopWorkspace) search.value = '';
@@ -1805,7 +1813,7 @@ onUnmounted(() => {
       </div>
     </section>
     <AgentDelegation v-if="selectedId && capabilities.send && capabilities.delegation" :open="delegationOpen" :targets="delegationTargets" :queue-supported="!!capabilities.queue" :initial-task="splitDraftContext(delegationSource).text" :busy="sending" :error="delegationError" :unavailable="streamStatus !== 'connected' ? '连接恢复后可委派任务' : imagesUploading ? '图片上传完成后可委派任务' : imageErrors ? '请先重试或移除上传失败的图片' : ''" @submit="delegate" @close="closeDelegation" @after-close="restoreComposerFocus" />
-    <NativeSheet :open="searchOpen" labelledby="global-search-title" panel-class="search-modal" style="--sheet-width: 760px" @close="closeSearch">
+    <NativeSheet :open="searchOpen" labelledby="global-search-title" panel-class="search-modal" style="--sheet-width: 760px" @close="closeSearch" @after-close="finishSearchClose">
       <h2 id="global-search-title" class="sr-only">{{ searchArchived ? '搜索归档聊天' : '搜索聊天' }}</h2>
       <ThreadBrowser v-if="searchOpen" :catalog="searchCatalog" :active="searchOpen" :archived="searchArchived" v-model:query="search" :autofocus="searchAutofocus" :projects="projects" :selected-id="selectedId" :desktop="desktopWorkspace" search-mode @back="closeSearch" @select="selectSearchThread" @manage="manageFromList" />
     </NativeSheet>

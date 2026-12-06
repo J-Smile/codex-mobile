@@ -21,7 +21,7 @@ const compiled = ts.transpileModule(selected, { compilerOptions: { target: ts.Sc
 function fixture(t, respond = async () => ({ threadId: 'created-chat' })) {
   const requests = [], cleared = [], opened = [];
   const state = {
-    authenticated: ref(true), resumableTurn: ref(), resuming: ref(false),
+    authenticated: ref(true), view: ref('chat'), normalProjectId: ref(''), archivedCatalog: ref(false), returnToSearch: ref(false), search: ref(''), resumableTurn: ref(), resuming: ref(false),
     projects: ref([{ projectId: 'project-a', label: '项目 A', path: '/project-a' }]),
     selectedProjectId: ref('project-a'), selectedId: ref(''), newChat: ref(true),
     drafts: reactive({ 'new:project-a': '检查手机布局' }),
@@ -46,7 +46,7 @@ function fixture(t, respond = async () => ({ threadId: 'created-chat' })) {
       return respond(call, requests.length);
     },
     openThread: (thread) => { opened.push(thread); state.newChat.value = false; state.selectedId.value = thread.id; },
-    loadThreads: async () => {},
+    refreshCatalog: async () => {},
   };
   let readContext;
   const submissions = submissionFixture(t, (call, init) => call.url.startsWith('/api/operations') ? emptyOperations(call.url) : bindings.request(call.url, init), [], target => readContext(target));

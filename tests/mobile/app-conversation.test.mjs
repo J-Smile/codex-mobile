@@ -15,7 +15,7 @@ import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/fe
 const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
 const methods = new Set(['mergeTurns', 'cancelHistory', 'reconcilePending', 'applySnapshot', 'applyUpdate', 'loadOlder', 'activateConversation', 'openProjects', 'send', 'sendMessage', 'resumeTurn', 'scrollBottom', 'onScroll', 'canReloadApp', 'prepareDeviceSwitch', 'preserveBeforeReload', 'submissionContext', 'submissionReason']);
-const declarations = new Set(['turns', 'view', 'historyRequest', 'historyGap', 'restoringFrame', 'bottomScroll', 'bottomScrollKey', 'visibleConnectionError', 'projectError', 'visibleError', 'directSubagentInputError', 'subagentInputRejected', 'retryMessages', 'pendingSends', 'sending', 'draftKey', 'draft', 'hasMessage', 'active', 'resumableTurn', 'composerAction', 'conversationHistory', 'firstTurnPending', 'createdThread', 'createdDrafts', 'sendDisabledReason']);
+const declarations = new Set(['turns', 'view', 'historyRequest', 'historyGap', 'restoringFrame', 'bottomScroll', 'bottomScrollKey', 'visibleConnectionError', 'visibleError', 'directSubagentInputError', 'subagentInputRejected', 'retryMessages', 'pendingSends', 'sending', 'draftKey', 'draft', 'hasMessage', 'active', 'resumableTurn', 'composerAction', 'conversationHistory', 'firstTurnPending', 'createdThread', 'createdDrafts', 'sendDisabledReason']);
 methods.add('captureDraft');
 declarations.add('arrivingTurns');
 methods.add('clearSubmittedDraft');
@@ -45,11 +45,11 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
     drafts: reactive({ child: '未发送的草稿' }), draftImages: ref([]), stopping: ref(false), resuming: ref(false), streamStatus: ref('connected'), imagesUploading: ref(false), imageErrors: ref(false), queueState: ref(null),
     voice, composer: ref(null),
     pendingMessages: ref([]), interactions: ref([]), interactionsReady: ref(false), error: ref(''), connectionError: ref(''), catalogError: ref(''),
-    newChat: ref(false), navigationOpen: ref(false), usageOpen: ref(false), stickToBottom: ref(false), newOutput: ref(false),
+    newChat: ref(false), navigationOpen: ref(false), usageOpen: ref(false), usagePresented: ref(false), searchOpen: ref(false), returnToSearch: ref(false), searchAutofocus: ref(false), stickToBottom: ref(false), newOutput: ref(false),
     delegationOpen: ref(false), delegationError: ref(''), delegationSource: ref('未发送的草稿'), contextOpen: ref(false), sendMenu: ref(false), chatMenu: ref(false),
     composerMenu: ref(false), notice: ref(''),
     booting: ref(false), managementOpen: ref(false), settingsOpen: ref(false), updateSettingsOpen: ref(false), goalOpen: ref(false), modeBusy: ref(false),
-    scanOpen: ref(false), projectPickerOpen: ref(false), queueBusy: ref(false),
+    scanOpen: ref(false), filterOpen: ref(false), projectPickerOpen: ref(false), queueBusy: ref(false),
   };
   state.scroller = ref({ scrollTop: 0, clientHeight: 600, get scrollHeight() { return state.turns.value.length * 240; } });
   const bindings = {
@@ -68,6 +68,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
     createChat: () => assert.fail('空输入不应创建对话'),
     useConversationHistory: options => options,
     updateThread: thread => { state.selectedThread.value = thread; },
+    updateCatalogThread: thread => { const row = state.threads.value.find(row => row.id === thread.id); if (row) Object.assign(row, thread); },
     markThreadRead: async thread => { readMarks.push(thread.id); },
     saveDrafts: () => true, saveModelDrafts: () => true,
     updateAddress() {}, alignNavigation() {}, resizeComposer() {}, preloadMarkdownPreview: async () => {},
@@ -80,7 +81,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
   Object.assign(bindings, { submissions, operationsReady: submissions.operationsReady, unresolvedOperations: submissions.unresolvedOperations });
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { ' + [...methods].join(', ') + ', turns, sending, pendingSends, draft, hasMessage, composerAction, resumableTurn, visibleError, projectError, subagentInputRejected, capture: conversationHistory.capture };')(...Object.values(bindings)));
+    + '\nreturn { ' + [...methods].join(', ') + ', turns, sending, pendingSends, draft, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, capture: conversationHistory.capture };')(...Object.values(bindings)));
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
@@ -336,7 +337,7 @@ test('目录同步失败只在项目页提示，实时聊天继续显示真实�
   const app = fixture(t, () => assert.fail('仅检查提示状态'));
   app.catalogError.value = '项目读取失败';
   app.connectionError.value = '已恢复的旧连接错误';
-  assert.equal(app.projectError.value, '项目读取失败');
+  assert.equal(app.catalogError.value, '项目读取失败');
   assert.equal(app.visibleError.value, '');
   app.error.value = 'direct app-server input is not allowed for multi-agent v2 sub-agents';
   assert.equal(app.subagentInputRejected.value, true);
@@ -799,7 +800,7 @@ function navigationFixture({ nativeScrollEnd = true, initialView = 'chat', hasCo
   } });
   const bindings = {
     shell, navigationOpen, usageOpen, usagePresented, usageReturnToChat, nextTick, selectedId, newChat, composer, computed, ref,
-    props: { desktopWorkspace: false },
+    props: { desktopWorkspace: false }, archivedCatalog: ref(false), searchOpen: ref(false),
     window, document, conversationHistory: { reset() {} }, onMounted: callback => callback(), onScopeDispose() {},
     matchMedia: () => ({ matches: false }), updateAddress() {}, scrollBottom() {},
     getComputedStyle(element) {

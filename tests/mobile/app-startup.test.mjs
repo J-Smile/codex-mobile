@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import { ApiError } from '../../apps/mobile/src/api.ts';
 import { conversationParams } from '../../apps/mobile/src/features/conversation/links.ts';
 
@@ -43,7 +43,7 @@ function fixture(url = 'https://fixture.invalid/', respond = async () => ({ ok: 
   const location = new URL(url), calls = [], addresses = [];
   let refreshes = 0;
   const state = {
-    capabilities: ref({}), operationsReady: ref(false),
+    capabilities: ref({}), error: ref(''), operationsReady: ref(false),
     authenticated: ref(false), booting: ref(true), loggingIn: ref(false), loginKey: ref(''),
     loginError: ref(''), loginFailureStatus: ref(null), scanOpen: ref(true),
     selectedId: ref(''), selectedProjectId: ref(''), selectedThread: ref(null), projects: ref([]), navigationOpen: ref(true),
@@ -51,6 +51,8 @@ function fixture(url = 'https://fixture.invalid/', respond = async () => ({ ok: 
   const bindings = {
     loadOperations: async () => { await operations; state.operationsReady.value = true; },
     ...state, location, ApiError, props: {}, conversationParams,
+    listVisible: computed(() => state.navigationOpen.value),
+    catalogMetadata: projects => { if (projects) state.projects.value = projects; },
     history: { state: {}, replaceState(_state, _title, next) { addresses.push(next); location.href = new URL(next, location).href; } },
     request(url, init = {}) {
       const call = { url, method: init.method || 'GET', ...(init.body ? { body: JSON.parse(init.body) } : {}) };
@@ -91,7 +93,8 @@ test('首次连接复用预取会话，聊天和目录无需等待未决操作',
   assert.equal(f.authenticated.value, true);
   assert.equal(f.selectedId.value, 'chat');
   assert.equal(f.selectedProjectId.value, 'project');
-  assert.equal(f.refreshes, 1);
+  assert.equal(f.refreshes, 0, '直达聊天不订阅隐藏列表');
+  assert.deepEqual(f.calls, [{ url: '/api/projects', method: 'GET' }], '归属元信息不等待未决操作');
   assert.equal(f.operationsReady.value, false);
   operations.resolve();
   await entering;
@@ -141,7 +144,8 @@ test('带连接密钥的启动不预取旧会话，登录成功后使用新会�
   login.resolve({ ok: true });
   await entering;
   assert.deepEqual(f.calls[1], { url: '/api/session', method: 'GET' });
-  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.calls[2].url, '/api/projects');
   assert.equal(f.authenticated.value, true);
   assert.equal(f.selectedId.value, 'chat');
   assert.equal(f.loginKey.value, '');
