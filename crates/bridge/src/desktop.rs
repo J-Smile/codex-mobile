@@ -329,12 +329,14 @@ impl Desktop {
                 }
             }
             drop(threads);
-            // A catalog refresh can change membership without any new turn.
-            // Wake the open view so it publishes the new native assignment.
+            // 项目归属属于聊天元数据，也必须推进版本，避免被当作仅队列变化跳过。
             let follows = self.follows.lock().unwrap();
             for id in changed {
                 if let Some(follow) = follows.get(&id) {
-                    follow.updates.send_modify(|_| {});
+                    follow.updates.send_modify(|view| {
+                        view.revision += 1;
+                        view.text_update = None;
+                    });
                 }
             }
         }

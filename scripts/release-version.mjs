@@ -44,10 +44,22 @@ if (requested !== undefined) {
     `$1"${version}"`,
   );
   for (const [file, source] of Object.entries(sources)) fs.writeFileSync(path.join(root, file), source);
-  console.log(`发布版本已同步为 ${version}。请先运行 npm test 验证改号后的源码，再提交、推送并在 GitHub Actions 发布；此命令不执行测试或编译。`);
+  console.log(`发布版本已同步为 ${version}。请先运行 npm run typecheck 与 npm run release:check，再提交、推送并由 GitHub Actions 完成回归和发布；本机不编译或构建，此命令只同步版本。`);
 } else {
   for (const [file, actual] of Object.entries(versions)) {
     if (actual !== version) throw new Error(`${file} 的版本 ${actual} 与 package.json 的 ${version} 不一致。运行 npm run release:version -- ${version} 同步。`);
+  }
+  // 配套版本在编译前检查；使用锁定后的实际版本，不比较声明中的范围字符串。
+  const tauriApi = lock.packages['node_modules/@tauri-apps/api']?.version;
+  const tauriCrate = cargoLock.package.find(item => item.name === 'tauri')?.version;
+  if (!tauriApi || !tauriCrate || tauriApi.split('.').slice(0, 2).join('.') !== tauriCrate.split('.').slice(0, 2).join('.')) {
+    throw new Error(`Tauri 配套版本不一致：@tauri-apps/api ${tauriApi}，Rust tauri ${tauriCrate}；两者须使用相同主、次版本。`);
+  }
+  const playwright = lock.packages['node_modules/playwright-core']?.version;
+  const dockerfile = fs.readFileSync(path.join(root, 'deploy/relay/Dockerfile'), 'utf8');
+  const browserImage = dockerfile.match(/^FROM mcr\.microsoft\.com\/playwright:v([^\s-]+)-[^\s]+ AS browser-check\s*$/m)?.[1];
+  if (!playwright || playwright !== browserImage) {
+    throw new Error(`浏览器回归版本不一致：playwright-core ${playwright}，测试镜像 ${browserImage}；请配套更新。`);
   }
   const tag = `v${version}`;
   if (process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME !== tag) {

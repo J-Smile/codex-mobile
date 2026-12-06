@@ -516,6 +516,7 @@ try {
       await page.getByRole('menuitem', { name: '编辑消息' }).click();
       const editor = page.getByRole('textbox', { name: '待执行内容' });
       await editor.fill('编辑后的桌面消息');
+      await page.screenshot({ path: path.join(output, `desktop-queue-editor-${viewport.width}.png`), animations: 'disabled' });
       await page.getByRole('button', { name: '保存', exact: true }).click();
       await page.locator('dialog[open]').waitFor({ state: 'hidden' });
       assert.equal(state.queue.messages[1].prompt, '编辑后的桌面消息');
@@ -573,6 +574,61 @@ try {
       await page.locator('.user-message-text').getByText('这个也要优化一下', { exact: true }).waitFor();
       assert.equal(state.calls.filter(call => call.path.endsWith('/queue') && call.input?.action === 'send').length, 1);
       assert.equal(state.calls.filter(call => call.path.endsWith('/messages') && call.method === 'POST').length, 0);
+    } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
+    finally { result.calls = state.calls; results.push(result); await context.close(); }
+  }
+
+  // 同一问题在桌面保留普通输入框，在手机让出作答空间；长内容不能挤走回复动作。
+  for (const [viewport, desktop, colorScheme] of [
+    [{ width: 880, height: 580 }, true, 'dark'], [{ width: 1440, height: 900 }, true, 'light'],
+    [{ width: 320, height: 568 }, false, 'light'], [{ width: 390, height: 844 }, false, 'light'],
+    [{ width: 844, height: 390 }, false, 'dark'],
+  ]) {
+    Object.assign(capabilities, { native: true, interactions: true, asyncReplies: true, queue: true });
+    state = { calls: [], streams: new Map(), interactions: [], turns: [{ id: 'question-turn', status: 'inProgress', items: [{ id: 'intro', type: 'agentMessage', text: '已完成检查，请选择接下来要处理的内容。' }] }], queue: { revision: 'question-empty', messages: [] } };
+    const context = await browser.newContext({ viewport, colorScheme, isMobile: !desktop, hasTouch: !desktop, serviceWorkers: 'block', reducedMotion: 'reduce' });
+    await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+    const page = await context.newPage(); page.setDefaultTimeout(12000);
+    page.on('pageerror', error => errors.push({ viewport, message: error.message }));
+    const result = { viewport, desktop, ids: ['INTERACT-013'], status: 'passed' };
+    try {
+      await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
+      const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
+      await composer.fill('保留普通消息草稿');
+      const entry = { id: 'compact-question', turnId: 'question-turn', kind: 'questions', title: '问题', message: '', replySupported: true, skipSupported: true,
+        questions: [{ id: 'layout-answer', question: '你希望接下来处理哪一项？请选择一个方向，也可以填写具体要求。', header: '', options: [
+          { label: '优化问题面板的排版与间距', description: '' }, { label: '检查消息与队列的同步状态', description: '' }, { label: '整理验证结果与剩余事项', description: '' },
+        ] }] };
+      state.interactions = [entry]; publish();
+      const panel = page.locator('.pending-interaction');
+      await panel.waitFor();
+      await page.locator('.question-choice').first().click();
+      await page.screenshot({ path: path.join(output, `question-layout-${desktop ? 'desktop' : 'mobile'}-${viewport.width}.png`), animations: 'disabled' });
+      assert.equal(await page.locator('.interaction-submit').isEnabled(), true);
+      const initialButton = await page.locator('.interaction-submit').boundingBox();
+      assert.ok(initialButton && initialButton.x >= 0 && initialButton.x + initialButton.width <= viewport.width && initialButton.y + initialButton.height <= viewport.height, '作答操作不能被卡片裁剪或挤出屏幕');
+      assert.equal(await page.locator('.composer-dock').evaluate(e => e.inert), !desktop);
+      if (desktop) { await composer.fill('问题打开时仍可编辑普通草稿'); assert.equal(await composer.innerText(), '问题打开时仍可编辑普通草稿'); }
+      await page.getByRole('button', { name: '收起待回复的问题', exact: true }).click();
+      assert.equal(await composer.innerText(), desktop ? '问题打开时仍可编辑普通草稿' : '保留普通消息草稿');
+      await page.getByRole('button', { name: '有问题待回复', exact: true }).click();
+      assert.equal(await page.locator('.question-choice input').first().isChecked(), true);
+      entry.questions[0].question += '这是用于检查独立滚动的长问题。'.repeat(35);
+      publish();
+      await page.locator('.question-scroll').evaluate(e => e.scrollTo(0, e.scrollHeight));
+      const custom = page.getByRole('textbox', { name: '自行撰写回复', exact: true });
+      await custom.fill('请保留已填写的答案。');
+      const button = page.locator('.interaction-submit');
+      const bounds = await button.boundingBox();
+      assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= viewport.width && bounds.y >= 0 && bounds.y + bounds.height <= viewport.height, '长问题的发送按钮保持可见');
+      assert.ok(await page.locator('.question-scroll').evaluate(e => e.scrollHeight > e.clientHeight), '长问题在卡片内滚动');
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await button.click();
+      await page.locator('.pending-interactions').waitFor({ state: 'hidden' });
+      const replies = state.calls.filter(call => call.path.includes('/interactions/'));
+      assert.equal(replies.length, 1);
+      assert.deepEqual(replies[0].input.answers, { 'layout-answer': ['请保留已填写的答案。'] });
+      assert.equal(await composer.innerText(), desktop ? '问题打开时仍可编辑普通草稿' : '保留普通消息草稿');
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
     finally { result.calls = state.calls; results.push(result); await context.close(); }
   }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
-import { ArrowDown, ArrowUp, Delete, EditPen, List, Loading, MoreFilled } from '@element-plus/icons-vue';
+import { ArrowDown, ArrowUp, Close, Delete, EditPen, List, Loading, MoreFilled } from '@element-plus/icons-vue';
 import type { QueueSnapshot } from '../../types';
 import type { QueueActions } from './useMessageQueue';
 import { splitDraftContext } from './composerContext';
@@ -22,14 +22,19 @@ let menuAnchor: HTMLElement | undefined;
 const menuRow = computed(() => rows.value.find(message => message.id === menuMessage.value));
 const menuIndex = computed(() => rows.value.findIndex(message => message.id === menuMessage.value));
 const editing = ref<{ id: string; prompt: string; prefix: string; revision: string }>();
+const editingOpen = ref(false);
 function edit(message: { id: string; prompt: string; attachmentCount?: number }) {
   menu.value?.hidePopover();
   const content = userMessageContent(message.prompt, !!message.attachmentCount);
-  if (props.queue) editing.value = { id: message.id, prompt: content.text, prefix: content.prefix, revision: props.queue.revision };
+  if (props.queue) {
+    editing.value = { id: message.id, prompt: content.text, prefix: content.prefix, revision: props.queue.revision };
+    editingOpen.value = true;
+  }
 }
+function closeEditor() { if (!props.busy) editingOpen.value = false; }
 async function save() {
   const draft = editing.value;
-  if (draft && await props.actions.edit?.(draft.id, draft.prefix + draft.prompt, draft.revision)) editing.value = undefined;
+  if (draft && await props.actions.edit?.(draft.id, draft.prefix + draft.prompt, draft.revision)) editingOpen.value = false;
 }
 function move(index: number) {
   menu.value?.hidePopover();
@@ -47,7 +52,7 @@ watch(() => rows.value.map(message => message.id), (ids, previous) => {
   if (!ids.length) expanded.value = false;
   else if (!previous.length) expanded.value = true;
   if (menuMessage.value && !ids.includes(menuMessage.value)) menu.value?.hidePopover();
-  if (editing.value && !ids.includes(editing.value.id)) editing.value = undefined;
+  if (editing.value && !ids.includes(editing.value.id)) editingOpen.value = false;
 });
 function closeMenu() { menu.value?.hidePopover(); }
 function positionMenu() {
@@ -119,15 +124,15 @@ function toggle() {
       </template>
     </div>
   </Teleport>
-  <NativeSheet :open="!!editing" labelledby="queue-edit-title" @close="editing = undefined">
-    <form v-if="editing" @submit.prevent="save">
-      <h2 id="queue-edit-title">编辑待执行消息</h2>
-      <textarea v-model="editing.prompt" aria-label="待执行内容" class="queue-editor" :disabled="disabled || busy" />
+  <NativeSheet :open="editingOpen" labelledby="queue-edit-title" panel-class="settings-modal" :dismissible="!busy" @close="closeEditor" @after-close="editing = undefined">
+    <form v-if="editing" class="queue-edit-form" :aria-busy="busy" @submit.prevent="save">
+      <header class="modal-heading"><h2 id="queue-edit-title">编辑待执行消息</h2><button type="button" class="icon-button" aria-label="关闭队列编辑" :disabled="busy" @click="closeEditor"><Close /></button></header>
+      <textarea v-model="editing.prompt" aria-label="待执行内容" aria-describedby="queue-edit-hint" class="queue-editor" :disabled="disabled || busy" autofocus />
       <div v-if="rows.find(message => message.id === editing?.id)?.imageUrls.length" class="queued-images"><img v-for="(url, index) in rows.find(message => message.id === editing?.id)?.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" /></div>
-      <p class="muted small">已附图片保留。队列变化后请重新打开编辑。</p>
+      <p id="queue-edit-hint" class="muted small">已附图片保留。队列变化后请重新打开编辑。</p>
       <p v-if="error" role="alert" class="queue-error">{{ error }}</p>
-      <button type="button" class="text-button" @click="editing = undefined">取消</button>
-      <button type="submit" class="text-button" :disabled="disabled || busy">保存</button>
+      <div class="queue-edit-actions"><button type="button" class="secondary-button" :disabled="busy" @click="closeEditor">取消</button>
+      <button type="submit" class="primary-button" :disabled="disabled || busy"><Loading v-if="busy" class="is-spin" />{{ busy ? '正在保存…' : '保存' }}</button></div>
     </form>
   </NativeSheet>
 </template>
@@ -148,6 +153,11 @@ function toggle() {
 .queue-actions .queue-send { display: inline-flex; width: auto; gap: 4px; padding-inline: 8px; background: transparent; font: inherit; font-size: 12px; }
 .queue-actions .icon-button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .queue-error { color: var(--muted); }
+.queue-edit-form { display: flex; flex-direction: column; gap: 16px; }
+.queue-edit-form > p { margin: 0; }
+.queue-edit-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.queue-edit-actions .primary-button { margin: 0; }
+.queue-edit-actions button:disabled { opacity: .45; cursor: default; }
 .queue-editor { width: 100%; min-height: 120px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--sidebar); color: var(--text); font: inherit; resize: vertical; }
 .queued-content { display: flex; align-items: center; flex: 1; min-width: 0; gap: 8px; }
 .queued-content p { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; }

@@ -27,6 +27,8 @@ pub(crate) struct ListedDesktop {
     pub id: String,
     pub name: String,
     pub online: bool,
+    #[serde(rename = "publicKey", skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
 }
 
 pub(crate) type SessionKey = [u8; 32];
@@ -110,6 +112,22 @@ impl Accounts {
                  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
                  desktop_id TEXT NOT NULL,
                  PRIMARY KEY (account_id, desktop_id)
+             );",
+        )?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS device_access (
+                public_key TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                desktop_id TEXT NOT NULL,
+                PRIMARY KEY(account_id, desktop_id),
+                FOREIGN KEY(account_id, desktop_id) REFERENCES desktops(account_id, id) ON DELETE CASCADE
+             );
+             CREATE TABLE IF NOT EXISTS device_sessions (
+                key BLOB PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                desktop_id TEXT NOT NULL,
+                expires INTEGER NOT NULL,
+                FOREIGN KEY(account_id, desktop_id) REFERENCES device_access(account_id, desktop_id) ON DELETE CASCADE
              );",
         )?;
         Ok(Self(Mutex::new(db)))
@@ -340,7 +358,10 @@ impl Accounts {
             .unwrap()
             .query_row(
                 "SELECT accounts.id, accounts.name, sessions.expires - unixepoch()
-             FROM sessions JOIN accounts ON accounts.id = sessions.account_id
+             FROM (
+                SELECT key, account_id, expires FROM sessions
+                UNION ALL SELECT key, account_id, expires FROM device_sessions
+             ) sessions JOIN accounts ON accounts.id = sessions.account_id
              WHERE sessions.key = ?1 AND sessions.expires > unixepoch()",
                 [key],
                 |row| {
@@ -361,6 +382,10 @@ impl Accounts {
             .lock()
             .unwrap()
             .execute("DELETE FROM sessions WHERE key = ?1", [key])?;
+        self.0
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM device_sessions WHERE key = ?1", [key])?;
         Ok(())
     }
 
@@ -473,16 +498,105 @@ impl Accounts {
         Ok(())
     }
 
+    pub(crate) fn is_manager_session(&self, key: SessionKey) -> rusqlite::Result<bool> {
+        self.0.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE key = ?1 AND expires > unixepoch())",
+            [key],
+            |row| row.get(0),
+        )
+    }
+
+    pub(crate) fn device_session(&self, key: SessionKey) -> rusqlite::Result<Option<String>> {
+        self.0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT desktop_id FROM device_sessions WHERE key = ?1 AND expires > unixepoch()",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    pub(crate) fn has_device_access(&self, account: &str, id: &str) -> rusqlite::Result<bool> {
+        self.0.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM device_access WHERE account_id = ?1 AND desktop_id = ?2)",
+            params![account, id],
+            |row| row.get(0),
+        )
+    }
+
+    pub(crate) fn grant_device_access(
+        &self,
+        account: &str,
+        id: &str,
+        public_key: &str,
+    ) -> rusqlite::Result<bool> {
+        let db = self.0.lock().unwrap();
+        db.execute(
+            "INSERT OR IGNORE INTO device_access(account_id, desktop_id, public_key)
+             SELECT account_id, id, ?3 FROM desktops WHERE account_id = ?1 AND id = ?2",
+            params![account, id, public_key],
+        )?;
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM device_access WHERE account_id = ?1 AND desktop_id = ?2)",
+            params![account, id],
+            |row| row.get(0),
+        )
+    }
+
+    pub(crate) fn workspace_session(
+        &self,
+        account: &str,
+        id: &str,
+        previous: Option<&str>,
+    ) -> rusqlite::Result<Option<String>> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        let permitted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM device_access WHERE account_id = ?1 AND desktop_id = ?2)",
+            params![account, id],
+            |row| row.get(0),
+        )?;
+        if !permitted {
+            return Ok(None);
+        }
+        // 只复用当前设备自己的会话；同源 Cookie 中的其他账号会话不能继承。
+        if let Some(previous) = previous {
+            let valid: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM device_sessions WHERE key = ?1 AND account_id = ?2 AND desktop_id = ?3 AND expires > unixepoch())",
+                params![digest(previous), account, id], |row| row.get(0),
+            )?;
+            if valid {
+                return Ok(Some(previous.to_owned()));
+            }
+        }
+        let key = random_key();
+        tx.execute(
+            "DELETE FROM device_sessions WHERE expires <= unixepoch()",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO device_sessions(key, account_id, desktop_id, expires) VALUES (?1, ?2, ?3, unixepoch() + ?4)",
+            params![digest(&key), account, id, SESSION_SECONDS],
+        )?;
+        tx.commit()?;
+        Ok(Some(key))
+    }
+
     pub(crate) fn desktops(&self, account: &str) -> rusqlite::Result<Vec<ListedDesktop>> {
         let db = self.0.lock().unwrap();
         let mut query = db.prepare(
-            "SELECT id, name FROM desktops WHERE account_id = ?1 ORDER BY name COLLATE NOCASE, id",
+            "SELECT id, name, public_key FROM desktops LEFT JOIN device_access
+             ON desktops.account_id = device_access.account_id AND desktops.id = device_access.desktop_id
+             WHERE desktops.account_id = ?1 ORDER BY name COLLATE NOCASE, id",
         )?;
         let rows = query.query_map([account], |row| {
             Ok(ListedDesktop {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 online: false,
+                public_key: row.get(2)?,
             })
         })?;
         rows.collect()

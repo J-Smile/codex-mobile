@@ -29,7 +29,7 @@ test('协作调用的完成状态与子智能体本身的执行状态分别呈�
   assert.equal(agents[0].completed, false);
   assert.equal(agents[1].message, item.agentsStates['child-b'].message);
   assert.equal(agents[2].failed, true);
-  assert.equal(subagentLabel(item), '等待子智能体结束');
+  assert.equal(subagentLabel(item), '已结束等待');
 });
 
 test('无目标的等待不虚构子对话，其他工具仍沿用原渲染', () => {

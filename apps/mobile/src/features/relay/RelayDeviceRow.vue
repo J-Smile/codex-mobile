@@ -19,19 +19,19 @@ const removalId = useId();
           <strong>{{ name }}</strong>
           <span :id="statusId" class="relay-device-status">
             <span class="relay-device-presence"><span class="connection-dot" :class="{ online }" aria-hidden="true"></span>{{ status }}</span>
-            <span v-if="!paired" class="relay-device-unpaired">待配对</span>
+            <span v-if="!paired" class="relay-device-unpaired">{{ desktopWorkspace ? '需手机授权' : '待配对' }}</span>
             <span v-else-if="online" class="relay-device-latency">到电脑 {{ formatRelayLatency(latency) }}</span>
           </span>
         </span>
         <Check v-if="current" class="relay-device-current" aria-hidden="true" />
         <ArrowRight v-else class="relay-device-chevron" aria-hidden="true" />
       </button>
-      <button class="icon-button relay-device-remove" type="button" :disabled="disabled"
+      <button v-if="!desktopWorkspace" class="icon-button relay-device-remove" type="button" :disabled="disabled"
         :aria-label="'移除 ' + name" :aria-expanded="!!confirmRemoval" :aria-controls="removalId"
         @click="$emit('toggleRemoval', $event)"><Close /></button>
     </div>
-    <div v-if="confirmRemoval" :id="removalId" class="relay-remove">
-      <p class="muted">从云账号移除「{{ name }}」后，所有客户端都将断开这台电脑。再次访问时需要重新配对。电脑上的聊天和文件保留。</p>
+    <div v-if="confirmRemoval && !desktopWorkspace" :id="removalId" class="relay-remove">
+      <p class="muted">从云账号移除「{{ name }}」后，所有客户端都将断开这台电脑，它也不能再访问账号中的其他电脑。再次访问时需要重新扫码绑定。电脑上的聊天和文件保留。</p>
       <button type="button" class="text-button relay-confirm-removal" :disabled="disabled" @click="$emit('removeAccount')">{{ removing ? '正在移除…' : '从云账号移除' }}</button>
       <button v-if="paired" type="button" class="text-button" :disabled="disabled" @click="$emit('forget')">{{ desktopWorkspace ? '仅移除此客户端配对' : '仅移除此手机配对' }}</button>
       <button type="button" class="text-button" :disabled="disabled" @click="$emit('cancelRemoval')">取消</button>

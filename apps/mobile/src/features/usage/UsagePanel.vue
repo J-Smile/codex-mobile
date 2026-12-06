@@ -1,25 +1,25 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
-import { ArrowLeft, ArrowRight, Histogram, Loading, Refresh } from '@element-plus/icons-vue';
+import { ArrowLeft, ArrowRight, Loading, Refresh, Search } from '@element-plus/icons-vue';
 import { ApiError, request, threadUrl } from '../../api';
 import type { UsageMetrics, UsageOverview, UsagePeriod, UsageThread, UsageThreads } from './usage';
 
 const props = defineProps<{ visible: boolean; initialThreadId?: string; initialTitle?: string; returnToChat?: boolean; embedded?: boolean; request?: typeof request }>();
 const emit = defineEmits<{ back: []; expired: [] }>();
 const readUsage = props.request || request;
-type Tab = 'overview' | 'daily' | 'models' | 'threads';
-const tabs = [['overview', '概览'], ['daily', '每日'], ['models', '模型'], ['threads', '对话']] as const;
+type Tab = 'overview' | 'threads';
 const tab = ref<Tab>('overview');
-const tabIndex = computed(() => tabs.findIndex(entry => entry[0] === tab.value));
-const tabDirection = ref(1);
 const period = ref<UsagePeriod>('7d');
+const selectedDate = ref('');
 const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const threadId = ref('');
 const threadTitle = ref('');
-const data = ref<UsageOverview | null>(null);
-const entries = ref<UsageThread[]>([]);
+const data = shallowRef<UsageOverview | null>(null);
+const entries = shallowRef<UsageThread[]>([]);
+const listData = shallowRef<UsageThreads | null>(null);
 const nextCursor = ref<string | null>(null);
 const listLoaded = ref(false);
+const listHasUpdates = ref(false);
 const loading = ref(false);
 const listLoading = ref(false);
 const error = ref('');
@@ -31,25 +31,34 @@ let listController: AbortController | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 let generation = 0;
-type ViewState = { period: UsagePeriod; search: string; tab: Tab; scrollTop: number; data: UsageOverview | null; entries: UsageThread[]; nextCursor: string | null; listLoaded: boolean };
+const hasMorePages = ref(false);
+// 保存结果实际所属的筛选，失败或切换期间不会把旧数字标成新范围。
+const listFilter = ref('');
+
+type ViewState = { period: UsagePeriod; selectedDate: string; search: string; tab: Tab; scrollTop: number; data: UsageOverview | null; entries: UsageThread[]; listData: UsageThreads | null; nextCursor: string | null; listLoaded: boolean; hasMorePages: boolean; listFilter: string; listHasUpdates: boolean };
 const savedGlobal = shallowRef<ViewState>();
 const sessions = new Map<string, ViewState & { threadId: string; threadTitle: string; parent?: ViewState }>();
 let entryScope: string | undefined;
 const hasParent = computed(() => !!threadId.value && !!savedGlobal.value);
-const backLabel = computed(() => hasParent.value ? '返回用量对话列表' : props.returnToChat ? '返回原对话' : '返回项目与聊天');
+const backLabel = computed(() => hasParent.value ? savedGlobal.value?.tab === 'threads' ? '返回用量对话列表' : '返回用量概览' : props.returnToChat ? '返回原对话' : '返回项目与聊天');
 defineExpose({ back, hasParent });
 
 function captureView(): ViewState {
-  return { period: period.value, search: search.value, tab: tab.value, scrollTop: scroller.value?.scrollTop || 0, data: data.value, entries: entries.value, nextCursor: nextCursor.value, listLoaded: listLoaded.value };
+  return { period: period.value, selectedDate: selectedDate.value, search: search.value, tab: tab.value, scrollTop: scroller.value?.scrollTop || 0, data: data.value, entries: entries.value, listData: listData.value, nextCursor: nextCursor.value, listLoaded: listLoaded.value, hasMorePages: hasMorePages.value, listFilter: listFilter.value, listHasUpdates: listHasUpdates.value };
 }
 function restoreView(saved: ViewState) {
   period.value = saved.period;
+  selectedDate.value = saved.selectedDate;
   search.value = saved.search;
   tab.value = saved.tab;
   data.value = saved.data;
   entries.value = saved.entries;
+  listData.value = saved.listData;
   nextCursor.value = saved.nextCursor;
   listLoaded.value = saved.listLoaded;
+  hasMorePages.value = saved.hasMorePages;
+  listFilter.value = saved.listFilter;
+  listHasUpdates.value = saved.listHasUpdates;
 }
 function rememberSession() {
   if (entryScope !== undefined) sessions.set(entryScope, { ...captureView(), threadId: threadId.value, threadTitle: threadTitle.value, parent: savedGlobal.value });
@@ -60,27 +69,31 @@ function back() {
   return true;
 }
 const numberFormat = new Intl.NumberFormat('zh-CN');
+const compactFormat = new Intl.NumberFormat('en-US', { notation: 'compact', maximumSignificantDigits: 3, useGrouping: false });
 const integer = (value: number | null | undefined) => value == null ? '未记录' : numberFormat.format(value);
+const compact = (value: number | null | undefined) => value == null ? '未记录' : compactFormat.format(value);
 const timestamp = (value: string) => new Date(value).toLocaleString('zh-CN', { timeZone, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-const periodLabel = computed(() => ({ today: '今天', '7d': '近 7 天', '30d': '近 30 天', all: '全部时间' })[period.value]);
-const scopeLabel = computed(() => threadId.value ? data.value?.scope.kind === 'thread' ? data.value.scope.title || threadTitle.value || '未命名聊天' : threadTitle.value || '未命名聊天' : '全部对话');
-const dailyGroups = computed(() => {
-  const days = [...(data.value?.daily || [])].sort((a, b) => b.date.localeCompare(a.date));
-  if (period.value !== 'all') return [{ month: '', days, total: 0 }];
-  const groups = new Map<string, UsageOverview['daily']>();
-  for (const day of days) {
-    const month = day.date.slice(0, 7);
-    if (!groups.has(month)) groups.set(month, []);
-    groups.get(month)!.push(day);
-  }
-  return [...groups].map(([month, days]) => ({ month, days, total: days.reduce((sum, day) => sum + day.metrics.totalTokens, 0) }));
-});
-const peakDay = computed(() => data.value?.daily.reduce((peak, day) => Math.max(peak, day.metrics.totalTokens), 0) || 0);
-const modelShare = (metrics: UsageMetrics) => data.value?.selected?.totalTokens ? (metrics.totalTokens / data.value.selected.totalTokens * 100).toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + '%' : '0%';
+const dayLabel = (value: string) => `${Number(value.slice(5, 7))}/${Number(value.slice(8))}`;
+const periodName = (value: UsagePeriod) => ({ today: '今天', '7d': '近 7 天', '30d': '近 30 天', all: '全部时间' })[value];
+const periodLabel = computed(() => data.value?.date ? dayLabel(data.value.date) : periodName(data.value?.period || period.value));
+const scopeLabel = computed(() => threadId.value ? (data.value?.scope.kind === 'thread' ? data.value.scope.title : threadTitle.value) || '未命名聊天' : props.embedded ? '本机已记录用量' : '当前电脑已记录用量');
+const isList = computed(() => tab.value === 'threads');
+const currentData = computed(() => isList.value ? listData.value : data.value);
+const pending = computed(() => loading.value || listLoading.value);
+const failure = computed(() => isList.value ? listError.value : error.value);
+const filterKey = () => JSON.stringify([period.value, selectedDate.value, search.value.trim()]);
+const stale = computed(() => isList.value ? !!listData.value && listFilter.value !== filterKey()
+  : !!data.value && (data.value.period !== period.value || (data.value.date || '') !== selectedDate.value));
+const days = computed(() => [...(data.value?.daily || [])].sort((a, b) => a.date.localeCompare(b.date)));
+const peakDay = computed(() => Math.max(1, ...days.value.map(day => day.metrics.totalTokens)));
+const chartTick = computed(() => Math.max(1, Math.ceil(days.value.length / 7)));
+const selectedMetrics = computed(() => data.value?.selected);
 const detailRows = (metrics: UsageMetrics) => [
-  ['输入', metrics.inputTokens], ['输出', metrics.outputTokens], ['缓存命中（输入内）', metrics.cachedInputTokens],
-  ['缓存写入（输入内）', metrics.cacheWriteInputTokens], ['推理（输出内）', metrics.reasoningOutputTokens],
+  ['总用量', metrics.totalTokens], ['输入', metrics.inputTokens], ['输出', metrics.outputTokens],
+  ['缓存命中（输入内）', metrics.cachedInputTokens], ['缓存写入（输入内）', metrics.cacheWriteInputTokens], ['推理（输出内）', metrics.reasoningOutputTokens],
 ] as const;
+const modelShare = (metrics: UsageMetrics) => data.value?.selected?.totalTokens ? metrics.totalTokens / data.value.selected.totalTokens * 100 : 0;
+const modelShareLabel = (metrics: UsageMetrics) => modelShare(metrics).toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + '%';
 
 function stop() {
   clearTimeout(timer);
@@ -97,40 +110,45 @@ function stop() {
 function canLoad() { return props.visible && document.visibilityState !== 'hidden'; }
 function schedule() {
   clearTimeout(timer);
-  if (canLoad()) timer = setTimeout(() => void load(), 10_000);
+  if (canLoad()) timer = setTimeout(() => void load(), currentData.value?.status === 'indexing' || currentData.value?.refreshing ? 1_000 : 10_000);
 }
-function query() { return new URLSearchParams({ period: period.value, timeZone }); }
-async function load(clear = false, refreshList = false) {
+function query() {
+  const params = new URLSearchParams({ period: period.value, timeZone });
+  if (selectedDate.value) params.set('date', selectedDate.value);
+  return params;
+}
+async function load(manual = false) {
   if (!canLoad()) return;
+  if (isList.value) { await loadThreads(false, !manual); return; }
   clearTimeout(timer);
   controller?.abort();
-  const pending = new AbortController();
-  controller = pending;
+  const pendingRequest = new AbortController();
+  controller = pendingRequest;
   const version = generation;
-  if (clear) data.value = null;
   loading.value = true;
   error.value = '';
   try {
     const url = threadId.value ? threadUrl(threadId.value, 'usage') : '/api/usage';
-    const result = await readUsage<UsageOverview>(url + '?' + query(), { signal: pending.signal });
-    if (pending.signal.aborted || generation !== version) return;
+    const result = await readUsage<UsageOverview>(url + '?' + query(), { signal: pendingRequest.signal });
+    if (pendingRequest.signal.aborted || generation !== version) return;
     data.value = result;
-    if (!threadId.value && tab.value === 'threads') void loadThreads(false, !refreshList);
   } catch (failure) {
-    if (!pending.signal.aborted && generation === version) {
+    if (!pendingRequest.signal.aborted && generation === version) {
       error.value = (failure as Error).message;
       if (failure instanceof ApiError && failure.status === 401) emit('expired');
     }
   } finally {
-    if (controller === pending) { controller = undefined; loading.value = false; schedule(); }
+    if (controller === pendingRequest) { controller = undefined; loading.value = false; schedule(); }
   }
 }
-async function loadThreads(append = false, preserveCount = false) {
-  if (!canLoad() || threadId.value || (append && (!nextCursor.value || listLoading.value))) return;
+async function loadThreads(append = false, background = false) {
+  if (!canLoad() || threadId.value || (append && (!nextCursor.value || listLoading.value || stale.value || listHasUpdates.value))) return;
+  clearTimeout(timer);
   listController?.abort();
-  const pending = new AbortController();
-  listController = pending;
+  const pendingRequest = new AbortController();
+  listController = pendingRequest;
   const version = generation;
+  const key = filterKey();
   listLoading.value = true;
   listError.value = '';
   try {
@@ -138,50 +156,58 @@ async function loadThreads(append = false, preserveCount = false) {
     params.set('limit', '30');
     if (search.value.trim()) params.set('search', search.value.trim());
     if (append && nextCursor.value) params.set('cursor', nextCursor.value);
-    let result = await readUsage<UsageThreads>('/api/usage/threads?' + params, { signal: pending.signal });
-    const items = [...result.items];
-    while (preserveCount && !append && result.nextCursor && items.length < entries.value.length && !pending.signal.aborted) {
-      params.set('cursor', result.nextCursor);
-      result = await readUsage<UsageThreads>('/api/usage/threads?' + params, { signal: pending.signal });
-      if (!result.items.length) break;
-      items.push(...result.items);
+    const result = await readUsage<UsageThreads>('/api/usage/threads?' + params, { signal: pendingRequest.signal });
+    if (pendingRequest.signal.aborted || generation !== version) return;
+    const sameFilter = listFilter.value === key;
+    const changed = !!listData.value && (listData.value.generatedAt !== result.generatedAt || listData.value.periodEnd !== result.periodEnd);
+    // 多页阅读不自动重放所有页；发现新快照后由用户刷新，避免排行变化时漏项。
+    if (sameFilter && ((background && hasMorePages.value) || (append && changed))) {
+      if (changed) listHasUpdates.value = true;
+      // 保留列表所属快照，只跟进后台整理状态，完成后恢复正常轮询频率。
+      if (listData.value) listData.value = { ...listData.value, refreshing: result.refreshing };
+      return;
     }
-    if (pending.signal.aborted || generation !== version) return;
-    entries.value = append ? [...entries.value, ...items.filter(item => !entries.value.some(known => known.threadId === item.threadId))] : items;
+    entries.value = append ? [...entries.value, ...result.items.filter(item => !entries.value.some(known => known.threadId === item.threadId))] : result.items;
     nextCursor.value = result.nextCursor;
+    listData.value = result;
     listLoaded.value = result.status !== 'indexing';
-    if (data.value && result.coverage) data.value.coverage = result.coverage;
+    listFilter.value = key;
+    hasMorePages.value = append;
+    listHasUpdates.value = false;
   } catch (failure) {
-    if (!pending.signal.aborted && generation === version) {
+    if (!pendingRequest.signal.aborted && generation === version) {
       listError.value = (failure as Error).message;
       if (failure instanceof ApiError && failure.status === 401) emit('expired');
     }
-  } finally { if (listController === pending) { listController = undefined; listLoading.value = false; } }
+  } finally { if (listController === pendingRequest) { listController = undefined; listLoading.value = false; schedule(); } }
 }
 function resetData() {
   stop();
   data.value = null;
   entries.value = [];
+  listData.value = null;
   nextCursor.value = null;
   listLoaded.value = false;
+  hasMorePages.value = false;
+  listHasUpdates.value = false;
+  listFilter.value = '';
   error.value = '';
   listError.value = '';
 }
-function changePeriod() { resetData(); void load(); }
+function changePeriod() { stop(); selectedDate.value = ''; void load(true); }
+function selectDate(date: string) { stop(); selectedDate.value = selectedDate.value === date ? '' : date; void load(true); }
 function changeSearch() {
-  listController?.abort();
-  clearTimeout(searchTimer);
+  stop();
   listError.value = '';
   listLoaded.value = false;
-  nextCursor.value = null;
-  entries.value = [];
   searchTimer = setTimeout(() => void loadThreads(), 250);
 }
 function selectTab(value: Tab) {
-  tabDirection.value = tabs.findIndex(entry => entry[0] === value) < tabIndex.value ? -1 : 1;
+  if (tab.value === value) return;
+  stop();
   tab.value = value;
   if (scroller.value) scroller.value.scrollTop = 0;
-  if (value === 'threads' && !threadId.value && !listLoaded.value) void loadThreads();
+  void load();
 }
 function openThread(entry: UsageThread) {
   savedGlobal.value = captureView();
@@ -199,7 +225,7 @@ async function showAll() {
   const saved = savedGlobal.value;
   savedGlobal.value = undefined;
   if (saved) restoreView(saved);
-  else tab.value = 'threads';
+  else { tab.value = 'threads'; selectedDate.value = ''; }
   await nextTick();
   if (scroller.value) scroller.value.scrollTop = saved?.scrollTop || 0;
   schedule();
@@ -230,7 +256,7 @@ watch([() => props.visible, () => props.initialThreadId], ([visible], previous) 
     threadId.value = saved?.threadId ?? scope;
     threadTitle.value = saved?.threadTitle ?? props.initialTitle ?? '';
     if (saved) restoreView(saved);
-    else { tab.value = 'overview'; period.value = '7d'; search.value = ''; }
+    else { tab.value = 'overview'; period.value = '7d'; selectedDate.value = ''; search.value = ''; }
     void nextTick(() => { if (scroller.value) scroller.value.scrollTop = saved?.scrollTop || 0; });
   } else if (!wasVisible) {
     const scrollTop = sessions.get(scope)?.scrollTop || 0;
@@ -243,179 +269,218 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
 </script>
 
 <template>
-  <section class="usage-pane" aria-label="Codex 用量" :inert="!visible" :style="{ '--usage-direction': tabDirection }">
+  <section class="usage-pane" aria-label="Codex 用量" :inert="!visible">
     <div class="usage-page">
       <header class="usage-header">
         <button v-if="!embedded || hasParent" class="icon-button" :aria-label="backLabel" @click="embedded ? back() : emit('back')"><ArrowLeft /></button>
         <h1>Token 用量</h1>
-        <button class="icon-button" aria-label="刷新用量" :disabled="loading || listLoading" @click="load(false, true)"><Refresh :class="{ 'is-spin': loading }" /></button>
+        <select v-model="period" aria-label="用量时间范围" @change="changePeriod"><option value="today">今天</option><option value="7d">近 7 天</option><option value="30d">近 30 天</option><option value="all">全部时间</option></select>
+        <button class="icon-button" aria-label="刷新用量" :disabled="pending" @click="load(true)"><Refresh :class="{ 'is-spin': pending }" /></button>
       </header>
-      <nav class="usage-tabs" aria-label="用量页面">
-        <div class="usage-tab-track">
-        <span class="usage-tab-indicator" aria-hidden="true" :style="{ transform: `translateX(${tabIndex * 100}%)` }"></span>
-        <button v-for="entry in tabs" :key="entry[0]" :aria-current="tab === entry[0] ? 'page' : undefined" @click="selectTab(entry[0])">{{ entry[1] }}</button>
-        </div>
-      </nav>
       <div ref="scroller" class="usage-scroll">
-        <div class="usage-filters">
-          <div class="usage-scope"><span>{{ threadId ? '仅此对话' : '统计范围' }}</span><strong>{{ scopeLabel }}</strong><button v-if="threadId" class="text-button" @click="showAll"><ArrowLeft />全部对话</button></div>
-          <label>时间<select v-model="period" aria-label="用量时间范围" @change="changePeriod"><option value="today">今天</option><option value="7d">近 7 天</option><option value="30d">近 30 天</option><option value="all">全部</option></select></label>
+        <div class="usage-context">
+          <p class="usage-scope">{{ scopeLabel }}<span v-if="threadId"> · 仅此对话</span></p>
+          <p class="usage-updated" role="status"><template v-if="currentData?.generatedAt">{{ pending || currentData.refreshing ? '正在更新，上次 ' : '更新于 ' }}{{ timestamp(currentData.generatedAt) }} · </template>{{ timeZone }}</p>
         </div>
-        <div v-if="error" class="usage-message error-text" role="alert"><span>{{ error }}</span><button class="text-button" :disabled="loading" @click="load(false, true)">重试</button></div>
-        <p v-if="loading && !data" class="usage-empty usage-loading" role="status"><Loading class="is-spin" />正在读取用量…</p>
-        <template v-if="data">
-          <div v-if="data.status === 'indexing'" class="usage-empty" role="status"><h2>正在整理本机用量</h2><p class="muted">已处理 {{ integer(data.coverage.processedSources) }} / {{ integer(data.coverage.discoveredSources) }} 份记录，完成后显示统计。</p></div>
-          <div v-else-if="data.dataState === 'unavailable'" class="usage-empty"><h2>用量明细不可用</h2><p class="muted">{{ threadId ? '此对话' : '本机历史' }}缺少可核验的用量明细，暂时无法统计。可查看下方数据覆盖说明，或稍后刷新。</p></div>
-          <div v-else-if="!data.lifetime" class="usage-empty" role="status"><h2>正在整理本机用量</h2><p class="muted">索引首次初始化完成后会显示统计，请稍后刷新。</p></div>
+        <nav v-if="!threadId" class="usage-tabs" aria-label="用量页面">
+          <button :aria-current="tab === 'overview' ? 'page' : undefined" @click="selectTab('overview')">概览</button>
+          <button :aria-current="tab === 'threads' ? 'page' : undefined" @click="selectTab('threads')">对话明细</button>
+        </nav>
+        <button v-else class="text-button usage-parent" @click="showAll"><ArrowLeft />{{ hasParent ? '返回上次用量视图' : '查看全部对话用量' }}</button>
+        <div v-if="failure" class="usage-message error-text" role="alert"><span>{{ failure }}<template v-if="currentData"> 已保留上次结果。</template></span><button class="text-button" :disabled="pending" @click="load(true)">重试</button></div>
+        <p v-if="stale" class="usage-message" role="status">{{ pending ? '正在读取新筛选，以下仍为上次结果。' : '新筛选未更新，以下仍为上次结果。' }}</p>
+        <p v-if="pending && !currentData" class="usage-empty usage-loading" role="status"><Loading class="is-spin" />正在读取用量…</p>
+        <template v-if="currentData">
+          <div v-if="currentData.status === 'indexing'" class="usage-empty" role="status"><h2>正在整理用量记录</h2><p>已处理 {{ integer(currentData.coverage.processedSources) }} / {{ integer(currentData.coverage.discoveredSources) }} 份记录，完成后自动显示。</p><progress v-if="currentData.coverage.discoveredSources" :value="currentData.coverage.processedSources" :max="currentData.coverage.discoveredSources" aria-label="用量记录整理进度"></progress></div>
           <template v-else>
-            <section v-if="tab === 'overview'" class="usage-view" aria-label="用量概览">
-              <div v-if="data.selected" class="usage-overview-summary">
-                <dl class="usage-total-focus"><div><dt><Histogram aria-hidden="true" />{{ periodLabel }}用量</dt><dd><span>{{ integer(data.selected.totalTokens) }}</span><small>Token</small></dd></div></dl>
-                <dl class="usage-split"><div><dt>输入</dt><dd>{{ integer(data.selected.inputTokens) }}</dd></div><div><dt>输出</dt><dd>{{ integer(data.selected.outputTokens) }}</dd></div></dl>
-              </div>
-              <dl class="usage-totals"><div><dt>已记录累计</dt><dd><span>{{ integer(data.lifetime.totalTokens) }}</span> <small>Token</small></dd></div><div><dt>今天</dt><dd><span>{{ integer(data.today?.totalTokens) }}</span> <small v-if="data.today">Token</small></dd></div></dl>
-              <details v-if="data.selected" class="usage-disclosure"><summary><span>查看 Token 明细</span><ArrowRight /></summary><dl class="usage-details"><div v-for="[label, value] in detailRows(data.selected).slice(2)" :key="label"><dt>{{ label }}</dt><dd>{{ integer(value) }}</dd></div></dl><p class="usage-caption">缓存和推理统计在输入、输出内。缺少字段显示“未记录”。</p></details>
-              <p v-if="data.lifetime.totalTokens === 0" class="usage-empty muted">暂无用量记录</p>
-            </section>
-            <section v-else-if="tab === 'daily'" class="usage-view" aria-label="每日用量">
-              <h2>每日用量</h2><p class="usage-caption">按 {{ timeZone }} 分日 · {{ periodLabel }}</p>
-              <p v-if="!data.daily.length" class="usage-empty muted">这段时间暂无用量记录。</p>
-              <template v-else>
-                <component v-for="(group, index) in dailyGroups" :is="group.month ? 'details' : 'div'" :key="group.month" :class="{ 'usage-month usage-disclosure': group.month }" :open="group.month ? index === 0 : undefined">
-                  <summary v-if="group.month"><span>{{ group.month }}</span><span>{{ integer(group.total) }} Token</span><ArrowRight /></summary>
-                  <dl class="usage-details usage-daily">
-                    <div v-for="day in group.days" :key="day.date">
-                      <dt>{{ day.date }}</dt>
-                      <dd>
-                        <span>{{ integer(day.metrics.totalTokens) }} Token</span>
-                        <span v-if="peakDay" class="usage-day-bar" aria-hidden="true"><span :style="{ width: (day.metrics.totalTokens / peakDay * 100) + '%' }"></span></span>
-                      </dd>
+            <p v-if="currentData.status === 'partial'" class="usage-message">部分历史记录不可用，以下显示已核验用量。详情见数据覆盖。</p>
+            <section v-if="tab === 'overview' && data" aria-label="用量概览">
+              <div v-if="data.dataState === 'unavailable'" class="usage-empty"><h2>用量明细不可用</h2><p>缺少可核验的用量明细，暂时无法统计。可查看数据覆盖说明，或稍后刷新。</p></div>
+              <template v-else-if="selectedMetrics">
+                <div class="usage-metrics">
+                  <dl class="usage-total-focus"><div><dt>{{ periodLabel }}总用量</dt><dd :title="integer(selectedMetrics.totalTokens)"><span>{{ compact(selectedMetrics.totalTokens) }}</span><small>Tokens</small></dd></div></dl>
+                  <dl class="usage-split"><div><dt><i class="usage-swatch"></i>输入</dt><dd :title="integer(selectedMetrics.inputTokens)">{{ compact(selectedMetrics.inputTokens) }}</dd><small>含缓存命中 {{ compact(selectedMetrics.cachedInputTokens) }}</small></div><div><dt><i class="usage-swatch output"></i>输出</dt><dd :title="integer(selectedMetrics.outputTokens)">{{ compact(selectedMetrics.outputTokens) }}</dd><small>含推理 {{ compact(selectedMetrics.reasoningOutputTokens) }}</small></div></dl>
+                </div>
+                <section class="usage-trend" aria-label="每日用量">
+                  <div class="usage-section-heading"><h2>每日用量</h2><div class="usage-legend"><span><i class="usage-swatch"></i>输入</span><span><i class="usage-swatch output"></i>输出</span></div></div>
+                  <p v-if="!days.length" class="usage-empty">这段时间暂无用量记录。</p>
+                  <template v-else>
+                    <div class="usage-chart" :aria-busy="pending">
+                      <div class="usage-axis" aria-hidden="true"><span>{{ compact(peakDay) }}</span><span>{{ compact(peakDay / 2) }}</span><span>0</span></div>
+                      <div class="usage-chart-scroll">
+                        <div class="usage-bars" :style="{ '--day-count': days.length }">
+                          <button v-for="(day, index) in days" :key="day.date" class="usage-bar-button" :aria-label="`${day.date}，${integer(day.metrics.totalTokens)} Tokens，查看当天用量`" :aria-pressed="(data.date || '') === day.date" :disabled="stale" @click="selectDate(day.date)">
+                            <span class="usage-bar-stack" :style="{ height: Math.max(1, day.metrics.totalTokens / peakDay * 140) + 'px' }">
+                              <template v-if="day.metrics.inputTokens != null && day.metrics.outputTokens != null && day.metrics.inputTokens + day.metrics.outputTokens === day.metrics.totalTokens"><span class="usage-bar-output" :style="{ height: (day.metrics.totalTokens ? day.metrics.outputTokens / day.metrics.totalTokens * 100 : 0) + '%' }"></span><span class="usage-bar-input"></span></template>
+                              <span v-else class="usage-bar-unknown"></span>
+                            </span>
+                            <span class="usage-bar-label">{{ index % chartTick === 0 || index === days.length - 1 ? dayLabel(day.date) : '\u00a0' }}</span>
+                          </button>
+                        </div>
+                      </div>
                     </div>
-                  </dl>
-                </component>
-              </template>
-            </section>
-            <section v-else-if="tab === 'models'" class="usage-view" aria-label="模型用量">
-              <h2>记录模型</h2><p class="usage-caption">按调用时记录的模型统计 · {{ periodLabel }}</p>
-              <p v-if="!data.models.length" class="usage-empty muted">这段时间暂无用量记录。</p>
-              <details v-for="model in data.models" :key="model.model ?? ''" class="usage-disclosure usage-model"><summary><span><strong>{{ model.model || '未记录模型' }}</strong><small>{{ integer(model.metrics.totalTokens) }} Token · {{ modelShare(model.metrics) }}</small></span><ArrowRight /></summary><dl class="usage-details"><div v-for="[label, value] in detailRows(model.metrics)" :key="label"><dt>{{ label }}</dt><dd>{{ integer(value) }}</dd></div></dl></details>
-            </section>
-            <section v-else class="usage-view" aria-label="对话用量">
-              <h2>对话用量</h2><p class="usage-caption">{{ threadId ? '仅统计此对话自身新增用量，子对话单独统计。' : '按所选范围 Token 排序，每个对话只统计自身新增用量。' }}</p>
-              <template v-if="threadId"><p class="usage-empty">{{ scopeLabel }}<br><strong>{{ integer(data.selected?.totalTokens) }} Token</strong></p><button class="secondary-button" @click="showAll">查看全部对话用量</button></template>
-              <template v-else>
-                <label class="usage-search"><span class="sr-only">搜索用量对话</span><input v-model="search" type="search" placeholder="搜索对话标题" aria-label="搜索用量对话" @input="changeSearch" /></label>
-                <div v-if="listError" class="usage-message error-text" role="alert"><span>{{ listError }}</span><button class="text-button" :disabled="listLoading" @click="loadThreads(false)">重新加载列表</button></div>
-                <p v-else-if="!entries.length" class="usage-empty muted" role="status">{{ listLoading || !listLoaded ? '正在读取对话用量…' : '暂无符合条件的对话。' }}</p>
-                <ul class="usage-thread-list"><li v-for="entry in entries" :key="entry.threadId"><button @click="openThread(entry)"><span><strong>{{ entry.title || '未命名聊天' }}</strong><small>{{ entry.metrics ? integer(entry.metrics.totalTokens) + ' Token' : '历史记录不可用' }}<template v-if="entry.parentThreadId"> · 子对话</template></small><small v-if="entry.lastRecordedAt">最近用量 {{ timestamp(entry.lastRecordedAt) }}</small></span><ArrowRight /></button></li></ul>
-                <p v-if="data.coverage.unavailableThreads" class="usage-caption">{{ integer(data.coverage.unavailableThreads) }} 个对话缺少可核验的用量明细，仍显示在列表中。</p>
-                <button v-if="nextCursor" class="load-more text-button" :disabled="listLoading" @click="loadThreads(true)">{{ listLoading ? '加载中…' : '加载更多对话' }}</button>
+                    <div class="usage-chart-caption"><span>{{ data.date ? dayLabel(data.date) + ' 已选中' : '点选日期，查看当天的模型与对话' }}</span><button v-if="data.date" class="text-button" :disabled="stale" @click="selectDate(data.date)">查看整段时间</button></div>
+                    <p v-if="days.some(day => day.metrics.inputTokens == null || day.metrics.outputTokens == null)" class="usage-caption">灰柱为总量，输入与输出明细未完整记录。</p>
+                  </template>
+                </section>
+                <div class="usage-lower-grid" :class="{ 'usage-thread-scope': threadId }">
+                  <section aria-label="模型用量">
+                    <div class="usage-section-heading"><h2>模型分布</h2><span class="usage-caption">占当前用量</span></div>
+                    <p v-if="!data.models.length" class="usage-caption">这段时间暂无模型用量。</p>
+                    <details v-for="model in data.models" :key="model.model ?? ''" class="usage-model usage-disclosure">
+                      <summary><span class="usage-model-name">{{ model.model || '未记录模型' }}</span><span class="usage-model-value" :title="integer(model.metrics.totalTokens)">{{ compact(model.metrics.totalTokens) }} <small>{{ modelShareLabel(model.metrics) }}</small></span><span class="usage-model-track" aria-hidden="true"><span :style="{ width: modelShare(model.metrics) + '%' }"></span></span></summary>
+                      <dl class="usage-details"><div v-for="[label, value] in detailRows(model.metrics)" :key="label"><dt>{{ label }}</dt><dd>{{ integer(value) }}</dd></div></dl>
+                    </details>
+                  </section>
+                  <section v-if="!threadId" aria-label="高用量对话">
+                    <div class="usage-section-heading"><h2>用量最多的对话</h2><button class="text-button" @click="selectTab('threads')">查看全部<ArrowRight /></button></div>
+                    <ul class="usage-thread-list"><li v-for="entry in data.topThreads || []" :key="entry.threadId"><button @click="openThread(entry)"><span class="usage-thread-name"><strong>{{ entry.title }}</strong><small v-if="entry.lastRecordedAt">{{ timestamp(entry.lastRecordedAt) }}</small></span><span class="usage-thread-value" :title="integer(entry.metrics?.totalTokens)">{{ compact(entry.metrics?.totalTokens) }}</span><ArrowRight /></button></li></ul>
+                    <p v-if="!data.topThreads?.length" class="usage-caption">暂无对话排行，可从对话明细查看已有记录。</p>
+                  </section>
+                </div>
+                <details class="usage-disclosure usage-exact"><summary><span>查看精确数值</span><ArrowRight /></summary><dl class="usage-details"><div v-for="[label, value] in detailRows(selectedMetrics)" :key="label"><dt>{{ label }}</dt><dd>{{ integer(value) }}</dd></div><div><dt>已记录累计</dt><dd>{{ integer(data.lifetime?.totalTokens) }}</dd></div><div><dt>今天</dt><dd>{{ integer(data.today?.totalTokens) }}</dd></div></dl><p class="usage-caption">缓存和推理已包含在输入、输出内。未记录不等于零。K 为千，M 为百万，B 为十亿。</p></details>
               </template>
             </section>
           </template>
-          <details class="usage-disclosure usage-coverage"><summary><span>数据覆盖</span><span class="muted">{{ data.status === 'indexing' ? '正在整理' : data.status === 'partial' ? '部分历史不可用' : '本机已记录' }}</span><ArrowRight /></summary><p class="usage-caption">仅统计这台电脑可核验的 Codex 用量，不代表账号全部设备的账单。已保存的用量会在原记录缺失后保留。</p><p v-if="data.coverage.indexUnavailable" class="usage-caption">对话索引暂时无法读取，部分标题或历史可能缺失。</p><dl class="usage-details"><div><dt>已处理记录</dt><dd>{{ integer(data.coverage.processedSources) }} / {{ integer(data.coverage.discoveredSources) }}</dd></div><div><dt>缺失记录</dt><dd>{{ integer(data.coverage.missingSources) }}</dd></div><div><dt>无法读取</dt><dd>{{ integer(data.coverage.unreadableSources) }}</dd></div><div v-if="data.coverage.unsupportedSources"><dt>格式暂不支持</dt><dd>{{ integer(data.coverage.unsupportedSources) }}</dd></div><div v-if="data.coverage.gapEvents"><dt>未能还原的历史段</dt><dd>{{ integer(data.coverage.gapEvents) }}</dd></div><div><dt>待核对用量</dt><dd>{{ integer(data.coverage.unassignedEvents) }}</dd></div><div v-if="data.coverage.unavailableThreads"><dt>历史缺失的对话</dt><dd>{{ integer(data.coverage.unavailableThreads) }}</dd></div></dl><p v-if="data.coverage.firstRecordedAt" class="usage-caption">事件记录：{{ timestamp(data.coverage.firstRecordedAt) }} 至 {{ timestamp(data.coverage.lastRecordedAt!) }}</p></details>
-          <p class="usage-updated muted" role="status">{{ loading || data.refreshing ? '正在刷新… · 上次 ' + timestamp(data.generatedAt) : timestamp(data.generatedAt) + ' 更新' }} · {{ timeZone }}</p>
         </template>
+        <section v-if="isList" aria-label="对话用量">
+          <div class="usage-list-tools"><label class="usage-search"><Search aria-hidden="true" /><input v-model="search" type="search" placeholder="搜索对话标题" aria-label="搜索用量对话" @input="changeSearch" /></label><span class="usage-caption">按用量排序</span></div>
+          <div v-if="selectedDate" class="usage-chart-caption"><span>{{ selectedDate }}</span><button class="text-button" @click="selectDate(selectedDate)">查看整段时间</button></div>
+          <div v-if="listHasUpdates" class="usage-message" role="status"><span>用量有更新，当前列表已保留。</span><button class="text-button" :disabled="listLoading" @click="load(true)">刷新列表</button></div>
+          <ul class="usage-thread-list"><li v-for="entry in entries" :key="entry.threadId"><button @click="openThread(entry)"><span class="usage-thread-name"><strong>{{ entry.title }}</strong><small>{{ entry.metrics ? entry.lastRecordedAt ? timestamp(entry.lastRecordedAt) : '已记录用量' : '历史明细不可用' }}</small></span><span class="usage-thread-value" :title="integer(entry.metrics?.totalTokens)">{{ compact(entry.metrics?.totalTokens) }}</span><ArrowRight /></button></li></ul>
+          <p v-if="listLoaded && !entries.length && !listLoading" class="usage-empty">{{ search.trim() ? '没有匹配的对话。' : '这段时间暂无对话用量。' }}</p>
+          <button v-if="nextCursor" class="usage-more" :disabled="listLoading || stale || listHasUpdates" @click="loadThreads(true)">{{ listLoading ? '正在读取…' : '加载更多对话' }}</button>
+        </section>
+        <details v-if="currentData" class="usage-disclosure usage-coverage"><summary><span>统计范围与数据覆盖</span><span class="usage-caption">{{ currentData.status === 'indexing' ? '正在整理' : currentData.status === 'partial' ? '部分历史不可用' : '已记录' }}</span><ArrowRight /></summary><p class="usage-caption">仅统计当前电脑可核验的 Codex 用量，不代表账号全部设备的账单。已保存的用量会在原记录缺失后保留。每个对话只统计自身新增用量，子对话单独统计。</p><p v-if="currentData.coverage.indexUnavailable" class="usage-caption">对话索引暂时无法读取，部分标题或历史可能缺失。</p><dl class="usage-details"><div><dt>已处理记录</dt><dd>{{ integer(currentData.coverage.processedSources) }} / {{ integer(currentData.coverage.discoveredSources) }}</dd></div><div><dt>缺失记录</dt><dd>{{ integer(currentData.coverage.missingSources) }}</dd></div><div><dt>无法读取</dt><dd>{{ integer(currentData.coverage.unreadableSources) }}</dd></div><div v-if="currentData.coverage.unsupportedSources"><dt>格式暂不支持</dt><dd>{{ integer(currentData.coverage.unsupportedSources) }}</dd></div><div v-if="currentData.coverage.gapEvents"><dt>未能还原的历史段</dt><dd>{{ integer(currentData.coverage.gapEvents) }}</dd></div><div><dt>待核对用量</dt><dd>{{ integer(currentData.coverage.unassignedEvents) }}</dd></div><div v-if="currentData.coverage.unavailableThreads"><dt>历史缺失的对话</dt><dd>{{ integer(currentData.coverage.unavailableThreads) }}</dd></div></dl><p v-if="currentData.coverage.firstRecordedAt" class="usage-caption">事件记录：{{ timestamp(currentData.coverage.firstRecordedAt) }} 至 {{ timestamp(currentData.coverage.lastRecordedAt!) }}</p></details>
       </div>
     </div>
   </section>
 </template>
 
 <style scoped>
-.usage-pane { --usage-inset: clamp(16px, 5vw, 24px); min-width: 0; min-height: 0; background: var(--page); color: var(--text); }
+.usage-pane { --usage-inset: clamp(16px, 4vw, 32px); --usage-input: #2b6359; --usage-output: #a6c8bf; min-width: 0; min-height: 0; background: var(--page); color: var(--text); }
+:global(:root[data-theme='dark'] .usage-pane) { --usage-input: #b0d3c8; --usage-output: #52766b; }
 .usage-pane :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .usage-page { display: flex; flex-direction: column; width: 100%; height: 100%; margin: 0 auto; }
-.usage-header { display: flex; align-items: center; gap: 12px; padding: calc(var(--toolbar-padding) + var(--safe-top-visible)) var(--usage-inset) var(--toolbar-padding); }
-.usage-header .icon-button { background: var(--panel); }
+.usage-header { display: flex; align-items: center; gap: 12px; padding: calc(20px + var(--safe-top-visible, 0px)) var(--usage-inset) 12px; }
+.usage-header h1 { flex: 1; min-width: 0; font-size: 25px; line-height: 1.3; font-weight: 650; letter-spacing: -.6px; margin: 0; }
+.usage-header .icon-button { background: transparent; flex: none; }
 .usage-header .icon-button:hover:not(:disabled) { background: var(--hover); }
-.usage-header h1 { flex: 1; min-width: 0; font-size: 21px; font-weight: 650; margin: 0; }
-.usage-tabs { padding: 0 var(--usage-inset) 16px; border-bottom: 1px solid var(--border); }
-.usage-tab-track { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-radius: 14px; background: var(--panel); }
-.usage-tab-indicator { position: absolute; inset: 2px auto 2px 0; width: 25%; border-inline: 2px solid transparent; border-radius: 13px; background: var(--signal-soft) padding-box; transition: transform 280ms var(--motion-ease); pointer-events: none; }
-.usage-tabs button { position: relative; min-height: 44px; padding: 8px; border: 0; border-radius: 12px; background: transparent; color: var(--muted); font-size: 15px; transition: color 140ms ease; }
-.usage-tabs button[aria-current] { color: var(--signal); font-weight: 650; }
-.usage-tabs button:focus-visible { outline-offset: -4px; }
-@media (hover: hover) { .usage-tabs button:hover { color: var(--signal); } }
-.usage-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 16px var(--usage-inset) max(24px, var(--safe-bottom-visible)); overscroll-behavior-y: contain; }
-.usage-filters { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
-.usage-filters label { flex: 0 0 110px; color: var(--muted); font-size: 12px; }
-.usage-filters select { display: block; width: 100%; min-height: 44px; margin-top: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text); font-size: 16px; }
-.usage-scope { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
-.usage-scope > span { color: var(--muted); font-size: 12px; }
-.usage-scope strong { font-size: 16px; line-height: 1.45; font-weight: 600; overflow-wrap: anywhere; }
-.usage-scope button { display: flex; align-items: center; gap: 4px; min-height: 44px; color: var(--signal); }
-.usage-scope button svg { width: 14px; height: 14px; }
-h2 { font-size: 19px; font-weight: 650; margin: 24px 0 8px; }
-.usage-overview-summary { padding: clamp(14px, 4vw, 20px); border-radius: 18px; background: var(--signal-soft); }
-.usage-total-focus { margin: 0; }
-.usage-total-focus dt { display: flex; align-items: center; gap: 7px; color: var(--signal); font-size: 13px; font-weight: 600; }
-.usage-total-focus dt svg { width: 16px; height: 16px; }
-.usage-total-focus dd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin: 8px 0 16px; font-size: clamp(28px, 8.2vw, 42px); font-weight: 650; letter-spacing: -.045em; font-variant-numeric: tabular-nums; line-height: 1.12; }
-.usage-total-focus dd span { min-width: 0; overflow-wrap: anywhere; }
-.usage-total-focus dd small { color: var(--signal); font-size: 13px; letter-spacing: normal; font-weight: 500; }
-.usage-totals, .usage-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; }
-.usage-split { padding-top: 12px; margin: 0; border-top: 1px solid color-mix(in srgb, var(--signal) 24%, transparent); }
-.usage-totals { padding: 16px 0; margin: 4px 0 0; border-bottom: 1px solid var(--border); }
-.usage-totals dt, .usage-split dt { color: var(--muted); font-size: 12px; }
-.usage-totals dd, .usage-split dd { margin: 5px 0 0; min-width: 0; overflow-wrap: anywhere; font-size: clamp(16px, 4.5vw, 19px); font-weight: 600; line-height: 1.4; font-variant-numeric: tabular-nums; }
-.usage-totals dd small { color: var(--muted); font-size: 11px; font-weight: 400; }
-.usage-details { margin: 12px 0; font-size: 14px; }
-.usage-details > div { display: flex; justify-content: space-between; gap: 16px; padding: 12px 0; }
-.usage-details dt { color: var(--muted); min-width: 0; }
-.usage-details dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; min-width: 0; max-width: 58%; }
+.usage-header select { max-width: 132px; min-height: 44px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--page); color: var(--text); font-size: 14px; }
+.usage-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 0 var(--usage-inset) max(24px, var(--safe-bottom-visible, 0px)); overscroll-behavior-y: contain; }
+.usage-context { display: flex; justify-content: space-between; gap: 8px 20px; margin-bottom: 20px; color: var(--muted); font-size: 12px; }
+.usage-scope, .usage-updated { margin: 0; line-height: 1.7; overflow-wrap: anywhere; }
+.usage-scope { min-width: 0; }
+.usage-updated { flex: none; font-variant-numeric: tabular-nums; }
+.usage-tabs { display: flex; gap: 26px; margin-bottom: 22px; border-bottom: 1px solid var(--border); }
+.usage-tabs button { min-width: 44px; min-height: 44px; padding: 10px 1px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--muted); font-size: 14px; }
+.usage-tabs button[aria-current] { border-bottom-color: var(--text); color: var(--text); font-weight: 600; }
+.usage-pane .text-button { display: inline-flex; align-items: center; gap: 6px; min-width: 44px; min-height: 44px; border: 0; background: transparent; color: var(--muted); font-size: 14px; }
+.text-button svg { width: 14px; height: 14px; }
+.usage-parent { margin-bottom: 12px; }
+h2 { font-size: 16px; font-weight: 600; margin: 0; }
+.usage-metrics { display: grid; grid-template-columns: 1.5fr 1.6fr; gap: 24px; padding-bottom: 24px; }
+.usage-total-focus, .usage-split { margin: 0; }
+.usage-total-focus dt, .usage-split dt { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 13px; }
+.usage-total-focus dd { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; font-size: clamp(38px, 4.8vw, 50px); line-height: 1.2; font-weight: 600; letter-spacing: -1.6px; font-variant-numeric: tabular-nums; }
+.usage-total-focus small { color: var(--muted); font-size: 13px; letter-spacing: 0; font-weight: 400; }
+.usage-split { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 16px; }
+.usage-split dd { margin: 8px 0 4px; font-size: 25px; line-height: 1.3; font-weight: 550; letter-spacing: -.5px; font-variant-numeric: tabular-nums; }
+.usage-split small { display: block; color: var(--muted); font-size: 12px; }
+.usage-swatch { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 2px; background: var(--usage-input); }
+.usage-swatch.output { background: var(--usage-output); }
+.usage-trend { border-top: 1px solid var(--border); padding: 20px 0; }
+.usage-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; margin-bottom: 12px; }
+.usage-section-heading .usage-caption { margin: 0; }
+.usage-legend { display: flex; gap: 12px; color: var(--muted); font-size: 12px; }
+.usage-legend > span { display: inline-flex; align-items: center; gap: 6px; }
+.usage-chart { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 8px; }
+.usage-axis { display: flex; flex-direction: column; justify-content: space-between; height: 140px; font-size: 12px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
+.usage-chart-scroll { overflow-x: auto; min-width: 0; padding: 4px 0; margin-top: -4px; }
+.usage-bars { position: relative; display: flex; justify-content: space-around; gap: 0; min-width: calc(var(--day-count) * 44px); height: 168px; background: linear-gradient(var(--border), var(--border)) 0 0 / 100% 1px no-repeat, linear-gradient(var(--border), var(--border)) 0 70px / 100% 1px no-repeat, linear-gradient(var(--border), var(--border)) 0 140px / 100% 1px no-repeat; }
+.usage-bar-button { display: flex; flex: 1; align-items: center; justify-content: flex-end; flex-direction: column; gap: 8px; min-width: 44px; height: 168px; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--muted); }
+.usage-bar-button:focus-visible { outline-offset: -2px; }
+.usage-bar-stack { display: flex; flex-direction: column; width: 38px; max-width: 72%; border-radius: 3px 3px 0 0; overflow: hidden; }
+.usage-bar-input { flex: 1; background: var(--usage-input); }
+.usage-bar-output { background: var(--usage-output); }
+.usage-bar-unknown { flex: 1; background: var(--muted); }
+.usage-bar-button[aria-pressed='true'] .usage-bar-stack { outline: 2px solid var(--text); outline-offset: 2px; }
+.usage-bar-button:hover:not(:disabled) .usage-bar-stack { opacity: .75; }
+.usage-bar-label { height: 20px; font-size: 12px; white-space: nowrap; }
+.usage-chart-caption { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 12px; color: var(--muted); margin-top: 8px; }
+.usage-lower-grid { display: grid; grid-template-columns: 1fr 1.3fr; gap: 40px; padding-top: 14px; border-top: 1px solid var(--border); }
+.usage-lower-grid > section { min-width: 0; }
+.usage-lower-grid.usage-thread-scope { grid-template-columns: 1fr; }
 .usage-disclosure { border-bottom: 1px solid var(--border); }
 .usage-disclosure summary { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 12px 0; cursor: pointer; list-style: none; font-size: 14px; }
 .usage-disclosure summary::-webkit-details-marker { display: none; }
 .usage-disclosure summary > span:first-child { flex: 1; min-width: 0; }
-.usage-disclosure summary > svg { width: 14px; height: 14px; margin-left: auto; transition: transform 180ms var(--motion-ease); }
+.usage-disclosure summary > svg { width: 14px; height: 14px; flex: none; transition: transform 180ms var(--motion-ease); }
 .usage-disclosure[open] > summary > svg { transform: rotate(90deg); }
-.usage-disclosure summary strong { display: block; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; line-height: 1.65; }
-.usage-disclosure summary small { display: block; color: var(--muted); font-size: 12px; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.usage-details { margin: 10px 0; font-size: 14px; }
+.usage-details > div { display: flex; justify-content: space-between; gap: 16px; padding: 10px 0; }
+.usage-details dt { color: var(--muted); min-width: 0; }
+.usage-details dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; min-width: 0; max-width: 58%; }
+.usage-model { border: 0; }
+.usage-model summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 9px 12px; min-height: 66px; }
+.usage-model-name { overflow-wrap: anywhere; line-height: 1.5; }
+.usage-model-value { font-variant-numeric: tabular-nums; }
+.usage-model-value small { color: var(--muted); font-size: 12px; }
+.usage-model-track { grid-column: 1 / -1; height: 5px; border-radius: 3px; overflow: hidden; background: var(--panel); }
+.usage-model-track > span { display: block; height: 100%; border-radius: inherit; background: var(--usage-input); }
 .usage-caption { margin: 8px 0 12px; color: var(--muted); font-size: 12px; line-height: 1.75; overflow-wrap: anywhere; }
-.usage-daily { margin-block: 0 8px; }
-.usage-daily > div { align-items: start; border-bottom: 1px solid var(--border); padding: 14px 0; }
-.usage-daily > div:last-child { border-bottom: 0; }
-.usage-daily dd { display: grid; gap: 8px; width: 54%; font-weight: 550; }
-.usage-day-bar { height: 6px; border-radius: 3px; overflow: hidden; background: var(--panel); }
-.usage-day-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--signal); transform-origin: left; }
-.usage-month summary > span:nth-child(2) { font-size: 12px; font-variant-numeric: tabular-nums; }
-.usage-thread-list { list-style: none; margin: 12px 0 0; padding: 0; }
-.usage-search { display: block; margin-top: 16px; }
-.usage-search input { width: 100%; min-height: 44px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--page); color: var(--text); font-size: 16px; }
-.usage-search input::placeholder { color: var(--muted); }
+.usage-thread-list { list-style: none; margin: 0; padding: 0; }
 .usage-thread-list li { border-bottom: 1px solid var(--border); }
-.usage-thread-list button { display: flex; align-items: center; justify-content: space-between; gap: 16px; width: 100%; padding: 14px 10px; min-height: 60px; border: 0; border-radius: 10px; background: transparent; text-align: left; }
+.usage-thread-list button { display: flex; align-items: center; gap: 12px; width: 100%; padding: 13px 0; min-height: 68px; border: 0; border-radius: 0; background: transparent; color: var(--text); text-align: left; }
 .usage-thread-list button:focus-visible { outline-offset: -2px; }
 .usage-thread-list button:hover { background: var(--hover); }
-.usage-thread-list button > span { min-width: 0; }
-.usage-thread-list strong { display: block; font-size: 14px; font-weight: 500; line-height: 1.65; overflow-wrap: anywhere; }
-.usage-thread-list small { display: block; color: var(--muted); font-size: 12px; margin-top: 4px; font-variant-numeric: tabular-nums; }
-.usage-thread-list svg { width: 14px; height: 14px; }
-.usage-message { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin: 18px 0; font-size: 14px; line-height: 1.65; }
+.usage-thread-name { flex: 1; min-width: 0; }
+.usage-thread-list strong { display: block; font-size: 14px; font-weight: 500; line-height: 1.6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-thread-list small { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; font-variant-numeric: tabular-nums; }
+.usage-thread-value { font-size: 16px; font-weight: 550; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.usage-thread-list svg { width: 14px; height: 14px; flex: none; color: var(--muted); }
+.usage-list-tools { display: flex; align-items: center; gap: 14px; margin: 20px 0; }
+.usage-list-tools > .usage-caption { flex: none; }
+.usage-search { display: flex; align-items: center; flex: 1; min-width: 0; gap: 9px; padding: 0 12px; border: 1px solid var(--border); border-radius: 9px; }
+.usage-search svg { width: 18px; height: 18px; flex: none; color: var(--muted); }
+.usage-search input { width: 100%; min-width: 0; min-height: 44px; padding: 10px 0; border: 0; background: var(--page); color: var(--text); font-size: 16px; }
+.usage-search input::placeholder { color: var(--muted); }
+.usage-more { display: block; min-height: 44px; padding: 10px 14px; margin: 20px auto; border: 1px solid var(--border); border-radius: 9px; color: var(--text); background: transparent; font-size: 14px; }
+.usage-message { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin: 14px 0; font-size: 14px; line-height: 1.65; color: var(--muted); }
+.usage-message.error-text { color: var(--error); }
 .usage-message > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.usage-message button { min-height: 44px; flex: none; font-size: 14px; }
-.usage-empty { padding: 16px; border-radius: 14px; margin: 0; background: var(--panel); color: var(--muted); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
-.usage-empty h2 { margin-top: 0; }
-.usage-empty p { margin-bottom: 0; }
-.usage-empty + .secondary-button { margin-top: 12px; }
-.usage-totals ~ .usage-empty { margin-top: 12px; }
+.usage-message button { flex: none; }
+.usage-empty { padding: 24px 18px; border-radius: 12px; margin: 0; background: var(--panel); color: var(--muted); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+.usage-empty h2 { color: var(--text); margin: 0 0 8px; }
+.usage-empty p { margin: 0; }
+.usage-empty progress { display: block; width: min(100%, 260px); height: 8px; margin-top: 16px; accent-color: var(--usage-input); }
 .usage-loading { display: flex; align-items: center; gap: 8px; }
 .usage-loading > svg { width: 16px; height: 16px; }
-.usage-coverage { margin-top: 28px; }
-.usage-coverage summary > span:nth-child(2) { font-size: 12px; }
-.usage-updated { margin: 18px 0 0; font-size: 12px; line-height: 1.7; }
-@media (max-width: 360px) { .usage-filters { gap: 12px; } .usage-totals, .usage-split { column-gap: 12px; } }
-@media (max-height: 450px) { .usage-tabs { padding-bottom: 6px; } .usage-scroll { padding-top: 10px; } .usage-filters { margin-bottom: 12px; } }
-@media (prefers-reduced-motion: no-preference) {
-  .usage-view { animation: usage-change 220ms var(--motion-ease); }
-  .usage-day-bar > span { animation: usage-bar-arrive 300ms var(--motion-ease) both; }
-  @keyframes usage-change { from { opacity: .4; transform: translateX(calc(var(--usage-direction) * 8px)); } }
-  @keyframes usage-bar-arrive { from { transform: scaleX(0); } }
-  @supports (interpolate-size: allow-keywords) {
-    .usage-disclosure { interpolate-size: allow-keywords; }
-    .usage-disclosure::details-content { height: 0; opacity: 0; overflow: clip; transition: height 280ms var(--motion-ease), opacity 180ms ease, content-visibility 280ms allow-discrete; }
-    .usage-disclosure[open]::details-content { height: auto; opacity: 1; }
-  }
+.usage-coverage { margin-top: 20px; }
+.usage-exact { margin-top: 24px; }
+.usage-coverage summary .usage-caption { margin: 0; }
+@media (max-width: 620px) {
+  .usage-header { gap: 4px; padding-top: calc(16px + var(--safe-top-visible, 0px)); }
+  .usage-header h1 { font-size: 21px; letter-spacing: -.4px; }
+  .usage-header select { max-width: 113px; }
+  .usage-header > .icon-button:first-child { margin-left: -10px; }
+  .usage-header > .icon-button:last-child { margin-right: -8px; }
+  .usage-context { flex-direction: column; gap: 7px; margin-bottom: 14px; }
+  .usage-metrics { grid-template-columns: 1fr; gap: 22px; padding-bottom: 22px; }
+  .usage-total-focus dd { font-size: 42px; }
+  .usage-split dd { font-size: 24px; }
+  .usage-chart { grid-template-columns: 26px minmax(0, 1fr); gap: 3px; }
+  .usage-bar-stack { width: 26px; }
+  .usage-lower-grid { grid-template-columns: 1fr; gap: 20px; }
+  .usage-thread-list strong { font-size: 16px; }
+  .usage-thread-list button { min-height: 76px; }
+  .usage-trend { padding-top: 14px; }
+  .usage-section-heading { margin-bottom: 8px; }
+  .usage-disclosure summary { font-size: 14px; }
+  .usage-empty { font-size: 16px; }
+  .usage-coverage summary { flex-wrap: wrap; gap: 4px 8px; }
 }
-@media (prefers-reduced-motion: reduce) { .usage-disclosure summary > svg, .usage-tab-indicator { transition: none; } }
+@media (max-width: 360px) { .usage-header h1 { font-size: 19px; } .usage-header select { max-width: 100px; padding-inline: 5px; } .usage-header { padding-inline: 12px; } .usage-list-tools { gap: 8px; } }
+@media (max-height: 450px) { .usage-header { padding-top: calc(8px + var(--safe-top-visible, 0px)); padding-bottom: 6px; } .usage-context { margin-bottom: 8px; } }
+@media (prefers-reduced-motion: reduce) { .usage-disclosure summary > svg { transition: none; } }
 </style>

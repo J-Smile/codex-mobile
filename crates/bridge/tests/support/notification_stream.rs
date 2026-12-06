@@ -544,6 +544,77 @@ async fn reconnect_checkpoint_skips_unchanged_body_and_changed_text_requires_sna
     );
     assert_eq!(mock.count("thread/resume").await, 1);
     assert_eq!(mock.count("turn/start").await, 0);
+    for index in 0..3 {
+        mock.queues.lock().await.insert(
+            id.into(),
+            vec![json!({
+                "id":format!("queued-{index}"),"clientUserMessageId":format!("queued-{index}"),
+                "input":[{"type":"text","text":"队列变化保留正文"}]
+            })],
+        );
+        mock.broadcasts
+            .send(json!({"method":"thread/queue/changed","params":{"threadId":id}}))
+            .unwrap();
+        let mut saw_queue = false;
+        loop {
+            let (kind, value) = next_event(&mut changed, &mut changed_pending).await;
+            assert_ne!(kind, "snapshot", "队列变化不能重发正文快照");
+            assert_ne!(kind, "update", "队列变化不能伪造正文更新");
+            if kind == "queue" {
+                assert_eq!(value["messages"][0]["id"], format!("queued-{index}"));
+                saw_queue = true;
+            }
+            if kind == "ready" && saw_queue {
+                assert_ne!(value["checkpoint"], latest_checkpoint);
+                latest_checkpoint = value["checkpoint"].as_str().unwrap().to_owned();
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        app.history
+            .metadata_reads
+            .load(std::sync::atomic::Ordering::Relaxed),
+        reads,
+        "仅队列变化不能重复读取正文元数据"
+    );
+    mock.broadcasts.send(json!({"method":"item/agentMessage/delta","params":{"threadId":id,"turnId":format!("turn-{id}"),"itemId":"new-answer","delta":"队列后继续"}})).unwrap();
+    loop {
+        let (kind, update) = next_event(&mut changed, &mut changed_pending).await;
+        if kind != "update" {
+            continue;
+        }
+        assert!(update.get("turns").is_none());
+        assert_eq!(update["textAppends"][0]["offset"], 68);
+        assert_eq!(update["textAppends"][0]["text"], "队列后继续");
+        latest_checkpoint = update["checkpoint"].as_str().unwrap().to_owned();
+        break;
+    }
+    mock.native_threads
+        .lock()
+        .await
+        .iter_mut()
+        .find(|thread| thread["id"] == id)
+        .unwrap()["projectId"] = json!("moved-project");
+    app.desktop
+        .tools_call("list_threads", json!({"limit":50}), Some(id), None)
+        .await
+        .unwrap();
+    loop {
+        let (kind, update) = next_event(&mut changed, &mut changed_pending).await;
+        if kind != "update" {
+            continue;
+        }
+        assert_eq!(update["thread"]["projectId"], "moved-project");
+        assert_eq!(
+            update["textAppends"],
+            json!([]),
+            "归属变化不能重放上次正文增量"
+        );
+        assert_ne!(update["checkpoint"], latest_checkpoint);
+        latest_checkpoint = update["checkpoint"].as_str().unwrap().to_owned();
+        break;
+    }
     for url in [
         format!("{url}&checkpoint={checkpoint}"),
         format!("{base}/api/events?scope=thread&threadId={id}&checkpoint={checkpoint}"),

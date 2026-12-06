@@ -71,6 +71,8 @@ impl Frames {
     }
 }
 
+// 参数对应现有加密会话边界，peer 仅增加本次设备授权，不另建状态包装。
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve(
     app: Arc<Bridge>,
     access: &RemoteAccess,
@@ -79,6 +81,7 @@ pub(super) async fn serve(
     session: &str,
     origin: &str,
     incoming: mpsc::Receiver<Bytes>,
+    peer: Option<String>,
 ) -> Result<()> {
     let mut revoked = access.revoked.subscribe();
     let mut frames = Frames {
@@ -125,14 +128,18 @@ pub(super) async fn serve(
             return Err(protocol_error("expected authentication"));
         }
         let auth = serde_json::from_slice::<Value>(data)?;
-        // 仅已通过 Noise 握手的手机可以递交配对码。
-        let allowed = access
-            .authorize(
-                &phone_id,
-                auth["ticket"].as_str().unwrap_or(""),
-                auth["name"].as_str().unwrap_or(""),
-            )
-            .await?;
+        // 云端将设备授权绑定到本次连接和 Noise 公钥，不写入手机长期信任。
+        let allowed = if let Some(peer) = peer {
+            peer == phone_id
+        } else {
+            access
+                .authorize(
+                    &phone_id,
+                    auth["ticket"].as_str().unwrap_or(""),
+                    auth["name"].as_str().unwrap_or(""),
+                )
+                .await?
+        };
         Ok::<_, BridgeError>((cipher, phone_id, allowed))
     })
     .await

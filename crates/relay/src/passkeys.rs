@@ -156,6 +156,7 @@ async fn create_options(
 ) -> Result<Response, StatusCode> {
     let passkeys = allowed(&relay, &headers)?;
     let session = session_key(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    relay.require_manager(session)?;
     let (account, remaining) = relay.mobile_session(session)?;
     if remaining < SESSION_SECONDS as u64 - RECENT_LOGIN_SECONDS {
         return Err(StatusCode::FORBIDDEN);

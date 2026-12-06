@@ -52,10 +52,13 @@ const packetTypes = {
 };
 const networkReset = () => new TypeError('fixture network reset');
 
-function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, responseGate, responseCredit } = {}) {
+function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, responseGate, responseCredit, authorization } = {}) {
   const desktop = new Noise('IK', false).s;
+  const identity = createPhoneIdentity();
+  const sessionHeaders = [];
   const connection = new RelayConnection({
-    id: 'a'.repeat(64), publicKey: desktop.publicKey.toString('hex'), name: '隔离电脑', phone: createPhoneIdentity(),
+    authorization,
+    id: 'a'.repeat(64), publicKey: desktop.publicKey.toString('hex'), name: '隔离电脑', phone: identity,
   }, origin);
   const requests = [], requestHeads = [], packets = [], batches = [], batchPackets = [], uploads = new Map();
   let attempts = 0;
@@ -64,6 +67,7 @@ function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, r
 
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (url.pathname.endsWith('/session')) {
+      sessionHeaders.push(new Headers(options.headers));
       const attempt = ++attempts;
       if (attempt === 1 && startup === 'fetch-rejection') throw networkReset();
       if (attempt === 1 && startup === 'html-response') {
@@ -180,7 +184,7 @@ function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, r
     return new Response(null, { status: 204 });
   });
 
-  return { connection, requests, requestHeads, packets, batches, batchPackets, attempts: () => attempts };
+  return { connection, identity, sessionHeaders, requests, requestHeads, packets, batches, batchPackets, attempts: () => attempts };
 }
 
 test('窗口确认已送达但HTTP回执未返回时，继续消费会立即补充下一份额度', async t => {
@@ -340,4 +344,15 @@ test('加密认证明确拒绝后仍报告撤销配对', async t => {
   await assert.rejects(connection.request('/api/session'), failure =>
     failure instanceof RelayError && failure.status === 401 && /已撤销配对/.test(failure.message));
   assert.deepEqual(requests, []);
+});
+
+test('设备授权共用加密连接，重连提交自身公钥且不复制手机配对身份', async t => {
+  const f = relay(t, { authorization: 'account' });
+  assert.deepEqual(await (await f.connection.request('/api/session')).json(), { connected: true });
+  const publicKey = Buffer.from(f.identity.publicKey).toString('hex');
+  assert.equal(f.sessionHeaders[0].get('x-codex-client-key'), publicKey);
+  f.connection.close();
+  assert.deepEqual(await (await f.connection.request('/api/session')).json(), { connected: true });
+  assert.equal(f.sessionHeaders.length, 2);
+  assert.equal(f.sessionHeaders[1].get('x-codex-client-key'), publicKey);
 });

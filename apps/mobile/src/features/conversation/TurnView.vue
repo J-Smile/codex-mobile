@@ -3,7 +3,8 @@ import { computed } from 'vue';
 import ActivityGroup from './ActivityGroup.vue';
 import ItemView from './ItemView.vue';
 import FileChangeSummary from './FileChangeSummary.vue';
-import { Tools, Warning } from '@element-plus/icons-vue';
+import ActivityIcon from './ActivityIcon.vue';
+import { Warning } from '@element-plus/icons-vue';
 import { assistantMessageText, conversationBlocks, turnDuration, type ConversationBlock } from './itemPresentation';
 import type { Turn } from '../../types';
 
@@ -38,7 +39,7 @@ function rendered(itemId?: string) {
       <ItemView v-else :item="block.items[0]!" :thread-id="threadId" :theme="theme" :streaming="turn.status === 'inProgress'" :live="live" :arrive="live && !shownReplies.has(block.id)" @rendered="rendered(block.id)" />
     </template>
     <Transition name="working-indicator">
-      <div v-if="turn.status === 'inProgress' && blocks.at(-1)?.type !== 'activity'" class="working-indicator" role="status"><Tools aria-hidden="true" /><span :class="{ 'execution-sheen': live }">{{ live ? '处理中' : '等待连接同步…' }}</span></div>
+      <div v-if="turn.status === 'inProgress' && blocks.at(-1)?.type !== 'activity'" class="working-indicator" role="status"><ActivityIcon kind="tool" /><span :class="{ 'execution-sheen': live }">{{ live ? '处理中' : '等待连接同步…' }}</span></div>
     </Transition>
     <div v-if="failed" class="turn-failure" role="alert">
       <Warning aria-hidden="true" />

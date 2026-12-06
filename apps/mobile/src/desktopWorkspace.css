@@ -94,7 +94,7 @@
 .desktop-workspace .work-thread-chevron { display: none; }
 .desktop-workspace .thread-button { border-radius: 8px; min-height: 28px; padding: 4px 8px; color: color-mix(in srgb, var(--text) 75%, var(--muted)); }
 .desktop-workspace .thread-button[aria-current="true"] { background: var(--selected); }
-.desktop-workspace .thread-button .thread-title { font-size: 14px; font-weight: 400; line-height: 20px; text-overflow: clip; mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent); }
+.desktop-workspace .thread-button .thread-title { font-size: 14px; font-weight: 400; line-height: 20px; }
 .desktop-workspace .project-heading, .desktop-workspace .project-name { min-height: 28px; }
 .desktop-workspace .expand-project { min-height: 28px; }
 .desktop-workspace .thread-button[aria-current="true"] .thread-title { font-weight: 400; color: var(--text); }
