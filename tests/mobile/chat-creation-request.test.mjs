@@ -49,7 +49,8 @@ async function render(item) {
   };
   const module = { exports: {} };
   new Function('require', 'module', 'exports', compiled)(
-    name => imports[name] || require(name), module, module.exports,
+    // Vue 编译后的默认导入按 ES 模块读取，夹具需保留模块标记。
+    name => imports[name] ? { __esModule: true, ...imports[name] } : require(name), module, module.exports,
   );
   const app = createSSRApp(module.exports.default, { item, threadId: 'existing-chat', theme: 'light' });
   return { html: await renderToString(app), previews, requests };
