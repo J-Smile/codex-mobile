@@ -115,6 +115,9 @@ export function useThreadCatalog(options: { authenticated: () => boolean; expire
     current.addEventListener('scope-error', event => {
       if (catalogStream !== current) return;
       error.value = JSON.parse((event as MessageEvent).data).message;
+      loadingProjectHistory.value = false;
+      loadingThreads.value = false;
+      loadingProjects.value = false;
     });
     current.onerror = () => {
       if (catalogStream !== current) return;
@@ -255,11 +258,15 @@ export function useThreadCatalog(options: { authenticated: () => boolean; expire
     }
   }
 
-  async function refresh() {
+  async function refresh(reconnect = false) {
     if (document.hidden || !options.authenticated() || disposed) return;
     error.value = '';
     if (options.events?.()) supportsEvents = true;
-    if (supportsEvents) { subscribeCatalog(); return; }
+    if (supportsEvents) {
+      if (reconnect) { baseline = undefined; closeCatalog(); }
+      subscribeCatalog();
+      return;
+    }
     await Promise.all([loadProjects(), loadThreads()]);
     clearTimeout(refreshTimer);
     if (!disposed && options.authenticated() && !document.hidden) {

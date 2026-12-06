@@ -5,19 +5,20 @@ import { request, threadUrl } from '../../api';
 import CollapseMotion from '../../components/CollapseMotion.vue';
 import { InteractionReplyState, questionAnswers, replyQuestions, type InteractionDraft, type PendingInteraction } from './interactions';
 
-const props = defineProps<{ threadId: string; interactions: PendingInteraction[]; disabled?: boolean; unavailableReason?: string; desktopSupported?: boolean; compact?: boolean; keyboardOpen?: boolean }>();
+const props = defineProps<{ threadId: string; interactions: PendingInteraction[]; state?: InteractionReplyState; ready?: boolean; disabled?: boolean; unavailableReason?: string; desktopSupported?: boolean; compact?: boolean; keyboardOpen?: boolean }>();
 const emit = defineEmits<{ desktop: []; expand: []; state: [value: { expanded: boolean; pending: boolean }] }>();
 const prefix = useId();
-const replies = reactive(new InteractionReplyState());
+const replies = reactive(props.state || new InteractionReplyState());
 const entry = ref<PendingInteraction>();
 const draft = ref<InteractionDraft>();
 const minimized = computed(() => !!props.compact || !!draft.value?.minimized);
 const reopen = ref<HTMLButtonElement>();
+const requestPicker = ref<HTMLSelectElement>();
 const responseBody = ref<HTMLElement>();
 const answerInput = ref<HTMLTextAreaElement | HTMLInputElement>();
 const replying = ref(false);
 watch(() => props.keyboardOpen, open => { if (!open) replying.value = false; });
-watch([() => props.threadId, () => props.interactions], ([threadId, entries]) => replies.sync(threadId, entries), { immediate: true });
+watch([() => props.threadId, () => props.interactions, () => props.ready], ([threadId, entries, ready]) => replies.sync(threadId, entries, ready !== false), { immediate: true });
 const active = computed(() => replies.active);
 watch([active, () => replies.threadId], ([value]) => {
   if (!value) return;
@@ -51,6 +52,12 @@ async function minimize() {
   draft.value.minimized = true;
   await nextTick();
   reopen.value?.focus({ preventScroll: true });
+}
+
+async function selectRequest(event: Event) {
+  replies.select((event.target as HTMLSelectElement).value);
+  await nextTick();
+  requestPicker.value?.focus({ preventScroll: true });
 }
 
 function selectOption(index: number) {
@@ -141,15 +148,21 @@ function advance() {
 <template>
   <CollapseMotion class="pending-interactions" :class="{ 'has-pending': !!active || !!entry, 'is-minimized': minimized, 'keyboard-open': keyboardOpen, 'is-replying': replying }" :open="!!active" @focusin="replying = !!active && !minimized" @after-close="afterClose">
     <section v-if="entry && draft" :key="draft.requestKey" class="pending-interaction" :aria-labelledby="prefix + '-title'" :aria-busy="draft.busy">
+      <label v-if="replies.visible.length > 1" class="interaction-picker">
+        <span>{{ replies.visible.length }} 项待处理</span>
+        <select ref="requestPicker" :value="active?.id" aria-label="切换待处理请求" @change="selectRequest">
+          <option v-for="(request, index) in replies.visible" :key="request.id" :value="request.id">{{ index + 1 }}. {{ request.questions?.[0]?.question || request.message || request.title }}</option>
+        </select>
+      </label>
       <button v-if="minimized" ref="reopen" type="button" class="interaction-reopen" :aria-expanded="false" @click="draft.minimized = false; emit('expand')">
         <ChatDotRound /><span :id="prefix + '-title'">{{ draft.deliveryStatus ? deliveryLabel : entry.kind === 'questions' ? '有问题待回复' : entry.title }}</span><ArrowDown />
       </button>
       <div v-else class="interaction-heading">
         <ChatDotRound /><h3 :id="prefix + '-title'">{{ entry.kind === 'questions' ? '问题' : entry.title }}</h3>
         <span v-if="entry.kind === 'questions' && questions.length > 1" class="question-progress" :aria-label="'第 ' + (draft.step + 1) + ' 题，共 ' + questions.length + ' 题'">{{ draft.step + 1 }} / {{ questions.length }}</span>
-        <span v-else-if="replies.visible.length > 1" class="question-progress">{{ replies.visible.length }} 项待处理</span>
         <button type="button" class="interaction-close" :disabled="draft.busy" :aria-label="entry.kind === 'questions' ? '收起待回复的问题' : '收起待处理请求'" @click="minimize"><Close /></button>
       </div>
+      <p v-if="entry.server && !minimized" class="interaction-source" :title="entry.server">来源：{{ entry.server }}</p>
       <CollapseMotion class="interaction-body" :open="!minimized" :focus-target="reopen">
         <div v-if="draft.deliveryStatus" class="interaction-scroll" role="status">
           <p class="interaction-message">{{ deliveryLabel }}</p>
@@ -178,6 +191,7 @@ function advance() {
             <p v-if="entry.message" class="interaction-message">{{ entry.message }}</p>
             <pre v-if="entry.detail" class="interaction-detail">{{ entry.detail }}</pre>
             <p class="question-prompt" aria-hidden="true">{{ question.question }}</p>
+            <p v-if="entry.source === 'async-message' && entry.skipSupported" class="interaction-skip-hint">全部跳过仅在本页隐藏，重新打开页面后仍可处理。</p>
             <div class="question-options">
               <label v-for="(option, optionIndex) in question.options" :key="optionIndex" class="interaction-choice question-choice">
                 <input :checked="draft.choices[question.id] === optionIndex" type="radio" :name="prefix + entry.id + question.id" :value="optionIndex" @change="selectOption(optionIndex)" />
@@ -210,11 +224,12 @@ function advance() {
               <legend>{{ field.label }}<span v-if="!field.required" class="field-optional">（选填）</span></legend>
               <p v-if="field.description" class="field-description">{{ field.description }}</p>
               <template v-if="field.type === 'boolean'">
+                <button v-if="!field.required && draft.fields[field.name] !== undefined" type="button" class="text-button" @click="delete draft.fields[field.name]">清除选择</button>
                 <label class="interaction-choice"><input v-model="draft.fields[field.name]" type="radio" :name="prefix + entry.id + field.name" :value="true" :required="field.required" /><span>是</span></label>
                 <label class="interaction-choice"><input v-model="draft.fields[field.name]" type="radio" :name="prefix + entry.id + field.name" :value="false" :required="field.required" /><span>否</span></label>
               </template>
               <select v-else-if="field.options" v-model="draft.fields[field.name]" :multiple="field.type === 'array'" :required="field.required" :aria-label="field.label">
-                <option v-if="field.type !== 'array'" value="" disabled>请选择</option>
+                <option v-if="field.type !== 'array'" :value="undefined" :disabled="field.required">请选择</option>
                 <option v-for="(option, index) in field.options" :key="option" :value="option">{{ field.optionNames?.[index] || option }}</option>
               </select>
               <input v-else-if="field.type === 'number' || field.type === 'integer'" v-model="draft.fields[field.name]" type="number" :step="field.type === 'integer' ? 1 : 'any'" :min="field.minimum" :max="field.maximum" :required="field.required" :aria-label="field.label" />
@@ -249,6 +264,11 @@ function advance() {
 .pending-interactions > :deep(.collapse-clip) { display: flex; flex-direction: column; overflow: hidden; }
 .pending-interaction { display: flex; flex-direction: column; min-width: 0; min-height: 0; max-height: 100%; padding: 4px 14px 14px; border: 1px solid var(--border); border-radius: 18px; background: var(--page); overflow: hidden; }
 .interaction-heading { display: flex; flex: none; align-items: center; gap: 8px; min-height: 44px; color: var(--text); }
+.interaction-picker { display: flex; flex: none; align-items: center; gap: 8px; min-width: 0; margin: 0; color: var(--muted); font-size: 12px; }
+.interaction-picker > span { flex: none; }
+.interaction-picker select { flex: 1; width: 0; min-width: 0; min-height: 44px; color: var(--text); background: var(--page); font-size: 16px; text-overflow: ellipsis; }
+.interaction-source { flex: none; margin: 0 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.interaction-skip-hint { margin: 0 0 8px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .interaction-body { flex: 1; min-height: 0; }
 .interaction-body > :deep(.collapse-clip) { display: flex; flex-direction: column; min-height: 0; }
 .interaction-form { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }

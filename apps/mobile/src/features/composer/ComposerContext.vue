@@ -7,7 +7,7 @@ import type { ContextCatalog, ContextEntry } from './composerContext';
 import type { DesktopThread } from '../../types';
 import NativeSheet from '../../components/NativeSheet.vue';
 
-const props = defineProps<{ open: boolean; threadId?: string; projectId?: string; sourceThreadId?: string; threads: DesktopThread[] }>();
+const props = defineProps<{ open: boolean; threadId?: string; projectId?: string; sourceThreadId?: string }>();
 const emit = defineEmits<{ close: []; select: [mention: string]; 'after-close': [] }>();
 const titleId = useId();
 const query = ref('');
@@ -15,12 +15,9 @@ const loading = ref(false);
 const error = ref('');
 const retry = ref(0);
 const catalog = ref<ContextCatalog>({ plugins: [], browserTabs: [], files: [] });
-const chatResults = computed(() => {
-  const needle = query.value.trim().toLocaleLowerCase();
-  if (!needle) return [];
-  return props.threads.filter((thread) => thread.id !== props.threadId && `${thread.title} ${thread.cwd || ''}`.toLocaleLowerCase().includes(needle))
-    .slice(0, 20).map(threadContext);
-});
+const chatResults = ref<ContextEntry[]>([]);
+const chatError = ref('');
+const chatLoading = ref(false);
 const sections = computed(() => [
   { id: 'plugins', title: '插件', items: catalog.value.plugins, empty: catalog.value.pluginMessage || '没有匹配的已启用插件' },
   { id: 'browser', title: '标签页', items: catalog.value.browserTabs, empty: catalog.value.browserMessage || '没有匹配的浏览器标签页' },
@@ -53,6 +50,23 @@ watch([() => props.open, () => props.threadId, () => props.projectId, query, ret
   cleanup(() => { clearTimeout(timer); controller.abort(); });
 }, { immediate: true });
 
+watch([() => props.open, () => props.threadId, query, retry], ([open, threadId, search], _, cleanup) => {
+  chatResults.value = [];
+  chatError.value = '';
+  chatLoading.value = false;
+  if (!open || !search.trim()) return;
+  const controller = new AbortController();
+  chatLoading.value = true;
+  const timer = setTimeout(async () => {
+    try {
+      const result = await request<{ threads: DesktopThread[] }>('/api/thread-catalog?' + new URLSearchParams({ query: search.trim() }), { signal: controller.signal });
+      if (!controller.signal.aborted) chatResults.value = result.threads.filter(thread => thread.id !== threadId).map(threadContext);
+    } catch (failure) { if (!controller.signal.aborted) chatError.value = (failure as Error).message; }
+    finally { if (!controller.signal.aborted) chatLoading.value = false; }
+  }, 150);
+  cleanup(() => { clearTimeout(timer); controller.abort(); });
+}, { immediate: true });
+
 function select(entry: ContextEntry) { emit('select', entry.mention); }
 </script>
 
@@ -60,17 +74,18 @@ function select(entry: ContextEntry) { emit('select', entry.mention); }
   <NativeSheet :open="open" :labelledby="titleId" panel-class="settings-modal" style="--sheet-width: 460px" @close="emit('close')" @after-close="query = ''; emit('after-close')">
       <section class="context-sheet">
         <header class="modal-heading"><h2 :id="titleId">添加上下文</h2><button type="button" class="icon-button" aria-label="关闭上下文选择" @click="emit('close')"><Close /></button></header>
-        <label class="context-search"><Search /><input v-model="query" :aria-label="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" :placeholder="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" autocomplete="off" autofocus /><span v-if="loading" class="context-loading" role="status" aria-label="正在查找" /></label>
+        <label class="context-search"><Search /><input v-model="query" :aria-label="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" :placeholder="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" autocomplete="off" autofocus /><span v-if="loading || chatLoading" class="context-loading" role="status" aria-label="正在查找" /></label>
         <p v-if="catalog.mode === 'references'" class="context-empty">文件和聊天会作为文字引用加入消息，由当前聊天读取。</p>
-        <div class="context-results" :aria-busy="loading">
+        <div class="context-results" :aria-busy="loading || chatLoading">
           <div v-if="error" class="context-error" role="alert"><span>{{ error }}</span><button type="button" class="text-button" @click="retry++">重新读取上下文</button></div>
+          <div v-if="chatError" class="context-error" role="alert"><span>聊天搜索：{{ chatError }}</span><button type="button" class="text-button" @click="retry++">重试聊天搜索</button></div>
           <section v-for="section in sections" :key="section.id" class="context-section" :aria-labelledby="titleId + '-' + section.id">
             <h3 :id="titleId + '-' + section.id">{{ section.title }}</h3>
             <button v-for="entry in section.items" :key="entry.id" type="button" class="context-result" :title="entry.description" @click="select(entry)">
               <component :is="icons[entry.kind]" class="context-entry-icon" />
               <span class="context-result-copy"><strong>{{ entry.label }}</strong><small>{{ entry.description }}</small></span>
             </button>
-            <p v-if="!section.items.length && !loading" class="context-empty">{{ section.empty }}</p>
+            <p v-if="!section.items.length && !loading && (section.id !== 'files' || !chatLoading)" class="context-empty">{{ section.empty }}</p>
           </section>
         </div>
       </section>

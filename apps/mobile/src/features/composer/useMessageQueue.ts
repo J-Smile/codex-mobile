@@ -63,7 +63,7 @@ export function useMessageQueue(options: { threadId: () => string; authenticated
     const threadId = options.threadId();
     if (!snapshot || !threadId || !options.authenticated() || busy.value) return false;
     if (revision && revision !== snapshot.revision) {
-      error.value = '队列已变化，请按最新顺序重新调整。';
+      error.value = action.action === 'edit' ? '队列已变化，请核对最新内容后保留输入继续编辑。' : '队列已变化，请按最新顺序重新调整。';
       return false;
     }
     const current = generation;

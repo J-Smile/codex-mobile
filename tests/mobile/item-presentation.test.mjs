@@ -60,7 +60,7 @@ test('执行分组保留消息顺序，新的正文分隔操作，实时追加�
   assert.equal(next.at(-1).id, 'file');
   assert.equal(next.at(-1).items.length, 2);
   assert.equal(blocks.at(-1).items.length, 1);
-  assert.equal(activitySummary(blocks[1].items), '使用了浏览器 · 运行了命令');
+  assert.equal(activitySummary(blocks[1].items), '使用了电脑操作 · 运行了命令');
   assert.equal(fileChangeLabel(items[5].changes[0]), '已创建');
 });
 
@@ -74,11 +74,11 @@ test('执行组按子线程计数，启动和完成事件不重复计算', () =>
   assert.equal(itemLabel({ id: 'read', type: 'commandExecution', commandActions: [{ type: 'read', name: 'README.md' }] }), 'README.md');
 });
 
-test('桌面把明确标注的进度和工具图片收进过程，保留追加消息、最终回复和旧版未知阶段正文', () => {
+test('桌面按原顺序独立展示进度、工具和图片，保留追加消息、最终回复和旧版未知阶段正文', () => {
   const items = [
     { id: 'user', type: 'userMessage' },
     { id: 'progress', type: 'agentMessage', phase: 'commentary', text: '正在检查' },
-    { id: 'command', type: 'commandExecution', status: 'completed' },
+    { id: 'command', type: 'commandExecution', status: 'completed', command: 'npm test' },
     { id: 'image', type: 'imageView', path: '/fixture/check.png' },
     { id: 'followup', type: 'userMessage' },
     { id: 'next-progress', type: 'agentMessage', phase: 'commentary', text: '继续检查' },
@@ -87,11 +87,11 @@ test('桌面把明确标注的进度和工具图片收进过程，保留追加�
   ];
   const desktop = conversationBlocks(items, [], 'thread');
   assert.deepEqual(desktop.map(block => [block.type, block.items.map(item => item.id)]), [
-    ['message', ['user']], ['activity', ['progress', 'command', 'image']], ['message', ['followup']],
-    ['activity', ['next-progress']], ['message', ['final']], ['message', ['legacy']],
+    ['message', ['user']], ['message', ['progress']], ['activity', ['command']], ['images', ['image']], ['message', ['followup']],
+    ['message', ['next-progress']], ['message', ['final']], ['message', ['legacy']],
   ]);
-  assert.equal(activitySummary(desktop[1].items), '运行了命令 · 已查看 1 张图像');
-  assert.equal(activitySummary(desktop[3].items), '查看执行过程');
+  assert.equal(activitySummary(desktop[2].items), '已运行 npm test');
+  assert.equal(desktop[5].items[0].text, '继续检查');
   assert.deepEqual(desktop.flatMap(block => block.items), items);
   const mobile = conversationBlocks(items);
   assert.equal(mobile.find(block => block.id === 'progress').type, 'message');
@@ -134,7 +134,7 @@ test('空进度不拆散连续执行，后续收到正文时按原顺序显示',
 test('浏览器完成事件显示可读状态，流式标记不泄露且代码示例保留', () => {
   const event = '::browser-complete{title="Checked reference page availability"}';
   for (let i = 1; i < event.length; i++) assert.equal(assistantMessageText(event.slice(0, i)), '');
-  assert.equal(assistantMessageText(event), '浏览器操作已结束。');
+  assert.equal(assistantMessageText(event), 'Checked reference page availability');
   assert.equal(assistantMessageText('```text\n' + event + '\n```'), '```text\n' + event + '\n```');
   assert.equal(assistantMessageText('普通回复'), '普通回复');
 });

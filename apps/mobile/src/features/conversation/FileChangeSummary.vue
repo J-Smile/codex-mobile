@@ -7,6 +7,7 @@ import { useConversationDisclosure } from './useConversationHistory';
 import type { ThreadItem } from '../../types';
 
 const props = defineProps<{ items: ThreadItem[]; turnId: string; threadId: string; theme: 'dark' | 'light'; cwd?: string; compact?: boolean }>();
+const emit = defineEmits<{ 'open-link': [event: MouseEvent] }>();
 const files = computed(() => turnFileChanges(props.items));
 const showAll = useConversationDisclosure(() => JSON.stringify([props.threadId, props.turnId, 'changed-files']));
 const summaryOpen = ref(false);
@@ -60,21 +61,14 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeSummary); wind
       <span>{{ files.length }} 个文件已更改</span><span v-if="counts" class="file-counts" title="本轮文件编辑记录的累计行数"><span class="lines-added">+{{ counts.additions }}</span><span class="lines-removed">−{{ counts.deletions }}</span></span>
     </button>
     <Teleport to="body" :disabled="!compact">
-    <div :id="contentId" ref="content" :popover="compact ? 'auto' : undefined" :role="compact && summaryOpen ? 'dialog' : undefined" :aria-label="compact ? '本轮文件改动列表' : undefined" :tabindex="compact ? -1 : undefined" :class="['file-summary-content', { 'file-summary-popover': compact }]" :style="compact ? position : undefined" @beforetoggle="prepareSummary" @toggle="syncSummary">
-    <ul v-if="compact" class="file-summary-list">
-      <li v-for="file in files" :key="file.path" :title="file.path">
-        <span class="file-summary-path">{{ file.path.split(/[\\/]/).at(-1) }}</span>
-        <span v-if="file.additions != null && file.deletions != null" class="file-counts"><span class="lines-added">+{{ file.additions }}</span><span class="lines-removed">−{{ file.deletions }}</span></span>
-      </li>
-    </ul>
-    <template v-else>
-    <header class="file-summary-heading">
+    <div :id="contentId" ref="content" :popover="compact ? 'auto' : undefined" :role="compact && summaryOpen ? 'dialog' : undefined" :aria-label="compact ? '本轮文件改动列表' : undefined" :tabindex="compact ? -1 : undefined" :class="['file-summary-content', { 'file-summary-popover': compact }]" :style="compact ? position : undefined" @beforetoggle="prepareSummary" @toggle="syncSummary" @click="compact && emit('open-link', $event)">
+    <header v-if="!compact" class="file-summary-heading">
       <span class="file-summary-icon"><DocumentAdd aria-hidden="true" /></span>
       <div><strong>已编辑 {{ files.length }} 个文件</strong>
         <span v-if="counts" class="file-counts" title="本轮文件编辑记录的累计行数"><span class="lines-added">+{{ counts.additions }}</span><span class="lines-removed">−{{ counts.deletions }}</span></span>
       </div>
     </header>
-    <details v-for="file in visibleFiles" :key="file.path" class="file-summary-entry" @toggle="($event.target as HTMLDetailsElement).open ? expandedFiles.add(file.path) : expandedFiles.delete(file.path)">
+    <details v-for="file in (compact ? files : visibleFiles)" :key="file.path" class="file-summary-entry" @toggle="($event.target as HTMLDetailsElement).open ? expandedFiles.add(file.path) : expandedFiles.delete(file.path)">
       <summary :title="file.path">
         <span class="file-summary-path">{{ label(file.path) }}</span>
         <span v-if="file.additions != null && file.deletions != null" class="file-counts"><span class="lines-added">+{{ file.additions }}</span><span class="lines-removed">−{{ file.deletions }}</span></span>
@@ -84,8 +78,7 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeSummary); wind
         <ItemView v-for="item in file.items" :key="item.id" :item="item" :change-path="file.path" :thread-id="threadId" :theme="theme" :initially-expanded="true" />
       </div>
     </details>
-    <button v-if="files.length > 3" type="button" class="file-summary-more" :aria-expanded="!!showAll" @click="showAll = !showAll">{{ showAll ? '收起文件' : '再显示 ' + (files.length - 3) + ' 个文件' }}<ArrowDown :class="{ expanded: showAll }" aria-hidden="true" /></button>
-    </template>
+    <button v-if="!compact && files.length > 3" type="button" class="file-summary-more" :aria-expanded="!!showAll" @click="showAll = !showAll">{{ showAll ? '收起文件' : '再显示 ' + (files.length - 3) + ' 个文件' }}<ArrowDown :class="{ expanded: showAll }" aria-hidden="true" /></button>
     </div>
     </Teleport>
   </section>
@@ -96,13 +89,8 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeSummary); wind
 .file-summary-compact { display: flex; align-items: center; justify-content: center; gap: 8px; max-width: 100%; min-height: 36px; padding: 6px 12px; margin-inline: auto; border: 1px solid var(--border); border-radius: 20px; background: var(--page); color: var(--muted); font: inherit; cursor: pointer; }
 .file-summary-compact:hover { background: var(--hover); }
 .file-summary-compact:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.file-summary-popover { position: fixed; inset: auto; margin: 0; padding: 8px; border: 1px solid rgb(255 255 255 / .08); border-radius: 16px; background: #1b1d1e; color: #f1f1f2; color-scheme: dark; box-shadow: 0 8px 28px rgb(0 0 0 / .18); font-size: 13px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #686a6c transparent; }
-.file-summary-popover:focus-visible { outline: 1px solid #b2b4ba; outline-offset: 2px; }
-.file-summary-list { list-style: none; margin: 0; padding: 0; }
-.file-summary-list > li { display: flex; align-items: center; gap: 12px; min-height: 36px; padding: 8px 12px; }
+.file-summary-popover { position: fixed; inset: auto; margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: 16px; background: var(--panel); color: var(--text); box-shadow: 0 8px 28px rgb(0 0 0 / .18); font-size: 13px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--muted) transparent; }
+.file-summary-popover:focus-visible { outline: 1px solid var(--focus); outline-offset: 2px; }
 .file-summary-popover .file-counts { font-variant-numeric: tabular-nums; }
-.file-summary-popover .lines-added { color: #60ba8b; }
-.file-summary-popover .lines-removed { color: #ed8b8b; }
 @media (pointer: coarse) { .file-summary-compact { min-height: 44px; } }
-@media (pointer: coarse) { .file-summary-list > li { min-height: 44px; } }
 </style>

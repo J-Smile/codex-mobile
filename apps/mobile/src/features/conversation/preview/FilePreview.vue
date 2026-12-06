@@ -10,7 +10,7 @@ const MarkdownPreview = defineAsyncComponent(() => import('./MarkdownPreview.vue
 const headingId = useId();
 const dialog = ref<HTMLDialogElement>();
 type DisplayKind = Exclude<PreviewKind, 'disabled'>;
-const selected = ref<{ url: string; title: string; name: string; kind: DisplayKind }>();
+const selected = ref<{ url: string; title: string; name: string; kind: DisplayKind; line?: number; column?: number }>();
 type Preview = { kind: 'html' | 'markdown' | 'text'; text: string } | { kind: 'audio' | 'video' | 'image'; url: string };
 const content = shallowRef<Preview>();
 const error = ref('');
@@ -36,7 +36,13 @@ async function load() {
       return;
     }
     const text = await request(file.url, { signal: pending.signal }, response => response.text());
-    if (!pending.signal.aborted) content.value = { kind: file.kind, text };
+    if (!pending.signal.aborted) {
+      content.value = { kind: file.line ? 'text' : file.kind, text };
+      if (file.line) {
+        await nextTick();
+        dialog.value?.querySelector('[data-target-line]')?.scrollIntoView({ block: 'center' });
+      }
+    }
   } catch (failure) {
     if (!pending.signal.aborted) error.value = failure instanceof SyntaxError ? '无法读取预览，请稍后重试。' : (failure as Error).message;
   } finally {
@@ -44,7 +50,7 @@ async function load() {
   }
 }
 
-async function open(url: string, file: { name: string; kind: DisplayKind }, target: HTMLButtonElement) {
+async function open(url: string, file: { name: string; kind: DisplayKind; line?: number; column?: number }, target: HTMLButtonElement) {
   if (selected.value) return;
   opener = target;
   target.focus({ preventScroll: true });
@@ -79,14 +85,14 @@ defineExpose({ open });
       <header class="image-preview-toolbar file-preview-toolbar">
         <span class="file-preview-icon"><Document aria-hidden="true" /></span>
         <div class="file-preview-heading">
-          <h2 :id="headingId" :title="selected.title">{{ selected.title }}</h2>
+          <h2 :id="headingId" :title="selected.title">{{ selected.title }}<span v-if="selected.line"> · 第 {{ selected.line }} 行{{ selected.column ? '，第 ' + selected.column + ' 列' : '' }}</span></h2>
           <p v-if="selected.name !== selected.title" :title="selected.name">{{ selected.name }}</p>
         </div>
         <button type="button" class="icon-button image-preview-close" aria-label="关闭预览" title="关闭预览" autofocus @click="dialog?.close()"><Close /></button>
       </header>
       <iframe v-if="!error && content?.kind === 'html'" class="file-preview-body" title="HTML 预览" sandbox="allow-scripts" referrerpolicy="no-referrer" src="/preview-sandbox.html" @load="loadHtml" />
       <div v-else-if="!error && content?.kind === 'markdown'" class="file-preview-body file-preview-text"><MarkdownPreview :model-value="content.text" :theme="theme" document-preview preview-theme="github" no-img-zoom-in /></div>
-      <pre v-else-if="!error && content?.kind === 'text'" class="file-preview-body file-preview-text">{{ content.text }}</pre>
+      <pre v-else-if="!error && content?.kind === 'text'" class="file-preview-body file-preview-text"><template v-if="selected.line"><span v-for="(line, index) in content.text.split('\n')" :key="index" class="source-line" :data-target-line="index + 1 === selected.line || undefined"><span class="source-number" aria-hidden="true">{{ index + 1 }}</span>{{ line || ' ' }}</span></template><template v-else>{{ content.text }}</template></pre>
       <div v-else-if="!error && content && 'url' in content" class="file-preview-body file-preview-media">
         <video v-if="content.kind === 'video'" :src="content.url" controls playsinline preload="metadata" @error="error = '无法播放此视频。'" />
         <audio v-else-if="content.kind === 'audio'" :src="content.url" controls preload="metadata" @error="error = '无法播放此音频。'" />
@@ -102,6 +108,9 @@ defineExpose({ open });
 </template>
 
 <style scoped>
+.source-line { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+.source-line[data-target-line] { background: var(--signal-soft); outline: 1px solid var(--signal); }
+.source-number { display: inline-block; min-width: 4ch; margin-inline-end: 2ch; text-align: end; color: var(--muted); user-select: none; }
 .file-preview-toolbar { gap: 10px; padding: max(8px, var(--safe-top-visible)) clamp(12px, 4vw, 24px) 8px; background: var(--sidebar); }
 .file-preview-icon { display: grid; flex: none; place-items: center; width: 34px; height: 34px; border-radius: 10px; background: var(--signal-soft); color: var(--signal); }
 .file-preview-heading { flex: 1; min-width: 0; }

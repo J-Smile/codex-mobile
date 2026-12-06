@@ -10,11 +10,17 @@ export function webCitationText(text: string) {
   }).replace(/\uE200(?:c|ci|cit|cite(?:\uE202\w*)*)?$/, '');
 }
 
+export function browserCompletionTitle(text: string): string | undefined {
+  const match = /^::browser-complete\{title=("(?:\\.|[^"\\])*")\}\s*$/.exec(text.trim());
+  if (match) { try { return JSON.parse(match[1]!); } catch { return; } }
+}
+
 export function assistantMessageText(text: string) {
   const marker = '::browser-complete';
   const value = text.trim();
   // 浏览器完成标记是客户端事件，流式片段不作为 Markdown 正文露出。
-  if (/^::browser-complete\{title="(?:\\.|[^"\\])*"\}\s*$/.test(value)) return '浏览器操作已结束。';
+  const completion = browserCompletionTitle(text);
+  if (completion !== undefined) return completion;
   if (marker.startsWith(value) || (value.startsWith(marker + '{') && !value.includes('}'))) return '';
   return webCitationText(text);
 }
@@ -28,7 +34,7 @@ export function chatCreationRequestText(item: ThreadItem): string | undefined {
     (_, entity: 'lt' | 'gt' | 'quot' | 'apos' | 'amp') => ({ lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' })[entity]);
 }
 
-export function questionReplyText(text: string) {
+export function questionReplyParts(text: string): { answers: { question?: string; answer: string }[]; text: string } {
   const reply = /^\s*\\?<send_user_message_question_reply>\\?\s*([\s\S]*?)\\?\s*\\?<\/send_user_message_question_reply>\\?([\s\S]*)$/.exec(text);
   if (reply) {
     try {
@@ -37,13 +43,16 @@ export function questionReplyText(text: string) {
         (_, prefix: string, id: string) => prefix + JSON.stringify(id));
       const answers = JSON.parse(body);
       if (Array.isArray(answers) && answers.length && answers.every(answer => typeof answer?.answer === 'string')) {
-        const answerText = answers.map(answer => answers.length > 1 && typeof answer.question === 'string'
-          ? answer.question + '\n' + answer.answer : answer.answer).join('\n\n');
-        return [answerText, reply[2]!.trim()].filter(Boolean).join('\n\n');
+        return { answers: answers.map(answer => ({ question: typeof answer.question === 'string' ? answer.question : undefined, answer: answer.answer })), text: reply[2]!.trim() };
       }
     } catch { /* 无法识别的回复仍按原文展示。 */ }
   }
-  return text;
+  return { answers: [], text };
+}
+
+export function questionReplyText(text: string) {
+  const reply = questionReplyParts(text);
+  return [...reply.answers.map(answer => [answer.question, answer.answer].filter(Boolean).join('\n')), reply.text].filter(Boolean).join('\n\n');
 }
 
 export function userMessageContent(text: string, hasAttachments: boolean) {
@@ -58,7 +67,11 @@ export function itemRunning(item: ThreadItem) {
 }
 
 export function itemFailed(item: ThreadItem) {
-  return item.type === 'error' || item.status === 'failed' || (typeof item.exitCode === 'number' && item.exitCode !== 0);
+  // 仅把明确的单条 rg/grep 搜索且没有错误输出的退出码 1 识别为无匹配。
+  const noMatch = item.type === 'commandExecution' && item.exitCode === 1
+    && commandActionType(item) === 'search' && /^\s*(?:rg|grep)\s+[^;&|`\n]*$/.test(item.command || '')
+    && !(item.aggregatedOutput || item.output || item.error);
+  return !noMatch && (item.type === 'error' || item.status === 'failed' || (typeof item.exitCode === 'number' && item.exitCode !== 0));
 }
 
 export function browserActivity(item: ThreadItem) {
@@ -114,12 +127,11 @@ export function conversationBlocks(items: ThreadItem[], previousBlocks: Conversa
     if (['reasoning', 'steered'].includes(item.type)) continue;
     // 空进度和未收齐的客户端标记不占正文，也不拆开连续的执行记录。
     if (item.type === 'agentMessage' && !assistantMessageText(item.text || '').trim()) continue;
-    const progress = presentation === 'thread' && (item.type === 'imageView' || (item.type === 'agentMessage' && item.phase === 'commentary'));
-    const type = presentation === 'process' && item.type === 'imageView' ? 'images' : !progress && (['userMessage', 'agentMessage', 'imageView', 'plan'].includes(item.type)
+    const type = presentation !== undefined && item.type === 'imageView' ? 'images' : (['userMessage', 'agentMessage', 'imageView', 'plan'].includes(item.type)
       || chatCreationRequestText(item) !== undefined) ? 'message' : 'activity';
     const previous = blocks.at(-1);
     const sameActivity = type === 'activity' && previous?.type === 'activity'
-      && (presentation !== 'process' || itemRunning(item) === itemRunning(previous.items.at(-1)!));
+      && (presentation === undefined || itemRunning(item) === itemRunning(previous.items.at(-1)!));
     if (sameActivity || (type === 'images' && previous?.type === 'images')) previous!.items.push(item);
     else blocks.push({ id: item.id, type, items: [item] });
   }
@@ -139,7 +151,9 @@ export function activitySummary(items: ThreadItem[]) {
     return [activityPrefix(items[0]!), itemLabel(items[0]!)].join(' ');
   }
   const parts: string[] = [];
-  if (items.some(browserActivity)) parts.push('使用了浏览器');
+  const integrations = new Set(items.filter(item => !isSubagentItem(item) && !['commandExecution', 'fileChange', 'webSearch', 'imageView'].includes(item.type)).map(item => item.server || item.namespace).filter(Boolean));
+  for (const source of integrations) parts.push(source === 'cua_repl' ? '使用了电脑操作' : source === 'browser' ? '使用了浏览器' : '已使用 ' + source + ' 集成');
+  if (items.some(item => item.type === 'webSearch')) parts.push('已搜索网页');
   const files = new Set(items.filter(item => item.type === 'fileChange').flatMap(item => (item.changes || []).map((change: { path: string }) => change.path)));
   if (files.size) parts.push('编辑了 ' + files.size + ' 个文件');
   const commands = items.filter(item => item.type === 'commandExecution');

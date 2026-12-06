@@ -12,14 +12,15 @@ const script = compileScript(parse(source).descriptor, { id: 'context-test' }).c
 const compiled = ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 async function settled() { await vue.nextTick(); await setImmediate(); await vue.nextTick(); }
 
-function fixture(t, initialProps, read) {
+function fixture(t, initialProps, read, readChats = async () => ({ threads: [] })) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const calls = [];
+  const calls = [], chatCalls = [];
   const events = [];
   const module = { exports: {} };
   new Function('require', 'module', 'exports', compiled)(name => name === 'vue' ? { ...vue, useId: () => 'context-test' }
     : name === './composerContext' ? { threadContext }
     : name === '../../api' ? { request: (url, options) => {
+      if (url.startsWith('/api/thread-catalog')) { chatCalls.push({ url, ...options }); return readChats(url, options); }
       calls.push({ url, ...options });
       return read(url, options);
     } } : {}, module, module.exports);
@@ -27,7 +28,7 @@ function fixture(t, initialProps, read) {
   const props = vue.reactive({ open: false, threads: [], ...initialProps });
   const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit: (...args) => events.push(args) }));
   t.after(() => scope.stop());
-  return { app, props, calls, events, scope };
+  return { app, props, calls, chatCalls, events, scope };
 }
 
 const file = { id: '/fixture/UI [review].vue', kind: 'file', label: 'UI [review].vue', description: 'UI [review].vue', mention: '[UI \\[review\\].vue](</fixture/UI [review].vue>)' };
@@ -41,6 +42,7 @@ test('上下文读取失败后可以按原搜索与项目重试，等待期间�
   new Function('require', 'module', 'exports', compiled)(name => name === 'vue' ? { ...vue, useId: () => 'context-test' }
     : name === './composerContext' ? { threadContext }
     : name === '../../api' ? { request: async (url, options) => {
+      if (url.startsWith('/api/thread-catalog')) return { threads: [] };
       calls.push({ url, ...options });
       if (calls.length === 1) throw new Error('上下文暂时无法读取');
       return catalog;
@@ -106,32 +108,51 @@ test('文件引用模式沿用真实来源项目，已有聊天查询只传目�
   assert.deepEqual(Object.fromEntries(new URL(calls[3].url, 'http://local').searchParams), { query: 'review', threadId: 'target-chat' });
 });
 
-test('文件读取失败和重试等待均可选择已加载聊天，保留原聊天ID并排除当前聊天', async t => {
+test('文件读取失败后仍可选择完整目录中未加载的聊天，并排除当前聊天', async t => {
   const target = { id: 'target-chat', title: 'UI [review]', cwd: '/fixture/target' };
-  const { app, props, calls, events } = fixture(t, {
-    threadId: 'current-chat', threads: [{ id: 'current-chat', title: 'review当前聊天' }, target, { id: 'unrelated', title: '其他聊天' }],
-  }, async () => { throw new Error('文件列表读取失败'); });
-  app.query.value = 'REVIEW';
-  props.open = true;
+  const { app, props, calls, chatCalls, events } = fixture(t, { threadId: 'current-chat' },
+    async () => { throw new Error('文件列表读取失败'); },
+    async () => ({ threads: [{ id: 'current-chat', title: '当前聊天' }, target] }));
+  app.query.value = 'REVIEW'; props.open = true;
   await vue.nextTick();
-  assert.equal(app.loading.value, true);
-  assert.deepEqual(app.sections.value.map(section => section.id), ['files']);
-  assert.deepEqual(app.sections.value[0].items, [threadContext(target)]);
-  t.mock.timers.tick(150);
-  await settled();
+  assert.equal(app.chatLoading.value, true);
+  t.mock.timers.tick(150); await settled();
   assert.equal(app.error.value, '文件列表读取失败');
-  assert.deepEqual(app.sections.value[0].items, [threadContext(target)]);
-  app.select(app.sections.value[0].items[0]);
-  assert.deepEqual(events, [['select', '[UI \\[review\\]](codex://threads/target-chat)']]);
-  app.retry.value++;
-  await vue.nextTick();
-  assert.equal(app.error.value, '');
-  assert.equal(app.loading.value, true);
-  assert.deepEqual(app.sections.value[0].items, [threadContext(target)]);
-  t.mock.timers.tick(150);
-  await settled();
+  assert.deepEqual(app.chatResults.value, [threadContext(target)]);
+  assert.equal(new URL(chatCalls[0].url, 'http://local').searchParams.get('query'), 'REVIEW');
+  app.select(app.chatResults.value[0]);
+  assert.deepEqual(events, [['select', threadContext(target).mention]]);
+  app.retry.value++; await vue.nextTick();
+  assert.equal(app.error.value, ''); assert.equal(app.chatLoading.value, true);
+  t.mock.timers.tick(150); await settled();
   assert.equal(calls[0].url, calls[1].url);
-  assert.deepEqual(app.sections.value.map(section => section.id), ['files']);
+  assert.deepEqual(app.chatResults.value, [threadContext(target)]);
+});
+
+test('聊天目录失败可重试，变更查询和关闭会取消旧目录，迟到结果不覆盖新查询', async t => {
+  const pending = [];
+  const { app, props, chatCalls } = fixture(t, {}, async () => references,
+    () => new Promise((resolve, reject) => pending.push({ resolve, reject })));
+  app.query.value = 'first'; props.open = true;
+  await vue.nextTick(); t.mock.timers.tick(150); await settled();
+  pending[0].reject(new Error('目录不可用')); await settled();
+  assert.equal(app.chatError.value, '目录不可用');
+  assert.deepEqual(app.catalog.value.files, [file]);
+  app.retry.value++; await vue.nextTick(); t.mock.timers.tick(150); await settled();
+  assert.equal(app.chatError.value, '');
+  app.query.value = 'second'; await vue.nextTick();
+  assert.equal(chatCalls[1].signal.aborted, true);
+  t.mock.timers.tick(150); await settled();
+  const target = { id: 'new', title: '新查询' };
+  pending[2].resolve({ threads: [target] }); await settled();
+  pending[1].resolve({ threads: [{ id: 'old', title: '旧查询' }] }); await settled();
+  assert.deepEqual(app.chatResults.value, [threadContext(target)]);
+  app.query.value = 'third'; await vue.nextTick(); t.mock.timers.tick(150); await settled();
+  props.open = false; await vue.nextTick();
+  assert.equal(chatCalls[3].signal.aborted, true);
+  pending[3].reject(new Error('关闭后的错误')); await settled();
+  assert.deepEqual(app.chatResults.value, []); assert.equal(app.chatError.value, '');
+  assert.equal(app.chatLoading.value, false);
 });
 
 for (const change of ['query', 'threadId', 'projectId', 'sourceThreadId', 'close']) {

@@ -89,7 +89,7 @@ const server = http.createServer(async (request, response) => {
         files: url.searchParams.get('query')?.toLowerCase().includes('review') ? [referencedFile] : [],
         pluginMessage: '当前连接未开放插件上下文。', browserMessage: '当前连接未开放浏览器上下文。' });
     }
-    if (scenario.historyReturn && url.pathname === '/api/thread-catalog') return json({ threads: [source], nextCursor: null });
+    if (url.pathname === '/api/thread-catalog') return json({ threads: scenario.references ? [source, referencedChat] : [source], nextCursor: null });
     if (url.pathname === '/api/threads') {
       if (request.method === 'GET' && scenario.desktopHistory && url.searchParams.get('cursor') === 'desktop-history') return json({ threads: Array.from({ length: 6 }, (_, index) => ({ id: 'past-' + index, title: '较早项目聊天 ' + index, projectId: 'older-project', updatedAt: 100 - index })), nextCursor: null });
       if (request.method === 'GET') return json({ threads: scenario.desktopChat ? [
@@ -111,6 +111,7 @@ const server = http.createServer(async (request, response) => {
       return response.end(syntheticImage);
     }
     if (scenario.desktopChat && url.pathname.endsWith('/attachment')) {
+      if (url.searchParams.get('preview') === 'file') { response.setHeader('content-type', 'text/plain'); return response.end('export const fixture = true;'); }
       response.setHeader('content-type', 'image/png');
       return response.end(syntheticImage);
     }
@@ -999,7 +1000,7 @@ async function verifyFilePopover(page, viewport) {
   await compact.press('Enter');
   const popup = page.getByRole('dialog', { name: '本轮文件改动列表' });
   await popup.waitFor();
-  assert.equal(await popup.getByRole('listitem').count(), 4, '浮层列出全部文件');
+  assert.equal(await popup.locator('.file-summary-entry').count(), 4, '浮层列出全部文件');
   assert.equal(detailCalls(), beforeReads, '仅展开列表不读取文件详情');
   assert.equal(await popup.evaluate(element => getComputedStyle(element).colorScheme), 'dark', '浮层滚动条沿深色配色');
   assert.equal(await popup.evaluate(element => getComputedStyle(element).scrollbarWidth), 'none', '桌面文件浮层隐藏滚动条');
@@ -1014,16 +1015,26 @@ async function verifyFilePopover(page, viewport) {
   await page.locator('.file-summary-popover[role="dialog"]').waitFor({ state: 'detached' });
   assert.equal(await compact.evaluate(element => element === document.activeElement), true, 'Escape 返回入口焦点');
   await compact.click();
-  await popup.getByRole('listitem').first().click();
-  assert.equal(await popup.locator('details, .diff-output').count(), 0, '浮层只展示名称与增删，不展开具体内容');
-  assert.equal(detailCalls(), beforeReads, '点击文件列表不读取代码内容');
+  await popup.locator('.file-summary-entry > summary').first().click();
+  await popup.locator('.diff-output').waitFor();
+  assert.equal(detailCalls(), beforeReads + 1, '展开文件读取详情');
+  const attachmentReads = () => calls.filter(call => call.scenario === scenario.name && call.viewport === viewport.width && call.path.endsWith('/attachment') && call.query.includes('preview=file')).length;
+  const beforePreview = attachmentReads();
+  await popup.getByRole('button', { name: 'main.ts', exact: true }).click();
+  const preview = page.getByRole('dialog', { name: 'main.ts', exact: true });
+  await preview.getByText('export const fixture = true;', { exact: true }).waitFor();
+  assert.equal(attachmentReads(), beforePreview + 1, '运行态浮层使用同一文件预览链路且只读取一次');
+  await preview.getByRole('button', { name: '关闭预览' }).click();
+  await preview.waitFor({ state: 'detached' });
+  if (!await popup.isVisible()) await compact.click();
+  await popup.locator('.file-summary-entry > summary').first().click();
   await page.getByRole('textbox', { name: '消息内容' }).click();
   await popup.waitFor({ state: 'hidden' });
   await page.waitForFunction(() => document.querySelector('.file-summary-compact')?.getAttribute('aria-expanded') === 'false');
   await compact.click();
   await popup.waitFor();
   assert.equal(await popup.locator('.file-summary-entry[open], .tool-card').count(), 0);
-  assert.equal(detailCalls(), beforeReads);
+  assert.equal(detailCalls(), beforeReads + 1);
   await compact.click();
   await popup.waitFor({ state: 'hidden' });
 }
@@ -1058,11 +1069,7 @@ try {
       assert.equal(await unopenedRows.locator('.thread-executing').count(), 0);
       assert.equal(await unopenedRows.locator('.thread-unread').count(), 3, '完成后的真实未读回复同步到三处列表');
       assert.equal(calls.some(call => call.scenario === scenario.name && call.viewport === viewport.width && call.path === '/api/threads/' + referencedChat.id + '/events'), false, '刷新目录不点击或订阅未打开聊天');
-      const process = page.locator('.turn > .activity-group > .activity-toggle');
-      assert.match(await process.innerText(), /用时 1 分钟 22 秒/);
-      assert.equal(await process.getAttribute('aria-expanded'), 'false', '完成的进度和工具图片默认收进过程');
-      assert.equal(await page.locator('.agent-progress').count(), 0);
-      await process.click();
+      await page.locator('.turn-duration').getByText('用时 1 分钟 22 秒', { exact: true }).waitFor();
       await page.getByText('正在核对合成项目的构建记录。', { exact: true }).waitFor();
       await page.getByRole('button', { name: '已查看 2 张图像', exact: true }).waitFor();
       const gallery = page.locator('.image-group-grid .result-image');
@@ -1070,11 +1077,9 @@ try {
       const firstImage = await gallery.first().boundingBox(), secondImage = await gallery.nth(1).boundingBox();
       assert.equal(firstImage.height, 80);
       assert.ok(firstImage.width <= 160);
-      assert.equal(firstImage.y, secondImage.y, '过程中的图片横向排列为小缩略图');
+      assert.equal(firstImage.y, secondImage.y, '图片横向排列为小缩略图');
       assert.equal(await page.locator('.tool-card').count(), 1, '单个命令直接显示具体摘要');
       assert.equal(await page.locator('.tool-card .tool-body').count(), 0, '命令输出仍按需展开');
-      await process.click();
-      await page.locator('.agent-progress').waitFor({ state: 'detached' });
       const fileSummary = page.getByRole('region', { name: '本轮文件改动' });
       await fileSummary.getByText('已编辑 4 个文件', { exact: true }).waitFor();
       assert.equal(await fileSummary.locator('.file-summary-entry').count(), 3);
@@ -1099,9 +1104,9 @@ try {
         turns: [...scenario.desktopSnapshot.turns, activeTurn],
       }) + '\n\n');
       publishActive();
-      const activeProcess = page.locator('.turn').last().locator(':scope > .activity-group');
+      const activeProcess = page.locator('.turn').last();
       await activeProcess.locator('.agent-progress').waitFor();
-      assert.equal(await activeProcess.locator(':scope > .activity-toggle').count(), 0, '运行时去掉重复的顶部状态');
+      assert.equal(await activeProcess.locator(':scope > .activity-group.activity-running > .activity-toggle').count(), 0, '运行时去掉重复的顶部状态');
       assert.equal(await activeProcess.locator('.tool-card').count(), 2, '单条已完成命令直接显示摘要，当前运行项独立显示');
       assert.equal(await activeProcess.locator('.tool-card[data-expanded="true"]').count(), 0, '命令输出默认收起');
       assert.equal(await activeProcess.locator('.activity-running > .activity-toggle').count(), 0, '正在运行的工具直接展示，避免重复执行摘要');
@@ -1125,10 +1130,10 @@ try {
       await compact.getByText('20 个文件已更改', { exact: true }).waitFor();
       await compact.click();
       const fileList = page.getByRole('dialog', { name: '本轮文件改动列表' });
-      assert.equal(await fileList.getByRole('listitem').count(), 20);
+      assert.equal(await fileList.locator('.file-summary-entry').count(), 20);
       assert.equal(await fileList.evaluate(element => element.scrollHeight > element.clientHeight), true, '隐藏滚动条后仍可滚动');
-      await fileList.getByRole('listitem').last().scrollIntoViewIfNeeded();
-      assert.ok((await fileList.getByRole('listitem').last().boundingBox()).y < viewport.height, '最后一项可见');
+      await fileList.locator('.file-summary-entry').last().scrollIntoViewIfNeeded();
+      assert.ok((await fileList.locator('.file-summary-entry').last().boundingBox()).y < viewport.height, '最后一项可见');
       await compact.click();
       edits.changes = originalChanges; publishActive();
       await page.locator('.composer-support .file-summary-compact').click();
@@ -1136,8 +1141,8 @@ try {
       activeTurn.items.at(-1).status = 'completed';
       publishActive();
       await page.getByRole('dialog', { name: '本轮文件改动列表' }).waitFor({ state: 'detached' });
-      await activeProcess.locator('.agent-progress').waitFor({ state: 'detached' });
-      assert.equal(await activeProcess.locator(':scope > .activity-toggle').getAttribute('aria-expanded'), 'false', '实时完成后自动收起过程');
+      await activeProcess.locator('.agent-progress').waitFor();
+      assert.equal(await activeProcess.locator(':scope > .activity-group .tool-card[data-expanded="true"]').count(), 0, '完成后保留进度正文且工具输出默认收起');
       assert.equal(await page.locator('.execution-sheen').count(), 0, '完成后不保留扫光');
       activeTurn.status = 'failed';
       activeTurn.items.at(-1).status = 'failed';
@@ -1148,14 +1153,11 @@ try {
       assert.equal(await failure.innerText(), activeTurn.error.message);
       assert.equal(await failure.locator('svg').count(), 1);
       assert.equal(await failure.evaluate(element => getComputedStyle(element).borderTopWidth), '1px');
-      await activeProcess.locator(':scope > .activity-toggle').click();
-      assert.match(await activeProcess.locator(':scope > .activity-toggle').innerText(), /1 项未成功/);
-      assert.doesNotMatch(await activeProcess.locator(':scope > .activity-toggle').innerText(), /查看执行过程/);
       const failedTitle = activeProcess.locator('.tool-title.failed');
       await failedTitle.waitFor();
       await page.mouse.move(0, 0);
-      assert.equal(await failedTitle.evaluate(element => getComputedStyle(element).color), await activeProcess.locator(':scope > .activity-toggle .activity-title').evaluate(element => getComputedStyle(element).color), '失败命令使用中性文字色');
-      assert.equal(await activeProcess.locator(':scope > .activity-toggle > svg').first().evaluate(element => getComputedStyle(element).color), await activeProcess.locator(':scope > .activity-toggle .activity-title').evaluate(element => getComputedStyle(element).color), '失败图标不标红');
+      assert.match(await failedTitle.innerText(), /未成功.*npm test/);
+      assert.equal(await failedTitle.evaluate(element => getComputedStyle(element).color), await activeProcess.locator('.tool-title').first().evaluate(element => getComputedStyle(element).color), '失败命令使用中性文字色');
       assert.equal(await page.locator('.turn-time').count(), 0, '桌面不在连续轮次间插入居中时间分割');
       await page.screenshot({ path: path.join(output, 'desktop-result-' + viewport.width + '.png') });
       activeTurn.status = 'completed'; delete activeTurn.error; publishActive();
@@ -1289,10 +1291,10 @@ try {
       const completedSummary = active.getByRole('button', { name: /运行了 3 个命令/ });
       await completedSummary.waitFor();
       assert.equal(await completedSummary.getAttribute('aria-expanded'), 'false');
-      const processHeight = await active.locator('.conversation-process').evaluate(element => element.getBoundingClientRect().height);
+      const processHeight = await active.evaluate(element => element.getBoundingClientRect().height);
       assert.ok(processHeight < 220, '进度、完成摘要与当前命令应紧凑呈现，实际高度 ' + processHeight);
       assert.match(await current.innerText(), /npm run build/);
-      assert.equal(await active.locator(':scope > .activity-group > .activity-toggle').count(), 0);
+      assert.equal(await active.locator('.activity-running > .activity-toggle').count(), 0);
       assert.equal(await current.evaluate(element => getComputedStyle(element).animationName), 'execution-sheen');
       const compact = page.locator('.composer-support .file-summary-compact');
       assert.equal(await compact.count(), 0, '手机端不显示文件改动胶囊');
@@ -1305,7 +1307,7 @@ try {
       await current.waitFor();
       turn.items.at(-1).status = 'completed'; publish();
       await active.getByText('处理中', { exact: true }).waitFor();
-      assert.equal(await active.locator(':scope > .activity-group > .activity-toggle').count(), 0);
+      assert.equal(await active.locator('.activity-running > .activity-toggle').count(), 0);
       await page.emulateMedia({ reducedMotion: 'reduce' });
       assert.equal(await active.locator('.working-indicator > span').evaluate(element => getComputedStyle(element).animationName), 'none');
       turn.status = 'completed'; turn.durationMs = 2400; publish();

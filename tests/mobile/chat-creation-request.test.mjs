@@ -97,12 +97,12 @@ test('unrelated tools and incomplete or quoted delegation examples remain tool o
 
 test('the actual ItemView renderer displays the request once without a collapsed tool record', async () => {
   const { html, previews, requests } = await render(Object.freeze({ ...seed }));
-  assert.match(html, /aria-label="创建聊天请求"/);
+  assert.match(html, /创建聊天请求/);
   assert.match(html, /creation-request-label/);
   assert.ok(html.includes(prompt));
   assert.ok(!html.includes('工具返回'));
   assert.ok(!html.includes('<details'));
-  assert.deepEqual(previews, [{ id: 'creation-' + seed.id, text: prompt }]);
+  assert.deepEqual(previews, [{ id: 'user-' + seed.id, text: prompt }]);
   assert.deepEqual(requests, []);
 });
 
@@ -118,9 +118,9 @@ test('official follow-up input uses the message renderer without duplicate tool 
   const item = { ...seed, name: 'send_message_to_thread' };
   assert.equal(presentation.chatCreationRequestText(item), prompt);
   const { html, previews, requests } = await render(item);
-  assert.match(html, /aria-label="用户追加消息"/);
+  assert.match(html, /用户追加消息/);
   assert.ok(!html.includes('创建聊天请求'));
-  assert.deepEqual(previews, [{ id: 'creation-' + seed.id, text: prompt }]);
+  assert.deepEqual(previews, [{ id: 'user-' + seed.id, text: prompt }]);
   assert.deepEqual(requests, []);
 });
 
@@ -131,8 +131,8 @@ test('official delegated answers share readable question formatting with user me
     const item = { ...seed, name: 'send_message_to_thread', output: '<codex_delegation><source_thread_id>origin</source_thread_id><input>'
       + body.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;') + '</input></codex_delegation>' };
     const { html, previews, requests } = await render(item);
-    const expected = answers.map(answer => answers.length > 1 ? answer.question + '\n' + answer.answer : answer.answer).join('\n\n');
-    assert.deepEqual(previews, [{ id: 'creation-' + seed.id, text: expected }]);
+    assert.deepEqual(previews, answers.map((answer, index) => ({ id: 'answer-' + seed.id + '-' + index, text: answer.answer })));
+    for (const answer of answers) assert.ok(html.includes('<blockquote>' + answer.question + '</blockquote>'));
     assert.ok(!html.includes('send_user_message_question_reply'));
     assert.equal(presentation.conversationBlocks([item]).length, 1);
     assert.equal(item.type, 'functionCallOutput');

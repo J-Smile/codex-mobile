@@ -11,8 +11,9 @@ test('PDF 和 Office 的本机或网络链接不可操作，其他本机文件�
   for (const path of ['/D:/项目/说明.PDF', 'relative%20note.%64ocx', 'https://example.test/表.XLSX?v=1', 'slides.pptx#page=1', 'sandbox:/mnt/data/report.pdf']) {
     assert.equal(previewFile(path)?.kind, 'disabled', path);
   }
-  assert.deepEqual(previewFile('/D:/项目/页面%20A.html'), { name: '页面 A.html', kind: 'html' });
-  assert.equal(previewFile('./app.ts#L2')?.kind, 'text');
+  assert.deepEqual(previewFile('/D:/项目/页面%20A.html'), { name: '页面 A.html', kind: 'html', line: undefined, column: undefined });
+  assert.deepEqual(previewFile('./app.ts#L2C4'), { name: 'app.ts', kind: 'text', line: 2, column: 4 });
+  assert.deepEqual(previewFile('C:/project/app.ts:12:3'), { name: 'app.ts', kind: 'text', line: 12, column: 3 });
   assert.equal(previewFile('https://example.test/page.html'), undefined);
 });
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;

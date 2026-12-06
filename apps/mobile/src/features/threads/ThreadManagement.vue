@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue';
-import { Close, Delete, FolderOpened, Loading, Top } from '@element-plus/icons-vue';
+import { ChatDotRound, Close, Delete, FolderOpened, Loading, Top } from '@element-plus/icons-vue';
 import { request, threadUrl } from '../../api';
 import type { DesktopThread } from '../../types';
 import NativeSheet from '../../components/NativeSheet.vue';
 
 const props = defineProps<{ open: boolean; thread: DesktopThread | null; capabilities: Record<string, boolean>; connected: boolean }>();
-const emit = defineEmits<{ close: []; 'after-close': []; changed: [value: { threadId: string; title?: string; pinned?: boolean; archived?: boolean; deleted?: boolean }] }>();
+const emit = defineEmits<{ close: []; 'after-close': []; changed: [value: { threadId: string; title?: string; pinned?: boolean; read?: boolean; archived?: boolean; deleted?: boolean }] }>();
 const titleId = useId();
 const title = ref('');
 const busy = ref('');
@@ -23,18 +23,18 @@ watch([() => props.open, () => props.thread?.id], () => {
 });
 onBeforeUnmount(() => { generation++; });
 
-async function apply(action: 'rename' | 'pin' | 'archive' | 'delete') {
+async function apply(action: 'rename' | 'pin' | 'read' | 'archive' | 'delete') {
   const thread = props.thread;
-  const capability = { rename: 'threadRename', pin: 'threadPin', archive: 'threadArchive', delete: 'threadDelete' }[action];
+  const capability = { rename: 'threadRename', pin: 'threadPin', read: 'threadReadState', archive: 'threadArchive', delete: 'threadDelete' }[action];
   if (!props.open || !thread || busy.value || !props.connected || !props.capabilities[capability]
     || (action === 'rename' && !canRename.value) || (action === 'delete' && !confirmingDelete.value)) return;
   const input = action === 'rename' ? { title: title.value.trim() } : action === 'pin' ? { pinned: !thread.pinnedIndex }
-    : action === 'archive' ? { archived: !thread.archived } : { confirm: 'delete-thread' };
+    : action === 'read' ? { read: false } : action === 'archive' ? { archived: !thread.archived } : { confirm: 'delete-thread' };
   busy.value = action;
   const current = generation;
   error.value = '';
   try {
-    const result = await request<{ threadId: string; title?: string; pinned?: boolean; archived?: boolean; deleted?: boolean }>(threadUrl(thread.id, 'manage') + '?action=' + action, { method: 'POST', body: JSON.stringify(input), timeoutMs: 65_000 });
+    const result = await request<{ threadId: string; title?: string; pinned?: boolean; read?: boolean; archived?: boolean; deleted?: boolean }>(threadUrl(thread.id, 'manage') + '?action=' + action, { method: 'POST', body: JSON.stringify(input), timeoutMs: 65_000 });
     if (current === generation) emit('close');
     emit('changed', result);
   } catch (failure) {
@@ -54,6 +54,7 @@ async function apply(action: 'rename' | 'pin' | 'archive' | 'delete') {
           <button type="submit" class="text-button" :disabled="!canRename"><Loading v-if="busy === 'rename'" class="is-spin" />保存名称</button>
         </form>
         <div class="thread-actions">
+          <button v-if="capabilities.threadReadState" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('read')"><span><ChatDotRound />标为未读并返回列表</span><Loading v-if="busy === 'read'" class="is-spin" /></button>
           <button v-if="capabilities.threadPin" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('pin')"><span><Top />{{ thread.pinnedIndex ? '取消置顶' : '置顶聊天' }}</span><Loading v-if="busy === 'pin'" class="is-spin" /></button>
           <button v-if="capabilities.threadArchive" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('archive')"><span><FolderOpened />{{ thread.archived ? '恢复聊天' : '归档聊天' }}</span><Loading v-if="busy === 'archive'" class="is-spin" /></button>
           <button v-if="capabilities.threadDelete && !confirmingDelete" type="button" class="settings-row settings-action destructive" :disabled="!connected || !!busy" @click="confirmingDelete = true"><span><Delete />删除聊天</span></button>

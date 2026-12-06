@@ -3,20 +3,22 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { computed, ref } from 'vue';
 import ts from 'typescript';
-import { questionReplyText, userMessageContent } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { questionReplyParts, questionReplyText, userMessageContent } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/conversation/ItemView.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('ItemView.ts', source, ts.ScriptTarget.Latest, true);
-const declaration = ast.statements.find(node => ts.isVariableStatement(node)
-  && node.declarationList.declarations.some(entry => entry.name.getText(ast) === 'userText'));
-const script = ts.transpileModule(declaration.getText(ast), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
-const display = content => new Function('computed', 'item', 'questionReplyText', 'userMessageContent', script + '\nreturn userText.value;')(computed, ref({ content }), questionReplyText, userMessageContent);
+const declaration = ast.statements.filter(node => ts.isVariableStatement(node)
+  && node.declarationList.declarations.some(entry => ['userText', 'userReply', 'userCopy'].includes(entry.name.getText(ast))));
+const script = ts.transpileModule(declaration.map(node => node.getText(ast)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
+const view = content => new Function('computed', 'item', 'creationRequest', 'questionReplyParts', 'questionReplyText', 'userMessageContent', script + '\nreturn { reply: userReply.value, copy: userCopy.value };')(computed, ref({ content }), ref(), questionReplyParts, questionReplyText, userMessageContent);
+const display = content => view(content).copy;
 const text = value => ({ type: 'text', text: value });
 const reply = entries => '<send_user_message_question_reply>\n' + JSON.stringify(entries) + '\n</send_user_message_question_reply>\n';
 
-test('单题回复只显示实际回答，保留换行、符号及原有正文', () => {
+test('单题回复引用原题并保留实际回答，保留换行、符号及原有正文', () => {
   const answer = '已经重跑。\n仍显示 "连接失败"，请检查 `<root>`。';
-  assert.equal(display([text(reply([{ questionItemId: '["request_user_input_async","call_fixture",0]', question: '是否已重跑？', answer }]))]), answer);
+  assert.equal(display([text(reply([{ questionItemId: '["request_user_input_async","call_fixture",0]', question: '是否已重跑？', answer }]))]), '是否已重跑？\n' + answer);
+  assert.deepEqual(view([text(reply([{ question: '是否已重跑？', answer }]))]).reply, { answers: [{ question: '是否已重跑？', answer }], text: '' });
   assert.equal(display([text('补充说明'), text(reply([{ answer }]))]), '补充说明\n' + answer);
 });
 
@@ -31,7 +33,7 @@ test('转义回执和损坏内部ID显示答案，保留尾部补充正文', () 
   const value = '\\<send_user_message_question_reply>\\\n'
     + '[{"questionItemId":"["request_user_input_async","call_fixture",0]","question":"空","answer":"空"}]\\\n'
     + '\\</send_user_message_question_reply> 这个也要优化一下';
-  assert.equal(display([text(value)]), '空\n\n这个也要优化一下');
+  assert.equal(display([text(value)]), '空\n空\n\n这个也要优化一下');
   assert.equal(display([text(reply([{ answer: '手机' }]) + '继续检查\n保留这行')]), '手机\n\n继续检查\n保留这行');
 });
 

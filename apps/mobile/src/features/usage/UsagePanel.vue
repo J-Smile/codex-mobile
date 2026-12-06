@@ -358,7 +358,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
 </template>
 
 <style scoped>
-.usage-pane { --usage-inset: clamp(16px, 4vw, 32px); --usage-input: #2b6359; --usage-output: #a6c8bf; min-width: 0; min-height: 0; background: var(--page); color: var(--text); }
+.usage-pane { container-type: inline-size; --usage-inset: clamp(16px, 4vw, 32px); --usage-input: #2b6359; --usage-output: #a6c8bf; min-width: 0; min-height: 0; background: var(--page); color: var(--text); }
 :global(:root[data-theme='dark'] .usage-pane) { --usage-input: #b0d3c8; --usage-output: #52766b; }
 .usage-pane :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .usage-page { display: flex; flex-direction: column; width: 100%; height: 100%; margin: 0 auto; }
@@ -459,7 +459,7 @@ h2 { font-size: 16px; font-weight: 600; margin: 0; }
 .usage-coverage { margin-top: 20px; }
 .usage-exact { margin-top: 24px; }
 .usage-coverage summary .usage-caption { margin: 0; }
-@media (max-width: 620px) {
+@container (max-width: 620px) {
   .usage-header { gap: 4px; padding-top: calc(16px + var(--safe-top-visible, 0px)); }
   .usage-header h1 { font-size: 21px; letter-spacing: -.4px; }
   .usage-header select { max-width: 113px; }
@@ -480,7 +480,7 @@ h2 { font-size: 16px; font-weight: 600; margin: 0; }
   .usage-empty { font-size: 16px; }
   .usage-coverage summary { flex-wrap: wrap; gap: 4px 8px; }
 }
-@media (max-width: 360px) { .usage-header h1 { font-size: 19px; } .usage-header select { max-width: 100px; padding-inline: 5px; } .usage-header { padding-inline: 12px; } .usage-list-tools { gap: 8px; } }
+@container (max-width: 360px) { .usage-header h1 { font-size: 19px; } .usage-header select { max-width: 100px; padding-inline: 5px; } .usage-header { padding-inline: 12px; } .usage-list-tools { gap: 8px; } }
 @media (max-height: 450px) { .usage-header { padding-top: calc(8px + var(--safe-top-visible, 0px)); padding-bottom: 6px; } .usage-context { margin-bottom: 8px; } }
 @media (prefers-reduced-motion: reduce) { .usage-disclosure summary > svg { transition: none; } }
 </style>

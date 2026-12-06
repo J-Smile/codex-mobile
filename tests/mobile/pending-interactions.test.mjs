@@ -66,7 +66,7 @@ test('in-flight submission cannot be duplicated and a failure preserves the answ
   assert.deepEqual(state.pending, []);
 });
 
-test('thread change resets drafts and an old reply cannot hide the new thread request with the same ID', () => {
+test('切换聊天隔离同 ID 请求，返回保留未提交答案，旧回执不影响新聊天', () => {
   const state = new InteractionReplyState(), entry = question();
   state.sync('thread-a', [entry]);
   state.drafts[entry.id].text.details = '旧聊天答案';
@@ -77,6 +77,51 @@ test('thread change resets drafts and an old reply cannot hide the new thread re
   assert.equal(state.pending.length, 1);
   assert.equal(state.drafts[entry.id].busy, false);
   assert.equal(state.drafts[entry.id].error, '');
+  state.drafts[entry.id].text.details = '另一聊天答案';
+  state.sync('thread-a', [entry]);
+  assert.deepEqual(state.pending, []);
+  state.sync('thread-b', [], false);
+  assert.deepEqual(state.visible, []);
+  state.sync('thread-b', [question()]);
+  assert.equal(state.drafts[entry.id].text.details, '另一聊天答案');
+});
+
+test('返回聊天等待快照时不清草稿，真实请求清理与新轮次不继承旧答案', () => {
+  const state = new InteractionReplyState(), entry = question({ source: 'async-message' });
+  state.sync('thread-a', [entry]);
+  const draft = state.drafts[entry.id];
+  draft.text.details = '返回后继续写';
+  draft.step = 1;
+  state.sync('thread-b', [question()]);
+  state.sync('thread-a', [], false);
+  state.sync('thread-a', [entry]);
+  assert.equal(state.drafts[entry.id], draft);
+  assert.equal(draft.step, 1);
+  assert.equal(draft.text.details, '返回后继续写');
+  state.sync('thread-a', []);
+  state.sync('thread-a', [entry]);
+  assert.deepEqual(state.drafts[entry.id].text, {});
+  state.drafts[entry.id].text.details = '旧轮次';
+  state.sync('thread-a', [question({ turnId: 'new-turn' })]);
+  assert.deepEqual(state.drafts[entry.id].text, {});
+});
+
+test('可主动切换多个请求并保留各自答案，提交时仍让位且不能重复发送', () => {
+  const state = new InteractionReplyState(), first = question(), second = question({ id: 'second' });
+  state.sync('chat', [first, second]);
+  state.drafts[first.id].text.details = '第一项';
+  state.select(second.id);
+  assert.equal(state.active.id, second.id);
+  state.drafts[second.id].text.details = '第二项';
+  state.select(first.id);
+  assert.equal(state.drafts[first.id].text.details, '第一项');
+  const submission = state.begin(first);
+  assert.equal(state.active.id, second.id);
+  state.select(first.id);
+  assert.equal(state.begin(first), undefined);
+  state.finish(submission);
+  assert.equal(state.active.id, second.id);
+  assert.equal(state.drafts[second.id].text.details, '第二项');
 });
 
 test('a removed request closes immediately and cannot be submitted from its departing panel', () => {
@@ -134,6 +179,29 @@ function fixture(t, entries, responder = async () => ({ resolved: true })) {
   t.after(() => scope.stop());
   return { props, app, calls, events };
 }
+
+test('组件切换聊天等待真实快照时保留草稿，返回后恢复并清理已结束请求', async t => {
+  const f = fixture(t, [question({ source: 'async-message' })]);
+  f.app.draft.value.step = 1;
+  f.app.draft.value.text.details = '切换前写了一半';
+  f.props.threadId = 'other-chat'; f.props.ready = false; f.props.interactions = [];
+  await settled();
+  f.props.interactions = [question()]; f.props.ready = true;
+  await settled();
+  assert.deepEqual(f.app.draft.value.text, {});
+  f.app.draft.value.text.details = '另一个聊天';
+  f.props.threadId = 'isolated-chat'; f.props.ready = false; f.props.interactions = [];
+  await settled();
+  assert.equal(f.app.active.value, undefined);
+  f.props.interactions = [question({ source: 'async-message' })]; f.props.ready = true;
+  await settled();
+  assert.equal(f.app.draft.value.step, 1);
+  assert.equal(f.app.draft.value.text.details, '切换前写了一半');
+  f.props.interactions = [];
+  await settled();
+  assert.equal(f.app.active.value, undefined);
+  assert.equal(f.app.replies.drafts['request-1'], undefined);
+});
 
 test('异步跳过只清当前题并进入下一题，最后提交实际答案和明确跳过的题目', async t => {
   const f = fixture(t, [question({ source: 'async-message' })]);

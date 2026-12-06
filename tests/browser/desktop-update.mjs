@@ -33,7 +33,7 @@ await context.addInitScript(() => {
     update: { phase: 'idle', message: '准备检查' },
     updateSettings: { version: '0.3.28', mode: 'automatic' }, release: null,
   };
-  const fixture = window.updateFixture = { status, calls: [], requests: [], resolve: null, reject: null, failure: '', startup: false, clipboard: '' };
+  const fixture = window.updateFixture = { status, calls: [], requests: [], resolve: null, reject: null, failure: new URL(location.href).searchParams.has('status-failure') ? 'status' : '', startup: false, clipboard: '' };
   Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { fixture.clipboard = text; } } });
   window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
     fixture.calls.push(command);
@@ -44,7 +44,7 @@ await context.addInitScript(() => {
     if (fixture.failure === command) { fixture.failure = ''; throw new Error('合成保存失败，请重试。'); }
     if (command === 'status') return structuredClone(status);
     if (command === 'open_workspace' && fixture.holdWorkspace) return new Promise(resolve => { fixture.finishWorkspace = resolve; });
-    if (command === 'open_workspace' || command === 'hide_workspace' || command === 'set_workspace_theme') return null;
+    if (command === 'open_workspace' || command === 'set_workspace_panel' || command === 'set_workspace_theme') return null;
     if (command === 'get_autostart') return fixture.startup;
     if (command === 'set_autostart') return fixture.startup = args.enabled;
     if (command === 'configure_relay') {
@@ -78,13 +78,13 @@ try {
   await page.clock.install();
   await page.goto(origin);
   await page.waitForFunction(() => window.updateFixture.requests.some(item => item.command === 'open_workspace'));
-  await page.getByRole('button', { name: '最大化', exact: true }).click();
-  await page.getByRole('button', { name: '还原窗口', exact: true }).waitFor();
-  await page.getByRole('button', { name: '还原窗口', exact: true }).click();
-  await page.getByRole('button', { name: '最大化', exact: true }).waitFor();
-  await page.getByRole('button', { name: '最小化', exact: true }).click();
-  await page.getByRole('button', { name: '关闭窗口', exact: true }).click();
-  results.push({ id: 'HOST-019', scenario: 'unified-titlebar-window-actions', status: 'passed' });
+  assert.equal(await page.locator('.desktop-toolbar').count(), 0);
+  assert.equal(await page.locator('#management').isVisible(), false);
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
+  await page.locator('#settings-computers').waitFor();
+  assert.deepEqual(await page.locator('[data-setting]').allTextContents(), ['电脑', '手机连接', '本机用量', '远程访问', '通用', '外观', '软件更新']);
+  assert.equal(await page.locator('#settings-computers #workspace-local').getAttribute('aria-pressed'), 'true');
+  results.push({ id: 'HOST-019', scenario: 'gear-opens-settings-with-all-client-destinations', status: 'passed' });
   assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.find(item => item.command === 'open_workspace')?.args), { target: 'local', theme: 'system' });
   assert.equal(await page.locator('.sidebar').count(), 0);
   assert.match(await page.locator('#workspace-local').innerText(), /直接连接/);
@@ -157,15 +157,19 @@ try {
   await page.locator('#save-relay').click();
   assert.equal(await page.locator('#relay-url').inputValue(), 'https://mobile.example.com');
   await page.locator('#open-chat').click();
+  assert.equal(await page.locator('#management').isVisible(), false);
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
   await page.locator('#workspace-remote').click();
   assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'open_workspace').map(item => item.args)), [
     { target: 'local', theme: 'system' }, { target: 'local', theme: 'system' }, { target: 'remote', theme: 'system' },
   ]);
-  assert.ok(await page.evaluate(() => window.updateFixture.calls.includes('hide_workspace')));
+  assert.ok(await page.evaluate(() => window.updateFixture.calls.includes('set_workspace_panel')));
   results.push({ id: 'HOST-015', scenario: 'single-window-local-first-and-remote-switch', status: 'passed' });
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-remote', action: 'settings' } })));
+  await page.locator('#settings-computers').waitFor();
   await page.evaluate(() => { window.updateFixture.failure = 'open_workspace'; });
   await page.locator('#workspace-local').click();
-  assert.equal(await page.locator('.desktop-toolbar #workspace-feedback').isVisible(), true);
+  assert.equal(await page.locator('#management #workspace-feedback').isVisible(), true);
   assert.match(await page.locator('#workspace-feedback').innerText(), /合成保存失败/);
   assert.equal(await page.locator('#workspace-remote').getAttribute('aria-pressed'), 'true');
   await page.evaluate(() => { window.updateFixture.holdWorkspace = true; });
@@ -176,10 +180,8 @@ try {
   await page.waitForFunction(() => !document.querySelector('#open-settings').disabled);
   assert.equal(await page.locator('#workspace-local').getAttribute('aria-pressed'), 'true');
   assert.equal(await page.locator('#workspace-feedback').innerText(), '');
-  await page.evaluate(() => { window.updateFixture.failure = 'hide_workspace'; });
-  await page.locator('#open-settings').click();
-  assert.equal(await page.locator('.desktop-toolbar #workspace-feedback').isVisible(), true);
-  assert.equal(await page.locator('#settings-page').isVisible(), false);
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
+  await page.locator('#settings-computers').waitFor();
   results.push({ id: 'HOST-018', scenario: 'switch-failure-visible-and-retry-preserves-target', status: 'passed' });
   await page.locator('#open-settings').click();
   assert.equal(await page.locator('#relay-name').inputValue(), '测试电脑');
@@ -217,7 +219,8 @@ try {
   const reopened = await context.newPage();
   await reopened.clock.install();
   await reopened.goto(origin);
-  await reopened.locator('#open-home').click();
+  await reopened.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'home' } })));
+  await reopened.locator('#connection-page').waitFor();
   await reopened.evaluate(() => { window.updateFixture.status.sync = { state: 'error', message: '再次读取相同状态', restartRequired: true }; });
   await reopened.clock.runFor(2500);
   assert.equal(await reopened.locator('#restart-reminder').isVisible(), false, '重新打开也不重复自动提醒');
@@ -254,10 +257,10 @@ try {
 
   for (const viewport of [{ width: 1440, height: 900 }, { width: 1000, height: 840 }, { width: 720, height: 580 }, { width: 390, height: 844 }, { width: 320, height: 720 }, { width: 844, height: 390 }]) {
     await page.setViewportSize(viewport);
-    for (const section of ['remote', 'general', 'appearance', 'updates']) {
+    for (const section of ['computers', 'home', 'remote', 'general', 'appearance', 'updates']) {
       await page.locator('[data-setting="' + section + '"]').click();
       assert.equal(await page.locator('.settings-panel:visible').count(), 1);
-      assert.equal(await page.locator('#settings-' + section).isVisible(), true);
+      assert.equal(await page.locator(section === 'home' ? '#connection-page' : '#settings-' + section).isVisible(), true);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     }
     await page.locator('[data-setting="appearance"]').click();
@@ -277,7 +280,7 @@ try {
   results.push({ id: 'UI-007', scenario: 'desktop-settings-six-viewports-categories-and-no-clipped-actions', status: 'passed' });
   await page.setViewportSize({ width: 1000, height: 840 });
   await page.locator('#open-home').click();
-  assert.equal(await page.locator('#connect-title').evaluate(el => document.activeElement === el), true);
+  assert.equal(await page.locator('#open-home').getAttribute('aria-current'), 'page');
   await page.evaluate(() => { window.updateFixture.status.service = { running: false, error: '合成服务启动失败' }; });
   await page.clock.runFor(2500);
   assert.equal(await page.locator('#service-issue').isVisible(), true);
@@ -403,6 +406,20 @@ try {
   await page.waitForFunction(() => document.querySelector('#check-update').disabled === true);
   assert.equal(await check.isDisabled(), true);
   results.push({ id: 'UPDATE-003', scenario: 'paused-check-remains-available-source-check-disabled', status: 'passed' });
+
+  const failedStartup = await context.newPage();
+  failedStartup.on('pageerror', error => errors.push(error.message));
+  await failedStartup.clock.install();
+  await failedStartup.goto(origin + '/?status-failure');
+  await failedStartup.locator('#connection-page').waitFor();
+  assert.match(await failedStartup.locator('#notice').innerText(), /合成保存失败/);
+  assert.equal(await failedStartup.locator('#open-chat').isEnabled(), true);
+  await failedStartup.clock.runFor(2500);
+  await failedStartup.locator('#open-chat').click();
+  await failedStartup.locator('#management').waitFor({ state: 'hidden' });
+  assert.equal(await failedStartup.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'open_workspace').at(-1).args.target), 'local');
+  await failedStartup.close();
+  results.push({ id: 'HOST-020', scenario: 'initial-status-failure-shows-settings-and-allows-recovery', status: 'passed' });
 
   assert.deepEqual(errors, [], '桌面更新页面不能产生未处理异常');
 } catch (error) {

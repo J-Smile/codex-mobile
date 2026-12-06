@@ -1,5 +1,5 @@
 import QRCode from 'qrcode';
-import { createApp, h, nextTick, ref } from 'vue';
+import { createApp, h, ref } from 'vue';
 import UsagePanel from '../../mobile/src/features/usage/UsagePanel.vue';
 import type { RequestOptions } from '../../mobile/src/api';
 import { request, type Status, type RelayPairing } from './api';
@@ -9,30 +9,39 @@ const savedTheme = localStorage.getItem('codex-mobile-desktop-theme');
 const systemTheme = matchMedia('(prefers-color-scheme: dark)');
 document.documentElement.dataset.theme = savedTheme || (systemTheme.matches ? 'dark' : 'light');
 document.querySelector('#app')!.innerHTML = `
-  <header class="desktop-toolbar" aria-label="客户端工具栏" data-tauri-drag-region="true">
-    <div class="workspace-switch" role="group" aria-label="选择电脑">
-      <button id="workspace-local" class="nav-button active" type="button" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><span>本机</span><small>直接连接</small></button>
-      <button id="workspace-remote" class="nav-button" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M7 18a5 5 0 0 1-1-10 6 6 0 0 1 11-2 6 6 0 0 1 1 12H7Z"/></svg><span>其他电脑</span></button>
-    </div>
-    <p id="workspace-feedback" class="workspace-feedback" role="status" aria-live="polite"></p>
-    <nav aria-label="客户端功能">
-      <button id="open-chat" class="nav-button" type="button" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>返回聊天</button>
-      <button id="open-home" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m10 14 4-4m-6 6-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 10a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-1 1"/></svg>手机连接</button>
-      <button id="open-usage" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 20h16M6 16V9m6 7V4m6 12v-5"/></svg>本机用量</button>
-      <button id="open-settings" class="nav-button" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h10m6 0h2"/><circle cx="9" cy="7" r="3"/><circle cx="16" cy="17" r="3"/></svg>设置</button>
-    </nav>
-    <div id="window-controls" class="window-controls" role="group" aria-label="窗口操作" hidden>
-      <button id="window-minimize" type="button" aria-label="最小化" title="最小化"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
-      <button id="window-maximize" type="button" aria-label="最大化" title="最大化"><svg viewBox="0 0 16 16" aria-hidden="true"><rect class="maximize-symbol" x="3.5" y="3.5" width="9" height="9"/><path class="restore-symbol" d="M5.5 5.5v-3h8v8h-3m-8-5h8v8h-8Z"/></svg></button>
-      <button id="window-close" type="button" aria-label="关闭窗口" title="关闭窗口，连接服务继续运行"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 3.5 9 9m0-9-9 9"/></svg></button>
-    </div>
+  <section id="management" class="management" hidden>
+  <header class="management-toolbar" aria-label="客户端设置">
+    <button id="open-chat" class="nav-button" type="button" aria-label="返回聊天"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>返回聊天</button>
   </header>
+  <p id="workspace-feedback" class="workspace-feedback" role="status" aria-live="polite"></p>
   <main class="workspace">
     <section id="chat-page" class="content-page" aria-labelledby="workspace-title">
       <h1 id="workspace-title" tabindex="-1">正在打开本机聊天</h1>
       <p class="workspace-intro">直接连接这台电脑上的 Codex。</p>
     </section>
-    <div id="connection-page" class="content-page" hidden>
+    <section id="settings-page" class="settings-page" aria-labelledby="settings-title" hidden>
+      <aside class="settings-sidebar">
+        <h1 id="settings-title" tabindex="-1">设置</h1>
+        <nav class="settings-navigation" aria-label="设置分类">
+          <button type="button" data-setting="computers" aria-current="page" aria-controls="settings-computers"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><span>电脑</span></button>
+          <button id="open-home" type="button" data-setting="home" aria-controls="connection-page"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M10 18h4"/></svg><span>手机连接</span></button>
+          <button id="open-usage" type="button" data-setting="usage" aria-controls="usage-page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16M6 16V9m6 7V4m6 12v-5"/></svg><span>本机用量</span></button>
+          <button id="open-settings" type="button" data-setting="remote" aria-controls="settings-remote"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 14 4-4m-6 6-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 10a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-1 1"/></svg><span>远程访问</span></button>
+          <button type="button" data-setting="general" aria-controls="settings-general"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h10m6 0h2"/><circle cx="9" cy="7" r="3"/><circle cx="16" cy="17" r="3"/></svg><span>通用</span></button>
+          <button type="button" data-setting="appearance" aria-controls="settings-appearance"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4v16"/></svg><span>外观</span></button>
+          <button type="button" data-setting="updates" aria-controls="settings-updates"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 10a7 7 0 1 0 0 5M19 4v6h-6"/></svg><span>软件更新</span></button>
+        </nav>
+        <p class="settings-scope">Codex Mobile<span>应用偏好保存在这台电脑</span></p>
+      </aside>
+      <div class="settings-content">
+        <section id="settings-computers" class="settings-panel" aria-labelledby="computers-title">
+          <header class="settings-heading"><h2 id="computers-title">电脑</h2><p>选择要使用的 Codex 电脑。</p></header>
+          <div class="settings-group workspace-options" role="group" aria-label="选择电脑">
+            <button id="workspace-local" class="workspace-option" type="button" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><span><strong>本机</strong><small>直接连接这台电脑</small></span><svg class="workspace-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg></button>
+            <button id="workspace-remote" class="workspace-option" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a5 5 0 0 1-1-10 6 6 0 0 1 11-2 6 6 0 0 1 1 12H7Z"/></svg><span><strong>其他电脑</strong><small>查看和连接已添加的电脑</small></span><svg class="workspace-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg></button>
+          </div>
+        </section>
+    <div id="connection-page" class="settings-panel" hidden>
       <p class="connection-summary" role="status"><span id="connection-dot" class="status-dot" aria-hidden="true"></span><span id="connection-summary">正在读取…</span></p>
       <section id="relay-access" class="relay-access" aria-labelledby="connect-title" data-feedback>
         <div class="connect-copy">
@@ -59,20 +68,9 @@ document.querySelector('#app')!.innerHTML = `
       </section>
       <p id="background-hint" class="footer-note" hidden>关闭窗口后，连接服务继续运行。</p>
     </div>
-    <div id="usage-page" class="desktop-usage" hidden></div>
-    <section id="settings-page" class="settings-page" aria-labelledby="settings-title" hidden>
-      <aside class="settings-sidebar">
-        <h1 id="settings-title" tabindex="-1">设置</h1>
-        <nav class="settings-navigation" aria-label="设置分类">
-          <button type="button" data-setting="remote" aria-current="page" aria-controls="settings-remote"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 14 4-4m-6 6-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 10a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-1 1"/></svg><span>远程访问</span></button>
-          <button type="button" data-setting="general" aria-controls="settings-general"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h10m6 0h2"/><circle cx="9" cy="7" r="3"/><circle cx="16" cy="17" r="3"/></svg><span>通用</span></button>
-          <button type="button" data-setting="appearance" aria-controls="settings-appearance"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4v16"/></svg><span>外观</span></button>
-          <button type="button" data-setting="updates" aria-controls="settings-updates"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 10a7 7 0 1 0 0 5M19 4v6h-6"/></svg><span>软件更新</span></button>
-        </nav>
-        <p class="settings-scope">Codex Mobile<span>应用偏好保存在这台电脑</span></p>
-      </aside>
-      <div class="settings-content">
-        <section id="settings-remote" class="settings-panel" aria-labelledby="connection-settings-title">
+    <div id="usage-page" class="settings-panel desktop-usage" hidden></div>
+
+        <section id="settings-remote" class="settings-panel" aria-labelledby="connection-settings-title" hidden>
           <header class="settings-heading"><h2 id="connection-settings-title">远程访问</h2><p>让手机和其他电脑访问这台电脑上的 Codex。</p></header>
           <form id="relay-form" class="relay-form" data-feedback>
             <div class="settings-group">
@@ -110,6 +108,7 @@ document.querySelector('#app')!.innerHTML = `
       </div>
     </section>
   </main>
+  </section>
   <dialog id="restart-reminder" aria-labelledby="reminder-title" aria-describedby="reminder-copy"><span class="monitor-symbol" aria-hidden="true"></span><h2 id="reminder-title">重开一次 Codex</h2><p id="reminder-copy">请在当前任务结束后，正常重开一次 Codex。以后 Codex 和 Mobile 可按任意顺序打开。</p><form method="dialog"><button class="primary-button" autofocus>知道了</button></form></dialog>`;
 
 const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -296,16 +295,9 @@ async function refresh(initial = false) {
 let openingWorkspace = false;
 let activeWorkspace: 'local' | 'remote' = 'local';
 function renderWorkspace() {
-  const relayUrl = state?.relay.url;
-  document.querySelectorAll<HTMLButtonElement>('.desktop-toolbar .nav-button').forEach(button => { button.disabled = openingWorkspace; });
+  document.querySelectorAll<HTMLButtonElement>('.management-toolbar .nav-button, [data-setting], .workspace-option').forEach(button => { button.disabled = openingWorkspace; });
+  for (const target of ['local', 'remote']) button('workspace-' + target).setAttribute('aria-pressed', String(target === activeWorkspace));
   element('workspace-feedback').title = element('workspace-feedback').textContent || '';
-  document.querySelector('.workspace-switch')!.setAttribute('aria-busy', String(openingWorkspace));
-  button('workspace-local').title = '直接连接本机，不经过云端中转';
-  button('workspace-remote').title = relayUrl ? '连接 ' + new URL(relayUrl).host : '手机绑定本机后同步其他电脑';
-  for (const target of ['local', 'remote'] as const) {
-    button('workspace-' + target).classList.toggle('active', activeWorkspace === target);
-    button('workspace-' + target).setAttribute('aria-pressed', String(activeWorkspace === target));
-  }
 }
 
 async function openWorkspace(target: 'local' | 'remote') {
@@ -329,14 +321,10 @@ async function openWorkspace(target: 'local' | 'remote') {
   } catch (error) {
     feedback.classList.add('error-text');
     feedback.textContent = errorMessage(error);
-    if (target === 'remote') {
-      await request('hide_workspace');
-      renderPage('home');
-      element('relay-access').append(element('notice'));
-      element('notice').textContent = errorMessage(error);
-      element('notice').hidden = false;
-      element('notice').classList.add('error-text');
-    }
+    // 连接失败保留原工作区，错误留在当前管理容器，可直接重试。
+    await request('set_workspace_panel', { open: true });
+    renderPage('settings');
+    element('workspace-feedback').textContent = errorMessage(error);
   } finally {
     openingWorkspace = false;
     renderWorkspace();
@@ -374,29 +362,17 @@ async function readUsage<T>(url: string, options: RequestOptions = {}): Promise<
 }
 let usageMounted = false;
 function renderPage(page: 'chat' | 'home' | 'usage' | 'settings') {
+  element('management').hidden = page === 'chat';
+  document.documentElement.toggleAttribute('data-management', page !== 'chat');
   element('chat-page').hidden = page !== 'chat';
   if (page === 'chat') renderWorkspace();
-  element('connection-page').hidden = page !== 'home';
-  element('settings-page').hidden = page !== 'settings';
-  element('usage-page').hidden = page !== 'usage';
-  usageVisible.value = page === 'usage';
-  button('open-chat').hidden = page === 'chat';
-  if (usageVisible.value && !usageMounted) {
-    createApp({ render: () => h(UsagePanel, { visible: usageVisible.value, embedded: true, request: readUsage }) }).mount(element('usage-page'));
-    usageMounted = true;
+  element('settings-page').hidden = page === 'chat';
+  if (page === 'chat') {
+    usageVisible.value = false;
+    return;
   }
-  for (const name of ['chat', 'home', 'usage', 'settings']) {
-    const target = button('open-' + name);
-    target.classList.toggle('active', name === page);
-    if (name === page) target.setAttribute('aria-current', 'page');
-    else target.removeAttribute('aria-current');
-  }
-  if (page === 'usage') void nextTick(() => {
-    const heading = element('usage-page').querySelector('h1')!;
-    heading.tabIndex = -1;
-    heading.focus();
-  });
-  else if (page !== 'chat') element(page === 'settings' ? 'settings-title' : 'connect-title').focus();
+  selectSettings(page === 'settings' ? 'computers' : page);
+  element('settings-title').focus();
 }
 async function showPage(page: 'chat' | 'home' | 'usage' | 'settings') {
   if (page === 'chat') return openWorkspace(activeWorkspace);
@@ -404,7 +380,7 @@ async function showPage(page: 'chat' | 'home' | 'usage' | 'settings') {
   openingWorkspace = true;
   renderWorkspace();
   try {
-    await request('hide_workspace');
+    await request('set_workspace_panel', { open: true });
     renderPage(page);
     element('workspace-feedback').textContent = '';
   } catch (error) {
@@ -417,10 +393,16 @@ async function showPage(page: 'chat' | 'home' | 'usage' | 'settings') {
 }
 function selectSettings(section: string) {
   for (const item of document.querySelectorAll<HTMLButtonElement>('[data-setting]')) {
-    if (item.dataset.setting === section) item.setAttribute('aria-current', 'page');
+    const selected = item.dataset.setting === section;
+    if (selected) item.setAttribute('aria-current', 'page');
     else item.removeAttribute('aria-current');
+    element(item.getAttribute('aria-controls')!).hidden = !selected;
   }
-  for (const panel of document.querySelectorAll<HTMLElement>('.settings-panel')) panel.hidden = panel.id !== 'settings-' + section;
+  usageVisible.value = section === 'usage';
+  if (usageVisible.value && !usageMounted) {
+    createApp({ render: () => h(UsagePanel, { visible: usageVisible.value, embedded: true, request: readUsage }) }).mount(element('usage-page'));
+    usageMounted = true;
+  }
   element('settings-page').querySelector('.settings-content')!.scrollTop = 0;
 }
 for (const item of document.querySelectorAll<HTMLButtonElement>('[data-setting]')) {
@@ -429,9 +411,6 @@ for (const item of document.querySelectorAll<HTMLButtonElement>('[data-setting]'
 button('open-chat').addEventListener('click', () => { void showPage('chat'); });
 button('workspace-local').addEventListener('click', () => { void openWorkspace('local'); });
 button('workspace-remote').addEventListener('click', () => { void openWorkspace('remote'); });
-button('open-settings').addEventListener('click', () => { void showPage('settings'); });
-button('open-home').addEventListener('click', () => { void showPage('home'); });
-button('open-usage').addEventListener('click', () => { void showPage('usage'); });
 for (const event of ['submit', 'cancel']) {
   reminder.addEventListener(event, () => localStorage.setItem(reminderKey, 'acknowledged'));
 }
@@ -515,28 +494,25 @@ on('check-update','正在检查并准备更新…', async () => { state=await re
 on('apply-update','正在完成当前请求并切换版本…', async () => { await request('apply_update'); });
 on('release-page','', async () => { await request('open_external',{destination:'releases'}); });
 
-if (navigator.userAgent.includes('Windows')) {
-  element('window-controls').hidden = false;
-  document.documentElement.dataset.customTitlebar = '';
-  const updateWindowState = async () => {
-    const maximized = await request<boolean>('plugin:window|is_maximized', { label: 'main' });
-    button('window-maximize').classList.toggle('is-maximized', maximized);
-    button('window-maximize').setAttribute('aria-label', maximized ? '还原窗口' : '最大化');
-    button('window-maximize').title = maximized ? '还原窗口' : '最大化';
-  };
-  for (const [id, command] of [['minimize', 'minimize'], ['maximize', 'toggle_maximize'], ['close', 'close']]) {
-    button('window-' + id).addEventListener('click', () => {
-      void request('plugin:window|' + command, { label: 'main' }).catch(error => {
-        statusText('workspace-feedback', errorMessage(error));
-      });
-    });
+window.addEventListener('codex-desktop-navigation', event => {
+  const detail = (event as CustomEvent<{ action: string; source: string }>).detail;
+  if (!detail || detail.source !== 'workspace-' + activeWorkspace) return;
+  if (detail.action === 'local' || detail.action === 'remote') void openWorkspace(detail.action);
+  else if (detail.action === 'settings' || detail.action === 'home' || detail.action === 'usage') void showPage(detail.action);
+});
+window.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !element('management').hidden && !reminder.open) {
+    event.preventDefault();
+    void showPage('chat');
   }
-  window.addEventListener('resize', () => { void updateWindowState(); });
-  await updateWindowState();
-}
+});
 
 try { await refresh(true); }
-catch (error) { feedback(errorMessage(error), true); statusText('connection-summary', '无法读取桌面状态'); }
+catch (error) {
+  await showPage('home');
+  feedback(errorMessage(error), true);
+  statusText('connection-summary', '无法读取桌面状态');
+}
 try { startupEnabled = await request<boolean>('get_autostart');render(); }
 catch (error) { element('startup-hint').textContent=errorMessage(error);element('startup-hint').hidden=false;element('startup-hint').classList.add('error-text'); }
 if (state && !reminder.open) await openWorkspace('local');

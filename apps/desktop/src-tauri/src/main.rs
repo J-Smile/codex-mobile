@@ -17,6 +17,7 @@ struct AppState {
     binaries: PathBuf,
     update_operation: Mutex<()>,
     workspace_open: Mutex<()>,
+    workspace_layout: std::sync::Mutex<workspace::WorkspaceLayout>,
 }
 #[tauri::command]
 async fn status(state: State<'_, AppState>) -> Result<Value> {
@@ -231,6 +232,7 @@ fn main() {
         workspace::open_workspace,
         workspace::hide_workspace,
         workspace::set_workspace_theme,
+        workspace::set_workspace_panel,
         check_update,
         apply_update
     ];
@@ -271,11 +273,6 @@ fn main() {
             commands(invoke)
         })
         .setup(|app| {
-            // Windows 将窗口操作并入客户端工具栏，避免叠加两层标题栏。
-            #[cfg(windows)]
-            if let Some(window) = app.get_window("main") {
-                window.set_decorations(false)?;
-            }
             // Keep an enabled login entry pointing at the current installed version.
             if !cfg!(debug_assertions) && app.autolaunch().is_enabled().unwrap_or(false) {
                 let _ = app.autolaunch().enable();
@@ -305,6 +302,7 @@ fn main() {
                 binaries,
                 update_operation: Mutex::new(()),
                 workspace_open: Mutex::new(()),
+                workspace_layout: std::sync::Mutex::new(workspace::WorkspaceLayout::default()),
             });
             let show_item = tauri::menu::MenuItem::with_id(
                 app,

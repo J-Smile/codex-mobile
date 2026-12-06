@@ -43,13 +43,13 @@ test('搜索与归档窗口由推送刷新，扩页保留阅读锚点，迟到�
   const send = (rows, revision, next = 'next') => streams.at(-1).emit({ scope: 'catalog', epoch: 'fixture', revision, mode: 'snapshot', data: { threads: rows, nextCursor: next } });
   assert.ok(streams[0].url().includes('archived=true'));
   send(entries(0), 1);
-  const element = { scrollTop: 500, clientHeight: 520, get scrollHeight() { return app.entries.value.length * 52; } };
+  const element = { scrollTop: 500, clientHeight: 520, get scrollHeight() { return app.entries.value.length * 56; } };
   app.list.value = element;
   await settled();
-  const anchor = app.entries.value[Math.floor(app.scrollTop.value / 52)].id;
+  const anchor = app.entries.value[Math.floor(app.scrollTop.value / 56)].id;
   send([{ id: 'new', title: '刚创建' }, ...entries(0)], 2);
   await settled();
-  assert.equal(app.entries.value[Math.floor(element.scrollTop / 52)].id, anchor);
+  assert.equal(app.entries.value[Math.floor(element.scrollTop / 56)].id, anchor);
   await app.load();
   assert.equal(streams.length, 2);
   assert.ok(streams[1].url().includes('limit=60'));
@@ -77,7 +77,7 @@ test('搜索与归档窗口由推送刷新，扩页保留阅读锚点，迟到�
 test('手机历史只在滑近底部时续载，渲染窗口随滚动移动且保留已读聊天', async t => {
   const { app, requests } = fixture(t, async (_, __, count) => ({ threads: entries((count - 1) * 30), nextCursor: count < 3 ? 'cursor-' + count : null }));
   await settled();
-  const element = { scrollTop: 0, clientHeight: 520, get scrollHeight() { return app.entries.value.length * 52; } };
+  const element = { scrollTop: 0, clientHeight: 520, get scrollHeight() { return app.entries.value.length * 56; } };
   app.list.value = element;
   await settled();
   assert.equal(requests.length, 1);
@@ -91,7 +91,7 @@ test('手机历史只在滑近底部时续载，渲染窗口随滚动移动且�
   assert.equal(app.entries.value.length, 60);
   assert.ok(app.visibleEntries.value.length <= 21);
   assert.ok(app.start.value > 0);
-  element.scrollTop = 2800;
+  element.scrollTop = 3000;
   app.onScroll();
   await settled();
   assert.equal(app.entries.value.length, 90);

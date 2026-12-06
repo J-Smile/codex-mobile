@@ -6,7 +6,7 @@ import { copyText } from './clipboard';
 import { requestItem, threadUrl } from '../../api';
 import { mediaUrl } from '../../relayMedia';
 import { previewFile } from './preview/filePreview';
-import { activityIconKind, activityPrefix as itemActivityPrefix, assistantMessageText, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning, questionReplyText, userMessageContent } from './itemPresentation';
+import { activityIconKind, activityPrefix as itemActivityPrefix, assistantMessageText, browserCompletionTitle, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning, questionReplyParts, questionReplyText, userMessageContent } from './itemPresentation';
 import { isSubagentItem } from './subagentPresentation';
 import SubagentActivity from './SubagentActivity.vue';
 import FileDiff from './FileDiff.vue';
@@ -96,8 +96,8 @@ function markdown(text: string) {
   const assistant = props.item.type === 'agentMessage';
   const links = text.replace(/(!?\[[^\]]*\])\((?:<([^>]+)>|([^)\s]+))(?:\s+"[^"]*")?\)/g, (full, label, angle, plain) => {
     const file = angle || plain;
-    if (file.startsWith('plugin://')) return label.slice(1, -1).replace(/^@/, '');
-    const thread = /^codex:\/\/threads\/([a-zA-Z0-9-]+)$/.exec(file);
+    if (file.startsWith('plugin://')) return label.slice(1, -1).replace(/^@/, '') + '（集成）';
+    const thread = /^codex:\/\/threads\/([a-zA-Z0-9-]+)(?:[?#].*)?$/.exec(file);
     if (thread) return label + '(/?thread=' + thread[1] + ')';
     const preview = previewFile(file);
     if (preview?.kind === 'disabled') return label.replace(/^!?\[|\]$/g, '') || preview.name;
@@ -118,10 +118,16 @@ function markdown(text: string) {
   });
 }
 
-const userText = computed(() => (item.value.content || [])
+const userText = computed<string[]>(() => (item.value.content || [])
   .filter((part: any) => part.type === 'text' || part.type === 'inputText')
-  .map((part: any) => questionReplyText(userMessageContent(part.text || '',
-    (item.value.content || []).some((entry: any) => ['localImage', 'image'].includes(entry.type))).text)).join('\n'));
+  .map((part: any) => userMessageContent(part.text || '',
+    (item.value.content || []).some((entry: any) => ['localImage', 'image'].includes(entry.type))).text));
+const userReply = computed(() => {
+  const parts = (creationRequest.value === undefined ? userText.value : [creationRequest.value]).map(questionReplyParts);
+  return { answers: parts.flatMap(part => part.answers), text: parts.map(part => part.text).filter(Boolean).join('\n') };
+});
+const userCopy = computed(() => (creationRequest.value === undefined ? userText.value : [creationRequest.value]).map(questionReplyText).join('\n'));
+const completionTitle = computed(() => browserCompletionTitle(item.value.text || ''));
 const userImages = computed(() => (item.value.content || []).flatMap((part: any) => {
   if (part.type === 'localImage' && part.path) return [assetUrl(part.path)];
   if (part.type === 'image' && /^(data:image\/|https?:\/\/)/.test(part.url || part.imageUrl || '')) return [part.url || part.imageUrl];
@@ -177,29 +183,29 @@ async function copy(value: string) {
 </script>
 
 <template>
-  <article v-if="item.type === 'userMessage'" class="user-row">
-    <div class="user-bubble user-message">
-      <div v-if="userText" class="user-message-text">
-        <MdPreview :id="'user-' + item.id" :model-value="markdown(userText)" :theme="theme" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
+  <article v-if="item.type === 'userMessage' || creationRequest !== undefined" class="user-row">
+    <div :class="['user-bubble', 'user-message', { 'chat-creation-request': creationRequest !== undefined }]">
+      <div v-if="creationRequest !== undefined" class="creation-request-label">{{ item.name === 'create_thread' ? '创建聊天请求' : '用户追加消息' }}</div>
+      <div v-for="(answer, index) in userReply.answers" :key="index" class="question-reply">
+        <blockquote v-if="answer.question">{{ answer.question }}</blockquote>
+        <MdPreview :id="'answer-' + item.id + '-' + index" :model-value="markdown(answer.answer)" :theme="theme" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
+      </div>
+      <div v-if="userReply.text" class="user-message-text">
+        <MdPreview :id="'user-' + item.id" :model-value="markdown(userReply.text)" :theme="theme" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
       </div>
       <div v-if="userImages.length" class="user-attachments">
         <img v-for="(image, index) in userImages" :key="index" :src="mediaUrl(image)" class="result-image" alt="消息图片" loading="lazy" role="button" tabindex="0" aria-label="查看消息图片" aria-haspopup="dialog" />
       </div>
       <button v-if="detailError && deferred" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
-      <Transition name="pending-label" mode="out-in">
-        <span v-if="item.pending" :key="item.pendingLabel || '正在发送…'" class="message-pending">{{ item.pendingLabel || '正在发送…' }}</span>
-      </Transition>
+      <Transition name="pending-label" mode="out-in"><span v-if="item.pending" :key="item.pendingLabel || '正在发送…'" class="message-pending">{{ item.pendingLabel || '正在发送…' }}</span></Transition>
+      <div v-if="userCopy && !item.pending" class="message-actions"><button type="button" :aria-label="copied ? '已复制消息' : '复制消息'" @click="copy(userCopy)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
     </div>
   </article>
-  <article v-else-if="creationRequest !== undefined" class="user-row">
-    <div class="user-bubble chat-creation-request" role="group" :aria-label="item.name === 'create_thread' ? '创建聊天请求' : '用户追加消息'">
-      <div class="creation-request-label">{{ item.name === 'create_thread' ? '创建聊天请求' : '用户追加消息' }}</div>
-      <MdPreview :id="'creation-' + item.id" :model-value="markdown(questionReplyText(creationRequest))" :theme="theme" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
-    </div>
-  </article>
-  <article v-else-if="item.type === 'agentMessage'" :class="['agent-row', { 'agent-progress': item.phase === 'commentary' }]">
-    <MdPreview :id="'md-' + item.id" :model-value="markdown(displayText)" :theme="theme" assistant :streaming="streaming" :live="live" :arrive="arrive" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
+  <article v-else-if="item.type === 'agentMessage' || item.type === 'plan'" :class="['agent-row', { 'agent-progress': item.phase === 'commentary', 'agent-plan': item.type === 'plan' }]">
+    <p v-if="completionTitle !== undefined" class="completion-status" role="status">{{ completionTitle }}</p>
+    <MdPreview v-else :id="'md-' + item.id" :model-value="markdown(displayText)" :theme="theme" assistant :streaming="streaming" :live="live" :arrive="arrive" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
     <button v-if="detailError && deferred" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
+    <div v-if="displayText && !streaming" class="message-actions"><button type="button" :aria-label="copied ? '已复制回复' : '复制回复'" @click="copy(displayText)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
   </article>
   <article v-else-if="item.type === 'imageView'" class="agent-row">
     <img :src="mediaUrl(assetUrl(item.path))" class="result-image" alt="Codex 输出图片" loading="lazy" role="button" tabindex="0" aria-label="查看 Codex 输出图片" aria-haspopup="dialog" />
@@ -260,4 +266,17 @@ async function copy(value: string) {
 @media (prefers-reduced-motion: reduce) {
   .tool-card .disclosure-icon { transition: none; }
 }
+</style>
+
+<style scoped>
+.question-reply + .question-reply { margin-top: 14px; }
+.question-reply blockquote { margin: 0 0 8px; padding-inline-start: 10px; border-inline-start: 2px solid var(--border); color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.message-actions { display: flex; align-items: center; gap: 6px; margin-top: 6px; color: var(--muted); font-size: 12px; }
+.message-actions button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 32px; min-height: 32px; padding: 4px; border: 0; border-radius: 8px; background: transparent; color: inherit; cursor: pointer; }
+.message-actions button:hover { background: var(--hover); }
+.message-actions button:focus-visible { outline: 2px solid var(--focus); }
+.message-actions svg { width: 16px; height: 16px; }
+.user-bubble .message-actions { justify-content: end; }
+.completion-status { color: var(--muted); font-size: 13px; }
+@media (pointer: coarse) { .message-actions button { min-width: 44px; min-height: 44px; } }
 </style>

@@ -10,7 +10,7 @@ const compiled = ts.transpileModule(compileScript(parse(source).descriptor, { id
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 function fixture(t, respond) {
   const props = vue.reactive({ open: true, connected: true, thread: { id: 'chat', title: '原名' },
-    capabilities: { threadRename: true, threadPin: true, threadArchive: true, threadDelete: true } });
+    capabilities: { threadRename: true, threadPin: true, threadReadState: true, threadArchive: true, threadDelete: true } });
   const calls = [], events = [], cleanup = [], module = { exports: {} };
   new Function('require', 'module', 'exports', compiled)(name => name === 'vue'
     ? { ...vue, useId: () => 'management', onBeforeUnmount: callback => cleanup.push(callback) }
@@ -33,6 +33,21 @@ test('管理聊天保留目标、明确删除确认，并等待官方回执', as
   await f.app.apply('delete');
   assert.equal(f.calls[1].input.confirm, 'delete-thread');
   assert.equal(f.events.at(-1)[1].deleted, true);
+});
+
+test('标未读复用官方读状态操作，失败不关闭面板也不伪造成功', async t => {
+  let fail = true;
+  const f = fixture(t, async () => {
+    if (fail) throw new Error('未读状态尚未确认');
+    return { threadId: 'chat', read: false };
+  });
+  await f.app.apply('read');
+  assert.deepEqual(f.calls[0].input, { read: false });
+  assert.equal(f.calls[0].url, '/api/threads/chat/manage?action=read');
+  assert.deepEqual(f.events, []);
+  fail = false;
+  await f.app.apply('read');
+  assert.deepEqual(f.events.at(-1), ['changed', { threadId: 'chat', read: false }]);
 });
 
 test('管理操作重复点击只提交一次，切聊天后的回执不关闭新面板', async t => {

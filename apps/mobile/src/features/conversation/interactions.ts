@@ -28,6 +28,7 @@ export interface PendingInteraction {
   turnId?: string;
   kind: 'questions' | 'approval' | 'form' | 'desktop';
   title: string;
+  server?: string;
   message: string;
   detail?: string;
   replySupported: boolean;
@@ -77,15 +78,24 @@ export function questionAnswers(entry: PendingInteraction, draft: InteractionDra
 // 本页保留已确认事实，避免流暂时重复旧请求时恢复回复入口。
 export class InteractionReplyState {
   threadId = '';
-  entries: PendingInteraction[] = [];
-  drafts: Record<string, InteractionDraft> = {};
+  ready = true;
+  conversations: Record<string, { entries: PendingInteraction[]; drafts: Record<string, InteractionDraft>; selectedId: string }> = {
+    '': { entries: [], drafts: {}, selectedId: '' },
+  };
   settled = new Set<string>();
 
-  sync(threadId: string, entries: PendingInteraction[]) {
-    const previous = this.entries;
-    if (this.threadId !== threadId) this.drafts = {};
+  get current() { return this.conversations[this.threadId]!; }
+  get entries() { return this.current.entries; }
+  get drafts() { return this.current.drafts; }
+
+  sync(threadId: string, entries: PendingInteraction[], ready = true) {
     this.threadId = threadId;
-    this.entries = entries.map(entry => {
+    this.ready = ready;
+    this.conversations[threadId] ||= { entries: [], drafts: {}, selectedId: '' };
+    // 切换时的空列表不是请求已结束，等真实快照再清理旧草稿。
+    if (!ready) return;
+    const previous = this.entries;
+    this.current.entries = entries.map(entry => {
       const old = previous.find(value => interactionRequestKey(threadId, value) === interactionRequestKey(threadId, entry));
       if (!this.drafts[entry.id] || !old?.questions?.some(question => question.deliveryStatus === 'accepted')) return entry;
       return { ...entry, questions: entry.questions?.map(question => old.questions?.some(value => value.id === question.id && value.deliveryStatus === 'accepted')
@@ -108,10 +118,14 @@ export class InteractionReplyState {
       }
       this.drafts[entry.id] = { requestKey, choices: {}, text: {}, skipped: {}, fields: {}, step: 0, minimized: !!entry.deliveryStatus, busy: false, error: '', deliveryStatus: entry.deliveryStatus ?? undefined };
     }
+    for (const id of Object.keys(this.drafts)) {
+      if (!this.entries.some(entry => entry.id === id)) delete this.drafts[id];
+    }
+    if (!this.entries.some(entry => entry.id === this.current.selectedId)) this.current.selectedId = '';
   }
 
   get pending() {
-    return this.entries.filter((entry) => !this.settled.has(interactionRequestKey(this.threadId, entry)));
+    return this.ready ? this.entries.filter((entry) => !this.settled.has(interactionRequestKey(this.threadId, entry))) : [];
   }
 
   get visible() {
@@ -119,14 +133,22 @@ export class InteractionReplyState {
   }
 
   get active() {
-    return this.visible.find(entry => entry.replySupported && !this.drafts[entry.id]?.deliveryStatus && !this.drafts[entry.id]?.busy)
+    return this.visible.find(entry => entry.id === this.current.selectedId)
+      || this.visible.find(entry => entry.replySupported && !this.drafts[entry.id]?.deliveryStatus && !this.drafts[entry.id]?.busy)
       || this.visible[0];
+  }
+
+  select(id: string) {
+    if (!this.visible.some(entry => entry.id === id)) return;
+    this.current.selectedId = id;
+    this.drafts[id]!.minimized = false;
   }
 
   begin(entry: PendingInteraction): InteractionSubmission | undefined {
     const draft = this.drafts[entry.id];
     const requestKey = interactionRequestKey(this.threadId, entry);
     if (!entry.replySupported || !draft || draft.busy || draft.deliveryStatus || draft.requestKey !== requestKey || !this.pending.some((pending) => interactionRequestKey(this.threadId, pending) === requestKey)) return;
+    this.current.selectedId = '';
     draft.busy = true;
     draft.error = '';
     return { threadId: this.threadId, requestKey, draft };

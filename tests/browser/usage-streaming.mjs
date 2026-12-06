@@ -364,7 +364,7 @@ try {
       await context.addInitScript(() => {
         window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
           if (command === 'get_autostart' || command === 'plugin:window|is_maximized') return false;
-          if (command === 'open_workspace' || command === 'hide_workspace' || command === 'set_workspace_theme') return null;
+          if (command === 'open_workspace' || command === 'set_workspace_panel' || command === 'set_workspace_theme') return null;
           if (command === 'status') return { version: '0.4.4', service: { running: true }, sync: { state: 'connected' }, relay: { state: 'online', name: '验收电脑', url: 'https://mobile.example', phones: [] }, update: { phase: 'idle' }, updateSettings: { mode: 'source' } };
           if (command !== 'read_usage') throw Error('未知命令 ' + command);
           return window.readFixtureUsage(args);
@@ -381,6 +381,10 @@ try {
       });
     }
     await page.goto(origin + (desktop ? '/desktop/' : '/'));
+    if (desktop) {
+      await page.waitForFunction(() => window.__TAURI_INTERNALS__ && document.querySelector('#management')?.hidden);
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
+    }
     await page.getByRole('button', { name: desktop ? '本机用量' : 'Codex Token 用量', exact: true }).click();
     const pane = page.locator('.usage-pane');
     await pane.locator('.usage-total-focus dd').getByText('1.23M', { exact: true }).waitFor();
@@ -414,7 +418,7 @@ try {
     await page.waitForFunction(() => document.querySelectorAll('.usage-thread-list li').length === 2);
     const beforeReopen = fixture.calls.length;
     if (desktop) {
-      await page.getByRole('button', { name: '设置', exact: true }).click();
+      await page.locator('[data-setting="computers"]').click();
       fixture.revision++;
       await page.getByRole('button', { name: '本机用量', exact: true }).click();
     } else {

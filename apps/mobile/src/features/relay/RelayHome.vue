@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { navigateDesktopHost } from '../../desktopHost';
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { ArrowDown, Close, FullScreen, Key, Loading, Monitor, Iphone } from '@element-plus/icons-vue';
 import NativeSheet from '../../components/NativeSheet.vue';
@@ -80,6 +81,11 @@ const desktopStatus = computed(() => {
   const row = account.value?.desktops.find(item => item.id === active.value?.id);
   return row && statusKnown.value ? (row.online ? 'online' : 'offline') : undefined;
 });
+function returnToLocal() {
+  if (workspaceApp.value && !workspaceApp.value.prepareDeviceSwitch()) return;
+  pickerOpen.value = false;
+  navigateDesktopHost('local');
+}
 let releaseConnection: (() => void) | undefined;
 let activeConnection: RelayConnection | undefined;
 let initializationFailed = false;
@@ -552,6 +558,7 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <button v-if="desktopWorkspace && !active" type="button" class="relay-return-local text-button" @click="returnToLocal"><Monitor aria-hidden="true" />返回本机聊天</button>
   <App v-if="active" ref="workspaceApp" :desktop-workspace="desktopWorkspace" :desktop-name="active.name" :desktop-status="desktopStatus" :device-picker-open="pickerOpen || scanOpen || !!binding || pairing" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened" />
   <main v-else class="login-screen relay-entry" :class="{ 'relay-welcome': showingWelcome, 'relay-directory': account }">
     <section class="login-card relay-card">
@@ -571,7 +578,7 @@ onUnmounted(() => {
           <div v-if="!deviceRows.length" class="relay-directory-empty">
             <div class="relay-guide-icons" aria-hidden="true"><span><Monitor /></span><i></i><span><Iphone /></span></div>
             <h2>{{ desktopWorkspace ? '暂无其他电脑' : '连接第一台电脑' }}</h2>
-            <p>{{ desktopWorkspace ? '在手机上添加其他电脑，这里会自动显示。' : '在电脑端点「手机连接 → 生成二维码」，再用手机扫描。' }}</p>
+            <p>{{ desktopWorkspace ? '在手机上添加其他电脑，这里会自动显示。' : '在电脑端点「设置 → 手机连接 → 添加手机」，再用手机扫描。' }}</p>
           </div>
           <section v-else class="relay-directory-list" aria-labelledby="relay-directory-title">
             <div class="relay-directory-heading"><h2 id="relay-directory-title">已添加</h2><span>{{ deviceRows.length }} 台</span></div>
@@ -599,7 +606,7 @@ onUnmounted(() => {
           <p v-if="passkeyError" class="relay-feedback error-text" role="alert">{{ passkeyError }}</p>
         </template>
         <div v-else-if="desktopWorkspace" class="relay-login">
-          <p class="relay-feedback">在客户端点「手机连接 → 生成二维码」，用手机扫码并确认绑定，然后重新打开「其他电脑」。</p>
+          <p class="relay-feedback">在客户端点「设置 → 手机连接 → 添加手机」，用手机扫码并确认绑定，然后重新打开「其他电脑」。</p>
           <p v-if="accountError" class="relay-feedback error-text" role="alert">{{ accountError }}</p>
         </div>
         <div v-else class="relay-login" :aria-busy="changingAccount || pairing">
@@ -648,6 +655,7 @@ onUnmounted(() => {
         <button class="icon-button" type="button" aria-label="关闭设备列表" @click="closePicker"><Close /></button>
       </div>
       <p v-if="error" ref="pickerFeedback" class="relay-feedback relay-picker-feedback error-text" tabindex="-1" role="alert">{{ error }}</p>
+      <button v-if="desktopWorkspace" type="button" class="settings-row settings-action" @click="returnToLocal"><span><Monitor aria-hidden="true" />本机</span><span class="muted small">直接连接</span></button>
       <RelayServerLatency class="relay-picker-latency" :sample="serverLatency" />
       <div v-if="deviceRows.length" class="relay-device-list">
         <RelayDeviceRow v-for="{ id, name, paired, online, status } in deviceRows" :key="id"
@@ -778,4 +786,9 @@ onUnmounted(() => {
   .relay-options-enter-active { transition: opacity 100ms ease; }
   .relay-options-enter-from { transform: none; }
 }
+</style>
+
+<style scoped>
+.relay-return-local { position: fixed; z-index: 3; inset: 8px auto auto 12px; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 12px; border-radius: 10px; background: var(--page); }
+.relay-return-local svg { width: 18px; height: 18px; }
 </style>

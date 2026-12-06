@@ -42,8 +42,14 @@ pub(crate) fn set_workspace_theme(app: tauri::AppHandle, theme: WorkspaceTheme) 
     Ok(())
 }
 
-// 与桌面工具栏高度一致，聊天和管理共享一个原生窗口。
-const TOOLBAR_HEIGHT: f64 = 40.0;
+// 聊天占满系统标题栏内的内容区；管理面板由宿主协调原生子视图边界。
+#[derive(Default)]
+pub(crate) struct WorkspaceLayout {
+    pub active: Option<&'static str>,
+    pub panel: bool,
+}
+const PANEL_WIDTH: f64 = 720.0;
+const PANEL_BREAKPOINT: f64 = 1100.0;
 const WORKSPACES: [&str; 2] = ["workspace-local", "workspace-remote"];
 
 pub(crate) fn resize(window: &tauri::Window) -> Result<()> {
@@ -51,13 +57,44 @@ pub(crate) fn resize(window: &tauri::Window) -> Result<()> {
         .inner_size()
         .map_err(window_error)?
         .to_logical::<f64>(window.scale_factor().map_err(window_error)?);
+    let state = window.state::<AppState>();
+    let layout = state.workspace_layout.lock().unwrap();
+    let width = if layout.panel {
+        (size.width - PANEL_WIDTH).max(1.0)
+    } else {
+        size.width
+    };
     for label in WORKSPACES {
         if let Some(view) = window.app_handle().get_webview(label) {
             view.set_bounds(tauri::Rect {
-                position: LogicalPosition::new(0.0, TOOLBAR_HEIGHT).into(),
-                size: LogicalSize::new(size.width, (size.height - TOOLBAR_HEIGHT).max(1.0)).into(),
+                position: LogicalPosition::new(0.0, 0.0).into(),
+                size: LogicalSize::new(width, size.height.max(1.0)).into(),
             })
             .map_err(window_error)?;
+            if layout.active == Some(label) && (!layout.panel || size.width >= PANEL_BREAKPOINT) {
+                view.show().map_err(window_error)?;
+            } else {
+                view.hide().map_err(window_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn set_workspace_panel(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    open: bool,
+) -> Result<()> {
+    state.workspace_layout.lock().unwrap().panel = open;
+    let window = app
+        .get_window("main")
+        .ok_or_else(|| BridgeError::unavailable("桌面窗口尚未就绪。"))?;
+    resize(&window)?;
+    if open {
+        if let Some(main) = app.get_webview("main") {
+            main.set_focus().map_err(window_error)?;
         }
     }
     Ok(())
@@ -69,6 +106,7 @@ pub(crate) async fn hide_workspace(
     state: State<'_, AppState>,
 ) -> Result<()> {
     let _opening = state.workspace_open.lock().await;
+    state.workspace_layout.lock().unwrap().active = None;
     for label in WORKSPACES {
         if let Some(view) = app.get_webview(label) {
             view.hide().map_err(window_error)?;
@@ -144,6 +182,11 @@ pub(crate) async fn open_workspace(
                         other.hide().map_err(window_error)?;
                     }
                 }
+                {
+                    let mut layout = state.workspace_layout.lock().unwrap();
+                    layout.active = Some(label);
+                    layout.panel = false;
+                }
                 resize(&window)?;
                 if let Some(theme) = theme {
                     view.eval(theme_script(theme)).map_err(window_error)?;
@@ -158,8 +201,23 @@ pub(crate) async fn open_workspace(
     // 工作区没有 main 的 Tauri 权限，本机和云端都只通过 Cookie 引导会话。
     let initial_url = Url::parse("about:blank").map_err(window_error)?;
     let opener = app.clone();
+    let navigator = app.clone();
     let mut builder = WebviewBuilder::new(label, WebviewUrl::External(initial_url))
-        .on_navigation(move |next| next.origin() == origin || next.as_str() == "about:blank")
+        .on_navigation(move |next| {
+            if next.scheme() == "codex-mobile" && next.host_str() == Some("workspace") {
+                let action = next.path().trim_start_matches('/');
+                if next.query().is_none() && next.fragment().is_none()
+                    && ["local", "remote", "settings", "home", "usage"].contains(&action)
+                    && navigator.state::<AppState>().workspace_layout.lock().unwrap().active == Some(label) {
+                    if let Some(main) = navigator.get_webview("main") {
+                        let detail = serde_json::json!({"action": action, "source": label});
+                        let _ = main.eval(format!("window.dispatchEvent(new CustomEvent('codex-desktop-navigation', {{detail: {detail}}}));"));
+                    }
+                }
+                return false;
+            }
+            next.origin() == origin || next.as_str() == "about:blank"
+        })
         .on_new_window(move |next, _| {
             if matches!(next.scheme(), "http" | "https") {
                 let _ = opener.opener().open_url(next.as_str(), None::<&str>);
@@ -183,8 +241,8 @@ pub(crate) async fn open_workspace(
     let view = window
         .add_child(
             builder,
-            LogicalPosition::new(0.0, TOOLBAR_HEIGHT),
-            LogicalSize::new(size.width, (size.height - TOOLBAR_HEIGHT).max(1.0)),
+            LogicalPosition::new(0.0, 0.0),
+            LogicalSize::new(size.width, size.height.max(1.0)),
         )
         .map_err(window_error)?;
     let result = async {
@@ -199,6 +257,12 @@ pub(crate) async fn open_workspace(
                 other.hide().map_err(window_error)?;
             }
         }
+        {
+            let mut layout = state.workspace_layout.lock().unwrap();
+            layout.active = Some(label);
+            layout.panel = false;
+        }
+        resize(&window)?;
         view.show().map_err(window_error)?;
         view.set_focus().map_err(window_error)
     }

@@ -12,7 +12,7 @@ const project = { projectId: 'managed-project', label: '合成项目', path: '/f
 const capabilities = { native: false, readLive: true, send: true,
   create: true, images: true, modelSelection: true, contextReferences: true, interactions: true,
   settings: true, goals: true, delegation: true, contextPlugins: true, contextBrowser: true,
-  threadRename: true, threadPin: true, threadArchive: true, threadDelete: true,
+  threadRename: true, threadPin: true, threadReadState: true, threadArchive: true, threadDelete: true,
   interrupt: true, resume: true, resumeInterrupted: true, queue: true, queueEdit: true, queueReorder: true, queueStart: true };
 const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf8kAAAAASUVORK5CYII=', 'base64');
 const imageId = 'c'.repeat(32) + '.png';
@@ -48,7 +48,14 @@ const server = http.createServer(async (request, response) => {
       return json({ created: true, threadId: 'managed-created', firstTurnAccepted: true, firstTurnPending: false });
     }
     if (url.pathname === '/api/goal-service') return json({ready:true});
-    if (url.pathname === '/api/thread-catalog') return json({ threads: [{ ...thread, archived: url.searchParams.get('archived') === 'true' }], nextCursor: null });
+    if (url.pathname === '/api/thread-catalog') {
+      if (state.deferCatalog && url.searchParams.get('query') === '尚未返回的查询') {
+        state.releaseCatalog = () => json({ threads: [{ ...thread, id: 'stale-chat', title: '旧查询结果' }], nextCursor: null });
+        state.catalogArrived();
+        return;
+      }
+      return json({ threads: [{ ...thread, archived: url.searchParams.get('archived') === 'true' }], nextCursor: null });
+    }
     if (url.pathname === '/api/context') return json({ mode: 'context', plugins: [{id:'synthetic',kind:'plugin',label:'合成插件',description:'验收插件',mention:'[合成插件](plugin://synthetic@test)'}], browserTabs:[{id:'tab',kind:'browser',label:'合成标签页',description:'https://example.test',mention:'[合成标签页](plugin://browser@openai-bundled?mention=tab-v1&browserId=managed-chat&tabId=synthetic)'}],files:[] });
     if (url.pathname.endsWith('/settings')) {
       if (request.method === 'POST') {
@@ -478,7 +485,7 @@ try {
     const prompt = '请继续检查当前项目的界面与构建结果，保留已有修改，并把需要我处理的内容列出来。'.repeat(4);
     state = { calls: [], streams: new Map(), interactions: [], turns: [{ id: 'desktop-active', status: 'inProgress', items: [{ id: 'desktop-answer', type: 'agentMessage', text: '正在核对当前项目。' }] }],
       queue: { revision: 'desktop', messages: [{ id: 'desktop-first', prompt, status: 'queued', attachmentCount: 1, images: ['/fixture/queued.png'] }, { id: 'desktop-second', prompt: '第二条待执行消息', status: 'queued' }] } };
-    const context = await browser.newContext({ viewport, colorScheme, serviceWorkers: 'block', reducedMotion: 'reduce' });
+    const context = await browser.newContext({ viewport, colorScheme, hasTouch: viewport.width === 880, serviceWorkers: 'block', reducedMotion: 'reduce' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     const page = await context.newPage(); page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
@@ -487,8 +494,53 @@ try {
       await page.goto(origin + '/?workspace=desktop&client=native&thread=' + thread.id);
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
       await composer.fill('保留的桌面草稿');
+      const searchTrigger = page.getByRole('button', { name: '搜索聊天', exact: true });
+      await searchTrigger.click();
+      const searchDialog = page.getByRole('dialog', { name: '搜索全部聊天', exact: true });
+      const searchInput = searchDialog.getByRole('searchbox', { name: '搜索全部聊天', exact: true });
+      await searchInput.waitFor();
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '搜索全部聊天');
+      await page.keyboard.press('ArrowDown');
+      assert.equal(await searchDialog.getByRole('button', { name: '新聊天', exact: true }).evaluate(el => el === document.activeElement), true);
+      await page.keyboard.press('ArrowUp');
+      assert.equal(await searchInput.evaluate(el => el === document.activeElement), true);
+      await searchInput.fill('Mobile');
+      await searchDialog.locator('.browser-thread').first().waitFor();
+      assert.ok(state.calls.some(call => call.path === '/api/thread-catalog' && new URLSearchParams(call.query).get('query') === 'Mobile'));
+      assert.equal(await searchDialog.getByRole('button', { name: '新聊天', exact: true }).count(), 0);
+      await searchInput.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', isComposing: true });
+      await searchInput.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 229 });
+      assert.equal(await searchDialog.isVisible(), true, '确认输入法候选不能打开聊天');
+      assert.equal(await searchDialog.locator('.browser-thread[aria-current="true"]').count(), 1);
+      await page.keyboard.press('ArrowDown');
+      assert.equal(await searchDialog.locator('.browser-thread').first().evaluate(el => el === document.activeElement), true);
+      await page.screenshot({ path: path.join(output, `desktop-chat-search-${viewport.width}.png`) });
+      await page.keyboard.press('Escape');
+      await searchDialog.waitFor({ state: 'hidden' });
+      assert.equal(await searchTrigger.evaluate(el => el === document.activeElement), true);
+      assert.equal(await composer.innerText(), '保留的桌面草稿');
+
+      await searchTrigger.click();
+      state.deferCatalog = true;
+      const catalogArrived = new Promise(resolve => { state.catalogArrived = resolve; });
+      await searchInput.fill('尚未返回的查询');
+      await catalogArrived;
+      await searchInput.press('Enter');
+      assert.equal(await searchDialog.isVisible(), true, '查询等待中不能打开旧结果');
+      state.deferCatalog = false;
+      await searchInput.fill('Mobile');
+      await searchDialog.locator('.browser-thread').first().waitFor();
+      state.releaseCatalog();
+      await searchInput.press('Enter');
+      await searchDialog.waitFor({ state: 'hidden' });
+      assert.equal(new URL(page.url()).searchParams.get('thread'), thread.id);
+      assert.equal(await composer.innerText(), '保留的桌面草稿');
+
       const rows = page.locator('.desktop-queue .queue-row');
       await rows.nth(1).waitFor();
+      if (viewport.width === 880) for (const button of await rows.first().locator('.queue-actions button').all()) {
+        const box = await button.boundingBox(); assert.ok(box.width >= 44 && box.height >= 44, '桌面触屏队列操作达到 44px');
+      }
       const bounds = await rows.first().boundingBox();
       assert.ok(bounds.height <= 45, '长正文与图片仍为单行');
       const text = rows.first().locator('.queued-content p');
@@ -501,6 +553,7 @@ try {
       await more.click();
       const menu = page.getByRole('menu', { name: '待执行消息操作', exact: true });
       await menu.waitFor();
+      if (viewport.width === 880) for (const button of await menu.getByRole('menuitem').all()) assert.ok((await button.boundingBox()).height >= 44, '浮层菜单触摸高度达到 44px');
       await page.keyboard.press('ArrowDown');
       assert.equal(await page.getByRole('menuitem', { name: '上移消息' }).evaluate(element => element === document.activeElement), true);
       await page.keyboard.press('Escape');
@@ -552,7 +605,7 @@ try {
     try {
       await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
       await page.locator('.queued-content p').waitFor();
-      assert.equal(await page.locator('.queued-content').getAttribute('title'), '空\n\n这个也要优化一下');
+      assert.equal(await page.locator('.queued-content').getAttribute('title'), '空\n空\n\n这个也要优化一下');
       assert.doesNotMatch(await page.locator('.queued-content').innerText(), /send_user_message|questionItemId|call_fixture/);
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
       await composer.fill('保留回执检查草稿');
@@ -629,6 +682,88 @@ try {
       assert.equal(replies.length, 1);
       assert.deepEqual(replies[0].input.answers, { 'layout-answer': ['请保留已填写的答案。'] });
       assert.equal(await composer.innerText(), desktop ? '问题打开时仍可编辑普通草稿' : '保留普通消息草稿');
+    } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
+    finally { result.calls = state.calls; results.push(result); await context.close(); }
+  }
+  // 同一套共享组件覆盖窄手机、横屏、短桌面；不向真实聊天提交。
+  for (const [viewport, desktop] of [
+    [{ width: 320, height: 568 }, false], [{ width: 390, height: 844 }, false],
+    [{ width: 844, height: 390 }, false], [{ width: 880, height: 580 }, true],
+    [{ width: 1440, height: 900 }, true],
+  ]) {
+    Object.assign(capabilities, { native: true, interactions: true, asyncReplies: true, queue: true, queueEdit: true });
+    const question = id => ({ id, turnId: 'interaction-turn', kind: 'questions', title: '问题', message: '', replySupported: true,
+      questions: [{ id: 'answer', question: id === 'first' ? '先处理哪个细节？' : '第二项需要补充什么？', options: [] }] });
+    const reference = '[引用聊天](codex://threads/reference-chat)\n\n';
+    state = { calls: [], streams: new Map(), interactions: [question('first'), question('second')], turns: [],
+      queue: { revision: 'details-1', messages: [{ id: 'details-row', prompt: reference + '原队列正文', status: 'queued' }] } };
+    const context = await browser.newContext({ viewport, isMobile: !desktop, hasTouch: !desktop,
+      colorScheme: desktop ? 'dark' : 'light', serviceWorkers: 'block', reducedMotion: 'reduce' });
+    await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+    const page = await context.newPage(); page.setDefaultTimeout(12000);
+    page.on('pageerror', error => errors.push({ viewport, message: error.message }));
+    const result = { viewport, desktop, ids: ['DETAIL-STATE-001'], status: 'passed' };
+    try {
+      await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
+      const picker = page.getByLabel('切换待处理请求');
+      await picker.waitFor();
+      await page.getByRole('textbox', { name: '你的回复', exact: true }).fill('第一项未发送草稿');
+      await picker.selectOption('second');
+      await page.getByRole('textbox', { name: '你的回复', exact: true }).fill('第二项未发送草稿');
+      await picker.selectOption('first');
+      assert.equal(await picker.evaluate(element => element === document.activeElement), true, '切请求后保留选择器焦点');
+      assert.equal(await page.getByRole('textbox', { name: '你的回复', exact: true }).inputValue(), '第一项未发送草稿');
+      if (!desktop) assert.ok((await picker.boundingBox()).height >= 44, '手机请求选择器保留44px触控范围');
+      const queueToggle = page.getByRole('button', { name: /待执行 1/ });
+      await queueToggle.click();
+      await page.locator('.queue-row').getByText('引用聊天', { exact: true }).waitFor();
+      await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).click();
+      await page.getByRole('menuitem', { name: '编辑消息', exact: true }).click();
+      const editor = page.getByRole('textbox', { name: '待执行内容', exact: true });
+      assert.equal(await editor.inputValue(), '原队列正文', '引用保持标签，不暴露到正文编辑器');
+      await editor.fill('保留当前编辑内容');
+      state.queue.messages.push({ id: 'new-row', prompt: '另一条消息', status: 'queued' });
+      state.queue.revision = 'details-2'; publish();
+      const recover = page.getByRole('button', { name: '保留输入，继续编辑', exact: true });
+      await recover.waitFor();
+      assert.equal(await editor.inputValue(), '保留当前编辑内容');
+      assert.equal(await page.getByRole('button', { name: '保存', exact: true }).isEnabled(), false);
+      await recover.click();
+      await page.getByRole('button', { name: '保存', exact: true }).click();
+      await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+      assert.equal(state.queue.messages[0].prompt, reference + '保留当前编辑内容');
+      const editCall = state.calls.find(call => call.input?.action === 'edit');
+      assert.equal(editCall.input.revision, 'details-2', '明确核对后使用最新修订');
+      await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).click();
+      await page.getByRole('menuitem', { name: '编辑消息', exact: true }).click();
+      await editor.fill('目标消失也保留可复制文字');
+      state.queue.messages.shift(); state.queue.revision = 'details-3'; publish();
+      await page.getByText('此消息已执行或移除。当前输入仍保留，可复制后关闭。', { exact: true }).waitFor();
+      assert.equal(await editor.inputValue(), '目标消失也保留可复制文字');
+      assert.equal(await page.getByRole('button', { name: '保存', exact: true }).isEnabled(), false);
+      await page.getByRole('button', { name: '取消', exact: true }).click();
+      await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+      state.interactions = [{ id: 'form', kind: 'form', title: 'Codex 需要你确认', server: 'fixture-service', message: '确认集成来源', replySupported: true, fields: [] }]; publish();
+      await page.getByText('来源：fixture-service', { exact: true }).waitFor();
+      await page.getByRole('button', { name: '收起待处理请求', exact: true }).click();
+      await page.getByRole('button', { name: '对话更多操作', exact: true }).click();
+      await page.keyboard.press('End');
+      assert.equal(await page.locator('.chat-menu button:not(:disabled)').last().evaluate(element => element === document.activeElement), true);
+      await page.keyboard.press('Escape');
+      assert.equal(await page.getByRole('button', { name: '对话更多操作', exact: true }).evaluate(element => element === document.activeElement), true);
+      await page.getByRole('button', { name: '对话更多操作', exact: true }).click();
+      await page.getByRole('menuitem', { name: '管理聊天', exact: true }).click();
+      await page.getByRole('button', { name: '关闭聊天管理', exact: true }).click();
+      await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+      assert.equal(await page.getByRole('button', { name: '对话更多操作', exact: true }).evaluate(element => element === document.activeElement), true);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await page.screenshot({ path: path.join(output, `detail-state-${desktop ? 'desktop' : 'mobile'}-${viewport.width}.png`), animations: 'disabled' });
+      await page.getByRole('button', { name: '对话更多操作', exact: true }).click();
+      await page.getByRole('menuitem', { name: '管理聊天', exact: true }).click();
+      await page.getByRole('button', { name: '标为未读并返回列表', exact: true }).click();
+      await page.waitForFunction(() => !new URL(location.href).searchParams.get('thread'));
+      const readCalls = state.calls.filter(call => call.query === '?action=read');
+      assert.deepEqual(readCalls.map(call => call.input), [{ read: false }]);
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
     finally { result.calls = state.calls; results.push(result); await context.close(); }
   }
