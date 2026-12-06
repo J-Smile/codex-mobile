@@ -48,12 +48,16 @@ function githubFixture(t) {
       return Response.json(asset, { status: 201 });
     }
     if (route === `releases/tags/${context.tag}` && method === 'GET') {
-      return state.release ? Response.json(state.release) : new Response('Not Found', { status: 404 });
+      return state.release && !state.release.draft ? Response.json(state.release) : new Response('Not Found', { status: 404 });
     }
     if (route === `git/ref/tags/${context.tag}`) {
       return state.tag ? Response.json(state.tag) : new Response('Not Found', { status: 404 });
     }
-    if (route === 'releases' && method === 'GET') return Response.json(state.published);
+    if (route === 'releases' && method === 'GET') {
+      const releases = [...state.published, ...(state.release?.draft ? [state.release] : [])];
+      const start = (Number(url.searchParams.get('page')) - 1) * 100;
+      return Response.json(releases.slice(start, start + 100));
+    }
     if (route === 'releases' && method === 'POST') {
       state.release = { ...JSON.parse(options.body), id: 7, assets: [], html_url: 'https://github.com/example/mobile/releases/tag/v0.5.1',
         upload_url: 'https://uploads.github.com/repos/example/mobile/releases/7/assets{?name,label}' };
@@ -99,7 +103,7 @@ test('正式版本按数值比较，拒绝重复、较旧版本和标签源码�
 
 test('不同运行的草稿不能接管，即使版本和源码相同', async t => {
   const state = githubFixture(t);
-  state.release = { draft: true, body: provenance.replace('/12', '/11') };
+  state.release = { tag_name: context.tag, draft: true, body: provenance.replace('/12', '/11') };
   await assert.rejects(checkRelease(context), /不属于本次源码和运行/);
   await assert.rejects(publishRelease(context, packages(t), '说明'), /不属于本次源码和运行/);
   assert.ok(state.calls.every(call => call.method === 'GET'));
@@ -144,6 +148,16 @@ test('上传中断保留草稿；重试只补齐附件，全部核对后才公�
   assert.equal(state.calls.filter(call => call.method === 'DELETE').length, 0);
 });
 
+test('未公开标签查不到时，翻页找到原草稿并验证来源', async t => {
+  const state = githubFixture(t);
+  state.published = Array.from({ length: 100 }, (_, index) => ({ tag_name: `v0.4.${index}`, draft: false, prerelease: false }));
+  state.release = { tag_name: context.tag, draft: true, body: provenance };
+  await checkRelease(context);
+  assert.ok(state.calls.every(call => call.method === 'GET'));
+  state.release.body = provenance.replace('/12', '/11');
+  await assert.rejects(checkRelease(context), /不属于本次源码和运行/);
+});
+
 test('发布重试确认已公开的本次产物，但不写入或覆盖正式附件', async t => {
   const state = githubFixture(t);
   const directory = packages(t);
@@ -184,4 +198,23 @@ test('原始错误节选保留失败断言和测试名，不把成功记录当�
   assert.match(excerpt, /test events.*FAILED/);
   assert.match(excerpt, /Elapsed/);
   assert.doesNotMatch(excerpt, /happy_path/);
+});
+
+test('浏览器断言和 Node 测试异常保留原因与首个位置，不只显示退出码', () => {
+  const excerpt = failureExcerpt([
+    '2026-12-05T10:10:39.282Z passed: happy_path',
+    '2026-12-05T10:10:39.283Z AssertionError [ERR_ASSERTION]: [{"text":"概览","width":30,"height":44}]',
+    '2026-12-05T10:10:39.284Z     at file:///source/tests/browser/usage-streaming.mjs:396:12',
+    '2026-12-05T10:10:39.285Z     at process.processImmediate (node:internal/timers:541:9)',
+    '2026-12-05T10:10:39.286Z \u001b[31m✖ releases recover after an interrupted upload (10ms)\u001b[0m',
+    '2026-12-05T10:10:39.287Z   TypeError: fetch failed',
+    '2026-12-05T10:10:39.288Z     at publishRelease (file:///source/scripts/ci.mjs:120:5)',
+    '2026-12-05T10:10:39.289Z ##[error]Process completed with exit code 1.',
+  ].join('\n'));
+  assert.match(excerpt, /AssertionError \[ERR_ASSERTION\].*"width":30/);
+  assert.match(excerpt, /usage-streaming\.mjs:396:12/);
+  assert.match(excerpt, /✖ releases recover after an interrupted upload/);
+  assert.match(excerpt, /TypeError: fetch failed/);
+  assert.match(excerpt, /ci\.mjs:120:5/);
+  assert.doesNotMatch(excerpt, /happy_path|node:internal|\u001b/);
 });

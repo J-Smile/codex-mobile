@@ -64,8 +64,20 @@ async function checkNewVersion(context) {
   }
 }
 
+async function findRelease(context) {
+  const published = await github(`releases/tags/${context.tag}`, { missing: true });
+  if (published) return published;
+  // 按标签查询仅返回已发布版本；草稿须从有权限访问的 Release 列表中查找。
+  for (let page = 1; ; page++) {
+    const releases = await github(`releases?per_page=100&page=${page}`);
+    const draft = releases.find(release => release.draft && release.tag_name === context.tag);
+    if (draft) return draft;
+    if (releases.length < 100) return null;
+  }
+}
+
 export async function checkRelease(context) {
-  const release = await github(`releases/tags/${context.tag}`, { missing: true });
+  const release = await findRelease(context);
   if (release && !release.draft) throw new Error(`正式版本 ${context.tag} 已发布，请提高版本号：${release.html_url}`);
   if (release) assertProvenance(release, context);
   await checkTag(context);
@@ -101,7 +113,7 @@ function checkAssets(assets, files) {
 
 export async function publishRelease(context, directory, notes) {
   const files = readPackages(directory, context.version);
-  let release = await github(`releases/tags/${context.tag}`, { missing: true });
+  let release = await findRelease(context);
   await checkTag(context);
   if (release) {
     assertProvenance(release, context);
@@ -148,9 +160,11 @@ export function latestJobs(jobs) {
 }
 
 export function failureExcerpt(log) {
+  const failure = /^(?:not ok |✖ |[A-Za-z]*Error(?: \[[A-Z_\d]+\])?:|error(?:\[|:)|thread .*panicked|assertion |called .*Err|test .*FAILED)|##\[error\]/;
   return log.replace(/\u001b\[[0-9;]*m/g, '').split(/\r?\n/)
     .map(line => line.replace(/^\d{4}-\d{2}-\d{2}T\S+\s+/, ''))
-    .filter(line => /^(?:not ok |error(?:\[|:)|Error:|thread .*panicked|assertion |called .*Err|test .*FAILED)|##\[error\]/.test(line))
+    .filter((line, index, lines) => failure.test(line.trimStart())
+      || (/^\s*at /.test(line) && index > 0 && failure.test(lines[index - 1].trimStart())))
     .slice(-10).map(line => line.slice(0, 1200)).join('\n');
 }
 

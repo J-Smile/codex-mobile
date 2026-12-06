@@ -399,6 +399,13 @@ fn main() {
                 let _ = workspace::resize(window);
             }
         })
-        .run(tauri::generate_context!())
-        .expect("无法启动 Codex Mobile 桌面程序");
+        .build(tauri::generate_context!())
+        .expect("无法启动 Codex Mobile 桌面程序")
+        .run(|_app, _event| {
+            // macOS 点击已运行应用的图标不会再启动进程，需要单独恢复窗口。
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                open_mobile(_app);
+            }
+        });
 }
