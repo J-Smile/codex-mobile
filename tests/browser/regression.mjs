@@ -89,6 +89,7 @@ const server = http.createServer(async (request, response) => {
         files: url.searchParams.get('query')?.toLowerCase().includes('review') ? [referencedFile] : [],
         pluginMessage: '当前连接未开放插件上下文。', browserMessage: '当前连接未开放浏览器上下文。' });
     }
+    if (url.pathname === '/api/thread-catalog' && url.searchParams.get('projectId') === 'older-project') return json({ threads: Array.from({ length: 6 }, (_, index) => ({ id: 'past-' + index, title: '较早项目聊天 ' + index, projectId: 'older-project', updatedAt: 100 - index })), nextCursor: null });
     if (url.pathname === '/api/thread-catalog') return json({ threads: scenario.references ? [source, referencedChat] : [source], nextCursor: null });
     if (url.pathname === '/api/threads') {
       if (request.method === 'GET' && scenario.desktopHistory && url.searchParams.get('cursor') === 'desktop-history') return json({ threads: Array.from({ length: 6 }, (_, index) => ({ id: 'past-' + index, title: '较早项目聊天 ' + index, projectId: 'older-project', updatedAt: 100 - index })), nextCursor: null });
@@ -314,6 +315,7 @@ async function verifyHistoryReturn(page) {
   await row.waitFor();
   assert.equal(await query.inputValue(), '隔离');
   await row.click();
+  await page.waitForURL(url => url.searchParams.get('thread') === source.id);
   await page.reload();
   await back.click();
   await page.getByRole('button', { name: '搜索聊天', exact: true }).waitFor();
@@ -1173,7 +1175,7 @@ try {
       });
       assert.notEqual(placeholder.color, resolvedMuted, '真实空输入状态采用更轻的占位颜色');
       assert.equal(await page.locator('.chat-pane').evaluate(element => getComputedStyle(element).borderTopLeftRadius), '12px');
-      await page.getByRole('heading', { name: 'Codex Mobile', exact: true }).waitFor();
+      await page.locator('.navigation-pane').getByRole('heading', { name: '聊天', exact: true }).waitFor();
       assert.equal(await page.locator('.chat-header .chat-host').innerText(), '本机');
       assert.equal(await page.locator('.chat-header .cwd-label').innerText(), project.label);
       assert.equal(await row.getAttribute('aria-current'), 'true');
@@ -1181,14 +1183,15 @@ try {
       const chat = await page.locator('.chat-pane').boundingBox();
       const compose = await input.boundingBox();
       assert.ok(nav.x + nav.width <= chat.x && compose.x >= chat.x && compose.y + compose.height <= viewport.height);
-      assert.ok((await row.boundingBox()).height <= 33, '桌面聊天列表保持紧凑单行');
-      const projectHeading = page.locator('.project-heading').first();
-      await projectHeading.hover();
-      assert.equal(await projectHeading.locator('.project-create').evaluate(element => getComputedStyle(element).opacity), '1');
-      await page.locator('.chat-header').hover();
-      assert.equal(await projectHeading.locator('.project-create').evaluate(element => getComputedStyle(element).opacity), '0');
-      await projectHeading.locator('.project-create').focus();
-      assert.equal(await projectHeading.locator('.project-create').evaluate(element => getComputedStyle(element).opacity), '1', '键盘聚焦显示项目操作');
+      assert.equal((await row.boundingBox()).height, 52, '桌面聊天行保留标题和所属项目');
+      assert.equal(await page.locator('.project-heading').count(), 0, '统一列表不再渲染项目预览树');
+      const projectFilter = page.locator('.project-filter');
+      await projectFilter.focus();
+      await projectFilter.press('Enter');
+      const projectDialog = page.getByRole('dialog', { name: '选择项目', exact: true });
+      await projectDialog.getByText(project.label, { exact: true }).waitFor();
+      await page.keyboard.press('Escape');
+      await projectDialog.waitFor({ state: 'hidden' });
       await input.fill('收起侧栏后保留的草稿');
       await page.getByRole('button', { name: '收起对话列表', exact: true }).click();
       assert.equal(await page.locator('.navigation-pane').isVisible(), false);
@@ -1235,12 +1238,13 @@ try {
       scenario.desktopHistory = true;
       await page.reload();
       await input.waitFor();
-      const olderProject = page.locator('[data-project-id="older-project"]');
-      await olderProject.scrollIntoViewIfNeeded();
-      await olderProject.getByText('较早项目聊天 4', { exact: true }).waitFor();
-      assert.equal(await olderProject.locator('.thread-button').count(), 5, '在聊天视图也为可见项目补齐五条历史预览');
-      assert.equal(await olderProject.getByText('较早项目聊天 5', { exact: true }).count(), 0);
-      assert.equal(calls.filter(call => call.scenario === scenario.name && call.viewport === viewport.width && call.query === '?cursor=desktop-history').length, 1, '项目补页共享一个游标，不重复全量刷新');
+      await page.locator('.project-filter').click();
+      await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button').filter({ hasText: '较早项目' }).click();
+      const olderProject = page.locator('.navigation-pane .browser-list');
+      await olderProject.getByText('较早项目聊天 5', { exact: true }).waitFor();
+      assert.equal(await olderProject.locator('.browser-thread').count(), 6, '项目范围显示全部六条聊天，不截为五条预览');
+      assert.equal(await input.innerText(), '', '筛选侧栏不改变已打开聊天的草稿');
+      assert.ok(calls.some(call => call.scenario === scenario.name && call.viewport === viewport.width && call.path === '/api/thread-catalog' && call.query === '?projectId=older-project'), '筛选读取选中项目的真实目录');
     } catch (error) {
       result.status = 'failed';
       result.error = error.stack || String(error);

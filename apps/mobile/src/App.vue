@@ -164,19 +164,16 @@ function toggleSearch() {
   search.value = ''; searchArchived.value = archivedCatalog.value; returnToSearch.value = false; searchAutofocus.value = true; searchOpen.value = true;
 }
 function closeSearch() { searchOpen.value = false; returnToSearch.value = false; search.value = ''; }
-let pendingSearchThread: DesktopThread | undefined;
+let afterSearchClosed: (() => void) | undefined;
 function selectSearchThread(thread: DesktopThread) {
-  pendingSearchThread = thread;
-  searchOpen.value = false;
-}
-function finishSearchClose() {
-  const thread = pendingSearchThread;
-  pendingSearchThread = undefined;
-  if (!thread) return;
-  // 先关闭模态层并恢复焦点，再切换横向页面，避免浏览器把聊天滚回列表。
   returnToSearch.value = !props.desktopWorkspace;
   openThread(thread);
   if (props.desktopWorkspace) search.value = '';
+}
+function finishSearchClose() {
+  const navigate = afterSearchClosed;
+  afterSearchClosed = undefined;
+  navigate?.();
 }
 const managementTarget = ref<DesktopThread | null>(null);
 function manageFromList(thread: DesktopThread) { managementTarget.value = thread; managementOpen.value = true; }
@@ -681,10 +678,16 @@ function backToPrevious() {
 async function activateConversation(threadId: string, projectId: string, saved?: ConversationFrame, thread?: DesktopThread) {
   if (!authenticated.value) return;
   if (!threadId) {
+    afterSearchClosed = undefined;
     openProjects(projectId);
     return;
   }
-  searchOpen.value = false;
+  if (searchOpen.value) {
+    // 搜索点击与浏览器前进共用关闭流程，先释放模态焦点再切换页面。
+    afterSearchClosed = () => { void activateConversation(threadId, projectId, saved, thread); };
+    searchOpen.value = false;
+    return;
+  }
   const enteredFromList = view.value !== 'chat';
   const switching = selectedId.value !== threadId;
   usageOpen.value = false;
