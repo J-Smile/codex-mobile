@@ -715,6 +715,7 @@ try {
       assert.equal(await page.getByRole('textbox', { name: '你的回复', exact: true }).inputValue(), '第一项未发送草稿');
       if (!desktop) assert.ok((await picker.boundingBox()).height >= 44, '手机请求选择器保留44px触控范围');
       const queueToggle = page.getByRole('button', { name: /待执行 1/ });
+      assert.ok(await queueToggle.isVisible(), '问题展开时仍能从队列入口切换');
       await queueToggle.click();
       await page.locator('.queue-row').getByText('引用聊天', { exact: true }).waitFor();
       await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).click();

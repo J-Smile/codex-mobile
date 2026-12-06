@@ -48,7 +48,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
     newChat: ref(false), navigationOpen: ref(false), usageOpen: ref(false), stickToBottom: ref(false), newOutput: ref(false),
     delegationOpen: ref(false), delegationError: ref(''), delegationSource: ref('未发送的草稿'), contextOpen: ref(false), sendMenu: ref(false), chatMenu: ref(false),
     composerMenu: ref(false), notice: ref(''),
-    booting: ref(false), settingsOpen: ref(false), updateSettingsOpen: ref(false), goalOpen: ref(false), modeBusy: ref(false),
+    booting: ref(false), managementOpen: ref(false), settingsOpen: ref(false), updateSettingsOpen: ref(false), goalOpen: ref(false), modeBusy: ref(false),
     scanOpen: ref(false), projectPickerOpen: ref(false), queueBusy: ref(false),
   };
   state.scroller = ref({ scrollTop: 0, clientHeight: 600, get scrollHeight() { return state.turns.value.length * 240; } });
@@ -1017,6 +1017,11 @@ test('正文加载到当前可见聊天后才标记已读，后台和切换后�
   await settled();
   assert.equal(app.readMarks.length, 1);
   app.document.hidden = false;
+  app.managementOpen.value = true;
+  app.applySnapshot(structuredClone(value));
+  await settled();
+  assert.equal(app.readMarks.length, 1, '管理面板中标未读时不自动消费');
+  app.managementOpen.value = false;
   app.applySnapshot(structuredClone(value));
   app.selectedId.value = 'other';
   await settled();

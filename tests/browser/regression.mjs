@@ -1002,7 +1002,7 @@ async function verifyFilePopover(page, viewport) {
   await popup.waitFor();
   assert.equal(await popup.locator('.file-summary-entry').count(), 4, '浮层列出全部文件');
   assert.equal(detailCalls(), beforeReads, '仅展开列表不读取文件详情');
-  assert.equal(await popup.evaluate(element => getComputedStyle(element).colorScheme), 'dark', '浮层滚动条沿深色配色');
+  assert.equal(await popup.evaluate(element => getComputedStyle(element).colorScheme), await page.locator('html').evaluate(element => getComputedStyle(element).colorScheme), '浮层跟随当前主题配色');
   assert.equal(await popup.evaluate(element => getComputedStyle(element).scrollbarWidth), 'none', '桌面文件浮层隐藏滚动条');
   assert.deepEqual(await page.locator('form.composer').boundingBox(), composer, '浮层不挤压输入框');
   const bounds = await popup.boundingBox(), anchor = await compact.boundingBox();

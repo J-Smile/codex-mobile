@@ -118,7 +118,7 @@ async function toggle() {
             <div v-if="message.preview.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in message.preview.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
             <p>{{ message.preview.text || (message.imageUrls.length ? message.imageUrls.length + ' 张图像' : '附件消息') }}</p>
             <div v-if="message.imageUrls.length" class="queued-images"><img v-for="(url, index) in message.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" loading="lazy" /></div>
-            <span v-if="message.attachmentCount" class="queued-attachment-count muted small">{{ message.attachmentCount }} 个附件</span>
+            <span v-if="message.attachmentCount && message.attachmentCount > Math.min(message.imageUrls.length, 2)" class="queued-attachment-count muted small">{{ message.attachmentCount }} 个附件</span>
           </div>
           <div class="queue-actions">
             <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="disabled || busy || loading" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M4 4v6h11m-4-4 4 4-4 4" /></svg><span>{{ active ? '引导' : '执行' }}</span></button>
@@ -184,9 +184,10 @@ async function toggle() {
 .queue-edit-actions button:disabled { opacity: .45; cursor: default; }
 .queue-editor { width: 100%; min-height: 120px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--sidebar); color: var(--text); font: inherit; resize: vertical; }
 .queued-content { display: flex; align-items: center; flex: 1; flex-wrap: wrap; min-width: 0; gap: 4px 8px; padding-block: 4px; }
-.queued-content p { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; }
+.queued-content p { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; }
 .queued-contexts { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; color: var(--muted); font-size: 12px; }
-.queued-content > .queued-contexts { flex-basis: 100%; }
+.queued-content > .queued-contexts { order: -2; flex-basis: 100%; }
+.queued-attachment-count { flex: none; white-space: nowrap; }
 .queued-contexts > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 6px; border-radius: 6px; background: var(--panel); }
 .queue-edit-recovery { display: grid; gap: 8px; min-width: 0; }
 .queue-edit-recovery p { margin: 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
