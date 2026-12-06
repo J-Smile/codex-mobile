@@ -7,6 +7,9 @@ updates:
       interval: "monthly"
     open-pull-requests-limit: 2
     ignore:
+      # Tauri 跨主、次版本需与 Rust crate 配套升级，补丁更新仍由 Dependabot 提供。
+      - dependency-name: "@tauri-apps/api"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
       # 当前 Vue 类型检查和组件测试依赖 TypeScript 5 的编译器 API，7.x 需单独迁移。
       - dependency-name: "typescript"
         versions: ["7.x"]
