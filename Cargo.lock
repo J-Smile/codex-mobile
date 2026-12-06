@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "codex-mobile-bridge"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "codex-mobile-desktop"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "codex-mobile-bridge",
  "serde",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "codex-mobile-relay"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
