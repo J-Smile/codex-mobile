@@ -170,7 +170,7 @@ docker compose --env-file deploy/relay/.env -f deploy/relay/compose.yaml up -d -
 
 ## 软件更新
 
-安装版每 15 分钟匿名读取本项目公开正式 Release，也可在桌面“设置 → 软件更新 → 检查更新”或手机“设置 → 在线升级”手动触发。无需 GitHub token，更新器不读取旧凭据。遇到请求限额可稍后重试，旧版升级器不可用时手动安装完整新版。
+安装版每 15 分钟匿名读取本项目公开正式 Release 的 `update.json` 更新清单，也可在桌面“设置 → 软件更新 → 检查更新”或手机“设置 → 在线升级”手动触发。清单和安装包使用 GitHub Release 文件直链，不调用 GitHub REST API，不使用加速线路，无需 GitHub token，更新器不读取旧凭据。旧版仍使用原更新方式；遇到 API 限流无法升级时，从 Releases 手动安装一次完整新版，保留用户数据。
 
 更新显示检查、下载、校验和解压的真实阶段；重复点击不启动第二次更新，失败保留阶段和原因。下载对应平台 ZIP 后检查 SHA-256 与运行资源，处理在途操作后切换。新版服务就绪才记录安装成功，失败仅可回退到满足当前连接边界的运行包；同一失败版本等待后续修复版本。
 
@@ -226,7 +226,7 @@ CI 的 Node 版本由工作流指定，Rust 版本由 `rust-toolchain.toml` 指�
 1. 执行 `npm run release:version -- 0.5.0`（示例），同步 npm、Cargo 与 Tauri 的版本。该命令不编译、不提交或推送。
 2. 更新工作流中的发布说明，运行 `npm run typecheck`、`npm run release:check` 及差异检查。版本检查也会核对锁文件中的 Tauri 配套版本与 Playwright 镜像版本，不触发编译。
 3. 按授权提交、推送，在 `main` 手动运行 **Build and release** 并勾选 **publish**。系统先检查来源、版本及已有 Release，再重新验证和打包本次固定的源码 SHA；改号前或其他提交的 CI 结果不能替代本次结果。
-4. 浏览器与两个平台全部通过后，系统上传本次运行的 Windows EXE/ZIP、macOS DMG/ZIP 及四个 SHA-256 文件，核对完整性和 GitHub 附件校验值后公开。Release 说明附源码 SHA 和原始 CI 链接，桌面拉取更高正式版。
+4. 浏览器与两个平台全部通过后，系统上传本次运行的 Windows EXE/ZIP、macOS DMG/ZIP、四个 SHA-256 文件及自动生成的 `update.json`，九项附件完整性和 GitHub 校验值全部核对后公开。清单包含版本、发布说明和两个平台 ZIP 的直链及 SHA-256；Release 说明附源码 SHA 和原始 CI 链接，桌面拉取更高正式版。
 
 也支持推送与源码版本一致的 `v*` 标签触发正式发布，标签必须指向已进入 main 的提交；同一版本选一种发布入口。手动运行未勾选 publish 时，即使选择标签也只验证。普通验证允许沿用当前开发版本，正式发布必须提高版本号。
 

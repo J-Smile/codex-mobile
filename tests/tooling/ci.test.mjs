@@ -31,7 +31,7 @@ function githubFixture(t) {
     process.env[key] = value;
     t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
   }
-  const state = { release: null, published: [], tag: null, calls: [], failUpload: null };
+  const state = { release: null, published: [], tag: null, calls: [], failUpload: null, uploads: new Map() };
   t.mock.method(globalThis, 'fetch', async (input, options) => {
     const url = new URL(input);
     const route = url.pathname.replace(/^\/repos\/[^/]+\/[^/]+\//, '');
@@ -44,6 +44,7 @@ function githubFixture(t) {
         return new Response('upload interrupted', { status: 503 });
       }
       const asset = { id: state.calls.length, name, state: 'uploaded', size: options.body.length, digest: digest(options.body) };
+      state.uploads.set(name, options.body);
       state.release.assets.push(asset);
       return Response.json(asset, { status: 201 });
     }
@@ -138,13 +139,50 @@ test('上传中断保留草稿；重试只补齐附件，全部核对后才公�
   const url = await publishRelease(context, directory, '用户可见的更新说明');
   assert.equal(url, state.release.html_url);
   assert.equal(state.release.draft, false);
-  assert.equal(state.release.assets.length, 8);
+  assert.equal(state.release.assets.length, 9);
   assert.equal(state.release.target_commitish, context.sha);
   assert.ok(state.release.body.includes(provenance));
   assert.ok(state.release.body.endsWith('GitHub 自动生成的提交记录'));
   assert.equal(state.release.generate_release_notes, true);
   assert.equal(state.calls.filter(call => call.method === 'POST' && call.route === 'releases').length, 1);
   assert.equal(state.calls.filter(call => call.method === 'PATCH').length, 1);
+  assert.equal(state.calls.filter(call => call.method === 'DELETE').length, 0);
+});
+
+test('静态更新清单绑定已核验的双平台 ZIP、直链、摘要和发布说明', async t => {
+  const state = githubFixture(t);
+  const directory = packages(t);
+  await publishRelease(context, directory, '更新说明\n\n- 修复匿名 API 限流');
+  const manifest = JSON.parse(state.uploads.get('update.json').toString());
+  assert.equal(manifest.version, context.version);
+  assert.equal(manifest.notes, '更新说明\n\n- 修复匿名 API 限流');
+  assert.deepEqual(manifest.assets.map(asset => asset.name), [
+    `codex-mobile-${context.version}-windows-x64.zip`,
+    `codex-mobile-${context.version}-macos-arm64.zip`,
+  ]);
+  for (const asset of manifest.assets) {
+    assert.equal(asset.url, `https://github.com/example/mobile/releases/download/v${context.version}/${asset.name}`);
+    assert.equal(asset.sha256, digest(fs.readFileSync(path.join(directory, asset.name))).slice(7));
+  }
+  assert.equal(state.release.assets.find(asset => asset.name === 'update.json').digest,
+    digest(state.uploads.get('update.json')));
+  assert.equal(fs.existsSync(path.join(directory, 'update.json')), false);
+});
+
+test('清单上传失败不公开，重试只补清单且保持已核验安装包', async t => {
+  const state = githubFixture(t);
+  const directory = packages(t);
+  state.failUpload = 'update.json';
+  await assert.rejects(publishRelease(context, directory, '更新说明'), /HTTP 503/);
+  assert.equal(state.release.draft, true);
+  assert.equal(state.release.assets.length, 8);
+  const packageIds = state.release.assets.map(asset => asset.id);
+  state.calls.length = 0;
+  await publishRelease(context, directory, '更新说明');
+  assert.equal(state.release.draft, false);
+  assert.equal(state.release.assets.length, 9);
+  assert.deepEqual(state.release.assets.slice(0, 8).map(asset => asset.id), packageIds);
+  assert.equal(state.calls.filter(call => call.method === 'POST').length, 1);
   assert.equal(state.calls.filter(call => call.method === 'DELETE').length, 0);
 });
 

@@ -257,6 +257,7 @@ try {
 
   for (const viewport of [{ width: 1440, height: 900 }, { width: 1000, height: 840 }, { width: 720, height: 580 }, { width: 390, height: 844 }, { width: 320, height: 720 }, { width: 844, height: 390 }]) {
     await page.setViewportSize(viewport);
+    assert.deepEqual(await page.locator('#management').boundingBox(), { x: 0, y: 0, ...viewport }, '设置应占满当前窗口，不能作为右侧分栏显示');
     for (const section of ['computers', 'home', 'remote', 'general', 'appearance', 'updates']) {
       await page.locator('[data-setting="' + section + '"]').click();
       assert.equal(await page.locator('.settings-panel:visible').count(), 1);

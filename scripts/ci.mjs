@@ -113,6 +113,18 @@ function checkAssets(assets, files) {
 
 export async function publishRelease(context, directory, notes) {
   const files = readPackages(directory, context.version);
+  // 静态清单随安装包一起核对和发布，客户端无需调用 GitHub API。
+  const manifest = Buffer.from(JSON.stringify({
+    version: context.version,
+    notes: notes.trim(),
+    assets: files.filter(file => file.name.endsWith('.zip')).map(file => ({
+      name: file.name,
+      url: `${context.serverUrl}/${context.repository}/releases/download/${context.tag}/${file.name}`,
+      sha256: file.digest.slice(7),
+    })),
+  }, null, 2) + '\n');
+  files.push({ name: 'update.json', size: manifest.length,
+    digest: `sha256:${createHash('sha256').update(manifest).digest('hex')}`, data: manifest });
   let release = await findRelease(context);
   await checkTag(context);
   if (release) {
@@ -137,7 +149,7 @@ export async function publishRelease(context, directory, notes) {
     if (previous) await github(`releases/assets/${previous.id}`, { method: 'DELETE' });
     const upload = new URL(release.upload_url.replace(/\{.*$/, ''));
     upload.searchParams.set('name', file.name);
-    await github(upload.href, { method: 'POST', body: fs.readFileSync(path.join(directory, file.name)) });
+    await github(upload.href, { method: 'POST', body: file.data ?? fs.readFileSync(path.join(directory, file.name)) });
   }
   release = await github(`releases/${release.id}`);
   assertProvenance(release, context);

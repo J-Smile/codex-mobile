@@ -42,14 +42,12 @@ pub(crate) fn set_workspace_theme(app: tauri::AppHandle, theme: WorkspaceTheme) 
     Ok(())
 }
 
-// 聊天占满系统标题栏内的内容区；管理面板由宿主协调原生子视图边界。
+// 设置与聊天共用整个内容区；打开设置时隐藏聊天，保留原视图供返回时恢复。
 #[derive(Default)]
 pub(crate) struct WorkspaceLayout {
     pub active: Option<&'static str>,
     pub panel: bool,
 }
-const PANEL_WIDTH: f64 = 720.0;
-const PANEL_BREAKPOINT: f64 = 1100.0;
 const WORKSPACES: [&str; 2] = ["workspace-local", "workspace-remote"];
 
 pub(crate) fn resize(window: &tauri::Window) -> Result<()> {
@@ -59,19 +57,14 @@ pub(crate) fn resize(window: &tauri::Window) -> Result<()> {
         .to_logical::<f64>(window.scale_factor().map_err(window_error)?);
     let state = window.state::<AppState>();
     let layout = state.workspace_layout.lock().unwrap();
-    let width = if layout.panel {
-        (size.width - PANEL_WIDTH).max(1.0)
-    } else {
-        size.width
-    };
     for label in WORKSPACES {
         if let Some(view) = window.app_handle().get_webview(label) {
             view.set_bounds(tauri::Rect {
                 position: LogicalPosition::new(0.0, 0.0).into(),
-                size: LogicalSize::new(width, size.height.max(1.0)).into(),
+                size: LogicalSize::new(size.width, size.height.max(1.0)).into(),
             })
             .map_err(window_error)?;
-            if layout.active == Some(label) && (!layout.panel || size.width >= PANEL_BREAKPOINT) {
+            if layout.active == Some(label) && !layout.panel {
                 view.show().map_err(window_error)?;
             } else {
                 view.hide().map_err(window_error)?;

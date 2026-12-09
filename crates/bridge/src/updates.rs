@@ -22,7 +22,8 @@ mod macos;
 mod windows;
 
 const WINDOWS_EXECUTABLE: &str = "Codex Mobile.exe";
-const RELEASE_URL: &str = "https://api.github.com/repos/J-Smile/codex-mobile/releases/latest";
+const MANIFEST_URL: &str =
+    "https://github.com/J-Smile/codex-mobile/releases/latest/download/update.json";
 
 struct PreparationProgress {
     started: Instant,
@@ -88,6 +89,18 @@ pub struct ReleasePreview {
     pub notes: String,
     pub published_at: Option<String>,
 }
+#[derive(Deserialize)]
+struct ReleaseManifest {
+    version: String,
+    notes: String,
+    assets: Vec<ReleaseAsset>,
+}
+#[derive(Deserialize)]
+struct ReleaseAsset {
+    name: String,
+    url: String,
+    sha256: String,
+}
 fn release_name(version: &str) -> String {
     let platform = if cfg!(windows) {
         "windows"
@@ -139,10 +152,9 @@ impl Updates {
                 if asset {
                     "application/octet-stream"
                 } else {
-                    "application/vnd.github+json"
+                    "application/json"
                 },
             )
-            .header("X-GitHub-Api-Version", "2022-11-28")
             .timeout(timeout)
             .send()
             .await?)
@@ -152,12 +164,12 @@ impl Updates {
         F: FnMut(Value) -> R,
         R: Future<Output = ()>,
     {
-        self.prepare_from(current, RELEASE_URL, report).await
+        self.prepare_from(current, MANIFEST_URL, report).await
     }
     async fn prepare_from<F, R>(
         &self,
         current: &str,
-        release_url: &str,
+        manifest_url: &str,
         mut report: F,
     ) -> Result<Option<Candidate>>
     where
@@ -173,43 +185,40 @@ impl Updates {
                 ));
             }
             let response = self
-                .get(release_url, false, Duration::from_secs(15))
+                .get(manifest_url, false, Duration::from_secs(15))
                 .await?;
             if response.status() == reqwest::StatusCode::NOT_FOUND {
                 return Err(BridgeError::unavailable(
-                    "尚无可读取的正式版本，请等待发布后重试。",
+                    "尚无可读取的更新清单，请等待发布后重试。",
                 ));
             }
             if matches!(response.status().as_u16(), 403 | 429) {
                 return Err(BridgeError::unavailable(
-                    "GitHub 暂时限制了更新请求，请稍后重试。",
+                    "GitHub 暂时无法提供更新文件，请稍后重试。",
                 ));
             }
             if !response.status().is_success() {
                 return Err(BridgeError::unavailable(format!(
-                    "检查公开仓库版本失败（HTTP {}）。",
+                    "读取更新清单失败（HTTP {}）。",
                     response.status().as_u16()
                 )));
             }
-            let release: Value = response.json().await?;
-            let version = release["tag_name"]
-                .as_str()
-                .unwrap_or("")
-                .trim_start_matches('v');
+            let release: ReleaseManifest = response
+                .json()
+                .await
+                .map_err(|_| BridgeError::unavailable("更新清单格式无效。"))?;
+            let version = release.version.as_str();
             let candidate = semver::Version::parse(version)
                 .map_err(|_| BridgeError::unavailable("正式版本编号无效。"))?;
             let current = semver::Version::parse(current)
                 .map_err(|_| BridgeError::unavailable("当前版本编号无效。"))?;
-            if release["draft"] == true
-                || release["prerelease"] == true
-                || !candidate.pre.is_empty()
-            {
+            if !candidate.pre.is_empty() {
                 return Ok(None);
             }
             *self.release.write().await = Some(ReleasePreview {
                 version: version.into(),
-                notes: release["body"].as_str().unwrap_or("").into(),
-                published_at: release["published_at"].as_str().map(String::from),
+                notes: release.notes.clone(),
+                published_at: None,
             });
             if candidate <= current {
                 return Ok(None);
@@ -223,43 +232,21 @@ impl Updates {
             }
             let name = release_name(version);
             let archive_name = format!("{name}.zip");
-            let asset = |name: &str| -> Result<String> {
-                let a = release["assets"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|a| a["name"] == name)
-                    .ok_or_else(|| {
-                        BridgeError::unavailable(format!("正式版本缺少更新文件：{name}"))
-                    })?;
-                let id = a["id"]
-                    .as_u64()
-                    .filter(|id| *id > 0)
-                    .ok_or_else(|| BridgeError::unavailable("更新文件编号无效。"))?;
-                let releases = release_url
-                    .strip_suffix("/latest")
-                    .ok_or_else(|| BridgeError::unavailable("更新来源地址无效。"))?;
-                let url = format!("{releases}/assets/{id}");
-                if a["url"] != url {
-                    return Err(BridgeError::unavailable("更新文件地址无效。"));
-                }
-                Ok(url)
-            };
-            let archive_url = asset(&archive_name)?;
-            let checksum_url = asset(&format!("{archive_name}.sha256"))?;
-            let checksum = self
-                .get(&checksum_url, true, Duration::from_secs(15))
-                .await?
-                .error_for_status()?
-                .text()
-                .await?;
-            let pieces = checksum.split_whitespace().collect::<Vec<_>>();
-            if pieces.len() != 2
-                || pieces[1] != archive_name
-                || pieces[0].len() != 64
-                || !pieces[0].bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                return Err(BridgeError::unavailable("更新校验文件格式不正确。"));
+            let asset = release
+                .assets
+                .iter()
+                .find(|asset| asset.name == archive_name)
+                .ok_or_else(|| {
+                    BridgeError::unavailable(format!("正式版本缺少更新文件：{archive_name}"))
+                })?;
+            let releases = manifest_url
+                .strip_suffix("/latest/download/update.json")
+                .ok_or_else(|| BridgeError::unavailable("更新来源地址无效。"))?;
+            if asset.url != format!("{releases}/download/v{version}/{archive_name}") {
+                return Err(BridgeError::unavailable("更新文件地址无效。"));
+            }
+            if asset.sha256.len() != 64 || !asset.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(BridgeError::unavailable("更新清单的 SHA256 格式不正确。"));
             }
             let versions = self.directory.join("updates/native");
             tokio::fs::create_dir_all(&versions).await?;
@@ -282,7 +269,7 @@ impl Updates {
                 progress.start("downloading");
                 report(progress.snapshot()).await;
                 let response = self
-                    .get(&archive_url, true, Duration::from_secs(300))
+                    .get(&asset.url, true, Duration::from_secs(300))
                     .await?
                     .error_for_status()?;
                 progress.total = response.content_length().filter(|total| *total > 0);
@@ -307,7 +294,7 @@ impl Updates {
                 report(progress.snapshot()).await;
                 progress.start("verifying");
                 report(progress.snapshot()).await;
-                if hex::encode(hash.finalize()) != pieces[0].to_lowercase() {
+                if hex::encode(hash.finalize()) != asset.sha256.to_lowercase() {
                     return Err(BridgeError::unavailable("更新包 SHA256 校验失败。"));
                 }
                 progress.start("extracting");
@@ -861,25 +848,28 @@ mod tests {
         archive: Vec<u8>,
         known_length: bool,
         valid_hash: bool,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        use axum::{body::Body, response::Response, Json};
+        change_manifest: impl FnOnce(&mut Value),
+    ) -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        use axum::{body::Body, extract::Request, middleware::Next, response::Response, Json};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let url = format!("{origin}/releases/latest");
+        let url = format!("{origin}/releases/latest/download/update.json");
         let archive_name = format!("{}.zip", release_name("9.9.9"));
+        let archive_path = format!("/releases/download/v9.9.9/{archive_name}");
         let hash = if valid_hash {
             hex::encode(Sha256::digest(&archive))
         } else {
             "0".repeat(64)
         };
-        let checksum = format!("{hash} {archive_name}");
-        let release = json!({"tag_name":"v9.9.9","draft":false,"prerelease":false,"assets":[
-            {"id":1,"name":archive_name,"url":format!("{origin}/releases/assets/1")},
-            {"id":2,"name":format!("{archive_name}.sha256"),"url":format!("{origin}/releases/assets/2")}
+        let mut release = json!({"version":"9.9.9","notes":"静态更新说明","assets":[
+            {"name":archive_name,"url":format!("{origin}{archive_path}"),"sha256":hash}
         ]});
+        change_manifest(&mut release);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let received = requests.clone();
         let app = Router::new()
             .route(
-                "/releases/latest",
+                "/releases/latest/download/update.json",
                 get(move |headers: HeaderMap| {
                     assert!(!headers.contains_key("authorization"));
                     let release = release.clone();
@@ -887,15 +877,7 @@ mod tests {
                 }),
             )
             .route(
-                "/releases/assets/2",
-                get(move |headers: HeaderMap| {
-                    assert!(!headers.contains_key("authorization"));
-                    let checksum = checksum.clone();
-                    async move { checksum }
-                }),
-            )
-            .route(
-                "/releases/assets/1",
+                &archive_path,
                 get(move |headers: HeaderMap| {
                     assert!(!headers.contains_key("authorization"));
                     let bytes = archive.clone();
@@ -913,11 +895,20 @@ mod tests {
                         }
                     }
                 }),
-            );
+            )
+            .layer(axum::middleware::from_fn(
+                move |request: Request, next: Next| {
+                    received
+                        .lock()
+                        .unwrap()
+                        .push(request.uri().path().to_owned());
+                    async move { next.run(request).await }
+                },
+            ));
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        (url, server)
+        (url, server, requests)
     }
 
     #[tokio::test]
@@ -925,7 +916,8 @@ mod tests {
         for known_length in [true, false] {
             let archive = update_archive("9.9.9", false);
             let size = archive.len() as u64;
-            let (url, server) = simulated_release(archive, known_length, true).await;
+            let (url, server, requests) =
+                simulated_release(archive, known_length, true, |_| {}).await;
             let directory = tempfile::tempdir().unwrap();
             let updates = Updates::new(directory.path().into(), true).unwrap();
             std::fs::write(directory.path().join("github-token"), [0xff, 0xfe]).unwrap();
@@ -943,6 +935,17 @@ mod tests {
                 .unwrap();
             assert_eq!(candidate.version, "9.9.9");
             assert!(candidate.executable.is_file());
+            assert_eq!(
+                updates.release.read().await.as_ref().unwrap().notes,
+                "静态更新说明"
+            );
+            assert_eq!(
+                *requests.lock().unwrap(),
+                vec![
+                    "/releases/latest/download/update.json".to_owned(),
+                    format!("/releases/download/v9.9.9/{}.zip", release_name("9.9.9")),
+                ]
+            );
             let snapshots = observed.lock().unwrap();
             assert!(snapshots.iter().all(|state| state["phase"] == "checking"));
             let mut stages = snapshots
@@ -988,8 +991,13 @@ mod tests {
         for (valid_hash, unsafe_entry, expected) in
             [(false, false, "SHA256"), (true, true, "越界路径")]
         {
-            let (url, server) =
-                simulated_release(update_archive("9.9.9", unsafe_entry), true, valid_hash).await;
+            let (url, server, _) = simulated_release(
+                update_archive("9.9.9", unsafe_entry),
+                true,
+                valid_hash,
+                |_| {},
+            )
+            .await;
             let directory = tempfile::tempdir().unwrap();
             let updates = Updates::new(directory.path().into(), true).unwrap();
             let error = updates
@@ -1009,6 +1017,163 @@ mod tests {
                 0
             );
             assert!(!directory.path().join("updates/native/outside.txt").exists());
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn static_manifest_rejects_invalid_metadata_before_downloading() {
+        for (field, value, expected) in [
+            ("version", "invalid", "版本编号"),
+            ("url", "https://example.invalid/package.zip", "文件地址"),
+            (
+                "url",
+                "https://api.github.com/repos/J-Smile/codex-mobile/releases/assets/1",
+                "文件地址",
+            ),
+            (
+                "url",
+                "https://github.com/J-Smile/codex-mobile/releases/download/v9.9.8/package.zip",
+                "文件地址",
+            ),
+            ("name", "other-platform.zip", "缺少更新文件"),
+            ("sha256", "invalid", "SHA256 格式"),
+        ] {
+            let (url, server, requests) =
+                simulated_release(update_archive("9.9.9", false), true, true, |manifest| {
+                    if field == "version" {
+                        manifest[field] = json!(value);
+                    } else {
+                        manifest["assets"][0][field] = json!(value);
+                    }
+                })
+                .await;
+            let directory = tempfile::tempdir().unwrap();
+            let updates = Updates::new(directory.path().into(), true).unwrap();
+            let error = updates
+                .prepare_from("0.5.4", &url, |_| async {})
+                .await
+                .unwrap_err();
+            assert!(error.message.contains(expected), "{}", error.message);
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert!(!directory.path().join("updates/native").exists());
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn static_manifest_preserves_version_checks_preview_and_prepared_package_reuse() {
+        let (url, server, requests) =
+            simulated_release(update_archive("9.9.9", false), true, true, |_| {}).await;
+        let directory = tempfile::tempdir().unwrap();
+        let updates = Updates::new(directory.path().into(), true).unwrap();
+        for current in ["9.9.9", "10.0.0"] {
+            assert!(updates
+                .prepare_from(current, &url, |_| async {})
+                .await
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        let preview = updates.release.read().await.clone().unwrap();
+        assert_eq!(preview.version, "9.9.9");
+        assert_eq!(preview.notes, "静态更新说明");
+        assert!(preview.published_at.is_none());
+        let candidate = updates
+            .prepare_from("0.5.4", &url, |_| async {})
+            .await
+            .unwrap()
+            .unwrap();
+        let reused = updates
+            .prepare_from("0.5.4", &url, |_| async {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.root, candidate.root);
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|url| url.ends_with(".zip"))
+                .count(),
+            1
+        );
+        write_private(
+            &directory.path().join("updates/native/installed.json"),
+            &serde_json::to_vec(&Installation {
+                current: candidate,
+                previous: None,
+                failed_version: Some("9.9.9".into()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(updates
+            .prepare_from("0.5.4", &url, |_| async {})
+            .await
+            .unwrap_err()
+            .message
+            .contains("上次启动失败"));
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|url| url.ends_with(".zip"))
+                .count(),
+            1
+        );
+        server.abort();
+
+        let (url, server, requests) =
+            simulated_release(update_archive("9.9.9", false), true, true, |manifest| {
+                manifest["version"] = json!("9.9.9-beta.1")
+            })
+            .await;
+        assert!(updates
+            .prepare_from("0.5.4", &url, |_| async {})
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn static_manifest_errors_do_not_fall_back_to_the_api_or_report_current() {
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::FORBIDDEN,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::OK,
+        ] {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let received = calls.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}/releases/latest/download/update.json",
+                listener.local_addr().unwrap()
+            );
+            let app = Router::new().fallback(move || {
+                received.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async move { (status, "not a manifest") }
+            });
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let directory = tempfile::tempdir().unwrap();
+            let updates = Updates::new(directory.path().into(), true).unwrap();
+            let error = updates
+                .prepare_from("0.5.4", &url, |_| async {})
+                .await
+                .unwrap_err();
+            assert!(error.message.contains(if status == StatusCode::OK {
+                "格式无效"
+            } else {
+                "重试"
+            }));
+            assert!(updates.release.read().await.is_none());
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert!(!directory.path().join("updates/native").exists());
             server.abort();
         }
     }
@@ -1079,8 +1244,8 @@ mod tests {
             assert_eq!(
                 *observed.lock().unwrap(),
                 vec![
-                    (false, "application/vnd.github+json".into()),
-                    (false, "application/vnd.github+json".into()),
+                    (false, "application/json".into()),
+                    (false, "application/json".into()),
                     (false, "application/octet-stream".into()),
                 ]
             );
