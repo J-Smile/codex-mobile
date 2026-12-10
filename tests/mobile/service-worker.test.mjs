@@ -45,7 +45,7 @@ function fixture({ activeWorker = false } = {}) {
   };
   const source = fs.readFileSync(new URL('../../shared/public/sw.js', import.meta.url), 'utf8')
     .replace('__BUILD_VERSION__', 'new').replace('__BUILD_ASSETS__', JSON.stringify(['/assets/app-new.js', '/assets/app-new.css']));
-  vm.runInNewContext(source, { self, caches, fetch, URL, Response, MessageChannel, setTimeout, clearTimeout });
+  vm.runInNewContext(source, { self, caches, fetch, URL, URLSearchParams, Response, MessageChannel, setTimeout, clearTimeout });
   async function event(name, url, mode = 'cors') {
     const pending = [];
     let response;
@@ -55,10 +55,10 @@ function fixture({ activeWorker = false } = {}) {
     await Promise.all(pending);
     return result;
   }
-  async function click(threadId) {
+  async function click(threadId, scope) {
     const pending = [];
     let closed = false;
-    listeners.get('notificationclick')({ notification: { data: { threadId }, close: () => { closed = true; } }, waitUntil: promise => pending.push(promise) });
+    listeners.get('notificationclick')({ notification: { data: { threadId, ...scope }, close: () => { closed = true; } }, waitUntil: promise => pending.push(promise) });
     await Promise.all(pending);
     assert.equal(closed, true);
   }
@@ -172,6 +172,16 @@ test('没有手机窗口时带对话参数启动，并向可能被复用的窗�
   await f.click('target /对话');
   assert.equal(new URL(f.opened[0]).searchParams.get('thread'), 'target /对话');
   assert.deepEqual(JSON.parse(JSON.stringify(f.posted)), [{ type: 'codex-open-thread', threadId: 'target /对话' }]);
+});
+
+test('另一台电脑的通知保留当前窗口，把账号和聊天只放在新窗口的片段中', async () => {
+  const f = fixture();
+  f.windows.push({ url: 'https://mobile.example/?desktop=previous#thread=same-id', focus: () => assert.fail('不能占用另一台电脑的窗口') });
+  await f.click('same-id', { desktop: 'office', account: 'current' });
+  const url = new URL(f.opened[0]);
+  assert.equal(url.search, '?desktop=office');
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(url.hash.slice(1))), { thread: 'same-id', account: 'current' });
+  assert.deepEqual(JSON.parse(JSON.stringify(f.posted)), [{ type: 'codex-open-thread', threadId: 'same-id', desktop: 'office', account: 'current' }]);
 });
 
 test('测试通知只打开应用，不覆盖当前对话', async () => {

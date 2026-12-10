@@ -31,6 +31,27 @@ test('stream refresh preserves choices, free text, current question and minimize
   assert.equal(draft.minimized, true);
 });
 
+test('编辑期间只收起新到的可答请求，同一请求的明确选择在刷新、切聊天后保留', () => {
+  const state = new InteractionReplyState(), first = question(), second = question({ id: 'second' });
+  state.sync('chat', [first], true, true);
+  assert.equal(state.drafts[first.id].minimized, true);
+  state.sync('chat', [first]);
+  assert.equal(state.drafts[first.id].minimized, true, '离开编辑器也不擅自展开');
+  state.select(first.id);
+  state.sync('chat', [first, second], true, true);
+  assert.equal(state.drafts[first.id].minimized, false, '后续快照不收起已打开的请求');
+  assert.equal(state.drafts[second.id].minimized, true);
+  state.sync('other', [second]);
+  assert.equal(state.drafts[second.id].minimized, false, '空闲聊天仍自动展开');
+  state.sync('chat', [first, second]);
+  assert.equal(state.drafts[second.id].minimized, true);
+  const readonly = question({ id: 'readonly', replySupported: false });
+  state.sync('chat', [readonly], true, true);
+  assert.equal(state.drafts[readonly.id].minimized, false);
+  state.sync('chat', [{ ...readonly, replySupported: true }], true, true);
+  assert.equal(state.drafts[readonly.id].minimized, true, '已展示的只读请求在编辑期间取得回复权');
+});
+
 test('successful replies disappear immediately and stale snapshots cannot resurrect them', () => {
   const state = new InteractionReplyState(), entry = question();
   state.sync('thread-a', [entry]);
@@ -81,7 +102,9 @@ test('切换聊天隔离同 ID 请求，返回保留未提交答案，旧回执�
   state.sync('thread-a', [entry]);
   assert.deepEqual(state.pending, []);
   state.sync('thread-b', [], false);
-  assert.deepEqual(state.visible, []);
+  assert.equal(state.visible[0].id, entry.id);
+  assert.deepEqual(state.pending, []);
+  assert.equal(state.begin(entry), undefined);
   state.sync('thread-b', [question()]);
   assert.equal(state.drafts[entry.id].text.details, '另一聊天答案');
 });
@@ -130,6 +153,30 @@ test('a removed request closes immediately and cannot be submitted from its depa
   state.sync('thread-a', []);
   assert.deepEqual(state.pending, []);
   assert.equal(state.begin(entry), undefined);
+  state.sync('thread-a', [{ ...entry, replySupported: false }]);
+  assert.equal(state.begin(entry), undefined, '同一请求已撤销回复权时也拒绝旧控件');
+});
+
+test('原生快照只确认异步问题，保留同聊天审批等待共享控制核对；新 generation 重新填写', () => {
+  const state = new InteractionReplyState();
+  const shared = question({ id: 'generation-1' });
+  const native = question({ id: 'async-id', source: 'async-message' });
+  state.sync('chat', [shared]);
+  state.drafts[shared.id].text.details = '保留原审批草稿';
+  state.sync('chat', [native], 'async');
+  assert.equal(state.active.id, native.id);
+  assert.deepEqual(state.pending, [native]);
+  assert.equal(state.begin(shared), undefined);
+  state.sync('chat', [], 'async');
+  assert.equal(state.active.id, shared.id);
+  assert.deepEqual(state.pending, []);
+  assert.equal(state.drafts[shared.id].text.details, '保留原审批草稿');
+  state.sync('chat', [shared]);
+  assert.equal(state.drafts[shared.id].text.details, '保留原审批草稿');
+  state.sync('chat', [question({ id: 'generation-2' })]);
+  assert.equal(state.drafts[shared.id], undefined);
+  assert.deepEqual(state.drafts['generation-2'].text, {});
+  assert.equal(state.begin(shared), undefined);
 });
 
 test('custom answer overrides a radio choice only when explicitly selected, and blanks stay incomplete', () => {
@@ -180,6 +227,47 @@ function fixture(t, entries, responder = async () => ({ resolved: true })) {
   return { props, app, calls, events };
 }
 
+test('请求到达保留编辑，主动展开后收起或电脑解决会恢复来源；切聊天放弃旧焦点', async t => {
+  const f = fixture(t, []);
+  let editing = true, restored = 0, focused = 0;
+  f.props.composer = { isEditing: () => editing, captureFocus: () => editing ? () => { editing = true; restored++; } : undefined };
+  f.app.responseBody.value = { focus() { focused++; } };
+  const entry = question();
+  f.props.interactions = [entry]; await settled();
+  assert.equal(f.app.minimized.value, true);
+  assert.equal(f.events.at(-1)[1].expanded, false);
+  async function openFromEditor() {
+    f.app.rememberEditor();
+    editing = false;
+    await f.app.expand();
+    assert.equal(f.events.at(-1)[1].expanded, true);
+  }
+  await openFromEditor();
+  f.app.minimize(); await settled();
+  assert.equal(restored, 1);
+  await openFromEditor();
+  f.props.interactions = []; await settled();
+  assert.equal(restored, 2);
+  await f.app.submit(); assert.equal(f.calls.length, 0);
+  f.props.interactions = [entry]; await settled();
+  await openFromEditor();
+  f.props.threadId = 'other'; f.props.ready = false; f.props.interactions = []; await settled();
+  assert.equal(restored, 2);
+  assert.equal(focused, 3);
+});
+
+test('连接恢复时正在编辑，保留原请求答案并等待主动展开', async t => {
+  const f = fixture(t, [question()]);
+  f.app.draft.value.text.details = '保留答案';
+  f.props.disabled = true; await settled();
+  f.props.composer = { isEditing: () => true };
+  f.props.disabled = false; await settled();
+  assert.equal(f.app.minimized.value, true);
+  assert.equal(f.events.at(-1)[1].expanded, false);
+  assert.equal(f.app.draft.value.text.details, '保留答案');
+  assert.equal(f.calls.length, 0);
+});
+
 test('组件切换聊天等待真实快照时保留草稿，返回后恢复并清理已结束请求', async t => {
   const f = fixture(t, [question({ source: 'async-message' })]);
   f.app.draft.value.step = 1;
@@ -192,7 +280,9 @@ test('组件切换聊天等待真实快照时保留草稿，返回后恢复并�
   f.app.draft.value.text.details = '另一个聊天';
   f.props.threadId = 'isolated-chat'; f.props.ready = false; f.props.interactions = [];
   await settled();
-  assert.equal(f.app.active.value, undefined);
+  assert.equal(f.app.checking.value, true);
+  assert.equal(f.app.active.value.id, 'request-1');
+  assert.equal(f.events.at(-1)[1].expanded, false);
   f.props.interactions = [question({ source: 'async-message' })]; f.props.ready = true;
   await settled();
   assert.equal(f.app.draft.value.step, 1);
@@ -201,6 +291,45 @@ test('组件切换聊天等待真实快照时保留草稿，返回后恢复并�
   await settled();
   assert.equal(f.app.active.value, undefined);
   assert.equal(f.app.replies.drafts['request-1'], undefined);
+});
+
+test('断线和历史空卡只进入核对，保留原草稿；重新连接时保留编辑，电脑已解决才移除', async t => {
+  const entry = question();
+  const f = fixture(t, [entry]);
+  f.app.selectOption(0);
+  f.app.draft.value.text.details = '手机已填写';
+  f.props.ready = false; await settled();
+  assert.equal(f.app.checking.value, true);
+  assert.equal(f.events.at(-1)[1].expanded, false);
+  await f.app.submit();
+  f.props.interactions = []; await settled();
+  assert.equal(f.app.active.value.id, entry.id);
+  assert.equal(f.app.draft.value.text.details, '手机已填写');
+  f.props.composer = { isEditing: () => true };
+  f.props.interactions = [question()]; f.props.ready = true; await settled();
+  assert.equal(f.app.checking.value, false);
+  assert.equal(f.app.minimized.value, true);
+  assert.equal(f.app.draft.value.choices.choice, 0);
+  f.props.ready = false; await settled();
+  f.props.ready = true; f.props.interactions = []; await settled();
+  assert.equal(f.app.active.value, undefined);
+  assert.equal(f.app.replies.drafts[entry.id], undefined);
+  assert.equal(f.calls.length, 0);
+});
+
+test('同一检查点恢复时不重新应用提交前的未投递状态，已提交答案仍要等待核对', async t => {
+  const entry = question({ deliveryStatus: null });
+  const f = fixture(t, [entry], async () => ({ resolved: false }));
+  f.app.selectOption(0); f.app.draft.value.text.details = '已答过';
+  await f.app.submit(); await settled();
+  for (const ready of [false, true]) {
+    f.props.ready = ready; await settled();
+    assert.equal(f.app.draft.value.deliveryStatus, 'confirming');
+    await f.app.submit();
+  }
+  assert.equal(f.calls.length, 1);
+  f.props.interactions = [question({ deliveryStatus: null })]; await settled();
+  assert.equal(f.app.draft.value.deliveryStatus, undefined, '新快照明确未投递才可重新答复');
 });
 
 test('异步跳过只清当前题并进入下一题，最后提交实际答案和明确跳过的题目', async t => {

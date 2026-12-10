@@ -102,17 +102,18 @@ impl CatalogFollow {
                 let desktop = desktop.clone();
                 let window = self.window.clone();
                 let refresh_status = std::mem::take(&mut status_queries);
-                for id in &refresh_status {
-                    if let Some(fields) = metadata.get_mut(id) {
-                        fields.as_object_mut().unwrap().shift_remove("status");
-                    }
-                }
                 let known: HashSet<String> = current["threads"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(|row| row["id"].as_str().map(str::to_owned))
                     .collect();
+                // 新行和失败后重建的整窗都会读取官方状态，只保留此次读取开始后到达的覆盖。
+                for (id, fields) in &mut metadata {
+                    if !known.contains(id) || refresh_status.contains(id) {
+                        fields.as_object_mut().unwrap().shift_remove("status");
+                    }
+                }
                 reading = Some(Box::pin(async move {
                     let history = desktop.history.clone();
                     let mut data = tokio::task::spawn_blocking(move || {
@@ -204,6 +205,7 @@ impl CatalogFollow {
                     Ok(AppServerEvent::Disconnected { connection_id, .. }) => {
                         if generation.is_empty() || generation == connection_id {
                             self.updates.send_modify(|view| view.error = Some("官方连接已断开，正在等待恢复。".into()));
+                            metadata.clear(); status_queries.clear(); current = json!({});
                             reading = None;
                             dirty = false;
                         }
@@ -795,6 +797,45 @@ mod tests {
             2,
             "缺少状态的官方通知只补读受影响的目录行"
         );
+        let waiting = json!({"type":"active","activeFlags":["waitingOnUserInput"]});
+        let other_has_status = |view: &CatalogView, status: &Value| {
+            view.data.as_ref().is_some_and(|data| {
+                data["threads"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["id"] == "other" && &row["status"] == status)
+            })
+        };
+        mock.broadcasts.send(json!({"method":"codexMobile/catalog/changed","params":{"threadId":"other","status":waiting}})).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            first.wait_for(|view| other_has_status(view, &waiting)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        mock.reject_thread_list.store(true, Ordering::Release);
+        mock.broadcasts
+            .send(json!({"method":"codexMobile/catalog/changed","params":{"threadId":"chat"}}))
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            first.wait_for(|view| view.error.is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        mock.reject_thread_list.store(false, Ordering::Release);
+        let idle = json!({"type":"idle"});
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            first.wait_for(|view| view.error.is_none() && other_has_status(view, &idle)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(mock.count("thread/resume").await, 0);
         assert_eq!(mock.count("turn/start").await, 0);
         drop(first);
         drop(others);

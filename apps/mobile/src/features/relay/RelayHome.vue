@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { navigateDesktopHost } from '../../desktopHost';
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
+import { computed, defineAsyncComponent, effectScope, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { ArrowDown, Close, FullScreen, Key, Loading, Monitor, Iphone } from '@element-plus/icons-vue';
 import NativeSheet from '../../components/NativeSheet.vue';
 import { bindRelayDesktop, RelayError } from '../../transport';
 import { listenForRelayMedia } from '../../relayMedia';
+import { relayLinkAccountError } from '../conversation/links';
+import { useBrowserTheme } from '../../browserChrome';
 import { createPhoneIdentity, RelayConnection } from './connection';
 import DesktopApprovalStatus from './DesktopApprovalStatus.vue';
 import RelayDeviceRow from './RelayDeviceRow.vue';
@@ -33,6 +35,13 @@ const account = shallowRef<AccountDirectory>();
 const directoryHeading = ref<HTMLElement>();
 const desktops = shallowRef<Desktop[]>([]);
 const active = shallowRef<Desktop>();
+// 设备目录与聊天分别接管浏览器栏，只让当前页面订阅外观变化。
+watch(active, (desktop, _, onCleanup) => {
+  if (desktop) return;
+  const scope = effectScope();
+  scope.run(() => useBrowserTheme(() => 'pairing'));
+  onCleanup(() => scope.stop());
+}, { immediate: true, flush: 'sync' });
 const workspaceApp = ref<{ prepareDeviceSwitch: () => boolean }>();
 const pickerOpen = ref(false);
 const scanOpen = ref(false);
@@ -473,9 +482,12 @@ async function initialize() {
       return;
     }
     const url = new URL(location.href);
-    const requested = url.searchParams.get('desktop') || localStorage.getItem(selectionKey(current.id));
+    const linkedDesktop = url.searchParams.get('desktop');
+    const linkError = relayLinkAccountError(url, current.id);
+    if (linkError) { error.value = linkError; return; }
+    const requested = linkedDesktop || localStorage.getItem(selectionKey(current.id));
     const desktop = connectionDesktops.value.find(item => item.id === requested);
-    const listed = current.desktops.find(item => item.id === desktop?.id);
+    const listed = current.desktops.find(item => item.id === requested);
     if (desktop && listed) {
       url.searchParams.set('desktop', desktop.id);
       history.replaceState(history.state, '', url.href);
@@ -491,6 +503,8 @@ async function initialize() {
       };
       active.value = { ...desktop, name: listed.name };
       localStorage.setItem(selectionKey(current.id), desktop.id);
+    } else if (linkedDesktop) {
+      error.value = listed ? `请用手机重新扫码，授权连接「${listed.name}」后再打开这条链接。` : '当前账号中找不到链接指定的电脑。';
     }
   } catch (failure) {
     initializationFailed = true;
@@ -500,12 +514,15 @@ async function initialize() {
 
 function notifiedThreadOpened() {
   closePicker();
+  binding.value = undefined;
   scanOpen.value = false;
   if (account.value && active.value) localStorage.setItem(selectionKey(account.value.id), active.value.id);
 }
 
-function openPicker() {
-  error.value = '';
+function openPicker(message = '') {
+  error.value = message;
+  binding.value = undefined;
+  scanOpen.value = false;
   pairingTarget.value = undefined;
   pickerOpen.value = true;
 }
@@ -593,7 +610,7 @@ onUnmounted(() => {
           <button v-if="!desktopWorkspace" class="primary-button relay-primary" type="button" :disabled="pairing || changingAccount || !!removing" :aria-busy="pairing" @click="scanForDesktop">
             <Loading v-if="pairing" class="is-spin" aria-hidden="true" /><FullScreen v-else aria-hidden="true" />{{ pairing ? '正在连接电脑…' : '添加电脑' }}
           </button>
-          <button v-if="!desktopWorkspace" class="text-button" type="button" @click="openPicker">使用连接链接</button>
+          <button v-if="!desktopWorkspace" class="text-button" type="button" @click="openPicker()">使用连接链接</button>
           <p v-else class="relay-feedback muted">电脑由手机统一添加和移除。</p>
           <div class="relay-account-row">
             <span class="relay-account-name">{{ accountLabel }}</span>

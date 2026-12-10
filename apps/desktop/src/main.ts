@@ -4,6 +4,7 @@ import UsagePanel from '../../mobile/src/features/usage/UsagePanel.vue';
 import type { RequestOptions } from '../../mobile/src/api';
 import { request, type Status, type RelayPairing } from './api';
 import './style.css';
+import '../../../shared/dopamine.css';
 
 const savedTheme = localStorage.getItem('codex-mobile-desktop-theme');
 const systemTheme = matchMedia('(prefers-color-scheme: dark)');
@@ -88,7 +89,7 @@ document.querySelector('#app')!.innerHTML = `
           <header class="settings-heading"><h2 id="appearance-title">外观</h2><p>选择这台电脑上 Codex Mobile 的显示方式。</p></header>
           <div id="theme-preferences" class="settings-group" data-feedback>
             <fieldset class="theme-options"><legend>主题</legend><div class="theme-choices">
-              ${[['light', '浅色', '明亮的阅读界面'], ['dark', '深色', '柔和的深色界面'], ['system', '跟随系统', '随系统外观切换']].map(([value, label, description]) => `
+              ${[['light', '浅色', '明亮的阅读界面'], ['dark', '深色', '柔和的深色界面'], ['dopamine', '多巴胺', '暖底与明快的彩色控件'], ['system', '跟随系统', '随系统外观切换']].map(([value, label, description]) => `
                 <label class="theme-choice">
                   <input type="radio" name="theme" value="${value}" aria-label="${label}" ${value === 'system' ? 'checked' : ''}>
                   <span class="theme-swatch"><span class="theme-preview-pair" aria-hidden="true">${(value === 'system' ? ['light', 'dark'] : [value]).map(mode => `<span class="theme-preview theme-preview-${mode}"><span class="theme-preview-sidebar"><i></i><i></i><i></i><i></i></span><span class="theme-preview-chat"><span class="theme-preview-bubble"></span><span class="theme-preview-lines"><i></i><i></i><i></i></span><span class="theme-preview-composer"></span></span></span>`).join('')}</span></span>

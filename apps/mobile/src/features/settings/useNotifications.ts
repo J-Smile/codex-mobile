@@ -18,7 +18,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
   const requestedThread = ref('');
   function onNotification(event: MessageEvent) {
     if (event.data?.type !== 'codex-open-thread' || typeof event.data.threadId !== 'string' || !event.data.threadId) return;
-    if (desktop && (event.data.desktop !== desktop || event.data.account !== account)) return;
+    if ((event.data.desktop ?? '') !== desktop || (event.data.account ?? '') !== account) return;
     requestedThread.value = event.data.threadId;
     event.ports?.[0]?.postMessage(true);
   }

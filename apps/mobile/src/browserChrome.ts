@@ -1,7 +1,14 @@
 import { computed, onScopeDispose, ref, watch } from 'vue';
 
-type Theme = 'light' | 'dark';
+type Theme = 'light' | 'dark' | 'dopamine';
+type ThemePreference = Theme | 'system';
 type Surface = 'navigation' | 'chat' | 'pairing';
+
+function storedPreference(value: string | null): ThemePreference {
+  return value === 'light' || value === 'dark' || value === 'dopamine' ? value : 'system';
+}
+
+const nativeScheme = (theme: Theme) => theme === 'dark' ? 'dark' : 'light';
 
 export function syncBrowserChrome(theme: Theme, surface: Surface) {
   const root = document.documentElement;
@@ -9,28 +16,30 @@ export function syncBrowserChrome(theme: Theme, surface: Surface) {
   root.dataset.surface = surface;
   const color = getComputedStyle(root).getPropertyValue('--chrome-background').trim();
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', color);
-  document.querySelector('meta[name="color-scheme"]')?.setAttribute('content', theme);
+  document.querySelector('meta[name="color-scheme"]')?.setAttribute('content', nativeScheme(theme));
 }
 
 export function useBrowserTheme(surface: () => Surface) {
   const key = 'codex-mobile-theme';
-  const saved = localStorage.getItem(key);
-  const preference = ref<Theme | null>(saved === 'light' || saved === 'dark' ? saved : null);
+  const chosen = ref(storedPreference(localStorage.getItem(key)));
   const media = window.matchMedia('(prefers-color-scheme: dark)');
   const systemDark = ref(media.matches);
-  const theme = computed<Theme>({
-    get: () => preference.value ?? (systemDark.value ? 'dark' : 'light'),
+  const preference = computed<ThemePreference>({
+    get: () => chosen.value,
     set(value) {
-      preference.value = value;
-      localStorage.setItem(key, value);
+      chosen.value = value;
+      if (value === 'system') localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
     },
   });
+  const theme = computed(() => chosen.value === 'system' ? (systemDark.value ? 'dark' : 'light') : chosen.value);
+  const colorScheme = computed(() => nativeScheme(theme.value));
   function refreshSystemTheme() {
     if (!document.hidden) systemDark.value = media.matches;
   }
   function refreshStoredTheme(event: StorageEvent) {
-    if (event.key !== key) return;
-    preference.value = event.newValue === 'light' || event.newValue === 'dark' ? event.newValue : null;
+    if (event.key !== key && event.key !== null) return;
+    chosen.value = storedPreference(event.key === null ? localStorage.getItem(key) : event.newValue);
     refreshSystemTheme();
   }
   media.addEventListener('change', refreshSystemTheme);
@@ -44,5 +53,5 @@ export function useBrowserTheme(surface: () => Surface) {
     window.removeEventListener('storage', refreshStoredTheme);
   });
   watch([theme, surface], ([value, current]) => syncBrowserChrome(value, current), { immediate: true });
-  return theme;
+  return { preference, colorScheme };
 }

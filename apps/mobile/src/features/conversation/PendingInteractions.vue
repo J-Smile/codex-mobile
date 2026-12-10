@@ -3,27 +3,40 @@ import { computed, nextTick, reactive, ref, useId, watch } from 'vue';
 import { ArrowDown, ArrowLeft, ArrowRight, ChatDotRound, Check, Close, EditPen, Loading } from '@element-plus/icons-vue';
 import { request, threadUrl } from '../../api';
 import CollapseMotion from '../../components/CollapseMotion.vue';
-import { InteractionReplyState, questionAnswers, replyQuestions, type InteractionDraft, type InteractionField, type PendingInteraction } from './interactions';
+import type PlainTextInput from '../composer/PlainTextInput.vue';
+import { InteractionReplyState, questionAnswers, replyQuestions, type InteractionAuthority, type InteractionDraft, type InteractionField, type PendingInteraction } from './interactions';
 
-const props = defineProps<{ threadId: string; interactions: PendingInteraction[]; state?: InteractionReplyState; ready?: boolean; disabled?: boolean; unavailableReason?: string; desktopSupported?: boolean; compact?: boolean; keyboardOpen?: boolean }>();
-const emit = defineEmits<{ desktop: []; expand: []; state: [value: { expanded: boolean; pending: boolean }] }>();
+const props = defineProps<{ threadId: string; interactions: PendingInteraction[]; state?: InteractionReplyState; ready?: InteractionAuthority; disabled?: boolean; unavailableReason?: string; checkingLabel?: string; desktopSupported?: boolean; compact?: boolean; keyboardOpen?: boolean; composer?: Pick<InstanceType<typeof PlainTextInput>, 'isEditing' | 'captureFocus'> }>();
+const emit = defineEmits<{ desktop: []; state: [value: { expanded: boolean; pending: boolean }] }>();
 const prefix = useId();
 const replies = reactive(props.state || new InteractionReplyState());
 const entry = ref<PendingInteraction>();
 const draft = ref<InteractionDraft>();
-const minimized = computed(() => !!props.compact || !!draft.value?.minimized);
+const active = computed(() => replies.active);
+const checking = computed(() => !!active.value && !replies.confirmed(active.value));
+const minimized = computed(() => checking.value || !!props.compact || !!draft.value?.minimized);
+const panel = ref<HTMLElement>();
 const reopen = ref<HTMLButtonElement>();
 const requestPicker = ref<HTMLSelectElement>();
 const responseBody = ref<HTMLElement>();
 const answerInput = ref<HTMLTextAreaElement | HTMLInputElement>();
 const replying = ref(false);
+let returnToEditor: (() => void) | undefined;
 watch(() => props.keyboardOpen, open => { if (!open) replying.value = false; });
-watch([() => props.threadId, () => props.interactions, () => props.ready], ([threadId, entries, ready]) => replies.sync(threadId, entries, ready !== false), { immediate: true });
-const active = computed(() => replies.active);
-watch([active, () => replies.threadId], ([value]) => {
-  if (!value) return;
+watch([() => props.threadId, () => props.interactions, () => props.ready, () => props.disabled], ([threadId, entries, ready, disabled], [previousThread, previousEntries, wasReady, wasDisabled]) => {
+  if (threadId !== previousThread) returnToEditor = undefined;
+  const editing = !!props.composer?.isEditing();
+  // 检查点确认的是已有列表。重复应用旧投递字段会覆盖刚收到的回复回执。
+  if (threadId === previousThread && entries === previousEntries) replies.ready = ready ?? true;
+  else replies.sync(threadId, entries, ready ?? true, editing);
+  if (editing && !disabled && (wasReady !== ready || wasDisabled) && replies.active?.replySupported && replies.confirmed(replies.active)) {
+    replies.drafts[replies.active.id]!.minimized = true;
+  }
+}, { immediate: true });
+watch([active, () => replies.threadId], ([value, threadId], [, previousThread]) => {
+  if (!value && threadId === previousThread) return;
   entry.value = value;
-  draft.value = replies.drafts[value.id];
+  draft.value = value ? replies.drafts[value.id] : undefined;
 }, { immediate: true });
 const questions = computed(() => entry.value ? replyQuestions(entry.value) : []);
 const question = computed(() => questions.value[Math.min(draft.value?.step || 0, Math.max(0, questions.value.length - 1))]);
@@ -33,13 +46,16 @@ watch([answerInput, () => draft.value?.text[question.value?.id || '']], async ([
   field.style.height = 'auto';
   field.style.height = Math.min(field.scrollHeight, 96) + 'px';
 }, { flush: 'post' });
-const inactive = computed(() => props.disabled || !active.value || !!draft.value?.busy || !!draft.value?.deliveryStatus);
+const inactive = computed(() => checking.value || props.disabled || !active.value || !!draft.value?.busy || !!draft.value?.deliveryStatus);
 const deliveryLabel = computed(() => draft.value?.deliveryStatus === 'dispatching' ? '回复正在提交' : '回复结果待确认');
 const currentAnswered = computed(() => !!(entry.value && draft.value && question.value && questionAnswers(entry.value, draft.value)[question.value.id]?.length));
 const lastQuestion = computed(() => (draft.value?.step || 0) >= questions.value.length - 1);
-watch([active, minimized, () => props.disabled, () => draft.value?.deliveryStatus, () => draft.value?.busy], () => {
-  if (!active.value || minimized.value) replying.value = false;
-  emit('state', { pending: !!active.value, expanded: !!active.value?.replySupported && !props.disabled && !minimized.value && !draft.value?.deliveryStatus && !draft.value?.busy });
+watch([active, minimized, () => props.disabled, () => draft.value?.deliveryStatus, () => draft.value?.busy], ([current, closed, disabled, delivery], [previous, wasClosed, wasDisabled, priorDelivery]) => {
+  if (!current || closed) replying.value = false;
+  const expanded = !!current?.replySupported && !inactive.value && !closed;
+  emit('state', { pending: !!current, expanded });
+  if (returnToEditor && !expanded && (!current || (closed && !wasClosed) || (disabled && !wasDisabled)
+    || (delivery && delivery !== priorDelivery) || (previous?.replySupported && !current.replySupported))) returnFocus();
 }, { immediate: true });
 
 function fieldRule(field: InteractionField) {
@@ -59,11 +75,39 @@ function afterClose() {
   if (!active.value) { entry.value = undefined; draft.value = undefined; }
 }
 
-async function minimize() {
+function rememberEditor() {
+  const restore = props.composer?.captureFocus();
+  if (restore) returnToEditor = restore;
+}
+
+function returnFocus(toOpener = false) {
+  const restore = returnToEditor;
+  returnToEditor = undefined;
+  const thread = props.threadId;
+  const section = panel.value;
+  void nextTick(() => {
+    if (thread !== props.threadId || (active.value?.replySupported && !inactive.value && !minimized.value)) return;
+    const document = section?.ownerDocument;
+    const focused = document?.activeElement;
+    if (focused && focused !== document?.body && !section?.contains(focused) && !panel.value?.contains(focused)) return;
+    if (restore) restore();
+    else if (toOpener) reopen.value?.focus({ preventScroll: true });
+  });
+}
+
+async function expand() {
+  if (!active.value || !draft.value) return;
+  returnToEditor ||= props.composer?.captureFocus();
+  draft.value.minimized = false;
+  const key = draft.value.requestKey;
+  await nextTick();
+  if (active.value && key === draft.value?.requestKey && !minimized.value) (responseBody.value || panel.value)?.focus({ preventScroll: true });
+}
+
+function minimize() {
   if (!draft.value || draft.value.busy) return;
   draft.value.minimized = true;
-  await nextTick();
-  reopen.value?.focus({ preventScroll: true });
+  returnFocus(true);
 }
 
 async function selectRequest(event: Event) {
@@ -107,7 +151,7 @@ function skipQuestion() {
 async function submit(action = 'accept') {
   const current = entry.value;
   const currentDraft = draft.value;
-  if (!current || !currentDraft || inactive.value || !current.replySupported) return;
+  if (!current || !currentDraft || current !== active.value || currentDraft !== replies.drafts[current.id] || inactive.value || !current.replySupported) return;
   let payload: unknown;
   let localSkip = false;
   if (current.kind === 'questions') {
@@ -159,14 +203,17 @@ function advance() {
 
 <template>
   <CollapseMotion class="pending-interactions" :class="{ 'has-pending': !!active || !!entry, 'is-minimized': minimized, 'keyboard-open': keyboardOpen, 'is-replying': replying }" :open="!!active" @focusin="replying = !!active && !minimized" @after-close="afterClose">
-    <section v-if="entry && draft" :key="draft.requestKey" class="pending-interaction" :aria-labelledby="prefix + '-title'" :aria-busy="draft.busy">
+    <section v-if="entry && draft" ref="panel" :key="draft.requestKey" class="pending-interaction" tabindex="-1" :aria-labelledby="prefix + '-title'" :aria-busy="draft.busy" @pointerdown.capture="rememberEditor">
       <label v-if="replies.visible.length > 1" class="interaction-picker">
-        <span>{{ replies.visible.length }} 项待处理</span>
-        <select ref="requestPicker" :value="active?.id" aria-label="切换待处理请求" @change="selectRequest">
-          <option v-for="(request, index) in replies.visible" :key="request.id" :value="request.id">{{ index + 1 }}. {{ request.questions?.[0]?.question || request.message || request.title }}</option>
+        <span>{{ replies.visible.length }} 项请求</span>
+        <select ref="requestPicker" :value="active?.id" aria-label="切换请求" @change="selectRequest">
+          <option v-for="(request, index) in replies.visible" :key="request.id" :value="request.id">{{ index + 1 }}. {{ request.questions?.[0]?.question || request.message || request.title }}{{ replies.confirmed(request) ? '' : '（待核对）' }}</option>
         </select>
       </label>
-      <button v-if="minimized" ref="reopen" type="button" class="interaction-reopen" :aria-expanded="false" @click="draft.minimized = false; emit('expand')">
+      <div v-if="checking" class="interaction-reopen" role="status">
+        <ChatDotRound aria-hidden="true" /><span :id="prefix + '-title'">{{ entry.kind === 'questions' ? '问题' : entry.title }} · {{ checkingLabel || '正在核对请求' }}</span>
+      </div>
+      <button v-else-if="minimized" ref="reopen" type="button" class="interaction-reopen" :aria-expanded="false" @click="expand">
         <ChatDotRound /><span :id="prefix + '-title'">{{ draft.deliveryStatus ? deliveryLabel : entry.kind === 'questions' ? '有问题待回复' : entry.title }}</span><ArrowDown />
       </button>
       <div v-else class="interaction-heading">
@@ -226,7 +273,7 @@ function advance() {
             </div>
             </div>
           </fieldset>
-          <div v-if="entry.kind !== 'questions'" ref="responseBody" class="interaction-scroll">
+          <div v-if="entry.kind !== 'questions'" ref="responseBody" class="interaction-scroll" tabindex="-1">
           <p v-if="draft.error" class="error-text" role="alert">{{ draft.error }}</p>
           <p v-else-if="disabled" class="interaction-status" role="status">{{ unavailableReason || '连接恢复后可回复，已填写的答案会保留。' }}</p>
           <p v-if="entry.message" class="interaction-message">{{ entry.message }}</p>

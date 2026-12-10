@@ -1,5 +1,6 @@
 import './style.css';
 import './desktopWorkspace.css';
+import '../../../shared/dopamine.css';
 import { request } from './api';
 import { relayMode } from './transport';
 

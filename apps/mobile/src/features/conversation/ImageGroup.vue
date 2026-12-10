@@ -15,12 +15,12 @@ const expanded = computed(() => choice.value ?? true);
 
 <template>
   <section class="activity-group image-group">
-    <button ref="toggle" type="button" class="activity-toggle" :aria-expanded="expanded" :aria-controls="id" @click="choice = !expanded">
+    <button ref="toggle" type="button" class="activity-toggle" :data-history-row="'images:' + items.at(-1)!.id" :aria-expanded="expanded" :aria-controls="id" @click="choice = !expanded">
       <Picture aria-hidden="true" /><span>已查看 {{ items.length }} 张图像</span><ArrowDown class="disclosure-icon" :class="{ expanded }" aria-hidden="true" />
     </button>
     <CollapseMotion :id="id" :open="expanded" :focus-target="toggle">
       <div class="activity-items image-group-grid">
-        <ItemView v-for="item in items" :key="item.id" :item="item" :thread-id="threadId" :theme="theme" />
+        <ItemView v-for="item in items" :key="item.id" :data-history-row="item.id" :item="item" :thread-id="threadId" :theme="theme" />
       </div>
     </CollapseMotion>
   </section>

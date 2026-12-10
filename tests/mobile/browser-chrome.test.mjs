@@ -11,14 +11,13 @@ test('网页主题跟随页面和系统，恢复前台后同步并保留手动�
   const media = Object.assign(new EventTarget(), { matches: true });
   const stored = new Map();
   globalThis.window = Object.assign(new EventTarget(), { matchMedia: () => media });
-  globalThis.localStorage = { getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value) };
+  globalThis.localStorage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   globalThis.document = Object.assign(new EventTarget(), {
     hidden: false, documentElement: root,
     querySelector: selector => ({ setAttribute: (_, value) => meta.set(selector, value) }),
   });
-  globalThis.getComputedStyle = () => ({ getPropertyValue: () => root.dataset.theme === 'dark'
-    ? root.dataset.surface === 'navigation' ? '#151517' : '#1c1c1e'
-    : root.dataset.surface === 'navigation' ? '#f7f7f8' : '#fff' });
+  const colors = { light: ['#f7f7f8', '#fff'], dark: ['#151517', '#1c1c1e'], dopamine: ['#ffb7cf', '#fbf1e8'] };
+  globalThis.getComputedStyle = () => ({ getPropertyValue: () => colors[root.dataset.theme][root.dataset.surface === 'navigation' ? 0 : 1] });
   const scope = effectScope();
   t.after(() => {
     scope.stop();
@@ -28,7 +27,8 @@ test('网页主题跟随页面和系统，恢复前台后同步并保留手动�
     }
   });
   const surface = ref('navigation');
-  const theme = scope.run(() => useBrowserTheme(() => surface.value));
+  const { preference, colorScheme: theme } = scope.run(() => useBrowserTheme(() => surface.value));
+  assert.equal(preference.value, 'system');
   assert.equal(meta.get('meta[name="theme-color"]'), '#151517');
   assert.equal(meta.get('meta[name="color-scheme"]'), 'dark');
   assert.equal(stored.size, 0);
@@ -57,11 +57,37 @@ test('网页主题跟随页面和系统，恢复前台后同步并保留手动�
   assert.equal(meta.get('meta[name="theme-color"]'), '#fff');
   assert.equal(meta.get('meta[name="color-scheme"]'), 'light');
 
-  theme.value = 'dark';
+  preference.value = 'dark';
   await nextTick();
   window.dispatchEvent(new Event('pageshow'));
   await nextTick();
   assert.equal(stored.get('codex-mobile-theme'), 'dark');
   assert.equal(theme.value, 'dark');
   assert.equal(meta.get('meta[name="theme-color"]'), '#1c1c1e');
+
+  preference.value = 'dopamine';
+  surface.value = 'navigation';
+  media.matches = true;
+  media.dispatchEvent(new Event('change'));
+  await nextTick();
+  assert.equal(stored.get('codex-mobile-theme'), 'dopamine');
+  assert.equal(root.dataset.theme, 'dopamine');
+  assert.equal(theme.value, 'light');
+  assert.equal(meta.get('meta[name="color-scheme"]'), 'light');
+  assert.equal(meta.get('meta[name="theme-color"]'), '#ffb7cf');
+  surface.value = 'chat';
+  await nextTick();
+  assert.equal(meta.get('meta[name="theme-color"]'), '#fbf1e8');
+  preference.value = 'system';
+  await nextTick();
+  assert.equal(stored.size, 0);
+  assert.equal(theme.value, 'dark');
+  window.dispatchEvent(Object.assign(new Event('storage'), { key: 'codex-mobile-theme', newValue: 'dopamine' }));
+  await nextTick();
+  assert.equal(preference.value, 'dopamine');
+  assert.equal(root.dataset.theme, 'dopamine');
+  window.dispatchEvent(Object.assign(new Event('storage'), { key: null, newValue: null }));
+  await nextTick();
+  assert.equal(preference.value, 'system');
+  assert.equal(theme.value, 'dark');
 });

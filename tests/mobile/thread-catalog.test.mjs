@@ -5,7 +5,7 @@ import { threadActive, useThreadCatalog } from '../../apps/mobile/src/features/t
 
 const settle = async () => { await new Promise(resolve => setImmediate(resolve)); await nextTick(); };
 const rows = (start = 0, length = 50) => Array.from({ length }, (_, index) => ({ id: 'chat-' + (start + index), title: '聊天 ' + (start + index), projectId: 'active' }));
-function fixture(t, { realtime = true, search = false, initialScope = {} } = {}) {
+function fixture(t, { realtime = true, search = false, initialScope = {}, initial, readLive } = {}) {
   const original = Object.fromEntries(['document', 'window', 'fetch'].map(key => [key, globalThis[key]]));
   const document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => null });
   const window = new EventTarget();
@@ -24,13 +24,13 @@ function fixture(t, { realtime = true, search = false, initialScope = {} } = {})
       streams.push(stream);
       return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
     }
-    if (url === '/api/projects') return Response.json({ projects: [{ projectId: 'empty', label: '空项目' }, { projectId: 'active', label: '项目' }], capabilities: { catalogEvents: events.value } });
+    if (url === '/api/projects') return Response.json({ projects: [{ projectId: 'empty', label: '空项目' }, { projectId: 'active', label: '项目' }], capabilities: { catalogEvents: events.value, readLive } });
     const value = await reply(url, options);
     return value instanceof Response ? value : Response.json(value);
   } });
   const effect = effectScope();
   const catalog = effect.run(() => useThreadCatalog({ authenticated: () => authenticated.value, active: () => active.value,
-    events: () => events.value, scope: () => range.value, search,
+    events: () => events.value, scope: () => range.value, search, initial,
     metadata: (projects, capabilities) => { metadata.push({ projects, capabilities }); if (capabilities?.catalogEvents !== undefined) events.value = capabilities.catalogEvents; },
     expired: () => { expired++; authenticated.value = false; },
   }));
@@ -209,4 +209,62 @@ test('GET浏览中收到排序更新后继续翻页，应用更新保留全部�
   assert.equal(f.catalog.threads.value.length, 100);
   assert.equal(f.catalog.threads.value[0].id, 'chat-49');
   assert.equal(f.catalog.nextCursor.value, null);
+});
+
+test('目录只标记官方活动状态中的审批或等待输入，浏览中原位撤回，保留未读和执行状态', async t => {
+  const f = fixture(t); await f.catalog.refresh(); await settle();
+  const statuses = [
+    { type: 'active', activeFlags: ['waitingOnApproval'] }, { type: 'active', activeFlags: ['waitingOnUserInput'] },
+    'active', { type: 'active', activeFlags: [] }, { type: 'active', activeFlags: ['futureFlag'] },
+    { type: 'idle', activeFlags: ['waitingOnApproval'] }, { type: 'active', activeFlags: 'waitingOnApproval' }, null,
+  ];
+  const page = rows(0, statuses.length).map((row, index) => ({ ...row, status: statuses[index], isUnread: true }));
+  f.send(page); await settle();
+  assert.deepEqual([...f.catalog.attentionIds.value], ['chat-0', 'chat-1']);
+  f.catalog.setBrowsing(true);
+  f.send([{ ...page[0], status: { type: 'active', activeFlags: [] } }, ...page.slice(2)], 2); await settle();
+  assert.equal(f.catalog.attentionIds.value.size, 0);
+  assert.deepEqual(f.catalog.threads.value.map(row => row.id), page.map(row => row.id));
+  assert.equal(threadActive(f.catalog.threads.value[0]), true);
+  assert.equal(f.catalog.threads.value[0].isUnread, true);
+  f.catalog.updateCatalogThread(page[0]);
+  assert.equal(f.catalog.attentionIds.value.size, 0, '双栏聊天的较旧快照不能复活目录已撤回的提示');
+  assert.equal(f.calls.length, 1, '整个过程仅订阅目录');
+});
+
+test('目录书签、离线、源错误及前后台切换撤下提示，同版本还需服务器确认后才恢复', async t => {
+  const waiting = [{ ...rows(0, 1)[0], status: { type: 'active', activeFlags: ['waitingOnUserInput'] } }];
+  const f = fixture(t, { initial: { threads: waiting, nextCursor: null, limit: 50, position: 20 } });
+  const shown = () => f.catalog.attentionIds.value?.has('chat-0') === true;
+  const ready = revision => f.streams.at(-1).send('scope', { scope: 'catalog', mode: 'ready', epoch: 'fixture', revision });
+  assert.equal(shown(), false);
+  await f.catalog.refresh(); await settle(); f.send(waiting); await settle(); assert.equal(shown(), true);
+  f.document.hidden = true; f.document.dispatchEvent(new Event('visibilitychange')); assert.equal(shown(), false);
+  f.document.hidden = false; f.document.dispatchEvent(new Event('visibilitychange')); await settle(); assert.equal(shown(), false);
+  ready(1); await settle(); assert.equal(shown(), true);
+  f.window.dispatchEvent(new Event('offline')); assert.equal(shown(), false);
+  f.window.dispatchEvent(new Event('online')); await settle(); assert.equal(shown(), false);
+  ready(8); await settle(); assert.equal(shown(), false);
+  f.send(waiting, 9); await settle(); assert.equal(shown(), true);
+  f.streams.at(-1).send('scope-error', { message: '官方连接已断开' }); await settle(); assert.equal(shown(), false);
+  f.send([{ ...waiting[0], status: 'idle' }], 10); await settle(); assert.equal(shown(), false);
+});
+
+test('GET目录只标记刚核对的一页，不能把已翻过的行、只读数据或查询失败当作当前等待', async t => {
+  const f = fixture(t, { realtime: false, readLive: true });
+  const status = { type: 'active', activeFlags: ['waitingOnApproval'] };
+  const page = start => ({ threads: [{ ...rows(start, 1)[0], status }], nextCursor: start ? null : 'next', historyOnly: true });
+  f.respond(url => page(url.includes('cursor=') ? 1 : 0));
+  await f.catalog.refresh(); assert.deepEqual([...f.catalog.attentionIds.value], ['chat-0']);
+  await f.catalog.load(); assert.deepEqual([...f.catalog.attentionIds.value], ['chat-1']);
+  await f.catalog.refresh(); assert.deepEqual([...f.catalog.attentionIds.value], ['chat-0']);
+  assert.equal(f.catalog.threads.value.length, 2, '旧页可继续阅读');
+  f.respond(() => ({ ...page(0), capabilities: { readLive: false } }));
+  await f.catalog.refresh(); assert.equal(f.catalog.attentionIds.value, undefined);
+  f.respond(() => page(0)); await f.catalog.refresh();
+  f.respond(() => Response.json({ message: '目录暂不可用' }, { status: 503 }));
+  await f.catalog.refresh(); assert.equal(f.catalog.attentionIds.value, undefined);
+  f.respond(() => page(0)); f.range.value = { archived: true }; await settle();
+  assert.equal(f.catalog.attentionIds.value, undefined);
+  assert.ok(f.calls.every(call => ['/api/threads', '/api/thread-catalog', '/api/projects'].includes(call.url.split('?')[0])));
 });

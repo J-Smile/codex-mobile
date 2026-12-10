@@ -1,7 +1,16 @@
 import { computed, getCurrentInstance, inject, onScopeDispose, provide, ref, shallowReactive, type InjectionKey } from 'vue';
 import type { DesktopThread, ThreadItem, Turn } from '../../types';
 import { relayDesktop } from '../../transport.ts';
-import { conversationParams, setConversationAddress } from './links.ts';
+import { conversationParams, readConversationLink, relayLinkAccountError, setConversationAddress } from './links.ts';
+
+export interface ConversationReadingPlace {
+  turnId: string;
+  turnOffset: number;
+  rowId?: string;
+  rowOffset: number;
+  width: number;
+  text?: { block: number; character: number; offset: number };
+}
 
 export interface ConversationFrame {
   threadId: string;
@@ -11,8 +20,93 @@ export interface ConversationFrame {
   historyCursor: string | null;
   changedFileCount?: number;
   scrollTop: number;
+  readingPlace?: ConversationReadingPlace;
   stickToBottom: boolean;
   newOutput: boolean;
+}
+
+const readingBlocks = '.md-editor-preview p, .md-editor-preview li, .md-editor-preview pre code, .tool-body pre, .markdown-fallback';
+
+function characterBounds(node: Text, index: number) {
+  const range = node.ownerDocument.createRange();
+  range.setStart(node, index);
+  range.setEnd(node, index + 1);
+  return range.getBoundingClientRect();
+}
+
+function visibleCharacter(row: HTMLElement, bounds: DOMRect, viewport: DOMRect): ConversationReadingPlace['text'] {
+  const doc = row.ownerDocument;
+  // 在已读行的可见正文里取一个字，避开代码块粘在顶部的工具栏。
+  const x = bounds.left + bounds.width * .35;
+  const y = Math.min(bounds.bottom - 2, viewport.bottom - 2, Math.max(bounds.top, viewport.top) + 52);
+  const caret = doc.caretPositionFromPoint?.(x, y);
+  const range = caret ? undefined : doc.caretRangeFromPoint?.(x, y);
+  const node = caret?.offsetNode ?? range?.startContainer;
+  if (!node || !(node instanceof Text) || !node.length) return;
+  const block = node.parentElement?.closest(readingBlocks);
+  if (!block || !row.contains(block)) return;
+  // 内层工具输出有自己的滚动条时保留工具行，外层时间线不接管内部滚动。
+  if (block instanceof HTMLElement && block.scrollHeight > block.clientHeight + 1) return;
+  const index = Math.min(caret?.offset ?? range!.startOffset, node.length - 1);
+  const glyph = characterBounds(node, index);
+  if (!glyph.height || glyph.bottom <= viewport.top || glyph.top >= viewport.bottom) return;
+  let character = index;
+  const walker = doc.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+  for (let text = walker.nextNode(); text && text !== node; text = walker.nextNode()) character += (text as Text).length;
+  return { block: [...row.querySelectorAll(readingBlocks)].indexOf(block), character, offset: glyph.top - viewport.top };
+}
+
+export function captureReadingPlace(element: HTMLElement): ConversationReadingPlace | undefined {
+  const viewport = element.getBoundingClientRect();
+  let visibleTurn: ConversationReadingPlace | undefined;
+  for (const turn of element.querySelectorAll<HTMLElement>('[data-history-turn]')) {
+    const bounds = turn.getBoundingClientRect();
+    if (bounds.top >= viewport.bottom) break;
+    if (bounds.bottom <= viewport.top || !bounds.height) continue;
+    const turnOffset = bounds.top - viewport.top;
+    // 一轮可能只有计划、模型通知或错误提示。
+    visibleTurn ??= { turnId: turn.dataset.historyTurn!, turnOffset, rowOffset: turnOffset, width: element.clientWidth };
+    for (const row of turn.querySelectorAll<HTMLElement>('[data-history-row]')) {
+      const rowBounds = row.getBoundingClientRect();
+      if (rowBounds.top >= viewport.bottom) break;
+      if (!rowBounds.height || rowBounds.bottom <= viewport.top) continue;
+      return { turnId: turn.dataset.historyTurn!, turnOffset, rowId: row.dataset.historyRow, rowOffset: rowBounds.top - viewport.top,
+        width: element.clientWidth, text: rowBounds.top < viewport.top ? visibleCharacter(row, rowBounds, viewport) : undefined };
+    }
+  }
+  return visibleTurn;
+}
+
+export function restoreReadingPlace(element: HTMLElement, place: ConversationReadingPlace) {
+  const turn = element.querySelector<HTMLElement>(`[data-history-turn="${CSS.escape(place.turnId)}"]`);
+  if (!turn) return false;
+  const row = place.rowId && turn.querySelector<HTMLElement>(`[data-history-row="${CSS.escape(place.rowId)}"]`);
+  const bounds = row && row.getBoundingClientRect();
+  const top = element.getBoundingClientRect().top;
+  const target = bounds && bounds.height ? bounds : turn.getBoundingClientRect();
+  const offset = bounds && bounds.height ? place.rowOffset : place.turnOffset;
+  // 条目消失或变短时仍停在幸存的轮次或条目内。
+  let shift = target.top - top - (offset <= -target.height ? 0 : offset);
+  if (row && place.text) {
+    const block = row.querySelectorAll(readingBlocks)[place.text.block];
+    // Markdown 的原生代码折叠在重新挂载后会关闭，恢复实际读过的那个代码块。
+    const code = block?.closest<HTMLDetailsElement>('details.md-editor-code');
+    if (code && !code.open) code.open = true;
+    if (block && (code || element.clientWidth !== place.width)) {
+      const walker = row.ownerDocument.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+      let index = place.text.character;
+      for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+        if (index < node.length) {
+          const glyph = characterBounds(node, index);
+          if (glyph.height) shift = glyph.top - top - place.text.offset;
+          break;
+        }
+        index -= node.length;
+      }
+    }
+  }
+  if (Math.abs(shift) > .5) element.scrollTop += shift;
+  return true;
 }
 
 interface NavigationEntry {
@@ -51,6 +145,7 @@ export function useConversationItemDetail(key: () => string) {
 export function useConversationHistory(options: {
   capture: () => ConversationFrame | undefined;
   restoreDraft: (projectId: string) => void;
+  onLinkError: (message: string) => void;
   activate: (threadId: string, projectId: string, saved?: ConversationFrame) => void | Promise<void>;
 }) {
   // 只保留本页已经打开过的视图引用；实时数据仍由当前聊天的服务快照更新。
@@ -81,13 +176,16 @@ export function useConversationHistory(options: {
     return { ...window.history.state, [stateKey]: { key: currentKey, parents: [...parents.value], fromList } };
   }
 
-  function remember() {
-    const current = options.capture();
+  function remember(current = options.capture()) {
     if (!current?.threadId) return;
     frames.set(currentKey, current);
     recentFrames.delete(current.threadId);
     recentFrames.set(current.threadId, current);
-    if (recentFrames.size > 5) recentFrames.delete(recentFrames.keys().next().value!);
+    if (recentFrames.size > 5) {
+      const oldest = recentFrames.keys().next().value!;
+      recentFrames.delete(oldest);
+      for (const [key, frame] of frames) if (frame.threadId === oldest) frames.delete(key);
+    }
   }
 
   function reset(threadId?: string, fromList = false) {
@@ -116,7 +214,7 @@ export function useConversationHistory(options: {
   function openChild(threadId: string, projectId?: string) {
     const current = options.capture();
     if (!threadId || current?.threadId === threadId) return;
-    remember();
+    remember(current);
     window.history.replaceState(state(), '', window.location.href);
     if (current?.threadId) parents.value = [...parents.value, currentKey];
     currentKey = newKey();
@@ -138,12 +236,12 @@ export function useConversationHistory(options: {
   function onPopState() {
     if (disposed) return;
     backing = false;
+    const params = readConversationLink(new URL(window.location.href), options.onLinkError);
+    if (!params) return;
     remember();
     const target = entry(window.history.state);
     currentKey = target?.key || newKey();
     parents.value = target?.parents || [];
-    const url = new URL(window.location.href);
-    const params = conversationParams(url);
     const threadId = params.get('thread') || '';
     const saved = threadId ? frames.get(currentKey) : undefined;
     const projectId = params.get('project') || saved?.projectId || '';
@@ -159,7 +257,8 @@ export function useConversationHistory(options: {
     if (url.origin !== window.location.origin || url.pathname !== window.location.pathname) return;
     const desktop = relayDesktop();
     if (desktop && url.searchParams.get('desktop') !== desktop) return;
-    const params = conversationParams(url);
+    const params = readConversationLink(url, options.onLinkError);
+    if (!params) { event.preventDefault(); return; }
     const threadId = params.get('thread');
     if (!threadId) return;
     event.preventDefault();
@@ -171,7 +270,7 @@ export function useConversationHistory(options: {
   if (relayDesktop() && !initial?.parents.length && !initial?.fromList) {
     const address = new URL(window.location.href);
     const params = conversationParams(address);
-    if (params.get('thread') || params.get('new') === '1') {
+    if (!relayLinkAccountError(address) && (params.get('thread') || params.get('new') === '1')) {
       // 云端通知可以直接打开聊天，返回时仍有这台电脑自己的列表。
       const list = new URL(address);
       setConversationAddress(list, '', params.get('project') || '');

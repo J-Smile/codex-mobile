@@ -134,7 +134,7 @@ self.addEventListener('notificationclick', (event) => {
   const desktop = event.notification.data?.desktop;
   if (desktop) url.searchParams.set('desktop', desktop);
   if (event.notification.data?.threadId) {
-    if (desktop) url.hash = new URLSearchParams({ thread: event.notification.data.threadId }).toString();
+    if (desktop) url.hash = new URLSearchParams({ thread: event.notification.data.threadId, account: event.notification.data.account }).toString();
     else url.searchParams.set('thread', event.notification.data.threadId);
   }
   event.waitUntil((async () => {

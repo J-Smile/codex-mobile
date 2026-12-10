@@ -6,6 +6,10 @@ import type { DesktopThread, Project } from '../../types';
 export function threadActive(thread: DesktopThread) {
   return typeof thread.status === 'object' ? thread.status?.type === 'active' : thread.status === 'active';
 }
+function waitingForUser({ status }: DesktopThread) {
+  return typeof status === 'object' && status?.type === 'active' && Array.isArray(status.activeFlags)
+    && status.activeFlags.some(flag => flag === 'waitingOnApproval' || flag === 'waitingOnUserInput');
+}
 export function timestampMs(value = 0) { return value > 1e12 ? value : value * 1000; }
 export function relativeTime(value?: number) {
   if (!value) return '';
@@ -35,6 +39,7 @@ export function useThreadCatalog(options: {
   const loading = ref(false);
   const error = ref('');
   const stale = ref(false);
+  const attentionIds = shallowRef<ReadonlySet<string>>();
   const pending = shallowRef<ThreadPage>();
   const resetVersion = ref(0);
   const position = ref(options.initial?.position || 0);
@@ -48,7 +53,7 @@ export function useThreadCatalog(options: {
   let check: AbortController | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let debounce: ReturnType<typeof setTimeout> | undefined;
-  let baseline: { epoch: string; revision: number } | undefined;
+  let baseline: { epoch: string; revision: number; attention?: ReadonlySet<string> } | undefined;
   let limit = options.initial?.limit || 50;
   let initialized = !!options.initial;
   let browsing = position.value > 4;
@@ -57,6 +62,7 @@ export function useThreadCatalog(options: {
   let expanding = false;
 
   function stop() {
+    attentionIds.value = undefined;
     stream?.close(); stream = undefined;
     controller?.abort(); controller = undefined;
     check?.abort(); check = undefined;
@@ -71,11 +77,14 @@ export function useThreadCatalog(options: {
     if (scope.value.query?.trim()) params.set('query', scope.value.query.trim());
     return params;
   }
-  function accept(page: ThreadPage, append = false) {
+  function accept(page: ThreadPage, append = false, live?: boolean) {
     if (page.projects) options.metadata(page.projects, page.capabilities);
     const previous = threads.value;
     const values = new Map(page.threads.map(thread => [thread.id, thread]));
     const incoming = [...values.values()];
+    // 只使用本次确认的目录行。为保持位置而保留的旧行、其他 GET 页和导航书签不能证明仍在等待。
+    attentionIds.value = !scope.value.archived && page.capabilities?.readLive !== false && live !== false
+      ? new Set(incoming.filter(waitingForUser).map(thread => thread.id)) : undefined;
     // 兼容 GET 目录只刷新首页；已翻过的历史继续保留，不在轮询时缩回第一页。
     if (!options.events() && !append && initialized && !stale.value && page.nextCursor) {
       incoming.push(...previous.filter(thread => !values.has(thread.id)));
@@ -112,6 +121,7 @@ export function useThreadCatalog(options: {
     position.value = 0; resetVersion.value++;
   }
   function fail(failure: unknown) {
+    attentionIds.value = undefined;
     if (failure instanceof ApiError && failure.status === 401) options.expired();
     else error.value = (failure as Error).message;
     loading.value = false;
@@ -129,21 +139,26 @@ export function useThreadCatalog(options: {
       if (stream !== current || !enabled()) return;
       const value = JSON.parse((event as MessageEvent).data);
       if (value.scope !== 'catalog') return;
-      if (value.mode === 'snapshot') { accept(value.data, append); append = false; expanding = false; }
-      else if (!baseline || baseline.epoch !== value.epoch || baseline.revision !== value.revision) {
+      if (value.mode === 'snapshot') {
+        accept(value.data, append); append = false; expanding = false;
+        baseline = { epoch: value.epoch, revision: value.revision, attention: attentionIds.value };
+      } else if (value.mode === 'ready' && baseline && baseline.epoch === value.epoch && baseline.revision === value.revision) {
+        attentionIds.value = baseline.attention;
+      } else {
         baseline = undefined; stop(); subscribe(); return;
       }
-      baseline = { epoch: value.epoch, revision: value.revision };
       error.value = ''; loading.value = false;
     });
     current.addEventListener('scope-error', event => {
       if (stream !== current) return;
+      attentionIds.value = undefined;
       error.value = JSON.parse((event as MessageEvent).data).message;
       loading.value = false;
       retryFromStart.value = !expanding;
     });
     current.onerror = () => {
       if (stream !== current) return;
+      attentionIds.value = undefined;
       error.value = '连接已断开，状态可能不是最新；正在重新连接…'; loading.value = false;
       retryFromStart.value = !expanding;
       if (check) return;
@@ -180,7 +195,7 @@ export function useThreadCatalog(options: {
         reset ? request<{ projects: Project[]; capabilities?: Record<string, boolean> }>('/api/projects', { signal: current.signal, timeoutMs: 15_000 }) : undefined,
       ]);
       if (current.signal.aborted || controller !== current) return;
-      accept(page, !reset);
+      accept(page, !reset, metadata?.capabilities?.readLive);
       if (metadata) options.metadata(metadata.projects, metadata.capabilities);
     } catch (failure) { if (!current.signal.aborted && controller === current) fail(failure); }
     finally {
@@ -228,16 +243,22 @@ export function useThreadCatalog(options: {
     else void refresh();
   });
   function visibility() { if (!enabled()) stop(); else void refresh(); }
+  function offline() {
+    stop();
+    if (enabled()) error.value = '网络已离线，重新连接后将更新聊天列表。';
+  }
   document.addEventListener('visibilitychange', visibility);
+  window.addEventListener('offline', offline);
   window.addEventListener('online', visibility);
   window.addEventListener('pageshow', visibility);
   onScopeDispose(() => {
     disposed = true; stop(); clearTimeout(debounce);
     document.removeEventListener('visibilitychange', visibility);
+    window.removeEventListener('offline', offline);
     window.removeEventListener('online', visibility);
     window.removeEventListener('pageshow', visibility);
   });
-  return { threads, nextCursor, loading, error, stale, pending, position, resetVersion, retryFromStart,
+  return { threads, nextCursor, loading, error, stale, attentionIds, pending, position, resetVersion, retryFromStart,
     refresh, load, applyPending, updateCatalogThread, removeCatalogThread, markThreadRead,
     bookmark(): CatalogBookmark { return { threads: threads.value, nextCursor: nextCursor.value, position: position.value, limit }; },
     setBrowsing(value: boolean) { browsing = value; }, reset };

@@ -9,6 +9,24 @@ const stored = f => JSON.parse(f.data.get('codex-mobile-pending-v2'));
 const send = (core, target = 'chat', input = { prompt: '原消息', images: [], model: 'chosen' }) =>
   core.sendMessage(target, { ...input, mode: 'now' });
 
+test('初次核对及重试在途显示等待，只有核对失败才提示手动重试', async t => {
+  let reply = Promise.withResolvers();
+  const f = submissionFixture(t, () => reply.promise);
+  const first = f.loadOperations();
+  assert.match(f.readiness('chat', true, 0), /正在核对发送状态/);
+  reply.reject(new Error('测试离线'));
+  await first;
+  assert.match(f.readiness('chat', true, 0), /重新核对/);
+  reply = Promise.withResolvers();
+  const retry = f.loadOperations();
+  assert.equal(f.operationsError.value, '');
+  assert.match(f.readiness('chat', true, 0), /正在核对发送状态/);
+  reply.resolve({ operations: [], results: [] });
+  await retry;
+  assert.equal(f.readiness('chat', true, 0), '');
+  assert.deepEqual(f.calls.map(call => call.method), ['GET', 'GET']);
+});
+
 test('刷新保存的操作身份只含目标和 ID，恢复后仍等待核对', async t => {
   const f = submissionFixture(t, () => ({ operations: [] }), [saved()]);
   await f.loadOperations();

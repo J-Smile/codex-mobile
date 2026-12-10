@@ -6,12 +6,13 @@ import { relativeTime, threadActive, type ThreadCatalog } from './useThreadCatal
 
 const props = defineProps<{ catalog: ThreadCatalog; active: boolean; project?: Project | null; unassigned?: boolean; archived?: boolean; selectedId?: string; desktop?: boolean; searchMode?: boolean; query?: string; autofocus?: boolean; canCreate?: boolean; projects: Project[]; pinnedOpen?: boolean }>();
 const emit = defineEmits<{ back: []; select: [thread: DesktopThread]; manage: [thread: DesktopThread]; create: []; all: []; 'update:query': [value: string]; 'update:pinnedOpen': [value: boolean] }>();
-const { threads, nextCursor, loading, error, stale, pending, position: scrollTop, resetVersion } = props.catalog;
+const { threads, nextCursor, loading, error, stale, attentionIds, pending, position: scrollTop, resetVersion } = props.catalog;
 const list = ref<HTMLElement>();
 const searchInput = ref<HTMLInputElement>();
 const viewportHeight = ref(0);
 const rowHeight = computed(() => props.desktop ? 52 : 64);
 const projectLabels = computed(() => new Map(props.projects.map(project => [project.projectId, project.label])));
+const showProject = computed(() => props.searchMode || (!props.project && !props.unassigned));
 const pins = computed(() => !props.searchMode && !props.archived ? threads.value.filter(thread => typeof thread.pinnedIndex === 'number').sort((a,b) => a.pinnedIndex! - b.pinnedIndex!) : []);
 const rows = computed(() => {
   const pinnedIds = new Set(pins.value.map(thread => thread.id));
@@ -77,9 +78,15 @@ function resultKeys(event: KeyboardEvent) {
 }
 watch(list, (element, _, cleanup) => {
   if (!element) return;
-  element.scrollTop = scrollTop.value;
-  const observer = new ResizeObserver(onScroll); observer.observe(element);
-  onScroll(); cleanup(() => observer.disconnect());
+  let positioned = false;
+  function measure() {
+    if (!element || !props.active || !element.clientHeight) return;
+    // 手机搜索弹层刚挂载时还不可见，等列表有真实高度再恢复原位置。
+    if (!positioned) { element.scrollTop = scrollTop.value; positioned = true; }
+    onScroll();
+  }
+  const observer = new ResizeObserver(measure); observer.observe(element);
+  measure(); cleanup(() => observer.disconnect());
 }, { flush: 'post' });
 watch(resetVersion, () => { scrollTop.value = 0; if (list.value) list.value.scrollTop = 0; });
 watch(() => threads.value.length, () => { if (props.active) void nextTick(onScroll); });
@@ -95,7 +102,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
     <div v-if="searchMode" class="browser-search">
       <input ref="searchInput" :value="query" type="search" :autofocus="autofocus" autocomplete="off" :aria-label="archived ? '搜索归档聊天' : '搜索聊天'" :placeholder="archived ? '搜索归档聊天' : '搜索聊天'" maxlength="200" @compositionstart="composing = true" @compositionend="composing = false; emit('update:query', ($event.target as HTMLInputElement).value)" @input="!composing && emit('update:query', ($event.target as HTMLInputElement).value)" @keydown="resultKeys" />
       <button v-if="query" type="button" class="icon-button" aria-label="清空聊天搜索" @mousedown.prevent @click="clearSearch"><Close /></button>
-      <button type="button" :autofocus="!autofocus" class="icon-button search-close" aria-label="关闭搜索" @click="emit('back')"><Close /></button>
+      <button type="button" :autofocus="!autofocus" class="icon-button search-close" :aria-label="desktop ? '关闭搜索' : '取消搜索'" @click="emit('back')"><Close v-if="desktop" /><span v-else>取消</span></button>
     </div>
     <p v-if="searchMode" class="search-scope">当前电脑 · 全部项目 · {{ archived ? '已归档' : '未归档' }}</p>
     <div v-if="!searchMode" class="catalog-status-bar"><button v-if="pending && !stale" class="catalog-update text-button" type="button" @click="catalog.applyPending()">列表有更新<ArrowDown aria-hidden="true" /></button><span v-else>{{ archived ? '已归档' : '最近活动' }}</span></div>
@@ -108,7 +115,10 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
           <div v-else class="catalog-row">
             <button type="button" :data-row-index="start + index" :class="['thread-button', 'browser-thread', { selected: desktop && selectedId === row.thread.id }]" :aria-current="desktop && selectedId === row.thread.id ? 'true' : undefined" :title="row.thread.title" @contextmenu.prevent="!stale && emit('manage', row.thread)" @keydown="resultKeys" @click="select(row.thread)">
               <ChatDotRound class="browser-thread-icon" aria-hidden="true" />
-              <span class="browser-thread-copy"><span class="thread-title">{{ row.thread.title || '未命名聊天' }}</span><small v-if="searchMode || (!project && !unassigned)">{{ projectLabels.get(row.thread.projectId || '') || '未分配项目' }}</small></span>
+              <span class="browser-thread-copy">
+                <span class="thread-title">{{ row.thread.title || '未命名聊天' }}</span>
+                <small v-if="showProject || attentionIds?.has(row.id)"><strong v-if="attentionIds?.has(row.id)" class="thread-attention">需要我处理</strong><span v-if="showProject">{{ projectLabels.get(row.thread.projectId || '') || '未分配项目' }}</span></small>
+              </span>
               <span class="browser-thread-detail"><span v-if="threadActive(row.thread)" class="thread-executing">执行中</span><span v-if="row.thread.isUnread" class="thread-unread" title="有未读回复"><span class="sr-only">有未读回复</span></span><time v-if="row.thread.updatedAt">{{ relativeTime(row.thread.updatedAt) }}</time></span>
             </button>
             <button v-if="desktop" type="button" class="icon-button catalog-manage" :aria-label="'管理聊天：' + row.thread.title" @click="emit('manage', row.thread)"><MoreFilled /></button>
@@ -153,6 +163,8 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
 
 .browser-thread-copy { flex: 1; display: grid; min-width: 0; gap: 2px; text-align: start; }
 .browser-thread-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; font-weight: 400; }
+.thread-attention { color: var(--text); font-weight: 600; }
+.thread-attention + span { margin-inline-start: 6px; }
 .thread-browser.desktop-catalog { --catalog-inset: 8px; }
 .desktop-catalog .browser-list { margin-top: 0; }
 .thread-browser { --catalog-inset: clamp(16px, 5vw, 24px); display: flex; flex: 1; flex-direction: column; min-height: 0; height: 100%; background: var(--sidebar); }
@@ -165,7 +177,7 @@ input::-webkit-search-cancel-button { display: none; }
 .browser-list { flex: 1; min-height: 0; overflow-y: auto; margin-top: 0; padding: 0 var(--catalog-inset) max(12px, var(--safe-bottom-visible)); overscroll-behavior-y: contain; overflow-anchor: none; }
 .browser-list .browser-thread { position: relative; flex: 1; height: var(--catalog-row-height); min-height: var(--catalog-row-height); max-height: var(--catalog-row-height); padding-inline: 10px; }
 .browser-thread:focus-visible { outline-offset: -3px; }
-.browser-thread.selected { background: var(--signal-soft); color: var(--signal); }
+.browser-thread.selected { background: var(--sd-navigation, var(--signal-soft)); color: var(--signal); }
 .browser-thread .browser-thread-icon { color: var(--muted); }
 .browser-thread.selected .browser-thread-icon { color: var(--signal); }
 .browser-state { display: grid; justify-items: start; gap: 12px; padding: clamp(12px, 5vw, 24px) 12px; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
@@ -176,7 +188,7 @@ input::-webkit-search-cancel-button { display: none; }
 .browser-status { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; margin: 0; color: var(--muted); font-size: 12px; }
 .browser-status svg { width: 14px; height: 14px; }
 .search-catalog { background: var(--page); }
-.search-catalog .browser-search { flex: none; min-height: 68px; margin: 0; padding: 8px 16px 8px 24px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent; }
+.search-catalog .browser-search { flex: none; min-height: 68px; margin: 0; padding: 8px 16px 8px 24px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: var(--sd-navigation, transparent); }
 .search-catalog .browser-search:focus-within { outline: 0; }
 .search-catalog .browser-search input { padding-block: 12px; font-size: 20px; }
 .search-catalog .browser-search input:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 6px; }
@@ -186,12 +198,29 @@ input::-webkit-search-cancel-button { display: none; }
 .search-catalog .browser-thread-copy { display: flex; align-items: center; gap: 20px; }
 .search-catalog .thread-title { flex: 1; min-width: 0; font-size: 15px; font-weight: 400; }
 .search-catalog .browser-thread-copy small { max-width: 28%; font-size: 12px; }
-.search-catalog .browser-thread.selected { background: var(--signal-soft); color: var(--text); }
+.search-catalog .browser-thread.selected { background: var(--sd-navigation, var(--signal-soft)); color: var(--text); }
 .search-catalog .browser-thread:hover, .search-catalog .browser-thread:focus-visible { background: var(--hover); }
 .search-catalog .browser-thread-icon { width: 18px; height: 18px; flex: none; }
 .search-footer { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; padding: 10px 24px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; }
 .search-keyboard-hint { display: flex; align-items: center; gap: 6px; }
 .search-keyboard-hint kbd { font: inherit; }
+.thread-browser:not(.desktop-catalog) .search-close { font-size: 15px; color: var(--text); }
+.thread-browser:not(.desktop-catalog) .thread-title { font-size: 16px; line-height: 22px; font-weight: 500; }
+.thread-browser:not(.desktop-catalog) .browser-thread:has(.thread-unread) .thread-title { font-weight: 650; }
+.thread-browser:not(.desktop-catalog) .browser-thread-copy small { font-size: 12px; line-height: 16px; }
+.thread-browser:not(.desktop-catalog) .browser-thread-detail { flex-direction: row; align-items: center; gap: 5px; }
+.thread-browser:not(.desktop-catalog) .browser-thread-detail time { font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (max-width: 480px) {
+  .thread-browser:not(.desktop-catalog) .browser-thread {
+    display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; grid-template-rows: 22px 18px;
+    grid-template-areas: "icon title title" "icon context details"; align-content: center; gap: 3px 10px;
+  }
+  .thread-browser:not(.desktop-catalog) .browser-thread-icon { grid-area: icon; }
+  .thread-browser:not(.desktop-catalog) .browser-thread-copy { display: contents; }
+  .thread-browser:not(.desktop-catalog) .thread-title { grid-area: title; }
+  .thread-browser:not(.desktop-catalog) .browser-thread-copy small { grid-area: context; }
+  .thread-browser:not(.desktop-catalog) .browser-thread-detail { grid-area: details; }
+}
 @media (max-width: 640px) {
   .search-catalog .browser-search { min-height: 60px; padding-inline: 16px 8px; }
   .search-catalog .browser-search input { font-size: 18px; }

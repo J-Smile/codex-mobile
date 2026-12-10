@@ -11,8 +11,27 @@ import { useConversationDisclosure } from './useConversationHistory';
 import { assistantMessageText, conversationBlocks, itemRunning, turnDuration, type ConversationBlock } from './itemPresentation';
 import type { Turn } from '../../types';
 
-const props = defineProps<{ turn: Turn; threadId: string; theme: 'dark' | 'light'; live: boolean; cwd?: string; arrive?: boolean }>();
+const props = defineProps<{ turn: Turn; threadId: string; theme: 'dark' | 'light'; live: boolean; cwd?: string; arrive?: boolean; deferLayout?: boolean; layoutWidth?: number }>();
 const emit = defineEmits<{ rendered: [] }>();
+const section = ref<HTMLElement>();
+watch([section, () => props.deferLayout && props.turn.status === 'completed', () => props.layoutWidth], ([element, defer], _, cleanup) => {
+  if (!element || !defer || !('contentVisibility' in element.style)) return;
+  // 用相同的块格式化上下文测量占位，离屏时仍保留可查找和选择的正文。
+  element.classList.add('deferred-turn');
+  const measure = new ResizeObserver(([entry]) => {
+    if (!entry?.contentRect.height) return;
+    element.style.containIntrinsicBlockSize = 'auto ' + entry.contentRect.height + 'px';
+    element.style.contentVisibility = 'auto';
+    measure.disconnect();
+  });
+  measure.observe(element);
+  cleanup(() => {
+    measure.disconnect();
+    element.classList.remove('deferred-turn');
+    element.style.removeProperty('content-visibility');
+    element.style.removeProperty('contain-intrinsic-block-size');
+  });
+}, { flush: 'post' });
 const planId = useId();
 const planToggle = ref<HTMLButtonElement>();
 const planExpanded = useConversationDisclosure(() => JSON.stringify([props.threadId, 'plan', props.turn.id]));
@@ -46,12 +65,12 @@ function rendered(itemId?: string) {
 </script>
 
 <template>
-  <section v-if="blocks.length || planSteps.length || turn.modelReroute || turn.status === 'inProgress' || failed || turn.status === 'interrupted'" class="turn">
+  <section v-if="blocks.length || planSteps.length || turn.modelReroute || turn.status === 'inProgress' || failed || turn.status === 'interrupted'" ref="section" class="turn" :data-history-turn="turn.id">
     <template v-for="(block, index) in blocks" :key="block.id">
       <div v-if="duration && index === summaryIndex" class="turn-duration">{{ duration }}</div>
       <ActivityGroup v-if="block.type === 'activity'" :items="block.items" :shown-replies="shownReplies" :running="turn.status === 'inProgress' && index === blocks.length - 1 && block.items.some(itemRunning)" :completed="turn.status === 'completed'" :summary-hidden="turn.status === 'inProgress' && index === blocks.length - 1 && block.items.some(itemRunning)" :thread-id="threadId" :theme="theme" :live="live" @rendered="rendered" />
       <ImageGroup v-else-if="block.type === 'images'" :items="block.items" :thread-id="threadId" :theme="theme" />
-      <ItemView v-else :item="block.items[0]!" :thread-id="threadId" :theme="theme" :streaming="turn.status === 'inProgress'" :live="live" :arrive="live && !shownReplies.has(block.id)" @rendered="rendered(block.id)" />
+      <ItemView v-else :data-history-row="block.id" :item="block.items[0]!" :thread-id="threadId" :theme="theme" :streaming="turn.status === 'inProgress'" :live="live" :arrive="live && !shownReplies.has(block.id)" @rendered="rendered(block.id)" />
     </template>
     <div v-if="turn.modelReroute" class="turn-model-notice" role="status">
       <p>本轮模型已切换：{{ turn.modelReroute.fromModel }} → {{ turn.modelReroute.toModel }}</p>
@@ -87,6 +106,10 @@ function rendered(itemId?: string) {
 </template>
 
 <style scoped>
+.deferred-turn { display: flow-root; }
+/* 相邻轮次已有间距，保持子项原先折叠在轮外的首尾外边距效果。 */
+.turn + .deferred-turn > :first-child { margin-block-start: 0; }
+.deferred-turn > :last-child { margin-block-end: 0; }
 .turn-model-notice { margin-block: 12px; color: var(--muted); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 .turn-model-notice p { margin: 4px 0; white-space: pre-wrap; }
 .turn-plan { margin-block: 12px; min-width: 0; }

@@ -1,8 +1,9 @@
 const savedTheme = localStorage.getItem('codex-mobile-theme');
-const theme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+const theme = savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'dopamine'
+  ? savedTheme : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 document.documentElement.dataset.theme = theme;
-document.querySelector('meta[name="theme-color"]').content = theme === 'dark' ? '#1c1c1e' : '#ffffff';
-document.querySelector('meta[name="color-scheme"]').content = theme;
+document.querySelector('meta[name="theme-color"]').content = getComputedStyle(document.documentElement).getPropertyValue('--startup-background').trim();
+document.querySelector('meta[name="color-scheme"]').content = theme === 'dark' ? 'dark' : 'light';
 async function reloadCodexPage() {
   const assets = document.querySelectorAll('script[type="module"][src], link[rel="modulepreload"], link[rel="stylesheet"]');
   await Promise.all([...assets].map(async asset => {

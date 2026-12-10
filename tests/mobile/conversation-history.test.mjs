@@ -27,11 +27,12 @@ function fixture(t, url = 'https://example.test/?thread=parent&project=work') {
   const parentTurns = [{ id: 'older-page', items: [] }, { id: 'current', items: [] }];
   let current = { threadId: 'parent', projectId: 'work', thread: { id: 'parent', title: '父对话' }, turns: parentTurns,
     historyCursor: 'older-cursor', scrollTop: 582, stickToBottom: false, newOutput: true };
-  const activations = [];
+  const activations = [], linkErrors = [];
   const scope = effectScope();
   const navigation = scope.run(() => useConversationHistory({
     capture: () => current,
     restoreDraft: projectId => activations.push({ draft: projectId }),
+    onLinkError: message => linkErrors.push(message),
     activate: (threadId, projectId, saved) => {
       activations.push({ threadId, projectId, saved });
       current = saved || { threadId, projectId, thread: { id: threadId, title: threadId }, turns: [], historyCursor: null,
@@ -39,7 +40,7 @@ function fixture(t, url = 'https://example.test/?thread=parent&project=work') {
     },
   }));
   t.after(() => { scope.stop(); if (originalWindow === undefined) delete globalThis.window; else globalThis.window = originalWindow; });
-  return { navigation, window, entries, activations, parentTurns, scope, current: () => current, setCurrent: (value) => { current = value; } };
+  return { navigation, window, entries, activations, linkErrors, parentTurns, scope, current: () => current, setCurrent: (value) => { current = value; } };
 }
 
 test('子对话页内打开并返回父级，保留已读历史页、游标和滚动位置', (t) => {
@@ -80,6 +81,22 @@ test('多层子对话与浏览器前进后退恢复各自阅读状态', (t) => {
   assert.equal(f.navigation.canGoBack.value, true);
 });
 
+test('阅读帧只在内存保存，打开第七个聊天后返回已逐出的父级按 URL 重新进入', t => {
+  const f = fixture(t);
+  const place = { turnId: 'cache-only-turn', rowId: 'cache-only-row', rowOffset: -48, turnOffset: -78, width: 390,
+    text: { block: 0, character: 212, offset: 37 } };
+  f.setCurrent({ ...f.current(), readingPlace: place });
+  for (let number = 1; number < 7; number++) f.navigation.openChild('child-' + number);
+  const savedState = JSON.stringify(f.entries);
+  assert.equal(savedState.includes('cache-only'), false);
+  assert.equal(savedState.includes('older-page'), false);
+  f.window.history.back();
+  assert.equal(f.activations.at(-1).saved.threadId, 'child-5');
+  for (let number = 0; number < 5; number++) f.window.history.back();
+  assert.equal(f.current().threadId, 'parent');
+  assert.equal(f.activations.at(-1).saved, undefined);
+});
+
 test('云端列表、聊天、子聊天的前进后退保留当前电脑和原项目', t => {
   t.after(bindRelayDesktop('account', 'B', async () => {}));
   const listUrl = 'https://example.test/?desktop=B#project=list-project';
@@ -104,6 +121,42 @@ test('云端列表、聊天、子聊天的前进后退保留当前电脑和原�
   f.window.history.back();
   f.window.history.forward();
   assert.deepEqual(f.activations.at(-1), { draft: 'work' });
+});
+
+test('已打开的设备页面收到另一账号的通知地址时不激活同编号聊天', t => {
+  t.after(bindRelayDesktop('current', 'B', async () => {}));
+  const f = fixture(t, 'https://example.test/?desktop=B');
+  f.window.location = new URL('https://example.test/?desktop=B#thread=same-id&account=former');
+  f.window.dispatchEvent(new Event('popstate'));
+  assert.equal(f.activations.length, 0);
+  assert.match(f.linkErrors[0], /另一个账号/);
+  assert.equal(f.current().threadId, 'parent');
+  f.window.location = new URL('https://example.test/?desktop=B#thread=allowed&account=current');
+  f.window.dispatchEvent(new Event('popstate'));
+  assert.equal(f.current().threadId, 'allowed');
+  assert.equal(f.linkErrors.length, 1);
+});
+
+test('正文中的异账号通知链接保留当前阅读，当前账号的链接可打开子聊天', t => {
+  t.after(bindRelayDesktop('current', 'B', async () => {}));
+  const f = fixture(t, 'https://example.test/?desktop=B#thread=parent');
+  const originalElement = globalThis.Element;
+  class Link {
+    constructor(href) { this.href = href; }
+    closest() { return this; }
+    hasAttribute() { return false; }
+  }
+  globalThis.Element = Link;
+  t.after(() => { if (originalElement === undefined) delete globalThis.Element; else globalThis.Element = originalElement; });
+  for (const [account, expected] of [['former', 'parent'], ['current', 'same-id']]) {
+    const href = 'https://example.test/?desktop=B#thread=same-id&account=' + account;
+    const click = { button: 0, target: new Link(href), preventDefault() { this.defaultPrevented = true; } };
+    f.navigation.openLink(click);
+    assert.equal(click.defaultPrevented, true);
+    assert.equal(f.current().threadId, expected);
+  }
+  assert.equal(f.activations.length, 1);
+  assert.equal(f.linkErrors.length, 1);
 });
 
 test('云端通知直达聊天也能回本机列表，刷新不会重复添加历史', t => {

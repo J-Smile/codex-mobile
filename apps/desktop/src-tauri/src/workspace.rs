@@ -20,6 +20,7 @@ pub(crate) enum WorkspaceTarget {
 pub(crate) enum WorkspaceTheme {
     Light,
     Dark,
+    Dopamine,
     System,
 }
 
@@ -27,6 +28,7 @@ fn theme_script(theme: WorkspaceTheme) -> String {
     let value = match theme {
         WorkspaceTheme::Light => "'light'",
         WorkspaceTheme::Dark => "'dark'",
+        WorkspaceTheme::Dopamine => "'dopamine'",
         WorkspaceTheme::System => "null",
     };
     format!("if (location.protocol === 'http:' || location.protocol === 'https:') {{ const value = {value}; if (value) localStorage.setItem('codex-mobile-theme', value); else localStorage.removeItem('codex-mobile-theme'); window.dispatchEvent(new StorageEvent('storage', {{key: 'codex-mobile-theme', newValue: value}})); }}")
@@ -225,7 +227,11 @@ pub(crate) async fn open_workspace(
         );
     }
     if let Some(theme) = theme {
-        builder = builder.initialization_script(theme_script(theme));
+        // 后续导航读取实时同步的本地偏好，包括跟随系统时已清除的覆盖。
+        builder = builder.initialization_script(format!(
+            "if ((location.protocol === 'http:' || location.protocol === 'https:') && !sessionStorage.getItem('codex-mobile-workspace-theme-initialized')) {{ {} sessionStorage.setItem('codex-mobile-workspace-theme-initialized', '1'); }}",
+            theme_script(theme)
+        ));
     }
     let size = window
         .inner_size()

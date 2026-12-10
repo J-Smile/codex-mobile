@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { computed, ref } from 'vue';
 import { ApiError } from '../../apps/mobile/src/api.ts';
-import { conversationParams } from '../../apps/mobile/src/features/conversation/links.ts';
+import { readConversationLink } from '../../apps/mobile/src/features/conversation/links.ts';
+import { bindRelayDesktop } from '../../apps/mobile/src/transport.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
@@ -40,7 +41,7 @@ function bootstrap(url, session, cloud = false) {
 }
 
 function fixture(url = 'https://fixture.invalid/', respond = async () => ({ ok: true }), operations = Promise.resolve()) {
-  const location = new URL(url), calls = [], addresses = [];
+  const location = new URL(url), calls = [], addresses = [], linkErrors = [];
   let refreshes = 0;
   const state = {
     capabilities: ref({}), error: ref(''), operationsReady: ref(false),
@@ -50,7 +51,7 @@ function fixture(url = 'https://fixture.invalid/', respond = async () => ({ ok: 
   };
   const bindings = {
     loadOperations: async () => { await operations; state.operationsReady.value = true; },
-    ...state, location, ApiError, props: {}, conversationParams,
+    ...state, location, ApiError, props: {}, readConversationLink, showConversationLinkError: message => linkErrors.push(message),
     listVisible: computed(() => state.navigationOpen.value),
     catalogMetadata: projects => { if (projects) state.projects.value = projects; },
     history: { state: {}, replaceState(_state, _title, next) { addresses.push(next); location.href = new URL(next, location).href; } },
@@ -62,7 +63,7 @@ function fixture(url = 'https://fixture.invalid/', respond = async () => ({ ok: 
     updateAddress() {}, startNewChat() {}, openProject() {},
   };
   const actions = new Function(...Object.keys(bindings), compiled + '\nreturn { initializeConnection, enterApp, login, takeConnectionKey, connectScanned };')(...Object.values(bindings));
-  return { ...state, ...actions, calls, addresses, location, get refreshes() { return refreshes; } };
+  return { ...state, ...actions, calls, addresses, location, linkErrors, get refreshes() { return refreshes; } };
 }
 
 test('云网页启动只加载云入口，配对前不会请求桌面 HTTP API', async () => {
@@ -71,6 +72,22 @@ test('云网页启动只加载云入口，配对前不会请求桌面 HTTP API',
   assert.deepEqual(boot.imports, ['./features/relay/RelayHome.vue', 'vue']);
   boot.showPage();
   assert.equal((await boot.mounted).target, '#app');
+});
+
+test('会话初始化期间地址换成旧账号通知时，从当前目录开始且不读取同编号正文', async t => {
+  t.after(bindRelayDesktop('current', 'B', async () => {}));
+  const f = fixture('https://fixture.invalid/?desktop=B');
+  const session = Promise.withResolvers();
+  const entering = f.initializeConnection(session.promise);
+  f.location.hash = '#thread=same-id&account=former';
+  session.resolve({ capabilities: {} });
+  await entering;
+  assert.match(f.linkErrors[0], /另一个账号/);
+  assert.equal(f.selectedId.value, '');
+  assert.equal(f.navigationOpen.value, true);
+  assert.equal(f.operationsReady.value, true);
+  assert.equal(f.refreshes, 1);
+  assert.deepEqual(f.calls, []);
 });
 
 test('首次连接复用预取会话，聊天和目录无需等待未决操作', async () => {

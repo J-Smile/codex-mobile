@@ -7,10 +7,10 @@
     <meta name="color-scheme" content="light dark" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="Codex" />
-    <script src="/startup.js"></script>
     <style>
-      :root { --startup-background: #fff; --startup-text: #202023; --startup-muted: #68686d; color-scheme: light; }
+      :root { --startup-background: #ffffff; --startup-text: #202023; --startup-muted: #68686d; color-scheme: light; }
       :root[data-theme="dark"] { --startup-background: #1c1c1e; --startup-text: #f2f2f3; --startup-muted: #aaaab0; color-scheme: dark; }
+      :root[data-theme="dopamine"] { --startup-background: var(--canvas, #fbf1e8); }
       html, body, #app { background-color: var(--chrome-background, var(--startup-background)); }
       body { margin: 0; }
       .startup-screen { display: grid; place-content: center; gap: 12px; box-sizing: border-box; min-height: 100dvh; padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left)); color: var(--startup-text); text-align: center; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; }
@@ -19,6 +19,7 @@
       .startup-screen button { justify-self: center; min-height: 48px; margin-top: 8px; padding: 12px 20px; border: 0; border-radius: 12px; background: var(--startup-text); color: var(--startup-background); font: inherit; cursor: pointer; }
       .startup-screen button:focus-visible { outline: 2px solid var(--startup-text); outline-offset: 3px; }
     </style>
+    <script src="/startup.js"></script>
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="manifest" href="/manifest.webmanifest" />

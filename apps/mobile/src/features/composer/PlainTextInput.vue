@@ -70,9 +70,30 @@ function selectionStart() {
   return editorText(range.cloneContents()).replace(/\r\n?/g, '\n').length;
 }
 
+function isEditing() {
+  const field = element.value;
+  return !!field && (composing || field.ownerDocument.activeElement === field);
+}
+
+function captureFocus() {
+  const field = element.value;
+  if (!field || !isEditing()) return;
+  const selection = field.ownerDocument.getSelection();
+  const range = selection?.rangeCount && field.contains(selection.getRangeAt(0).commonAncestorContainer)
+    ? selection.getRangeAt(0).cloneRange() : undefined;
+  const backward = range && selection && (selection.anchorNode !== range.startContainer || selection.anchorOffset !== range.startOffset);
+  return () => {
+    if (!field.isConnected || element.value !== field || field.ownerDocument.activeElement === field) return;
+    field.focus({ preventScroll: true });
+    if (!range || !selection || !field.contains(range.commonAncestorContainer)) return;
+    if (backward) selection.setBaseAndExtent(range.endContainer, range.endOffset, range.startContainer, range.startOffset);
+    else { selection.removeAllRanges(); selection.addRange(range); }
+  };
+}
+
 watch(() => props.modelValue, sync, { flush: 'post' });
 onMounted(sync);
-defineExpose({ element, selectionStart, focus: (options?: FocusOptions) => element.value?.focus(options), blur: () => element.value?.blur() });
+defineExpose({ element, selectionStart, isEditing, captureFocus, focus: (options?: FocusOptions) => element.value?.focus(options), blur: () => element.value?.blur() });
 </script>
 
 <template>

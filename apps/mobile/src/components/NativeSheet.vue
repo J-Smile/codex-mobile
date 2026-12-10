@@ -259,7 +259,7 @@ onBeforeUnmount(() => {
 .native-sheet-layer[open] { display: block; }
 .native-sheet-layer:not(.sheet-ready) > .native-sheet-panel { visibility: hidden; }
 .native-sheet-layer::backdrop { background: transparent; }
-.native-sheet-shade { position: absolute; inset: 0; background: rgb(0 0 0 / .46); }
+.native-sheet-shade { position: absolute; inset: 0; background: var(--sd-scrim, rgb(0 0 0 / .46)); }
 .native-sheet-panel {
   --sheet-inset: clamp(16px, 5vw, 24px);
   position: absolute; inset: auto var(--safe-right) 0 var(--safe-left);

@@ -168,11 +168,13 @@ try {
       await page.screenshot({ path: path.join(output, `reply-layout-short-${viewport.width}.png`) });
       await close.click();
       await waitDock(page, false);
-      await page.waitForFunction(() => !document.querySelector('.composer-region.keyboard-open'));
+      await page.waitForFunction(() => document.activeElement?.matches('.composer-input'));
       assert.equal(await composer.innerText(), '收起问题时编辑的普通消息草稿');
       await visibleBounds(reopen, shortened, '缩短视口的展开按钮', true);
       await visibleBounds(page.getByRole('button', { name: '发送消息', exact: true }), shortened, '缩短视口的普通发送按钮', true);
       await page.screenshot({ path: path.join(output, `reply-layout-minimized-short-${viewport.width}.png`) });
+      await composer.blur();
+      await page.waitForFunction(() => !document.querySelector('.composer-region.keyboard-open'));
       await reopen.click();
       await waitDock(page, true);
       assert.equal(await answer.inputValue(), '收起和键盘变化后仍保留这份合成答案');

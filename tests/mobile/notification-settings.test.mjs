@@ -7,7 +7,7 @@ import { effectScope, nextTick, onScopeDispose, ref, watch } from 'vue';
 const source = fs.readFileSync(new URL('../../apps/mobile/src/features/settings/useNotifications.ts', import.meta.url), 'utf8').replace(/^import .*;$/gm, '');
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 
-function fixture(t) {
+function fixture(t, desktop = '', account = '') {
   const authenticated = ref(true), calls = [];
   const listeners = new Map(), opened = [];
   let subscription = null, permissions = 0, removed = 0;
@@ -16,7 +16,7 @@ function fixture(t) {
     subscribe: async () => subscription = { endpoint: 'https://web.push.apple.com/test', toJSON: () => ({ endpoint: 'https://web.push.apple.com/test', keys: {} }), unsubscribe: async () => { removed++; subscription = null; } },
   } };
   const bindings = {
-    exports: {}, ref, watch, onScopeDispose, relayDesktop: () => '', relayAccount: () => '',
+    exports: {}, ref, watch, onScopeDispose, relayDesktop: () => desktop, relayAccount: () => account,
     window: { isSecureContext: true, PushManager: {}, Notification: {} },
     navigator: { serviceWorker: { getRegistration: async () => registered,
       addEventListener: (name, handler) => listeners.set(name, handler), removeEventListener: name => listeners.delete(name) } },
@@ -46,6 +46,26 @@ test('列表页无需选中对话即可开启所有通知，测试和关闭也�
   assert.equal(f.enabled.value, false);
   assert.equal(f.removed(), 1);
   assert.deepEqual(f.calls.find(([url]) => url.endsWith('/unsubscribe'))[1], { endpoint: 'https://web.push.apple.com/test' });
+});
+
+test('同一聊天编号只有通知所属的账号和电脑可以接收并确认', async t => {
+  const local = fixture(t);
+  const remote = fixture(t, 'office', 'current');
+  const acknowledgements = [];
+  const send = (page, scope) => page.receive({ type: 'codex-open-thread', threadId: 'same-id', ...scope },
+    [{ postMessage: value => acknowledgements.push(value) }]);
+  send(remote, { desktop: 'laptop', account: 'current' });
+  send(remote, { desktop: 'office', account: 'former' });
+  send(remote, {});
+  send(local, { desktop: 'office', account: 'current' });
+  await nextTick();
+  assert.deepEqual(acknowledgements, []);
+  assert.deepEqual(remote.opened, []);
+  assert.deepEqual(local.opened, []);
+  send(remote, { desktop: 'office', account: 'current' });
+  await nextTick();
+  assert.deepEqual(remote.opened, ['same-id']);
+  assert.deepEqual(acknowledgements, [true]);
 });
 
 test('退出登录清理全局开关，未登录不会发起订阅', async t => {

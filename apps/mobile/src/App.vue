@@ -27,7 +27,8 @@ import { composeDraftContext, splitDraftContext } from './features/composer/comp
 import { ApiError, request, threadUrl } from './api';
 import { desktopStorageKey } from './transport';
 import { mediaUrl } from './relayMedia';
-import { conversationParams, setConversationAddress } from './features/conversation/links';
+import { readConversationLink, setConversationAddress } from './features/conversation/links';
+import { chatCreationRequestText } from './features/conversation/itemPresentation';
 import { useBrowserTheme } from './browserChrome';
 import { useAppViewport } from './useAppViewport';
 import type { DesktopThread, HistoryPage, MessageMode, MessageModel, Project, StreamSnapshot, StreamUpdate, Turn } from './types';
@@ -38,7 +39,7 @@ import { useVoiceInput } from './features/composer/useVoiceInput';
 import { useCreatedThread } from './core/useCreatedThread';
 import { useSubmission, type PendingOperation } from './core/useSubmission';
 import { useImageAttachments, type UploadedImage } from './features/composer/useImageAttachments';
-import { useConversationHistory, type ConversationFrame } from './features/conversation/useConversationHistory';
+import { captureReadingPlace, restoreReadingPlace, useConversationHistory, type ConversationFrame, type ConversationReadingPlace } from './features/conversation/useConversationHistory';
 import { useNotifications } from './features/settings/useNotifications';
 import { mergeStreamUpdate, useThreadStream } from './core/useThreadStream';
 import { useThreadCatalog } from './features/threads/useThreadCatalog';
@@ -56,7 +57,7 @@ const PermissionSettings = defineAsyncComponent(() => import('./features/setting
 const HookReview = defineAsyncComponent(() => import('./features/settings/HookReview.vue'));
 const AgentDelegation = defineAsyncComponent(() => import('./features/composer/AgentDelegation.vue'));
 const props = defineProps<{ initialSession?: Promise<unknown>; desktopName?: string; desktopStatus?: 'online' | 'offline'; devicePickerOpen?: boolean; desktopWorkspace?: boolean }>();
-const emit = defineEmits<{ chooseDesktop: []; notifiedThreadOpened: [] }>();
+const emit = defineEmits<{ chooseDesktop: [message?: string]; notifiedThreadOpened: [] }>();
 const desktopClient = document.documentElement.hasAttribute('data-desktop-client');
 
 const authenticated = ref(false);
@@ -165,6 +166,13 @@ function toggleSearch() {
 }
 function closeSearch() { searchOpen.value = false; returnToSearch.value = false; search.value = ''; }
 let afterSearchClosed: (() => void) | undefined;
+function deferUntilSearchCloses(navigate: () => void) {
+  if (!searchOpen.value && !afterSearchClosed) return false;
+  // 关闭动画只消费最后一次导航，选中的目标确定后再记入浏览历史。
+  afterSearchClosed = navigate;
+  searchOpen.value = false;
+  return true;
+}
 function selectSearchThread(thread: DesktopThread) {
   returnToSearch.value = !props.desktopWorkspace;
   openThread(thread);
@@ -229,7 +237,6 @@ const delegationError = ref('');
 const delegationSource = ref('');
 const interactions = ref<PendingInteraction[]>([]);
 const interactionReplies = ref(new InteractionReplyState());
-const interactionsReady = ref(false);
 const interactionState = ref({ expanded: false, pending: false });
 const notice = ref('');
 watch(notice, (value, _, cleanup) => {
@@ -237,7 +244,7 @@ watch(notice, (value, _, cleanup) => {
   const timer = setTimeout(() => { notice.value = ''; }, 3500);
   cleanup(() => clearTimeout(timer));
 });
-const pendingMessages = ref<{ threadId: string; requestId: string; prompt: string; images: UploadedImage[]; accepted: boolean }[]>([]);
+const pendingMessages = ref<{ threadId: string; requestId: string; prompt: string; images: UploadedImage[]; accepted: boolean; receiptOnly: boolean }[]>([]);
 const draftsStorageKey = desktopStorageKey('codex-mobile-drafts');
 const modelDraftsStorageKey = desktopStorageKey('codex-mobile-model-drafts');
 const drafts = reactive<Record<string, string>>(readDrafts());
@@ -245,7 +252,7 @@ const modelDrafts = reactive<Record<string, MessageModel>>(readModelDrafts());
 const error = ref('');
 const messageQueue = useMessageQueue({ threadId: () => capabilities.value.queue ? selectedId.value : '', authenticated: () => authenticated.value });
 const { queue: queueState, loading: queueLoading, busy: queueBusy, error: queueError } = messageQueue;
-const { status: streamStatus, loading: loadingInitial, error: connectionError, resume: resumeStream } = useThreadStream({
+const { status: streamStatus, loading: loadingInitial, error: connectionError, resume: resumeStream, interactionAuthority } = useThreadStream({
   threadId: () => selectedId.value,
   active: () => view.value === 'chat' && !usagePresented.value,
   authenticated: () => authenticated.value,
@@ -259,6 +266,7 @@ const createdThread = useCreatedThread(submissions, () => selectedId.value, () =
 const firstTurnPending = createdThread.firstTurnPending;
 const shell = ref<HTMLElement>();
 const scroller = ref<HTMLElement>();
+const historyLayoutWidth = ref(0);
 const chatPane = ref<HTMLElement>();
 const chatTopbar = ref<HTMLElement>();
 const composerRegion = ref<HTMLElement>();
@@ -267,7 +275,7 @@ const imagePicker = ref<HTMLInputElement>();
 const stickToBottom = ref(true);
 const newOutput = ref(false);
 const latestInHeader = ref(false);
-const theme = useBrowserTheme(() => authenticated.value && view.value === 'projects' ? 'navigation' : 'chat');
+const { preference: themePreference, colorScheme: theme } = useBrowserTheme(() => authenticated.value && view.value === 'projects' ? 'navigation' : 'chat');
 const notifications = useNotifications(() => authenticated.value, openNotifiedThread);
 const activeProject = computed(() => projects.value.find((project) => project.projectId === selectedProjectId.value));
 const projectTitle = computed(() => activeProject.value?.label || (selectedProjectId.value === 'other' ? '其他对话' : '项目'));
@@ -284,11 +292,12 @@ const conversationHistory = useConversationHistory({
     turns: historyGap ? turns.value.slice(0, turns.value.findIndex(turn => turn.id === historyGap?.olderId) + 1).map(turn =>
       historyGap?.olderItemId && turn.id === historyGap.olderId
         ? { ...turn, items: turn.items.slice(0, turn.items.findIndex(item => item.id === historyGap?.olderItemId) + 1) } : turn) : turns.value,
-    historyCursor: historyCursor.value, changedFileCount: changedFileCount.value, scrollTop: scroller.value?.scrollTop || 0,
+    historyCursor: historyCursor.value, changedFileCount: changedFileCount.value, scrollTop: scroller.value?.scrollTop || 0, readingPlace: currentReadingPlace(),
     stickToBottom: stickToBottom.value, newOutput: newOutput.value,
   } : undefined,
   activate: activateConversation,
   restoreDraft: projectId => { if (authenticated.value) startNewChat(projectId, true); },
+  onLinkError: showConversationLinkError,
 });
 
 const draft = computed({
@@ -317,7 +326,7 @@ const voice = useVoiceInput({
 });
 function canReloadApp(switchingDevice = false) {
   return (switchingDevice || !props.devicePickerOpen) && (switchingDevice || !booting.value) && !pendingSends.size && !stopping.value && !voice.busy.value && !settingsOpen.value && !updateSettingsOpen.value && !goalOpen.value && !modeBusy.value
-    && !pendingMessages.value.length && !scanOpen.value && !projectPickerOpen.value && !filterOpen.value
+    && !pendingMessages.value.some(message => !message.accepted) && !scanOpen.value && !projectPickerOpen.value && !filterOpen.value
     && !notifications.busy.value && !delegationOpen.value && !contextOpen.value && !queueBusy.value && !interactions.value.some(entry => entry.replySupported)
     && attachments.canReload.value
     && !document.querySelector(switchingDevice ? 'dialog[open]:not([aria-labelledby="desktop-picker-title"])' : 'dialog[open]');
@@ -354,10 +363,23 @@ const desktopUpgrade = useDesktopUpgrade(result => {
 const visibleNotice = computed(() => notice.value || (desktopUpgrade.reconnecting.value
   ? '正在等待升级后的连接…' : desktopUpgrade.upgrading.value ? desktopUpgrade.progress.value?.message || '电脑正在后台升级…' : ''));
 const visibleConnectionError = computed(() => !selectedId.value || streamStatus.value === 'connected' || desktopUpgrade.reconnecting.value ? '' : connectionError.value);
+const connectingLabel = computed(() => turns.value.length ? '正在同步对话' : '正在读取对话');
+const navigationConnectionLabel = computed(() => {
+  if (catalogError.value) return '连接待恢复';
+  if (view.value !== 'chat' || !selectedId.value) return '当前电脑';
+  if (streamStatus.value === 'connected') return '已连接电脑';
+  if (streamStatus.value === 'history') return '本机历史';
+  return streamStatus.value === 'disconnected' ? '连接待恢复' : connectingLabel.value;
+});
 const directSubagentInputError = 'direct app-server input is not allowed for multi-agent v2 sub-agents';
 const subagentInputRejected = computed(() => error.value.includes(directSubagentInputError));
 const visibleError = computed(() => visibleConnectionError.value || (subagentInputRejected.value ? '' : error.value));
-watch(authenticated, active => { if (!active) desktopUpgrade.stop(); });
+watch(authenticated, active => {
+  if (!active) {
+    desktopUpgrade.stop();
+    pendingMessages.value = [];
+  }
+});
 async function reloadPage() {
   if (!canReloadApp()) { error.value = '请先完成当前操作，再重新打开页面。'; return; }
   if (!preserveBeforeReload()) { error.value = '草稿暂时无法保存，请先复制草稿。'; return; }
@@ -384,7 +406,7 @@ watch(selectedId, (id) => {
   if (id) void Promise.all([import('./features/conversation/TurnView.vue'), import('./features/conversation/ItemView.vue'), preloadMarkdownPreview()]).catch(() => {});
 });
 watch(() => interactionState.value.expanded, (expanded) => {
-  if (expanded) { composerMenu.value = false; voice.clear(); composer.value?.blur(); }
+  if (expanded) { composerMenu.value = false; voice.clear(); }
   else void nextTick(resizeComposer);
 });
 
@@ -581,6 +603,13 @@ const composerAction = computed(() => active.value && !hasMessage.value
     label: sending.value ? '发送中' : !hasMessage.value && resumableTurn.value ? '继续任务' : newChat.value ? '创建对话并发送' : capabilities.value.native && !capabilities.value.queue && active.value ? '发送追加消息' : capabilities.value.queue && (active.value || queueState.value?.messages.length) ? '加入队列' : '发送消息' });
 const delegationTargets = computed(() => subagentTargets(turns.value.flatMap((turn) => turn.items)));
 const visiblePending = computed(() => pendingMessages.value.filter((message) => message.threadId === selectedId.value));
+const pendingBubbles = computed(() => visiblePending.value.filter(message => !message.receiptOnly));
+const sendingNativeText = computed(() => visiblePending.value.some(message => message.receiptOnly));
+const currentMessageReceipt = computed(() => {
+  const receipt = submissions.messageReceipts.get(selectedId.value);
+  return receipt?.visible ? receipt : undefined;
+});
+watch(currentMessageReceipt, receipt => { if (receipt) reconcilePending(); });
 
 
 async function disconnectBrowser() {
@@ -618,6 +647,11 @@ function updateAddress(threadId = '', projectId = selectedProjectId.value) {
   history.replaceState(history.state, '', url.href);
 }
 
+function showConversationLinkError(message: string) {
+  updateAddress(navigationOpen.value ? '' : selectedId.value);
+  emit('chooseDesktop', message);
+}
+
 function clearConversation() {
   usageOpen.value = false;
   if (!selectedId.value) voice.clear();
@@ -639,6 +673,7 @@ function clearConversation() {
 }
 
 function openProjects(projectId = selectedProjectId.value) {
+  if (view.value === 'chat') captureHistoryAnchor();
   usageOpen.value = false;
   composer.value?.blur();
   composerMenu.value = false;
@@ -682,12 +717,7 @@ async function activateConversation(threadId: string, projectId: string, saved?:
     openProjects(projectId);
     return;
   }
-  if (searchOpen.value) {
-    // 搜索点击与浏览器前进共用关闭流程，先释放模态焦点再切换页面。
-    afterSearchClosed = () => { void activateConversation(threadId, projectId, saved, thread); };
-    searchOpen.value = false;
-    return;
-  }
+  if (deferUntilSearchCloses(() => { void activateConversation(threadId, projectId, saved, thread); })) return;
   const enteredFromList = view.value !== 'chat';
   const switching = selectedId.value !== threadId;
   usageOpen.value = false;
@@ -702,8 +732,13 @@ async function activateConversation(threadId: string, projectId: string, saved?:
   await nextTick();
   if (selectedId.value !== threadId || view.value !== 'chat') return;
   if (!switching) resumeStream();
-  if (saved && switching) {
-    if (scroller.value) scroller.value.scrollTop = saved.stickToBottom ? scroller.value.scrollHeight : saved.scrollTop;
+  if (saved && (switching || enteredFromList) && scroller.value) {
+    const element = scroller.value;
+    element.scrollTop = saved.stickToBottom ? element.scrollHeight : saved.scrollTop;
+    if (!saved.stickToBottom && saved.readingPlace) {
+      historyAnchor = { place: saved.readingPlace, scrollTop: element.scrollTop, pinned: true };
+      restoreHistoryAnchor();
+    }
   }
   // 父子对话都属于聊天视图，返回后仍需把横向页面对齐，避免可见区域继续 inert。
   if (!enteredFromList) alignNavigation();
@@ -866,12 +901,17 @@ function openProject(projectId: string) {
 }
 
 function openThread(thread: DesktopThread) {
+  if (!authenticated.value || deferUntilSearchCloses(() => openThread(thread))) return;
   const saved = conversationHistory.reset(thread.id, view.value === 'projects');
   void activateConversation(thread.id, threadProjectId(thread), saved, thread);
 }
 
 function openNotifiedThread(threadId: string) {
   emit('notifiedThreadOpened');
+  returnToSearch.value = false;
+  filterOpen.value = false;
+  managementOpen.value = false;
+  managementTarget.value = null;
   settingsOpen.value = false;
   updateSettingsOpen.value = false;
   goalOpen.value = false;
@@ -937,9 +977,41 @@ async function chooseCreationSource(source: string) {
 
 let bottomScroll = 0;
 let bottomScrollKey = '';
+let historyAnchor: { place: ConversationReadingPlace; scrollTop: number; pinned: boolean } | undefined;
+let readingTimer: ReturnType<typeof setTimeout> | undefined;
+
+function currentReadingPlace() {
+  const element = scroller.value;
+  if (!element || stickToBottom.value) return;
+  if (historyAnchor && (historyAnchor.pinned || view.value !== 'chat' || element.clientWidth !== historyAnchor.place.width
+    || Math.abs(element.scrollTop - historyAnchor.scrollTop) < 1)) return historyAnchor.place;
+  return captureReadingPlace(element);
+}
+
+function captureHistoryAnchor(pinned = true) {
+  const place = currentReadingPlace();
+  if (place && scroller.value) historyAnchor = { place, scrollTop: scroller.value.scrollTop, pinned };
+}
+
+function restoreHistoryAnchor() {
+  const element = scroller.value;
+  const anchor = historyAnchor;
+  if (!element || !anchor) return;
+  if (!anchor.pinned && anchor.place.width === element.clientWidth) return;
+  anchor.pinned = true;
+  // 快照可能删除整轮。释放已经失效的定位，保留浏览器可用的滚动位置。
+  if (!restoreReadingPlace(element, anchor.place)) { releaseHistoryAnchor(); return; }
+  anchor.scrollTop = element.scrollTop;
+}
+
+function releaseHistoryAnchor() {
+  clearTimeout(readingTimer);
+  historyAnchor = undefined;
+}
+
 function scrollBottom(force = false) {
   if (view.value !== 'chat' || usagePresented.value || document.hidden) return;
-  if (force) stickToBottom.value = true;
+  if (force) { releaseHistoryAnchor(); stickToBottom.value = true; }
   bottomScrollKey = draftKey.value;
   if (bottomScroll) return;
   // 同一帧的流式内容、正文排版和尺寸变化只测量一次滚动位置。
@@ -949,14 +1021,27 @@ function scrollBottom(force = false) {
     if (stickToBottom.value) {
       scroller.value.scrollTop = scroller.value.scrollHeight;
       newOutput.value = false;
-    } else newOutput.value = true;
+    } else {
+      restoreHistoryAnchor();
+      newOutput.value = true;
+    }
   });
 }
 
 function onScroll() {
   const element = scroller.value;
   if (!element) return;
+  if (historyAnchor && (historyAnchor.pinned || element.clientWidth !== historyAnchor.place.width)) {
+    if (!historyAnchor.pinned || Math.abs(element.scrollTop - historyAnchor.scrollTop) > 1) restoreHistoryAnchor();
+    return;
+  }
   stickToBottom.value = element.scrollHeight - element.scrollTop - element.clientHeight < 100;
+  if (stickToBottom.value) releaseHistoryAnchor();
+  else {
+    // 滑动停下后才取可见正文；旋转时浏览器已按新宽度换行。
+    clearTimeout(readingTimer);
+    readingTimer = setTimeout(() => { if (view.value === 'chat' && !historyAnchor?.pinned) captureHistoryAnchor(false); }, 80);
+  }
   newOutput.value = !stickToBottom.value;
 }
 
@@ -1007,21 +1092,26 @@ function cancelHistory() {
   historyRequest?.abort();
   historyRequest = undefined;
   historyGap = undefined;
+  releaseHistoryAnchor();
   loadingHistory.value = false;
   historyError.value = '';
 }
 
-function reconcilePending() {
-  if (!pendingMessages.value.some(message => message.threadId === selectedId.value)) return;
+function reconcilePending(source: Turn[] | StreamUpdate = turns.value) {
+  const threadId = selectedId.value;
+  const receipt = submissions.messageReceipts.get(threadId);
+  if (!receipt?.visible && !pendingMessages.value.some(message => message.threadId === threadId)) return;
+  const items = Array.isArray(source) ? source.flatMap(turn => turn.items) : source.updates?.map(update => update.item) || [];
   const acknowledged = new Set<string>();
-  for (const turn of turns.value) {
-    for (const item of turn.items) {
-      if (item.type !== 'userMessage') continue;
-      acknowledged.add(item.id);
-      if (item.clientId) acknowledged.add(item.clientId);
-    }
+  for (const item of items) {
+    if (item.contentSource === 'desktop-summary' || (item.type !== 'userMessage'
+      && (item.name !== 'send_message_to_thread' || chatCreationRequestText(item) === undefined))) continue;
+    acknowledged.add(item.id);
+    if (item.type === 'userMessage' && item.clientId) acknowledged.add(item.clientId);
   }
-  pendingMessages.value = pendingMessages.value.filter((message) => message.threadId !== selectedId.value || !acknowledged.has(message.requestId));
+  if (!acknowledged.size) return;
+  if (receipt && acknowledged.has(receipt.requestId)) receipt.visible = false;
+  pendingMessages.value = pendingMessages.value.filter(message => message.threadId !== threadId || !acknowledged.has(message.requestId));
 }
 
 function applySnapshot(snapshot: StreamSnapshot, initial = false) {
@@ -1054,7 +1144,6 @@ function applySnapshot(snapshot: StreamSnapshot, initial = false) {
   updateThread(snapshot.thread);
   if (snapshot.changedFileCount !== undefined) changedFileCount.value = snapshot.changedFileCount;
   interactions.value = snapshot.interactions || [];
-  interactionsReady.value = snapshot.connection === 'live';
   capabilities.value = snapshot.capabilities || {};
   if (snapshot.connection === 'live') void readVisibleThread(snapshot.thread);
   createdThread.observe(snapshot);
@@ -1067,7 +1156,7 @@ function applySnapshot(snapshot: StreamSnapshot, initial = false) {
   }
   if (snapshot.queue !== undefined) messageQueue.acceptSnapshot(snapshot.queue, snapshot.thread.id);
   if (snapshot.queueError !== undefined) messageQueue.acceptError(snapshot.queueError, snapshot.thread.id);
-  reconcilePending();
+  reconcilePending(snapshot.turns);
   void scrollBottom();
   if (view.value === 'chat' && historyGap && !historyRequest) void loadOlder();
 }
@@ -1078,6 +1167,7 @@ function applyUpdate(update: StreamUpdate) {
     for (const turn of update.turns) if (!existing.has(turn.id)) arrivingTurns.add(turn.id);
   }
   turns.value = mergeStreamUpdate(turns.value, update);
+  if (update.updates?.length) reconcilePending(update);
   if (!update.turns) {
     void scrollBottom();
     return;
@@ -1085,11 +1175,7 @@ function applyUpdate(update: StreamUpdate) {
   updateThread(update.thread);
   if (update.connection === 'live') void readVisibleThread(update.thread);
   if (update.changedFileCount !== undefined) changedFileCount.value = update.changedFileCount;
-  if (update.interactions !== undefined) {
-    interactions.value = update.interactions;
-    interactionsReady.value = update.connection === 'live';
-  }
-  reconcilePending();
+  if (update.interactions !== undefined) interactions.value = update.interactions;
   if (update.updates.length || update.textAppends?.length) void scrollBottom();
 }
 
@@ -1099,7 +1185,6 @@ watch(selectedId, (threadId) => {
   voice.clear();
   interactions.value = [];
   delegationOpen.value = false;
-  interactionsReady.value = false;
   contextOpen.value = false;
   chatMenu.value = false;
   notice.value = '';
@@ -1118,7 +1203,6 @@ watch(selectedId, (threadId) => {
 async function loadOlder() {
   if ((!historyGap && !historyCursor.value) || historyRequest) return;
   const threadId = selectedId.value;
-  const before = scroller.value?.scrollHeight || 0;
   const gap = historyGap;
   const controller = new AbortController();
   historyRequest = controller;
@@ -1130,6 +1214,8 @@ async function loadOlder() {
       const cursor = gap?.cursor || historyCursor.value!;
       const page = await request<HistoryPage>(threadUrl(threadId, 'history') + '?items=1&parts=1&cursor=' + encodeURIComponent(cursor), { signal: controller.signal });
       if (!relevant()) return;
+      // 请求等待期间还可能继续上翻，在实际插入前记录当前可见行。
+      captureHistoryAnchor();
       if (gap) {
         const boundary = page.turns.findIndex(turn => turn.id === gap.olderId && (!gap.olderItemId || turn.items.some(item => item.id === gap.olderItemId)));
         const additions = boundary >= 0 ? page.turns.slice(boundary) : page.turns;
@@ -1149,10 +1235,12 @@ async function loadOlder() {
         historyCursor.value = page.nextCursor;
       }
       reconcilePending();
+      // 最后一页连同加载按钮一起排版，避免下一帧移除按钮又改变读到的位置。
+      if (!gap || historyGap !== gap) loadingHistory.value = false;
       await nextTick();
       if (!relevant()) return;
-      if (gap) void scrollBottom();
-      else if (scroller.value) scroller.value.scrollTop += scroller.value.scrollHeight - before;
+      if (stickToBottom.value) scrollBottom();
+      else restoreHistoryAnchor();
     } while (gap && historyGap === gap);
   } catch (failure) { if (relevant()) historyError.value = (failure as Error).message; }
   finally { if (historyRequest === controller) { historyRequest = undefined; loadingHistory.value = false; } }
@@ -1179,10 +1267,8 @@ watch([draftKey, draftText, view, () => interactionState.value.expanded], () => 
 watch([scroller, selectedId], ([element], _, cleanup) => {
   const content = element?.firstElementChild;
   if (!content) return;
-  // Markdown 和图片可能稍后完成排版；统一合并到滚动帧，保留上翻阅读位置。
-  const observer = new ResizeObserver(() => {
-    if (stickToBottom.value) scrollBottom();
-  });
+  // 正文与图片稍后完成排版时，分别保留跟尾或补页时的阅读位置。
+  const observer = new ResizeObserver(() => scrollBottom());
   observer.observe(content);
   cleanup(() => observer.disconnect());
 }, { flush: 'post' });
@@ -1256,32 +1342,34 @@ async function send() {
 
 async function sendMessage(prompt: string, mode: MessageMode, images: UploadedImage[] = [], selection: MessageModel = {}) {
   const threadId = selectedId.value;
-  const native = capabilities.value.native;
+  // 原生纯文字回执仅含目标聊天。带图与直连输入携带可与正式消息对应的客户端 ID。
+  const receiptOnly = !!capabilities.value.native && !images.length;
   let requestId = '';
   try {
     const result = await submissions.sendMessage(threadId, { prompt, images: images.map(image => image.id), mode, ...selection },
       id => {
         requestId = id;
+        submissions.messageReceipts.delete(threadId);
         if (mode === 'now') {
           pendingMessages.value.push({ threadId, requestId, prompt,
-            images: images.map(image => ({ ...image, url: new URL(image.url, location.origin).href })), accepted: false });
+            images: images.map(image => ({ ...image, url: new URL(image.url, location.origin).href })), accepted: false, receiptOnly });
           void scrollBottom(true);
         }
       });
     if (result.queue) messageQueue.acceptSnapshot(result.queue, threadId);
-    if (result.queued) {
-      pendingMessages.value = pendingMessages.value.filter(message => message.requestId !== requestId);
-    }
     const pending = pendingMessages.value.find(message => message.requestId === requestId);
-    if (pending) pending.accepted = true;
-    if (native) pendingMessages.value = pendingMessages.value.filter(message => message.requestId !== requestId);
+    if (pending && (result.queued || receiptOnly)) {
+      if (!result.queued) submissions.messageReceipts.set(threadId, { requestId, queued: false, visible: true });
+      pendingMessages.value = pendingMessages.value.filter(message => message.requestId !== requestId);
+    } else if (pending) pending.accepted = true;
     if (selectedId.value === threadId && mode === 'now') {
-      reconcilePending();
       void scrollBottom(true);
     }
     return result.queued === true;
   } catch (failure) {
     pendingMessages.value = pendingMessages.value.filter(message => message.requestId !== requestId);
+    const recovered = submissions.messageReceipts.get(threadId);
+    if (recovered?.requestId === requestId) return recovered.queued || mode === 'queue';
     throw failure;
   }
 }
@@ -1445,6 +1533,12 @@ async function login(key = loginKey.value.trim()) {
   loginFailureStatus.value = null;
   try {
     await request('/api/login', { method: 'POST', body: JSON.stringify({ accessKey: key }) });
+    if (authenticated.value) {
+      // 已打开页面也可收到新的配对链接；用新会话重新订阅，清除上次身份的请求和草稿。
+      authenticated.value = false;
+      interactionReplies.value = new InteractionReplyState();
+      interactions.value = [];
+    }
     await enterApp();
   } catch (failure) {
     loginError.value = (failure as Error).message;
@@ -1460,9 +1554,9 @@ async function enterApp(session = request('/api/session')) {
   loginKey.value = '';
   loginFailureStatus.value = null;
   const startupAddress = location.href;
-  const params = conversationParams(new URL(startupAddress));
-  const requested = params.get('thread');
-  const project = params.get('project');
+  const params = readConversationLink(new URL(startupAddress), showConversationLinkError);
+  const requested = params?.get('thread');
+  const project = params?.get('project');
   if (requested) {
     selectedProjectId.value = project || '';
     selectedId.value = requested;
@@ -1474,7 +1568,7 @@ async function enterApp(session = request('/api/session')) {
   if (selectedThread.value && !navigationOpen.value) {
     selectedProjectId.value = threadProjectId(selectedThread.value);
     updateAddress(selectedId.value);
-  } else if (!requested && project && params.get('new') === '1') startNewChat(project, true);
+  } else if (!requested && project && params?.get('new') === '1') startNewChat(project, true);
   else if (!requested && project && (project === 'other' || projects.value.some((entry) => entry.projectId === project))) openProject(project);
 }
 
@@ -1496,7 +1590,7 @@ function takeConnectionKey() {
 function onConnectionLink() {
   if (takeConnectionKey()) void initializeConnection();
   if (props.desktopName && authenticated.value) {
-    const threadId = conversationParams(new URL(location.href)).get('thread');
+    const threadId = readConversationLink(new URL(location.href), showConversationLinkError)?.get('thread');
     if (threadId && threadId !== selectedId.value) openNotifiedThread(threadId);
   }
 }
@@ -1525,9 +1619,11 @@ async function initializeConnection(session?: Promise<unknown>) {
 function onViewportResize(widthChanged: boolean) {
   resizeComposer();
   if (widthChanged) {
+    historyLayoutWidth.value = scroller.value?.clientWidth || window.innerWidth;
     clearTimeout(navigationTimer);
     measureNavigation();
     alignNavigation();
+    if (view.value === 'chat') restoreHistoryAnchor();
   }
   if (view.value === 'chat') void scrollBottom();
 }
@@ -1652,7 +1748,7 @@ onUnmounted(() => {
       <ThreadBrowser v-if="!archivedCatalog" key="normal" :catalog="normalCatalog" :active="listVisible" :project="filterProject" :unassigned="filterProjectId === '__unassigned__'" :selected-id="view === 'chat' ? selectedId : ''" :desktop="desktopWorkspace" :projects="projects" :can-create="!!capabilities.create" v-model:pinned-open="pinnedOpen" @select="returnToSearch = false; openThread($event)" @manage="manageFromList" @create="startNewChat()" @all="chooseFilter('')" />
       <ThreadBrowser v-else key="archived" :catalog="archiveCatalog" :active="listVisible" archived :project="filterProject" :unassigned="filterProjectId === '__unassigned__'" :selected-id="view === 'chat' ? selectedId : ''" :desktop="desktopWorkspace" :projects="projects" @select="returnToSearch = false; openThread($event)" @manage="manageFromList" @all="chooseFilter('')" />
       <footer class="navigation-footer">
-        <span class="navigation-connection" role="status"><span :class="['connection-dot', { online: !catalogError && (view !== 'chat' || streamStatus === 'connected') }]" aria-hidden="true"></span>{{ catalogError ? '连接待恢复' : view === 'chat' ? streamStatus === 'connected' ? '已连接电脑' : streamStatus === 'history' ? '本机历史' : '正在连接电脑' : '当前电脑' }}</span>
+        <span class="navigation-connection" role="status"><span :class="['connection-dot', { online: !catalogError && (view !== 'chat' || !selectedId || streamStatus === 'connected') }]" aria-hidden="true"></span>{{ navigationConnectionLabel }}</span>
         <button type="button" class="workspace-utility usage-navigation-button" aria-label="Codex Token 用量" title="Codex Token 用量" @click="openUsage()"><Histogram aria-hidden="true" /><span>Token 用量</span></button>
         <button type="button" class="workspace-utility settings-trigger" aria-label="打开设置" :aria-haspopup="desktopClient ? undefined : 'dialog'" @click="desktopClient ? navigateDesktopHost('settings') : openSettings($event)"><Setting aria-hidden="true" /><span>设置</span></button>
       </footer>
@@ -1677,7 +1773,7 @@ onUnmounted(() => {
               <h1 :title="selectedThread?.title">{{ newChat ? '新对话' : selectedThread?.title || 'Codex' }}</h1>
               <span v-if="selectedId" :class="['header-status', { disconnected: streamStatus === 'disconnected' }]" role="status">
                 <span :class="['connection-dot', { online: streamStatus === 'connected' }]" aria-hidden="true"></span>
-                <span :class="{ 'sr-only': streamStatus === 'connected' }">{{ streamStatus === 'connected' ? capabilities.native ? '桌面同步' : '实时连接' : streamStatus === 'connecting' ? '正在连接电脑' : streamStatus === 'history' ? '历史阅读' : '连接已断开' }}</span>
+                <span :class="{ 'sr-only': streamStatus === 'connected' }">{{ streamStatus === 'connected' ? capabilities.native ? '桌面同步' : '实时连接' : streamStatus === 'connecting' ? connectingLabel : streamStatus === 'history' ? '历史阅读' : '连接已断开' }}</span>
               </span>
             </div>
             <div class="header-detail">
@@ -1708,8 +1804,8 @@ onUnmounted(() => {
           </div>
         </Transition>
       </div>
-      <div ref="scroller" class="conversation-scroll" @scroll.passive="onScroll" @click="openConversationLink">
-        <ImagePreview :key="selectedId" class="conversation" :class="{ 'conversation-empty-layout': newChat || (!turns.length && !visiblePending.length && !loadingInitial) }">
+      <div ref="scroller" class="conversation-scroll" @scroll.passive="onScroll" @wheel.passive="releaseHistoryAnchor" @pointerdown.passive="releaseHistoryAnchor" @touchmove.passive="releaseHistoryAnchor" @keydown="releaseHistoryAnchor" @click="openConversationLink">
+        <ImagePreview :key="selectedId" class="conversation" :class="{ 'conversation-empty-layout': newChat || (!turns.length && !visiblePending.length && !currentMessageReceipt && !loadingInitial) }">
           <Transition name="welcome" appear>
             <section v-if="newChat" :key="selectedProjectId" class="new-chat-intro">
               <span class="workspace-symbol" aria-hidden="true"><FolderOpened /></span>
@@ -1720,17 +1816,17 @@ onUnmounted(() => {
           <template v-if="!newChat">
             <p v-if="historyError" class="error-text small" role="alert">历史消息加载失败。{{ historyError }}</p>
             <button v-if="historyCursor || historyError || loadingHistory" type="button" class="older-button" :disabled="loadingHistory" @click="loadOlder()">{{ loadingHistory ? '加载中…' : historyError ? '重试加载历史消息' : '加载更早的消息' }}</button>
-            <div v-if="loadingInitial && !turns.length && !visiblePending.length" class="conversation-loading" role="status">
+            <div v-if="loadingInitial && !turns.length && !visiblePending.length && !currentMessageReceipt" class="conversation-loading" role="status">
               <span class="sr-only">正在读取对话…</span>
               <div class="conversation-skeleton" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
             </div>
-            <section v-else-if="!turns.length && !visiblePending.length && !visibleError" class="conversation-empty">
+            <section v-else-if="!turns.length && !visiblePending.length && !currentMessageReceipt && !visibleError" class="conversation-empty">
               <span class="workspace-symbol" aria-hidden="true"><ChatLineRound /></span>
               <h2>还没有消息</h2>
               <p>{{ capabilities.send ? '在下方输入第一条消息。' : '尚无已保存的消息，请在官方 Codex 查看。' }}</p>
             </section>
-            <TurnView v-for="turn in turns" :key="turn.id" :turn="turn" :arrive="arrivingTurns.has(turn.id)" :thread-id="selectedId" :theme="theme" :live="view === 'chat' && !usagePresented && streamStatus === 'connected'" :cwd="selectedThread?.cwd" @rendered="scrollBottom()" />
-            <ItemView v-for="message in visiblePending" :key="message.requestId" class="message-arrival" :thread-id="selectedId" :theme="theme" :item="{ id: message.requestId, type: 'userMessage', content: [...(message.prompt ? [{ type: 'text', text: message.prompt }] : []), ...message.images.map(image => ({ type: 'image', url: image.url }))], pending: true, pendingLabel: message.accepted ? '已发送，等待同步…' : '正在发送…' }" />
+            <TurnView v-for="(turn, index) in turns" :key="turn.id" :turn="turn" :defer-layout="!desktopWorkspace && index < turns.length - 12" :layout-width="historyLayoutWidth" :arrive="arrivingTurns.has(turn.id)" :thread-id="selectedId" :theme="theme" :live="view === 'chat' && !usagePresented && streamStatus === 'connected'" :cwd="selectedThread?.cwd" @rendered="scrollBottom()" />
+            <ItemView v-for="message in pendingBubbles" :key="message.requestId" class="message-arrival" :thread-id="selectedId" :theme="theme" :item="{ id: message.requestId, type: 'userMessage', content: [...(message.prompt ? [{ type: 'text', text: message.prompt }] : []), ...message.images.map(image => ({ type: 'image', url: image.url }))], pending: true, pendingLabel: message.accepted ? '已发送，等待同步…' : '正在发送…' }" />
           </template>
         </ImagePreview>
         <FilePreview :key="selectedId" ref="filePreview" :theme="theme" />
@@ -1750,10 +1846,16 @@ onUnmounted(() => {
           <button v-if="currentOperation?.phase === 'unknown'" type="button" class="text-button" @click="closeOperation(currentOperation)">已核对，结束等待</button>
           </div>
         </div>
+        <div v-if="currentMessageReceipt || (sendingNativeText && !hasMessage && !resumableTurn)" class="composer-status muted small" role="status">
+          <span>{{ currentMessageReceipt ? '已发送，可在聊天正文中核对。' : '正在发送，请等待回执。' }}</span>
+          <div v-if="currentMessageReceipt" class="composer-status-actions">
+            <button type="button" class="text-button" aria-label="收起发送回执" @click="currentMessageReceipt.visible = false">收起回执</button>
+          </div>
+        </div>
         <p v-if="currentCreation" class="muted small" role="status">聊天已创建，草稿已保留。 <button type="button" class="text-button" @click="restoreCreation(currentCreation)">查看原聊天</button></p>
         <p v-if="modelSelection.model || modelSelection.thinking" class="muted small" role="status">已选择下次发送的模型选项；发送后由桌面确认。</p>
         <MessageQueue v-if="selectedId && capabilities.queue" :key="selectedId" :thread-id="selectedId" :desktop="desktopWorkspace" :queue="queueState" :loading="queueLoading" :busy="queueBusy" :error="queueError" :actions="messageQueue" :capabilities="capabilities" :active="active" :disabled="!capabilities.queue || sending || streamStatus !== 'connected'" @reload="messageQueue.reload" />
-        <PendingInteractions v-if="selectedId" :state="interactionReplies" :ready="interactionsReady" :keyboard-open="keyboardOpen" :thread-id="selectedId" :interactions="interactions" :desktop-supported="!!capabilities.desktopNavigation" :disabled="!(capabilities.interactions || capabilities.asyncReplies) || streamStatus !== 'connected'" :unavailable-reason="!(capabilities.interactions || capabilities.asyncReplies) ? '当前连接不支持回复此请求，请在电脑上的 Codex 处理。' : '连接恢复后可回复，已填写的答案会保留。'" @state="interactionState = $event" @expand="composer?.blur()" @desktop="openDesktop" />
+        <PendingInteractions v-if="selectedId" :state="interactionReplies" :ready="interactionAuthority" :composer="composer" :keyboard-open="keyboardOpen" :thread-id="selectedId" :interactions="interactions" :desktop-supported="!!capabilities.desktopNavigation" :disabled="!(capabilities.native && interactionReplies.active?.source === 'async-message' ? capabilities.asyncReplies : capabilities.interactions)" :checking-label="streamStatus === 'disconnected' || streamStatus === 'history' ? '等待连接后核对' : undefined" unavailable-reason="当前连接不支持回复此请求，请在电脑上的 Codex 处理。" @state="interactionState = $event" @desktop="openDesktop" />
         <Transition name="composer-notice">
           <div v-if="(visibleNotice || subagentInputRejected) && !interactionState.expanded" class="composer-notice" role="status">
             <template v-if="subagentInputRejected">
@@ -1857,10 +1959,15 @@ onUnmounted(() => {
       <section class="settings-group" aria-labelledby="preferences-heading">
         <h3 id="preferences-heading">偏好</h3>
         <div class="settings-cluster">
-          <button v-if="!desktopClient" type="button" class="settings-row settings-action" :aria-label="theme === 'dark' ? '外观，切换到浅色主题' : '外观，切换到深色主题'" @click="theme = theme === 'dark' ? 'light' : 'dark'">
+          <label v-if="!desktopClient" class="settings-row theme-setting">
             <span><span class="settings-item-icon" aria-hidden="true"><Moon v-if="theme === 'dark'" /><Sunny v-else /></span><strong>外观</strong></span>
-            <span class="settings-meta">{{ theme === 'dark' ? '深色' : '浅色' }}<Refresh aria-hidden="true" /></span>
-          </button>
+            <select v-model="themePreference" aria-label="外观">
+              <option value="system">跟随系统</option>
+              <option value="light">浅色</option>
+              <option value="dark">深色</option>
+              <option value="dopamine">多巴胺</option>
+            </select>
+          </label>
           <div class="settings-section">
             <div class="settings-row"><span><span class="settings-item-icon" aria-hidden="true"><Bell /></span><strong>所有对话通知</strong></span><button type="button" role="switch" :aria-checked="notifications.enabled.value" aria-label="所有对话通知" class="switch-button" :disabled="!notifications.supported || notifications.busy.value" @click="notifications.toggle()"><span aria-hidden="true"></span></button></div>
             <p class="muted small">{{ notifications.hint }}</p>

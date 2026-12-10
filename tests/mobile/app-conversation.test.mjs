@@ -9,6 +9,8 @@ import { computed, effectScope, isReactive, nextTick, reactive, ref, shallowRef,
 import { threadUrl } from '../../apps/mobile/src/api.ts';
 import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
+import { chatCreationRequestText } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { captureReadingPlace, restoreReadingPlace } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 
 // 直接编译页面的相关脚本与切换监听，验证真实接线，不另写一份历史或发送实现。
@@ -17,21 +19,29 @@ const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
 const methods = new Set(['mergeTurns', 'cancelHistory', 'reconcilePending', 'applySnapshot', 'applyUpdate', 'loadOlder', 'activateConversation', 'openProjects', 'send', 'sendMessage', 'resumeTurn', 'scrollBottom', 'onScroll', 'canReloadApp', 'prepareDeviceSwitch', 'preserveBeforeReload', 'submissionContext', 'submissionReason']);
 const declarations = new Set(['turns', 'view', 'afterSearchClosed', 'historyRequest', 'historyGap', 'restoringFrame', 'bottomScroll', 'bottomScrollKey', 'visibleConnectionError', 'visibleError', 'directSubagentInputError', 'subagentInputRejected', 'retryMessages', 'pendingSends', 'sending', 'draftKey', 'draft', 'hasMessage', 'active', 'resumableTurn', 'composerAction', 'conversationHistory', 'firstTurnPending', 'createdThread', 'createdDrafts', 'sendDisabledReason']);
 methods.add('captureDraft');
+methods.add('deferUntilSearchCloses');
 declarations.add('arrivingTurns');
+for (const name of ['visiblePending', 'pendingBubbles', 'sendingNativeText', 'currentMessageReceipt']) declarations.add(name);
 methods.add('clearSubmittedDraft');
 methods.add('delegate');
 methods.add('readVisibleThread');
 declarations.add('markingRead');
+methods.add('captureHistoryAnchor');
+methods.add('currentReadingPlace');
+methods.add('restoreHistoryAnchor');
+methods.add('releaseHistoryAnchor');
+declarations.add('historyAnchor');
+declarations.add('readingTimer');
 const selected = ast.statements.filter(node => {
   if (ts.isFunctionDeclaration(node)) return methods.has(node.name?.text);
   if (ts.isVariableStatement(node)) return node.declarationList.declarations.some(entry => declarations.has(entry.name.getText(ast)));
   return ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
     && node.expression.expression.getText(ast) === 'watch'
-    && ['selectedId', '[view, authenticated]'].includes(node.expression.arguments[0]?.getText(ast));
+    && ['selectedId', '[view, authenticated]', 'currentMessageReceipt'].includes(node.expression.arguments[0]?.getText(ast));
 }).map(node => node.getText(ast)).join('\n');
 const compiled = ts.transpileModule(selected, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 
-function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
+function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operations = emptyOperations) {
   const queueSnapshots = [];
   const streamResumptions = [];
   const readMarks = [];
@@ -44,19 +54,38 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
     historyCursor: ref(null), changedFileCount: ref(undefined), loadingHistory: ref(false), historyError: ref(''),
     drafts: reactive({ child: '未发送的草稿' }), draftImages: ref([]), stopping: ref(false), resuming: ref(false), streamStatus: ref('connected'), imagesUploading: ref(false), imageErrors: ref(false), queueState: ref(null),
     voice, composer: ref(null),
-    pendingMessages: ref([]), interactions: ref([]), interactionsReady: ref(false), error: ref(''), connectionError: ref(''), catalogError: ref(''),
+    pendingMessages: ref([]), interactions: ref([]), error: ref(''), connectionError: ref(''), catalogError: ref(''),
     newChat: ref(false), navigationOpen: ref(false), usageOpen: ref(false), usagePresented: ref(false), searchOpen: ref(false), returnToSearch: ref(false), searchAutofocus: ref(false), stickToBottom: ref(false), newOutput: ref(false),
     delegationOpen: ref(false), delegationError: ref(''), delegationSource: ref('未发送的草稿'), contextOpen: ref(false), sendMenu: ref(false), chatMenu: ref(false),
     composerMenu: ref(false), notice: ref(''),
     booting: ref(false), managementOpen: ref(false), settingsOpen: ref(false), updateSettingsOpen: ref(false), goalOpen: ref(false), modeBusy: ref(false),
     scanOpen: ref(false), filterOpen: ref(false), projectPickerOpen: ref(false), queueBusy: ref(false),
   };
-  state.scroller = ref({ scrollTop: 0, clientHeight: 600, get scrollHeight() { return state.turns.value.length * 240; } });
+  if (!globalThis.CSS) {
+    globalThis.CSS = { escape: String };
+    t.after(() => delete globalThis.CSS);
+  }
+  state.scroller = ref({
+    scrollTop: 0, clientHeight: 600, clientWidth: 390, get scrollHeight() { return state.turns.value.length * 240; },
+    getBoundingClientRect() { return { top: 0, bottom: this.clientHeight }; },
+    querySelector(selector) { return this.querySelectorAll().find(turn => selector === `[data-history-turn="${turn.dataset.historyTurn}"]`); },
+    querySelectorAll() {
+      return state.turns.value.map(turn => {
+        const getBoundingClientRect = () => {
+          const top = state.turns.value.findIndex(entry => entry.id === turn.id) * 240 - this.scrollTop;
+          return { top, bottom: top + 240, height: 240 };
+        };
+        const row = { dataset: { historyRow: turn.id + '-row' }, getBoundingClientRect, ownerDocument: {} };
+        return { dataset: { historyTurn: turn.id }, getBoundingClientRect, querySelectorAll: () => [row],
+          querySelector: selector => selector === `[data-history-row="${row.dataset.historyRow}"]` ? row : null };
+      });
+    },
+  });
   const bindings = {
     readRetryMessages: () => [], persistRetryMessages() {}, loadOperations: async () => {}, ApiError: class ApiError extends Error {},
-    ...state, useCreatedThread, knownThreads: state.threads, request, computed, reactive, ref, shallowRef, nextTick, watch, threadUrl, mergeStreamUpdate, props: {},
+    ...state, useCreatedThread, captureReadingPlace, restoreReadingPlace, knownThreads: state.threads, request, computed, reactive, ref, shallowRef, nextTick, watch, threadUrl, mergeStreamUpdate, props: {},
     requestAnimationFrame: callback => { void nextTick(callback); return 1; },
-    composeDraftContext, splitDraftContext, closeDelegation: () => { state.delegationOpen.value = false; },
+    composeDraftContext, splitDraftContext, chatCreationRequestText, closeDelegation: () => { state.delegationOpen.value = false; },
     location: { origin: 'https://example.test' },
     messageQueue: { acceptSnapshot: (...args) => queueSnapshots.push(args) },
     notifications: { busy: ref(false) }, desktopUpgrade: { reconnecting: ref(false) }, attachments: {
@@ -66,7 +95,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
       },
     }, document: { querySelector: () => null },
     createChat: () => assert.fail('空输入不应创建对话'),
-    useConversationHistory: options => options,
+    useConversationHistory: options => options, showConversationLinkError: assert.fail,
     updateThread: thread => { state.selectedThread.value = thread; },
     updateCatalogThread: thread => { const row = state.threads.value.find(row => row.id === thread.id); if (row) Object.assign(row, thread); },
     markThreadRead: async thread => { readMarks.push(thread.id); },
@@ -76,12 +105,12 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }) {
     clearConversation: () => { state.selectedId.value = ''; state.turns.value = []; },
   };
   let readContext;
-  const submissions = submissionFixture(t, (call, init) => call.url.startsWith('/api/operations') ? emptyOperations(call.url) : request(call.url, init), [], target => readContext(target));
+  const submissions = submissionFixture(t, (call, init) => call.url.startsWith('/api/operations') ? operations(call.url) : request(call.url, init), [], target => readContext(target));
   submissions.operationsReady.value = true;
   Object.assign(bindings, { submissions, operationsReady: submissions.operationsReady, unresolvedOperations: submissions.unresolvedOperations });
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { ' + [...methods].join(', ') + ', turns, sending, pendingSends, draft, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, capture: conversationHistory.capture };')(...Object.values(bindings)));
+    + '\nreturn { ' + [...methods].join(', ') + ', turns, sending, pendingSends, draft, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, capture: conversationHistory.capture };')(...Object.values(bindings)));
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
@@ -470,6 +499,32 @@ test('重叠快照不额外补页，普通加载更早消息仍保持位置并�
   assert.equal(app.scroller.value.scrollTop, top + 2 * 240);
 });
 
+test('历史回复到达时以当前阅读位置为准，等待期间回到最新则继续跟尾', async t => {
+  for (const followLatest of [false, true]) {
+    const result = deferred();
+    const app = fixture(t, () => result.promise);
+    app.turns.value = turns(5, 14);
+    app.historyCursor.value = 'before-5';
+    const loading = app.loadOlder();
+    app.turns.value = [...app.turns.value, ...turns(15, 17)];
+    const list = app.scroller.value;
+    list.scrollTop = followLatest ? list.scrollHeight - list.clientHeight : 581;
+    app.onScroll();
+    result.resolve(page(1, 4, null));
+    await loading;
+    await settled();
+    assert.equal(list.scrollTop, followLatest ? list.scrollHeight : 581 + 4 * 240);
+    if (!followLatest) {
+      app.releaseHistoryAnchor();
+      list.scrollTop = 902;
+      app.onScroll();
+      app.turns.value = [...turns(0, 0), ...app.turns.value];
+      app.restoreHistoryAnchor();
+      assert.equal(list.scrollTop, 902, '继续主动阅读后，迟到排版不再拉回上次补页的位置');
+    }
+  }
+});
+
 test('切回聊天第一帧已有缓存正文，文件数只根据所属聊天的服务器摘要更新', async t => {
   const app = fixture(t, () => assert.fail('打开缓存不需要先请求历史'));
   const cached = { ...saved(), changedFileCount: 7 };
@@ -484,16 +539,35 @@ test('切回聊天第一帧已有缓存正文，文件数只根据所属聊天�
   assert.equal(app.changedFileCount.value, undefined);
 });
 
+test('跨聊天优先恢复条目，失去条目回到同轮，失去轮次使用原滚动位置', async t => {
+  const app = fixture(t, () => assert.fail('恢复现有阅读内容无需读取历史'));
+  const initial = { ...saved(), turns: turns(1, 9), scrollTop: 562 };
+  await app.activateConversation('parent', 'project', initial);
+  const frame = app.capture();
+  assert.equal(frame.readingPlace.turnId, 'turn-3');
+  assert.equal(frame.readingPlace.rowId, 'turn-3-row');
+  for (const [place, expected] of [
+    [frame.readingPlace, 802],
+    [{ ...frame.readingPlace, rowId: 'gone', rowOffset: -15 }, 802],
+    [{ ...frame.readingPlace, turnId: 'gone' }, 562],
+  ]) {
+    await app.activateConversation('other', 'project');
+    await app.activateConversation('parent', 'project', { ...frame, turns: turns(0, 9), readingPlace: place });
+    assert.equal(app.scroller.value.scrollTop, expected);
+  }
+});
+
 test('补页途中离开再回到同一父对话，旧响应与下一帧回调都不能写入新视图', async t => {
   const pending = deferred();
   let signal;
   const app = fixture(t, (_, options) => { signal = options.signal; return pending.promise; });
   await app.activateConversation('parent', 'project', saved());
   app.applySnapshot(snapshot(16, 20, 'before-16'));
+  app.scroller.value.scrollTop = 271;
   const frame = app.capture();
   await app.activateConversation('other', 'project');
   assert.equal(signal.aborted, true);
-  await app.activateConversation('parent', 'project', { ...frame, scrollTop: 271 });
+  await app.activateConversation('parent', 'project', frame);
   pending.resolve(page(11, 15, 'before-11'));
   await settled();
   assert.deepEqual(ids(app.turns.value), ids(turns(3, 5)));
@@ -594,14 +668,17 @@ test('只读能力阻止发送与续接但保留阅读和草稿', async t => {
   assert.equal(app.composerAction.value.disabled, true);
 });
 
-test('尚未同步的纯图片发送保留等待状态，后续原生回执才移除', async t => {
+test('原生带图通过控制协议投递，气泡保留到正式 ID 出现，接受后可切机', async t => {
   let submitted;
   const app = fixture(t, async (_, options) => { submitted = JSON.parse(options.body); return { accepted: true }; });
   await app.activateConversation('parent', 'project', saved());
+  app.capabilities.value.native = true;
   const image = { id: 'b'.repeat(32) + '.png', url: '/api/images/' + 'b'.repeat(32) + '.png', name: '照片.png', size: 12, type: 'image/png' };
   await app.sendMessage('', 'now', [image]);
   assert.equal(app.pendingMessages.value.length, 1);
   assert.equal(app.pendingMessages.value[0].accepted, true);
+  assert.equal(app.pendingBubbles.value.length, 1);
+  assert.equal(app.canReloadApp(true), true);
   app.applySnapshot({ thread: { id: 'parent', title: '父对话' }, connection: 'live',
     turns: [{ id: 'turn-5', status: 'completed', items: [{ type: 'userMessage', id: submitted.requestId }] }] });
   assert.equal(app.pendingMessages.value.length, 0);
@@ -619,6 +696,81 @@ test('切换聊天后，旧发送回执仍按原聊天的通道处理等待消�
     await sending;
     assert.deepEqual(app.pendingMessages.value.map(message => [message.threadId, message.accepted]),
       native ? [] : [['child', true]]);
+    assert.equal(app.currentMessageReceipt.value, undefined);
+    app.selectedId.value = 'child';
+    assert.equal(!!app.currentMessageReceipt.value, native);
+  }
+});
+
+test('原生纯文字的两次同文按各自的 ID 核对，其他用户和工具更新不会收起回执', async t => {
+  const writes = [];
+  const app = fixture(t, async (_, options) => { writes.push(JSON.parse(options.body)); return { accepted: true }; });
+  app.capabilities.value.native = true;
+  for (let i = 0; i < 2; i++) {
+    const sending = app.sendMessage('相同正文', 'now');
+    assert.equal(app.sendingNativeText.value, true);
+    assert.equal(app.pendingBubbles.value.length, 0);
+    await sending;
+    assert.equal(app.sendingNativeText.value, false);
+    assert.equal(app.currentMessageReceipt.value.requestId, writes[i].requestId);
+    assert.equal(app.canReloadApp(true), true);
+  }
+  assert.notEqual(writes[0].requestId, writes[1].requestId);
+  const items = [
+    { id: writes[0].requestId, type: 'userMessage', content: [{ type: 'text', text: '相同正文' }] },
+    { id: 'another-desktop-row', type: 'functionCallOutput', namespace: 'codex_app', name: 'send_message_to_thread',
+      output: '<codex_delegation><source_thread_id>child</source_thread_id><input>相同正文</input></codex_delegation>' },
+    { id: writes[1].requestId, type: 'agentMessage', text: '工具执行进度' },
+  ];
+  app.applySnapshot({ thread: { id: 'child' }, turns: [{ id: 't', status: 'inProgress', items }], connection: 'live' });
+  assert.equal(app.currentMessageReceipt.value.requestId, writes[1].requestId);
+  app.applyUpdate({ connection: 'live', updates: [{ turnId: 't', item: {
+    id: 'another-desktop-row', clientId: writes[1].requestId, type: 'userMessage', content: [{ type: 'text', text: '相同正文' }],
+  } }], textAppends: [] });
+  assert.equal(app.currentMessageReceipt.value, undefined);
+  assert.equal(writes.length, 2);
+});
+
+test('正式消息先于原生接受回执到达时不重新显示待同步提示', async t => {
+  const response = deferred();
+  let requestId;
+  const app = fixture(t, (_, options) => { requestId = JSON.parse(options.body).requestId; return response.promise; });
+  app.capabilities.value.native = true;
+  const sending = app.sendMessage('正式输入', 'now');
+  app.applySnapshot({ thread: { id: 'child' }, turns: [{ id: 't', status: 'inProgress', items: [
+    { id: 'official-item', clientId: requestId, type: 'userMessage', content: [{ type: 'text', text: '正式输入' }] },
+  ] }], connection: 'live' });
+  response.resolve({ accepted: true });
+  await sending;
+  assert.equal(app.turns.value[0].items.length, 1);
+  assert.equal(app.currentMessageReceipt.value, undefined);
+  assert.equal(app.pendingMessages.value.length, 0);
+});
+
+test('回执丢失只查原 ID，账本已接受可交接，缺记录时保留草稿和未决状态', async t => {
+  for (const phase of ['accepted', 'missing']) {
+    const writes = [], queries = [];
+    const app = fixture(t, (_, options) => {
+      writes.push(JSON.parse(options.body));
+      throw new Error('回执丢失');
+    }, undefined, url => {
+      const id = new URL(url, 'http://fixture').searchParams.get('ids');
+      queries.push(id);
+      return { operations: [], results: [{ id, target: 'child', kind: 'message', phase }] };
+    });
+    app.capabilities.value.native = true;
+    await app.send();
+    assert.equal(writes.length, 1);
+    assert.deepEqual(queries, [writes[0].requestId]);
+    if (phase === 'accepted') {
+      assert.equal(app.currentMessageReceipt.value.requestId, writes[0].requestId);
+      assert.equal(app.error.value, '');
+    } else {
+      assert.equal(app.currentMessageReceipt.value, undefined);
+      assert.equal(app.draft.value, '未发送的草稿');
+      await app.send();
+      assert.equal(writes.length, 1);
+    }
   }
 });
 test('桌面入队回执无需等待队列快照即可移除本地发送气泡', async t => {
@@ -802,7 +954,8 @@ function navigationFixture({ nativeScrollEnd = true, initialView = 'chat', hasCo
     shell, navigationOpen, usageOpen, usagePresented, usageReturnToChat, nextTick, selectedId, newChat, composer, computed, ref,
     props: { desktopWorkspace: false }, archivedCatalog: ref(false), searchOpen: ref(false),
     window, document, conversationHistory: { reset() {} }, onMounted: callback => callback(), onScopeDispose() {},
-    matchMedia: () => ({ matches: false }), updateAddress() {}, scrollBottom() {},
+    matchMedia: () => ({ matches: false }), updateAddress() {}, scrollBottom() {}, restoreHistoryAnchor() {},
+    historyLayoutWidth: ref(0), scroller: ref(null),
     getComputedStyle(element) {
       if (element?.isContentEditable) return { maxHeight: '150px' };
       measurements.styleReads++;

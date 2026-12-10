@@ -130,6 +130,50 @@ test('支持版本核对的聊天短暂回前台立即验证，相同基线不�
   assert.equal(f.sources[2].url.includes('checkpoint='), false);
 });
 
+test('断线后只有相同的请求检查点或当前实时请求列表恢复响应权', async t => {
+  const f = fixture(t);
+  const current = f.sources[0], verified = f.stream.interactionAuthority;
+  const snapshot = { connection: 'live', thread: { id: 'first' }, turns: [], interactions: [{ id: 'approval' }], checkpoint: 'official:1:requests' };
+  current.emit('snapshot', snapshot);
+  assert.equal(verified.value, true);
+  current.emit('desktop-error', { message: '暂时断线' });
+  assert.equal(verified.value, false);
+  current.emit('heartbeat', {});
+  current.emit('update', { connection: 'live', textAppends: [] });
+  assert.equal(f.stream.status.value, 'connected');
+  assert.equal(verified.value, false);
+  current.emit('ready', { connection: 'live', checkpoint: snapshot.checkpoint });
+  assert.equal(verified.value, true);
+  current.emit('desktop-error', { message: '再次断线' });
+  current.emit('update', { connection: 'live', textAppends: [], checkpoint: 'other:1:unknown' });
+  current.emit('ready', { connection: 'live', checkpoint: 'other:1:unknown' });
+  assert.equal(verified.value, false);
+  assert.equal(f.sources.length, 2);
+  assert.ok(!f.sources[1].url.includes('checkpoint='));
+  current.emit('snapshot', snapshot);
+  assert.equal(verified.value, false, '忽略已经关闭的订阅');
+  f.sources[1].emit('snapshot', { ...snapshot, connection: 'history', interactions: [] });
+  assert.equal(verified.value, false);
+  f.sources[1].emit('snapshot', { ...snapshot, interactions: undefined });
+  assert.equal(verified.value, false, '字段缺失也不能确认旧请求已解决');
+  f.sources[1].emit('snapshot', { ...snapshot, syncError: '共享连接已经失效' });
+  assert.equal(verified.value, false, '保留的旧 live 帧带有连接错误');
+  f.sources[1].emit('snapshot', { ...snapshot, thread: { id: 'other' } });
+  assert.equal(verified.value, false, '不能使用其他聊天的请求列表');
+  f.sources[1].emit('snapshot', { ...snapshot, syncMode: 'desktop-poll' });
+  assert.equal(verified.value, 'async');
+  f.sources[1].emit('desktop-error', { message: '重新核对原生问题' });
+  f.sources[1].emit('ready', { connection: 'live', checkpoint: snapshot.checkpoint });
+  assert.equal(verified.value, 'async', '相同检查点只能恢复原有来源');
+  f.sources[1].emit('snapshot', snapshot);
+  f.sources[1].emit('update', { connection: 'live', thread: { id: 'first' }, turns: [], updates: [], interactions: [] });
+  assert.equal(verified.value, true);
+  f.authenticated.value = false; await settle();
+  assert.equal(verified.value, false);
+  f.authenticated.value = true; await settle();
+  assert.ok(!f.sources.at(-1).url.includes('checkpoint='));
+});
+
 function fixture(t, onUpdate) {
   const original = Object.fromEntries(['document', 'window', 'EventSource', 'fetch'].map((key) => [key, globalThis[key]]));
   const document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => null });

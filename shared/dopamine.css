@@ -1,0 +1,42 @@
+/* SoDeck 多巴胺色板。桌面设置预览与工作区共用同一组角色。 */
+:root[data-theme="dopamine"], .theme-preview-dopamine {
+  color-scheme: light;
+  --canvas: #fbf1e8;
+  --panel: #fffbe6;
+  --subtle: #fffef5;
+  --text: #20211f;
+  --muted: #585c52;
+  --sd-navigation: #ffb7cf;
+  --sd-navigation-muted: color-mix(in srgb, var(--muted) 75%, var(--text));
+  --sd-tools: #42c69b;
+  --sd-primary: #ffde75;
+  --sd-primary-text: var(--text);
+  --sd-primary-hover: #ffe795;
+  --sd-link: #5346a6;
+  --sd-selection: #c8bdf4;
+  --sd-scrim: #20211f66;
+  --status-bg: #d5f1e5;
+  --online: #176b4f;
+  --permission: #7a4a08;
+  --error: #a12c38;
+  --hover: #fff0bc;
+  --page: var(--canvas);
+  --sidebar: var(--subtle);
+  --border: var(--text);
+  --selected: var(--sd-navigation);
+  --link: var(--sd-link);
+  --accent: var(--sd-link);
+  --accent-text: var(--subtle);
+  --signal: var(--sd-link);
+  --signal-soft: var(--hover);
+  --signal-ink: var(--subtle);
+  --focus: var(--sd-link);
+  --addition: var(--online);
+  --terminal: var(--panel);
+  --terminal-text: var(--text);
+  --glass: var(--panel);
+  --glass-edge: var(--border);
+  --sheet: var(--subtle);
+  --glass-shadow: none;
+  --sheet-shadow: none;
+}

@@ -228,6 +228,65 @@ try {
     results.push({ feature: 'long-stream-reading-position', updates: 30, cpuThrottling: 6, passed: true,
       paintEvents: paints.length, longTasks: tasks.length, longestTaskMs: Math.max(0, ...tasks.map(event => event.dur / 1000)),
       boundary: 'Chromium trace during synthetic streaming; not physical phone or per-message visible latency' });
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+    turns = Array.from({ length: 24 }, (_, index) => ({
+      id: 'layout-turn-' + index, status: index === 23 ? 'inProgress' : 'completed',
+      items: [{ id: 'layout-row-' + index, type: 'agentMessage', text: '第 ' + index + ' 轮阅读记录。\n\n' + '段落换行以检查远处正文。\n\n'.repeat(8) }],
+    }));
+    const needle = '远处仍可查找的历史原句';
+    turns[0].items[0].text += needle;
+    turns[0].items.push({ id: 'layout-tool', type: 'commandExecution', command: 'echo example', status: 'completed', exitCode: 0, aggregatedOutput: '历史工具输出仍可回看' },
+      { id: 'layout-tool-next', type: 'commandExecution', command: 'echo another', status: 'completed', exitCode: 0 });
+    const numberedText = Array.from({ length: 90 }, (_, index) => '这是第 ' + index + ' 句，横竖屏切换后应当能继续读到这里。').join('');
+    turns[4].items[0].text = numberedText;
+    await page.reload();
+    await page.locator('#md-layout-row-23').waitFor();
+    await page.waitForFunction(() => {
+      const rows = Array.from(document.querySelectorAll('.turn'));
+      return rows.length === 24 && rows.slice(0, 12).every(row => row.style.contentVisibility === 'auto'
+        && parseFloat(row.style.containIntrinsicBlockSize.split(' ').at(-1)) > 0);
+    });
+    assert.deepEqual(await page.locator('.turn').evaluateAll(rows => rows.slice(12).map(row => getComputedStyle(row).contentVisibility)),
+      Array(12).fill('visible'), '最近轮次以及当前活动轮保持正常排版');
+    await page.waitForFunction(() => { const list = document.querySelector('.conversation-scroll'); return list.scrollHeight - list.scrollTop - list.clientHeight <= 2; });
+    const found = await page.evaluate(needle => {
+      const selection = getSelection();
+      selection.removeAllRanges();
+      const match = window.find(needle, false, false, true);
+      return { match, selected: selection.toString(), row: selection.anchorNode?.parentElement?.closest('[data-history-row]')?.dataset.historyRow };
+    }, needle);
+    assert.deepEqual(found, { match: true, selected: needle, row: 'layout-row-0' }, '浏览器页内查找可揭示并选取屏外原文');
+    await page.locator('.turn').first().locator('.activity-toggle').click();
+    const tool = page.locator('[data-history-row="layout-tool"]');
+    await tool.locator('summary').click();
+    await tool.locator('.command-output').getByText('历史工具输出仍可回看', { exact: true }).waitFor();
+    await scroller.evaluate(element => { element.scrollTop = element.scrollHeight; });
+    await page.waitForFunction(() => document.querySelector('.turn').getBoundingClientRect().bottom < document.querySelector('.conversation-scroll').getBoundingClientRect().top);
+    await tool.locator('summary').scrollIntoViewIfNeeded();
+    assert.equal(await tool.evaluate(element => element.open), true, '历史工具离屏后回看仍展开');
+    assert.equal(await tool.locator('.command-output').innerText(), '历史工具输出仍可回看');
+    results.push({ feature: 'mobile-completed-turn-layout-and-find', measured: 12, fullLayout: 12, found, toolExpanded: true });
+    const middle = page.locator('#md-layout-row-4 .md-editor-preview p');
+    const readingOffset = move => middle.evaluate((paragraph, move) => {
+      const list = paragraph.closest('.conversation-scroll');
+      const offset = paragraph.textContent.indexOf('这是第 45 句');
+      const range = document.createRange();
+      range.setStart(paragraph.firstChild, offset); range.setEnd(paragraph.firstChild, offset + 1);
+      const top = () => range.getBoundingClientRect().top - list.getBoundingClientRect().top;
+      if (move) { list.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); list.scrollTop += top() - 50; }
+      return top();
+    }, move);
+    await readingOffset(true);
+    const nextFrame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await nextFrame();
+    const beforeReturn = await readingOffset(false);
+    await page.getByRole('button', { name: '返回项目与聊天' }).click();
+    await page.setViewportSize({ width: 844, height: 390 });
+    await page.locator('.navigation-pane .browser-thread').filter({ hasText: thread.title }).first().click();
+    await nextFrame();
+    const afterReturn = await readingOffset(false);
+    assert.ok(beforeReturn > 0 && Math.abs(afterReturn - beforeReturn) <= 30, '返回旋转后的聊天，原句仍在同一行附近');
+    results.push({ feature: 'return-to-reading-after-rotation', beforeReturn, afterReturn });
     await context.close();
   }
   for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 900 }]) {
@@ -262,14 +321,43 @@ try {
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(error.message));
     const items = Array.from({ length: 80 }, (_, index) => ({ id: 'window-' + index, type: 'agentMessage', text: `窗口消息 ${index}。` }));
+    const fullHistoryText = items[39].text + '\n\n' + '较早消息的完整 Markdown 段落。\n\n'.repeat(16) + '历史正文到齐';
+    Object.assign(items[39], { detailsAvailable: true, detailVersion: 'history-text-v1',
+      deferredText: { version: 'history-text-v1', length: fullHistoryText.length, tail: '' } });
     turns = [{ id: 'window-turn', status: 'inProgress', itemsPartial: true, items: items.slice(40) }];
     nextCursor = 'before-40';
     historyPage = { thread, turns: [{ ...turns[0], items: items.slice(0, 40) }], nextCursor: null };
     await page.goto(origin + '/?' + (viewport.width >= 1000 ? 'workspace=desktop&client=native&' : '') + 'thread=' + thread.id);
     await page.locator('#md-window-79').waitFor();
     assert.equal(await page.locator('#md-window-0').count(), 0);
+    const historyRoute = Promise.withResolvers(), detailRoute = Promise.withResolvers();
+    await page.route(/\/history\?/, route => historyRoute.resolve(route), { times: 1 });
+    await page.route(/\/item\?itemId=window-39&/, route => detailRoute.resolve(route), { times: 1 });
     await page.getByRole('button', { name: '加载更早的消息', exact: true }).click();
+    await page.getByRole('button', { name: '加载中…', exact: true }).waitFor();
+    const suffix = '\n\n' + '请求历史期间仍在输出。\n\n'.repeat(16) + '尾部已增长';
+    stream.write('event: update\ndata: ' + JSON.stringify({ connection: 'live',
+      textAppends: [{ turnId: 'window-turn', itemId: items[79].id, offset: items[79].text.length, text: suffix }] }) + '\n\n');
+    await page.locator('#md-window-79').getByText('尾部已增长', { exact: true }).waitFor();
+    const reading = page.locator('#md-window-46');
+    await reading.evaluate(row => {
+      const list = row.closest('.conversation-scroll');
+      list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top - 5;
+    });
+    const readingOffset = () => reading.evaluate(row => row.getBoundingClientRect().top - row.closest('.conversation-scroll').getBoundingClientRect().top);
+    const beforePage = await readingOffset();
+    const detailsRequested = page.waitForRequest(/\/item\?itemId=window-39&/);
+    await (await historyRoute.promise).fulfill({ json: historyPage });
     await page.locator('#md-window-0').waitFor();
+    await detailsRequested;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const afterPage = await readingOffset();
+    assert.ok(Math.abs(afterPage - beforePage) <= 2, '补页后保持请求等待期间用户最后读到的位置');
+    await (await detailRoute.promise).fulfill({ json: { item: { id: items[39].id, type: 'agentMessage', text: fullHistoryText } } });
+    await page.locator('#md-window-39').getByText('历史正文到齐', { exact: true }).waitFor();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const afterDetails = await readingOffset();
+    assert.ok(Math.abs(afterDetails - beforePage) <= 2, '较早消息异步完成排版后仍保持同一行的偏移');
     const input = page.getByRole('textbox', { name: '消息内容', exact: true });
     await input.fill('翻页后保留的草稿');
     stream.write('event: update\ndata: ' + JSON.stringify({ connection: 'live', thread,
@@ -281,7 +369,7 @@ try {
     assert.equal(await input.innerText(), '翻页后保留的草稿');
     assert.equal(await page.getByRole('button', { name: '加载更早的消息', exact: true }).count(), 0);
     await page.screenshot({ path: path.join(output, `item-window-${viewport.width}.png`) });
-    results.push({ feature: 'item-window-history-and-live-completion', viewport, items: items.length, passed: true });
+    results.push({ feature: 'item-window-history-and-live-completion', viewport, items: items.length, beforePage, afterPage, afterDetails, passed: true });
     await context.close();
     nextCursor = null; historyPage = undefined;
   }

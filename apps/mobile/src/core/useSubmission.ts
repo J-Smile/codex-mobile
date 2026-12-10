@@ -45,6 +45,7 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
     }
   } catch { /* 无法读取时仍从服务端核对未决操作。 */ }
   const pendingSends = reactive(new Set<string>());
+  const messageReceipts = reactive(new Map<string, { requestId: string; queued: boolean; visible: boolean }>());
   const unresolvedOperations = ref<PendingOperation[]>([]);
   const recoveredCreations = ref<PendingOperation[]>([]);
   const operationsReady = ref(false);
@@ -67,6 +68,7 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
     const query = ++querySequence;
     const signal = lifetime.signal;
     const saved = [...identities];
+    operationsError.value = '';
     try {
       const responses: OperationResponse[] = [];
       if (!saved.length) responses.push(await request<OperationResponse>('/api/operations', { signal }));
@@ -91,7 +93,13 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
           if (result.phase === 'accepted' && result.kind === 'create' && result.receipt?.threadId) {
             // 保留 ID 直至用户查看原聊天；刷新仍能恢复，不清旧草稿。
             recovered.push(result);
-          } else forget(target, id);
+          } else {
+            forget(target, id);
+            if (result.phase === 'accepted' && result.kind === 'message') {
+              const queued = result.receipt?.status === 'queued';
+              messageReceipts.set(target, { requestId: id, queued, visible: !queued });
+            }
+          }
         } else {
           pending.set(id, result && result.phase !== 'missing' ? result : pending.get(id)
             || { id, target, kind: target.startsWith('new:') ? 'create' : 'message', phase: 'unknown', localOnly: true });
@@ -110,7 +118,7 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
   }
 
   function blocked(target: string) {
-    if (!operationsReady.value) return '操作状态尚未核对，请先重新核对。';
+    if (!operationsReady.value) return operationsError.value ? '操作状态尚未核对，请先重新核对。' : '正在核对发送状态，草稿已保留。';
     if (pendingSends.has(target)) return '正在发送，请等待回执。';
     if (unresolvedOperations.value.some(operation => operation.target === target)) return '此前操作结果尚未确认，请先核对原聊天。';
     if (recoveredCreations.value.some(operation => operation.target === target)) return '聊天已创建，请先查看原聊天。';
@@ -215,11 +223,12 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
     lifetime.abort();
     lifetime = new AbortController();
     pendingSends.clear();
+    messageReceipts.clear();
     unresolvedOperations.value = [];
     recoveredCreations.value = [];
     operationsReady.value = false;
     operationsError.value = '';
   }
   onScopeDispose(() => { disposed = true; invalidate(); });
-  return { pendingSends, unresolvedOperations, recoveredCreations, operationsReady, operationsError, loadOperations, closeOperation, readiness, createChat, sendMessage, acknowledgeCreation, invalidate };
+  return { pendingSends, messageReceipts, unresolvedOperations, recoveredCreations, operationsReady, operationsError, loadOperations, closeOperation, readiness, createChat, sendMessage, acknowledgeCreation, invalidate };
 }

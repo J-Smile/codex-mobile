@@ -26,6 +26,125 @@ function snapshot(id = thread.id) {
 function publish() {
   for (const [stream, id] of state.streams) stream.write('event: snapshot\ndata: ' + JSON.stringify(snapshot(id)) + '\n\n');
 }
+
+async function checkEditingRequest(page, context, desktop, viewport) {
+  const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
+  const activate = button => desktop ? button.click() : button.tap();
+  await page.getByText('已完成检查，请选择接下来要处理的内容。', { exact: true }).waitFor();
+  await page.getByLabel('选择发送的图片', { exact: true }).setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: image });
+  await page.waitForFunction(() => document.querySelectorAll('.draft-image').length === 1 && !document.querySelector('.draft-image .image-state'));
+  await composer.fill('第一行草稿');
+  for (const line of ['第二行', '第三行', '第四行']) {
+    await composer.press('End'); await composer.press('Enter'); await page.keyboard.insertText(line);
+  }
+  await composer.evaluate(field => {
+    window.draftInterruptions = [];
+    for (const type of ['blur', 'compositionend']) field.addEventListener(type, () => window.draftInterruptions.push(type), { once: true });
+  });
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Input.imeSetComposition', { text: '候选词', selectionStart: 3, selectionEnd: 3 });
+  const entry = { id: 'while-editing', turnId: 'question-turn', kind: 'approval', title: '核对合成样例', message: '查看样例', replySupported: true };
+  state.interactions = [entry]; publish();
+  const opener = page.getByRole('button', { name: entry.title, exact: true });
+  await opener.waitFor();
+  assert.ok((await opener.boundingBox()).height >= 44);
+  assert.deepEqual(await page.evaluate(() => window.draftInterruptions), [], '审批到达保留焦点和正在合成的候选词');
+  assert.equal(await composer.evaluate(field => field === document.activeElement && field.textContent.includes('候选词')), true);
+  assert.equal(await page.locator('.composer-dock').evaluate(dock => dock.inert), false);
+  await cdp.send('Input.insertText', { text: '已选词' });
+  await cdp.detach();
+  const content = await composer.innerText();
+  assert.ok(content.includes('第一行草稿\n第二行\n第三行\n第四行已选词'));
+  if (!desktop && viewport.width > viewport.height) {
+    state.queue = { revision: 'while-editing', messages: [1, 2, 3].map(id => ({ id: String(id), prompt: '合成队列 ' + id, status: 'queued' })) };
+    publish();
+    await page.waitForFunction(() => document.querySelectorAll('.queue-row').length === 3);
+    await page.setViewportSize({ width: viewport.width, height: 250 });
+    await page.locator('.composer-region.keyboard-open').waitFor();
+    await page.waitForFunction(() => {
+      const opener = document.querySelector('.interaction-reopen'), rect = opener.getBoundingClientRect();
+      return rect.height >= 44 && [rect.top + 1, rect.bottom - 1].every(y => opener.contains(document.elementFromPoint(rect.x + rect.width / 2, y)));
+    });
+    await page.setViewportSize(viewport);
+    state.queue = { revision: 'after-editing', messages: [] }; publish();
+    await page.waitForFunction(() => !document.querySelector('.queue-row'));
+  }
+  await composer.evaluate(field => {
+    const walker = document.createTreeWalker(field, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) if (walker.currentNode.textContent.trim()) nodes.push(walker.currentNode);
+    const last = nodes.at(-1);
+    getSelection().setBaseAndExtent(last, last.length, nodes[0], 1);
+  });
+  const selection = () => composer.evaluate(field => {
+    const range = getSelection();
+    return { editing: document.activeElement === field, text: range.toString(), anchor: range.anchorOffset, focus: range.focusOffset };
+  });
+  const before = await selection();
+  await activate(opener);
+  await page.waitForFunction(() => document.activeElement?.closest('.pending-interaction'));
+  assert.equal(await page.locator('.composer-dock').evaluate(dock => dock.inert), !desktop);
+  await activate(page.getByRole('button', { name: '收起待处理请求', exact: true }));
+  await page.waitForFunction(() => document.activeElement?.matches('.composer-input'));
+  assert.deepEqual(await selection(), before, '收起后还原跨行反向选区');
+  await activate(opener);
+  const retired = await page.locator('.interaction-submit').elementHandle();
+  state.interactions = []; publish();
+  await page.waitForFunction(() => document.activeElement?.matches('.composer-input'));
+  await retired.evaluate(button => button.click());
+  assert.deepEqual(await selection(), before, '电脑解决后还原同一编辑位置');
+  assert.equal(await composer.innerText(), content);
+  assert.equal(await page.locator('.draft-image').count(), 1);
+  assert.equal(state.calls.filter(call => call.path.includes('/interactions/')).length, 0);
+  await page.locator('.remove-image').click();
+}
+
+async function checkRequestRecovery(page) {
+  const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
+  await composer.blur();
+  const writes = () => state.calls.filter(call => call.path.includes('/interactions/')).length;
+  const before = writes();
+  const entry = { id: 'recovery-generation-1', turnId: 'question-turn', kind: 'questions', title: '待核对的问题', message: '', replySupported: true,
+    questions: [{ id: 'recovery-answer', question: '合成问题', header: '', options: [] }] };
+  state.interactions = [entry]; publish();
+  const answer = page.getByRole('textbox', { name: '你的回复', exact: true });
+  await answer.fill('只保留在手机中的答案');
+  const previousButton = await page.locator('.interaction-submit').elementHandle();
+  function event(name, data) {
+    for (const stream of state.streams.keys()) stream.write('event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n');
+  }
+  event('desktop-error', { message: '合成断线' });
+  const waiting = page.locator('.pending-interaction [role="status"]');
+  await waiting.filter({ hasText: '等待连接后核对' }).waitFor();
+  await previousButton.evaluate(button => button.click());
+  assert.equal(await page.locator('.composer-dock').evaluate(dock => dock.inert), false);
+  await composer.fill('继续编辑普通草稿');
+  event('snapshot', { ...snapshot(), connection: 'history', interactions: [], syncError: null });
+  await page.getByText('历史阅读', { exact: true }).waitFor();
+  assert.equal(await waiting.filter({ hasText: '等待连接后核对' }).isVisible(), true);
+  event('snapshot', { ...snapshot(), interactions: undefined });
+  await waiting.filter({ hasText: '正在核对请求' }).waitFor();
+  const native = { ...snapshot(), syncMode: 'desktop-poll', capabilities: { ...capabilities, interactions: false } };
+  event('snapshot', { ...native, interactions: [{ ...entry, id: 'native-recovery', source: 'async-message' }] });
+  await page.getByLabel('切换请求').waitFor();
+  event('snapshot', { ...native, interactions: [] });
+  await page.getByLabel('切换请求').waitFor({ state: 'hidden' });
+  assert.equal(await waiting.filter({ hasText: '正在核对请求' }).isVisible(), true);
+  assert.equal(await page.getByRole('button', { name: '有问题待回复', exact: true }).count(), 0);
+  state.interactions = [entry]; publish();
+  const open = page.getByRole('button', { name: '有问题待回复', exact: true });
+  await open.waitFor();
+  assert.equal(await composer.evaluate(field => document.activeElement === field), true);
+  await open.click();
+  assert.equal(await answer.inputValue(), '只保留在手机中的答案');
+  event('desktop-error', { message: '电脑正在处理' });
+  await waiting.filter({ hasText: '等待连接后核对' }).waitFor();
+  state.interactions = []; publish();
+  await page.locator('.pending-interactions').waitFor({ state: 'hidden' });
+  assert.equal(await composer.innerText(), '继续编辑普通草稿');
+  assert.equal(writes(), before);
+}
+
 const server = http.createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1');
   const json = (value, status = 200) => { response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); response.end(JSON.stringify(value)); };
@@ -178,13 +297,17 @@ try {
       await page.getByRole('button', { name: '收起更多操作', exact: true }).click();
       await composer.fill('问题出现前的草稿');
       state.interactions = [{ id: 'question-generation-one', turnId: 'question-turn', kind: 'questions', title: '合成问题', message: '', replySupported: true, questions: [{ id: 'answer', header: '', question: '输入合成答案', options: [] }] }]; publish();
+      await page.getByRole('button', { name: '有问题待回复', exact: true }).click();
       await page.getByRole('textbox', { name: '你的回复', exact: true }).fill('合成回答');
       await page.locator('.interaction-submit').click();
       await page.locator('.pending-interactions').waitFor({ state: 'hidden' });
       assert.equal(await composer.innerText(), '问题出现前的草稿');
+      assert.equal(await composer.evaluate(field => document.activeElement === field), true);
       state.interactions = [{ id: 'approval-generation-one', turnId: 'question-turn', kind: 'approval', title: '允许合成操作？', message: '没有真实文件操作', approveLabel: '允许本次', replySupported: true }]; publish();
+      await page.getByRole('button', { name: '允许合成操作？', exact: true }).click();
       await page.getByRole('button', { name: '拒绝', exact: true }).click();
       await page.locator('.pending-interactions').waitFor({ state: 'hidden' });
+      assert.equal(await composer.evaluate(field => document.activeElement === field), true);
       await composer.fill('');
       state.turns = [{ id: 'active-turn', status: 'inProgress', items: [] }]; publish();
       await page.getByRole('button', { name: '停止任务', exact: true }).click();
@@ -298,6 +421,8 @@ try {
       await page.getByRole('menuitemradio',{name:'目标',exact:true}).click();
       await page.getByRole('button',{name:'结束目标',exact:true}).click();
       await page.locator('.goal-panel').waitFor({state:'hidden'});
+      await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+      await composer.blur();
       // 已接受答案退出输入区，刷新仍只在聊天记录中展示，原问题并未伪造结束。
       Object.assign(capabilities, { native: true, interactions: false, asyncReplies: true, interrupt: false, queue: false });
       state.turns = [];
@@ -335,9 +460,11 @@ try {
       await page.screenshot({ path: path.join(output, `answer-confirming-${native}-${viewport.width}.png`), animations: 'disabled' });
       await page.getByRole('button', { name: '回复结果待确认', exact: true }).click();
       await page.getByRole('button', { name: '收起待回复的问题', exact: true }).click();
+      await page.waitForFunction(() => document.activeElement?.matches('.composer-input'));
       const actionable = { ...waitingQuestion, id: 'next-question', replySupported: true, deliveryStatus: null,
         questions: [{ id: 'next-answer', question: '后续可回复问题', header: '', options: [] }] };
       state.interactions = [{ ...waitingQuestion, id: 'desktop-only', replySupported: false, deliveryStatus: null }, ...state.interactions, actionable]; publish();
+      await page.getByRole('button', { name: '有问题待回复', exact: true }).click();
       await page.getByRole('textbox', { name: '你的回复', exact: true }).fill('新问题答案');
       await page.locator('.question-prompt').filter({ hasText: /^后续可回复问题$/ }).waitFor();
       await page.screenshot({ path: path.join(output, `answer-next-question-${native}-${viewport.width}.png`), animations: 'disabled' });
@@ -642,7 +769,10 @@ try {
     try {
       await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
+      if (viewport.width === 390 || viewport.width === 844 || viewport.width === 880) await checkEditingRequest(page, context, desktop, viewport);
+      if (viewport.width === 390 || viewport.width === 880) await checkRequestRecovery(page);
       await composer.fill('保留普通消息草稿');
+      await composer.blur();
       const entry = { id: 'compact-question', turnId: 'question-turn', kind: 'questions', title: '问题', message: '', replySupported: true, skipSupported: true,
         questions: [{ id: 'layout-answer', question: '你希望接下来处理哪一项？请选择一个方向，也可以填写具体要求。', header: '', options: [
           { label: '优化问题面板的排版与间距', description: '' }, { label: '检查消息与队列的同步状态', description: '' }, { label: '整理验证结果与剩余事项', description: '' },
@@ -700,7 +830,7 @@ try {
     const result = { viewport, desktop, ids: ['DETAIL-STATE-001'], status: 'passed' };
     try {
       await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
-      const picker = page.getByLabel('切换待处理请求');
+      const picker = page.getByLabel('切换请求');
       await picker.waitFor();
       await page.getByRole('textbox', { name: '你的回复', exact: true }).fill('第一项未发送草稿');
       await picker.selectOption('second');

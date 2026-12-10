@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseConnectionKey } from '../../apps/mobile/src/features/pairing/connectionLink.ts';
+import { readConversationLink, setConversationAddress } from '../../apps/mobile/src/features/conversation/links.ts';
+import { bindRelayDesktop } from '../../apps/mobile/src/transport.ts';
 import { desktopId, readPairingInvitation } from '../../apps/mobile/src/features/relay/devices.ts';
 import fs from 'node:fs';
 import ts from 'typescript';
@@ -8,17 +10,20 @@ import { ref } from 'vue';
 
 const script = fs.readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('App.ts', script, ts.ScriptTarget.Latest, true);
-const methods = new Set(['connectScanned', 'takeConnectionKey', 'onConnectionLink']);
+const methods = new Set(['connectScanned', 'takeConnectionKey', 'onConnectionLink', 'showConversationLinkError', 'updateAddress']);
 const compiled = ts.transpileModule(ast.statements.filter(node => ts.isFunctionDeclaration(node) && methods.has(node.name?.text)).map(node => node.getText(ast)).join('\n'), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText;
 
 function fixture() {
   const loginKey = ref(''), scanOpen = ref(true), assignments = [], logins = [];
-  const location = { origin: 'https://mobile.example', pathname: '/', search: '', hash: '', assign: url => assignments.push(url) };
-  const history = { state: {}, replaceState(_, __, address) { const next = new URL(address, location.origin); Object.assign(location, { pathname: next.pathname, search: next.search, hash: next.hash }); } };
-  const bindings = { loginKey, scanOpen, location, history, props: {}, initializeConnection: async () => { logins.push(loginKey.value); } };
-  return { ...bindings, assignments, logins, ...new Function(...Object.keys(bindings), compiled + '\nreturn { connectScanned, takeConnectionKey, onConnectionLink };')(...Object.values(bindings)) };
+  const location = Object.assign(new URL('https://mobile.example/'), { assign: url => assignments.push(url) });
+  const history = { state: {}, replaceState(_, __, address) { location.href = new URL(address, location).href; } };
+  const events = [], opened = [];
+  const bindings = { loginKey, scanOpen, location, history, props: {}, initializeConnection: async () => { logins.push(loginKey.value); },
+    authenticated: ref(true), selectedId: ref('current-chat'), selectedProjectId: ref('work'), navigationOpen: ref(false), newChat: ref(false),
+    readConversationLink, setConversationAddress, emit: (...args) => events.push(args), openNotifiedThread: id => opened.push(id) };
+  return { ...bindings, assignments, logins, events, opened, ...new Function(...Object.keys(bindings), compiled + '\nreturn { connectScanned, takeConnectionKey, onConnectionLink };')(...Object.values(bindings)) };
 }
 
 test('扫码只将密钥填入当前网页并登录，不跳转或覆盖当前对话地址', async () => {
@@ -45,6 +50,28 @@ test('旧的跨地址二维码只读取密钥，主动打开的带密钥链接�
   assert.equal(f.location.hash, '');
   f.onConnectionLink();
   assert.equal(f.logins.length, 2);
+});
+
+test('云端 hash 通知按账号核对，旧账号不切聊天，原地址与当前账号链接继续可用', t => {
+  t.after(bindRelayDesktop('current', 'B', async () => {}));
+  const f = fixture();
+  f.props.desktopName = '电脑 B';
+  f.location.href = 'https://mobile.example/?desktop=B#thread=same-id&account=former';
+  f.onConnectionLink();
+  assert.deepEqual(f.opened, []);
+  assert.equal(f.events[0][0], 'chooseDesktop');
+  assert.match(f.events[0][1], /另一个账号/);
+  const restored = new URLSearchParams(f.location.hash.slice(1));
+  assert.equal(restored.get('thread'), 'current-chat');
+  assert.equal(restored.get('account'), 'current');
+  assert.equal(restored.get('project'), 'work');
+  f.onConnectionLink();
+  assert.equal(f.events.length, 1);
+  for (const hash of ['#thread=allowed&account=current', '#thread=ordinary']) {
+    f.location.hash = hash;
+    f.onConnectionLink();
+  }
+  assert.deepEqual(f.opened, ['allowed', 'ordinary']);
 });
 
 test('连接二维码支持纯密钥和旧链接，拒绝缺失或无效的密钥', () => {

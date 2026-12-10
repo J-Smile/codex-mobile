@@ -33,7 +33,12 @@ const server = http.createServer((request, response) => {
       const entries = url.searchParams.has('archived') || url.searchParams.has('unassigned') ? [] : matches.slice(0, limit);
       state.windows.push({ limit, projectId, query, rows: entries.length });
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-      response.write('event: scope\ndata: ' + JSON.stringify({ scope: 'catalog', epoch: 'list-fixture', revision: state.windows.length, mode: 'snapshot', data: { threads: entries, nextCursor: matches.length > limit && entries.length ? 'next' : null, projects, capabilities } }) + '\n\n');
+      const current = state;
+      current.publishCatalog = () => {
+        const threads = entries.map(row => row.id === 'fixture-2' ? { ...row, status: { type: 'active', activeFlags: current.waitingFlags } } : row);
+        response.write('event: scope\ndata: ' + JSON.stringify({ scope: 'catalog', epoch: 'list-fixture', revision: ++current.revision, mode: 'snapshot', data: { threads, nextCursor: matches.length > limit && entries.length ? 'next' : null, projects, capabilities } }) + '\n\n');
+      };
+      current.publishCatalog();
       const timer = setInterval(() => response.write('event: heartbeat\ndata: {}\n\n'), 15_000);
       request.on('close', () => clearInterval(timer)); return;
     }
@@ -44,10 +49,17 @@ const server = http.createServer((request, response) => {
       let text = '隔离流式正文。';
       let tick = 0;
       const turn = { id: 'turn', status: 'inProgress', items: [{ id: 'list-answer', type: 'agentMessage', text }] };
-      response.write('event: snapshot\ndata: ' + JSON.stringify({ thread, turns: [turn], nextCursor: null, interactions: [], connection: 'live', capabilities }) + '\n\n');
       const current = state;
+      let sent = false;
+      const snapshot = () => {
+        if (response.destroyed) return;
+        response.write('event: snapshot\ndata: ' + JSON.stringify({ thread, turns: [turn], nextCursor: null, interactions: [], connection: 'live', capabilities }) + '\n\n');
+        sent = true;
+      };
+      if (current.snapshotGate) current.snapshotGate.promise.then(snapshot);
+      else snapshot();
       const timer = setInterval(() => {
-        if (current !== state) return;
+        if (!sent || current !== state) return;
         const appended = '\n\n后台正文更新 ' + ++tick + '。';
         response.write('event: update\ndata: ' + JSON.stringify({ connection: 'live', textAppends: [{ turnId: 'turn', itemId: 'list-answer', offset: text.length, text: appended }] }) + '\n\n');
         text += appended;
@@ -68,7 +80,7 @@ const browser = await chromium.launch({ headless: true });
 try {
   for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
     const desktop = viewport.width >= 1000;
-    state = { calls: [], windows: [], tick: 0, threadStreams: 0, closedThreadStreams: 0 };
+    state = { calls: [], windows: [], tick: 0, threadStreams: 0, closedThreadStreams: 0, revision: 0, waitingFlags: ['waitingOnApproval'] };
     const task = setInterval(() => state.tick++, 100);
     const context = await browser.newContext({ viewport, hasTouch: !desktop, reducedMotion: 'reduce', serviceWorkers: 'block', colorScheme: viewport.width === 390 ? 'dark' : 'light' });
     const page = await context.newPage(); page.setDefaultTimeout(12_000);
@@ -83,8 +95,30 @@ try {
       assert.equal(result.firstScreen.subscriptions, 1, '空项目不引发额外订阅');
       assert.equal(result.firstScreen.cumulativeRows, 50);
       assert.ok(result.firstScreen.renderedRows <= 24, '只渲染可见行');
+      const waitingRow = page.locator('.navigation-pane .browser-thread[title="隔离聊天 3"]');
+      const attention = waitingRow.getByText('需要我处理', { exact: true });
+      await attention.waitFor();
+      assert.equal(await waitingRow.getByText('执行中', { exact: true }).isVisible(), true);
+      assert.equal(await waitingRow.locator('.thread-unread').isVisible(), true);
+      assert.equal(await page.locator('.navigation-pane .thread-attention').count(), 1);
+      if (viewport.width <= 390) {
+        const title = await waitingRow.locator('.thread-title').boundingBox();
+        const detail = await waitingRow.locator('.browser-thread-detail').boundingBox();
+        const label = await attention.boundingBox();
+        assert.ok(title.y + title.height <= detail.y + 1 && title.x + title.width >= detail.x + detail.width - 1, '窄屏把首行宽度留给聊天标题');
+        assert.ok(label.x + label.width <= detail.x, '待处理文字和时间各自完整可见');
+      }
       await page.screenshot({ path: path.join(output, `chat-list-${viewport.width}.png`) });
+      state.waitingFlags = []; state.publishCatalog();
+      await attention.waitFor({ state: 'detached' });
+      assert.equal(await waitingRow.getByText('执行中', { exact: true }).isVisible(), true);
+      assert.equal(await waitingRow.locator('.thread-unread').isVisible(), true);
+      assert.equal(state.threadStreams, 0, '目录可以撤回等待状态，无需打开任何聊天');
+      state.snapshotGate = Promise.withResolvers();
       await page.locator('.navigation-pane .browser-thread').first().click();
+      await page.locator('.header-status').getByText('正在读取对话', { exact: true }).waitFor();
+      state.snapshotGate.resolve();
+      state.snapshotGate = undefined;
       await page.locator('#md-list-answer').waitFor();
       await page.waitForTimeout(300);
       if (desktop) await page.getByRole('button', { name: '收起对话列表', exact: true }).click();
@@ -105,6 +139,14 @@ try {
         const scrollerAfter = await page.locator('.conversation-scroll').evaluate(element => ({ top: element.scrollTop, height: element.scrollHeight }));
         assert.deepEqual(scrollerAfter, scrollerBefore, '隐藏正文不重新测量滚动');
         result.hiddenChat = { changed: after !== before, scrollerBefore, scrollerAfter, taskTickBefore, taskTickAfter: state.tick, observedMs: 900 };
+        state.snapshotGate = Promise.withResolvers();
+        await page.locator('.navigation-pane .browser-thread').first().click();
+        await page.locator('.header-status').getByText('正在同步对话', { exact: true }).waitFor();
+        assert.equal(await page.locator('#md-list-answer').textContent(), before);
+        state.snapshotGate.resolve();
+        state.snapshotGate = undefined;
+        await page.locator('.header-status .connection-dot.online').waitFor();
+        await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
       }
       await page.locator('.project-filter').click();
       await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button').filter({ hasText: '空项目' }).click();
@@ -122,7 +164,23 @@ try {
         await dialog.waitFor();
         assert.equal(await input.inputValue(), '隔离聊天 451');
         assert.equal(await input.evaluate(element => element === document.activeElement), false, '返回搜索不自动弹键盘');
-        await dialog.getByRole('button', { name: '关闭搜索', exact: true }).click();
+        await input.fill('隔离聊天');
+        await dialog.locator('.browser-thread[title="隔离聊天 3"]').waitFor();
+        const searchList = dialog.locator('.browser-list');
+        const selectedRow = dialog.locator('.browser-thread[data-row-index="16"]');
+        await searchList.evaluate(element => { element.scrollTop = 960; });
+        await selectedRow.waitFor();
+        const title = await selectedRow.getAttribute('title');
+        const searchTop = await searchList.evaluate(element => element.scrollTop);
+        assert.ok(searchTop > 0);
+        await selectedRow.click();
+        await page.locator('.chat-header').getByText(title, { exact: true }).waitFor();
+        await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
+        await dialog.waitFor();
+        assert.equal(await input.inputValue(), '隔离聊天');
+        await page.waitForFunction(top => Math.abs(document.querySelector('.search-catalog .browser-list')?.scrollTop - top) <= 1, searchTop);
+        result.searchReturn = { query: await input.inputValue(), before: searchTop, after: await searchList.evaluate(element => element.scrollTop) };
+        await dialog.getByRole('button', { name: '取消搜索', exact: true }).click();
       }
       await page.getByText('这个项目还没有聊天', { exact: true }).waitFor();
       await page.getByRole('button', { name: '查看全部项目', exact: true }).click();
@@ -132,6 +190,37 @@ try {
       await page.waitForTimeout(350);
       assert.ok(state.windows.some(window => window.limit === 100), '滚动后按需扩页');
       assert.ok(state.windows.filter(window => !window.query && !window.projectId).every(window => window.limit <= 100), '滚动未要求的历史不继续预取');
+      if (!desktop) {
+        const sendNotification = threadId => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'codex-open-thread', threadId } }));
+        const waitForNotifiedChat = title => page.waitForFunction(expected => {
+          const hit = document.elementFromPoint(innerWidth / 2, innerHeight * .45);
+          return !document.querySelector('dialog[open]') && !!hit?.closest('.chat-pane')
+            && document.querySelector('.chat-header h1')?.textContent === expected;
+        }, title);
+        await page.locator('.project-filter').click();
+        await page.getByRole('dialog', { name: '选择项目', exact: true }).waitFor();
+        await page.evaluate(sendNotification, 'fixture-1');
+        await waitForNotifiedChat('隔离聊天 2');
+        await page.getByRole('button', { name: '对话更多操作' }).click();
+        await page.getByRole('menuitem', { name: '管理聊天' }).click();
+        await page.getByRole('dialog', { name: '管理聊天' }).waitFor();
+        await page.evaluate(sendNotification, 'fixture-2');
+        await waitForNotifiedChat('隔离聊天 3');
+        await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
+        await page.getByRole('button', { name: '搜索聊天', exact: true }).click();
+        await input.fill('隔离聊天 1');
+        const streamsBefore = state.threadStreams;
+        await dialog.locator('.browser-thread').first().evaluate(row => {
+          row.click();
+          navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'codex-open-thread', threadId: 'fixture-3' } }));
+        });
+        await waitForNotifiedChat('隔离聊天 4');
+        await page.locator('.header-status .connection-dot.online').waitFor();
+        assert.equal(state.threadStreams - streamsBefore, 1, '搜索退出期间只为最终目标打开正文流');
+        await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
+        await page.waitForFunction(() => !document.querySelector('.app-shell.show-chat') && !document.querySelector('dialog[open]'));
+        result.notificationNavigation = ['项目筛选', '聊天管理', '搜索退出后返回列表'];
+      }
       result.requests = state.windows;
       result.writes = state.calls.filter(call => call.method !== 'GET');
       assert.deepEqual(result.writes, []);

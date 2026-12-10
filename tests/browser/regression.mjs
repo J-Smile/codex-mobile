@@ -23,6 +23,7 @@ const capabilities = {
 };
 const cases = [
   { name: 'normal-text', ids: ['SEND-003'], enabled: true },
+  { name: 'native-message-handoff', ids: ['SEND-003', 'OPS-002'], messageHandoff: true },
   { name: 'normal-image-only', ids: ['SEND-004'], image: true, enabled: true },
   { name: 'accepted-receipt-lost', ids: ['OPS-002'], local: true, terminal: 'accepted', image: true, enabled: true },
   { name: 'not-dispatched-receipt-lost', ids: ['OPS-003'], local: true, terminal: 'not-dispatched', enabled: true },
@@ -158,6 +159,9 @@ const server = http.createServer(async (request, response) => {
         capabilities: { ...currentCapabilities, ...(scenario.failedCreation && thread.id === 'fixture-created' ? { send: false } : {}) },
         syncMode: 'desktop-poll', firstTurnPending: !!(scenario.restoreCreation || scenario.failedCreation) && thread.id === 'fixture-created', interactions };
       response.write('event: snapshot\ndata: ' + JSON.stringify(snapshot) + '\n\n');
+      if (scenario.messageHandoff) scenario.publishMessages = items => response.write('event: snapshot\ndata: ' + JSON.stringify({
+        ...snapshot, turns: [{ id: 'handoff-turn', status: 'completed', items }],
+      }) + '\n\n');
       if (scenario.desktopChat) {
         scenario.desktopStream = response;
         scenario.desktopSnapshot = snapshot;
@@ -180,6 +184,10 @@ const server = http.createServer(async (request, response) => {
       sources: [{ label: '合成项目配置', path: '/fixture/project/.codex/hooks.json', config: { hooks: { SessionStart: [] } } }], issues: [] });
     if (url.pathname.endsWith('/history')) return json({ thread: source, turns: [], nextCursor: null });
     if (url.pathname.endsWith('/messages')) {
+      if (scenario.messageHandoff) {
+        scenario.receiveMessage({ id: input.requestId, accept: () => json({ accepted: true }) });
+        return;
+      }
       if (scenario.failedCreation) {
         scenario.finishMessage = () => json({ accepted: true });
         return;
@@ -403,6 +411,42 @@ async function verifyCurrentModel(page) {
   const message = response.request().postDataJSON();
   assert.equal(message.model, undefined);
   assert.equal(message.thinking, undefined);
+}
+
+async function verifyMessageHandoff(page) {
+  await page.goto(origin + '/?thread=' + source.id);
+  const input = page.getByRole('textbox', { name: '消息内容' });
+  const receipt = page.getByRole('button', { name: '收起发送回执' });
+  const official = page.locator('.user-bubble');
+  async function send() {
+    const message = new Promise(resolve => { scenario.receiveMessage = resolve; });
+    await input.fill('同一段输入');
+    await page.getByRole('button', { name: '发送消息', exact: true }).click();
+    return message;
+  }
+  const first = await send();
+  await page.getByText('正在发送，请等待回执。', { exact: true }).waitFor();
+  first.accept();
+  await receipt.waitFor();
+  assert.equal(await official.count(), 0);
+  const firstItem = { id: 'official-delegation', type: 'functionCallOutput', namespace: 'codex_app', name: 'send_message_to_thread',
+    output: '<codex_delegation><source_thread_id>fixture-chat</source_thread_id><input>同一段输入</input></codex_delegation>' };
+  scenario.publishMessages([firstItem]);
+  await official.first().waitFor();
+  assert.equal(await receipt.isVisible(), true, '无个体 ID 的同文不能认作已对账');
+  await receipt.click();
+  await receipt.waitFor({ state: 'hidden' });
+  const second = await send();
+  assert.notEqual(first.id, second.id);
+  scenario.publishMessages([firstItem, { id: 'official-second', type: 'userMessage', clientId: second.id,
+    content: [{ type: 'text', text: '同一段输入' }] }]);
+  await official.nth(1).waitFor();
+  second.accept();
+  await page.waitForFunction(() => document.querySelector('[aria-label="消息内容"]').textContent === '');
+  assert.equal(await official.count(), 2);
+  assert.equal(await receipt.count(), 0, '正式输入已出现，迟到的回执不应重新挂上提示');
+  const writes = calls.filter(call => call.scenario === scenario.name && call.viewport === scenario.width && call.path.endsWith('/messages'));
+  assert.deepEqual(writes.map(call => call.input.requestId), [first.id, second.id]);
 }
 
 async function verifySubmission(page) {
@@ -1203,10 +1247,15 @@ try {
       await page.getByRole('button', { name: '本机连接设置', exact: true }).click();
       const settings = page.getByRole('dialog');
       await settings.getByRole('heading', { name: '设置', exact: true }).waitFor();
-      await settings.getByRole('button', { name: /外观，切换到/ }).click();
+      const appearance = settings.getByRole('combobox', { name: '外观', exact: true });
+      await appearance.selectOption(colorScheme === 'dark' ? 'light' : 'dark');
       assert.equal(await page.locator('html').getAttribute('data-theme'), colorScheme === 'dark' ? 'light' : 'dark');
       await page.screenshot({ path: path.join(output, 'desktop-settings-' + viewport.width + '.png') });
-      await settings.getByRole('button', { name: /外观，切换到/ }).click();
+      await appearance.selectOption('dopamine');
+      assert.equal(await page.locator('html').getAttribute('data-theme'), 'dopamine');
+      assert.equal(await page.locator('meta[name="color-scheme"]').getAttribute('content'), 'light');
+      await appearance.selectOption('system');
+      assert.equal(await page.locator('html').getAttribute('data-theme'), colorScheme);
       await settings.getByRole('button', { name: '关闭设置', exact: true }).click();
       await settings.waitFor({ state: 'hidden' });
       assert.equal(await input.innerText(), '收起侧栏后保留的草稿');
@@ -1362,6 +1411,7 @@ try {
         else if (item.restoreCreation) await verifyRecoveredCreation(page);
         else if (item.hooks) await verifyHooks(page);
         else if (item.failedCreation) await verifyFailedFirstTurn(page);
+        else if (item.messageHandoff) await verifyMessageHandoff(page);
         else await verifySubmission(page);
       } catch (error) {
         result.status = 'failed';

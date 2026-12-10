@@ -17,6 +17,7 @@ function fixture(saved, dark) {
       getElementById: id => id === 'startup-status' ? status : retry,
       querySelectorAll: () => [{ src: '/assets/entry.js' }, { href: '/assets/page.js' }, { href: '/assets/page.css' }] },
     localStorage: { getItem: () => saved }, matchMedia: () => ({ matches: dark }),
+    getComputedStyle: () => ({ getPropertyValue: () => ({ light: '#ffffff', dark: '#1c1c1e', dopamine: '#fbf1e8' })[root.dataset.theme] }),
     addEventListener: (name, callback) => listeners.set(name, callback),
     location: { reload: () => reloads++ }, HTMLScriptElement: class {},
     fetch: async (url, options) => { fetched.push({ url, ...options }); return { ok: true, arrayBuffer: async () => new ArrayBuffer(0) }; },
@@ -33,6 +34,12 @@ test('页面模块加载前使用已选主题，无选择时跟随系统', () =>
   assert.equal(system.root.dataset.theme, 'dark');
   assert.equal(system.meta.color.content, '#1c1c1e');
   assert.equal(system.meta.scheme.content, 'dark');
+  const colorful = fixture('dopamine', true);
+  assert.equal(colorful.root.dataset.theme, 'dopamine');
+  assert.equal(colorful.meta.scheme.content, 'light');
+  assert.equal(colorful.meta.color.content, '#fbf1e8');
+  assert.equal(fixture('retired', true).root.dataset.theme, 'dark');
+  assert.ok(html.indexOf('</style>') < html.indexOf('src="/startup.js"'));
   assert.doesNotMatch(html, /name="apple-mobile-web-app-status-bar-style"/);
   assert.equal(system.retry.hidden, true);
 });

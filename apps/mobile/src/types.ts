@@ -7,7 +7,7 @@ export interface DesktopThread {
   id: string;
   title: string;
   cwd?: string;
-  status?: string | { type: string };
+  status?: string | { type: string; activeFlags?: string[] };
   model?: string | null;
   mode?: string | null;
   reasoningEffort?: string | null;

@@ -1,6 +1,7 @@
 import { onScopeDispose, ref, toRaw, watch } from 'vue';
 import { ApiError, request, threadUrl } from '../api.ts';
 import type { QueueSnapshot, StreamSnapshot, StreamUpdate, ThreadItem, Turn } from '../types';
+import type { InteractionAuthority } from '../features/conversation/interactions';
 import { desktopEvents } from '../desktopEvents.ts';
 
 export class StreamBaselineError extends Error {}
@@ -92,6 +93,7 @@ export function useThreadStream(options: {
   expired: () => void;
 }) {
   const status = ref<'connecting' | 'connected' | 'disconnected' | 'history'>('connecting');
+  const interactionAuthority = ref<InteractionAuthority>(false);
   const loading = ref(false);
   const error = ref('');
   let stream: ReturnType<typeof desktopEvents> | undefined;
@@ -99,6 +101,8 @@ export function useThreadStream(options: {
   let lastActivity = Date.now();
   let recoveryAttempts = 0;
   let checkpoint: string | undefined;
+  let requestScope: true | 'async' = true;
+  let interactionCheckpoint: string | undefined;
   let returnedFromBackground = false;
   // 桌面每 15 秒发送心跳，留三个周期确认静默断流。
   const quietTimeout = 45_000;
@@ -112,6 +116,7 @@ export function useThreadStream(options: {
   function close() {
     stream?.close();
     stream = undefined;
+    interactionAuthority.value = false;
     cancelSessionCheck();
   }
 
@@ -185,14 +190,28 @@ export function useThreadStream(options: {
       const snapshot = JSON.parse((event as MessageEvent).data) as StreamSnapshot;
       received(snapshot.connection, snapshot.syncError);
       options.snapshot(snapshot, initial);
+      requestScope = snapshot.syncMode === 'desktop-poll' ? 'async' : true;
+      const currentList = snapshot.connection === 'live' && !snapshot.syncError
+        && snapshot.thread?.id === threadId && Array.isArray(snapshot.interactions);
+      interactionAuthority.value = currentList ? requestScope : false;
       checkpoint = snapshot.checkpoint;
+      interactionCheckpoint = interactionAuthority.value ? checkpoint : undefined;
       initial = false;
     });
     current.addEventListener('ready', event => {
       if (!relevant()) return;
       const value = JSON.parse((event as MessageEvent).data) as Pick<StreamSnapshot, 'connection' | 'checkpoint' | 'syncError'>;
-      if (!checkpoint) { connect(); return; }
+      if (!checkpoint || (interactionCheckpoint && !interactionAuthority.value && value.connection === 'live' && value.checkpoint !== interactionCheckpoint)) {
+        checkpoint = undefined;
+        interactionCheckpoint = undefined;
+        connect();
+        return;
+      }
+      // 同一检查点包含当前请求列表；正文增量和会话连通本身不能确认旧卡。
+      const sameList = !!interactionAuthority.value || (interactionCheckpoint !== undefined && value.checkpoint === interactionCheckpoint);
+      interactionAuthority.value = value.connection === 'live' && !value.syncError && sameList ? requestScope : false;
       checkpoint = value.checkpoint;
+      if (interactionAuthority.value) interactionCheckpoint = checkpoint;
       received(value.connection, value.syncError);
       initial = false;
     });
@@ -201,6 +220,13 @@ export function useThreadStream(options: {
       const update = JSON.parse((event as MessageEvent).data) as StreamUpdate;
       try {
         options.update(update);
+        if (update.turns && update.interactions !== undefined) {
+          const currentList = update.connection === 'live' && update.thread.id === threadId && Array.isArray(update.interactions);
+          interactionAuthority.value = currentList ? requestScope : false;
+          interactionCheckpoint = currentList ? update.checkpoint : undefined;
+        } else if (update.checkpoint && interactionAuthority.value) {
+          interactionCheckpoint = update.checkpoint;
+        }
         if (update.checkpoint) checkpoint = update.checkpoint;
         received(update.connection);
       } catch (failure) {
@@ -277,9 +303,12 @@ export function useThreadStream(options: {
     else void checkSession(true);
   }, 5_000);
 
+  watch(status, value => { if (value !== 'connected') interactionAuthority.value = false; }, { flush: 'sync' });
   watch([options.threadId, options.authenticated], ([threadId, authenticated]) => {
     recoveryAttempts = 0;
     checkpoint = undefined;
+    requestScope = true;
+    interactionCheckpoint = undefined;
     returnedFromBackground = false;
     loading.value = !!threadId && authenticated;
     connect();
@@ -300,5 +329,5 @@ export function useThreadStream(options: {
     window.removeEventListener('pageshow', resume);
     window.removeEventListener('focus', resume);
   });
-  return { status, loading, error, resume };
+  return { status, loading, error, resume, interactionAuthority };
 }
