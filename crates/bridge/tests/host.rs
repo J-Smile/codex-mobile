@@ -91,7 +91,13 @@ async fn desktop_connection_reports_start_failure_and_can_retry() {
     let binaries = f.temp.path().join("unused-binaries");
     host.connect_desktop(binaries.clone()).await;
     wait_sync(&host, "error").await;
-    assert_eq!(host.status().await.unwrap()["service"]["running"], false);
+    let state = host.status().await.unwrap();
+    assert_eq!(state["service"]["running"], false);
+    assert!(state["sync"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("端口已被占用"));
+    assert!(!f.paths.data_home.join("operations.lock").exists());
     drop(occupied);
     host.start().await.unwrap();
     host.stop().await.unwrap();

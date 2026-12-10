@@ -67,14 +67,17 @@ impl Host {
             return Ok(());
         }
         let result = async {
+            let config = self.config.read().await.clone();
+            // 先占住监听端口，端口冲突时不打开投递账本或执行中断恢复。
+            let listener = Bridge::bind_listener(&config).await?;
             let app = Bridge::open_with_host(
                 self.paths.clone(),
-                self.config.read().await.clone(),
+                config,
                 self.updates.packaged,
                 Arc::downgrade(self),
                 self.relay.clone(),
             )?;
-            app.start().await
+            app.start_on(listener)
         }
         .await;
         match result {

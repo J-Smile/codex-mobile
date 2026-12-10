@@ -9,7 +9,7 @@ const root = path.resolve('dist/mobile');
 const output = path.resolve(process.argv[2] || 'test-results/browser');
 const thread = { id: 'managed-chat', title: 'Mobile 合成验收', status: 'idle', model: 'fixture-model' };
 const project = { projectId: 'managed-project', label: '合成项目', path: '/fixture/project' };
-const capabilities = { native: false, readLive: true, send: true,
+const sharedCapabilities = { native: false, readLive: true, send: true,
   create: true, images: true, modelSelection: true, contextReferences: true, interactions: true,
   settings: true, goals: true, delegation: true, contextPlugins: true, contextBrowser: true,
   threadRename: true, threadPin: true, threadReadState: true, threadArchive: true, threadDelete: true,
@@ -17,10 +17,11 @@ const capabilities = { native: false, readLive: true, send: true,
 const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf8kAAAAASUVORK5CYII=', 'base64');
 const imageId = 'c'.repeat(32) + '.png';
 let state;
+let capabilities;
 const results = [], errors = [];
 function snapshot(id = thread.id) {
   return { thread: { ...thread, ...state.metadata, goal: state.goal, mode: state.mode, id, title: state.metadata?.title || (id === thread.id ? thread.title : 'Mobile 新建验收') }, turns: state.turns,
-    interactions: state.interactions, queue: state.queue, queueError: state.queueError ?? null, nextCursor: null, connection: 'live', firstTurnPending: !!state.creatingGoal,
+    interactions: state.interactions, queue: state.queue, queueError: state.queueError ?? null, nextCursor: null, connection: 'live', syncMode: state.syncMode, firstTurnPending: !!state.creatingGoal,
     capabilities: state.creatingGoal ? {...capabilities, goals:false, send:false} : capabilities };
 }
 function publish() {
@@ -35,7 +36,9 @@ async function checkEditingRequest(page, context, desktop, viewport) {
   await page.waitForFunction(() => document.querySelectorAll('.draft-image').length === 1 && !document.querySelector('.draft-image .image-state'));
   await composer.fill('第一行草稿');
   for (const line of ['第二行', '第三行', '第四行']) {
-    await composer.press('End'); await composer.press('Enter'); await page.keyboard.insertText(line);
+    await composer.press('End');
+    await composer.press(desktop ? 'Shift+Enter' : 'Enter');
+    await page.keyboard.insertText(line);
   }
   await composer.evaluate(field => {
     window.draftInterruptions = [];
@@ -51,6 +54,7 @@ async function checkEditingRequest(page, context, desktop, viewport) {
   assert.deepEqual(await page.evaluate(() => window.draftInterruptions), [], '审批到达保留焦点和正在合成的候选词');
   assert.equal(await composer.evaluate(field => field === document.activeElement && field.textContent.includes('候选词')), true);
   assert.equal(await page.locator('.composer-dock').evaluate(dock => dock.inert), false);
+  await composer.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', isComposing: true });
   await cdp.send('Input.insertText', { text: '已选词' });
   await cdp.detach();
   const content = await composer.innerText();
@@ -96,6 +100,7 @@ async function checkEditingRequest(page, context, desktop, viewport) {
   assert.equal(await composer.innerText(), content);
   assert.equal(await page.locator('.draft-image').count(), 1);
   assert.equal(state.calls.filter(call => call.path.includes('/interactions/')).length, 0);
+  assert.equal(state.calls.filter(call => call.method === 'POST' && call.path.endsWith('/messages')).length, 0, '草稿换行和确认候选词期间没有发送消息');
   await page.locator('.remove-image').click();
 }
 
@@ -211,17 +216,23 @@ const server = http.createServer(async (request, response) => {
     }
     if (url.pathname.endsWith('/history')) return json(snapshot());
     if (url.pathname.includes('/interactions/')) {
-      if (state.formError) return json({ message: state.formError, outcome: 'not-dispatched' }, 400);
-      if (state.confirmReply) {
-        state.interactions[0].deliveryStatus = 'confirming'; state.interactions[0].replySupported = false;
-        publish(); return json({ resolved: false });
+      const requestId = decodeURIComponent(url.pathname.split('/').at(-1));
+      const entry = state.interactions.find(item => item.id === requestId);
+      const nativeReply = capabilities.native && entry?.source === 'async-message';
+      if (!entry?.replySupported || !(nativeReply ? capabilities.asyncReplies : capabilities.interactions)) {
+        return json({ message: '当前连接无法回复此请求。', outcome: 'not-dispatched' }, 409);
       }
-      if (capabilities.asyncReplies && !capabilities.interactions) {
-        state.interactions[0].deliveryStatus = 'accepted'; state.interactions[0].replySupported = false;
-        const answers = state.interactions[0].questions.map(question => ({ questionItemId: question.id, question: question.question, answer: input.answers[question.id][0] }));
+      if (state.formError) return json({ message: state.formError, outcome: 'not-dispatched' }, 400);
+      if (nativeReply) {
+        entry.deliveryStatus = 'accepted'; entry.replySupported = false;
+        const answers = entry.questions.map(question => ({ questionItemId: question.id, question: question.question, answer: input.answers[question.id][0] }));
         state.turns = [{ id: 'answer-turn', status: 'completed', items: [{ id: 'answer-item', type: 'functionCallOutput', namespace: 'codex_app', name: 'send_message_to_thread',
           output: '<codex_delegation><source_thread_id>origin</source_thread_id><input>&lt;send_user_message_question_reply&gt;' + JSON.stringify(answers) + '&lt;/send_user_message_question_reply&gt;</input></codex_delegation>' }] }];
         publish(); return json({ resolved: false, deliveryStatus: 'accepted' });
+      }
+      if (state.confirmReply) {
+        entry.deliveryStatus = 'confirming'; entry.replySupported = false;
+        publish(); return json({ ok: true, resolved: false, deliveryStatus: 'confirming' });
       }
       state.interactions = []; publish(); return json({ ok: true, resolved: true });
     }
@@ -274,7 +285,7 @@ const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
 try {
   for (const native of [false, true]) for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
-    Object.assign(capabilities, { native, interactions: true, asyncReplies: native, interrupt: true, queue: true });
+    capabilities = { ...sharedCapabilities, native, asyncReplies: native };
     state = { calls: [], streams: new Map(), turns: [], interactions: [], queue: { revision: 'empty', messages: [] } };
     const context = await browser.newContext({ viewport, hasTouch: true, isMobile: viewport.width < 900, serviceWorkers: 'block', reducedMotion: 'reduce' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
@@ -424,7 +435,10 @@ try {
       await page.locator('dialog[open]').waitFor({ state: 'hidden' });
       await composer.blur();
       // 已接受答案退出输入区，刷新仍只在聊天记录中展示，原问题并未伪造结束。
-      Object.assign(capabilities, { native: true, interactions: false, asyncReplies: true, interrupt: false, queue: false });
+      const nativeWithSharedControls = { ...capabilities, native: true, asyncReplies: true };
+      state.syncMode = 'desktop-poll';
+      capabilities = { ...nativeWithSharedControls, interactions: false, interrupt: false, queue: false, queueStart: false, queueEdit: false,
+        queueReorder: false, settings: false, goals: false, contextBrowser: false, images: false };
       state.turns = [];
       state.interactions = [{ id: 'native-question', source: 'async-message', turnId: 'native-question-turn', kind: 'questions', title: '问题', message: '', replySupported: true, skipSupported: false, questions: [{ id: 'native-answer', question: '原生合成问题', header: '', options: [] }] }]; publish();
       await page.getByRole('textbox', { name: '你的回复', exact: true }).fill('原生合成答案');
@@ -449,10 +463,18 @@ try {
       assert.equal(state.calls.filter(call => call.path.includes('/interactions/native-question')).length, 1);
       assert.equal(state.calls.filter(call => call.path.endsWith('/resume')).length, 2);
       result.ids.push('INTERACT-008', 'CONTROL-012');
+      // 共享控制连接恢复后，新问题在编辑期间先收起。
+      delete state.syncMode;
+      capabilities = nativeWithSharedControls;
       state.confirmReply = true;
       const waitingQuestion = { id: 'waiting-question', turnId: 'waiting-turn', kind: 'questions', title: '待确认问题', message: '', replySupported: true,
         questions: [{ id: 'waiting-answer', question: '合成待确认问题', header: '', options: [] }] };
+      await composer.focus();
       state.interactions = [waitingQuestion]; publish();
+      const openWaitingQuestion = page.getByRole('button', { name: '有问题待回复', exact: true });
+      await openWaitingQuestion.waitFor();
+      assert.equal(await composer.evaluate(field => document.activeElement === field), true);
+      await openWaitingQuestion.click();
       await page.getByRole('textbox', { name: '你的回复', exact: true }).fill('待确认答案');
       await page.locator('.interaction-submit').click();
       await page.getByRole('button', { name: '回复结果待确认', exact: true }).waitFor();
@@ -461,6 +483,7 @@ try {
       await page.getByRole('button', { name: '回复结果待确认', exact: true }).click();
       await page.getByRole('button', { name: '收起待回复的问题', exact: true }).click();
       await page.waitForFunction(() => document.activeElement?.matches('.composer-input'));
+      assert.equal(await composer.innerText(), '等待期间普通草稿');
       const actionable = { ...waitingQuestion, id: 'next-question', replySupported: true, deliveryStatus: null,
         questions: [{ id: 'next-answer', question: '后续可回复问题', header: '', options: [] }] };
       state.interactions = [{ ...waitingQuestion, id: 'desktop-only', replySupported: false, deliveryStatus: null }, ...state.interactions, actionable]; publish();
@@ -468,7 +491,9 @@ try {
       await page.getByRole('textbox', { name: '你的回复', exact: true }).fill('新问题答案');
       await page.locator('.question-prompt').filter({ hasText: /^后续可回复问题$/ }).waitFor();
       await page.screenshot({ path: path.join(output, `answer-next-question-${native}-${viewport.width}.png`), animations: 'disabled' });
-      assert.equal(state.calls.filter(call => call.path.includes('/interactions/waiting-question')).length, 1);
+      const waitingReplies = state.calls.filter(call => call.path.endsWith('/interactions/waiting-question'));
+      assert.equal(waitingReplies.length, 1);
+      assert.deepEqual(waitingReplies[0].input, { answers: { 'waiting-answer': ['待确认答案'] } });
       state.confirmReply = false;
       state.interactions = []; publish();
       await page.locator('.pending-interactions').waitFor({ state: 'hidden' });
@@ -545,13 +570,12 @@ try {
       await page.locator('.thread-management').waitFor({state:'hidden'});
       assert.equal(state.calls.filter(call=>call.query==='?action=delete').length,1);
       result.ids.push('CONTROL-016','CONTROL-017','CONTROL-018','CONTROL-019');
-      Object.assign(capabilities, { native: false, interactions: true, asyncReplies: false, interrupt: true, queue: true });
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
     finally { await page.screenshot({ path: path.join(output, `managed-controls-${native ? 'native-' : ''}${viewport.width}.png`) }); result.calls = state.calls; results.push(result); await context.close(); }
   }
   for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
-    Object.assign(capabilities, { native: true, interactions: true, asyncReplies: true, interrupt: true, queue: true, images: true });
+    capabilities = { ...sharedCapabilities, native: true, asyncReplies: true };
     const queueFailure = '当前 Codex 版本不支持读取待执行队列。请检查官方 Codex 与 Codex Mobile 更新后重试。';
     state = { calls: [], streams: new Map(), turns: [], interactions: [], queue: { revision: 'empty', messages: [] }, queueError: queueFailure };
     const context = await browser.newContext({ viewport, hasTouch: true, isMobile: viewport.width < 900, serviceWorkers: 'block', reducedMotion: 'reduce' });

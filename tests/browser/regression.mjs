@@ -30,14 +30,14 @@ const cases = [
   { name: 'missing-record', ids: ['OPS-005'], local: true, enabled: false },
   { name: 'other-chat-pending', ids: ['OPS-009'], local: true, other: true, enabled: true },
   { name: 'operations-read-failed', ids: ['OPS-005'], operationFailure: true, enabled: false },
-  { name: 'question-disabled', ids: ['INTERACT-005'], question: true, enabled: true },
+  { name: 'question-disabled', ids: ['INTERACT-005'], question: 'shared', enabled: true },
   { name: 'unknown-not-replayed', ids: ['OPS-004'], local: true, terminal: 'unknown', enabled: false },
   { name: 'closed-unknown-allows-new-intent', ids: ['OPS-006'], local: true, terminal: 'unknown', closed: true, enabled: true },
   { name: 'old-server-keeps-draft', ids: ['OPS-005'], local: true, oldServer: true, enabled: false },
   { name: 'expired-image-draft', ids: ['SEND-006'], restoredImage: true, enabled: false },
   { name: 'unknown-close-in-chat', ids: ['OPS-004', 'OPS-006'], local: true, terminal: 'unknown', closeUnknown: true, enabled: false },
-  { name: 'native-question-read-only', ids: ['INTERACT-001', 'INTERACT-005'], question: true, readonlyQuestion: true, enabled: true },
-  { name: 'native-question-open-desktop', ids: ['CONTROL-007', 'INTERACT-005'], question: true, readonlyQuestion: true, desktopNavigation: true, enabled: true },
+  { name: 'native-question-read-only', ids: ['INTERACT-001', 'INTERACT-005'], question: 'async-message', readonlyQuestion: true, enabled: true },
+  { name: 'native-question-open-desktop', ids: ['CONTROL-007', 'INTERACT-005'], question: 'async-message', readonlyQuestion: true, desktopNavigation: true, enabled: true },
 ];
 let scenario;
 const calls = [];
@@ -124,9 +124,11 @@ const server = http.createServer(async (request, response) => {
         ? { id: 'fixture-created', title: '已创建隔离聊天', projectId: project.projectId }
         : scenario.desktopChat ? { ...source, projectId: project.projectId, cwd: project.path }
         : scenario.currentModel ? { ...source, model: 'gpt-6.2-sol', reasoningEffort: 'xhigh' } : source;
+      // 原生轮询只返回异步问题，共享请求随完整快照返回。
       const interactions = scenario.question ? [{
-        id: 'question', kind: 'questions', source: 'app-server', title: '隔离测试问题', replySupported: !scenario.readonlyQuestion,
-        skipSupported: !scenario.readonlyQuestion, questions: [{ id: 'choice', question: '选择测试项', header: '测试', options: [{ label: '继续', description: '合成选项说明' }] }],
+        id: 'question', kind: 'questions', turnId: 'question-turn', title: '隔离测试问题', replySupported: !scenario.readonlyQuestion,
+        ...(scenario.question === 'async-message' ? { source: 'async-message' } : {}),
+        skipSupported: scenario.question === 'shared', questions: [{ id: 'choice', question: '选择测试项', header: '测试', options: [{ label: '继续', description: '合成选项说明' }] }],
       }] : [];
       const turns = scenario.desktopChat ? [{
         id: 'desktop-turn', status: 'completed', durationMs: 82000, items: [
@@ -157,7 +159,8 @@ const server = http.createServer(async (request, response) => {
       ] }] : [];
       const snapshot = { thread, turns, nextCursor: null, connection: scenario.historyOnly ? 'history' : 'live',
         capabilities: { ...currentCapabilities, ...(scenario.failedCreation && thread.id === 'fixture-created' ? { send: false } : {}) },
-        syncMode: 'desktop-poll', firstTurnPending: !!(scenario.restoreCreation || scenario.failedCreation) && thread.id === 'fixture-created', interactions };
+        ...(scenario.question === 'shared' ? {} : { syncMode: 'desktop-poll' }),
+        firstTurnPending: !!(scenario.restoreCreation || scenario.failedCreation) && thread.id === 'fixture-created', interactions };
       response.write('event: snapshot\ndata: ' + JSON.stringify(snapshot) + '\n\n');
       if (scenario.messageHandoff) scenario.publishMessages = items => response.write('event: snapshot\ndata: ' + JSON.stringify({
         ...snapshot, turns: [{ id: 'handoff-turn', status: 'completed', items }],
@@ -1386,7 +1389,7 @@ try {
       { name: 'history-hooks-read-only', ids: ['CONTROL-008'], hooks: true, historyOnly: true },
       { name: 'native-hooks-open-desktop', ids: ['CONTROL-007', 'CONTROL-008'], hooks: true, desktopNavigation: true },
       { name: 'created-first-turn-failed-explicit-model', ids: ['SEND-002', 'SEND-007', 'SEND-009', 'SEND-010', 'CONTROL-002'], failedCreation: true },
-      { name: 'web-upgrade-keeps-unknown-and-readonly-question', ids: ['UPDATE-007', 'UPDATE-009', 'OPS-004', 'INTERACT-005'], webUpgrade: true, local: true, terminal: 'unknown', question: true, readonlyQuestion: true },
+      { name: 'web-upgrade-keeps-unknown-and-readonly-question', ids: ['UPDATE-007', 'UPDATE-009', 'OPS-004', 'INTERACT-005'], webUpgrade: true, local: true, terminal: 'unknown', question: 'async-message', readonlyQuestion: true },
       { name: 'context-references-existing-chat', ids: ['CONTROL-009', 'CONTROL-010', 'SEND-003', 'SEND-004', 'SEND-009'], references: true, contextFailure: true },
       { name: 'context-references-new-chat', ids: ['CONTROL-009', 'CONTROL-010', 'SEND-002', 'SEND-004', 'SEND-009'], references: true, referenceCreation: true },
       { name: 'history-back-to-filtered-list', ids: ['RELAY-008'], historyReturn: true },

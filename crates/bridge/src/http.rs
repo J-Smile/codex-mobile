@@ -218,25 +218,31 @@ impl Bridge {
         }))
     }
     pub async fn start(self: &Arc<Self>) -> Result<Server> {
+        let listener = Self::bind_listener(&self.config).await?;
+        self.start_on(listener)
+    }
+    pub(crate) async fn bind_listener(config: &ServiceConfig) -> Result<tokio::net::TcpListener> {
         let address = SocketAddr::new(
-            self.config
+            config
                 .bind
                 .parse()
                 .map_err(|_| BridgeError::invalid("服务监听地址无效。"))?,
-            self.config.port,
+            config.port,
         );
-        let listener = tokio::net::TcpListener::bind(address)
+        tokio::net::TcpListener::bind(address)
             .await
             .map_err(|error| {
                 if error.kind() == std::io::ErrorKind::AddrInUse {
                     BridgeError::unavailable(format!(
                         "{} 端口已被占用，请先关闭旧版连接服务，再点击启动。",
-                        self.config.port
+                        config.port
                     ))
                 } else {
                     error.into()
                 }
-            })?;
+            })
+    }
+    pub(crate) fn start_on(self: &Arc<Self>, listener: tokio::net::TcpListener) -> Result<Server> {
         let address = listener.local_addr()?;
         let listener = ServiceListener {
             listener,
