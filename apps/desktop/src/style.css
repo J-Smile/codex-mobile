@@ -1,3 +1,5 @@
+@import '../../../shared/desktop-workspace.css';
+
 :root {
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
   font-synthesis: none;
@@ -154,11 +156,9 @@ input::placeholder { color: var(--muted); opacity: 1; }
 .theme-radio { flex: none; width: 16px; height: 16px; border: 1px solid var(--muted); border-radius: 50%; }
 .theme-choice > input:checked ~ .theme-choice-name .theme-radio { border: 5px solid var(--signal); }
 .theme-preview-pair { position: relative; display: block; height: 148px; }
-.theme-preview { --preview-page: #fff; --preview-sidebar: #f0f1f2; --preview-border: #dedede; --preview-text: #292929; --preview-bubble: #ededed; display: grid; grid-template-columns: 25% minmax(0, 1fr); height: 100%; overflow: hidden; border: 1px solid var(--preview-border); border-radius: 6px; color: var(--preview-text); background: var(--preview-page); }
-.theme-preview-dark { --preview-page: #262626; --preview-sidebar: #202020; --preview-border: #4b4b4b; --preview-text: #e7e7e7; --preview-bubble: #404040; }
-.theme-preview-dopamine { --preview-page: var(--canvas); --preview-sidebar: var(--panel); --preview-border: var(--border); --preview-text: var(--text); --preview-bubble: var(--sd-selection); }
+.theme-preview { --preview-page: var(--page); --preview-sidebar: var(--sidebar); --preview-border: var(--border); --preview-text: var(--text); --preview-bubble: var(--selected); display: grid; grid-template-columns: 18% minmax(0, 1fr); height: 100%; overflow: hidden; border: 1px solid var(--preview-border); border-radius: 6px; color: var(--preview-text); background: var(--preview-page); }
+.theme-preview-dopamine { --preview-page: var(--canvas); --preview-sidebar: var(--subtle); --preview-bubble: var(--panel); }
 .theme-preview-dopamine .theme-preview-sidebar i:first-child { width: 100%; height: 8px; border: 1px solid var(--preview-border); background: var(--sd-navigation); opacity: 1; }
-.theme-preview-dopamine .theme-preview-composer { background: var(--panel); }
 .theme-preview-dopamine .theme-preview-composer::after { border: 1px solid var(--sd-primary-text); background: var(--sd-primary); }
 .theme-preview-sidebar { padding: 12px 8px; border-right: 1px solid var(--preview-border); background: var(--preview-sidebar); }
 .theme-preview-sidebar i, .theme-preview-lines i { display: block; height: 4px; border-radius: 2px; background: currentColor; opacity: .25; }
@@ -169,7 +169,7 @@ input::placeholder { color: var(--muted); opacity: 1; }
 .theme-preview-lines { min-height: 0; overflow: hidden; }
 .theme-preview-lines i { margin-block: 7px; }
 .theme-preview-lines i:last-child { width: 65%; }
-.theme-preview-composer { flex: none; position: relative; height: 24px; margin-top: auto; border: 1px solid var(--preview-border); border-radius: 8px; }
+.theme-preview-composer { flex: none; position: relative; height: 24px; margin-top: auto; border: 1px solid var(--preview-border); border-radius: 5px; background: var(--panel); }
 .theme-preview-composer::after { content: ''; position: absolute; width: 12px; height: 12px; top: 5px; right: 5px; border-radius: 50%; background: currentColor; }
 /* 系统选项以同一预览的深浅两半展示两种主题。 */
 .theme-preview-pair > .theme-preview + .theme-preview { position: absolute; inset: 0; clip-path: inset(0 0 0 50%); }

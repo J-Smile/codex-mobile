@@ -1,0 +1,31 @@
+/* 桌面聊天与宿主中的外观预览使用同一组颜色。 */
+:root[data-desktop-workspace]:is([data-theme="dark"], [data-theme="light"]), .theme-preview-dark, .theme-preview-light {
+  --workspace-bubble: var(--selected);
+  --signal-soft: var(--selected);
+}
+
+:root[data-desktop-workspace][data-theme="dark"], .theme-preview-dark {
+  --page: #080808;
+  --sidebar: #0e0e0e;
+  --panel: #161616;
+  --text: #ededed;
+  --muted: #a3a3a3;
+  --border: #2b2b2b;
+  --hover: #1c1c1c;
+  --selected: #262626;
+  --online: #91b8a3;
+  --link: #8ab4f8;
+}
+
+:root[data-desktop-workspace][data-theme="light"], .theme-preview-light {
+  --page: #fff;
+  --sidebar: #f8f8f8;
+  --panel: #f6f6f6;
+  --text: #232323;
+  --muted: #606060;
+  --border: #dedede;
+  --hover: #eee;
+  --selected: #e7e7e7;
+  --online: #367656;
+  --link: #0065cb;
+}

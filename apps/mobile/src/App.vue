@@ -27,7 +27,7 @@ import { composeDraftContext, splitDraftContext } from './features/composer/comp
 import { ApiError, request, threadUrl } from './api';
 import { desktopStorageKey } from './transport';
 import { mediaUrl } from './relayMedia';
-import { readConversationLink, setConversationAddress } from './features/conversation/links';
+import { conversationLink, readConversationLink, setConversationAddress } from './features/conversation/links';
 import { chatCreationRequestText } from './features/conversation/itemPresentation';
 import { useBrowserTheme } from './browserChrome';
 import { useAppViewport } from './useAppViewport';
@@ -46,7 +46,7 @@ import { useThreadCatalog } from './features/threads/useThreadCatalog';
 import { useAppUpdate } from './useAppUpdate';
 import { navigateDesktopHost } from './desktopHost';
 import { useDesktopUpgrade } from './features/settings/useDesktopUpgrade';
-import { Aim, ArrowDown, ArrowLeft, ArrowRight, Bell, ChatLineRound, Check, Close, Connection, DocumentAdd, EditPen, FolderOpened, FullScreen, Histogram, Loading, Microphone, Monitor, Moon, MoreFilled, Picture, Plus, Refresh, Search, Setting, Sunny, SwitchButton, Top, VideoPause } from '@element-plus/icons-vue';
+import { Aim, ArrowDown, ArrowLeft, ArrowRight, Bell, ChatLineRound, Check, Close, Connection, DocumentAdd, EditPen, FolderOpened, FullScreen, Histogram, Loading, Microphone, Monitor, Moon, MoreFilled, Picture, Plus, Refresh, Search, Setting, Sunny, SwitchButton, Top, TopRight, VideoPause } from '@element-plus/icons-vue';
 
 const QrConnect = defineAsyncComponent(() => import('./features/pairing/QrConnect.vue'));
 const TurnView = defineAsyncComponent(() => import('./features/conversation/TurnView.vue'));
@@ -231,6 +231,33 @@ const controlSpring = computed(() => reduceMotion.value
 const closedComposerMenu = computed(() => ({ opacity: 0, y: reduceMotion.value ? 0 : 8, scale: reduceMotion.value ? 1 : .97 }));
 const composerPlus = ref<HTMLButtonElement>();
 const chatMenu = ref(false);
+const desktopPanelMedia = props.desktopWorkspace ? matchMedia('(min-width: 1180px)') : undefined;
+const wideDesktop = ref(desktopPanelMedia?.matches ?? false);
+const panelExpanded = ref(true);
+const dockedChatPanel = computed(() => wideDesktop.value && panelExpanded.value);
+const panelLabel = computed(() => wideDesktop.value ? (panelExpanded.value ? '收起对话面板' : '展开对话面板') : '对话更多操作');
+const chatPanel = ref<HTMLElement>();
+
+function updatePanelLayout(event: MediaQueryListEvent) {
+  wideDesktop.value = event.matches;
+  chatMenu.value = false;
+  if (!dockedChatPanel.value && chatPanel.value?.contains(document.activeElement)) {
+    chatMenuTrigger.value?.focus({ preventScroll: true });
+  }
+}
+
+function toggleChatPanel() {
+  composerMenu.value = false;
+  if (wideDesktop.value) panelExpanded.value = !panelExpanded.value;
+  else chatMenu.value = !chatMenu.value;
+}
+
+function closeChatPanel() {
+  if (wideDesktop.value) panelExpanded.value = false;
+  chatMenu.value = false;
+  chatMenuTrigger.value?.focus({ preventScroll: true });
+}
+
 const contextOpen = ref(false);
 const delegationOpen = ref(false);
 const delegationError = ref('');
@@ -278,6 +305,7 @@ const latestInHeader = ref(false);
 const { preference: themePreference, colorScheme: theme } = useBrowserTheme(() => authenticated.value && view.value === 'projects' ? 'navigation' : 'chat');
 const notifications = useNotifications(() => authenticated.value, openNotifiedThread);
 const activeProject = computed(() => projects.value.find((project) => project.projectId === selectedProjectId.value));
+const workspaceDirectory = computed(() => selectedThread.value?.cwd || activeProject.value?.path);
 const projectTitle = computed(() => activeProject.value?.label || (selectedProjectId.value === 'other' ? '其他对话' : '项目'));
 const draftKey = computed(() => newChat.value ? 'new:' + selectedProjectId.value : selectedId.value);
 const sending = computed(() => pendingSends.has(draftKey.value) || resuming.value);
@@ -1277,7 +1305,12 @@ watch([chatPane, chatTopbar, composerRegion], ([pane, topbar, region], _, cleanu
   if (!pane) return;
   let frame = 0;
   let previous = '';
+  let composerWidth = region?.clientWidth;
   const measure = () => {
+    if (props.desktopWorkspace && region && region.clientWidth !== composerWidth) {
+      composerWidth = region.clientWidth;
+      resizeComposer();
+    }
     const top = Math.ceil(topbar?.getBoundingClientRect().height || 0);
     const bottom = Math.ceil(region?.getBoundingClientRect().height || 0);
     const height = pane.clientHeight;
@@ -1641,6 +1674,7 @@ function updateFocusOrigin(event: PointerEvent | KeyboardEvent) {
 }
 
 onMounted(() => {
+  desktopPanelMedia?.addEventListener('change', updatePanelLayout);
   document.addEventListener('pointerdown', updateFocusOrigin, { capture: true, passive: true });
   document.addEventListener('keydown', updateFocusOrigin, true);
   document.addEventListener('keydown', searchShortcut);
@@ -1657,6 +1691,7 @@ onMounted(() => {
   else void initializeConnection(props.initialSession);
 });
 onUnmounted(() => {
+  desktopPanelMedia?.removeEventListener('change', updatePanelLayout);
   if (authenticated.value) navigationVisits.set(navigationKey, { normalProjectId: normalProjectId.value, archivedProjectId: archivedProjectId.value,
     archived: archivedCatalog.value, normal: normalCatalog.bookmark(), archive: archiveCatalog.bookmark() });
   else navigationVisits.delete(navigationKey);
@@ -1721,15 +1756,15 @@ onUnmounted(() => {
           <h1><img v-if="desktopWorkspace" class="desktop-brand-mark" src="/icon.svg" alt="" />{{ archivedCatalog ? '已归档聊天' : '聊天' }}</h1>
           <button v-if="desktopWorkspace && view === 'chat'" ref="desktopSidebarCollapse" type="button" class="icon-button desktop-sidebar-toggle" aria-label="收起对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @click="toggleDesktopSidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M9 5v14" /></svg></button>
           <button v-if="archivedCatalog" type="button" class="icon-button" aria-label="返回聊天" @click="closeCatalog"><ArrowLeft /></button>
-          <button v-else :disabled="!capabilities.create" title="新建聊天" type="button" class="navigation-create" @click="startNewChat()"><EditPen v-if="desktopWorkspace" aria-hidden="true" /><Plus v-else aria-hidden="true" />新聊天</button>
+          <button v-else :disabled="!capabilities.create" title="新建聊天" type="button" class="navigation-create" @click="startNewChat()"><EditPen v-if="desktopWorkspace" aria-hidden="true" /><Plus v-else aria-hidden="true" /><span :class="{ 'sr-only': desktopWorkspace }">新聊天</span></button>
         </div>
         <button v-if="desktopName && !desktopWorkspace" type="button" class="desktop-switch" :title="desktopName" :aria-expanded="!!devicePickerOpen" @click="emit('chooseDesktop')" aria-haspopup="dialog" aria-label="切换电脑">
           <Monitor aria-hidden="true" />
           <span>{{ desktopName }}</span>
           <ArrowDown class="desktop-switch-chevron" aria-hidden="true" />
         </button>
-        <p v-else-if="desktopWorkspace" class="navigation-device muted">{{ desktopName || '本机' }}</p>
-        <button ref="searchToggle" type="button" class="navigation-search-launch" :aria-label="archivedCatalog ? '搜索归档聊天' : '搜索聊天'" :title="archivedCatalog ? '搜索归档聊天' : '搜索聊天'" :aria-expanded="searchOpen" aria-haspopup="dialog" @click="toggleSearch"><Search aria-hidden="true" /><span>{{ archivedCatalog ? '搜索归档聊天' : '搜索聊天' }}</span></button>
+        <p v-else-if="desktopWorkspace" class="navigation-device muted" :title="desktopName">{{ desktopName || '本机' }}</p>
+        <button ref="searchToggle" type="button" class="navigation-search-launch" :aria-label="archivedCatalog ? '搜索归档聊天' : '搜索聊天'" :title="archivedCatalog ? '搜索归档聊天' : '搜索聊天'" :aria-expanded="searchOpen" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog" @click="toggleSearch"><Search aria-hidden="true" /><span>{{ archivedCatalog ? '搜索归档聊天' : '搜索聊天' }}</span></button>
         <div class="navigation-range"><button type="button" class="project-filter" aria-haspopup="dialog" :aria-expanded="filterOpen" @click="projectQuery = ''; filterOpen = true"><span>{{ filterProject?.label || (filterProjectId === '__unassigned__' ? '未分配项目' : filterProjectId ? '项目已不可用' : '全部项目') }}</span><ArrowDown aria-hidden="true" /></button><button v-if="!archivedCatalog" type="button" class="text-button" @click="openArchive">已归档</button></div>
       </header>
       <section v-if="recoveredCreations.length" class="navigation-notice" aria-label="已创建的聊天">
@@ -1762,7 +1797,7 @@ onUnmounted(() => {
         <button type="button" class="desktop-start-chat" :disabled="!capabilities.create" @click="startNewChat()"><EditPen aria-hidden="true" />新聊天</button>
       </div>
     </section>
-    <section ref="chatPane" class="chat-pane" :class="{ 'composer-menu-open': composerMenu }" :inert="view !== 'chat'" @click="composerMenu = false">
+    <section ref="chatPane" class="chat-pane" :class="{ 'composer-menu-open': composerMenu, 'has-docked-panel': dockedChatPanel }" :inert="view !== 'chat'" @click="composerMenu = false">
       <Transition name="menu-shade"><button v-if="composerMenu || chatMenu" type="button" class="composer-menu-backdrop" aria-label="关闭菜单" @click="composerMenu = false; chatMenu = false"></button></Transition>
       <div ref="chatTopbar" class="chat-topbar">
         <header class="chat-header">
@@ -1776,9 +1811,10 @@ onUnmounted(() => {
                 <span :class="{ 'sr-only': streamStatus === 'connected' }">{{ streamStatus === 'connected' ? capabilities.native ? '桌面同步' : '实时连接' : streamStatus === 'connecting' ? connectingLabel : streamStatus === 'history' ? '历史阅读' : '连接已断开' }}</span>
               </span>
             </div>
-            <div class="header-detail">
-              <FolderOpened v-if="desktopWorkspace && selectedProjectId" class="desktop-project-icon" aria-hidden="true" />
-              <span v-if="selectedProjectId" class="cwd-label" :title="desktopWorkspace ? projectTitle : undefined">{{ projectTitle }}</span>
+            <div v-if="selectedProjectId" class="header-detail">
+              <FolderOpened v-if="desktopWorkspace" class="desktop-project-icon" aria-hidden="true" />
+              <span class="cwd-label" :title="desktopWorkspace ? projectTitle : undefined">{{ projectTitle }}</span>
+              <span v-if="desktopWorkspace" aria-hidden="true">/</span>
             </div>
           </div>
           <button v-if="desktopWorkspace" type="button" class="desktop-switch chat-host" :title="desktopName || '本机'" :aria-label="desktopName ? '切换电脑' : '本机连接设置'" aria-haspopup="dialog" :aria-expanded="desktopName ? !!devicePickerOpen : settingsOpen" @click="desktopName ? emit('chooseDesktop') : openSettings($event)"><Monitor aria-hidden="true" /><span>{{ desktopName || '本机' }}</span><ArrowDown class="desktop-switch-chevron" aria-hidden="true" /></button>
@@ -1786,7 +1822,10 @@ onUnmounted(() => {
             <button v-if="newOutput && latestInHeader" type="button" class="icon-button" aria-label="回到最新消息" @mousedown.prevent @click="scrollBottom(true)"><ArrowDown /></button>
             <button v-if="active && hasMessage && capabilities.interrupt" type="button" class="icon-button" aria-label="停止任务" :disabled="!capabilities.interrupt || stopping || streamStatus !== 'connected'" @click="stopTurn"><Loading v-if="stopping" class="is-spin" /><span v-else class="task-stop-mark" aria-hidden="true"></span></button>
             <button v-else type="button" class="icon-button" aria-label="新建聊天" :disabled="!capabilities.create" @click="startNewChat()"><EditPen /></button>
-            <button ref="chatMenuTrigger" type="button" class="icon-button settings-trigger" aria-label="对话更多操作" aria-haspopup="menu" :aria-expanded="chatMenu" @click="chatMenu = !chatMenu; composerMenu = false"><MoreFilled /></button>
+            <button ref="chatMenuTrigger" type="button" class="icon-button settings-trigger" :aria-label="panelLabel" :title="panelLabel" :aria-haspopup="wideDesktop ? undefined : 'menu'" aria-controls="chat-options" :aria-expanded="dockedChatPanel || chatMenu" @click="toggleChatPanel">
+              <svg v-if="desktopWorkspace" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M15 5v14" /></svg>
+              <MoreFilled v-else />
+            </button>
           </div>
         </header>
         <div v-if="visibleError && view === 'chat'" class="error-banner" role="alert">
@@ -1795,12 +1834,25 @@ onUnmounted(() => {
           <button class="icon-button" aria-label="关闭提示" @click="dismissChatError"><Close /></button>
         </div>
         <Transition name="menu">
-          <div v-show="chatMenu" class="composer-menu chat-menu" role="menu" aria-label="对话操作" @keydown="menuKeys" @keydown.esc.stop.prevent="chatMenu = false; chatMenuTrigger?.focus({ preventScroll: true })">
-            <button type="button" role="menuitem" @click="openSettings($event, chatMenuTrigger)"><Setting />对话设置</button>
-            <button v-if="selectedId" type="button" role="menuitem" @click="openManagement"><EditPen />管理聊天</button>
-            <button v-if="selectedId" type="button" role="menuitem" @click="openUsage(true)"><Histogram />Token 用量<span class="menu-item-detail">此对话</span></button>
-            <HookReview v-if="selectedId" :thread-id="selectedId" :desktop-supported="!!capabilities.desktopNavigation" @open="chatMenu = false" @after-close="restoreComposerFocus" />
-            <button v-if="selectedId" type="button" role="menuitem" :disabled="!capabilities.desktopNavigation" @click="openDesktop(); chatMenu = false"><Connection />在电脑上打开</button>
+          <div v-show="chatMenu || dockedChatPanel" id="chat-options" ref="chatPanel" class="composer-menu chat-menu" @keydown.esc.stop.prevent="closeChatPanel">
+            <div v-if="desktopWorkspace" class="chat-panel-context">
+              <div><Monitor aria-hidden="true" /><strong :title="desktopName">{{ desktopName || '本机' }}</strong></div>
+              <div v-if="workspaceDirectory"><FolderOpened aria-hidden="true" /><span :title="workspaceDirectory">{{ workspaceDirectory }}</span></div>
+            </div>
+            <div class="chat-panel-actions" role="menu" aria-label="对话操作" @keydown="menuKeys">
+              <button type="button" role="menuitem" @click="openSettings($event, chatMenuTrigger)"><Setting />对话设置</button>
+              <button v-if="selectedId" type="button" role="menuitem" @click="openManagement"><EditPen />管理聊天</button>
+              <button v-if="selectedId" type="button" role="menuitem" @click="openUsage(true)"><Histogram />Token 用量<span class="menu-item-detail">此对话</span></button>
+              <div v-if="desktopWorkspace && selectedId" class="chat-panel-divider" role="separator"></div>
+              <HookReview v-if="selectedId" :thread-id="selectedId" :desktop-supported="!!capabilities.desktopNavigation" @open="chatMenu = false" @after-close="restoreComposerFocus" />
+              <button v-if="selectedId" type="button" role="menuitem" :disabled="!capabilities.desktopNavigation" @click="openDesktop(); chatMenu = false"><component :is="desktopWorkspace ? TopRight : Connection" aria-hidden="true" />在电脑上打开</button>
+            </div>
+            <nav v-if="desktopWorkspace && (dockedChatPanel || chatMenu) && delegationTargets.length" class="chat-panel-threads" aria-label="子对话" @click="openConversationLink">
+              <h2>子对话</h2>
+              <a v-for="agent in delegationTargets" :key="agent.id" :href="conversationLink(agent.id)" :title="agent.path || agent.name">
+                <ChatLineRound aria-hidden="true" /><span>{{ agent.name }}</span><small>{{ agent.status }}</small>
+              </a>
+            </nav>
           </div>
         </Transition>
       </div>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
-import { ArrowDown, ArrowRight, ChatDotRound, Close, Loading, MoreFilled, Search } from '@element-plus/icons-vue';
+import { ArrowDown, ArrowRight, ChatDotRound, Close, Folder, Loading, MoreFilled, Search } from '@element-plus/icons-vue';
 import type { DesktopThread, Project } from '../../types';
 import { relativeTime, threadActive, type ThreadCatalog } from './useThreadCatalog';
 
@@ -114,12 +114,22 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
           <button v-if="row.kind === 'heading'" type="button" class="pinned-heading" :aria-expanded="pinnedOpen !== false" @click="emit('update:pinnedOpen', pinnedOpen === false)"><span>置顶</span><ArrowRight :class="{ expanded: pinnedOpen !== false }" aria-hidden="true" /></button>
           <div v-else class="catalog-row">
             <button type="button" :data-row-index="start + index" :class="['thread-button', 'browser-thread', { selected: desktop && selectedId === row.thread.id }]" :aria-current="desktop && selectedId === row.thread.id ? 'true' : undefined" :title="row.thread.title" @contextmenu.prevent="!stale && emit('manage', row.thread)" @keydown="resultKeys" @click="select(row.thread)">
-              <ChatDotRound class="browser-thread-icon" aria-hidden="true" />
+              <ChatDotRound v-if="!desktop" class="browser-thread-icon" aria-hidden="true" />
               <span class="browser-thread-copy">
                 <span class="thread-title">{{ row.thread.title || '未命名聊天' }}</span>
-                <small v-if="showProject || attentionIds?.has(row.id)"><strong v-if="attentionIds?.has(row.id)" class="thread-attention">需要我处理</strong><span v-if="showProject">{{ projectLabels.get(row.thread.projectId || '') || '未分配项目' }}</span></small>
+                <small v-if="showProject || attentionIds?.has(row.id)">
+                  <strong v-if="attentionIds?.has(row.id)" class="thread-attention">需要我处理</strong>
+                  <Folder v-if="desktop && showProject && row.thread.projectId" aria-hidden="true" />
+                  <span v-if="showProject">{{ projectLabels.get(row.thread.projectId || '') || '未分配项目' }}</span>
+                </small>
               </span>
-              <span class="browser-thread-detail"><span v-if="threadActive(row.thread)" class="thread-executing">执行中</span><span v-if="row.thread.isUnread" class="thread-unread" title="有未读回复"><span class="sr-only">有未读回复</span></span><time v-if="row.thread.updatedAt">{{ relativeTime(row.thread.updatedAt) }}</time></span>
+              <span class="browser-thread-detail">
+                <span class="browser-thread-flags">
+                  <span v-if="threadActive(row.thread)" class="thread-executing">执行中</span>
+                  <span v-if="row.thread.isUnread" class="thread-unread" title="有未读回复"><span class="sr-only">有未读回复</span></span>
+                </span>
+                <time v-if="row.thread.updatedAt">{{ relativeTime(row.thread.updatedAt) }}</time>
+              </span>
             </button>
             <button v-if="desktop" type="button" class="icon-button catalog-manage" :aria-label="'管理聊天：' + row.thread.title" @click="emit('manage', row.thread)"><MoreFilled /></button>
           </div>
@@ -146,6 +156,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
 .catalog-row > .browser-thread { flex: 1; min-width: 0; }
 .browser-list nav { display: flex; flex-direction: column; }
 .browser-thread-detail { display: flex; flex: none; flex-direction: column; align-items: flex-end; gap: 3px; }
+.browser-thread-flags { display: contents; }
 .browser-thread-icon { width: 18px; height: 18px; flex: none; }
 .browser-thread-detail time { color: var(--muted); font-size: 10px; font-weight: 400; }
 .browser-thread-detail .thread-executing { width: auto; font-size: 11px; }
@@ -167,6 +178,25 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
 .thread-attention + span { margin-inline-start: 6px; }
 .thread-browser.desktop-catalog { --catalog-inset: 8px; }
 .desktop-catalog .browser-list { margin-top: 0; }
+.desktop-catalog .catalog-status-bar { min-height: 32px; padding-inline: 18px; }
+.desktop-catalog .browser-list .browser-thread:has(.browser-thread-copy small) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: 15px 20px;
+  align-content: center;
+  gap: 2px 6px;
+}
+.desktop-catalog .browser-thread:has(small) :is(.browser-thread-copy, .browser-thread-detail) { display: contents; }
+.desktop-catalog .browser-thread-copy small { grid-area: 1 / 1; display: flex; align-items: center; gap: 5px; line-height: 15px; }
+.desktop-catalog .browser-thread-copy small svg { flex: none; width: 12px; height: 12px; }
+.desktop-catalog .browser-thread-copy small > span { overflow: hidden; text-overflow: ellipsis; }
+.desktop-catalog .browser-thread-copy .thread-attention { flex: none; }
+.desktop-catalog .thread-attention + span { margin: 0; }
+.desktop-catalog .thread-title { grid-area: 2 / 1 / 3 / -1; }
+.desktop-catalog .browser-thread:has(.thread-executing, .thread-unread) .thread-title { grid-column-end: 2; }
+.desktop-catalog .browser-thread-detail time { grid-area: 1 / 2; justify-self: end; font-size: 11px; font-variant-numeric: tabular-nums; }
+.desktop-catalog .browser-thread-flags { grid-area: 2 / 2; display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
+.desktop-catalog .browser-thread-flags:empty { display: none; }
 .thread-browser { --catalog-inset: clamp(16px, 5vw, 24px); display: flex; flex: 1; flex-direction: column; min-height: 0; height: 100%; background: var(--sidebar); }
 .browser-search { display: flex; align-items: center; gap: 8px; min-height: 46px; margin: 6px var(--catalog-inset) 0; padding-left: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--page); color: var(--muted); }
 .browser-search > svg { width: 16px; height: 16px; }

@@ -328,10 +328,9 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .composer-menu-hint { max-width: 240px; margin: 8px 12px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .menu-leave-active { transition: opacity var(--motion-fast) ease, transform var(--motion-exit) var(--motion-ease); pointer-events: none; }
 .menu-enter-from, .menu-leave-to { opacity: 0; transform: translateY(8px) scale(.94); }
-.composer-menu > button { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 12px; border: 0; border-radius: 14px; background: transparent; font-size: 15px; text-align: left; }
-.composer-menu > button:hover { background: var(--hover); }
-.composer-menu > button { transition: background-color var(--motion-fast) ease, transform var(--motion-fast) var(--motion-ease); }
-.composer-menu > button:active:not(:disabled) { background: var(--selected); transform: scale(.98); }
+:is(.composer-menu, .chat-panel-actions) > button { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 12px; border: 0; border-radius: 14px; background: transparent; font-size: 15px; text-align: left; transition: background-color var(--motion-fast) ease, transform var(--motion-fast) var(--motion-ease); }
+:is(.composer-menu, .chat-panel-actions) > button:hover { background: var(--hover); }
+:is(.composer-menu, .chat-panel-actions) > button:active:not(:disabled) { background: var(--selected); transform: scale(.98); }
 .composer-menu small { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
 .chat-menu { top: calc(100% - 4px); bottom: auto; left: auto; right: calc(12px + var(--content-safe-right)); max-height: calc(var(--app-height, 100dvh) - var(--chat-top, 80px) - 20px); transform-origin: top right; }
 .native-sheet-dialog { top: var(--viewport-top, 0px); bottom: max(0px, calc(100dvh - var(--viewport-top, 0px) - var(--app-height, 100dvh))); max-width: 100%; }
@@ -589,7 +588,7 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
   .disclosure-icon, .activity-toggle .activity-chevron, .switch-button > span, .icon-button, .send-button, .composer, .composer-input, .menu-enter-active, .menu-leave-active { transition: none; }
   .navigation-content { transform: none !important; }
   .navigation-shade { opacity: 0 !important; }
-  .icon-button:active:not(:disabled), .send-button:active:not(:disabled), .composer-menu > button:active:not(:disabled) { transform: none; }
+  .icon-button:active:not(:disabled), .send-button:active:not(:disabled), :is(.composer-menu, .chat-panel-actions) > button:active:not(:disabled) { transform: none; }
   .thread-button { transition: none; }
   .message-arrival .user-bubble { animation: none; }
   .pending-label-enter-active, .pending-label-leave-active, .working-indicator-enter-active, .working-indicator-leave-active { transition: opacity 100ms linear; }

@@ -1096,7 +1096,7 @@ try {
     const page = await context.newPage();
     page.setDefaultTimeout(12_000);
     page.on('pageerror', error => pageErrors.push({ scenario: scenario.name, width: viewport.width, message: error.message }));
-    const result = { scenario: scenario.name, ids: ['UI-009', 'UI-010', 'SEND-003'], viewport, status: 'passed' };
+    const result = { scenario: scenario.name, ids: ['UI-009', 'UI-010', 'UI-035', 'SEND-003'], viewport, status: 'passed' };
     try {
       await page.goto(origin + '/?workspace=desktop');
       await page.getByRole('heading', { name: '一起完成下一件事' }).waitFor();
@@ -1105,6 +1105,50 @@ try {
       const input = page.getByRole('textbox', { name: '消息内容' });
       await input.waitFor();
       await page.getByText('项目已完成构建。下一步可以从左侧切换到另一条对话，继续检查其任务进度。', { exact: true }).waitFor();
+      const actions = page.getByRole('menu', { name: '对话操作' });
+      const title = await page.locator('.chat-header h1').boundingBox();
+      const projectLabel = await page.locator('.chat-header .cwd-label').boundingBox();
+      assert.ok(projectLabel.x + projectLabel.width < title.x && Math.abs(projectLabel.y - title.y) <= 1, '项目与标题同一行');
+      if (viewport.width >= 1180) {
+        await actions.waitFor();
+        const panel = await page.locator('#chat-options').boundingBox();
+        const form = await page.locator('form.composer').boundingBox();
+        assert.ok(form.x + form.width < panel.x && panel.x + panel.width <= viewport.width, '常驻面板与输入区分栏');
+        assert.equal(await page.getByRole('button', { name: '关闭菜单' }).count(), 0);
+        await page.getByRole('button', { name: '收起对话面板' }).click();
+        await actions.waitFor({ state: 'hidden' });
+        await page.getByRole('button', { name: '展开对话面板' }).click();
+        await actions.waitFor();
+      }
+      if (viewport.width === 1440) {
+        await input.fill('缩放窗口后仍保留这份草稿');
+        await actions.getByRole('menuitem', { name: '对话设置' }).focus();
+        await page.setViewportSize({ width: 1179, height: viewport.height });
+        await actions.waitFor({ state: 'hidden' });
+        const trigger = page.getByRole('button', { name: '对话更多操作' });
+        assert.equal(await trigger.evaluate(el => document.activeElement === el), true);
+        await trigger.press('Enter');
+        await actions.waitFor();
+        await page.keyboard.press('ArrowDown');
+        assert.equal(await actions.getByRole('menuitem', { name: '管理聊天' }).evaluate(el => document.activeElement === el), true);
+        await page.keyboard.press('Escape');
+        await actions.waitFor({ state: 'hidden' });
+        await page.setViewportSize(viewport);
+        await actions.waitFor();
+        assert.equal(await input.innerText(), '缩放窗口后仍保留这份草稿');
+        await page.setViewportSize({ width: 1180, height: viewport.height });
+        await page.getByRole('button', { name: '收起对话面板' }).click();
+        const multiline = '检查'.repeat(49);
+        await input.fill(multiline);
+        await page.getByRole('button', { name: '展开对话面板' }).click();
+        await page.waitForFunction(() => {
+          const editor = document.querySelector('.composer-input');
+          return editor.clientHeight + 1 >= Math.min(editor.scrollHeight, parseFloat(getComputedStyle(editor).maxHeight));
+        });
+        assert.equal(await input.innerText(), multiline, '分栏变窄后显示换行的草稿');
+        await page.setViewportSize(viewport);
+        await input.fill('');
+      }
       const unopenedRows = page.locator('.navigation-pane .thread-button').filter({ hasText: referencedChat.title });
       assert.equal(await unopenedRows.count(), 1, '同一聊天只展示一次');
       assert.equal(await unopenedRows.locator('.thread-executing').count(), 0);
@@ -1326,7 +1370,8 @@ try {
       assert.equal(await files.locator('.diff-removed').getAttribute('data-line'), '1');
       assert.equal(await files.locator('.diff-output code').textContent(), '@@ -1 +1 @@\n-old\n+new');
       await files.getByRole('button', { name: '复制文件改动', exact: true }).click();
-      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), '@@ -1 +1 @@\n-old\n+new');
+      const copiedDiff = await page.evaluate(() => navigator.clipboard.readText());
+      assert.deepEqual(copiedDiff.split(/\r?\n/), ['@@ -1 +1 @@', '-old', '+new']);
       await page.screenshot({ path: path.join(output, 'mobile-diff-' + viewport.width + '.png') });
       await files.locator('.file-summary-entry > summary').first().click();
       const turn = { id: 'mobile-running', status: 'inProgress', items: [

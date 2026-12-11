@@ -694,7 +694,7 @@ try {
       assert.equal(await text.innerText(), prompt, '省略不截断真实数据');
       assert.equal(await page.locator('.queue-toggle').count(), 0, '桌面队列直接显示');
       assert.equal(await page.locator('.chat-pane').evaluate(element => getComputedStyle(element).borderRadius), '12px 0px 0px 12px', '聊天面板在各窗口尺寸保持相同左侧圆角');
-      assert.equal(await page.locator('form.composer').evaluate(element => getComputedStyle(element).borderRadius), '24px', '输入聚焦不改变圆角');
+      assert.equal(await page.locator('form.composer').evaluate(element => getComputedStyle(element).borderRadius), '16px', '桌面输入框使用紧凑圆角');
       const more = page.getByRole('button', { name: '第 2 条消息更多操作', exact: true });
       await more.click();
       const menu = page.getByRole('menu', { name: '待执行消息操作', exact: true });
@@ -899,19 +899,25 @@ try {
       state.interactions = [{ id: 'form', kind: 'form', title: 'Codex 需要你确认', server: 'fixture-service', message: '确认集成来源', replySupported: true, fields: [] }]; publish();
       await page.getByText('来源：fixture-service', { exact: true }).waitFor();
       await page.getByRole('button', { name: '收起待处理请求', exact: true }).click();
-      await page.getByRole('button', { name: '对话更多操作', exact: true }).click();
+      const menuTrigger = page.locator('.chat-header button[aria-controls="chat-options"]');
+      if (await menuTrigger.getAttribute('aria-expanded') === 'true') {
+        await menuTrigger.focus();
+        await page.keyboard.press('Tab');
+      } else {
+        await menuTrigger.press('Enter');
+      }
       await page.keyboard.press('End');
       assert.equal(await page.locator('.chat-menu button:not(:disabled)').last().evaluate(element => element === document.activeElement), true);
       await page.keyboard.press('Escape');
-      assert.equal(await page.getByRole('button', { name: '对话更多操作', exact: true }).evaluate(element => element === document.activeElement), true);
-      await page.getByRole('button', { name: '对话更多操作', exact: true }).click();
+      assert.equal(await menuTrigger.evaluate(element => element === document.activeElement), true);
+      await menuTrigger.press('Enter');
       await page.getByRole('menuitem', { name: '管理聊天', exact: true }).click();
       await page.getByRole('button', { name: '关闭聊天管理', exact: true }).click();
       await page.locator('dialog[open]').waitFor({ state: 'hidden' });
-      assert.equal(await page.getByRole('button', { name: '对话更多操作', exact: true }).evaluate(element => element === document.activeElement), true);
+      assert.equal(await menuTrigger.evaluate(element => element === document.activeElement), true);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       await page.screenshot({ path: path.join(output, `detail-state-${desktop ? 'desktop' : 'mobile'}-${viewport.width}.png`), animations: 'disabled' });
-      await page.getByRole('button', { name: '对话更多操作', exact: true }).click();
+      if (await menuTrigger.getAttribute('aria-expanded') === 'false') await menuTrigger.press('Enter');
       await page.getByRole('menuitem', { name: '管理聊天', exact: true }).click();
       await page.getByRole('button', { name: '标为未读并返回列表', exact: true }).click();
       await page.waitForFunction(() => !new URL(location.href).searchParams.get('thread'));
