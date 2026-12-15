@@ -1260,7 +1260,11 @@ try {
       publishActive();
       const failure = page.locator('.turn-failure');
       await failure.waitFor();
-      assert.equal(await failure.innerText(), activeTurn.error.message);
+      assert.equal(await failure.innerText(), '请求受限（429）');
+      activeTurn.error = { message: '第 429 行命令失败' };
+      publishActive();
+      await failure.getByText(activeTurn.error.message, { exact: true }).waitFor();
+      assert.equal(await failure.innerText(), activeTurn.error.message, '普通错误中的行号不能被当作限流');
       assert.equal(await failure.locator('svg').count(), 1);
       assert.equal(await failure.evaluate(element => getComputedStyle(element).borderTopWidth), '1px');
       const failedTitle = activeProcess.locator('.tool-title.failed');

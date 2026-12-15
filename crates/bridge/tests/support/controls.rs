@@ -1185,9 +1185,22 @@ async fn shared_continue_uses_the_failed_turn_without_reentering_the_queue_lock(
         .bind_official(native)
         .unwrap();
     let turn_id = format!("turn-{id}");
+    // 界面收到失败轮次后才能继续。分别计时，避免把首次订阅的等待误判为队列锁重入。
+    let mut updates = desktop.subscribe(id);
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        updates.wait_for(|view| {
+            view.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot["turns"][0]["id"] == turn_id && snapshot["turns"][0]["status"] == "failed"
+            })
+        }),
+    )
+    .await
+    .expect("首次订阅未收到失败轮次")
+    .unwrap();
     tokio::time::timeout(Duration::from_secs(3), desktop.resume_turn(id, &turn_id))
         .await
-        .unwrap()
+        .expect("继续失败轮次不能重入队列锁")
         .unwrap();
     assert_eq!(peer.count("send_message_to_thread").await, 0);
     assert_eq!(mock.count("turn/start").await, 1);
