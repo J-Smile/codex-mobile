@@ -470,7 +470,7 @@ try {
     }, { stage, message });
     await page.clock.runFor(2500);
     await page.waitForFunction(message => document.querySelector('#update-status').textContent === message, message);
-    assert.equal(await page.locator('#notice').innerText(), message);
+    assert.equal(await page.getByText(message, { exact: true }).count(), 1);
     assert.equal(await check.isDisabled(), true);
     assert.equal(await page.locator('#apply-update').isVisible(), false);
   }
@@ -487,6 +487,7 @@ try {
   await page.locator('#apply-update').waitFor({ state: 'visible' });
   assert.equal(await check.isEnabled(), true);
   assert.equal(await page.locator('#apply-update').innerText(), '安装 v0.3.29 并重启');
+  assert.equal(await page.getByText('更新已下载并通过校验。', { exact: true }).count(), 1);
   results.push({ id: 'UPDATE-004', scenario: 'only-ready-exposes-install', status: 'passed' });
 
   await check.click();
@@ -497,6 +498,9 @@ try {
   });
   await page.clock.runFor(2500);
   await page.waitForFunction(() => document.querySelector('#update-status').textContent === '合成安装包校验失败');
+  assert.equal(await page.getByText('合成安装包校验失败', { exact: true }).count(), 1);
+  assert.equal(await check.innerText(), '重试更新');
+  await page.screenshot({ path: path.join(output, 'desktop-update-retry.png') });
   assert.equal(await check.isEnabled(), true);
   assert.equal(await page.locator('#apply-update').isVisible(), false);
   await check.click();
@@ -508,6 +512,7 @@ try {
   await page.waitForFunction(() => document.querySelector('#check-update').disabled === false);
   assert.equal(await page.evaluate(() => window.updateFixture.calls.filter(value => value === 'check_update').length), 3);
   assert.equal(await page.locator('#update-status').innerText(), '当前已是最新正式版本。');
+  assert.equal(await check.innerText(), '检查更新');
   results.push({ id: 'UPDATE-003', scenario: 'failure-releases-check-and-can-retry', status: 'passed' });
   await page.evaluate(() => { window.updateFixture.status.updateSettings.mode = 'paused'; window.updateFixture.status.update.message = ''; });
   await page.clock.runFor(2500);

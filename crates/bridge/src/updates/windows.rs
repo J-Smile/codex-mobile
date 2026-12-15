@@ -1,8 +1,9 @@
 use super::{read_candidate, read_json_optional, release_name, Candidate, WINDOWS_EXECUTABLE};
 use crate::{paths::normalized, BridgeError, Result};
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 fn version_root(data: &Path, version: &str) -> PathBuf {
@@ -95,11 +96,71 @@ pub(super) fn activate(candidate: &Candidate) -> Result<()> {
     Ok(())
 }
 
+// 旧窗口退出后，Windows 可能仍短暂占用映像。只重试文件操作，不重复启动程序。
+pub(super) fn retry_file_operation<T>(
+    mut operation: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    for delay in [100, 200, 400, 800, 1000, 1500] {
+        match operation() {
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    operation()
+}
+
 fn replace_executable(source: &Path, destination: &Path) -> Result<()> {
     let staged = destination.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let result = fs::copy(source, &staged).and_then(|_| fs::rename(&staged, destination));
+    let result = retry_file_operation(|| fs::copy(source, &staged))
+        .map_err(|error| BridgeError::unavailable(format!("复制桌面程序失败：{error}")))
+        .and_then(|_| {
+            retry_file_operation(|| fs::rename(&staged, destination))
+                .map_err(|error| BridgeError::unavailable(format!("替换桌面程序失败：{error}")))
+        });
     if result.is_err() {
         let _ = fs::remove_file(staged);
     }
-    result.map_err(Into::into)
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn replacement_waits_for_a_temporary_windows_file_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = directory.path().join("installed.exe");
+        let new = directory.path().join("candidate.exe");
+        fs::write(&old, b"old").unwrap();
+        fs::write(&new, b"new").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&old)
+            .unwrap();
+        assert!(fs::rename(&new, &old).is_err());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(lock);
+        });
+        replace_executable(&new, &old).unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"new");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn replacement_preserves_original_and_cleans_up_on_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = directory.path().join("installed.exe");
+        fs::write(&old, b"old").unwrap();
+        let error = replace_executable(&directory.path().join("missing"), &old).unwrap_err();
+        assert!(error.message.contains("复制桌面程序失败"));
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
 }

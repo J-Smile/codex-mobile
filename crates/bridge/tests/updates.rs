@@ -1,7 +1,7 @@
 mod support;
 use codex_mobile_bridge::{
     paths::write_private,
-    updates::{self, Candidate, Handoff, LaunchOptions, Updates},
+    updates::{self, Candidate, Handoff, LaunchOptions, UpdateTrigger, Updates},
 };
 use serde_json::json;
 use std::path::Path;
@@ -178,7 +178,7 @@ async fn launcher_follows_installation_and_falls_back_when_current_is_missing() 
     );
     let source = Updates::new(data, false).unwrap();
     assert!(source
-        .prepare("0.3.0", |_| async {})
+        .prepare("0.3.0", UpdateTrigger::Manual, |_| async {})
         .await
         .unwrap_err()
         .message

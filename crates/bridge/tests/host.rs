@@ -1,5 +1,5 @@
 mod support;
-use codex_mobile_bridge::{config::ServiceConfig, host::Host};
+use codex_mobile_bridge::{config::ServiceConfig, host::Host, updates::UpdateTrigger};
 use serde_json::json;
 use std::{
     sync::{atomic::Ordering, Arc},
@@ -64,13 +64,19 @@ async fn update_preparation_stays_exclusive_at_every_stage_and_failures_release_
     for stage in ["checking", "downloading", "verifying", "extracting"] {
         let state = json!({"phase":"checking","stage":stage,"message":"fixture progress","downloadedBytes":128,"totalBytes":null});
         *host.update_state.write().await = state.clone();
-        assert!(!host.prepare_update().await.unwrap());
+        for trigger in [UpdateTrigger::Manual, UpdateTrigger::Automatic] {
+            assert!(!host.prepare_update(trigger).await.unwrap());
+        }
         assert_eq!(*host.update_state.read().await, state);
     }
+    let ready = json!({"phase":"ready","version":"9.9.9"});
+    *host.update_state.write().await = ready.clone();
+    assert!(!host.prepare_update(UpdateTrigger::Automatic).await.unwrap());
+    assert_eq!(*host.update_state.read().await, ready);
     *host.update_state.write().await = json!({"phase":"idle"});
     for _ in 0..2 {
         assert!(host
-            .prepare_update()
+            .prepare_update(UpdateTrigger::Manual)
             .await
             .unwrap_err()
             .message

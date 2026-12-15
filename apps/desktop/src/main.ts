@@ -176,8 +176,8 @@ function render() {
   const settings = state.updateSettings;
   const mode = settings.mode === 'source' ? '当前为源码运行。发布安装包后可使用自动升级。' : settings.mode === 'paused' ? '自动升级已暂停，可手动检查更新。' : '自动检查正式版本。';
   statusText('update-status', state.update.message || mode);
-  if (state.update.phase === 'checking' && button('check-update').getAttribute('aria-busy') === 'true') feedback(state.update.message);
   element('update-status').classList.toggle('error-text', state.update.phase === 'error');
+  statusText('check-update', state.update.phase === 'error' ? '重试更新' : '检查更新');
   element('release-preview').hidden = !state.release;
   if (state.release) {
     element('release-title').textContent = 'v' + state.release.version + ' 更新内容';
@@ -344,9 +344,18 @@ async function run(id: string, message: string, action: () => Promise<void>) {
   const hadFocus = document.activeElement === trigger;
   busy = true;
   trigger.setAttribute('aria-busy', 'true');
-  trigger.closest('[data-feedback]')?.append(element('notice'));
-  feedback(message);render();
-  try { await action(); } catch (error) { feedback(errorMessage(error), true); }
+  const updating = id === 'check-update' || id === 'apply-update';
+  if (updating && state) {
+    state.update = { phase: id === 'check-update' ? 'checking' : 'applying', message };
+  } else {
+    trigger.closest('[data-feedback]')?.append(element('notice'));
+    feedback(message);
+  }
+  render();
+  try { await action(); } catch (error) {
+    if (updating && state) state.update = { phase: 'error', message: errorMessage(error) };
+    else feedback(errorMessage(error), true);
+  }
   finally {
     busy = false;
     trigger.removeAttribute('aria-busy');
@@ -538,7 +547,7 @@ field('launch-on-login').addEventListener('change', () => {
     feedback('');
   });
 });
-on('check-update','正在检查并准备更新…', async () => { state=await request<Status>('check_update');feedback(state.update.message); });
+on('check-update','正在检查并准备更新…', async () => { state = await request<Status>('check_update'); });
 on('apply-update','正在完成当前请求并切换版本…', async () => { await request('apply_update'); });
 on('release-page','', async () => { await request('open_external',{destination:'releases'}); });
 

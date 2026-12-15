@@ -5,7 +5,7 @@ use crate::{
     paths::Paths,
     relay::RemoteAccess,
     runtime,
-    updates::{Candidate, Updates},
+    updates::{Candidate, UpdateTrigger, Updates},
     BridgeError, Result,
 };
 use serde_json::{json, Value};
@@ -31,17 +31,8 @@ impl Host {
         let config = ServiceConfig::load(&paths.data_home)?;
         let relay = Arc::new(RemoteAccess::open(paths.data_home.clone())?);
         let updates = Updates::new(paths.data_home.clone(), packaged)?;
-        let last_error = if packaged {
-            crate::paths::read_json_optional(
-                &paths.data_home.join("updates/native/last-error.json"),
-            )?
-        } else {
-            None
-        };
-        let update_state = match last_error {
-            Some(error) => {
-                json!({"phase":"error","message":format!("上次更新未完成，当前继续运行 v{}。{}",env!("CARGO_PKG_VERSION"),error["message"].as_str().unwrap_or(""))})
-            }
+        let update_state = match updates.last_failure(env!("CARGO_PKG_VERSION"))? {
+            Some(message) => json!({"phase":"error","message":message}),
             None => json!({"phase":"idle","message":""}),
         };
         Ok(Arc::new(Self {
@@ -347,17 +338,20 @@ impl Host {
     pub fn finish_mobile_update(&self) {
         self.mobile_update.send_replace(false);
     }
-    pub async fn prepare_update(&self) -> Result<bool> {
+    pub async fn prepare_update(&self, trigger: UpdateTrigger) -> Result<bool> {
         {
             let mut state = self.update_state.write().await;
-            if state["phase"] == "checking" || state["phase"] == "applying" {
+            if state["phase"] == "checking"
+                || state["phase"] == "applying"
+                || (trigger == UpdateTrigger::Automatic && state["phase"] == "ready")
+            {
                 return Ok(false);
             }
             *state = json!({"phase":"checking","message":"正在检查版本并准备更新…"});
         }
         match self
             .updates
-            .prepare(env!("CARGO_PKG_VERSION"), |progress| async move {
+            .prepare(env!("CARGO_PKG_VERSION"), trigger, |progress| async move {
                 *self.update_state.write().await = progress;
             })
             .await

@@ -76,6 +76,12 @@ impl PreparationProgress {
             "stageElapsedMs":elapsed.as_millis() as u64,"stageTimingsMs":timings})
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UpdateTrigger {
+    Automatic,
+    Manual,
+}
+
 pub struct Updates {
     directory: PathBuf,
     pub packaged: bool,
@@ -143,6 +149,31 @@ impl Updates {
     pub fn status(&self) -> Value {
         json!({"version":env!("CARGO_PKG_VERSION"),"mode":if !self.packaged{"source"}else if std::env::var("CODEX_MOBILE_AUTO_UPDATE").as_deref()==Ok("0"){"paused"}else{"automatic"}})
     }
+    pub(crate) fn last_failure(&self, current: &str) -> Result<Option<String>> {
+        if !self.packaged {
+            return Ok(None);
+        }
+        let Some(error) =
+            read_json_optional(&self.directory.join("updates/native/last-error.json"))?
+        else {
+            return Ok(None);
+        };
+        // 旧更新器只在 installed.json 里记录失败版本。
+        let version = match error["version"].as_str() {
+            Some(version) => Some(version.to_owned()),
+            None => installed(&self.directory)?.and_then(|state| state.failed_version),
+        };
+        let failed = version
+            .as_deref()
+            .and_then(|v| semver::Version::parse(v).ok());
+        if failed
+            .zip(semver::Version::parse(current).ok())
+            .is_some_and(|(failed, running)| failed <= running)
+        {
+            return Ok(None);
+        }
+        Ok(Some(failure_message(version.as_deref(), Some(&error))))
+    }
     async fn get(&self, url: &str, asset: bool, timeout: Duration) -> Result<reqwest::Response> {
         Ok(self
             .client
@@ -159,17 +190,24 @@ impl Updates {
             .send()
             .await?)
     }
-    pub async fn prepare<F, R>(&self, current: &str, report: F) -> Result<Option<Candidate>>
+    pub async fn prepare<F, R>(
+        &self,
+        current: &str,
+        trigger: UpdateTrigger,
+        report: F,
+    ) -> Result<Option<Candidate>>
     where
         F: FnMut(Value) -> R,
         R: Future<Output = ()>,
     {
-        self.prepare_from(current, MANIFEST_URL, report).await
+        self.prepare_from(current, MANIFEST_URL, trigger, report)
+            .await
     }
     async fn prepare_from<F, R>(
         &self,
         current: &str,
         manifest_url: &str,
+        trigger: UpdateTrigger,
         mut report: F,
     ) -> Result<Option<Candidate>>
     where
@@ -223,11 +261,14 @@ impl Updates {
             if candidate <= current {
                 return Ok(None);
             }
-            if installed(&self.directory)?
-                .is_some_and(|state| state.failed_version.as_deref() == Some(version))
-            {
-                return Err(BridgeError::unavailable(format!(
-                    "版本 {version} 上次启动失败，已保留当前版本；等待后续正式版本。"
+            let failed = installed(&self.directory)?
+                .is_some_and(|state| state.failed_version.as_deref() == Some(version));
+            if failed && trigger == UpdateTrigger::Automatic {
+                let last_error =
+                    read_json_optional(&self.directory.join("updates/native/last-error.json"))?;
+                return Err(BridgeError::unavailable(failure_message(
+                    Some(version),
+                    last_error.as_ref(),
                 )));
             }
             let name = release_name(version);
@@ -251,7 +292,7 @@ impl Updates {
             let versions = self.directory.join("updates/native");
             tokio::fs::create_dir_all(&versions).await?;
             let target = versions.join(&name);
-            if target.exists() {
+            if target.exists() && !failed {
                 progress.start("verifying");
                 report(progress.snapshot()).await;
                 let version = version.to_owned();
@@ -338,7 +379,21 @@ impl Updates {
                     }
                     let candidate = unpacked.join(&name);
                     read_candidate(&candidate, &version)?;
-                    std::fs::rename(candidate, &target)?;
+                    // 手动重试先完整验证新下载的包，切换失败时保留之前的缓存。
+                    if failed && target.exists() {
+                        let old =
+                            target.with_file_name(format!(".previous-{}", uuid::Uuid::new_v4()));
+                        std::fs::rename(&target, &old)?;
+                        if let Err(error) = std::fs::rename(candidate, &target) {
+                            std::fs::rename(old, &target)?;
+                            return Err(error.into());
+                        }
+                        if let Err(error) = std::fs::remove_dir_all(old) {
+                            tracing::warn!("无法清理失败版本的旧缓存：{error}");
+                        }
+                    } else {
+                        std::fs::rename(candidate, &target)?;
+                    }
                     // 只清理由本轮在更新目录内创建的临时路径。
                     std::fs::remove_dir_all(&temporary)?;
                     read_candidate(&target, &version).map(Some)
@@ -359,6 +414,17 @@ impl Updates {
         report(progress.snapshot()).await;
         result
     }
+}
+
+fn failure_message(version: Option<&str>, error: Option<&Value>) -> String {
+    let reason = error
+        .filter(|error| error["version"].is_null() || error["version"].as_str() == version)
+        .and_then(|error| error["message"].as_str())
+        .unwrap_or("上次启动失败");
+    let label = version
+        .map(|value| format!("v{value} "))
+        .unwrap_or_default();
+    format!("{label}更新未完成。{reason}")
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -547,7 +613,12 @@ async fn launch_ready(
         Some(app) => LaunchedApplication::Macos(app),
         None => LaunchedApplication::Process(command.spawn()?),
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    let mut child = LaunchedApplication::Process(
+        windows::retry_file_operation(|| command.spawn())
+            .map_err(|error| BridgeError::unavailable(format!("启动桌面程序失败：{error}")))?,
+    );
+    #[cfg(not(any(windows, target_os = "macos")))]
     let mut child = LaunchedApplication::Process(command.spawn()?);
     // 单实例副本可能先正常退出，由已运行的主实例异步回写就绪回执。
     for _ in 0..300 {
@@ -637,7 +708,9 @@ pub async fn apply_handoff(plan: &Path) -> Result<()> {
             save_installation(&handoff.data_home, &restored)?;
             write_private(
                 &handoff.data_home.join("updates/native/last-error.json"),
-                &serde_json::to_vec(&json!({"message":error.message}))?,
+                &serde_json::to_vec(
+                    &json!({"message":error.message,"version":restored.failed_version}),
+                )?,
             )?;
             launch_ready(&handoff.current, &handoff.data_home, handoff.launch, true)
                 .await
@@ -924,7 +997,7 @@ mod tests {
             let observed = Arc::new(Mutex::new(Vec::new()));
             let received = observed.clone();
             let candidate = updates
-                .prepare_from("0.3.28", &url, move |progress| {
+                .prepare_from("0.3.28", &url, UpdateTrigger::Manual, move |progress| {
                     let received = received.clone();
                     async move {
                         received.lock().unwrap().push(progress);
@@ -1001,7 +1074,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let updates = Updates::new(directory.path().into(), true).unwrap();
             let error = updates
-                .prepare_from("0.3.28", &url, |_| async {})
+                .prepare_from("0.3.28", &url, UpdateTrigger::Manual, |_| async {})
                 .await
                 .unwrap_err();
             assert!(error.message.contains(expected), "{}", error.message);
@@ -1051,7 +1124,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let updates = Updates::new(directory.path().into(), true).unwrap();
             let error = updates
-                .prepare_from("0.5.4", &url, |_| async {})
+                .prepare_from("0.5.4", &url, UpdateTrigger::Manual, |_| async {})
                 .await
                 .unwrap_err();
             assert!(error.message.contains(expected), "{}", error.message);
@@ -1069,7 +1142,7 @@ mod tests {
         let updates = Updates::new(directory.path().into(), true).unwrap();
         for current in ["9.9.9", "10.0.0"] {
             assert!(updates
-                .prepare_from(current, &url, |_| async {})
+                .prepare_from(current, &url, UpdateTrigger::Manual, |_| async {})
                 .await
                 .unwrap()
                 .is_none());
@@ -1080,12 +1153,12 @@ mod tests {
         assert_eq!(preview.notes, "静态更新说明");
         assert!(preview.published_at.is_none());
         let candidate = updates
-            .prepare_from("0.5.4", &url, |_| async {})
+            .prepare_from("0.5.4", &url, UpdateTrigger::Automatic, |_| async {})
             .await
             .unwrap()
             .unwrap();
         let reused = updates
-            .prepare_from("0.5.4", &url, |_| async {})
+            .prepare_from("0.5.4", &url, UpdateTrigger::Manual, |_| async {})
             .await
             .unwrap()
             .unwrap();
@@ -1102,7 +1175,12 @@ mod tests {
         write_private(
             &directory.path().join("updates/native/installed.json"),
             &serde_json::to_vec(&Installation {
-                current: candidate,
+                current: Candidate {
+                    version: "0.5.4".into(),
+                    root: directory.path().join("old"),
+                    executable: directory.path().join("old/app"),
+                    archive_executable: None,
+                },
                 previous: None,
                 failed_version: Some("9.9.9".into()),
             })
@@ -1110,7 +1188,7 @@ mod tests {
         )
         .unwrap();
         assert!(updates
-            .prepare_from("0.5.4", &url, |_| async {})
+            .prepare_from("0.5.4", &url, UpdateTrigger::Automatic, |_| async {})
             .await
             .unwrap_err()
             .message
@@ -1124,6 +1202,57 @@ mod tests {
                 .count(),
             1
         );
+        let reason = "替换桌面程序失败：拒绝访问。";
+        write_private(
+            &directory.path().join("updates/native/last-error.json"),
+            &serde_json::to_vec(&json!({"message":reason})).unwrap(),
+        )
+        .unwrap();
+        assert!(updates
+            .last_failure("0.5.4")
+            .unwrap()
+            .unwrap()
+            .contains(reason));
+        assert!(updates.last_failure("9.9.9").unwrap().is_none());
+        write_private(
+            &directory.path().join("updates/native/last-error.json"),
+            &serde_json::to_vec(&json!({"version":"9.9.9","message":reason})).unwrap(),
+        )
+        .unwrap();
+        assert!(updates.last_failure("10.0.0").unwrap().is_none());
+        std::fs::write(&candidate.executable, b"broken").unwrap();
+        let (invalid, invalid_server, _) =
+            simulated_release(update_archive("9.9.9", false), true, false, |_| {}).await;
+        assert!(updates
+            .prepare_from("0.5.4", &invalid, UpdateTrigger::Manual, |_| async {})
+            .await
+            .unwrap_err()
+            .message
+            .contains("SHA256"));
+        invalid_server.abort();
+        assert_eq!(std::fs::read(&candidate.executable).unwrap(), b"broken");
+        let retried = updates
+            .prepare_from("0.5.4", &url, UpdateTrigger::Manual, |_| async {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried.version, "9.9.9");
+        assert_ne!(std::fs::read(&retried.executable).unwrap(), b"broken");
+        assert!(updates
+            .prepare_from("0.5.4", &url, UpdateTrigger::Automatic, |_| async {})
+            .await
+            .unwrap_err()
+            .message
+            .contains(reason));
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|url| url.ends_with(".zip"))
+                .count(),
+            2
+        );
         server.abort();
 
         let (url, server, requests) =
@@ -1132,7 +1261,7 @@ mod tests {
             })
             .await;
         assert!(updates
-            .prepare_from("0.5.4", &url, |_| async {})
+            .prepare_from("0.5.4", &url, UpdateTrigger::Manual, |_| async {})
             .await
             .unwrap()
             .is_none());
@@ -1163,7 +1292,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let updates = Updates::new(directory.path().into(), true).unwrap();
             let error = updates
-                .prepare_from("0.5.4", &url, |_| async {})
+                .prepare_from("0.5.4", &url, UpdateTrigger::Manual, |_| async {})
                 .await
                 .unwrap_err();
             assert!(error.message.contains(if status == StatusCode::OK {

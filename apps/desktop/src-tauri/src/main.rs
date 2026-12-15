@@ -156,7 +156,10 @@ fn open_external(app: tauri::AppHandle, destination: &str) -> Result<()> {
 #[tauri::command]
 async fn check_update(state: State<'_, AppState>) -> Result<Value> {
     let _operation = state.update_operation.lock().await;
-    state.host.prepare_update().await?;
+    state
+        .host
+        .prepare_update(updates::UpdateTrigger::Manual)
+        .await?;
     state.host.status().await
 }
 
@@ -388,12 +391,17 @@ fn main() {
                     }
                     let state = handle.state::<AppState>();
                     let _operation = state.update_operation.lock().await;
-                    if *requests.borrow() || host.updates.status()["mode"] == "automatic" {
-                        if host.prepare_update().await.unwrap_or(false) {
-                            let _ = apply(&handle, true).await;
-                        }
-                        host.finish_mobile_update();
+                    let trigger = if *requests.borrow() {
+                        updates::UpdateTrigger::Manual
+                    } else if host.updates.status()["mode"] == "automatic" {
+                        updates::UpdateTrigger::Automatic
+                    } else {
+                        continue;
+                    };
+                    if host.prepare_update(trigger).await.unwrap_or(false) {
+                        let _ = apply(&handle, true).await;
                     }
+                    host.finish_mobile_update();
                 }
             });
             Ok(())
