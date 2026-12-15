@@ -649,7 +649,7 @@ try {
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     const page = await context.newPage(); page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
-    const result = { viewport, ids: ['UI-012', 'CONTROL-026'], status: 'passed' };
+    const result = { viewport, ids: ['UI-012', 'UI-042', 'CONTROL-026'], status: 'passed' };
     try {
       await page.goto(origin + '/?workspace=desktop&client=native&thread=' + thread.id);
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
@@ -657,7 +657,26 @@ try {
       const chatRow = page.locator('.navigation-pane .browser-thread').first();
       const contextMenu = page.getByRole('menu', { name: '管理聊天', exact: true });
       const rowBounds = await chatRow.boundingBox();
-      if (viewport.width === 880) assert.ok(rowBounds.height >= 44);
+      if (viewport.width === 880) {
+        assert.ok(rowBounds.height >= 44);
+        const header = page.locator('.navigation-header');
+        for (const button of await header.getByRole('button').all()) {
+          const box = await button.boundingBox();
+          assert.ok(box.width >= 44 && box.height >= 44, '触屏侧栏顶部操作至少 44 像素');
+        }
+        await header.getByRole('button', { name: '已归档', exact: true }).tap();
+        const back = header.getByRole('button', { name: '返回聊天', exact: true });
+        const title = header.getByRole('heading', { name: '已归档聊天', exact: true });
+        const archiveSearch = header.getByRole('button', { name: '搜索归档聊天', exact: true });
+        const backBox = await back.boundingBox();
+        const titleBox = await title.boundingBox();
+        const searchBox = await archiveSearch.boundingBox();
+        assert.ok(backBox.width >= 44 && backBox.height >= 44);
+        assert.ok(backBox.x + backBox.width <= titleBox.x && titleBox.x + titleBox.width <= searchBox.x && titleBox.height < 30, '归档标题单行且不被操作按钮遮挡');
+        await back.tap();
+        await header.getByRole('button', { name: '新聊天', exact: true }).waitFor();
+        assert.equal(await composer.innerText(), '保留的桌面草稿');
+      }
       await chatRow.click({ button: 'right', position: { x: 85, y: 14 } });
       await contextMenu.waitFor();
       assert.equal(await page.getByRole('dialog', { name: '管理聊天' }).count(), 0);

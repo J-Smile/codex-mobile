@@ -47,7 +47,7 @@ import { useAppUpdate } from './useAppUpdate';
 import { navigateDesktopHost } from './desktopHost';
 import { useDesktopUpgrade } from './features/settings/useDesktopUpgrade';
 import { Aim, ArrowDown, ArrowLeft, ArrowRight, Bell, ChatLineRound, Check, Close, Connection, DocumentAdd, EditPen, FolderOpened, FullScreen, Histogram, Loading, Microphone, Monitor, Moon, MoreFilled, Picture, Plus, Refresh, Search, Setting, Sunny, SwitchButton, Top, VideoPause } from '@element-plus/icons-vue';
-import { ArrowUp, ArrowUpRight, ChartNoAxesColumn, ChevronDown, FolderOpen, MessageSquare, Mic, Monitor as DesktopMonitor, PanelLeft, PanelRight, Plus as DesktopPlus, Search as DesktopSearch, Settings, SlidersHorizontal, SquarePen } from '@lucide/vue';
+import { ArrowLeft as DesktopArrowLeft, ArrowUp, ArrowUpRight, ChartNoAxesColumn, ChevronDown, FolderOpen, MessageSquare, Mic, Monitor as DesktopMonitor, PanelLeft, PanelRight, Plus as DesktopPlus, Search as DesktopSearch, Settings, SlidersHorizontal, SquarePen } from '@lucide/vue';
 
 const QrConnect = defineAsyncComponent(() => import('./features/pairing/QrConnect.vue'));
 const TurnView = defineAsyncComponent(() => import('./features/conversation/TurnView.vue'));
@@ -1917,13 +1917,12 @@ onUnmounted(() => {
   </main>
   <div v-else ref="shell" :class="['app-shell', { 'desktop-workspace': desktopWorkspace, 'desktop-sidebar-collapsed': desktopWorkspace && desktopSidebarCollapsed, 'show-chat': view === 'chat', 'usage-visible': usagePresented, 'usage-from-projects': usagePresented && !usageReturnToChat, 'has-conversation': selectedId || newChat }]" @scroll.passive="onNavigationScroll" @scrollend.passive="onNavigationScrollEnd" @pointerdown.passive="onNavigationPointerDown" @touchstart.passive="onBackSwipeStart" @touchend="onBackSwipeEnd" @touchcancel.passive="onNavigationTouchEnd" @keydown.esc="composerMenu = false; chatMenu = false">
     <UsagePanel ref="usagePanel" :visible="usageOpen" :initial-thread-id="usageThreadId" :initial-title="usageThreadTitle" :return-to-chat="usageReturnToChat" @back="closeUsage" @expired="expireConnection" />
-    <aside id="conversation-navigation" class="navigation-pane" :inert="desktopWorkspace ? desktopSidebarCollapsed : view !== 'projects'">
+    <aside id="conversation-navigation" class="navigation-pane" :aria-label="desktopWorkspace ? '聊天列表' : undefined" :inert="desktopWorkspace ? desktopSidebarCollapsed : view !== 'projects'">
       <div class="navigation-content">
       <header class="navigation-header">
         <div class="navigation-toolbar">
-          <h1><img v-if="desktopWorkspace" class="desktop-brand-mark" src="/icon.svg" alt="" />{{ archivedCatalog ? '已归档聊天' : desktopWorkspace ? 'Codex Mobile' : '聊天' }}</h1>
-          <button v-if="desktopWorkspace && view === 'chat'" ref="desktopSidebarCollapse" type="button" class="icon-button desktop-sidebar-toggle" aria-label="收起对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
-          <button v-if="archivedCatalog" type="button" class="icon-button" aria-label="返回聊天" @click="closeCatalog"><ArrowLeft /></button>
+          <h1 v-if="!desktopWorkspace || archivedCatalog">{{ archivedCatalog ? '已归档聊天' : '聊天' }}</h1>
+          <button v-if="archivedCatalog" type="button" class="icon-button" aria-label="返回聊天" :title="desktopWorkspace ? '返回聊天' : undefined" @click="closeCatalog"><component :is="desktopWorkspace ? DesktopArrowLeft : ArrowLeft" aria-hidden="true" /></button>
           <button v-else :disabled="!capabilities.create" title="新建聊天" type="button" class="navigation-create" @click="startNewChat()"><SquarePen v-if="desktopWorkspace" aria-hidden="true" /><Plus v-else aria-hidden="true" /><span>新聊天</span></button>
         </div>
         <button v-if="desktopName && !desktopWorkspace" type="button" class="desktop-switch" :title="desktopName" :aria-expanded="!!devicePickerOpen" @click="emit('chooseDesktop')" aria-haspopup="dialog" aria-label="切换电脑">
@@ -1932,6 +1931,7 @@ onUnmounted(() => {
           <ArrowDown class="desktop-switch-chevron" aria-hidden="true" />
         </button>
         <button ref="searchToggle" type="button" class="navigation-search-launch" :aria-label="archivedCatalog ? '搜索归档聊天' : '搜索聊天'" :title="(archivedCatalog ? '搜索归档聊天' : '搜索聊天') + (desktopWorkspace ? ' (' + searchShortcutLabel + ')' : '')" :aria-expanded="searchOpen" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog" @click="toggleSearch"><component :is="desktopWorkspace ? DesktopSearch : Search" aria-hidden="true" /><span v-if="!desktopWorkspace">{{ archivedCatalog ? '搜索归档聊天' : '搜索聊天' }}</span></button>
+        <button v-if="desktopWorkspace && view === 'chat'" ref="desktopSidebarCollapse" type="button" class="icon-button desktop-sidebar-toggle" aria-label="收起对话列表" title="收起对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
         <div class="navigation-range"><button type="button" class="project-filter" aria-haspopup="dialog" :aria-expanded="filterOpen" @click="projectQuery = ''; filterOpen = true"><span>{{ filterProject?.label || (filterProjectId === '__unassigned__' ? '未分配项目' : filterProjectId ? '项目已不可用' : '全部项目') }}</span><component :is="desktopWorkspace ? ChevronDown : ArrowDown" aria-hidden="true" /></button><button v-if="!archivedCatalog" type="button" class="text-button" @click="openArchive">已归档</button></div>
       </header>
       <section v-if="recoveredCreations.length" class="navigation-notice" aria-label="已创建的聊天">
@@ -1968,7 +1968,7 @@ onUnmounted(() => {
       <Transition name="menu-shade"><button v-if="composerMenu || chatMenu" type="button" class="composer-menu-backdrop" aria-label="关闭菜单" @click="composerMenu = false; chatMenu = false"></button></Transition>
       <div ref="chatTopbar" class="chat-topbar">
         <header class="chat-header">
-          <button v-if="desktopWorkspace && desktopSidebarCollapsed" ref="desktopSidebarExpand" type="button" class="icon-button desktop-sidebar-toggle" aria-label="展开对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
+          <button v-if="desktopWorkspace && desktopSidebarCollapsed" ref="desktopSidebarExpand" type="button" class="icon-button desktop-sidebar-toggle" aria-label="展开对话列表" title="展开对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
           <button v-if="!desktopWorkspace || conversationHistory.canGoBack.value" type="button" class="icon-button back-project" :aria-label="conversationHistory.canGoBack.value ? '返回上级对话：' + conversationHistory.parentTitle.value : '返回项目与聊天'" @click="backToPrevious"><ArrowLeft aria-hidden="true" /></button>
           <div class="header-title">
             <div class="header-name">

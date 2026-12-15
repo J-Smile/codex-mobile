@@ -98,6 +98,7 @@ try {
       result.firstScreen = { subscriptions: state.windows.length, cumulativeRows: state.windows.reduce((sum, entry) => sum + entry.rows, 0), renderedRows: await page.locator('.navigation-pane .browser-thread').count() };
       assert.equal(result.firstScreen.subscriptions, 1, '空项目不引发额外订阅');
       assert.equal(result.firstScreen.cumulativeRows, 50);
+      if (!desktop) assert.ok(await page.locator('.navigation-header').getByRole('heading', { name: '聊天', exact: true }).isVisible());
       const visibleCount = await page.locator('.navigation-pane .browser-list').evaluate(el => Math.ceil(el.clientHeight / el.querySelector('.catalog-row').getBoundingClientRect().height));
       assert.ok(result.firstScreen.renderedRows <= visibleCount + 5, '只渲染可见行和预留的五行');
       const waitingRow = page.locator('.navigation-pane .browser-thread').filter({ has: page.getByText('隔离聊天 3', { exact: true }) });
