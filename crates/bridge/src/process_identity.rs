@@ -16,6 +16,13 @@ impl ProcessIdentity {
             .ok_or_else(|| BridgeError::unavailable("无法确认当前进程身份。"))
     }
     pub fn alive(&self) -> bool {
+        #[cfg(all(test, target_os = "macos"))]
+        if self.pid == std::process::id() {
+            // 隔离测试用同一进程模拟桌面、服务和监控，避免每次校验都重复启动 ps。
+            static CURRENT: std::sync::LazyLock<Option<ProcessIdentity>> =
+                std::sync::LazyLock::new(|| ProcessIdentity::read(std::process::id()));
+            return CURRENT.as_ref() == Some(self);
+        }
         Self::read(self.pid).as_ref() == Some(self)
     }
     pub fn read(pid: u32) -> Option<Self> {

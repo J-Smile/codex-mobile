@@ -458,6 +458,14 @@ async function verifyMessageHandoff(page) {
   assert.deepEqual(writes.map(call => call.input.requestId), [first.id, second.id, third.id]);
 }
 
+async function uploadDraftImage(page) {
+  await page.getByLabel('选择发送的图片').setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: syntheticImage });
+  // 上传完成会替换缩略图的 ID，等临时节点退场后再检查唯一的正式图片。
+  await page.waitForFunction(() => document.querySelectorAll('.composer-attachments img').length === 1
+    && !document.querySelector('.composer-attachments :is(.image-state, .image-failed, .attachment-leave-active)'));
+  await page.locator('.composer-attachments img').waitFor();
+}
+
 async function verifySubmission(page) {
   await page.goto(origin + '/?thread=' + source.id);
   const input = page.getByRole('textbox', { name: '消息内容' });
@@ -489,9 +497,7 @@ async function verifySubmission(page) {
   }
   if (scenario.image) {
     await input.fill('');
-    await page.getByLabel('选择发送的图片').setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: syntheticImage });
-    await page.locator('.composer-attachments img').waitFor();
-    await page.waitForFunction(() => !document.querySelector('.composer-attachments .image-state'));
+    await uploadDraftImage(page);
   } else await input.fill('固定回归测试文字');
   if (scenario.restoredImage) {
     const expired = page.getByText('已失效', { exact: true });
@@ -872,9 +878,7 @@ async function verifyContextReferences(page) {
     assert.equal(await input.innerHTML(), editorBefore.html, '引用操作不修改正文的可见DOM');
   }
   await verifyDraft();
-  await page.getByLabel('选择发送的图片').setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: syntheticImage });
-  await page.locator('.composer-attachments img').waitFor();
-  await page.waitForFunction(() => !document.querySelector('.composer-attachments .image-state'));
+  await uploadDraftImage(page);
   const model = page.getByRole('button', { name: '模型与思考强度', exact: true });
   await model.click();
   await page.locator('#chat-model').selectOption('gpt-6.1-sol');
@@ -968,9 +972,7 @@ async function verifyWebUpgrade(page) {
   await page.locator('#chat-effort').selectOption('high');
   await page.getByRole('button', { name: '用于下次发送', exact: true }).click();
   await page.locator('dialog[open]').waitFor({ state: 'hidden' });
-  await page.getByLabel('选择发送的图片').setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: syntheticImage });
-  await page.locator('.composer-attachments img').waitFor();
-  await page.waitForFunction(() => !document.querySelector('.composer-attachments .image-state'));
+  await uploadDraftImage(page);
   await input.fill('网页升级必须保留的新草稿');
   const pendingBefore = await page.evaluate(() => localStorage.getItem('codex-mobile-pending-v2'));
   const draftsBefore = await page.evaluate(() => ({
