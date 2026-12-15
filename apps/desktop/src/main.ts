@@ -1,7 +1,7 @@
 import QRCode from 'qrcode';
 import { createApp, h, nextTick, ref, render as renderIcon } from 'vue';
 import { ToolbarButton, ToolbarRoot } from 'reka-ui';
-import { ChartNoAxesColumn, Check, ChevronLeft, Cloud, Globe, Monitor, Network, RefreshCw, SlidersHorizontal, Smartphone, SunMoon } from '@lucide/vue';
+import { Bot, ChartNoAxesColumn, Check, ChevronLeft, Cloud, Globe, Monitor, Network, RefreshCw, SlidersHorizontal, Smartphone, SunMoon } from '@lucide/vue';
 import UsagePanel from '../../mobile/src/features/usage/UsagePanel.vue';
 import ChannelSettings from './ChannelSettings.vue';
 import CodexDefaults from '../../mobile/src/features/settings/CodexDefaults.vue';
@@ -432,7 +432,7 @@ const sections = [
   { key: 'usage', name: '本机用量', icon: ChartNoAxesColumn, id: 'open-usage', panel: 'usage-page' },
   { key: 'remote', name: '远程访问', icon: Globe, id: 'open-settings' },
   { key: 'channels', name: '渠道', icon: Network },
-  { key: 'defaults', name: 'Codex 配置', icon: SlidersHorizontal },
+  { key: 'defaults', name: 'Codex 配置', icon: Bot },
   { key: 'general', name: '通用', icon: SlidersHorizontal },
   { key: 'appearance', name: '外观', icon: SunMoon },
   { key: 'updates', name: '软件更新', icon: RefreshCw },

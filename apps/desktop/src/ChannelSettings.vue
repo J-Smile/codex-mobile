@@ -18,6 +18,7 @@ const typedName = ref(false);
 const busy = ref(false);
 const error = ref('');
 const confirmAction = ref('');
+const menu = ref('');
 const linked = ref<Channel>();
 const threads = ref<Linked[]>([]);
 const nameField = ref<HTMLInputElement>();
@@ -98,7 +99,10 @@ function refresh() {
 }
 function escape(event: KeyboardEvent) {
   if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-  if (editing.value || confirmAction.value || linked.value) {
+  if (menu.value) {
+    event.preventDefault();
+    menu.value = '';
+  } else if (editing.value || confirmAction.value || linked.value) {
     event.preventDefault();
     cancel();
   }
@@ -185,7 +189,7 @@ onBeforeUnmount(() => {
           </button>
           <button v-if="item.bound" class="channel-status inline-link" :disabled="!!confirmAction" @click="showThreads(item)">{{ item.bound }} 个对话</button>
           <span v-else class="channel-status">0 个对话</span>
-          <DropdownMenuRoot>
+          <DropdownMenuRoot :open="menu === item.id" @update:open="menu = $event ? item.id : ''">
             <DropdownMenuTrigger class="quiet-button" :aria-label="item.name + '的更多操作'" :disabled="busy || offline || !!confirmAction"><Ellipsis /></DropdownMenuTrigger>
             <DropdownMenuContent class="channel-menu" align="end" :side-offset="4" :collision-padding="10">
               <DropdownMenuItem v-if="item.id !== catalog.defaultId" @select="change('default', item.id)">设为默认</DropdownMenuItem>
@@ -241,9 +245,9 @@ onBeforeUnmount(() => {
 .channel-label { display: block; min-width: 0; overflow-wrap: anywhere; }
 .linked-thread { width: 100%; grid-template-columns: minmax(0, 1fr) auto; padding: 13px 4px; border-top: 1px solid var(--border); }
 .channel-back { display: flex; align-items: center; gap: 10px; margin: 0 0 12px -10px; overflow-wrap: anywhere; }
-.channel-menu { z-index: 50; padding: 4px; min-width: 138px; border-radius: 10px; background: var(--page); box-shadow: 0 5px 22px rgb(0 0 0 / .18), 0 0 0 1px var(--border); }
-.channel-menu [role="menuitem"] { padding: 9px 12px; outline: none; border-radius: 6px; font-size: 14px; cursor: pointer; }
-.channel-menu [data-highlighted], .linked-thread:hover { background: var(--hover); }
+.channel-list :deep(.channel-menu) { z-index: 50; padding: 4px; min-width: 138px; border-radius: 10px; background: var(--page); box-shadow: 0 5px 22px rgb(0 0 0 / .18), 0 0 0 1px var(--border); }
+.channel-list :deep(.channel-menu [role="menuitem"]) { padding: 9px 12px; outline: none; border-radius: 6px; font-size: 14px; cursor: pointer; }
+.channel-list :deep(.channel-menu [data-highlighted]), .linked-thread:hover { background: var(--hover); }
 .default-mark { display: inline-block; margin-left: 8px; padding: 1px 6px; font-size: 12px; border-radius: 5px; color: var(--sd-link, var(--indigo-11)); background: var(--indigo-3); }
 .channel-list .inline-link { color: var(--link); font-size: 13px; min-height: 34px; }
 .inline-link:hover:not(:disabled), button.channel-label:hover:not(:disabled) strong { text-decoration: underline; }
@@ -264,7 +268,7 @@ onBeforeUnmount(() => {
   .channel-group .channel-row { margin-inline: 14px; }
   .channel-list .startup-row { flex-wrap: wrap; }
   .channel-heading .add-channel { min-height: 44px; }
-  .channel-menu [role="menuitem"] { padding-block: 12px; }
+  .channel-list :deep(.channel-menu [role="menuitem"]) { padding-block: 12px; }
   .channel-row { grid-template-columns: minmax(0, 1fr) auto; }
   .channel-row .channel-icon { display: none; }
   .channel-row .channel-status { grid-row: 2; grid-column: 1; justify-self: start; min-height: 28px; }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { ArrowLeft, ChartNoAxesColumn, Monitor, Network, RefreshCw, SlidersHorizontal } from '@lucide/vue';
+import { ArrowLeft, Bot, ChartNoAxesColumn, Monitor, Network, RefreshCw } from '@lucide/vue';
 import { ToolbarButton, ToolbarRoot } from 'reka-ui';
 import ChannelSettings from '../../../../desktop/src/ChannelSettings.vue';
 import CodexDefaults from './CodexDefaults.vue';
@@ -19,7 +19,7 @@ const loading = ref(false);
 const tabs = [
   { key: 'status', name: '连接状态', icon: Monitor },
   { key: 'channels', name: '渠道', icon: Network },
-  { key: 'defaults', name: 'Codex 配置', icon: SlidersHorizontal },
+  { key: 'defaults', name: 'Codex 配置', icon: Bot },
 ] as const;
 async function manage<T>(section: string, change?: Record<string, unknown>): Promise<T> {
   if (!target || target !== relayDesktop() || !props.online) throw new Error('目标电脑未连接。');
@@ -105,7 +105,9 @@ aside button[aria-current] { background: var(--page); box-shadow: inset 0 0 0 1p
 aside :deep(svg) { width: 16px; height: 16px; color: var(--muted); }
 .target { display: block; margin: 21px 12px 8px; font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 main { background: var(--page); margin: 9px 9px 9px 0; padding: clamp(40px, 7vh, 78px) clamp(40px, 6vw, 84px); overflow: auto; border: 1px solid var(--border); border-radius: 14px; }
-.content { max-width: 744px; margin-inline: auto; }
+.content { max-width: 744px; margin-inline: auto; container-type: inline-size; }
+.content :deep(:is(.primary-button, .secondary-button)) { display: inline-flex; width: auto; min-height: 36px; margin-top: 0; padding: 8px 16px; border-radius: 8px; font-size: 14px; white-space: nowrap; }
+.content :deep(.hint) { display: block; }
 .content :deep(.settings-heading) { margin-bottom: 28px; }
 .content :deep(.settings-heading h2) { font-size: 25px; line-height: 1.35; font-weight: 600; margin: 0; }
 .content :deep(.settings-heading p), .content :deep(.hint) { font-size: 13px; line-height: 1.6; margin: 6px 0; color: var(--muted); }

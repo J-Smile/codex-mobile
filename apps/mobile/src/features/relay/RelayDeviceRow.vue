@@ -18,9 +18,9 @@ function dragStart(event: PointerEvent) {
 function dragEnd(event: PointerEvent) {
   const row = event.currentTarget as HTMLButtonElement;
   if (!row.hasPointerCapture(event.pointerId)) return;
-  const bounds = row.getBoundingClientRect();
+  const bounds = (row.closest('.relay-device-list') || row).getBoundingClientRect();
   if (event.clientX < bounds.left - 16 || event.clientX > bounds.right + 16
-    || event.clientY < -4 || event.clientY > innerHeight + 4) {
+    || event.clientY < bounds.top - 16 || event.clientY > bounds.bottom + 16) {
     dragging = true;
     emit('detach');
   }

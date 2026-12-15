@@ -134,6 +134,7 @@ h1:focus { outline: none; }
 .settings-field label { font-weight: 500; }
 .settings-field input { width: 100%; }
 .relay-form { display: grid; gap: 24px; justify-items: start; }
+.relay-form + .settings-group { margin-top: 24px; }
 input:not([type="checkbox"]):not([type="radio"]), select { min-width: 0; min-height: 44px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; color: var(--text); background: var(--page); font-size: 15px; }
 input::placeholder { color: var(--muted); opacity: 1; }
 .hint { display: block; margin-top: 5px; color: var(--muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
