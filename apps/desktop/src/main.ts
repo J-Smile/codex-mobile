@@ -507,6 +507,19 @@ button('retry-sync').addEventListener('click', () => {
   else void run('retry-sync', '正在重新连接 Codex…', async () => { state = await request<Status>('retry_sync'); feedback(''); });
 });
 const themeInputs = document.querySelectorAll<HTMLInputElement>('input[name="theme"]');
+const forcedColors = matchMedia('(forced-colors: active)');
+function captionColors() {
+  if (forcedColors.matches) return null;
+  const style = getComputedStyle(document.documentElement);
+  // 将 Radix 在广色域屏幕上使用的 Display P3 颜色也转换为 Windows 所需的 sRGB。
+  const ctx = document.createElement('canvas').getContext('2d');
+  if (!ctx) return null;
+  return [style.getPropertyValue('--sidebar').trim(), style.color].map(color => {
+    ctx.fillStyle = color;
+    ctx.fillRect(0, 0, 1, 1);
+    return Array.from(ctx.getImageData(0, 0, 1, 1).data.slice(0, 3));
+  });
+}
 for (const input of themeInputs) input.checked = input.value === (savedTheme || 'system');
 function currentTheme() {
   return document.querySelector<HTMLInputElement>('input[name="theme"]:checked')!.value;
@@ -514,7 +527,7 @@ function currentTheme() {
 function applyTheme() {
   const theme = currentTheme();
   syncTheme(theme);
-  void request('set_workspace_theme', { theme }).catch(error => {
+  void request('set_workspace_theme', { theme, caption: captionColors() }).catch(error => {
     element('theme-preferences').append(element('notice'));
     feedback(errorMessage(error), true);
   });
@@ -531,6 +544,8 @@ for (const input of themeInputs) input.addEventListener('change', () => {
   applyTheme();
 });
 systemTheme.addEventListener('change', applyTheme);
+forcedColors.addEventListener('change', applyTheme);
+applyTheme();
 field('launch-on-login').addEventListener('change', () => {
   const enabled = field('launch-on-login').checked;
   void run('launch-on-login','正在保存开机启动设置…',async () => {

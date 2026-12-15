@@ -176,8 +176,10 @@ try {
         assert.equal(await page.getByRole('dialog', { name: '管理聊天' }).count(), 0);
       }
       await page.keyboard.press('Control+k');
+      assert.equal(await dialog.isVisible(), true, '菜单打开时快捷键不能关闭底层搜索');
       await page.keyboard.press('Escape');
       await management.waitFor({ state: 'hidden' });
+      assert.equal(await dialog.isVisible(), true, '第一次 Esc 只关闭聊天操作');
       assert.equal(await input.inputValue(), '隔离聊天 451');
       if (viewport.width === 844) {
         await input.focus();

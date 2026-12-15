@@ -312,6 +312,7 @@ try {
   await page.getByRole('radio', { name: '深色', exact: true }).check();
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   assert.equal(await page.evaluate(() => localStorage.getItem('codex-mobile-desktop-theme')), 'dark');
+  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'set_workspace_theme').at(-1).args), { theme: 'dark', caption: [[17,17,19],[237,238,240]] });
   await page.emulateMedia({ colorScheme: 'light' });
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   await page.clock.runFor(300);
@@ -321,7 +322,7 @@ try {
   assert.deepEqual(await page.locator('.theme-choices').boundingBox(), choiceBounds, '加深描边时保持设置控件尺寸和位置');
   assert.equal(await page.locator('#theme-current').innerText(), '当前：多巴胺');
   assert.equal(await page.evaluate(() => localStorage.getItem('codex-mobile-desktop-theme')), 'dopamine');
-  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'set_workspace_theme').at(-1).args), { theme: 'dopamine' });
+  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'set_workspace_theme').at(-1).args), { theme: 'dopamine', caption: [[255,254,245],[32,33,31]] });
   await page.emulateMedia({ colorScheme: 'dark' });
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'dopamine');
   assert.equal(await page.locator('#theme-preferences').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(255, 251, 230)');
@@ -339,9 +340,10 @@ try {
   assert.equal(await page.evaluate(() => localStorage.getItem('codex-mobile-desktop-theme')), null);
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'set_workspace_theme').at(-1).args), { theme: 'system', caption: [[17,17,19],[237,238,240]] });
   await page.getByRole('radio', { name: '浅色', exact: true }).check();
   assert.equal(await page.locator('#theme-current').innerText(), '当前：浅色');
-  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'set_workspace_theme').at(-1).args), { theme: 'light' });
+  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'set_workspace_theme').at(-1).args), { theme: 'light', caption: [[249,249,251],[28,32,36]] });
   await page.getByRole('radio', { name: '浅色', exact: true }).focus();
   await page.keyboard.press('ArrowRight');
   assert.equal(await page.getByRole('radio', { name: '深色', exact: true }).isChecked(), true);

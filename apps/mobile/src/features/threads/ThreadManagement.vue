@@ -96,8 +96,8 @@ async function apply(action: 'rename' | 'pin' | 'read' | 'archive' | 'delete') {
   <ContextMenuRoot v-if="anchor && thread" :open="open" :modal="false" @update:open="!$event && !busy && emit('close')">
     <ContextMenuPortal :to="anchor.opener.closest('dialog') || 'body'">
       <ContextMenuContent class="thread-context-menu" aria-label="管理聊天" :reference="reference" :collision-padding="8" :aria-busy="!!busy"
-        @keydown.capture="menuShortcut" @close-auto-focus.prevent @contextmenu.prevent>
-        <form v-if="renaming" class="rename-inline" @submit.prevent="apply('rename')" @keydown.stop @keydown.esc="!busy && !$event.isComposing && emit('close')">
+        @keydown.capture="menuShortcut" @escape-key-down.prevent="!busy && !$event.isComposing && emit('close')" @close-auto-focus.prevent @contextmenu.prevent>
+        <form v-if="renaming" class="rename-inline" @submit.prevent="apply('rename')" @keydown.stop @keydown.esc.prevent="!busy && !$event.isComposing && emit('close')">
           <input ref="renameInput" v-model="title" aria-label="聊天名称" maxlength="200" :disabled="!!busy" autocomplete="off" />
           <button type="submit" :disabled="!canRename" title="保存名称" aria-label="保存名称"><Check /></button>
           <button type="button" :disabled="!!busy" title="取消" aria-label="取消" @click="emit('close')"><X /></button>
@@ -151,7 +151,8 @@ async function apply(action: 'rename' | 'pin' | 'read' | 'archive' | 'delete') {
   </NativeSheet>
 </template>
 
-<style scoped>
+<style>
+/* Reka 把菜单挂到 body 或搜索对话框，定位容器不继承组件的作用域属性。 */
 .thread-context-menu {
   width: min(192px, calc(100vw - 16px));
   max-height: calc(100dvh - 16px);
@@ -183,18 +184,21 @@ async function apply(action: 'rename' | 'pin' | 'read' | 'archive' | 'delete') {
 .thread-context-menu svg { width: 15px; height: 15px; flex: none; stroke-width: 1.7; }
 .thread-context-menu kbd { margin-left: auto; font: inherit; font-size: 12px; color: var(--muted); }
 .thread-context-menu:has(.rename-inline, .thread-delete-confirm) { width: min(300px, calc(100vw - 16px)); }
-.rename-inline { display: flex; align-items: center; gap: 3px; padding: 3px; }
-.rename-inline input { flex: 1; min-width: 0; padding: 6px; font: inherit; border: 1px solid var(--border); border-radius: 6px; background: var(--page); color: var(--text); }
-.rename-inline button { display: grid; place-items: center; width: 30px; height: 30px; background: transparent; border: 0; border-radius: 6px; }
-.rename-inline button:hover { background: var(--hover); }
+.thread-context-menu .rename-inline { display: flex; align-items: center; gap: 3px; padding: 3px; }
+.thread-context-menu .rename-inline input { flex: 1; min-width: 0; padding: 6px; font: inherit; border: 1px solid var(--border); border-radius: 6px; background: var(--page); color: var(--text); }
+.thread-context-menu .rename-inline button { display: grid; place-items: center; width: 30px; height: 30px; background: transparent; border: 0; border-radius: 6px; }
+.thread-context-menu .rename-inline button:hover { background: var(--hover); }
 .thread-context-menu .thread-delete-confirm { padding: 0 10px; }
-.menu-status { display: flex; align-items: center; gap: 6px; margin: 6px 9px; line-height: 1.5; overflow-wrap: anywhere; }
+.thread-context-menu .menu-status { display: flex; align-items: center; gap: 6px; margin: 6px 9px; line-height: 1.5; overflow-wrap: anywhere; }
 @media (pointer: coarse) {
-  .thread-context-menu [role="menuitem"], .rename-inline button { min-height: 44px; min-width: 44px; }
+  .thread-context-menu [role="menuitem"], .thread-context-menu .rename-inline button { min-height: 44px; min-width: 44px; }
 }
 @media (forced-colors: active) {
   .thread-context-menu, .thread-context-menu [data-highlighted] { outline: 1px solid; }
 }
+</style>
+
+<style scoped>
 .management-title { margin: 0 0 12px; overflow-wrap: anywhere; color: var(--muted); font-size: 14px; }
 .thread-rename { display: flex; flex-wrap: wrap; gap: 8px; padding-block: 12px; }
 .thread-rename label { width: 100%; margin: 0; font-size: 14px; }

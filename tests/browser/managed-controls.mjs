@@ -662,6 +662,9 @@ try {
       await contextMenu.waitFor();
       assert.equal(await page.getByRole('dialog', { name: '管理聊天' }).count(), 0);
       await page.waitForFunction(x => Math.abs(document.querySelector('.thread-context-menu').getBoundingClientRect().left - x) < 10, rowBounds.x + 85);
+      const menuBox = await contextMenu.boundingBox();
+      assert.ok(menuBox.width >= 180 && menuBox.y >= 0 && menuBox.y + menuBox.height <= viewport.height);
+      assert.notEqual(await contextMenu.evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)', '菜单底色不能透出列表文字');
       await page.screenshot({ path: path.join(output, `desktop-thread-menu-${viewport.width}.png`), animations: 'disabled' });
       await contextMenu.getByRole('menuitem', { name: '永久删除' }).click();
       await contextMenu.getByRole('button', { name: '取消', exact: true }).click();
