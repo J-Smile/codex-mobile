@@ -6,6 +6,11 @@ use std::{
     time::Duration,
 };
 
+// macOS 上并行运行宿主测试时，立即重绑原端口可能报占用。
+// 需要释放后重绑的用例独占，直接监听端口 0 的用例仍可并行。
+#[cfg(target_os = "macos")]
+static HOST_PORTS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 async fn wait_sync(host: &Arc<Host>, expected: &str) {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -21,12 +26,13 @@ async fn wait_sync(host: &Arc<Host>, expected: &str) {
 
 #[tokio::test]
 async fn status_and_stop_do_not_connect_or_start_desktop() {
+    #[cfg(target_os = "macos")]
+    let _ports = HOST_PORTS.write().await;
     let f = support::Fixture::new();
     let mock = support::MockDesktop::start(&f).await;
     f.unpublish_runtime();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
     ServiceConfig {
         port,
         bind: "127.0.0.1".into(),
@@ -35,6 +41,7 @@ async fn status_and_stop_do_not_connect_or_start_desktop() {
     .save(&f.paths.data_home)
     .unwrap();
     let host = Host::open(f.paths.clone(), false).unwrap();
+    drop(listener);
     host.start().await.unwrap();
     for _ in 0..3 {
         assert_eq!(
@@ -45,6 +52,7 @@ async fn status_and_stop_do_not_connect_or_start_desktop() {
     assert!(mock.calls.lock().await.is_empty());
     host.stop().await.unwrap();
     host.start().await.unwrap();
+    assert_eq!(host.workspace_service().await.unwrap().0.port(), port);
     assert_eq!(host.status().await.unwrap()["runtime"]["ready"], false);
     host.stop().await.unwrap();
 }
@@ -76,12 +84,15 @@ async fn update_preparation_stays_exclusive_at_every_stage_and_failures_release_
 
 #[tokio::test]
 async fn desktop_connection_reports_start_failure_and_can_retry() {
+    #[cfg(target_os = "macos")]
+    let _ports = HOST_PORTS.write().await;
     let f = support::Fixture::new();
     let _mock = support::MockDesktop::start(&f).await;
     f.unpublish_runtime();
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = occupied.local_addr().unwrap();
     ServiceConfig {
-        port: occupied.local_addr().unwrap().port(),
+        port: address.port(),
         bind: "127.0.0.1".into(),
         ..Default::default()
     }
@@ -96,18 +107,22 @@ async fn desktop_connection_reports_start_failure_and_can_retry() {
     assert!(state["sync"]["message"]
         .as_str()
         .unwrap()
-        .contains("端口已被占用"));
+        .contains(&format!("{} 端口已被占用", address.port())));
     assert!(!f.paths.data_home.join("operations.lock").exists());
     drop(occupied);
     host.start().await.unwrap();
+    assert_eq!(host.workspace_service().await.unwrap().0, address);
     host.stop().await.unwrap();
     host.start().await.unwrap();
+    assert_eq!(host.workspace_service().await.unwrap().0, address);
     wait_sync(&host, "history-only").await;
     host.stop().await.unwrap();
 }
 
 #[tokio::test]
 async fn browsers_cannot_read_or_rotate_desktop_pairing_key() {
+    #[cfg(target_os = "macos")]
+    let _ports = HOST_PORTS.read().await;
     let f = support::Fixture::new();
     let _mock = support::MockDesktop::start(&f).await;
     let app = codex_mobile_bridge::http::Bridge::open(
@@ -202,13 +217,14 @@ async fn browsers_cannot_read_or_rotate_desktop_pairing_key() {
 
 #[tokio::test]
 async fn host_distinguishes_http_from_sync_and_rotates_all_existing_sessions() {
+    #[cfg(target_os = "macos")]
+    let _ports = HOST_PORTS.write().await;
     let f = support::Fixture::new();
     let mock = support::MockDesktop::start(&f).await;
     f.unpublish_runtime();
     mock.reject_init.store(true, Ordering::Release);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
     let config = ServiceConfig {
         port,
         bind: "127.0.0.1".into(),
@@ -218,6 +234,7 @@ async fn host_distinguishes_http_from_sync_and_rotates_all_existing_sessions() {
     config.save(&f.paths.data_home).unwrap();
     let host = Host::open(f.paths.clone(), false).unwrap();
     assert!(!host.auto_start().await);
+    drop(listener);
     host.start().await.unwrap();
     wait_sync(&host, "history-only").await;
     let state = host.status().await.unwrap();
@@ -281,11 +298,12 @@ async fn host_distinguishes_http_from_sync_and_rotates_all_existing_sessions() {
 
 #[tokio::test]
 async fn paired_phone_can_request_one_background_update_without_github_token() {
+    #[cfg(target_os = "macos")]
+    let _ports = HOST_PORTS.write().await;
     let f = support::Fixture::new();
     let _mock = support::MockDesktop::start(&f).await;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
     ServiceConfig {
         port,
         bind: "127.0.0.1".into(),
@@ -295,6 +313,7 @@ async fn paired_phone_can_request_one_background_update_without_github_token() {
     .unwrap();
     let host = Host::open(f.paths.clone(), true).unwrap();
     let mut requests = host.mobile_update_requests();
+    drop(listener);
     host.start().await.unwrap();
     let http = reqwest::Client::new();
     let origin = format!("http://127.0.0.1:{port}");
@@ -368,6 +387,8 @@ async fn paired_phone_can_request_one_background_update_without_github_token() {
 
 #[tokio::test]
 async fn history_stream_keeps_native_runtime_untouched_and_rotation_closes_it() {
+    #[cfg(target_os = "macos")]
+    let _ports = HOST_PORTS.read().await;
     let f = support::Fixture::new();
     let mock = support::MockDesktop::start(&f).await;
     f.unpublish_runtime();
