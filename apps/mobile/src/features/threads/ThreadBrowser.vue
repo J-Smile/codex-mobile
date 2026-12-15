@@ -174,7 +174,8 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
     <p v-if="stale && !error" class="browser-status" role="status">正在搜索…</p>
     <div ref="list" class="browser-list" :aria-busy="loading || stale" @scroll.passive="onScroll" @focusin="updateBrowsing" @focusout="nextTick(updateBrowsing)" @pointerdown="pressed = true; updateBrowsing()" @pointerup="pressed = false; updateBrowsing()" @pointercancel="pressed = false; updateBrowsing()" @touchstart.passive="pullBegin" @touchend.passive="pullEnd" @touchcancel.passive="pullStart = undefined; pressed = false; updateBrowsing()">
       <p v-if="waitingForQuery" class="browser-status">输入聊天名称</p>
-      <nav v-else aria-label="聊天列表" :class="{ 'results-stale': stale }" :inert="stale" :style="{ paddingTop: start * rowHeight + 'px', paddingBottom: Math.max(0, rows.length - end) * rowHeight + 'px' }">
+      <!-- 保持虚拟列表总高度，避免替换可见行时浏览器把滚动位置截短。 -->
+      <nav v-else aria-label="聊天列表" :class="{ 'results-stale': stale }" :inert="stale" :style="{ height: rows.length * rowHeight + 'px', paddingTop: start * rowHeight + 'px' }">
         <template v-for="(row, index) in visibleRows" :key="row.id">
           <button v-if="row.kind === 'heading'" type="button" class="pinned-heading" :aria-expanded="pinnedOpen !== false" @click="emit('update:pinnedOpen', pinnedOpen === false)"><span><Pin v-if="desktop" aria-hidden="true" />置顶</span><component :is="desktop ? ChevronRight : ArrowRight" :class="{ expanded: pinnedOpen !== false }" aria-hidden="true" /></button>
           <div v-else class="catalog-row" :class="{ 'last-pin': desktop && row.id === pins.at(-1)?.id }">

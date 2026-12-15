@@ -14,6 +14,7 @@ const projects = [
 ];
 const rows = Array.from({ length: 500 }, (_, index) => ({ id: 'fixture-' + index, title: '隔离聊天 ' + (index + 1), projectId: index < 450 ? 'active' : 'old', updatedAt: 1800000000 - index * 300, status: index === 0 ? 'active' : 'idle', isUnread: index === 2 }));
 const capabilities = { readLive: true, catalog: true, catalogEvents: true, create: false };
+const archivedRows = rows.slice(-44).map(row => ({ ...row, id: 'archive-' + row.id, title: '归档' + row.title, archived: true }));
 let state;
 const errors = [], results = [];
 const server = http.createServer((request, response) => {
@@ -29,8 +30,9 @@ const server = http.createServer((request, response) => {
       const limit = Number(url.searchParams.get('limit') || 50);
       const projectId = url.searchParams.get('projectId');
       const query = url.searchParams.get('query') || '';
-      const matches = rows.filter(row => (!projectId || row.projectId === projectId) && row.title.includes(query));
-      const entries = url.searchParams.has('archived') || url.searchParams.has('unassigned') ? [] : matches.slice(0, limit);
+      const catalog = url.searchParams.has('archived') ? archivedRows : rows;
+      const matches = catalog.filter(row => (!projectId || row.projectId === projectId) && row.title.includes(query));
+      const entries = url.searchParams.has('unassigned') ? [] : matches.slice(0, limit);
       state.windows.push({ limit, projectId, query, rows: entries.length });
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       const current = state;
@@ -225,7 +227,38 @@ try {
       await page.waitForTimeout(350);
       assert.ok(state.windows.some(window => window.limit === 100), '滚动后按需扩页');
       assert.ok(state.windows.filter(window => !window.query && !window.projectId).every(window => window.limit <= 100), '滚动未要求的历史不继续预取');
-      if (!desktop) {
+      if (desktop) {
+        // UI-043 直接检查焦点和边界，避免点击目标行时浏览器自动滚动掩盖定位偏差。
+        async function checkListEnds(list, first, last) {
+          await list.getByText(first, { exact: true }).waitFor();
+          // 从第五行跳转，第一行触发 End 无法复现原来的四行偏差。
+          await list.locator('.browser-thread').nth(4).focus();
+          for (const [key, expected] of [['End', last], ['Home', first]]) {
+            await page.keyboard.press(key);
+            const focused = list.locator('.browser-thread:focus');
+            await focused.getByText(expected, { exact: true }).waitFor();
+            const inView = await focused.evaluate(row => {
+              const area = row.closest('.browser-list').getBoundingClientRect();
+              const box = row.getBoundingClientRect();
+              return box.top >= area.top && box.bottom <= area.bottom;
+            });
+            assert.ok(inView, key + ' 后焦点行应完整可见：' + expected);
+          }
+        }
+        const list = page.locator('.navigation-pane .browser-list');
+        await page.locator('.project-filter').click();
+        await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button').filter({ hasText: '历史项目' }).click();
+        await page.locator('.project-filter:focus').waitFor();
+        await checkListEnds(list, '隔离聊天 451', '隔离聊天 500');
+        await page.getByRole('button', { name: '已归档', exact: true }).click();
+        await checkListEnds(list, '归档隔离聊天 457', '归档隔离聊天 500');
+        await page.getByRole('button', { name: '搜索归档聊天', exact: true }).click();
+        await page.getByRole('searchbox').fill('归档隔离聊天');
+        await checkListEnds(page.locator('.search-catalog .browser-list'), '归档隔离聊天 457', '归档隔离聊天 500');
+        await page.keyboard.press('Escape');
+        await page.getByRole('button', { name: '返回聊天', exact: true }).click();
+        await list.getByText('隔离聊天 451', { exact: true }).waitFor();
+      } else {
         const sendNotification = threadId => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'codex-open-thread', threadId } }));
         const waitForNotifiedChat = title => page.waitForFunction(expected => {
           const hit = document.elementFromPoint(innerWidth / 2, innerHeight * .45);
