@@ -1105,7 +1105,9 @@ try {
     const result = { scenario: scenario.name, ids: ['UI-009', 'UI-010', 'UI-035', 'UI-037', 'SEND-003'], viewport, status: 'passed' };
     try {
       await page.goto(origin + '/?workspace=desktop');
-      await page.getByRole('heading', { name: '一起完成下一件事' }).waitFor();
+      const welcome = page.locator('.desktop-empty');
+      await welcome.getByRole('heading', { name: 'Codex Mobile', exact: true }).waitFor();
+      await welcome.getByRole('button', { name: '新聊天', exact: true, disabled: false }).waitFor();
       const row = page.locator('.navigation-pane .thread-button').filter({ hasText: source.title }).first();
       await row.click();
       const input = page.getByRole('textbox', { name: '消息内容' });
@@ -1281,7 +1283,8 @@ try {
       });
       assert.notEqual(placeholder.color, resolvedMuted, '真实空输入状态采用更轻的占位颜色');
       assert.equal(await page.locator('.chat-pane').evaluate(element => getComputedStyle(element).borderTopLeftRadius), '12px');
-      await page.locator('.navigation-pane').getByRole('heading', { name: '聊天', exact: true }).waitFor();
+      await page.locator('.navigation-pane').getByRole('heading', { name: 'Codex Mobile', exact: true }).waitFor();
+      assert.equal(await page.locator('.navigation-footer .navigation-device').innerText(), '本机');
       assert.equal(await page.locator('.chat-header .chat-host').innerText(), '本机');
       assert.equal(await page.locator('.chat-header .cwd-label').innerText(), project.label);
       assert.equal(await row.getAttribute('aria-current'), 'true');
@@ -1289,7 +1292,11 @@ try {
       const chat = await page.locator('.chat-pane').boundingBox();
       const compose = await input.boundingBox();
       assert.ok(nav.x + nav.width <= chat.x && compose.x >= chat.x && compose.y + compose.height <= viewport.height);
-      assert.equal((await row.boundingBox()).height, 52, '桌面聊天行保留标题和所属项目');
+      assert.equal(await row.evaluate(el => el.closest('.catalog-row').getBoundingClientRect().height), 52, '桌面聊天行保持虚拟列表行高');
+      assert.equal((await row.boundingBox()).height, 48, '相邻聊天按钮之间保留 4 像素间距');
+      const rowTitle = await row.locator('.thread-title').boundingBox();
+      const rowProject = await row.locator('.browser-thread-copy small').boundingBox();
+      assert.ok(rowTitle.y + rowTitle.height <= rowProject.y + 1, '聊天标题和所属项目分两行显示');
       assert.equal(await page.locator('.project-heading').count(), 0, '统一列表不再渲染项目预览树');
       const projectFilter = page.locator('.project-filter');
       await projectFilter.focus();

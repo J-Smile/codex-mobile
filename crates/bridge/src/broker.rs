@@ -1054,7 +1054,8 @@ mod tests {
         );
         assert_eq!(
             replies.try_recv().unwrap()["result"],
-            json!({"codexMobileNativeImages":true,"codexMobileCatalogEvents":true})
+            json!({"codexMobileNativeImages":true,"codexMobileChannelBinding":true,
+                "codexMobileChannelActivity":true,"codexMobileCatalogEvents":true})
         );
         // 完成 attach 不授予此前没有收到的服务请求回复权。
         assert!(router
@@ -1230,6 +1231,8 @@ mod tests {
             .unwrap();
         let mut expected = initialized["result"].clone();
         expected["codexMobileNativeImages"] = json!(true);
+        expected["codexMobileChannelBinding"] = json!(true);
+        expected["codexMobileChannelActivity"] = json!(true);
         expected["codexMobileCatalogEvents"] = json!(true);
         assert_eq!(phone.initialized, expected);
         assert_eq!(
@@ -1409,6 +1412,8 @@ mod tests {
             .unwrap();
         let mut expected = initialized["result"].clone();
         expected["codexMobileNativeImages"] = json!(true);
+        expected["codexMobileChannelBinding"] = json!(true);
+        expected["codexMobileChannelActivity"] = json!(true);
         expected["codexMobileCatalogEvents"] = json!(true);
         assert_eq!(phone.initialized, expected);
         let phone_loaded = phone.rpc("thread/loaded/list", json!({})).await.unwrap();

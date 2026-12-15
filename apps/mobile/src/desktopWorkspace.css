@@ -96,7 +96,7 @@
   border: 1px solid var(--workspace-edge, var(--border));
   border-right: 0;
   border-bottom: 0;
-  border-radius: 14px 0 0;
+  border-radius: 12px 0 0 12px;
   box-shadow: var(--workspace-shadow);
   overflow: hidden;
   background: var(--page);
@@ -189,14 +189,15 @@
   min-height: 112px;
   padding: 12px 12px 56px;
   background: var(--page);
-  border-radius: 18px;
+  border-radius: 16px;
   box-shadow: inset 0 0 0 1px var(--composer-outline, var(--workspace-edge, var(--border))), 0 1px 3px rgb(0 0 0 / .04), 0 6px 22px rgb(0 0 0 / .045);
   transition: box-shadow 140ms var(--motion-ease);
 }
 .desktop-workspace .composer:focus-within { --composer-outline: color-mix(in srgb, var(--focus) 64%, var(--border)); }
 :root:is([data-theme="dark"], [data-theme="dopamine"]) .desktop-workspace .composer { background: var(--panel); }
 .desktop-workspace .composer-input { min-height: 48px; padding: 8px 6px; font-size: 15px; line-height: 24px; transition: none; }
-.desktop-workspace .composer .composer-input[data-empty="true"]::before { color: var(--muted); }
+.desktop-workspace .composer .composer-input[data-empty="true"]::before { color: color-mix(in srgb, var(--muted) 92%, var(--page)); }
+:root[data-theme="dopamine"] .desktop-workspace .composer-input[data-empty="true"]::before { color: var(--muted); }
 .desktop-workspace .composer-toolbar .permission-control { font-size: 13px; }
 .desktop-workspace .composer-toolbar .permission-control svg { width: 16px; height: 16px; }
 .desktop-workspace .composer-toolbar .model-button { max-width: min(270px, 65%); gap: 6px; padding-inline: 10px; }
