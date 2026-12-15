@@ -98,8 +98,9 @@ try {
       result.firstScreen = { subscriptions: state.windows.length, cumulativeRows: state.windows.reduce((sum, entry) => sum + entry.rows, 0), renderedRows: await page.locator('.navigation-pane .browser-thread').count() };
       assert.equal(result.firstScreen.subscriptions, 1, '空项目不引发额外订阅');
       assert.equal(result.firstScreen.cumulativeRows, 50);
-      assert.ok(result.firstScreen.renderedRows <= 24, '只渲染可见行');
-      const waitingRow = page.locator('.navigation-pane .browser-thread[title="隔离聊天 3"]');
+      const visibleCount = await page.locator('.navigation-pane .browser-list').evaluate(el => Math.ceil(el.clientHeight / el.querySelector('.catalog-row').getBoundingClientRect().height));
+      assert.ok(result.firstScreen.renderedRows <= visibleCount + 5, '只渲染可见行和预留的五行');
+      const waitingRow = page.locator('.navigation-pane .browser-thread').filter({ has: page.getByText('隔离聊天 3', { exact: true }) });
       const attention = waitingRow.getByText('需要我处理', { exact: true });
       await attention.waitFor();
       assert.equal(await waitingRow.getByText('执行中', { exact: true }).isVisible(), true);
@@ -168,8 +169,12 @@ try {
       await input.dispatchEvent('compositionend');
       assert.equal(await input.inputValue(), '隔离聊天 451');
       await match.click({ button: 'right' });
-      const management = page.getByRole('dialog', { name: '管理聊天' });
+      const management = page.getByRole(desktop ? 'menu' : 'dialog', { name: '管理聊天' });
       await management.waitFor();
+      if (desktop) {
+        assert.equal(await management.getByRole('menuitem').count(), 1, '只读连接仅允许复制聊天名称');
+        assert.equal(await page.getByRole('dialog', { name: '管理聊天' }).count(), 0);
+      }
       await page.keyboard.press('Control+k');
       await page.keyboard.press('Escape');
       await management.waitFor({ state: 'hidden' });

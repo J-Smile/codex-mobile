@@ -18,7 +18,7 @@ import { menuKeys } from './components/menuKeys';
 import UpdateSettings from './features/settings/UpdateSettings.vue';
 import PlainTextInput from './features/composer/PlainTextInput.vue';
 import UsagePanel from './features/usage/UsagePanel.vue';
-import ThreadBrowser from './features/threads/ThreadBrowser.vue';
+import ThreadBrowser, { type ThreadMenuAnchor } from './features/threads/ThreadBrowser.vue';
 import ThreadManagement from './features/threads/ThreadManagement.vue';
 import GoalPanel from './features/goals/GoalPanel.vue';
 import { goalStatusLabels, matchesGoal, useGoalDrafts, type GoalInput, type GoalState } from './features/goals/goals';
@@ -197,9 +197,11 @@ function finishSearchClose() {
   navigate?.();
 }
 const managementTarget = ref<DesktopThread | null>(null);
+const managementAnchor = shallowRef<ThreadMenuAnchor>();
 let restoreManagementFocus: (() => void | Promise<void>) | undefined;
-function manageFromList(thread: DesktopThread, restoreRow: () => Promise<boolean>) {
+function manageFromList(thread: DesktopThread, restoreRow: () => Promise<boolean>, anchor?: ThreadMenuAnchor) {
   managementTarget.value = thread;
+  managementAnchor.value = anchor;
   restoreManagementFocus = async () => {
     const restored = await restoreRow();
     if (!restored && managementFocusLost()) searchToggle.value?.focus({ preventScroll: true });
@@ -210,6 +212,14 @@ function managementFocusLost() {
   const focused = document.activeElement;
   return focused === document.body || !!focused?.closest('dialog:not([open])');
 }
+function closeManagement() {
+  managementOpen.value = false;
+  managementTarget.value = null;
+  if (managementAnchor.value) {
+    managementAnchor.value = undefined;
+    void nextTick(finishManagementClose);
+  }
+}
 function finishManagementClose() {
   const restore = restoreManagementFocus;
   restoreManagementFocus = undefined;
@@ -219,7 +229,7 @@ function searchShortcut(event: KeyboardEvent) {
   if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'k' || event.defaultPrevented
     || event.isComposing || event.keyCode === 229) return;
   event.preventDefault();
-  if (event.repeat || document.querySelector('dialog[open]:not([aria-labelledby="global-search-title"])')) return;
+  if (event.repeat || managementOpen.value || document.querySelector('dialog[open]:not([aria-labelledby="global-search-title"])')) return;
   toggleSearch();
 }
 const settingsOpen = ref(false);
@@ -1012,6 +1022,7 @@ function openNotifiedThread(threadId: string) {
   restoreManagementFocus = undefined;
   managementOpen.value = false;
   managementTarget.value = null;
+  managementAnchor.value = undefined;
   settingsOpen.value = false;
   updateSettingsOpen.value = false;
   goalOpen.value = false;
@@ -1920,7 +1931,7 @@ onUnmounted(() => {
           <span>{{ desktopName }}</span>
           <ArrowDown class="desktop-switch-chevron" aria-hidden="true" />
         </button>
-        <button ref="searchToggle" type="button" class="navigation-search-launch" :aria-label="archivedCatalog ? '搜索归档聊天' : '搜索聊天'" :title="archivedCatalog ? '搜索归档聊天' : '搜索聊天'" :aria-expanded="searchOpen" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog" @click="toggleSearch"><component :is="desktopWorkspace ? DesktopSearch : Search" aria-hidden="true" /><span>{{ archivedCatalog ? '搜索归档聊天' : '搜索聊天' }}</span><kbd v-if="desktopWorkspace" aria-hidden="true">{{ searchShortcutLabel }}</kbd></button>
+        <button ref="searchToggle" type="button" class="navigation-search-launch" :aria-label="archivedCatalog ? '搜索归档聊天' : '搜索聊天'" :title="(archivedCatalog ? '搜索归档聊天' : '搜索聊天') + (desktopWorkspace ? ' (' + searchShortcutLabel + ')' : '')" :aria-expanded="searchOpen" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog" @click="toggleSearch"><component :is="desktopWorkspace ? DesktopSearch : Search" aria-hidden="true" /><span v-if="!desktopWorkspace">{{ archivedCatalog ? '搜索归档聊天' : '搜索聊天' }}</span></button>
         <div class="navigation-range"><button type="button" class="project-filter" aria-haspopup="dialog" :aria-expanded="filterOpen" @click="projectQuery = ''; filterOpen = true"><span>{{ filterProject?.label || (filterProjectId === '__unassigned__' ? '未分配项目' : filterProjectId ? '项目已不可用' : '全部项目') }}</span><component :is="desktopWorkspace ? ChevronDown : ArrowDown" aria-hidden="true" /></button><button v-if="!archivedCatalog" type="button" class="text-button" @click="openArchive">已归档</button></div>
       </header>
       <section v-if="recoveredCreations.length" class="navigation-notice" aria-label="已创建的聊天">
@@ -2143,7 +2154,7 @@ onUnmounted(() => {
         <p v-if="projectQuery && !filterProjects.length" class="muted small">没有匹配的项目</p>
       </div>
     </NativeSheet>
-    <ThreadManagement :open="managementOpen" :thread="managementTarget || selectedThread" :capabilities="capabilities" :connected="authenticated && !!capabilities.native" @close="managementOpen = false; managementTarget = null" @changed="managedThread" @after-close="finishManagementClose" />
+    <ThreadManagement :open="managementOpen" :anchor="managementAnchor" :thread="managementTarget || selectedThread" :capabilities="capabilities" :connected="authenticated && !!capabilities.native" @close="closeManagement" @changed="managedThread" @after-close="finishManagementClose" />
     <ComposerContext :open="contextOpen && !!(capabilities.contextReferences || capabilities.catalog)" :search-first="contextSearchFirst" :thread-id="selectedId" :project-id="selectedProjectId" :source-thread-id="creationSource" @close="closeContext" @select="insertContext" @after-close="contextSearchFirst && restoreComposerFocus()" />
     <GoalPanel :open="goalOpen" :thread-id="selectedId" :goal="selectedThread?.goal" :completed-goal="selectedThread?.completedGoal" :initial-objective="draftParts.text" :pending-goal="goalDrafts.entries[draftKey]?.input" :waiting-for-turn="!!selectedId && firstTurnPending" :create-goal="createGoal" @close="goalOpen = false" @changed="applyGoal" @after-close="restoreComposerFocus" />
     <NativeSheet :open="projectPickerOpen" labelledby="project-picker-title" panel-class="settings-modal workspace-sheet" @close="projectPickerOpen = false" @after-close="newChat && restoreComposerFocus()">

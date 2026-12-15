@@ -35,6 +35,17 @@ test('管理聊天保留目标、明确删除确认，并等待官方回执', as
   assert.equal(f.events.at(-1)[1].deleted, true);
 });
 
+test('桌面右键支持已读切换，置顶索引为零也可取消置顶', async t => {
+  const f = fixture(t, async call => ({ threadId: 'chat', ...call.input }));
+  f.props.thread.isUnread = true;
+  f.props.thread.pinnedIndex = 0;
+  f.props.anchor = { opener: { closest: () => null }, x: 20, y: 32 };
+  await vue.nextTick();
+  await f.app.apply('read');
+  await f.app.apply('pin');
+  assert.deepEqual(f.calls.map(call => call.input), [{ read: true }, { pinned: false }]);
+});
+
 test('标未读复用官方读状态操作，失败不关闭面板也不伪造成功', async t => {
   let fail = true;
   const f = fixture(t, async () => {

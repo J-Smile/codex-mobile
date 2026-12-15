@@ -1,7 +1,7 @@
 @import '../../../shared/desktop-workspace.css';
 
 :root[data-desktop-workspace] {
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
 }
 
 .app-shell.desktop-workspace {
@@ -32,20 +32,20 @@
 .desktop-workspace .navigation-shade { display: none; }
 .desktop-workspace .navigation-header {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 2px 8px;
-  padding: 10px 12px 3px;
+  gap: 2px 3px;
+  padding: 8px 8px 2px;
   border: 0;
   background: var(--sidebar);
 }
 .desktop-workspace .navigation-toolbar { display: contents; }
-.desktop-workspace .navigation-header h1 { grid-area: 1 / 1; display: flex; align-items: center; gap: 9px; min-height: 40px; padding-left: 8px; font-size: 15px; font-weight: 600; letter-spacing: -.02em; white-space: nowrap; }
+.desktop-workspace .navigation-header h1 { grid-area: 1 / 1; display: flex; align-items: center; gap: 9px; min-height: 40px; padding-left: 8px; font-size: 15px; font-weight: 600; letter-spacing: 0; white-space: nowrap; }
 .desktop-brand-mark { width: 22px; height: 22px; flex: none; }
 .desktop-workspace .lucide { stroke-width: 1.75; }
 .desktop-workspace :is(.navigation-toolbar, .workspace-utility, .chat-header, .composer-toolbar) .lucide { width: 17px; height: 17px; }
 .desktop-workspace .navigation-device { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0; font-size: 13px; font-weight: 500; color: var(--text); }
-.desktop-workspace .navigation-toolbar > button:not(.desktop-sidebar-toggle), .desktop-workspace .navigation-search-launch {
+.desktop-workspace .navigation-toolbar > button:not(.desktop-sidebar-toggle) {
   grid-area: 2 / 1 / 3 / -1;
   display: flex;
   align-items: center;
@@ -55,7 +55,7 @@
   min-width: 0;
   min-height: 36px;
   height: auto;
-  margin: 10px 0 0;
+  margin: 2px 0 0;
   padding: 0 10px;
   border: 0;
   border-radius: 8px;
@@ -64,20 +64,28 @@
   font-size: 14px;
   font-weight: 500;
 }
-.desktop-workspace .navigation-toolbar > .desktop-sidebar-toggle { grid-area: 1 / 2; width: 34px; height: 34px; min-height: 34px; }
+.desktop-workspace .navigation-toolbar > .desktop-sidebar-toggle { grid-area: 1 / 3; width: 34px; height: 34px; min-height: 34px; }
 .desktop-workspace .desktop-sidebar-toggle { flex: none; color: var(--muted); border-radius: 7px; }
 .desktop-workspace :is(.navigation-toolbar > button, .navigation-search-launch, .desktop-sidebar-toggle, .workspace-utility, .navigation-range button):hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .desktop-workspace .desktop-switch { min-height: 44px; border-radius: 9px; font-size: 13px; }
-.desktop-workspace .navigation-search-launch { grid-area: 3 / 1 / 4 / -1; margin: 0; }
-.desktop-workspace .navigation-search-launch span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.desktop-workspace .navigation-search-launch kbd { flex: none; margin-left: auto; padding: 0 5px; color: var(--muted); font-family: inherit; font-size: 11px; font-weight: 400; line-height: 18px; border: 1px solid var(--border); border-radius: 5px; }
-.desktop-workspace .navigation-range { grid-area: 4 / 1 / 5 / -1; margin: 12px 0 0; padding-top: 9px; border-top: 1px solid var(--border); }
+.desktop-workspace .navigation-search-launch {
+  grid-area: 1 / 2;
+  justify-content: center;
+  width: 34px;
+  min-height: 34px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+}
+.desktop-workspace .navigation-range { grid-area: 3 / 1 / 4 / -1; margin: 3px 0 0; padding-top: 4px; border-top: 1px solid var(--border); }
 .desktop-workspace .navigation-range > button { min-height: 30px; padding-inline: 8px; color: var(--muted); font-size: 12px; font-weight: 500; border-radius: 6px; }
 .desktop-workspace .list-heading { font-size: 13px; font-weight: 400; color: var(--muted); padding-inline: 8px; }
-.desktop-workspace .thread-button { border-radius: 8px; padding-block: 4px; color: var(--text); }
-.desktop-workspace .thread-button[aria-current="true"] { background: var(--workspace-item, var(--selected)); box-shadow: inset 0 0 0 1px var(--border), var(--workspace-shadow, none); }
+.desktop-workspace .thread-button { border-radius: 9px; padding-block: 3px; color: var(--text); }
+.desktop-workspace .thread-button[aria-current="true"] { background: var(--selected); color: var(--text); }
 .desktop-workspace .thread-button .thread-title { font-size: 14px; font-weight: 400; line-height: 20px; }
-.desktop-workspace .thread-button[aria-current="true"] .thread-title { font-weight: 600; }
+.desktop-workspace .thread-button:is([aria-current="true"], :has(.thread-unread)) .thread-title { font-weight: 500; }
 .desktop-workspace .navigation-footer { min-height: 56px; margin: 0 12px; padding: 4px 0; border-top: 1px solid var(--border); gap: 0; background: var(--sidebar); }
 .desktop-workspace .navigation-connection { order: 1; flex: 1; min-height: 20px; overflow: hidden; white-space: nowrap; padding-inline: 8px; }
 .desktop-workspace .workspace-utility { padding-inline: 8px; min-width: 44px; color: var(--muted); }
@@ -279,7 +287,7 @@
 
 
 @media (pointer: coarse) {
-  .desktop-workspace :is(.thread-button, .catalog-manage, .navigation-toolbar > button, .navigation-search-launch, .navigation-range > button, .header-actions .icon-button, .chat-panel-actions > button, .chat-panel-threads a) { min-width: 44px; min-height: 44px; }
+  .desktop-workspace :is(.thread-button, .navigation-toolbar > button, .navigation-search-launch, .navigation-range > button, .header-actions .icon-button, .chat-panel-actions > button, .chat-panel-threads a) { min-width: 44px; min-height: 44px; }
 }
 
 :root[data-desktop-workspace] .native-sheet-panel:has(.search-modal) { background: var(--page); }
