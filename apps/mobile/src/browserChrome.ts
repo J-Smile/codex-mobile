@@ -13,6 +13,7 @@ const nativeScheme = (theme: Theme) => theme === 'dark' ? 'dark' : 'light';
 export function syncBrowserChrome(theme: Theme, surface: Surface) {
   const root = document.documentElement;
   root.dataset.theme = theme;
+  if (root.dataset.desktopWorkspace !== undefined) root.classList.toggle('dark-theme', theme === 'dark');
   root.dataset.surface = surface;
   const color = getComputedStyle(root).getPropertyValue('--chrome-background').trim();
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', color);

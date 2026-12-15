@@ -39,6 +39,132 @@ function deferred() {
 }
 async function settled() { await vue.nextTick(); await setImmediate(); await vue.nextTick(); }
 
+const twoChannels = {
+  channels: [{ id: 'work', name: '工作' }, { id: 'personal', name: '个人' }],
+  defaultId: 'work', channelId: null, canBindFirst: true, canBind: true, conflict: false,
+};
+const options = routing => ({ recentModels: ['same-model'], efforts: ['high'], routing: structuredClone(routing) });
+
+test('启用后默认首轮显示具体渠道，输入期间默认改变必须保稿确认', async t => {
+  const routing = structuredClone(twoChannels);
+  const model = fixture(t, () => options(routing), { routingEnabled: true, hasDraft: true });
+  await settled();
+  assert.equal(model.app.label.value, '工作');
+  assert.deepEqual(model.app.channelOptions.value.map(item => item.id), ['work', 'personal']);
+  assert.deepEqual(model.app.destination(), {channelId:'work', expectedChannelId:'work'});
+  model.props.recipient = model.events.find(e => e[0] === 'recipient')[1];
+  routing.defaultId = 'personal';
+  model.props.refresh = 1;
+  await settled();
+  assert.throws(() => model.app.destination(), /请确认/);
+  await settled();
+  assert.equal(model.app.submitLabel.value, '使用个人');
+  model.app.channel.value = 'work';
+  await model.app.save();
+  assert.deepEqual(model.events.at(-1), ['update:selection', {channelId:'work'}]);
+  assert.ok(model.calls.every(call => !call.method));
+});
+
+test('旧聊天不能假装接入，只有一家时也保留模型和强度', async t => {
+  const routing = { ...twoChannels, channels: [twoChannels.channels[0]], canBind: false };
+  const model = fixture(t, () => options(routing), { newThread: false, thread: { id: 'old' }, routingEnabled: true,
+    selection: { model: 'same-model', thinking: 'high' } });
+  await settled();
+  assert.equal(model.app.label.value, '');
+  assert.deepEqual(model.app.destination(), {});
+  model.app.open.value = true;
+  await settled();
+  await model.app.save();
+  assert.deepEqual(model.events.at(-1), ['update:selection', {model:'same-model', thinking:'high'}]);
+});
+
+test('切换超时仅重新读取，已确认后不重复修改，下一条只携带预期渠道', async t => {
+  const routing = { ...twoChannels, channelId: 'work' };
+  const model = fixture(t, (_, options_) => {
+    if (options_.method === 'POST') {
+      routing.channelId = 'personal';
+      throw Object.assign(new Error('超时'), { status: 408 });
+    }
+    return options(routing);
+  }, { newThread: false, thread: { id: 'a' }, selection: { model: 'same-model', thinking: 'high' } });
+  model.app.open.value = true;
+  await settled();
+  model.app.channel.value = 'personal';
+  assert.equal(model.app.submitLabel.value, '切换到个人');
+  await model.app.save();
+  assert.equal(model.calls.filter(call => call.method === 'POST').length, 1);
+  assert.equal(model.app.label.value, '个人');
+  assert.deepEqual(model.app.destination(), {expectedChannelId:'personal'});
+  assert.deepEqual(model.events.at(-1), ['update:selection', {model:'same-model', thinking:'high'}]);
+});
+
+test('等待重启和配置冲突都不能绕过原渠道，取消切换不提交', async t => {
+  const routing = { ...twoChannels, restart:true };
+  const model = fixture(t, () => options(routing), {routingEnabled:true});
+  await settled();
+  assert.throws(() => model.app.destination(), /确认/);
+  await settled();
+  routing.restart = false;
+  routing.conflict = true;
+  await model.app.readOptions();
+  assert.throws(() => model.app.destination(), /确认/);
+  routing.conflict = false;
+  await model.app.readOptions();
+  model.app.channel.value = 'personal';
+  model.app.open.value = false;
+  await settled();
+  assert.equal(model.app.destination().channelId, 'work');
+  assert.deepEqual(model.events, []);
+});
+
+test('已有聊天切换渠道只提交本聊天编号，任务进行中或服务端拒绝时保留原选择', async t => {
+  const routing = { channels: [{id: 'one', name: '一'}, {id: 'two', name: '二'}], defaultId: 'one', channelId: 'one' };
+  const model = fixture(t, (_, options) => {
+    if (options.method === 'POST') throw new Error('队列尚未清空');
+    return { recentModels: [], efforts: [], routing };
+  }, { newThread: false, thread: { id: 'thread-a' }, channelLocked: true });
+  model.app.open.value = true;
+  await settled();
+  assert.equal(model.calls[0].url, '/api/model-options?threadId=thread-a');
+  assert.equal(model.app.channel.value, 'one');
+  model.app.channel.value = 'two';
+  await model.app.save();
+  assert.equal(model.calls.length, 1);
+  model.props.channelLocked = false;
+  await model.app.save();
+  assert.equal(model.calls[1].url, '/api/threads/thread-a/channel');
+  assert.deepEqual(JSON.parse(model.calls[1].body), {channelId:'two', expectedChannelId:'one'});
+  assert.equal(model.app.open.value, true);
+  assert.equal(model.app.error.value, '队列尚未清空');
+  assert.deepEqual(model.events, []);
+});
+
+test('首轮只携带所选渠道编号，不改变模型名或发送其他渠道资料', async t => {
+  const routing = { channels: [{id: 'target', name: '合成渠道'}], canBindFirst: true };
+  const model = fixture(t, () => ({ recentModels: [], efforts: [], routing }));
+  model.app.open.value = true;
+  await settled();
+  model.app.channel.value = 'target';
+  model.app.model.value = 'same-model';
+  await model.app.save();
+  assert.deepEqual(model.events, [['update:selection', {model:'same-model', channelId:'target'}]]);
+});
+
+test('换电脑或转发关闭后，草稿中已指定的渠道不会静默变成默认渠道', async t => {
+  const model = fixture(t, () => ({ recentModels: [], efforts: [], routing: null }), {
+    newThread: true, selection: { channelId: 'old', model: 'original' },
+  });
+  model.app.open.value = true;
+  await settled();
+  await model.app.save();
+  assert.equal(model.app.open.value, true);
+  assert.match(model.app.error.value, /渠道不可用/);
+  assert.deepEqual(model.events, []);
+  model.app.channel.value = '';
+  await model.app.save();
+  assert.deepEqual(model.events, [['update:selection', { model: 'original' }]]);
+});
+
 test('新建默认不读取 CLI 设置，也不把最近模型当成默认值', async t => {
   const model = fixture(t, () => ({ recentModels: ['recent-model'], efforts: ['low', 'high'] }));
   assert.equal(model.calls.length, 0);

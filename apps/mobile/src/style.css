@@ -705,7 +705,7 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .project-filter span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-filter svg { width: 14px; height: 14px; flex: none; }
 .project-filter-search { width: 100%; min-height: 44px; margin-bottom: 12px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--page); color: var(--text); font-size: 16px; }
-.project-filter-label { display: grid; gap: 4px; min-width: 0; }
+.settings-row > .project-filter-label { display: grid; gap: 4px; min-width: 0; text-align: left; }
 .project-filter-label strong { font-weight: 500; }
 .project-filter-label small { overflow-wrap: anywhere; color: var(--muted); font-size: 12px; }
 .navigation-device { margin: 0; padding-inline: 8px; font-size: 12px; }

@@ -1,0 +1,274 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { ArrowLeft, Ellipsis, Monitor, Plus, RefreshCw } from '@lucide/vue';
+import { DropdownMenuContent, DropdownMenuItem, DropdownMenuRoot, DropdownMenuTrigger, SwitchRoot, SwitchThumb } from 'reka-ui';
+import { request } from './api';
+
+type Channel = { id: string; name: string; base: string; bound: number };
+type Catalog = { enabled: boolean; channels: Channel[]; defaultId: string; received: boolean; conflict: boolean; restart: boolean; provider?: string };
+type Linked = { id: string; title: string; project: string; archived: boolean; active: boolean };
+const props = defineProps<{ computer?: string; returnTo?: string }>();
+const emit = defineEmits<{ openThread: [thread: string, channel: string]; back: [] }>();
+const catalog = ref<Catalog>();
+const editing = ref<Channel>();
+const key = ref('');
+const typedName = ref(false);
+const busy = ref(false);
+const error = ref('');
+const confirmAction = ref('');
+const linked = ref<Channel>();
+const threads = ref<Linked[]>([]);
+const nameField = ref<HTMLInputElement>();
+const actionButton = ref<HTMLButtonElement>();
+const selected = computed(() => catalog.value?.channels.find(item => item.id === catalog.value?.defaultId));
+const count = computed(() => catalog.value?.channels.reduce((n, item) => n + item.bound, 0) ?? 0);
+const stage = computed(() => catalog.value?.conflict ? '配置已变更' : catalog.value?.restart ? '待重启'
+  : !catalog.value?.enabled ? '' : catalog.value.received ? '已接入' : '待接入');
+const original = computed(() => catalog.value?.channels.find(item => item.id === editing.value?.id));
+const keyRequired = computed(() => !original.value || original.value.base !== editing.value?.base.replace(/\/+$/, ''));
+const duplicate = computed(() => catalog.value?.channels.some(item => item.id !== editing.value?.id && item.name === editing.value?.name.trim()));
+const baseError = computed(() => {
+  const base = editing.value?.base;
+  if (!base) return '';
+  try {
+    const url = new URL(base);
+    if (/\/responses\/*$/i.test(url.pathname)) return '请填写基础地址';
+    if (url.username || url.password || /[?#\s]/.test(base) || !base.includes('://')) return '地址不能包含凭据、参数或空格';
+    if (url.protocol === 'https:' || (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) return '';
+    return '仅本机地址可用 HTTP';
+  } catch { return '请输入有效地址'; }
+});
+
+function suggestName() {
+  const item = editing.value;
+  if (!item || item.id || typedName.value) return;
+  item.name = !item.base || baseError.value ? '' : new URL(item.base).hostname.slice(0, 64);
+}
+function cancel() {
+  if (busy.value) return;
+  key.value = '';
+  editing.value = undefined;
+  confirmAction.value = '';
+  error.value = '';
+  linked.value = undefined;
+  threads.value = [];
+  emit('back');
+}
+function edit(channel?: Channel) {
+  cancel();
+  typedName.value = false;
+  editing.value = channel ? { ...channel } : { id: '', name: '', base: '', bound: 0 };
+  void nextTick(() => nameField.value?.focus());
+}
+function confirm(action: string) {
+  error.value = '';
+  confirmAction.value = action;
+  void nextTick(() => actionButton.value?.focus());
+}
+async function showThreads(item: Channel) {
+  if (busy.value) return;
+  cancel();
+  busy.value = true;
+  try {
+    threads.value = await request<Linked[]>('channels', { change: { action: 'threads', id: item.id } });
+    linked.value = item;
+  } catch (failure) { error.value = (failure as Error).message; }
+  finally { busy.value = false; }
+}
+async function change(action: string, id?: string) {
+  if (busy.value || (action === 'save' && (baseError.value || duplicate.value))) return;
+  busy.value = true;
+  error.value = '';
+  try {
+    const change = action === 'save' && editing.value
+      ? { action, id: editing.value.id, name: editing.value.name, base: editing.value.base, key: key.value }
+      : { action, id };
+    catalog.value = await request<Catalog>('channels', { change });
+    confirmAction.value = '';
+    editing.value = undefined;
+    key.value = '';
+  } catch (failure) {
+    error.value = (failure as Error).message || '读取渠道失败';
+  } finally { busy.value = false; }
+}
+function refresh() {
+  if (!editing.value && !confirmAction.value && !linked.value) void change('list');
+}
+function escape(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+  if (editing.value || confirmAction.value || linked.value) {
+    event.preventDefault();
+    cancel();
+  }
+}
+onMounted(async () => {
+  window.addEventListener('keydown', escape, true);
+  window.addEventListener('focus', refresh);
+  await change('list');
+  const previous = catalog.value?.channels.find(item => item.id === props.returnTo);
+  if (previous) await showThreads(previous);
+});
+onBeforeUnmount(() => {
+  key.value = '';
+  window.removeEventListener('keydown', escape, true);
+  window.removeEventListener('focus', refresh);
+});
+</script>
+
+<template>
+  <header class="settings-heading channel-heading">
+    <div>
+      <h2 id="channels-title">{{ editing ? editing.id ? '编辑渠道' : '添加渠道' : linked ? '关联对话' : '渠道' }}</h2>
+      <p><Monitor aria-hidden="true" />本机<span v-if="computer"> · {{ computer }}</span></p>
+    </div>
+    <button v-if="catalog && !editing && !linked" class="primary-button add-channel" :disabled="busy || !!confirmAction" @click="edit()"><Plus />添加渠道</button>
+  </header>
+  <p v-if="!catalog && busy" role="status">正在读取渠道…</p>
+  <fieldset v-if="catalog" class="channel-list" :disabled="busy">
+    <template v-if="linked">
+      <button type="button" class="quiet-button channel-back" @click="cancel"><ArrowLeft />{{ linked.name }} · {{ linked.bound }} 个对话</button>
+      <button v-for="thread in threads" :key="thread.id" class="channel-row linked-thread" type="button"
+        @click="emit('openThread', thread.id, linked.id)">
+        <span class="channel-label"><strong>{{ thread.title || '未命名对话' }}</strong><span class="hint">{{ thread.project || '其他' }}</span></span>
+        <span class="channel-status">{{ thread.archived ? '已归档' : thread.active ? '进行中' : '' }}</span>
+      </button>
+      <p v-if="threads.length < linked.bound" class="hint">另有 {{ linked.bound - threads.length }} 个对话暂时无法打开</p>
+    </template>
+    <form v-else-if="editing" @submit.prevent="change('save')">
+      <div class="settings-field"><label for="channel-name">名称</label><div>
+        <input id="channel-name" ref="nameField" v-model="editing.name" maxlength="64" required :aria-invalid="duplicate" @input="typedName = true" />
+        <p v-if="duplicate" class="hint error-text" role="alert">名称已使用</p>
+      </div></div>
+      <div class="settings-field"><label for="channel-base">接口地址</label><div>
+        <input id="channel-base" v-model.trim="editing.base" type="url" required placeholder="https://api.example.com/v1"
+          :readonly="!!editing.bound" :aria-invalid="!!baseError" spellcheck="false" @input="suggestName" />
+        <p v-if="baseError" class="hint error-text" role="alert">{{ baseError }}</p>
+        <button v-if="editing.bound" type="button" class="inline-link" @click="edit()">添加新渠道</button>
+      </div></div>
+      <div class="settings-field"><label for="channel-key">API Key</label><div>
+        <input id="channel-key" v-model="key" type="password" autocomplete="new-password" :required="keyRequired" :placeholder="keyRequired ? '' : '留空保留原密钥'" />
+        <p v-if="editing.bound && key.trim()" class="hint">将更新 {{ editing.bound }} 个对话使用的密钥</p>
+      </div></div>
+      <div class="form-actions">
+        <button type="button" class="secondary-button" @click="cancel">取消</button>
+        <button class="primary-button" type="submit" :disabled="!!duplicate || !!baseError || !editing.name.trim() || (keyRequired && !key.trim())">保存</button>
+      </div>
+    </form>
+    <template v-else>
+      <div class="startup-row">
+        <label for="channel-switch">启用转发</label>
+        <span v-if="stage" class="channel-status" role="status" :class="{ 'error-text': catalog.conflict }">{{ stage }}</span>
+        <button v-if="catalog.conflict" class="inline-link" @click="refresh">重新检查</button>
+        <button v-else-if="catalog.restart || (catalog.enabled && !catalog.received)" class="quiet-button" aria-label="刷新接入状态" @click="refresh"><RefreshCw /></button>
+        <SwitchRoot id="channel-switch" class="channel-switch" :model-value="catalog.enabled" :disabled="busy || !catalog.channels.length || !!confirmAction || catalog.conflict"
+          @update:model-value="confirm($event ? 'enable' : 'disable')"><SwitchThumb class="channel-thumb" /></SwitchRoot>
+      </div>
+      <div v-if="confirmAction === 'enable' || confirmAction === 'disable'" class="channel-confirm">
+        <strong>{{ catalog.enabled ? '关闭转发？' : '在' + (computer || '本机') + '启用转发？' }}</strong>
+        <p v-if="catalog.enabled">重启 Codex 后恢复原供应商设置。保留渠道和对话选择。</p>
+        <template v-else>
+          <p>当前接入 · {{ catalog.provider || 'Codex 默认' }}　默认渠道 · {{ selected?.name }}</p>
+          <p v-if="count">保留 {{ count }} 个对话原有渠道</p>
+          <p>将修改本机接入设置。重启 Codex 后生效，使用期间请保持 Mobile 服务运行。</p>
+        </template>
+        <button ref="actionButton" class="secondary-button" @click="cancel">取消</button>
+        <button class="primary-button" @click="change(confirmAction)">{{ catalog.enabled ? '关闭转发' : '启用转发' }}</button>
+      </div>
+      <div v-if="catalog.channels.length" class="channel-group">
+        <div v-for="(item, index) in catalog.channels" :key="item.id" class="channel-row">
+          <span class="channel-icon" aria-hidden="true" :data-tint="index % 3">{{ Array.from(item.name)[0]?.toUpperCase() }}</span>
+          <button type="button" class="channel-label" :aria-label="'编辑 ' + item.name" :disabled="!!confirmAction" @click="edit(item)">
+            <strong>{{ item.name }}</strong><span v-if="item.id === catalog.defaultId" class="default-mark">默认</span>
+            <span class="hint" :title="item.base">{{ item.base }}</span>
+          </button>
+          <button v-if="item.bound" class="channel-status inline-link" :disabled="!!confirmAction" @click="showThreads(item)">{{ item.bound }} 个对话</button>
+          <span v-else class="channel-status">0 个对话</span>
+          <DropdownMenuRoot>
+            <DropdownMenuTrigger class="quiet-button" :aria-label="item.name + '的更多操作'" :disabled="busy || !!confirmAction"><Ellipsis /></DropdownMenuTrigger>
+            <DropdownMenuContent class="channel-menu" align="end" :side-offset="4" :collision-padding="10">
+              <DropdownMenuItem v-if="item.id !== catalog.defaultId" @select="change('default', item.id)">设为默认</DropdownMenuItem>
+              <DropdownMenuItem @select="edit(item)">编辑</DropdownMenuItem>
+              <DropdownMenuItem class="error-text" @select="confirm(item.id)">删除</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenuRoot>
+          <div v-if="confirmAction === item.id" class="channel-confirm">
+            <p v-if="item.bound">{{ item.bound }} 个对话仍在使用「{{ item.name }}」</p>
+            <p v-else-if="catalog.defaultId === item.id && catalog.channels.length > 1">请先设置其他默认渠道</p>
+            <p v-else-if="catalog.defaultId === item.id && (catalog.enabled || catalog.restart)">请先关闭转发并重启 Codex</p>
+            <p v-else>删除「{{ item.name }}」和已保存的密钥？</p>
+            <button class="secondary-button" @click="cancel">取消</button>
+            <button v-if="item.bound" class="primary-button" @click="showThreads(item)">查看关联对话</button>
+            <button v-else-if="catalog.defaultId !== item.id || (catalog.channels.length === 1 && !catalog.enabled && !catalog.restart)" class="primary-button" @click="change('delete', item.id)">确认删除</button>
+          </div>
+        </div>
+      </div>
+    </template>
+  </fieldset>
+  <p v-if="error" role="alert" class="error-text notice">{{ error }} <button v-if="!catalog" type="button" class="secondary-button" @click="change('list')">重试</button></p>
+</template>
+
+<style scoped>
+.channel-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.channel-heading div { min-width: 0; }
+.channel-heading p { display: flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.channel-heading svg { flex: none; width: 15px; height: 15px; }
+.channel-heading .add-channel { display: inline-flex; flex: none; align-items: center; gap: 7px; min-height: 36px; padding: 7px 13px; font-size: 13px; border-radius: 8px; }
+.channel-group { border: 1px solid var(--border); border-radius: 12px; background: var(--page); }
+.channel-group .channel-row { margin-inline: 18px; padding-block: 17px; }
+.channel-group .channel-row:first-child { border-top: 0; }
+.channel-list .channel-icon { display: grid; place-items: center; margin-right: 8px; width: 36px; height: 36px; border-radius: 10px; font-size: 15px; font-weight: 600; background: var(--sd-navigation, var(--indigo-3)); color: var(--sd-link, var(--indigo-11)); }
+.channel-list .channel-icon[data-tint="1"] { background: color-mix(in srgb, var(--online) 10%, var(--page)); color: var(--online); }
+.channel-list .channel-icon[data-tint="2"] { background: var(--hover); color: var(--muted); }
+.form-actions { display: flex; justify-content: end; padding-block: 12px; }
+.channel-list .form-actions button, .channel-confirm button { min-height: 36px; padding: 7px 16px; }
+.channel-list form { padding-top: 10px; }
+.channel-list input[readonly] { color: var(--muted); background: var(--panel); }
+.channel-list :is(input, button) { font-size: 14px; }
+.channel-list .channel-label { font-size: 15px; }
+.channel-list .startup-row .quiet-button { display: grid; place-items: center; min-width: 32px; min-height: 32px; padding: 0; }
+.channel-list .channel-status.error-text { color: var(--error); }
+.channel-list { padding: 0; margin: 0; border: 0; min-width: 0; }
+.channel-list .startup-row { justify-content: flex-start; gap: 10px; padding: 18px 0 22px; border-top: 1px solid var(--border); }
+.channel-list .startup-row label { font-size: 14px; font-weight: 500; cursor: pointer; }
+.channel-switch { display: flex; flex: none; align-items: center; width: 36px; height: 22px; padding: 3px; border: 0; margin-left: auto; border-radius: 12px; background: var(--slate-9); }
+.channel-switch[data-state="checked"] { background: var(--sd-link, var(--indigo-9)); }
+.channel-thumb { width: 16px; height: 16px; border-radius: 50%; background: white; transition: transform 150ms var(--ease); }
+.channel-thumb[data-state="checked"] { transform: translateX(14px); }
+.channel-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 6px; padding: 14px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.channel-label, .linked-thread, .inline-link { padding: 0; border: 0; text-align: left; background: transparent; color: inherit; }
+.channel-label { display: block; min-width: 0; overflow-wrap: anywhere; }
+.linked-thread { width: 100%; grid-template-columns: minmax(0, 1fr) auto; padding: 13px 4px; border-top: 1px solid var(--border); }
+.channel-back { display: flex; align-items: center; gap: 10px; margin: 0 0 12px -10px; overflow-wrap: anywhere; }
+.channel-menu { z-index: 50; padding: 4px; min-width: 138px; border-radius: 10px; background: var(--page); box-shadow: 0 5px 22px rgb(0 0 0 / .18), 0 0 0 1px var(--border); }
+.channel-menu [role="menuitem"] { padding: 9px 12px; outline: none; border-radius: 6px; font-size: 14px; cursor: pointer; }
+.channel-menu [data-highlighted], .linked-thread:hover { background: var(--hover); }
+.default-mark { display: inline-block; margin-left: 8px; padding: 1px 6px; font-size: 12px; border-radius: 5px; color: var(--sd-link, var(--indigo-11)); background: var(--indigo-3); }
+.channel-list .inline-link { color: var(--link); font-size: 13px; min-height: 34px; }
+.inline-link:hover:not(:disabled), button.channel-label:hover:not(:disabled) strong { text-decoration: underline; }
+.channel-row strong { font-weight: 550; }
+.channel-row .hint { margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.channel-group .channel-status { color: var(--muted); font-size: 13px; }
+.channel-list .inline-link:hover { color: var(--link); }
+.channel-status { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted); margin-right: 8px; }
+.channel-list svg { display: block; width: 16px; height: 16px; }
+.channel-row .quiet-button { display: grid; place-items: center; padding: 0; min-width: 34px; min-height: 34px; }
+@media (pointer: coarse) {
+  .channel-row .quiet-button, .channel-heading .add-channel, .channel-list .form-actions button, .channel-confirm button { min-width: 44px; min-height: 44px; }
+  .channel-switch { position: relative; }
+  .channel-switch::after { content: ''; position: absolute; inset: -11px -4px; }
+}
+@media (prefers-reduced-motion: reduce) { .channel-thumb { transition: none; } }
+@container (max-width: 640px) {
+  .channel-group .channel-row { margin-inline: 14px; }
+  .channel-list .startup-row { flex-wrap: wrap; }
+  .channel-heading .add-channel { min-height: 44px; }
+  .channel-menu [role="menuitem"] { padding-block: 12px; }
+  .channel-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .channel-row .channel-icon { display: none; }
+  .channel-row .channel-status { grid-row: 2; grid-column: 1; justify-self: start; min-height: 28px; }
+  .channel-row .quiet-button { grid-row: 1 / 3; grid-column: 2; }
+}
+.channel-confirm { grid-column: 1 / -1; padding-block: 12px; overflow-wrap: anywhere; }
+.channel-confirm p { margin: 6px 0 14px; }
+.primary-button { margin-left: 10px; }
+</style>

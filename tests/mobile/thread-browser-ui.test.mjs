@@ -59,6 +59,64 @@ test('改词期间旧结果不能点击打开，当前结果到达后恢复操�
   assert.equal(f.emitted[0][0], 'select');
 });
 
+test('管理对话结束后保留原行，行移除后焦点移到旁边，并跳过置顶标题', async t => {
+  const f = fixture(t);
+  const catalogRows = [{ ...entries(1)[0], pinnedIndex: 1 }, ...entries(4).slice(1)];
+  f.catalog.threads.value = catalogRows;
+  await vue.nextTick();
+  const button = () => ({ isConnected: true, focus() { document.activeElement = this; } });
+  const original = button(), next = button(), previous = button();
+  f.element.querySelector = selector => ({
+    '[data-row-index="1"]': previous, '[data-row-index="2"]': next,
+  })[selector];
+
+  f.app.manage(catalogRows[1], { currentTarget: original });
+  assert.equal(document.activeElement, original);
+  const [, , restoreFirst] = f.emitted.at(-1);
+  document.activeElement = null;
+  assert.equal(await restoreFirst(), true);
+  assert.equal(document.activeElement, original);
+
+  original.isConnected = false;
+  f.catalog.threads.value = [catalogRows[0], catalogRows[2]];
+  assert.equal(await restoreFirst(), true);
+  assert.equal(document.activeElement, next, '前一行是置顶项，优先移向后一条聊天');
+
+  f.app.manage(catalogRows[2], { currentTarget: next });
+  const [, , restoreLast] = f.emitted.at(-1);
+  next.isConnected = false;
+  f.catalog.threads.value = [catalogRows[0]];
+  assert.equal(await restoreLast(), true);
+  assert.equal(document.activeElement, previous, '最后一条消失后回到上一条，跳过置顶标题');
+
+  const pinned = button(), firstRecent = button();
+  f.catalog.threads.value = catalogRows;
+  f.app.manage(catalogRows[0], { currentTarget: pinned });
+  const [, , restorePinned] = f.emitted.at(-1);
+  pinned.isConnected = false;
+  f.catalog.threads.value = catalogRows.slice(1);
+  f.element.querySelector = selector => selector === '[data-row-index="0"]' ? firstRecent : null;
+  assert.equal(await restorePinned(), true);
+  assert.equal(document.activeElement, firstRecent, '唯一置顶归档后，标题与原行一同消失，仍回到原来的下一条');
+});
+
+test('搜索只剩的一条聊天被移除后回到取消，普通空目录交回上层入口', async t => {
+  const f = fixture(t, { searchMode: true, query: '聊天' });
+  const thread = entries(1)[0];
+  f.catalog.threads.value = [thread];
+  const opener = { isConnected: true, focus() {} };
+  const cancel = vue.markRaw({ focus() { document.activeElement = this; } });
+  f.app.searchClose.value = cancel;
+  f.app.manage(thread, { currentTarget: opener });
+  const [, , restore] = f.emitted.at(-1);
+  opener.isConnected = false;
+  f.catalog.threads.value = [];
+  assert.equal(await restore(), true);
+  assert.equal(document.activeElement, cancel);
+  f.app.searchClose.value = undefined;
+  assert.equal(await restore(), false);
+});
+
 test('下拉刷新要求顶部纵向意图，横滑和短拖不刷新', async t => {
   const f = fixture(t); await vue.nextTick();
   for (const [x,y] of [[100,100],[0,30]]) {

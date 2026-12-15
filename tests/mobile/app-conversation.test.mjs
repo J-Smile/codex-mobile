@@ -9,6 +9,7 @@ import { computed, effectScope, isReactive, nextTick, reactive, ref, shallowRef,
 import { threadUrl } from '../../apps/mobile/src/api.ts';
 import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
+import { threadActive } from '../../apps/mobile/src/features/threads/useThreadCatalog.ts';
 import { chatCreationRequestText } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import { captureReadingPlace, restoreReadingPlace } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
@@ -19,6 +20,7 @@ const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
 const methods = new Set(['mergeTurns', 'cancelHistory', 'reconcilePending', 'applySnapshot', 'applyUpdate', 'loadOlder', 'activateConversation', 'openProjects', 'send', 'sendMessage', 'resumeTurn', 'scrollBottom', 'onScroll', 'canReloadApp', 'prepareDeviceSwitch', 'preserveBeforeReload', 'submissionContext', 'submissionReason']);
 const declarations = new Set(['turns', 'view', 'afterSearchClosed', 'historyRequest', 'historyGap', 'restoringFrame', 'bottomScroll', 'bottomScrollKey', 'visibleConnectionError', 'visibleError', 'directSubagentInputError', 'subagentInputRejected', 'retryMessages', 'pendingSends', 'sending', 'draftKey', 'draft', 'hasMessage', 'active', 'resumableTurn', 'composerAction', 'conversationHistory', 'firstTurnPending', 'createdThread', 'createdDrafts', 'sendDisabledReason']);
 methods.add('captureDraft');
+declarations.add('shouldQueue');
 methods.add('deferUntilSearchCloses');
 declarations.add('arrivingTurns');
 for (const name of ['visiblePending', 'pendingBubbles', 'sendingNativeText', 'currentMessageReceipt']) declarations.add(name);
@@ -30,8 +32,15 @@ methods.add('captureHistoryAnchor');
 methods.add('currentReadingPlace');
 methods.add('restoreHistoryAnchor');
 methods.add('releaseHistoryAnchor');
+methods.add('beginReadingScroll');
+methods.add('userScrolledBack');
+methods.add('rememberFollowedScroll');
+methods.add('markDraftEdited');
+declarations.add('draftEdits');
 declarations.add('historyAnchor');
 declarations.add('readingTimer');
+declarations.add('readingScroll');
+declarations.add('followedScroll');
 const selected = ast.statements.filter(node => {
   if (ts.isFunctionDeclaration(node)) return methods.has(node.name?.text);
   if (ts.isVariableStatement(node)) return node.declarationList.declarations.some(entry => declarations.has(entry.name.getText(ast)));
@@ -48,7 +57,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   const state = {
     creationSource: ref('source'),
     capabilities: ref({ send: true, create: true, resume: true, interrupt: true, images: true, queue: true }), operationsReady: ref(true), unresolvedOperations: ref([]),
-    modelSelection: ref({}), modelDrafts: reactive({}),
+    modelSelection: ref({}), modelPicker: ref(), modelDrafts: reactive({}),
     authenticated: ref(true), selectedId: ref('child'), selectedProjectId: ref('project'),
     selectedThread: ref({ id: 'child', title: '子对话' }), threads: ref([]),
     historyCursor: ref(null), changedFileCount: ref(undefined), loadingHistory: ref(false), historyError: ref(''),
@@ -82,6 +91,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
     },
   });
   const bindings = {
+    threadActive,
     readRetryMessages: () => [], persistRetryMessages() {}, loadOperations: async () => {}, ApiError: class ApiError extends Error {},
     ...state, useCreatedThread, captureReadingPlace, restoreReadingPlace, knownThreads: state.threads, request, computed, reactive, ref, shallowRef, nextTick, watch, threadUrl, mergeStreamUpdate, props: {},
     requestAnimationFrame: callback => { void nextTick(callback); return 1; },
@@ -265,18 +275,49 @@ test('委派按本次图片和模型投递，保留后来输入，入队不显�
   assert.deepEqual(app.draftImages.value.map(image => image.id), ['next']);
 });
 
-test('原生通道忙时仍可追加文字，不使用 CLI 队列且图片草稿保留', async t => {
+test('旧连接忙时不能静默改成追加，文字与图片草稿保留', async t => {
   const calls=[];
   const app=fixture(t,async(url,options)=>{calls.push(JSON.parse(options.body));return {queued:false};});
   app.capabilities.value={send:true,native:true,interrupt:false};
   app.turns.value=[{id:'busy',status:'inProgress',items:[]}];
-  assert.equal(app.composerAction.value.label,'发送追加消息');
-  assert.equal(app.composerAction.value.disabled,false);
+  assert.equal(app.composerAction.value.label,'加入队列');
+  assert.equal(app.composerAction.value.disabled,true);
+  const original = app.draft.value;
   await app.send();
-  assert.equal(calls[0].mode,'now');assert.equal(app.pendingMessages.value.length,0);
+  assert.equal(calls.length,0);
+  assert.equal(app.draft.value, original);
+  assert.match(app.error.value, /不支持排队/);
   app.draft.value='带图片';app.draftImages.value=[{id:'image',name:'test.png'}];
-  await app.send();assert.equal(calls.length,1);assert.equal(app.draftImages.value.length,1);
+  await app.send();assert.equal(calls.length,0);assert.equal(app.draftImages.value.length,1);
   assert.equal(app.draft.value,'带图片');
+});
+test('聊天状态先于轮次到达时普通输入仍排队，空闲后直接发送', async t => {
+  const calls = [];
+  const app = fixture(t, async (url, options) => {
+    const { mode } = JSON.parse(options.body);
+    calls.push(mode);
+    return { queued: mode === 'queue' };
+  });
+  for (const status of ['active', { type: 'active', activeFlags: [] }, 'idle']) {
+    app.selectedThread.value.status = status;
+    app.draft.value = '下一条消息';
+    assert.equal(app.composerAction.value.label, status === 'idle' ? '发送消息' : '加入队列');
+    await app.send();
+  }
+  assert.deepEqual(calls, ['queue', 'queue', 'now']);
+});
+test('仅文字连接由目标电脑托管，保留原聊天身份且不做即时追加', async t => {
+  const calls = [];
+  const app = fixture(t, async (url, options) => { calls.push({url, ...JSON.parse(options.body)}); return { queued: true }; });
+  app.capabilities.value = { send: true, native: true, queue: true, bridgeQueue: true };
+  app.turns.value = [{ id: 'busy', status: 'inProgress', items: [] }];
+  assert.equal(app.composerAction.value.label, '加入队列');
+  await app.send();
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /threads\/child\/messages$/);
+  assert.equal(calls[0].mode, 'queue');
+  assert.equal(calls[0].bridgeQueue, true);
+  assert.equal(app.pendingMessages.value.length, 0);
 });
 test('同实例原生消息通道接入控制后，忙时提交官方队列', async t => {
   const calls = [];
@@ -302,10 +343,12 @@ test('聊天正文按快照替换保持浅引用，追加和结束状态仍更�
   const app = fixture(t, () => assert.fail('本地合并不发出请求'));
   const previous = { id: 'older', status: 'completed', items: [{ id: 'old-answer', type: 'agentMessage', text: '历史正文' }] };
   const current = { id: 'current', status: 'inProgress', items: [{ id: 'answer', type: 'agentMessage', text: '开始' }] };
-  app.applySnapshot({ ...snapshot(1, 2, null), turns: [previous, current] });
+  const live = snapshot(1, 2, null);
+  app.applySnapshot({ ...live, capabilities: { ...live.capabilities, queue: true }, turns: [previous, current] });
   const reading = app.capture();
   assert.equal(app.turns.value[0], previous);
   assert.equal(isReactive(app.turns.value[1].items[0]), false);
+  assert.equal(app.composerAction.value.label, '加入队列');
   assert.equal(app.composerAction.value.disabled, false);
   app.applyUpdate({ connection: 'live', textAppends: [{ turnId: 'current', itemId: 'answer', offset: 2, text: '，继续' }] });
   await nextTick();
@@ -393,6 +436,22 @@ test('已完成、主动停止、运行中、旧轮次和断线状态不发起�
   assert.equal(app.composerAction.value.disabled, true);
   await app.resumeTurn('latest');
   await app.send();
+});
+
+test('已有待发消息时不显示继续任务，也不能手动重发上一轮', async t => {
+  const app = fixture(t, () => assert.fail('应由目标电脑接续队列'));
+  app.draft.value = '';
+  app.queueState.value = { messages: [{ id: 'next' }] };
+  for (const status of ['failed', 'interrupted']) {
+    app.turns.value = [{ id: 'previous', status, error: 'HTTP 429', items: [] }];
+    assert.equal(app.resumableTurn.value, undefined);
+    assert.equal(app.composerAction.value.disabled, true);
+    assert.notEqual(app.composerAction.value.label, '继续任务');
+    await app.resumeTurn('previous');
+    await app.send();
+  }
+  app.queueState.value = { messages: [] };
+  assert.equal(app.composerAction.value.label, '继续任务');
 });
 
 test('未开放的异常继续入口保持禁用，输入新消息后仍能正常发送', async t => {
@@ -656,6 +715,34 @@ test('未知发送结果阻止同内容和改写内容再次投递，保留草�
   assert.equal(app.composerAction.value.disabled, true);
 });
 
+test('发送回执只清理未再编辑的草稿，改回同文、切聊天或投递失败时保留新输入', async t => {
+  for (const { edits, switchChat, rejected, expected } of [
+    { edits: [], expected: '' },
+    { edits: ['第二段'], expected: '第二段' },
+    { edits: ['第二段', '第一段'], expected: '第一段' },
+    { edits: ['第一段'], expected: '第一段' },
+    { edits: ['第二段', '第一段'], switchChat: true, expected: '第一段' },
+    { edits: [], rejected: true, expected: '第一段' },
+  ]) {
+    const receipt = deferred();
+    const writes = [];
+    const app = fixture(t, (url, options) => { writes.push([url, JSON.parse(options.body).prompt]); return receipt.promise; });
+    app.draft.value = '第一段';
+    const sending = app.send();
+    for (const edit of edits) app.draft.value = edit;
+    if (switchChat) {
+      app.selectedId.value = 'other';
+      app.draft.value = '另一个聊天';
+    }
+    if (rejected) receipt.reject(new Error('未取得回执'));
+    else receipt.resolve({ accepted: true });
+    await sending;
+    assert.deepEqual(writes, [['/api/threads/child/messages', '第一段']]);
+    assert.equal(app.drafts.child, expected);
+    if (switchChat) assert.equal(app.draft.value, '另一个聊天');
+  }
+});
+
 test('只读能力阻止发送与续接但保留阅读和草稿', async t => {
   let calls = 0;
   const app = fixture(t, async () => { calls++; });
@@ -888,6 +975,42 @@ test('离开底部即提供返回入口，阅读时保留位置，点击后立�
   app.applySnapshot({ thread: { id: 'child' }, turns: turns(21, 22), connection: 'live' });
   await settled();
   assert.equal(app.scroller.value.scrollTop, app.scroller.value.scrollHeight);
+});
+
+test('轻微上翻暂停流式跟随，视口变化保留跟随，手动回到底部可恢复', async t => {
+  const app = fixture(t, () => assert.fail('滚动不会写入'));
+  app.turns.value = turns(1, 20);
+  const list = app.scroller.value;
+  list.scrollTop = list.scrollHeight - list.clientHeight;
+  app.onScroll();
+  list.clientHeight -= 70;
+  app.onScroll();
+  assert.equal(app.stickToBottom.value, true, '键盘或布局改变可视高度时继续跟随');
+  list.scrollTop = list.scrollHeight - list.clientHeight;
+  app.beginReadingScroll({ deltaY: -60 });
+  list.scrollTop -= 60;
+  const readingTop = list.scrollTop;
+  app.turns.value = [...app.turns.value, ...turns(21, 21)];
+  app.scrollBottom();
+  await settled();
+  assert.equal(app.stickToBottom.value, false);
+  assert.equal(app.newOutput.value, true);
+  assert.equal(list.scrollTop, readingTop, '同一帧到达的流式内容不能覆盖上翻');
+  app.beginReadingScroll({ deltaY: 240 });
+  list.scrollTop = list.scrollHeight - list.clientHeight;
+  app.onScroll();
+  assert.equal(app.stickToBottom.value, true);
+  app.turns.value = [...app.turns.value, ...turns(22, 22)];
+  app.scrollBottom();
+  await settled();
+  assert.equal(list.scrollTop, list.scrollHeight);
+  list.scrollTop = list.scrollHeight - list.clientHeight;
+  app.onScroll();
+  list.scrollTop -= 60;
+  app.onScroll();
+  assert.equal(app.stickToBottom.value, false, '拖动滚动条也停止跟随');
+  await app.scrollBottom(true);
+  assert.equal(list.scrollTop, list.scrollHeight, '已有的回到最新仍可强制跟随');
 });
 
 const navigationMethods = new Set([

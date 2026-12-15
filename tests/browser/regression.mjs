@@ -428,7 +428,7 @@ async function verifyMessageHandoff(page) {
     return message;
   }
   const first = await send();
-  await page.getByText('正在发送，请等待回执。', { exact: true }).waitFor();
+  await page.getByText('正在发送', { exact: true }).waitFor();
   first.accept();
   await receipt.waitFor();
   assert.equal(await official.count(), 0);
@@ -448,8 +448,14 @@ async function verifyMessageHandoff(page) {
   await page.waitForFunction(() => document.querySelector('[aria-label="消息内容"]').textContent === '');
   assert.equal(await official.count(), 2);
   assert.equal(await receipt.count(), 0, '正式输入已出现，迟到的回执不应重新挂上提示');
+  const third = await send();
+  await input.fill('等待期间写的新内容');
+  await input.fill('同一段输入');
+  third.accept();
+  await receipt.waitFor();
+  assert.equal(await input.innerText(), '同一段输入', '旧回执只清理原草稿，后来重新输入的同文仍待发送');
   const writes = calls.filter(call => call.scenario === scenario.name && call.viewport === scenario.width && call.path.endsWith('/messages'));
-  assert.deepEqual(writes.map(call => call.input.requestId), [first.id, second.id]);
+  assert.deepEqual(writes.map(call => call.input.requestId), [first.id, second.id, third.id]);
 }
 
 async function verifySubmission(page) {
@@ -1096,7 +1102,7 @@ try {
     const page = await context.newPage();
     page.setDefaultTimeout(12_000);
     page.on('pageerror', error => pageErrors.push({ scenario: scenario.name, width: viewport.width, message: error.message }));
-    const result = { scenario: scenario.name, ids: ['UI-009', 'UI-010', 'UI-035', 'SEND-003'], viewport, status: 'passed' };
+    const result = { scenario: scenario.name, ids: ['UI-009', 'UI-010', 'UI-035', 'UI-037', 'SEND-003'], viewport, status: 'passed' };
     try {
       await page.goto(origin + '/?workspace=desktop');
       await page.getByRole('heading', { name: '一起完成下一件事' }).waitFor();
@@ -1109,11 +1115,20 @@ try {
       const title = await page.locator('.chat-header h1').boundingBox();
       const projectLabel = await page.locator('.chat-header .cwd-label').boundingBox();
       assert.ok(projectLabel.x + projectLabel.width < title.x && Math.abs(projectLabel.y - title.y) <= 1, '项目与标题同一行');
+      assert.ok(await page.locator('.composer .permission-control svg').isVisible(), '窄窗隐藏权限文字时仍有图标');
+      await page.locator('.model-button').click();
+      await page.locator('#chat-model').click();
+      await page.getByRole('option', { name: '输入模型 ID…' }).waitFor();
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(() => document.activeElement?.id === 'chat-model');
+      await page.getByRole('button', { name: '关闭模型设置' }).click();
+      await page.locator('#chat-model').waitFor({ state: 'hidden' });
       if (viewport.width >= 1180) {
         await actions.waitFor();
         const panel = await page.locator('#chat-options').boundingBox();
         const form = await page.locator('form.composer').boundingBox();
         assert.ok(form.x + form.width < panel.x && panel.x + panel.width <= viewport.width, '常驻面板与输入区分栏');
+        assert.ok(Math.abs(panel.x + panel.width - viewport.width) <= 1 && Math.abs(panel.y + panel.height - viewport.height) <= 1, '常驻面板贴靠右侧和底部');
         assert.equal(await page.getByRole('button', { name: '关闭菜单' }).count(), 0);
         await page.getByRole('button', { name: '收起对话面板' }).click();
         await actions.waitFor({ state: 'hidden' });

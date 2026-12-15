@@ -14,21 +14,22 @@ const methods = new Set(['createGoal', 'changeMode', 'stopTurn', 'delegate', 'op
 const compiled = ts.transpileModule(ast.statements.filter(node => ts.isFunctionDeclaration(node) && methods.has(node.name?.text))
   .map(node => node.getText(ast)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 
-function fixture(t) {
+function fixture(t, { desktopWorkspace = false, coarse = true } = {}) {
   const state = {
     capabilities: ref({}), operationsReady: ref(true), error: ref(''), notice: ref(''),
     draft: ref('保留目标和草稿'), selectedId: ref('chat'), streamStatus: ref('connected'),
     selectedThread: ref({ id: 'chat', goal: { objective: '进行中的目标', status: 'active' }, model: 'fixture-model', mode: 'plan' }),
     turns: ref([{ id: 'turn', status: 'inProgress' }]), stopping: ref(false),
-    goalOpen: ref(false), contextOpen: ref(false), delegationOpen: ref(false),
+    goalOpen: ref(false), contextOpen: ref(false), contextSearchFirst: ref(true), delegationOpen: ref(false),
     sending: ref(false), resuming: ref(false), imagesUploading: ref(false), imageErrors: ref(false), composerMenu: ref(false),
-    draftText: ref('@'), composer: ref(null), voice: { clear() {}, busy: ref(false) },
+    draftText: ref('@'), composer: ref(null), composerPlus: ref(null), voice: { clear() {}, busy: ref(false) },
     newChat: ref(false), draftKey: ref('chat'), hasMessage: ref(true), resumableTurn: ref(),
     draftImages: ref([]), firstTurnPending: ref(false), delegationError: ref(''),
   };
   const submissions = submissionFixture(t, () => assert.fail('关闭的控制入口不能发出请求'));
   submissions.operationsReady.value = true;
-  const bindings = { ...state, submissions, request: () => assert.fail('关闭的控制入口不能发出请求'),
+  const bindings = { ...state, submissions, nextTick, props: { desktopWorkspace }, matchMedia: () => ({ matches: coarse }),
+    request: () => assert.fail('关闭的控制入口不能发出请求'),
     sendMessage: () => assert.fail('关闭的委派入口不能发送消息'),
     attachments: { clear: () => assert.fail('不能清空附件') } };
   return { ...state, ...new Function(...Object.keys(bindings), compiled + '\nreturn { ' + [...methods].join(', ') + ' };')(...Object.values(bindings)) };
@@ -39,6 +40,34 @@ test('新目标直接拒绝，既不创建聊天也不绑定目标，保留原�
   await assert.rejects(f.createGoal({ objective: '新的目标', tokenBudget: 6400 }), /请在官方 Codex/);
   assert.equal(f.draft.value, '保留目标和草稿');
   assert.equal(f.selectedId.value, 'chat');
+});
+
+test('触屏上下文菜单先点选已有候选，键入 @、仅支持查询或桌面入口先搜索', async t => {
+  const mobile = fixture(t);
+  let plusFocused = 0;
+  mobile.composerPlus.value = { focus() { plusFocused++; } };
+  mobile.capabilities.value = { contextReferences: true, contextPlugins: true };
+  mobile.openContext();
+  assert.equal(mobile.contextOpen.value, true);
+  assert.equal(mobile.contextSearchFirst.value, false);
+  assert.equal(plusFocused, 1);
+  let editorSynced = 0;
+  mobile.composer.value = { selectionStart: () => 1, sync: () => { editorSynced++; } };
+  mobile.onComposerInput({ data: '@', isComposing: false });
+  assert.equal(mobile.contextSearchFirst.value, true);
+  assert.equal(mobile.draftText.value, '');
+  await nextTick();
+  assert.equal(editorSynced, 1);
+
+  mobile.capabilities.value = { contextReferences: true };
+  mobile.openContext();
+  assert.equal(mobile.contextSearchFirst.value, true);
+  for (const input of [{ desktopWorkspace: true }, { coarse: false }]) {
+    const desktop = fixture(t, input);
+    desktop.capabilities.value = { contextReferences: true, contextPlugins: true };
+    desktop.openContext();
+    assert.equal(desktop.contextSearchFirst.value, true);
+  }
 });
 
 test('执行和规划切换不再清除已有目标或修改设置', async t => {
@@ -76,13 +105,13 @@ test('新目标只创建一次并等首轮确认，目标成功才清理原草�
   t.after(() => previous ? Object.defineProperty(globalThis, 'sessionStorage', previous) : delete globalThis.sessionStorage);
   const goalDrafts = useGoalDrafts('test-desktop');
   const state = {capabilities:ref({goals:true}),newChat:ref(true),draftKey:ref('new:project'),draft:ref('原草稿'),drafts:{'new:project':'原草稿'},
-    draftParts:ref({contexts:[],text:'原草稿'}),modelSelection:ref({}),modelDrafts:{},creationSource:ref('source'),selectedProjectId:ref('project'),
+    draftParts:ref({contexts:[],text:'原草稿'}),modelSelection:ref({}),modelPicker: ref(), modelDrafts:{},creationSource:ref('source'),selectedProjectId:ref('project'),
     selectedId:ref(''),goalOpen:ref(false),firstTurnPending:ref(true),authenticated:ref(true),recoveredCreations:ref([{id:'operation'}])};
   const scope = effectScope();
   t.after(() => scope.stop());
   const createdThread = scope.run(() => useCreatedThread({ recoveredCreations: state.recoveredCreations, acknowledgeCreation() {} },
     () => state.selectedId.value, () => state.authenticated.value, () => true));
-  const bindings = {...state, createdThread, matchesGoal, goalDrafts, composeDraftContext, submissionReason:()=>'',
+  const bindings = {...state, draftEdits: new Map(), createdThread, matchesGoal, goalDrafts, composeDraftContext, submissionReason:()=>'',
     attachments:{readyImages:()=>[],clear:()=>calls.push('cleared')},
     submissions:{createChat:async (_source, _project, input, started)=>{
       started('operation'); calls.push({kind:'create', input});

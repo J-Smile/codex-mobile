@@ -185,6 +185,15 @@ impl Session {
         // Connection establishment is retriable; a sent RPC is never replayed.
         self.connect().await?.rpc(method, params).await
     }
+    pub(crate) fn runtime_id(&self) -> Option<String> {
+        self.current
+            .read()
+            .unwrap()
+            .as_ref()
+            .filter(|c| c.is_alive())
+            .and_then(|c| c.native_tools().unwrap_or_else(|| c.clone()).runtime_id())
+    }
+
     pub fn status(&self) -> Value {
         // 连接探测可能耗时，状态只读取当前已建立的连接。
         let current = self.current.read().unwrap().clone();
@@ -247,8 +256,10 @@ impl Session {
                     })
         };
         // 全局桌面目录没有无上下文入口，不借任意聊天或临时控制线程代替。
-        json!({"readLive":connected,"send":connected,"queue":controls,"catalog":false,
+        json!({"readLive":connected,"send":connected,"queue":connected,"bridgeQueue":connected && !controls,"catalog":false,
             "catalogEvents":connected && self.catalog_events_supported(),
+            "channelBinding":controls && self.current.read().unwrap().as_ref()
+                .is_some_and(|connection| connection.initialized["codexMobileChannelBinding"] == true),
             "native":native,"create":native,"images":controls && self.current.read().unwrap().as_ref()
                 .is_some_and(|connection| connection.initialized["codexMobileNativeImages"] == true),
             "imageReferences":false,

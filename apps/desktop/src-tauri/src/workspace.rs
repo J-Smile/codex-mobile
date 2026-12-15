@@ -116,6 +116,7 @@ pub(crate) async fn open_workspace(
     state: State<'_, AppState>,
     target: WorkspaceTarget,
     theme: Option<WorkspaceTheme>,
+    thread_id: Option<String>,
 ) -> Result<()> {
     let _opening = state.workspace_open.lock().await;
     let (label, mut url, bridge) = match target {
@@ -151,6 +152,12 @@ pub(crate) async fn open_workspace(
     url.query_pairs_mut()
         .append_pair("workspace", "desktop")
         .append_pair("client", "native");
+    if let Some(id) = &thread_id {
+        if bridge.is_none() || id.is_empty() {
+            return Err(BridgeError::invalid("请在本机打开关联对话。"));
+        }
+        url.query_pairs_mut().append_pair("thread", id);
+    }
     let origin = url.origin();
     let window = app
         .get_window("main")
@@ -165,7 +172,7 @@ pub(crate) async fn open_workspace(
                     ensure_remote_session(&view, &state, &url).await?
                 };
                 if renewed {
-                    view.navigate(if bridge.is_some() {
+                    view.navigate(if bridge.is_some() && thread_id.is_none() {
                         current
                     } else {
                         url.clone()
@@ -185,6 +192,11 @@ pub(crate) async fn open_workspace(
                 resize(&window)?;
                 if let Some(theme) = theme {
                     view.eval(theme_script(theme)).map_err(window_error)?;
+                }
+                if !renewed && bridge.is_some() {
+                    let detail = serde_json::json!(thread_id);
+                    view.eval(format!("window.dispatchEvent(new CustomEvent('codex-local-workspace', {{detail: {detail}}}));"))
+                        .map_err(window_error)?;
                 }
                 view.show().map_err(window_error)?;
                 return view.set_focus().map_err(window_error);

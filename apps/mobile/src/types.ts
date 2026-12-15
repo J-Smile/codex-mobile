@@ -1,4 +1,5 @@
 export interface MessageModel {
+  channelId?: string;
   model?: string;
   thinking?: string;
 }
@@ -42,6 +43,7 @@ export interface Turn {
   completedAt?: number | null;
   durationMs?: number | null;
   error?: unknown;
+  retrying?: boolean;
   plan?: {
     explanation?: string | null;
     steps: { step: string; status: 'pending' | 'inProgress' | 'completed' }[];
@@ -92,6 +94,7 @@ import type { PendingInteraction } from './features/conversation/interactions';
 export type MessageMode = 'now' | 'queue';
 export type QueuedMessage = {
   id: string;
+  sending?: boolean;
   prompt: string;
   status: string;
   createdAt?: number;
@@ -99,4 +102,9 @@ export type QueuedMessage = {
   attachmentCount?: number;
   images?: string[];
 };
-export type QueueSnapshot = { revision: string; messages: QueuedMessage[] };
+export type QueueSnapshot = {
+  revision: string;
+  messages: QueuedMessage[];
+  error?: string | null;
+  bridgeQueue?: boolean;
+};

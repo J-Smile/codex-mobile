@@ -119,7 +119,7 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
 
   function blocked(target: string) {
     if (!operationsReady.value) return operationsError.value ? '操作状态尚未核对，请先重新核对。' : '正在核对发送状态，草稿已保留。';
-    if (pendingSends.has(target)) return '正在发送，请等待回执。';
+    if (pendingSends.has(target)) return '正在发送';
     if (unresolvedOperations.value.some(operation => operation.target === target)) return '此前操作结果尚未确认，请先核对原聊天。';
     if (recoveredCreations.value.some(operation => operation.target === target)) return '聊天已创建，请先查看原聊天。';
     if (identities.has(target)) return '此前操作结果待确认，请先重新核对。';
@@ -127,7 +127,7 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
   }
   function readiness(target: string, hasContent: boolean, imageCount: number, missingSource = false) {
     const state = readContext(target);
-    if (state.resuming) return '正在继续上一任务，请等待回执。';
+    if (state.resuming) return '正在继续上一任务';
     if (!target) return '请先选择聊天。';
     if (state.firstTurnPending) return '正在核对新聊天首轮，请稍候。';
     if (!state.capable) return '当前连接暂不支持此操作，草稿会保留。';
@@ -190,7 +190,7 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
     return operation;
   }
 
-  async function sendMessage(threadId: string, input: MessageInput & { mode: MessageMode }, started?: (id: string) => void) {
+  async function sendMessage(threadId: string, input: MessageInput & { mode: MessageMode; bridgeQueue?: boolean; steer?: boolean }, started?: (id: string) => void) {
     const { result } = await submit<{ queued?: boolean; queue?: QueueSnapshot }>({
       target: threadId, kind: 'message', url: threadUrl(threadId, 'messages'), input, started,
     });

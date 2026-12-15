@@ -998,7 +998,7 @@ async fn shared_submissions_preserve_receipts_across_duplicates_and_reopened_del
             let image = images
                 .save(&[137, 80, 78, 71, 13, 10, 26, 10], "synthetic.png")
                 .unwrap();
-            let input = json!({"prompt":"原生单次投递","images":[image["id"]],"requestId":"shared-send-once","mode":"now"});
+            let input = json!({"prompt":"原生单次投递","images":[image["id"]],"requestId":"shared-send-once","mode":"now","steer":active});
             for reopening in 0..2 {
                 let desktop = desktop(&f).await;
                 let (peer, native) = crate::native_test_support::NativePipe::start(&f.paths).await;
@@ -1020,6 +1020,7 @@ async fn shared_submissions_preserve_receipts_across_duplicates_and_reopened_del
                     delivery.clone(),
                     desktop.session.clone(),
                     desktop.clone(),
+                    std::sync::Arc::new(crate::channels::Channels::new(f.paths.clone(), 4319)),
                     images.clone(),
                 );
                 for _ in 0..2 {
@@ -1059,6 +1060,41 @@ async fn shared_submissions_preserve_receipts_across_duplicates_and_reopened_del
                 .any(|call| call["params"]["tool"] == "send_message_to_thread"));
         }
     }
+}
+
+#[tokio::test]
+async fn ordinary_send_queues_when_the_desktop_has_already_started_a_turn() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let id = crate::native_test_support::CHAT;
+    mock.set_thread(id, support::official_thread(id, true))
+        .await;
+    let desktop = desktop(&f).await;
+    let (_peer, native) = crate::native_test_support::NativePipe::start(&f.paths).await;
+    desktop
+        .session
+        .connect()
+        .await
+        .unwrap()
+        .bind_official(native)
+        .unwrap();
+    let result = desktop
+        .submit_message(
+            id,
+            "等上一轮完成",
+            "ordinary-send",
+            &[],
+            &MessageModel::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["status"], "queued");
+    assert_eq!(mock.count("thread/queue/add").await, 1);
+    assert_eq!(mock.count("turn/steer").await, 0);
+    assert_eq!(mock.count("turn/start").await, 0);
+    desktop.close().await;
+    desktop.session.close().await;
 }
 
 #[tokio::test]

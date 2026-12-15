@@ -22,8 +22,9 @@ function fixture(t, request) {
     usageOpen: ref(false), historyCursor: ref('older'), changedFileCount: ref(3), newChat: ref(false),
     connectionError: ref(''), composerMenu: ref(false), chatMenu: ref(false), contextOpen: ref(false), notice: ref(''),
     interactionReplies: ref(new InteractionReplyState()), interactions: ref([{ id: 'question' }]), interactionState: ref({ expanded: true, pending: true }),
-    delegationOpen: ref(false), threads: ref([{ id: 'fixture-chat' }]),
+    delegationOpen: ref(false), projectPickerOpen: ref(true), threads: ref([{ id: 'fixture-chat' }]),
     pendingMessages: ref([]), drafts: { 'fixture-chat': '保留的草稿' }, modelDrafts: { 'fixture-chat': {model:'selected-model'} },
+    recipients: { 'fixture-chat': { id: 'one', name: '工作' } },
   };
   const cleared = [];
   let entries = 0;
@@ -31,7 +32,7 @@ function fixture(t, request) {
   submissions.operationsReady.value = true;
   const bindings = { ...state, InteractionReplyState, submissions, request, ApiError, threadUrl, nextTick, enterApp: async () => { entries++; },
     voice: { clear: () => cleared.push('voice') }, conversationHistory: { clear: () => cleared.push('history') },
-    goalDrafts: { clear() {} }, createdDrafts: new Map(), attachments: { clearAll: () => cleared.push('attachments') } };
+    goalDrafts: { clear() {} }, createdDrafts: new Map(), draftEdits: new Map(), attachments: { clearAll: () => cleared.push('attachments') } };
   const actions = new Function(...Object.keys(bindings), compiled + '\nreturn { login, disconnectBrowser, stopTurn, openDesktop };')(...Object.values(bindings));
   return { ...state, ...actions, submissions, cleared, get entries() { return entries; } };
 }
@@ -76,16 +77,19 @@ test('断开失败在设置内保留错误与草稿，重试成功后才清理�
   assert.equal(f.settingsOpen.value, true);
   assert.equal(f.authenticated.value, true);
   assert.equal(f.drafts['fixture-chat'], '保留的草稿');
+  assert.equal(f.recipients['fixture-chat'].id, 'one');
   assert.deepEqual(f.interactionState.value, { expanded: true, pending: true });
   assert.deepEqual(f.cleared, ['voice']);
   assert.equal(f.submissions.operationsReady.value, true);
   await f.disconnectBrowser();
   assert.equal(f.disconnectError.value, '');
   assert.equal(f.settingsOpen.value, false);
+  assert.equal(f.projectPickerOpen.value, false);
   assert.equal(f.authenticated.value, false);
   assert.equal(f.changedFileCount.value, undefined);
   assert.deepEqual(f.interactionState.value, { expanded: false, pending: false });
   assert.deepEqual(f.drafts, {});
+  assert.deepEqual(f.recipients, {});
   assert.deepEqual(f.cleared, ['voice', 'voice', 'history', 'attachments']);
   assert.equal(f.submissions.operationsReady.value, false);
 });

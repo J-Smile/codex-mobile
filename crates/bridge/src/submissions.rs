@@ -12,7 +12,11 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn message_receipt(value: &Value) -> Value {
-    json!({"status":value["status"],"messageId":value["messageId"],"threadId":value["threadId"],"turnId":value["turn"]["id"],"accepted":true})
+    let mut receipt = json!({"status":value["status"],"messageId":value["messageId"],"threadId":value["threadId"],"turnId":value["turn"]["id"],"accepted":true});
+    if value["bridgeQueue"] == true {
+        receipt["bridgeQueue"] = json!(true);
+    }
+    receipt
 }
 
 pub const MESSAGE: OperationKind = OperationKind {
@@ -59,6 +63,7 @@ pub(crate) struct Submissions {
     delivery: Arc<Delivery>,
     session: Arc<Session>,
     desktop: Arc<Desktop>,
+    channels: Arc<crate::channels::Channels>,
     images: Images,
 }
 impl Submissions {
@@ -66,12 +71,14 @@ impl Submissions {
         delivery: Arc<Delivery>,
         session: Arc<Session>,
         desktop: Arc<Desktop>,
+        channels: Arc<crate::channels::Channels>,
         images: Images,
     ) -> Arc<Self> {
         Arc::new(Self {
             delivery,
             session,
             desktop,
+            channels,
             images,
         })
     }
@@ -82,6 +89,16 @@ impl Submissions {
                     .before_send(),
             );
         }
+        let channel = input
+            .get("channelId")
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+                    .map(str::to_string)
+                    .ok_or_else(|| BridgeError::invalid("渠道编号无效。").before_send())
+            })
+            .transpose()?;
         let (images, prompt, request_id, selection, title, source, project) = async {
             let images = image_ids(input.get("images"))?;
             if !images.is_empty() {
@@ -92,6 +109,8 @@ impl Submissions {
                     "prompt",
                     "requestId",
                     "sourceThreadId",
+                    "channelId",
+                    "expectedChannelId",
                     "projectId",
                     "images",
                     "title",
@@ -141,6 +160,12 @@ impl Submissions {
         .map_err(|error: BridgeError| error.before_send())?;
         let target = format!("new:{project}");
         let mut identity = json!([source, project, prompt, title]);
+        if let Some(id) = &channel {
+            identity
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"channelId": id}));
+        }
         if !images.is_empty() || !selection.is_empty() {
             identity
                 .as_array_mut()
@@ -160,6 +185,16 @@ impl Submissions {
                     kind: CREATE,
                 },
                 async move {
+                    if let Some(id) = input["expectedChannelId"].as_str() {
+                        this.channels
+                            .check_destination(None, id)
+                            .map_err(BridgeError::before_send)?;
+                    }
+                    if let Some(id) = &channel {
+                        this.channels
+                            .require_enabled(id)
+                            .map_err(BridgeError::before_send)?;
+                    }
                     let attachments = this
                         .images
                         .attachments(&images)
@@ -170,7 +205,7 @@ impl Submissions {
                             &project,
                             (&prompt, &attachments),
                             &request_id,
-                            title.as_deref(),
+                            (title.as_deref(), channel.as_deref()),
                             &selection,
                         )
                         .await
@@ -226,6 +261,8 @@ impl Submissions {
         id: &str,
         input: Value,
     ) -> Result<Value> {
+        let bridge_queue = input["bridgeQueue"] == true;
+        let steer = input["steer"] == true;
         let (images, prompt, request_id, selection, mode) = async {
             self.desktop.authorize(id).await?;
             self.require_first_turn(id)?;
@@ -240,8 +277,17 @@ impl Submissions {
             if mode != "now" && mode != "queue" {
                 return Err(BridgeError::invalid("请输入消息内容。"));
             }
+            if bridge_queue && (mode != "queue" || !images.is_empty()) {
+                return Err(BridgeError::invalid("电脑代排只接受纯文字队列消息。"));
+            }
             if mode == "queue" {
+                if steer {
+                    return Err(BridgeError::invalid("排队消息不能同时请求立即追加。"));
+                }
                 self.session.require("queue")?;
+                if bridge_queue != (self.session.capabilities()["bridgeQueue"] == true) {
+                    return Err(BridgeError::new(409, "队列通道已变化，请刷新后再发送。"));
+                }
                 if !selection.is_empty() {
                     return Err(BridgeError::invalid("队列暂不支持覆盖模型设置。").before_send());
                 }
@@ -255,8 +301,40 @@ impl Submissions {
         .await
         .map_err(|error: BridgeError| error.before_send())?;
         let mut identity = json!([id, prompt, mode, images]);
+        let expected = input["expectedChannelId"].as_str().map(str::to_owned);
+        if let Some(id) = &expected {
+            identity
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"expectedChannelId":id}));
+        }
+        if bridge_queue {
+            let operation = OperationIdentity {
+                owner: operation_owner,
+                key: request_id,
+                hash: crate::digest(json!(["bridge", identity]).to_string()),
+                target: id.to_string(),
+                kind: MESSAGE,
+            };
+            let result = self
+                .desktop
+                .enqueue_text(
+                    operation,
+                    prompt,
+                    self.delivery.clone(),
+                    &self.channels,
+                    expected.as_deref(),
+                )
+                .await?;
+            return Ok(
+                json!({"accepted":true,"queued":result["status"] == "queued","result":result}),
+            );
+        }
         if !selection.is_empty() {
             identity.as_array_mut().unwrap().push(json!(selection));
+        }
+        if steer {
+            identity.as_array_mut().unwrap().push(json!({"steer":true}));
         }
         let hash = crate::digest(identity.to_string());
         let key = request_id.clone();
@@ -274,6 +352,11 @@ impl Submissions {
                     kind: MESSAGE,
                 },
                 async move {
+                    if let Some(id) = &expected {
+                        this.channels
+                            .check_destination(Some(&thread), id)
+                            .map_err(BridgeError::before_send)?;
+                    }
                     let attachments = this
                         .images
                         .attachments(&images)
@@ -284,7 +367,14 @@ impl Submissions {
                             .await
                     } else {
                         this.desktop
-                            .send_message(&thread, &prompt, &request_id, &attachments, &selection)
+                            .submit_message(
+                                &thread,
+                                &prompt,
+                                &request_id,
+                                &attachments,
+                                &selection,
+                                steer,
+                            )
                             .await
                     }
                 },
@@ -320,8 +410,15 @@ impl Submissions {
             )
             .await
     }
-    pub async fn resume(self: &Arc<Self>, owner: String, id: &str, turn: &str) -> Result<Value> {
+    pub async fn resume(
+        self: &Arc<Self>,
+        owner: String,
+        id: &str,
+        turn: &str,
+        expected: Option<String>,
+    ) -> Result<Value> {
         let desktop = self.desktop.clone();
+        let channels = self.channels.clone();
         let target = format!("continue:{id}:{turn}");
         let key = crate::digest(&target);
         let id = id.to_owned();
@@ -335,7 +432,14 @@ impl Submissions {
                     target,
                     kind: CONTINUE,
                 },
-                async move { desktop.resume_turn(&id, &turn).await },
+                async move {
+                    if let Some(channel) = expected {
+                        channels
+                            .check_destination(Some(&id), &channel)
+                            .map_err(BridgeError::before_send)?;
+                    }
+                    desktop.resume_turn(&id, &turn).await
+                },
             )
             .await
     }

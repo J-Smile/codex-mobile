@@ -275,6 +275,62 @@ impl History {
             .filter(|path| !path.is_empty())
             .map(PathBuf::from))
     }
+    pub(crate) fn active_threads(&self, ids: Option<&[String]>) -> Result<Vec<String>> {
+        if !self
+            .codex_home
+            .join("thread_history_1.sqlite")
+            .try_exists()?
+        {
+            return Ok(vec![]);
+        }
+        let db = self.history()?;
+        let mut statement = db.prepare(
+            "SELECT thread_id FROM thread_turns t WHERE status='inProgress'
+             AND (?1 IS NULL OR thread_id IN (SELECT value FROM json_each(?1)))
+             AND rollout_ordinal=(SELECT MAX(rollout_ordinal) FROM thread_turns WHERE thread_id=t.thread_id)",
+        )?;
+        let rows = statement.query_map([ids.map(|values| json!(values).to_string())], |row| {
+            row.get(0)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn channel_threads(&self, ids: &[String]) -> Result<Value> {
+        if ids.is_empty() {
+            return Ok(json!([]));
+        }
+        let state = self.project_state()?;
+        let active = self.active_threads(Some(ids))?;
+        let db = self.state()?;
+        let mut query = db.prepare(
+            "SELECT id,COALESCE(NULLIF(name,''),title,''),cwd,project_id,COALESCE(archived,0)
+             FROM threads WHERE id IN (SELECT value FROM json_each(?)) AND source IN ('vscode','cli')
+             AND (thread_source IN ('user','agent_created_thread') OR thread_source IS NULL)
+             ORDER BY archived,recency_at_ms DESC,id DESC",
+        )?;
+        let rows = query.query_map([json!(ids).to_string()], |row| {
+            let id: String = row.get(0)?;
+            let cwd: String = row.get(2)?;
+            let mut item = json!({"id":id,"projectId":row.get::<_,Option<String>>(3)?});
+            assign_project(&state, &mut item);
+            let project = item["projectId"]
+                .as_str()
+                .and_then(|id| state.projects.get(id))
+                .and_then(|entry| entry["label"].as_str())
+                .unwrap_or_else(|| {
+                    cwd.trim_end_matches(['/', '\\'])
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or("")
+                });
+            Ok(
+                json!({"id":id,"title":row.get::<_,String>(1)?,"project":project,
+                "archived":row.get::<_,bool>(4)?,"active":active.contains(&id)}),
+            )
+        })?;
+        Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+    }
+
     pub fn metadata(&self, id: &str, include_mode: bool) -> Result<Value> {
         #[cfg(test)]
         self.metadata_reads

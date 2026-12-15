@@ -39,15 +39,12 @@ impl Operations {
                 instance TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL,
                 phase TEXT NOT NULL, receipt TEXT, status INTEGER, closed INTEGER NOT NULL DEFAULT 0,
                 updated INTEGER NOT NULL, PRIMARY KEY(owner,id));")?;
-        // 没有完成回执的投递不能在进程重启后恢复执行。
-        connection.execute(
-            "UPDATE operations SET phase='unknown' WHERE phase='dispatching'",
-            [],
-        )?;
-        Ok(Self {
+        let operations = Self {
             connection: Mutex::new(connection),
             _lock: lock,
-        })
+        };
+        operations.interrupted()?;
+        Ok(operations)
     }
     pub fn claim(
         &self,
@@ -91,6 +88,9 @@ impl Operations {
                     return Ok(Claim::Saved(Ok(serde_json::from_str(
                         receipt.as_deref().unwrap(),
                     )?)));
+                }
+                if phase == "cancelled" {
+                    return Err(BridgeError::new(409, "这条排队消息已取消。").before_send());
                 }
                 if phase != "not-dispatched" {
                     let mut error = BridgeError::new(
@@ -148,6 +148,48 @@ impl Operations {
         )?;
         Ok(())
     }
+    pub(crate) fn take_queued_text(
+        &self,
+        owner: &str,
+        id: &str,
+        instance: &str,
+        cancel: bool,
+    ) -> Result<()> {
+        let changed = self.connection.lock().unwrap().execute(
+            "UPDATE operations SET phase=?,closed=?,receipt=NULL,updated=?
+             WHERE owner=? AND id=? AND instance=? AND phase='accepted'
+             AND json_extract(receipt,'$.bridgeQueue')=1",
+            params![
+                if cancel { "cancelled" } else { "dispatching" },
+                cancel,
+                crate::now_ms(),
+                owner,
+                id,
+                instance
+            ],
+        )?;
+        // 发送结果未知时只移除内存里的展示，账本仍需按原操作核对。
+        if changed != 1 && !cancel {
+            return Err(BridgeError::new(409, "消息已离开待执行队列，请重新核对。"));
+        }
+        Ok(())
+    }
+    pub(crate) fn check_channel_change(
+        &self,
+        ids: Option<&[String]>,
+        include_creations: bool,
+    ) -> Result<()> {
+        let pending: bool = self.connection.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations WHERE closed=0 AND phase IN ('dispatching','unknown')
+             AND (?1 IS NULL OR (?2 AND kind='create') OR target IN (SELECT value FROM json_each(?1))
+               OR EXISTS(SELECT 1 FROM json_each(?1) WHERE instr(target, ':' || value || ':')>0)))",
+            params![ids.map(|values| json!(values).to_string()), include_creations], |row| row.get(0))?;
+        if pending {
+            return Err(BridgeError::new(409, "正在核对投递结果，请稍后再试。"));
+        }
+        Ok(())
+    }
+
     pub fn pending(&self, owner: &str) -> Result<Vec<Value>> {
         let connection = self.connection.lock().unwrap();
         let mut statement = connection.prepare("SELECT id,kind,target,phase,updated FROM operations WHERE owner=? AND phase IN ('dispatching','unknown') AND closed=0 ORDER BY updated")?;
@@ -179,8 +221,16 @@ impl Operations {
         Ok(())
     }
     pub fn interrupted(&self) -> Result<()> {
-        self.connection.lock().unwrap().execute(
+        let connection = self.connection.lock().unwrap();
+        // 没有完成回执的投递不能在进程重启后恢复执行。
+        connection.execute(
             "UPDATE operations SET phase='unknown' WHERE phase='dispatching'",
+            [],
+        )?;
+        // 电脑代排的正文只驻留内存，退出时未派发的消息不能沿原编号重发。
+        connection.execute(
+            "UPDATE operations SET phase='cancelled',closed=1,receipt=NULL
+             WHERE phase='accepted' AND kind='message' AND json_extract(receipt,'$.bridgeQueue')=1",
             [],
         )?;
         Ok(())

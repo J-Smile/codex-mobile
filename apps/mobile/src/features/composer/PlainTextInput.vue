@@ -93,7 +93,7 @@ function captureFocus() {
 
 watch(() => props.modelValue, sync, { flush: 'post' });
 onMounted(sync);
-defineExpose({ element, selectionStart, isEditing, captureFocus, focus: (options?: FocusOptions) => element.value?.focus(options), blur: () => element.value?.blur() });
+defineExpose({ element, selectionStart, isEditing, captureFocus, sync, focus: (options?: FocusOptions) => element.value?.focus(options), blur: () => element.value?.blur() });
 </script>
 
 <template>

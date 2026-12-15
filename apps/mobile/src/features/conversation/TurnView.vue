@@ -52,9 +52,12 @@ const summaryIndex = computed(() => {
 const failed = computed(() => props.turn.status === 'failed' || (props.turn.status === 'interrupted' && !!props.turn.error));
 const failureMessage = computed(() => {
   const error = props.turn.error;
-  if (typeof error === 'string') return error;
-  if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') return error.message;
-  return '任务因异常中断。';
+  const message = typeof error === 'string' ? error
+    : error && typeof error === 'object' && 'message' in error && typeof error.message === 'string' ? error.message : '';
+  if (/\b429\s+Too Many Requests\b|\b(?:HTTP|status)[: ]+429\b/i.test(message)) {
+    return '请求受限（429）';
+  }
+  return message || '任务因异常中断。';
 });
 // 已存在的回复属于历史，只给打开后新到的正文播放进入效果。
 const shownReplies = new Set(props.arrive ? [] : props.turn.items.filter(item => item.type === 'agentMessage' && assistantMessageText(item.text || '').trim()).map(item => item.id));
@@ -96,6 +99,7 @@ function rendered(itemId?: string) {
     <Transition name="working-indicator">
       <div v-if="turn.status === 'inProgress' && !blocks.at(-1)?.items.some(itemRunning)" class="working-indicator" role="status"><ActivityIcon kind="tool" /><span :class="{ 'execution-sheen': live }">{{ live ? '处理中' : '等待连接同步…' }}</span></div>
     </Transition>
+    <p v-if="turn.status === 'inProgress' && turn.retrying" class="turn-duration" role="status">正在重试…</p>
     <div v-if="failed" class="turn-failure" role="alert">
       <Warning aria-hidden="true" />
       <p>{{ failureMessage }}</p>

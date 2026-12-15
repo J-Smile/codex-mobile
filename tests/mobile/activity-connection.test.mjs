@@ -206,6 +206,10 @@ test('当前轮次追加文字不刷新已有工具分组，工具结果、顺�
   assert.equal(app.blocks.value[0].items[0], failed);
   assert.equal(app.failed.value, true);
   assert.equal(app.failureMessage.value, '命令失败');
+  props.turn = { ...props.turn, error: { message: 'exceeded retry limit, last status: 429 Too Many Requests' } };
+  assert.match(app.failureMessage.value, /请求受限（429）/);
+  props.turn = { ...props.turn, error: '第 429 行命令失败' };
+  assert.equal(app.failureMessage.value, '第 429 行命令失败');
   const changed = app.blocks.value[0];
   const user = { id: 'user', type: 'userMessage', content: [] };
   props.turn = { ...props.turn, items: [user, failed, answer] };

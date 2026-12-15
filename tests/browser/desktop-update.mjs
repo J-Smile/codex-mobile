@@ -34,6 +34,13 @@ await context.addInitScript(() => {
     updateSettings: { version: '0.3.28', mode: 'automatic' }, release: null,
   };
   const fixture = window.updateFixture = { status, calls: [], requests: [], resolve: null, reject: null, failure: new URL(location.href).searchParams.has('status-failure') ? 'status' : '', startup: false, clipboard: '' };
+  const catalog = {
+    enabled: false, defaultId: 'first', received: false, conflict: false,
+    channels: [
+      { id: 'first', name: '开发', base: 'https://one.example.com/v1', bound: 2 },
+      { id: 'second', name: '评审', base: 'https://two.example.com/v1', bound: 0 },
+    ],
+  };
   Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { fixture.clipboard = text; } } });
   window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
     fixture.calls.push(command);
@@ -43,6 +50,15 @@ await context.addInitScript(() => {
     if (command === 'plugin:window|minimize' || command === 'plugin:window|close') return;
     if (fixture.failure === command) { fixture.failure = ''; throw new Error('合成保存失败，请重试。'); }
     if (command === 'status') return structuredClone(status);
+    if (command === 'channels') {
+      if (args.change.action === 'threads') return [
+        { id: 'sample-thread', title: '更新界面', project: '工作台', active: true },
+        { id: 'archived-thread', title: '旧聊天', project: '工作台', archived: true },
+      ];
+      if (args.change.action === 'default') catalog.defaultId = args.change.id;
+      if (args.change.action === 'enable') catalog.enabled = true;
+      return structuredClone(catalog);
+    }
     if (command === 'open_workspace' && fixture.holdWorkspace) return new Promise(resolve => { fixture.finishWorkspace = resolve; });
     if (command === 'open_workspace' || command === 'set_workspace_panel' || command === 'set_workspace_theme') return null;
     if (command === 'get_autostart') return fixture.startup;
@@ -82,14 +98,72 @@ try {
   assert.equal(await page.locator('#management').isVisible(), false);
   await page.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
   await page.locator('#settings-computers').waitFor();
-  assert.deepEqual(await page.locator('[data-setting]').allTextContents(), ['电脑', '手机连接', '本机用量', '远程访问', '通用', '外观', '软件更新']);
+  assert.deepEqual(await page.locator('[data-setting]').allTextContents(), ['电脑', '手机连接', '本机用量', '远程访问', '渠道', '通用', '外观', '软件更新']);
   assert.equal(await page.locator('#settings-computers #workspace-local').getAttribute('aria-pressed'), 'true');
   results.push({ id: 'HOST-019', scenario: 'gear-opens-settings-with-all-client-destinations', status: 'passed' });
   assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.find(item => item.command === 'open_workspace')?.args), { target: 'local', theme: 'system' });
   assert.equal(await page.locator('.sidebar').count(), 0);
-  assert.match(await page.locator('#workspace-local').innerText(), /直接连接/);
+  assert.equal(await page.locator('#workspace-local').innerText(), '本机');
+  const categories = page.getByRole('toolbar', { name: '设置分类' });
+  await categories.locator('[data-setting="remote"]').focus();
+  await page.keyboard.press('ArrowDown');
+  await page.waitForFunction(() => document.activeElement?.dataset.setting === 'channels');
+  await page.keyboard.press('Enter');
+  const forwarding = page.getByRole('switch', { name: '启用转发' });
+  await forwarding.click();
+  await page.locator('.channel-confirm').getByText('取消').click();
+  assert.equal(await forwarding.isChecked(), false);
+  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(x => x.command === 'channels').map(x => x.args.change.action)), ['list']);
+  assert.equal(await page.locator('#default-channel').count(), 0);
+  await page.getByRole('button', { name: '2 个对话', exact: true }).click();
+  await page.getByText('已归档', { exact: true }).waitFor();
+  await page.getByText('更新界面', { exact: true }).waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '添加渠道', exact: true }).click();
+  await page.locator('#channel-base').fill('https://test.example.com/v1');
+  assert.equal(await page.locator('#channel-name').inputValue(), 'test.example.com');
+  await page.locator('#channel-name').fill('开发');
+  await page.getByText('名称已使用').waitFor();
+  await page.locator('#channel-base').fill('https://test.example.com/v1/responses');
+  await page.getByText('请填写基础地址').waitFor();
+  assert.equal(await page.locator('#channel-name').inputValue(), '开发');
+  await page.locator('#channel-name').fill('合成渠道');
+  await page.locator('#channel-base').fill('https://mock.example.com/v1');
+  await page.locator('#channel-key').fill('synthetic-only');
+  await page.evaluate(() => { window.updateFixture.failure = 'channels'; });
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await page.locator('#settings-channels [role=alert]').filter({ hasText: '合成保存失败' }).waitFor();
+  assert.equal(await page.locator('#channel-key').inputValue(), 'synthetic-only');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '编辑 开发' }).click();
+  assert.equal(await page.locator('#channel-key').inputValue(), '');
+  assert.equal(await page.locator('#channel-base').isEditable(), false);
+  await page.keyboard.press('Escape');
+  const defaults = page.getByRole('button', { name: '评审的更多操作' });
+  await defaults.click();
+  await page.getByRole('menuitem', { name: '设为默认' }).waitFor();
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '评审的更多操作');
+  assert.equal(await page.locator('#settings-channels').isVisible(), true);
+  await defaults.click();
+  await page.getByRole('menuitem', { name: '设为默认' }).click();
+  await page.getByRole('button', { name: '编辑 评审' }).getByText('默认', { exact: true }).waitFor();
+  await forwarding.click();
+  await page.getByRole('button', { name: '启用转发', exact: true }).click();
+  await page.locator('#channel-switch[aria-checked="true"]').waitFor();
+  await page.getByRole('button', { name: '2 个对话', exact: true }).click();
+  await page.getByRole('button', { name: /更新界面/ }).click();
+  await page.locator('#management').waitFor({ state: 'hidden' });
+  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(r => r.command === 'open_workspace').at(-1).args),
+    {target: 'local', theme: 'system', threadId: 'sample-thread'});
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
+  await page.getByRole('button', { name: /更新界面/ }).waitFor();
+  await page.keyboard.press('Escape');
+  await categories.locator('[data-setting="computers"]').click();
   await page.locator('#workspace-remote').click();
   assert.equal(await page.locator('#relay-url').evaluate(input => input === document.activeElement), true);
+  await page.locator('#relay-url').dispatchEvent('keydown', { key: 'Escape', isComposing: true });
+  assert.equal(await page.locator('#settings-remote').isVisible(), true);
   await page.locator('#open-home').click();
   assert.equal(await page.locator('#open-codex, #open-codex-action, footer').count(), 0);
   assert.equal(await page.locator('#retry-sync').isVisible(), false);
@@ -109,12 +183,12 @@ try {
   results.push({ id: 'HOST-009', scenario: 'one-recovery-action-only-when-disconnected', status: 'passed' });
 
   const retriesBeforePartial = await page.evaluate(() => window.updateFixture.calls.filter(value => value === 'retry_sync').length);
-  await page.evaluate(() => { window.updateFixture.status.sync = { state: 'partial', message: '文字和聊天同步已连接，图片和队列尚未接入。请在任务结束后退出 Codex，再点击“重新连接”。' }; });
+  await page.evaluate(() => { window.updateFixture.status.sync = { state: 'partial', message: '文字已连接，图片待接入' }; });
   await page.clock.runFor(2500);
   assert.equal(await page.locator('#retry-sync').isVisible(), true);
   assert.equal(await page.locator('#retry-sync').innerText(), '重新连接');
-  assert.match(await page.locator('#sync-state').innerText(), /文字和聊天同步已连接/);
-  assert.equal(await page.locator('#connection-summary').innerText(), '图片和队列待接入');
+  assert.equal(await page.locator('#sync-state').innerText(), '文字已连接，图片待接入');
+  assert.equal(await page.locator('#connection-summary').innerText(), '文字已连接');
   assert.equal(await page.locator('#restart-reminder').isVisible(), false);
   await page.screenshot({ path: path.join(output, 'desktop-partial-connection.png') });
   await page.evaluate(() => { window.updateFixture.failure = 'retry_sync'; });
@@ -161,7 +235,8 @@ try {
   await page.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
   await page.locator('#workspace-remote').click();
   assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'open_workspace').map(item => item.args)), [
-    { target: 'local', theme: 'system' }, { target: 'local', theme: 'system' }, { target: 'remote', theme: 'system' },
+    { target: 'local', theme: 'system' }, { target: 'local', theme: 'system', threadId: 'sample-thread' },
+    { target: 'local', theme: 'system' }, { target: 'remote', theme: 'system' },
   ]);
   assert.ok(await page.evaluate(() => window.updateFixture.calls.includes('set_workspace_panel')));
   results.push({ id: 'HOST-015', scenario: 'single-window-local-first-and-remote-switch', status: 'passed' });
@@ -276,7 +351,7 @@ try {
   for (const viewport of [{ width: 1440, height: 900 }, { width: 1000, height: 840 }, { width: 720, height: 580 }, { width: 390, height: 844 }, { width: 320, height: 720 }, { width: 844, height: 390 }]) {
     await page.setViewportSize(viewport);
     assert.deepEqual(await page.locator('#management').boundingBox(), { x: 0, y: 0, ...viewport }, '设置应占满当前窗口，不能作为右侧分栏显示');
-    for (const section of ['computers', 'home', 'remote', 'general', 'appearance', 'updates']) {
+    for (const section of ['computers', 'home', 'remote', 'channels', 'general', 'appearance', 'updates']) {
       await page.locator('[data-setting="' + section + '"]').click();
       assert.equal(await page.locator('.settings-panel:visible').count(), 1);
       assert.equal(await page.locator(section === 'home' ? '#connection-page' : '#settings-' + section).isVisible(), true);
@@ -297,6 +372,25 @@ try {
     await page.screenshot({ path: path.join(output, `desktop-settings-${viewport.width}x${viewport.height}.png`) });
   }
   results.push({ id: 'UI-007', scenario: 'desktop-settings-six-viewports-categories-and-no-clipped-actions', status: 'passed' });
+  await page.locator('[data-setting="updates"]').click();
+  await page.setViewportSize({ width: 390, height: 700 });
+  const currentVisible = () => page.waitForFunction(() => {
+    const nav = document.querySelector('.settings-navigation');
+    const current = nav.querySelector('[aria-current]').getBoundingClientRect();
+    const bounds = nav.getBoundingClientRect();
+    return current.left >= bounds.left && current.right <= bounds.right;
+  }, null, { polling: 50 });
+  await currentVisible();
+  await page.locator('.settings-navigation[data-orientation="horizontal"]').waitFor();
+  await categories.locator('[data-setting="updates"]').focus();
+  await page.keyboard.press('ArrowLeft');
+  await page.waitForFunction(() => document.activeElement?.dataset.setting === 'appearance');
+  await page.keyboard.press('Enter');
+  await page.locator('#settings-appearance').waitFor();
+  await currentVisible();
+  results.push({ id: 'UI-037', scenario: 'settings-keyboard-direction-channel-select-and-cancel', status: 'passed' });
+  await page.locator('[data-setting="computers"]').evaluate(button => button.click());
+  await currentVisible();
   await page.setViewportSize({ width: 1000, height: 840 });
   await page.locator('#open-home').click();
   assert.equal(await page.locator('#open-home').getAttribute('aria-current'), 'page');

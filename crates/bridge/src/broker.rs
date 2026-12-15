@@ -64,6 +64,7 @@ struct ServerRequest {
     recipients: HashSet<Option<String>>,
 }
 struct ImageCreation {
+    channel: Option<String>,
     client: String,
     output: String,
     input: Value,
@@ -76,23 +77,27 @@ enum Event {
     Disconnected(String),
 }
 struct Router {
+    directory: Option<PathBuf>,
     instance: String,
     next_id: u64,
     clients: HashMap<String, Client>,
     pending: HashMap<String, Pending>,
     server_requests: HashMap<String, ServerRequest>,
     desktop_threads: HashSet<String>,
+    forwarding_threads: HashSet<String>,
     image_creations: HashMap<String, ImageCreation>,
 }
 impl Router {
     fn new(instance: String) -> Self {
         Self {
+            directory: None,
             instance,
             next_id: 0,
             clients: HashMap::new(),
             pending: HashMap::new(),
             server_requests: HashMap::new(),
             desktop_threads: HashSet::new(),
+            forwarding_threads: HashSet::new(),
             image_creations: HashMap::new(),
         }
     }
@@ -134,6 +139,8 @@ impl Router {
                             .cloned()
                             .map(|mut value| {
                                 value["codexMobileNativeImages"] = json!(true);
+                                value["codexMobileChannelBinding"] = json!(true);
+                                value["codexMobileChannelActivity"] = json!(true);
                                 value["codexMobileCatalogEvents"] = json!(true);
                                 Ok(value)
                             })
@@ -176,6 +183,16 @@ impl Router {
                         json!({"threadId":message["params"]["threadId"], "instanceId":self.instance,
                         "available":message["params"]["threadId"].as_str().is_some_and(|id| self.desktop_threads.contains(id))}),
                     )),
+                    "codexMobile/channel/activity" => {
+                        let pending: HashSet<_> = self
+                            .server_requests
+                            .values()
+                            .filter_map(|request| request.message["params"]["threadId"].as_str())
+                            .collect();
+                        Some(Ok(
+                            json!({"threads": self.desktop_threads, "pending":pending}),
+                        ))
+                    }
                     "thread/unsubscribe" => {
                         if let Some(thread) = message["params"]["threadId"].as_str() {
                             self.clients.get_mut(client)?.subscribed.remove(thread);
@@ -224,7 +241,7 @@ impl Router {
                     }
                 }
             }
-            // 创建仍由官方工具完成；只替换本次已登记首轮的内容，保留项目、权限及官方生命周期。
+            // 官方创建首轮先确认渠道归属。只有已登记图片的消息需要换成附件输入。
             if client.is_none() && method == "turn/start" {
                 let key = message["params"]["parentTurnId"]
                     .as_str()
@@ -240,15 +257,31 @@ impl Router {
                             .as_str()
                             .is_some_and(|id| self.desktop_threads.contains(id))
                     {
-                        // 不把缺失图片的首轮送给模型；回执沿原官方请求返回。
                         return Some(
-                            json!({"id":message["id"],"error":{"code":-32600,"message":"原生图片首轮与官方创建请求不一致，未发送。"}}),
+                            json!({"id":message["id"],"error":{"code":-32600,"message":"首轮与官方创建请求不一致，未发送。"}}),
                         );
                     }
-                    creation.thread = params["threadId"].as_str().map(str::to_owned);
-                    params["input"] = creation.input.clone();
-                    params["clientUserMessageId"] = json!(creation.message_id);
-                    params.as_object_mut().unwrap().remove("toolOutput");
+                    let thread = params["threadId"].as_str().unwrap();
+                    if let Some(channel) = &creation.channel {
+                        if !self.forwarding_threads.contains(thread) {
+                            return Some(json!({"id":message["id"],"error":{"code":-32600,
+                                "message":"官方 Codex 未确认本机渠道，请在任务结束后重启 Codex。首轮未发送。"}}));
+                        }
+                        let bound = self.directory.as_ref().is_some_and(|dir| {
+                            crate::channels::Channels::bind_first(dir, thread, channel).is_ok()
+                        });
+                        if !bound {
+                            return Some(
+                                json!({"id":message["id"],"error":{"code":-32600,"message":"首轮渠道绑定失败，未发送。"}}),
+                            );
+                        }
+                    }
+                    creation.thread = Some(thread.to_owned());
+                    if !creation.input.is_null() {
+                        params["input"] = creation.input.clone();
+                        params["clientUserMessageId"] = json!(creation.message_id);
+                        params.as_object_mut().unwrap().remove("toolOutput");
+                    }
                 }
             }
             if valid_id(&message["id"]) {
@@ -296,21 +329,26 @@ impl Router {
         let key = params["parentTurnId"].as_str().unwrap_or_default();
         let message_id = params["messageId"].as_str().unwrap_or_default();
         let prompt = params["prompt"].as_str().unwrap_or_default();
+        let channel = params["channelId"]
+            .as_str()
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok());
         if source.is_empty()
             || message_id.len() < 16
             || key != format!("mobile-operation-{message_id}")
             || self.image_creations.contains_key(key)
-            || !params["input"]
-                .as_array()
-                .is_some_and(|input| input.iter().any(|item| item["type"] == "localImage"))
+            || channel.is_none()
+                && !params["input"]
+                    .as_array()
+                    .is_some_and(|input| input.iter().any(|item| item["type"] == "localImage"))
         {
-            return Err("图片首轮登记无效，请检查当前官方桌面连接。");
+            return Err("首轮登记无效，请检查当前官方桌面连接。");
         }
         let escaped = prompt
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
         self.image_creations.insert(key.into(), ImageCreation {
+            channel: channel.map(str::to_owned),
             client:client.into(), output:format!("<codex_delegation>\n  <source_thread_id>{source}</source_thread_id>\n  <input>{escaped}</input>\n</codex_delegation>"),
             input:params["input"].clone(), message_id:message_id.into(), thread:None,
         });
@@ -366,6 +404,7 @@ impl Router {
             if message["method"] == "thread/closed" {
                 if let Some(thread) = thread {
                     self.desktop_threads.remove(thread);
+                    self.forwarding_threads.remove(thread);
                 }
             }
             for recipient in recipients {
@@ -413,6 +452,11 @@ impl Router {
                         && message["result"]["thread"]["ephemeral"] != true
                     {
                         self.desktop_threads.insert(thread.into());
+                        if message["result"]["modelProvider"] == crate::channels::PROVIDER {
+                            self.forwarding_threads.insert(thread.into());
+                        } else {
+                            self.forwarding_threads.remove(thread);
+                        }
                     }
                     if let Some(client) = pending
                         .client
@@ -440,6 +484,7 @@ impl Router {
             if pending.client.is_none() && pending.method == "thread/unsubscribe" {
                 if let Some(thread) = pending.thread {
                     self.desktop_threads.remove(&thread);
+                    self.forwarding_threads.remove(&thread);
                 }
             }
         }
@@ -553,6 +598,7 @@ pub(crate) async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     writer.flush().await?;
     let mut initialized = None;
     let mut router = Router::new(record.instance_id.clone());
+    router.directory = Some(directory.clone());
     let (events, mut incoming) = mpsc::channel(64);
     let tasks = TaskTracker::new();
     let cancel = CancellationToken::new();
@@ -670,6 +716,47 @@ mod tests {
                 assert_eq!(control.is_some(), accepted);
             }
         }
+    }
+    #[test]
+    fn channel_binding_precedes_first_turn_and_preserves_original_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut router = Router::new("instance".into());
+        router.directory = Some(directory.path().to_owned());
+        let id = "created";
+        let key = "mobile-operation-channel-create-12345";
+        let provider = uuid::Uuid::new_v4().to_string();
+        router
+            .prepare_image_creation(
+                "phone",
+                &json!({
+                    "sourceThreadId":"source","parentTurnId":key,"messageId":"channel-create-12345",
+                    "channelId":provider,"prompt":"原始请求","input":null
+                }),
+            )
+            .unwrap();
+        let start = json!({"id":42,"method":"turn/start","params":{
+            "threadId":id,"parentTurnId":key,"model":"same-model","input":[],
+            "toolOutput":{"name":"create_thread","namespace":"codex_app",
+                "output":router.image_creations[key].output,"retain":true},
+        }});
+        router.desktop_threads.insert(id.to_owned());
+        assert!(router.outgoing(None, start.clone(), None).unwrap()["error"].is_object());
+        assert!(router.image_creations[key].thread.is_none());
+        let create = router
+            .outgoing(
+                None,
+                json!({"id":1,"method":"thread/start","params":{}}),
+                None,
+            )
+            .unwrap();
+        router.incoming(json!({"id":create["id"],"result":{
+            "thread":{"id":id},"modelProvider":crate::channels::PROVIDER
+        }}));
+        let forwarded = router.outgoing(None, start.clone(), None).unwrap();
+        assert_eq!(forwarded["params"], start["params"]);
+        assert_eq!(router.image_creations[key].thread.as_deref(), Some(id));
+        assert!(crate::channels::Channels::bind_first(directory.path(), id, "another").is_err());
+        assert!(router.outgoing(None, start, None).unwrap()["error"].is_object());
     }
     #[test]
     fn image_creation_uses_the_official_first_turn_once() {

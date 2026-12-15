@@ -92,6 +92,9 @@ impl LiveState {
         // Only applied events advance the content replay watermark.
         if reset || sequence >= self.snapshot_sequence {
             let mut thread = thread_metadata(&response["thread"]);
+            if let Some(provider) = response["modelProvider"].as_str() {
+                thread["usesChannel"] = json!(provider == crate::channels::PROVIDER);
+            }
             if sequence < self.status_sequence {
                 thread["status"] = self.thread["status"].clone();
             } else {
@@ -261,6 +264,30 @@ impl LiveState {
         }
         let mut text_append = None;
         let mut tool_update = false;
+        // 官方重试期间仍属原轮次。下一次内容到达或轮次结束时撤下提示。
+        if method == "error" && p["willRetry"] == true {
+            let Some(turn) = self
+                .turns
+                .iter_mut()
+                .find(|t| t["id"] == p["turnId"] && t["status"] == "inProgress")
+            else {
+                return false;
+            };
+            turn["retrying"] = json!(true);
+            self.projection_dirty = true;
+            self.sequence = sequence;
+            return true;
+        }
+        if method.starts_with("item/") {
+            if let Some(turn) = self
+                .turns
+                .iter_mut()
+                .find(|t| t["id"] == p["turnId"] && t["retrying"] == true)
+            {
+                turn.as_object_mut().unwrap().remove("retrying");
+                self.projection_dirty = true;
+            }
+        }
         match method {
             "serverRequest/resolved" => self
                 .requests
@@ -643,6 +670,42 @@ fn merge_turn(
 #[cfg(test)]
 mod projection_tests {
     use super::*;
+
+    #[test]
+    fn retry_events_stay_on_the_active_turn_and_clear_on_output() {
+        let mut state = LiveState::default();
+        state
+            .hydrate(
+                &json!({"thread":{"id":"chat","turns":[
+                    {"id":"turn","status":"inProgress","items":[]}
+                ]}}),
+                "shared",
+                0,
+            )
+            .unwrap();
+        let retry = json!({"method":"error","params":{"threadId":"chat","turnId":"turn",
+            "willRetry":true,"error":{"message":"synthetic diagnostic"}}});
+        assert!(state.apply(&retry, 1));
+        assert!(state.apply(&retry, 2));
+        assert_eq!(state.turns.len(), 1);
+        assert_eq!(state.turns[0]["retrying"], true);
+        assert!(!state
+            .snapshot()
+            .to_string()
+            .contains("synthetic diagnostic"));
+        assert!(state.apply(
+            &json!({"method":"item/started","params":{"threadId":"chat","turnId":"turn",
+            "item":{"id":"answer","type":"agentMessage","text":"resumed"}}}),
+            3
+        ));
+        assert!(state.turns[0].get("retrying").is_none());
+        assert!(state.apply(
+            &json!({"method":"turn/completed","params":{"threadId":"chat",
+            "turn":{"id":"turn","status":"failed","items":[]}}}),
+            4
+        ));
+        assert!(!state.apply(&retry, 5));
+    }
 
     #[test]
     fn large_turn_completion_preserves_official_order_and_observed_items() {

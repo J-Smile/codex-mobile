@@ -2,6 +2,7 @@ pub mod app_server;
 pub mod auth;
 mod broker;
 pub mod catalog;
+mod channels;
 pub mod config;
 pub mod context;
 mod delivery;

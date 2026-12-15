@@ -1,6 +1,9 @@
 import QRCode from 'qrcode';
-import { createApp, h, ref } from 'vue';
+import { createApp, h, nextTick, ref, render as renderIcon } from 'vue';
+import { ToolbarButton, ToolbarRoot } from 'reka-ui';
+import { ChartNoAxesColumn, Check, ChevronLeft, Cloud, Globe, Monitor, Network, RefreshCw, SlidersHorizontal, Smartphone, SunMoon } from '@lucide/vue';
 import UsagePanel from '../../mobile/src/features/usage/UsagePanel.vue';
+import ChannelSettings from './ChannelSettings.vue';
 import type { RequestOptions } from '../../mobile/src/api';
 import { request, type Status, type RelayPairing } from './api';
 import './style.css';
@@ -8,12 +11,14 @@ import '../../../shared/dopamine.css';
 
 const savedTheme = localStorage.getItem('codex-mobile-desktop-theme');
 const systemTheme = matchMedia('(prefers-color-scheme: dark)');
-document.documentElement.dataset.theme = savedTheme || (systemTheme.matches ? 'dark' : 'light');
+function syncTheme(theme: string) {
+  const color = theme === 'system' ? (systemTheme.matches ? 'dark' : 'light') : theme;
+  document.documentElement.dataset.theme = color;
+  document.documentElement.classList.toggle('dark-theme', color === 'dark');
+}
+syncTheme(savedTheme || 'system');
 document.querySelector('#app')!.innerHTML = `
   <section id="management" class="management" hidden>
-  <header class="management-toolbar" aria-label="客户端设置">
-    <button id="open-chat" class="nav-button" type="button" aria-label="返回聊天"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>返回聊天</button>
-  </header>
   <p id="workspace-feedback" class="workspace-feedback" role="status" aria-live="polite"></p>
   <main class="workspace">
     <section id="chat-page" class="content-page" aria-labelledby="workspace-title">
@@ -22,24 +27,18 @@ document.querySelector('#app')!.innerHTML = `
     </section>
     <section id="settings-page" class="settings-page" aria-labelledby="settings-title" hidden>
       <aside class="settings-sidebar">
+        <header class="management-toolbar" aria-label="客户端设置">
+          <button id="open-chat" class="nav-button" type="button" aria-label="返回聊天"><span id="back-icon"></span>返回聊天</button>
+        </header>
         <h1 id="settings-title" tabindex="-1">设置</h1>
-        <nav class="settings-navigation" aria-label="设置分类">
-          <button type="button" data-setting="computers" aria-current="page" aria-controls="settings-computers"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><span>电脑</span></button>
-          <button id="open-home" type="button" data-setting="home" aria-controls="connection-page"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M10 18h4"/></svg><span>手机连接</span></button>
-          <button id="open-usage" type="button" data-setting="usage" aria-controls="usage-page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16M6 16V9m6 7V4m6 12v-5"/></svg><span>本机用量</span></button>
-          <button id="open-settings" type="button" data-setting="remote" aria-controls="settings-remote"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 14 4-4m-6 6-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 10a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-1 1"/></svg><span>远程访问</span></button>
-          <button type="button" data-setting="general" aria-controls="settings-general"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h10m6 0h2"/><circle cx="9" cy="7" r="3"/><circle cx="16" cy="17" r="3"/></svg><span>通用</span></button>
-          <button type="button" data-setting="appearance" aria-controls="settings-appearance"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4v16"/></svg><span>外观</span></button>
-          <button type="button" data-setting="updates" aria-controls="settings-updates"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 10a7 7 0 1 0 0 5M19 4v6h-6"/></svg><span>软件更新</span></button>
-        </nav>
-        <p class="settings-scope">Codex Mobile<span>应用偏好保存在这台电脑</span></p>
+        <div id="settings-tools"></div>
       </aside>
       <div class="settings-content">
         <section id="settings-computers" class="settings-panel" aria-labelledby="computers-title">
-          <header class="settings-heading"><h2 id="computers-title">电脑</h2><p>选择要使用的 Codex 电脑。</p></header>
+          <header class="settings-heading"><h2 id="computers-title">电脑</h2></header>
           <div class="settings-group workspace-options" role="group" aria-label="选择电脑">
-            <button id="workspace-local" class="workspace-option" type="button" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><span><strong>本机</strong><small>直接连接这台电脑</small></span><svg class="workspace-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg></button>
-            <button id="workspace-remote" class="workspace-option" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a5 5 0 0 1-1-10 6 6 0 0 1 11-2 6 6 0 0 1 1 12H7Z"/></svg><span><strong>其他电脑</strong><small>查看和连接已添加的电脑</small></span><svg class="workspace-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg></button>
+            <button id="workspace-local" class="workspace-option" type="button" aria-pressed="true"><span id="local-icon"></span><strong>本机</strong><span class="workspace-check"></span></button>
+            <button id="workspace-remote" class="workspace-option" type="button" aria-pressed="false"><span id="remote-icon"></span><strong>其他电脑</strong><span class="workspace-check"></span></button>
           </div>
         </section>
     <div id="connection-page" class="settings-panel" hidden>
@@ -81,26 +80,27 @@ document.querySelector('#app')!.innerHTML = `
             <button id="save-relay" class="primary-button" type="submit" disabled>保存连接</button>
           </form>
         </section>
+        <section id="settings-channels" class="settings-panel" aria-labelledby="channels-title" hidden></section>
         <section id="settings-general" class="settings-panel" aria-labelledby="general-title" hidden>
-          <header class="settings-heading"><h2 id="general-title">通用</h2><p>设置 Codex Mobile 在这台电脑上的启动方式。</p></header>
-          <div class="settings-group" data-feedback><label class="startup-row" for="launch-on-login"><span><strong id="startup-title">登录时启动</strong><span class="hint">登录电脑后自动启动 Codex Mobile。</span><span id="startup-hint" class="hint" hidden></span></span><span class="startup-switch"><input id="launch-on-login" type="checkbox" role="switch" aria-labelledby="startup-title" aria-describedby="startup-hint" disabled><span class="startup-track" aria-hidden="true"></span></span></label></div>
+          <header class="settings-heading"><h2 id="general-title">通用</h2></header>
+          <div class="settings-group" data-feedback><label class="startup-row" for="launch-on-login"><span><strong id="startup-title">登录时启动</strong><span id="startup-hint" class="hint" hidden></span></span><span class="startup-switch"><input id="launch-on-login" type="checkbox" role="switch" aria-labelledby="startup-title" aria-describedby="startup-hint" disabled><span class="startup-track" aria-hidden="true"></span></span></label></div>
         </section>
         <section id="settings-appearance" class="settings-panel" aria-labelledby="appearance-title" hidden>
-          <header class="settings-heading"><h2 id="appearance-title">外观</h2><p>选择这台电脑上 Codex Mobile 的显示方式。</p></header>
+          <header class="settings-heading"><h2 id="appearance-title">外观</h2></header>
           <div id="theme-preferences" class="settings-group" data-feedback>
             <fieldset class="theme-options"><legend>主题</legend><div class="theme-choices">
-              ${[['light', '浅色', '明亮的阅读界面'], ['dark', '深色', '柔和的深色界面'], ['dopamine', '多巴胺', '暖底与明快的彩色控件'], ['system', '跟随系统', '随系统外观切换']].map(([value, label, description]) => `
+              ${[['light', '浅色'], ['dark', '深色'], ['dopamine', '多巴胺'], ['system', '跟随系统']].map(([value, label]) => `
                 <label class="theme-choice">
                   <input type="radio" name="theme" value="${value}" aria-label="${label}" ${value === 'system' ? 'checked' : ''}>
-                  <span class="theme-swatch"><span class="theme-preview-pair" aria-hidden="true">${(value === 'system' ? ['light', 'dark'] : [value]).map(mode => `<span class="theme-preview theme-preview-${mode}"><span class="theme-preview-sidebar"><i></i><i></i><i></i><i></i></span><span class="theme-preview-chat"><span class="theme-preview-bubble"></span><span class="theme-preview-lines"><i></i><i></i><i></i></span><span class="theme-preview-composer"></span></span></span>`).join('')}</span></span>
-                  <span class="theme-choice-name">${label}<span class="theme-radio" aria-hidden="true"></span></span><span class="theme-choice-description">${description}</span>
+                  <span class="theme-swatch"><span class="theme-preview-pair" aria-hidden="true">${(value === 'system' ? ['light', 'dark'] : [value]).map(mode => `<span class="theme-preview theme-preview-${mode} ${mode}-theme"><span class="theme-preview-sidebar"><i></i><i></i><i></i><i></i></span><span class="theme-preview-chat"><span class="theme-preview-bubble"></span><span class="theme-preview-lines"><i></i><i></i><i></i></span><span class="theme-preview-composer"></span></span></span>`).join('')}</span></span>
+                  <span class="theme-choice-name">${label}<span class="theme-radio" aria-hidden="true"></span></span>
                 </label>`).join('')}
             </div></fieldset>
-            <div class="theme-footnote"><p>跟随系统时，界面会随系统的浅色或深色设置切换。</p><span id="theme-current" role="status">当前：跟随系统</span></div>
+            <span id="theme-current" role="status">当前：跟随系统</span>
           </div>
         </section>
         <section id="settings-updates" class="settings-panel" aria-labelledby="updates-title" hidden>
-          <header class="settings-heading"><h2 id="updates-title">软件更新</h2><p>查看版本并检查可用更新。</p></header>
+          <header class="settings-heading"><h2 id="updates-title">软件更新</h2></header>
           <div class="settings-group update-main" data-feedback>
             <div class="update-identity"><img src="/icon.svg" alt=""><div><h3>Codex Mobile</h3><span id="version" class="version"></span></div></div>
             <p id="update-status" class="hint" role="status">正在读取版本信息…</p><div class="inline-actions"><button id="check-update" class="secondary-button" type="button" disabled>检查更新</button><button id="apply-update" class="primary-button" type="button" hidden>安装并重启</button></div><details id="release-preview" hidden><summary><span id="release-title">更新内容</span></summary><div class="details-body"><p id="release-date" class="hint"></p><div id="release-notes" class="release-notes"></div><button id="release-page" class="quiet-button" type="button">在 GitHub 查看版本</button></div></details>
@@ -115,6 +115,12 @@ document.querySelector('#app')!.innerHTML = `
 const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const button = (id: string) => element<HTMLButtonElement>(id);
 const field = (id: string) => element<HTMLInputElement>(id);
+renderIcon(h(ChevronLeft, { size: 16 }), element('back-icon'));
+renderIcon(h(Monitor), element('local-icon'));
+renderIcon(h(Cloud), element('remote-icon'));
+document.querySelectorAll('.workspace-check').forEach(node => renderIcon(h(Check), node));
+document.querySelectorAll('.phone-symbol').forEach(node => renderIcon(h(Smartphone), node));
+renderIcon(h(Monitor, { size: 28 }), document.querySelector('.monitor-symbol')!);
 const reminder = element<HTMLDialogElement>('restart-reminder');
 const reminderKey = 'codex-mobile-desktop-restart-notice';
 const pairedDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -155,7 +161,7 @@ function render() {
   const launching = state.sync.state === 'connecting';
   const restartRequired = state.sync.restartRequired === true;
   const syncError = !restartRequired && state.sync.state === 'error' ? state.sync.message : '';
-  const syncLabel = restartRequired ? '等待 Codex 重开' : launching ? '正在连接…' : synced ? '已连接' : partial ? '图片和队列待接入' : '等待 Codex 连接';
+  const syncLabel = restartRequired ? '等待 Codex 重开' : launching ? '正在连接…' : synced ? '已连接' : partial ? '文字已连接' : '等待 Codex 连接';
   statusText('service-state', running ? '正在运行' : state.service.error ? '启动失败' : '已停止');
   element('service-issue').hidden = running;
   element('sync-issue').hidden = !running || synced;
@@ -233,6 +239,7 @@ function render() {
       row.className = 'phone-row';
       const symbol = document.createElement('span');
       symbol.className = 'phone-symbol';
+      renderIcon(h(Smartphone), symbol);
       symbol.setAttribute('aria-hidden', 'true');
       const copy = document.createElement('p');
       const label = document.createElement('strong');
@@ -293,29 +300,29 @@ async function refresh(initial = false) {
   renderWorkspace();
 }
 
-let openingWorkspace = false;
+const openingWorkspace = ref(false);
 let activeWorkspace: 'local' | 'remote' = 'local';
 function renderWorkspace() {
-  document.querySelectorAll<HTMLButtonElement>('.management-toolbar .nav-button, [data-setting], .workspace-option').forEach(button => { button.disabled = openingWorkspace; });
+  document.querySelectorAll<HTMLButtonElement>('.management-toolbar .nav-button, .workspace-option').forEach(button => { button.disabled = openingWorkspace.value; });
   for (const target of ['local', 'remote']) button('workspace-' + target).setAttribute('aria-pressed', String(target === activeWorkspace));
   element('workspace-feedback').title = element('workspace-feedback').textContent || '';
 }
 
-async function openWorkspace(target: 'local' | 'remote') {
+async function openWorkspace(target: 'local' | 'remote', threadId?: string) {
   if (target === 'remote' && !state?.relay.url) {
     await showPage('settings');
     selectSettings('remote');
     field('relay-url').focus();
     return;
   }
-  if (openingWorkspace) return;
+  if (openingWorkspace.value) return;
   const feedback = element('workspace-feedback');
-  openingWorkspace = true;
+  openingWorkspace.value = true;
   feedback.classList.remove('error-text');
   feedback.textContent = target === 'local' ? '正在连接本机…' : '正在打开远程电脑…';
   renderWorkspace();
   try {
-    await request('open_workspace', { target, theme: currentTheme() });
+    await request('open_workspace', { target, theme: currentTheme(), ...(threadId ? { threadId } : {}) });
     activeWorkspace = target;
     renderPage('chat');
     feedback.textContent = '';
@@ -327,7 +334,7 @@ async function openWorkspace(target: 'local' | 'remote') {
     renderPage('settings');
     element('workspace-feedback').textContent = errorMessage(error);
   } finally {
-    openingWorkspace = false;
+    openingWorkspace.value = false;
     renderWorkspace();
   }
 }
@@ -369,16 +376,17 @@ function renderPage(page: 'chat' | 'home' | 'usage' | 'settings') {
   if (page === 'chat') renderWorkspace();
   element('settings-page').hidden = page === 'chat';
   if (page === 'chat') {
+    channelsVisible.value = false;
     usageVisible.value = false;
     return;
   }
-  selectSettings(page === 'settings' ? 'computers' : page);
+  selectSettings(page === 'settings' ? returnToChannel.value ? 'channels' : 'computers' : page);
   element('settings-title').focus();
 }
 async function showPage(page: 'chat' | 'home' | 'usage' | 'settings') {
   if (page === 'chat') return openWorkspace(activeWorkspace);
-  if (openingWorkspace) return;
-  openingWorkspace = true;
+  if (openingWorkspace.value) return;
+  openingWorkspace.value = true;
   renderWorkspace();
   try {
     await request('set_workspace_panel', { open: true });
@@ -388,26 +396,65 @@ async function showPage(page: 'chat' | 'home' | 'usage' | 'settings') {
     element('workspace-feedback').classList.add('error-text');
     element('workspace-feedback').textContent = errorMessage(error);
   } finally {
-    openingWorkspace = false;
+    openingWorkspace.value = false;
     renderWorkspace();
   }
 }
+const channelsVisible = ref(false);
+const returnToChannel = ref('');
+createApp({ render: () => channelsVisible.value ? h(ChannelSettings, {
+  computer: state?.relay.name, returnTo: returnToChannel.value,
+  onOpenThread(thread: string, channel: string) {
+    returnToChannel.value = channel;
+    void openWorkspace('local', thread);
+  },
+  onBack() { returnToChannel.value = ''; },
+}) : null }).mount(element('settings-channels'));
+const sections = [
+  { key: 'computers', name: '电脑', icon: Monitor },
+  { key: 'home', name: '手机连接', icon: Smartphone, id: 'open-home', panel: 'connection-page' },
+  { key: 'usage', name: '本机用量', icon: ChartNoAxesColumn, id: 'open-usage', panel: 'usage-page' },
+  { key: 'remote', name: '远程访问', icon: Globe, id: 'open-settings' },
+  { key: 'channels', name: '渠道', icon: Network },
+  { key: 'general', name: '通用', icon: SlidersHorizontal },
+  { key: 'appearance', name: '外观', icon: SunMoon },
+  { key: 'updates', name: '软件更新', icon: RefreshCw },
+].map(item => ({ ...item, panel: item.panel ?? 'settings-' + item.key }));
+const currentSection = ref('computers');
+const orientation = ref<'vertical' | 'horizontal'>('vertical');
+createApp({
+  render: () => h(ToolbarRoot, {
+    class: 'settings-navigation', 'aria-label': '设置分类', orientation: orientation.value,
+  }, () => sections.flatMap(item => [
+    ...(['remote', 'general'].includes(item.key)
+      ? [h('div', { class: 'settings-section-label', 'aria-hidden': true }, item.key === 'remote' ? '连接' : '应用')]
+      : []),
+    h(ToolbarButton, {
+      key: item.key, id: item.id, 'data-setting': item.key, 'aria-controls': item.panel,
+      'aria-current': currentSection.value === item.key ? 'page' : undefined,
+      disabled: openingWorkspace.value, onClick: () => selectSettings(item.key),
+    }, () => [h(item.icon, { 'aria-hidden': true }), h('span', item.name)]),
+  ])),
+}).mount(element('settings-tools'));
+function revealCurrentSetting() {
+  element('settings-tools').querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+new ResizeObserver(([entry]) => {
+  orientation.value = getComputedStyle(entry.target).display === 'flex' ? 'horizontal' : 'vertical';
+  revealCurrentSetting();
+}).observe(element('settings-tools').firstElementChild!);
 function selectSettings(section: string) {
-  for (const item of document.querySelectorAll<HTMLButtonElement>('[data-setting]')) {
-    const selected = item.dataset.setting === section;
-    if (selected) item.setAttribute('aria-current', 'page');
-    else item.removeAttribute('aria-current');
-    element(item.getAttribute('aria-controls')!).hidden = !selected;
-  }
+  if (section !== 'channels') returnToChannel.value = '';
+  currentSection.value = section;
+  for (const item of sections) element(item.panel).hidden = item.key !== section;
+  channelsVisible.value = section === 'channels';
   usageVisible.value = section === 'usage';
   if (usageVisible.value && !usageMounted) {
     createApp({ render: () => h(UsagePanel, { visible: usageVisible.value, embedded: true, request: readUsage }) }).mount(element('usage-page'));
     usageMounted = true;
   }
   element('settings-page').querySelector('.settings-content')!.scrollTop = 0;
-}
-for (const item of document.querySelectorAll<HTMLButtonElement>('[data-setting]')) {
-  item.addEventListener('click', () => selectSettings(item.dataset.setting!));
+  void nextTick(revealCurrentSetting);
 }
 button('open-chat').addEventListener('click', () => { void showPage('chat'); });
 button('workspace-local').addEventListener('click', () => { void openWorkspace('local'); });
@@ -466,7 +513,7 @@ function currentTheme() {
 }
 function applyTheme() {
   const theme = currentTheme();
-  document.documentElement.dataset.theme = theme === 'system' ? (systemTheme.matches ? 'dark' : 'light') : theme;
+  syncTheme(theme);
   void request('set_workspace_theme', { theme }).catch(error => {
     element('theme-preferences').append(element('notice'));
     feedback(errorMessage(error), true);
@@ -502,10 +549,12 @@ window.addEventListener('codex-desktop-navigation', event => {
   else if (detail.action === 'settings' || detail.action === 'home' || detail.action === 'usage') void showPage(detail.action);
 });
 window.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && !element('management').hidden && !reminder.open) {
-    event.preventDefault();
-    void showPage('chat');
-  }
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229
+    || element('management').hidden || reminder.open) return;
+  if (channelsVisible.value && element('settings-channels').querySelector('[role="menu"]')) return;
+  if (event.target instanceof HTMLInputElement && event.target.type === 'search' && event.target.value) return;
+  event.preventDefault();
+  void showPage('chat');
 });
 
 try { await refresh(true); }

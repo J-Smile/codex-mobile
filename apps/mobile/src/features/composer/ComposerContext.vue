@@ -7,7 +7,7 @@ import type { ContextCatalog, ContextEntry } from './composerContext';
 import type { DesktopThread } from '../../types';
 import NativeSheet from '../../components/NativeSheet.vue';
 
-const props = defineProps<{ open: boolean; threadId?: string; projectId?: string; sourceThreadId?: string }>();
+const props = defineProps<{ open: boolean; searchFirst: boolean; threadId?: string; projectId?: string; sourceThreadId?: string }>();
 const emit = defineEmits<{ close: []; select: [mention: string]; 'after-close': [] }>();
 const titleId = useId();
 const query = ref('');
@@ -73,8 +73,8 @@ function select(entry: ContextEntry) { emit('select', entry.mention); }
 <template>
   <NativeSheet :open="open" :labelledby="titleId" panel-class="settings-modal" style="--sheet-width: 460px" @close="emit('close')" @after-close="query = ''; emit('after-close')">
       <section class="context-sheet">
-        <header class="modal-heading"><h2 :id="titleId">添加上下文</h2><button type="button" class="icon-button" aria-label="关闭上下文选择" @click="emit('close')"><Close /></button></header>
-        <label class="context-search"><Search /><input v-model="query" :aria-label="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" :placeholder="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" autocomplete="off" autofocus /><span v-if="loading || chatLoading" class="context-loading" role="status" aria-label="正在查找" /></label>
+        <header class="modal-heading"><h2 :id="titleId">添加上下文</h2><button type="button" class="icon-button" aria-label="关闭上下文选择" :autofocus="!searchFirst" @click="emit('close')"><Close /></button></header>
+        <label class="context-search"><Search /><input v-model="query" :aria-label="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" :placeholder="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" autocomplete="off" :autofocus="searchFirst" /><span v-if="loading || chatLoading" class="context-loading" role="status" aria-label="正在查找" /></label>
         <p v-if="catalog.mode === 'references'" class="context-empty">文件和聊天会作为文字引用加入消息，由当前聊天读取。</p>
         <div class="context-results" :aria-busy="loading || chatLoading">
           <div v-if="error" class="context-error" role="alert"><span>{{ error }}</span><button type="button" class="text-button" @click="retry++">重新读取上下文</button></div>

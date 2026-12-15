@@ -46,10 +46,12 @@ const server = http.createServer((request, response) => {
       const thread = rows.find(row => row.id === url.pathname.split('/')[3]);
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       state.threadStreams++;
-      let text = '隔离流式正文。';
+      const current = state;
+      let text = current.manualReply
+        ? Array.from({ length: 45 }, (_, index) => '隔离正文第 ' + (index + 1) + ' 段。用于检查流式追加后的阅读位置。').join('\n\n')
+        : '隔离流式正文。';
       let tick = 0;
       const turn = { id: 'turn', status: 'inProgress', items: [{ id: 'list-answer', type: 'agentMessage', text }] };
-      const current = state;
       let sent = false;
       const snapshot = () => {
         if (response.destroyed) return;
@@ -58,12 +60,14 @@ const server = http.createServer((request, response) => {
       };
       if (current.snapshotGate) current.snapshotGate.promise.then(snapshot);
       else snapshot();
-      const timer = setInterval(() => {
+      function appendReply() {
         if (!sent || current !== state) return;
         const appended = '\n\n后台正文更新 ' + ++tick + '。';
         response.write('event: update\ndata: ' + JSON.stringify({ connection: 'live', textAppends: [{ turnId: 'turn', itemId: 'list-answer', offset: text.length, text: appended }] }) + '\n\n');
         text += appended;
-      }, 500);
+      }
+      const timer = current.manualReply ? undefined : setInterval(appendReply, 500);
+      if (current.manualReply) current.appendReply = appendReply;
       request.on('close', () => { clearInterval(timer); current.closedThreadStreams++; }); return;
     }
     return json({});
@@ -157,7 +161,30 @@ try {
       const dialog = page.getByRole('dialog', { name: '搜索聊天', exact: true });
       const input = dialog.getByRole('searchbox', { name: '搜索聊天', exact: true });
       await input.fill('隔离聊天 451');
-      const match = dialog.locator('.browser-thread').first(); await match.waitFor(); await match.click();
+      const match = dialog.locator('.browser-thread').first();
+      await match.waitFor();
+      await input.dispatchEvent('compositionstart');
+      await input.dispatchEvent('keydown', { key: 'Escape', isComposing: true });
+      await input.dispatchEvent('compositionend');
+      assert.equal(await input.inputValue(), '隔离聊天 451');
+      await match.click({ button: 'right' });
+      const management = page.getByRole('dialog', { name: '管理聊天' });
+      await management.waitFor();
+      await page.keyboard.press('Control+k');
+      await page.keyboard.press('Escape');
+      await management.waitFor({ state: 'hidden' });
+      assert.equal(await input.inputValue(), '隔离聊天 451');
+      if (viewport.width === 844) {
+        await input.focus();
+        await page.setViewportSize({ width: 844, height: 210 });
+        await page.waitForFunction(() => {
+          const row = document.querySelector('.search-catalog .browser-thread');
+          const rect = row.getBoundingClientRect();
+          return rect.bottom <= innerHeight && row.contains(document.elementFromPoint(rect.x + 24, rect.bottom - 4));
+        });
+      }
+      await match.click();
+      if (viewport.width === 844) await page.setViewportSize(viewport);
       await page.locator('.chat-header').getByText('隔离聊天 451', { exact: true }).waitFor();
       if (!desktop) {
         await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
@@ -220,6 +247,33 @@ try {
         await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
         await page.waitForFunction(() => !document.querySelector('.app-shell.show-chat') && !document.querySelector('dialog[open]'));
         result.notificationNavigation = ['项目筛选', '聊天管理', '搜索退出后返回列表'];
+        if (viewport.width === 390) {
+          state.manualReply = true;
+          await page.evaluate(sendNotification, 'fixture-4');
+          await waitForNotifiedChat('隔离聊天 5');
+          const scroller = page.locator('.conversation-scroll');
+          const scrollTop = () => scroller.evaluate(element => element.scrollTop);
+          const answer = page.locator('#md-list-answer');
+          await answer.getByText(/隔离正文第 45 段/).waitFor();
+          const atBottom = element => element.scrollHeight - element.clientHeight - element.scrollTop <= 1;
+          await page.waitForFunction(atBottom, await scroller.elementHandle());
+          const box = await scroller.boundingBox();
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          await page.mouse.wheel(0, -60);
+          const latest = page.getByRole('button', { name: '回到最新消息', exact: true });
+          await latest.waitFor();
+          const before = await scrollTop();
+          for (let i = 1; i <= 3; i++) {
+            state.appendReply();
+            await answer.getByText('后台正文更新 ' + i + '。', { exact: true }).waitFor();
+          }
+          assert.equal(await scrollTop(), before, '轻微上翻后，新正文不抢回滚动位置');
+          await latest.click();
+          state.appendReply();
+          await answer.getByText('后台正文更新 4。', { exact: true }).waitFor();
+          await page.waitForFunction(atBottom, await scroller.elementHandle());
+          result.shallowReading = { aboveBottom: 60, appended: 3 };
+        }
       }
       result.requests = state.windows;
       result.writes = state.calls.filter(call => call.method !== 'GET');

@@ -291,7 +291,7 @@ impl Host {
             return Err(BridgeError::unavailable(if *restart_required {
                 "自动接入已配置。请在当前任务结束后正常重开一次 Codex；以后两个应用可按任意顺序打开。"
             } else {
-                "Codex 已在运行，但尚未接入图片和队列控制。请在任务结束后退出 Codex，再点击“重新连接”。"
+                "Codex 已在运行，但尚未接入图片和官方队列控制。请在任务结束后退出 Codex，再点击“重新连接”。"
             }));
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -303,7 +303,7 @@ impl Host {
                     }
                     if tokio::time::Instant::now() >= deadline {
                         return Err(BridgeError::unavailable(
-                            "官方消息通道已连接，但图片和队列控制仍未就绪，请重新连接。",
+                            "官方消息通道已连接，但图片和官方队列控制仍未就绪，请重新连接。",
                         ));
                     }
                 }

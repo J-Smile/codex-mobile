@@ -5,15 +5,21 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { webcrypto } from 'node:crypto';
 import ts from 'typescript';
-import { computed, effectScope, reactive, ref } from 'vue';
+import { computed, effectScope, reactive, ref, watch } from 'vue';
 import { ApiError } from '../../apps/mobile/src/api.ts';
+import { threadActive } from '../../apps/mobile/src/features/threads/useThreadCatalog.ts';
 
 // Execute the page's actual draft bindings and creation handler with HTTP/navigation doubles.
 const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
-const declarations = new Set(['retryMessages', 'pendingSends', 'sending', 'activeProject', 'draftKey', 'draft', 'modelSelection', 'creationSource', 'createdThread', 'createdDrafts', 'firstTurnPending', 'sendDisabledReason']);
+const declarations = new Set(['retryMessages', 'pendingSends', 'sending', 'activeProject', 'draftKey', 'draft', 'draftEdits', 'modelSelection', 'creationSource', 'createdThread', 'createdDrafts', 'firstTurnPending', 'sendDisabledReason']);
+declarations.add('shouldQueue');
+declarations.add('newChatProject');
+for (const name of ['pickerSource', 'creationProjects', 'creationLoading', 'creationError', 'projectPickerOpen', 'projectQuery', 'filterProjects', 'requestedCreationProject', 'creationRequest']) declarations.add(name);
 const selected = ast.statements.filter((node) => {
-  if (ts.isFunctionDeclaration(node)) return ['captureDraft', 'clearSubmittedDraft', 'submitNewChat', 'createChat', 'restoreCreation', 'submissionContext', 'submissionReason', 'send', 'sendMessage', 'applySnapshot'].includes(node.name?.text);
+  if (ts.isExpressionStatement(node)) return node.getText(ast).startsWith('watch(projectPickerOpen,');
+  if (ts.isFunctionDeclaration(node) && node.name?.text === 'chooseCreationSource') return true;
+  if (ts.isFunctionDeclaration(node)) return ['markDraftEdited', 'captureDraft', 'clearSubmittedDraft', 'submitNewChat', 'createChat', 'restoreCreation', 'submissionContext', 'submissionReason', 'send', 'sendMessage', 'applySnapshot'].includes(node.name?.text);
   return ts.isVariableStatement(node) && node.declarationList.declarations.some((entry) => declarations.has(entry.name.getText(ast)));
 }).map((node) => node.getText(ast)).join('\n');
 const compiled = ts.transpileModule(selected, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
@@ -25,7 +31,7 @@ function fixture(t, respond = async () => ({ threadId: 'created-chat' })) {
     projects: ref([{ projectId: 'project-a', label: '项目 A', path: '/project-a' }]),
     selectedProjectId: ref('project-a'), selectedId: ref(''), newChat: ref(true),
     drafts: reactive({ 'new:project-a': '检查手机布局' }),
-    modelDrafts: reactive({}), operationsReady: ref(true), unresolvedOperations: ref([]),
+    modelPicker: ref(), modelDrafts: reactive({}), operationsReady: ref(true), unresolvedOperations: ref([]),
     imagesUploading: ref(false), imageErrors: ref(false), streamStatus: ref('connected'),
     active: ref(false), queueState: ref(null), pendingMessages: ref([]),
     turns: ref([]), historyCursor: ref(null), changedFileCount: ref(0), interactions: ref([]), interactionsReady: ref(false),
@@ -33,6 +39,7 @@ function fixture(t, respond = async () => ({ threadId: 'created-chat' })) {
   };
   const images = ref([{ id: 'a'.repeat(32) + '.png', name: '手机截图.png', url: '/api/images/test' }]);
   const bindings = {
+    selectedThread: ref(null), threadActive, watch,
     readRetryMessages: () => [],
     ...state, useCreatedThread, computed, reactive, ref, crypto: webcrypto, ApiError, persistRetryMessages() {}, loadOperations:async()=>{},
     draftImages: images, hasMessage: computed(() => !!images.value.length || !!state.drafts[state.newChat.value ? 'new:project-a' : state.selectedId.value]),
@@ -41,7 +48,7 @@ function fixture(t, respond = async () => ({ threadId: 'created-chat' })) {
     messageQueue: { acceptSnapshot() {} }, mergeTurns: (previous, next) => next, updateThread() {}, historyGap: null, historyRequest: null,
     attachments: { readyImages: () => [...images.value], clear: (key, ids) => { cleared.push({ key, ids }); } },
     request: async (url, options) => {
-      const call = { url, options, body: JSON.parse(options.body) };
+      const call = { url, options, body: options.body && JSON.parse(options.body) };
       requests.push(call);
       return respond(call, requests.length);
     },
@@ -54,7 +61,7 @@ function fixture(t, respond = async () => ({ threadId: 'created-chat' })) {
   Object.assign(bindings, { submissions, recoveredCreations: submissions.recoveredCreations, operationsReady: submissions.operationsReady, unresolvedOperations: submissions.unresolvedOperations });
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { submissionContext, createChat, restoreCreation, recoveredCreations, send, applySnapshot, draft, draftKey, modelSelection, sending, creationSource, createdDrafts, firstTurnPending };')(...Object.values(bindings)));
+    + '\nreturn { submissionContext, createChat, restoreCreation, recoveredCreations, send, applySnapshot, draft, draftKey, modelSelection, sending, creationSource, createdDrafts, firstTurnPending, chooseCreationSource, projectPickerOpen, filterProjects, projectQuery };')(...Object.values(bindings)));
   readContext = app.submissionContext;
   t.after(() => scope.stop());
   return { ...state, ...app, requests, cleared, opened, images, unresolvedOperations: submissions.unresolvedOperations };
@@ -102,13 +109,44 @@ test('新建未验收时不请求、不清空草稿与图片、不产生临时�
   assert.equal(app.error.value, '');
 });
 
+test('改选来源后按路径区分同名项目，关闭或迟到的查询不能改动当前草稿', async t => {
+  const reads = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
+  const app = fixture(t, (_, count) => reads[count - 1].promise);
+  app.creationSource.value = 'original';
+  app.projectPickerOpen.value = true;
+  const first = app.chooseCreationSource('old');
+  const second = app.chooseCreationSource('new');
+  assert.equal(app.requests[0].options.signal.aborted, true);
+  reads[1].resolve({ projects: [
+    { projectId: 'one', label: '同名', path: 'D:/work/foo' },
+    { projectId: 'two', label: '同名', path: 'D:/local/foo' },
+  ] });
+  await second;
+  reads[0].resolve({ projects: [] });
+  await first;
+  app.projectQuery.value = 'LOCAL';
+  assert.deepEqual(app.filterProjects.value.map(item => item.projectId), ['two']);
+  const last = app.chooseCreationSource('cancelled');
+  app.projectPickerOpen.value = false;
+  assert.equal(app.requests[2].options.signal.aborted, true);
+  reads[2].resolve({ projects: [] });
+  await last;
+  assert.equal(app.creationSource.value, 'original');
+  assert.equal(app.draft.value, '检查手机布局');
+  assert.deepEqual(app.filterProjects.value.map(item => item.projectId), ['project-a']);
+  app.projectPickerOpen.value = true;
+  assert.deepEqual(app.filterProjects.value.map(item => item.projectId), ['one', 'two']);
+});
+
 test('新建只绑定明确来源和官方项目，正式 ID 与首轮确认分开且保留草稿', async t => {
   const app = fixture(t, async()=>({threadId:'created-chat',firstTurnAccepted:false}));
   app.capabilities.value.create=true; app.creationSource.value='chosen-source';
+  app.modelSelection.value = { channelId: 'chosen-channel' };
   await app.createChat();
   assert.equal(app.requests.length,1);
   assert.equal(app.requests[0].body.sourceThreadId,'chosen-source');
   assert.equal(app.requests[0].body.projectId,'project-a');
+  assert.equal(app.requests[0].body.channelId,'chosen-channel');
   assert.equal(app.requests[0].body.model,undefined);
   assert.equal(app.selectedId.value,'created-chat');
   assert.equal(app.firstTurnPending.value,true);

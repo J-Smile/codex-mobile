@@ -532,10 +532,21 @@ try {
       state.turns=[]; publish();
       for (const label of ['合成插件','合成标签页']) {
         await menu(); await page.getByRole('menuitem',{name:'添加上下文',exact:true}).click();
+        await page.waitForFunction(() => {
+          const expected = matchMedia('(pointer: coarse)').matches ? 'BUTTON' : 'INPUT';
+          return document.activeElement?.tagName === expected && !!document.activeElement.closest('.context-sheet');
+        });
         await page.locator('.context-result').filter({hasText:label}).click();
         await page.getByRole('button',{name:'移除 '+label,exact:true}).waitFor();
       }
       assert.equal(await page.locator('.composer-context').count(),2);
+      await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+      await composer.fill('');
+      await page.keyboard.insertText('@');
+      await page.waitForFunction(() => document.activeElement?.matches('.context-search input'));
+      await page.getByRole('button',{name:'关闭上下文选择',exact:true}).click();
+      await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+      assert.equal(await composer.innerText(), '');
       await page.getByRole('button',{name:'对话更多操作',exact:true}).click();
       await page.getByRole('menuitem',{name:'管理聊天',exact:true}).click();
       await page.getByLabel('聊天名称',{exact:true}).fill('合成重命名');
@@ -555,6 +566,7 @@ try {
       await page.getByRole('menuitem',{name:'管理聊天',exact:true}).click();
       await page.getByRole('button',{name:'归档聊天',exact:true}).click();
       await page.locator('.thread-management').waitFor({state:'hidden'});
+      await page.waitForFunction(() => document.activeElement?.matches('.navigation-search-launch'));
       await page.getByRole('button',{name:'已归档',exact:true}).click();
       await page.locator('.thread-browser').getByRole('button').filter({hasText:thread.title}).click();
       await page.getByRole('heading',{name:'合成重命名',exact:true}).waitFor();
@@ -891,11 +903,24 @@ try {
       await page.getByRole('menuitem', { name: '编辑消息', exact: true }).click();
       await editor.fill('目标消失也保留可复制文字');
       state.queue.messages.shift(); state.queue.revision = 'details-3'; publish();
-      await page.getByText('此消息已执行或移除。当前输入仍保留，可复制后关闭。', { exact: true }).waitFor();
+      await page.getByText('消息已执行或移除', { exact: true }).waitFor();
       assert.equal(await editor.inputValue(), '目标消失也保留可复制文字');
       assert.equal(await page.getByRole('button', { name: '保存', exact: true }).isEnabled(), false);
       await page.getByRole('button', { name: '取消', exact: true }).click();
       await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+      const previousCapabilities = capabilities;
+      capabilities = { ...capabilities, bridgeQueue: true, queueStart: false, queueEdit: false, queueReorder: false };
+      state.interactions = [];
+      state.turns = [{ id: 'limited', status: 'failed', error: { message: 'HTTP 429' }, items: [] }];
+      state.queue.bridgeQueue = true;
+      publish();
+      capabilities = previousCapabilities;
+      await page.getByText('请求受限（429）', { exact: true }).waitFor();
+      assert.equal((await page.locator('.message-queue').innerText()).trim(), '另一条消息');
+      assert.equal(await page.getByRole('button', { name: '继续任务', exact: true }).count(), 0);
+      assert.equal(await page.getByRole('button', { name: '删除第 1 条消息' }).isEnabled(), true);
+      state.turns = [];
+      state.queue = { revision: 'details-4', messages: [] };
       state.interactions = [{ id: 'form', kind: 'form', title: 'Codex 需要你确认', server: 'fixture-service', message: '确认集成来源', replySupported: true, fields: [] }]; publish();
       await page.getByText('来源：fixture-service', { exact: true }).waitFor();
       await page.getByRole('button', { name: '收起待处理请求', exact: true }).click();

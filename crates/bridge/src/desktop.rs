@@ -22,6 +22,8 @@ use std::{
 use tokio::sync::{watch, Mutex, Notify, RwLock};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+mod text_queue;
+
 #[derive(Clone, Default, Debug)]
 pub struct LiveView {
     pub epoch: String,
@@ -47,6 +49,7 @@ type NativeReads = std::sync::Mutex<HashMap<(String, String), Weak<NativeReadFut
 #[derive(Default)]
 struct QueueState {
     dispatches: HashMap<String, QueueDispatch>,
+    text: text_queue::TextQueue,
 }
 enum QueueDispatch {
     Unconfirmed,
@@ -139,8 +142,11 @@ impl Desktop {
             None if status["controls"] == true && self.session.capabilities()["images"] == true => {
                 json!({"state":"connected","message":"已连接官方桌面，支持原生图片、手机回复、审批、停止和官方队列。"})
             }
+            None if status["controls"] == true => {
+                json!({"state":"partial","message":"文字和官方队列已连接，图片尚未接入。请在任务结束后退出 Codex，再点击“重新连接”。"})
+            }
             None => {
-                json!({"state":"partial","message":"文字和聊天同步已连接，图片和队列尚未接入。请在任务结束后退出 Codex，再点击“重新连接”。"})
+                json!({"state":"partial","message":"文字已连接，图片待接入"})
             }
             Some(error) => json!({"state":"error","message":error}),
         }
@@ -405,9 +411,10 @@ impl Desktop {
         project: &str,
         content: (&str, &[Value]),
         request_id: &str,
-        title: Option<&str>,
+        creation: (Option<&str>, Option<&str>),
         selection: &MessageModel,
     ) -> Result<Value> {
+        let (title, channel) = creation;
         let (prompt, images) = content;
         self.session.require("create")?;
         let projects = self
@@ -418,12 +425,19 @@ impl Desktop {
             return Err(BridgeError::invalid("该官方本机项目已不可用，请重新选择。").before_send());
         }
         let control = self.session.connect().await?;
-        if !images.is_empty() {
-            self.session.require("images")?;
+        if channel.is_some() && control.initialized["codexMobileChannelBinding"] != true {
+            return Err(
+                BridgeError::unavailable("请先连接支持首轮渠道选择的官方桌面。").before_send(),
+            );
+        }
+        if !images.is_empty() || channel.is_some() {
+            if !images.is_empty() {
+                self.session.require("images")?;
+            }
             control.rpc("codexMobile/createImage/prepare", json!({
                 "parentTurnId":format!("mobile-operation-{request_id}"),
                 "sourceThreadId":source,"prompt":if prompt.is_empty() {"请查看这些图片。"} else {prompt},
-                "input":Self::input(prompt, images),"messageId":request_id,
+                "channelId":channel, "input":(!images.is_empty()).then(|| Self::input(prompt, images)),"messageId":request_id,
             })).await.map_err(BridgeError::before_send)?;
         }
         let connection = control
@@ -447,7 +461,7 @@ impl Desktop {
                 "创建尚未返回正式本机聊天 ID，请在桌面核对；不会再次创建。",
             ));
         }
-        if !images.is_empty() {
+        if !images.is_empty() || channel.is_some() {
             let receipt = control
                 .rpc(
                     "codexMobile/createImage/finish",
@@ -458,7 +472,7 @@ impl Desktop {
                 .await?;
             if receipt["threadId"].as_str() != id {
                 return Err(BridgeError::unavailable(
-                    "官方桌面尚未确认首条图片附件，请核对原聊天；不会重复创建。",
+                    "官方桌面尚未确认首轮请求，请核对原聊天；不会重复创建。",
                 ));
             }
         }
@@ -507,6 +521,13 @@ impl Desktop {
         }
         if action == "archive" || action == "delete" {
             args["hostId"] = json!("local");
+            if (action == "delete" || args["archived"] == true) && self.has_queued_text(id).await {
+                return Err(BridgeError::new(
+                    409,
+                    "请等电脑代排的消息发完或先取消，再归档或删除聊天。",
+                )
+                .before_send());
+            }
         }
         let connection = self.session.connect().await?;
         if matches!(action, "archive" | "delete") && !connection.is_native() {
@@ -886,7 +907,7 @@ impl Desktop {
                     if view.owner.as_deref() == Some(&connection.id) && view.error.is_none() {
                         return false;
                     }
-                    if view.owner.as_deref() != Some(&connection.id) {
+                    if view.owner.as_deref() != Some(&connection.id) && !view.has_queued_text() {
                         view.queue = None;
                         view.queue_error = None;
                     }
@@ -1103,7 +1124,7 @@ impl Desktop {
             view.text_update = None;
             view.revision += 1;
             view.error = None;
-            if view.owner.as_deref() != Some(owner) {
+            if view.owner.as_deref() != Some(owner) && !view.has_queued_text() {
                 view.queue = None;
                 view.queue_error = None;
             }
@@ -1288,26 +1309,22 @@ impl Desktop {
     pub async fn resume_turn(self: &Arc<Self>, id: &str, turn_id: &str) -> Result<Value> {
         self.session.require("resume")?;
         let lock = self.queue_lock(id).await;
-        let _guard = lock.lock().await;
+        let mut state = lock.lock().await;
         let connection = self
             .session
             .connect()
             .await
             .map_err(BridgeError::before_send)?;
+        state.text.check_continue(&connection, turn_id)?;
         if connection.is_native() {
+            let instance = connection
+                .runtime_id()
+                .ok_or_else(|| BridgeError::unavailable("没有有效的本机实例。").before_send())?;
             let snapshot = self
                 .native_snapshot(&connection, id, None)
                 .await
                 .map_err(BridgeError::before_send)?;
-            if snapshot["thread"]["status"] == "active"
-                || snapshot["thread"]["status"]["type"] == "active"
-                || snapshot["turns"]
-                    .as_array()
-                    .and_then(|turns| turns.last())
-                    .is_none_or(|turn| {
-                        turn["id"] != turn_id
-                            || !matches!(turn["status"].as_str(), Some("failed" | "interrupted"))
-                    })
+            if !matches!(text_queue::idle_turn(&snapshot), Some((id, "failed" | "interrupted")) if id == turn_id)
             {
                 return Err(BridgeError::new(
                     409,
@@ -1319,7 +1336,7 @@ impl Desktop {
                 "请继续本聊天中轮次 {turn_id} 未完成的任务。先核对已有结果，避免重复已经完成的操作；保留原任务约束。"
             );
             self.session.require("send")?;
-            return self
+            let result = self
                 .native_send(
                     &connection,
                     id,
@@ -1328,6 +1345,10 @@ impl Desktop {
                     &MessageModel::default(),
                 )
                 .await;
+            if result.is_ok() {
+                state.text.previous = Some((instance, turn_id.to_owned()));
+            }
+            return result;
         }
         let (follow, connection) = self.connected_follow(id).await?;
         // 结束通知可能先于聊天状态到达，继续前用官方当前状态确认是否仍忙碌。
@@ -1512,7 +1533,7 @@ impl Desktop {
         let result = Self::read_queue(connection, id).await;
         follow.updates.send_modify(|view| {
             // 队列失败不撤销正文连接；旧连接的读取也不能写入新一代快照。
-            if view.owner.as_deref() != Some(&connection.id) {
+            if view.owner.as_deref() != Some(&connection.id) || view.has_queued_text() {
                 return;
             }
             match &result {
@@ -1527,6 +1548,10 @@ impl Desktop {
     }
     pub async fn queue(self: &Arc<Self>, id: &str) -> Result<Value> {
         self.session.require("queue")?;
+        if self.session.capabilities()["bridgeQueue"] == true || self.has_queued_text(id).await {
+            self.authorize(id).await?;
+            return Ok(self.queue_lock(id).await.lock().await.text.snapshot());
+        }
         let (follow, connection) = self.connected_follow(id).await?;
         Self::refresh_queue(&connection, id, &follow).await
     }
@@ -1566,8 +1591,14 @@ impl Desktop {
         images: &[Value],
     ) -> Result<Value> {
         let lock = self.queue_lock(id).await;
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
+        if !guard.text.is_empty() {
+            return Err(BridgeError::new(409, "请先处理原电脑队列中的消息。").before_send());
+        }
         let (_, connection) = self.connected_follow(id).await?;
+        if connection.is_native() {
+            return Err(BridgeError::unavailable("官方队列暂不可用，请刷新后重试。").before_send());
+        }
         Self::enqueue_on(&connection, id, prompt, message_id, images).await
     }
     async fn queue_lock(&self, id: &str) -> Arc<Mutex<QueueState>> {
@@ -1577,6 +1608,151 @@ impl Desktop {
             .entry(id.into())
             .or_insert_with(|| Arc::new(Mutex::new(QueueState::default())))
             .clone()
+    }
+    pub(crate) async fn uses_channel(self: &Arc<Self>, id: &str, received: bool) -> Result<bool> {
+        let follow = self.follows.lock().unwrap().get(id).cloned();
+        if let Some(follow) = follow {
+            let view = follow.updates.borrow();
+            if view.error.is_none() {
+                if let Some(snapshot) = &view.snapshot {
+                    return Ok(crate::channels::uses_channel(&snapshot["thread"], received));
+                }
+            }
+        }
+        let current = self.snapshot(id).await?;
+        Ok(crate::channels::uses_channel(&current["thread"], received))
+    }
+
+    pub(crate) async fn check_channel_activity(&self, ids: Option<&[String]>) -> Result<()> {
+        let affected = |id: &String| ids.is_none_or(|ids| ids.contains(id));
+        let busy = || BridgeError::new(409, "请等任务和队列结束后再操作。");
+        if !self.history.active_threads(ids)?.is_empty() {
+            return Err(busy());
+        }
+        if ids.is_none_or(|ids| !ids.is_empty())
+            && self.session.capabilities()["channelBinding"] == true
+        {
+            let connection = self.session.connect().await?;
+            if connection.initialized["codexMobileChannelActivity"] != true {
+                return Err(BridgeError::new(409, "请重启 Codex 后再操作。"));
+            }
+            let activity = connection
+                .rpc("codexMobile/channel/activity", json!({}))
+                .await?;
+            let relevant = |id: &str| ids.is_none_or(|ids| ids.iter().any(|v| v == id));
+            if activity["pending"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(relevant)
+            {
+                return Err(busy());
+            }
+            let known = activity["threads"].as_array().ok_or_else(busy)?;
+            let mut cursor = Value::Null;
+            loop {
+                let page = connection
+                    .rpc("thread/loaded/list", json!({"cursor":cursor,"limit":100}))
+                    .await?;
+                let rows = page["data"].as_array().ok_or_else(busy)?;
+                for id in rows
+                    .iter()
+                    .filter(|id| known.contains(id))
+                    .filter_map(Value::as_str)
+                    .filter(|id| relevant(id))
+                {
+                    if !Self::queue_rows(&connection, id).await?.is_empty() {
+                        return Err(busy());
+                    }
+                }
+                cursor = page["nextCursor"].clone();
+                if cursor.is_null() {
+                    break;
+                }
+            }
+        }
+        for (id, follow) in self.follows.lock().unwrap().iter() {
+            if !affected(id) {
+                continue;
+            }
+            let view = follow.updates.borrow();
+            if view
+                .queue
+                .as_ref()
+                .is_some_and(|q| q["messages"].as_array().is_some_and(|m| !m.is_empty()))
+                || view.snapshot.as_ref().is_some_and(|s| {
+                    let status = &s["thread"]["status"];
+                    status == "active"
+                        || status["type"] == "active"
+                        || s["interactions"]
+                            .as_array()
+                            .is_some_and(|rows| !rows.is_empty())
+                        || s["turns"]
+                            .as_array()
+                            .is_some_and(|rows| rows.iter().any(|t| t["status"] == "inProgress"))
+                })
+            {
+                return Err(busy());
+            }
+        }
+        for (id, lock) in self.queue_locks.lock().await.iter() {
+            if affected(id) {
+                let state = lock.try_lock().map_err(|_| busy())?;
+                if !state.text.is_empty() || !state.dispatches.is_empty() {
+                    return Err(busy());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn change_channel(
+        self: &Arc<Self>,
+        id: &str,
+        channel: &str,
+        expected: &str,
+        channels: &crate::channels::Channels,
+        operations: &crate::operations::Operations,
+    ) -> Result<()> {
+        let lock = self.queue_lock(id).await;
+        let state = lock.lock().await;
+        let current = self.snapshot(id).await?;
+        let routing = channels.choices(Some(id), self.session.runtime_id())?;
+        if routing["restart"] == true {
+            return Err(BridgeError::new(409, "请重启 Codex 后再操作。"));
+        }
+        if !crate::channels::uses_channel(&current["thread"], routing["received"] == true) {
+            return Err(BridgeError::new(
+                409,
+                "当前聊天尚未接入本机渠道，请检查官方 Codex 的接入设置。",
+            ));
+        }
+        let status = &current["thread"]["status"];
+        if !(status == "idle" || status["type"] == "idle")
+            || current["interactions"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+            || current["turns"]
+                .as_array()
+                .is_some_and(|turns| turns.iter().any(|turn| turn["status"] == "inProgress"))
+        {
+            return Err(BridgeError::new(409, "请等当前任务结束后切换渠道。"));
+        }
+        let connection = self.session.connect().await?;
+        let last_turn = current["turns"]
+            .as_array()
+            .and_then(|rows| rows.last())
+            .and_then(|turn| turn["id"].as_str())
+            .unwrap_or_default();
+        state.text.check_continue(&connection, last_turn)?;
+        if !state.dispatches.is_empty()
+            || (!connection.is_native() && !Self::queue_rows(&connection, id).await?.is_empty())
+        {
+            return Err(BridgeError::new(409, "请等队列清空后切换渠道。"));
+        }
+        operations.check_channel_change(Some(&[id.to_owned()]), false)?;
+        channels.bind(id, channel, expected)
     }
     async fn send_queued(
         connection: &AppServerConnection,
@@ -1674,6 +1850,9 @@ impl Desktop {
         self.session.require(capability)?;
         let lock = self.queue_lock(id).await;
         let mut queue_state = lock.lock().await;
+        if !queue_state.text.is_empty() {
+            return Err(BridgeError::new(409, "请先处理原电脑队列中的消息。").before_send());
+        }
         let (follow, connection) = self.connected_follow(id).await?;
         let rows = Self::queue_rows(&connection, id).await?;
         queue_state
@@ -1808,6 +1987,18 @@ impl Desktop {
         images: &[Value],
         selection: &MessageModel,
     ) -> Result<Value> {
+        self.submit_message(id, prompt, message_id, images, selection, true)
+            .await
+    }
+    pub(crate) async fn submit_message(
+        self: &Arc<Self>,
+        id: &str,
+        prompt: &str,
+        message_id: &str,
+        images: &[Value],
+        selection: &MessageModel,
+        steer: bool,
+    ) -> Result<Value> {
         self.session.require("send")?;
         let connection = self
             .session
@@ -1815,6 +2006,9 @@ impl Desktop {
             .await
             .map_err(BridgeError::before_send)?;
         if connection.is_native() && images.is_empty() {
+            if !steer {
+                return self.send_idle_text(id, prompt, message_id, selection).await;
+            }
             self.native_read(&connection, id).await?;
             return self
                 .native_send(&connection, id, prompt, message_id, selection)
@@ -1825,7 +2019,10 @@ impl Desktop {
         }
         self.require_route(&connection, id).await?;
         let lock = self.queue_lock(id).await;
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
+        if !steer && !guard.text.is_empty() {
+            return Err(BridgeError::new(409, "请先核对电脑队列中的消息。").before_send());
+        }
         let (follow, connection) = self.connected_follow(id).await?;
         let (active, active_turn) = {
             let state = follow.state.read().await;
@@ -1837,6 +2034,22 @@ impl Desktop {
                 active_turn,
             )
         };
+        // 输入时可能还空闲，提交前已有另一端启动任务。普通追问沿用官方队列。
+        if !steer
+            && (active
+                || follow.updates.borrow().queue.as_ref().is_some_and(|q| {
+                    q["messages"]
+                        .as_array()
+                        .is_some_and(|rows| !rows.is_empty())
+                }))
+        {
+            if !selection.is_empty() {
+                return Err(
+                    BridgeError::new(409, "任务已开始，队列暂不支持覆盖模型设置。").before_send(),
+                );
+            }
+            return Self::enqueue_on(&connection, id, prompt, message_id, images).await;
+        }
         let mut params = json!({"threadId":id,"input":Self::input(prompt,images),"clientUserMessageId":message_id});
         if active {
             if !selection.is_empty() {
@@ -1898,6 +2111,7 @@ impl Desktop {
         self.cancel.cancel();
         self.tasks.close();
         self.tasks.wait().await;
+        self.queue_locks.lock().await.clear();
         if self.owns_session {
             self.session.close().await;
         }
@@ -1974,7 +2188,7 @@ mod native_tests {
         test_support::Fixture,
     };
 
-    async fn read_fixture() -> (
+    pub(super) async fn read_fixture() -> (
         Fixture,
         Arc<Desktop>,
         Arc<NativePipe>,

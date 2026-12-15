@@ -44,7 +44,7 @@ function fixture(url = 'https://fixture.invalid/', respond = async () => ({ ok: 
   const location = new URL(url), calls = [], addresses = [], linkErrors = [];
   let refreshes = 0;
   const state = {
-    capabilities: ref({}), error: ref(''), operationsReady: ref(false),
+    capabilities: ref({}), channelRouting: ref(false), error: ref(''), operationsReady: ref(false),
     authenticated: ref(false), booting: ref(true), loggingIn: ref(false), loginKey: ref(''),
     loginError: ref(''), loginFailureStatus: ref(null), scanOpen: ref(true),
     selectedId: ref(''), selectedProjectId: ref(''), selectedThread: ref(null), projects: ref([]), navigationOpen: ref(true),

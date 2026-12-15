@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
-import { ArrowUp, Close, Delete, EditPen, Loading, MoreFilled } from '@element-plus/icons-vue';
+import { Close, Loading } from '@element-plus/icons-vue';
+import { ArrowUp, CornerDownRight, Ellipsis, ListEnd, Pencil, Trash2 } from '@lucide/vue';
 import type { QueueSnapshot } from '../../types';
 import type { QueueActions } from './useMessageQueue';
 import { composeDraftContext, splitDraftContext, type DraftContext } from './composerContext';
@@ -87,22 +88,24 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
 </script>
 
 <template>
-  <section v-if="rows.length || loading || error" ref="queueElement" class="message-queue" :class="{ 'desktop-queue': desktop }" aria-label="待执行消息">
+  <section v-if="rows.length || loading || error || queue?.error" ref="queueElement" class="message-queue" :class="{ 'desktop-queue': desktop }" aria-label="待执行消息">
+    <p v-if="queue?.error" class="queue-error small" role="alert">{{ queue.error }}</p>
     <p v-if="loading" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</p>
     <p v-if="error" class="queue-error small" role="alert">{{ error }} <button type="button" class="text-button" :disabled="busy || loading" @click="emit('reload')">重新读取</button></p>
     <ol class="queue-list">
       <li v-for="(message, index) in rows" :key="message.id" class="queue-row">
-        <svg class="queue-row-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M4 3v8a2 2 0 0 0 2 2h9m-3-3 3 3-3 3M7 4h5M7 7h5" /></svg>
+        <ListEnd class="queue-row-icon" aria-hidden="true" />
         <div class="queued-content" :title="message.preview.text">
+          <Loading v-if="message.sending" class="is-spin" aria-label="正在发送" />
           <div v-if="message.preview.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in message.preview.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
           <p>{{ message.preview.text || (message.imageUrls.length ? message.imageUrls.length + ' 张图像' : '附件消息') }}</p>
           <div v-if="message.imageUrls.length" class="queued-images"><img v-for="(url, index) in message.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" loading="lazy" /></div>
           <span v-if="message.attachmentCount && message.attachmentCount > Math.min(message.imageUrls.length, 2)" class="queued-attachment-count muted small">{{ message.attachmentCount }} 个附件</span>
         </div>
         <div class="queue-actions">
-          <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="disabled || busy || loading" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M4 4v6h11m-4-4 4 4-4 4" /></svg><span>{{ active ? '引导' : '执行' }}</span></button>
-          <button type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="actions.remove(message.id)"><Delete /></button>
-          <button v-if="capabilities?.queueEdit || capabilities?.queueReorder && index > 0" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><MoreFilled /></button>
+          <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="disabled || busy || loading" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><CornerDownRight aria-hidden="true" /><span>{{ active ? '引导' : '执行' }}</span></button>
+          <button type="button" class="icon-button" :disabled="disabled || busy || loading || message.sending" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="actions.remove(message.id)"><Trash2 /></button>
+          <button v-if="capabilities?.queueEdit || capabilities?.queueReorder && index > 0" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><Ellipsis /></button>
         </div>
       </li>
     </ol>
@@ -110,7 +113,7 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
   <Teleport to="body">
     <div ref="menu" popover="auto" class="composer-menu queue-menu" :class="{ 'desktop-queue-menu': desktop }" role="menu" aria-label="待执行消息操作" :style="menuPosition" @toggle="($event as ToggleEvent).newState === 'closed' && (menuMessage = '')" @keydown="menuKeys">
       <template v-if="menuRow">
-        <button v-if="capabilities?.queueEdit" type="button" role="menuitem" @click="edit(menuRow)"><EditPen />编辑消息</button>
+        <button v-if="capabilities?.queueEdit" type="button" role="menuitem" @click="edit(menuRow)"><Pencil />编辑消息</button>
         <button v-if="capabilities?.queueReorder && menuIndex > 0" type="button" role="menuitem" @click="move(menuIndex)"><ArrowUp />上移消息</button>
       </template>
     </div>
@@ -119,17 +122,14 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
     <form v-if="editing" class="queue-edit-form" :aria-busy="busy" @submit.prevent="save">
       <header class="modal-heading"><h2 id="queue-edit-title">编辑待执行消息</h2><button type="button" class="icon-button" aria-label="关闭队列编辑" :disabled="busy" @click="closeEditor"><Close /></button></header>
       <div v-if="editing.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in editing.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
-      <textarea v-model="editing.prompt" aria-label="待执行内容" aria-describedby="queue-edit-hint" class="queue-editor" :disabled="disabled || busy" autofocus />
+      <textarea v-model="editing.prompt" aria-label="待执行内容" class="queue-editor" :disabled="disabled || busy" autofocus />
       <div v-if="rows.find(message => message.id === editing?.id)?.imageUrls.length" class="queued-images"><img v-for="(url, index) in rows.find(message => message.id === editing?.id)?.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" /></div>
-      <p id="queue-edit-hint" class="muted small">保存时保留消息引用与已附图片。</p>
-      <div v-if="!editingMessage" class="queue-edit-recovery" role="status"><p>此消息已执行或移除。当前输入仍保留，可复制后关闭。</p></div>
+      <div v-if="!editingMessage" class="queue-edit-recovery" role="status"><p>消息已执行或移除</p></div>
       <div v-else-if="editingChanged" class="queue-edit-recovery" role="status">
-        <p>队列已更新，请核对最新内容。你的输入仍保留在上方。</p>
         <details open><summary>队列中的最新内容</summary>
           <div v-if="latestContent.contexts.length" class="queued-contexts"><span v-for="context in latestContent.contexts" :key="context.mention">{{ context.label }}</span></div>
           <p class="queue-latest-text">{{ latestContent.text || '附件消息' }}</p>
         </details>
-        <p class="muted small">继续编辑会采用最新引用与附件，正文保留你的输入。</p>
         <button type="button" class="secondary-button" :disabled="disabled || busy" @click="keepEditing">保留输入，继续编辑</button>
       </div>
       <p v-if="error" role="alert" class="queue-error">{{ error }}</p>
