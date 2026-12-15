@@ -2,12 +2,14 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import { ArrowLeft, Ellipsis, Monitor, Plus, RefreshCw } from '@lucide/vue';
 import { DropdownMenuContent, DropdownMenuItem, DropdownMenuRoot, DropdownMenuTrigger, SwitchRoot, SwitchThumb } from 'reka-ui';
-import { request } from './api';
 
 type Channel = { id: string; name: string; base: string; bound: number };
 type Catalog = { enabled: boolean; channels: Channel[]; defaultId: string; received: boolean; conflict: boolean; restart: boolean; provider?: string };
 type Linked = { id: string; title: string; project: string; archived: boolean; active: boolean };
-const props = defineProps<{ computer?: string; returnTo?: string }>();
+const props = defineProps<{
+  computer?: string; returnTo?: string; remote?: boolean; offline?: boolean;
+  manage: <T>(change: Record<string, string | undefined>) => Promise<T>;
+}>();
 const emit = defineEmits<{ openThread: [thread: string, channel: string]; back: [] }>();
 const catalog = ref<Catalog>();
 const editing = ref<Channel>();
@@ -70,7 +72,7 @@ async function showThreads(item: Channel) {
   cancel();
   busy.value = true;
   try {
-    threads.value = await request<Linked[]>('channels', { change: { action: 'threads', id: item.id } });
+    threads.value = await props.manage<Linked[]>({ action: 'threads', id: item.id });
     linked.value = item;
   } catch (failure) { error.value = (failure as Error).message; }
   finally { busy.value = false; }
@@ -83,7 +85,7 @@ async function change(action: string, id?: string) {
     const change = action === 'save' && editing.value
       ? { action, id: editing.value.id, name: editing.value.name, base: editing.value.base, key: key.value }
       : { action, id };
-    catalog.value = await request<Catalog>('channels', { change });
+    catalog.value = await props.manage<Catalog>(change);
     confirmAction.value = '';
     editing.value = undefined;
     key.value = '';
@@ -119,12 +121,12 @@ onBeforeUnmount(() => {
   <header class="settings-heading channel-heading">
     <div>
       <h2 id="channels-title">{{ editing ? editing.id ? '编辑渠道' : '添加渠道' : linked ? '关联对话' : '渠道' }}</h2>
-      <p><Monitor aria-hidden="true" />本机<span v-if="computer"> · {{ computer }}</span></p>
+      <p><Monitor aria-hidden="true" />{{ remote ? computer : computer ? '本机 · ' + computer : '本机' }}</p>
     </div>
-    <button v-if="catalog && !editing && !linked" class="primary-button add-channel" :disabled="busy || !!confirmAction" @click="edit()"><Plus />添加渠道</button>
+    <button v-if="catalog && !editing && !linked" class="primary-button add-channel" :disabled="busy || offline || !!confirmAction" @click="edit()"><Plus />添加渠道</button>
   </header>
   <p v-if="!catalog && busy" role="status">正在读取渠道…</p>
-  <fieldset v-if="catalog" class="channel-list" :disabled="busy">
+  <fieldset v-if="catalog" class="channel-list" :disabled="busy || offline">
     <template v-if="linked">
       <button type="button" class="quiet-button channel-back" @click="cancel"><ArrowLeft />{{ linked.name }} · {{ linked.bound }} 个对话</button>
       <button v-for="thread in threads" :key="thread.id" class="channel-row linked-thread" type="button"
@@ -160,7 +162,7 @@ onBeforeUnmount(() => {
         <span v-if="stage" class="channel-status" role="status" :class="{ 'error-text': catalog.conflict }">{{ stage }}</span>
         <button v-if="catalog.conflict" class="inline-link" @click="refresh">重新检查</button>
         <button v-else-if="catalog.restart || (catalog.enabled && !catalog.received)" class="quiet-button" aria-label="刷新接入状态" @click="refresh"><RefreshCw /></button>
-        <SwitchRoot id="channel-switch" class="channel-switch" :model-value="catalog.enabled" :disabled="busy || !catalog.channels.length || !!confirmAction || catalog.conflict"
+        <SwitchRoot id="channel-switch" class="channel-switch" :model-value="catalog.enabled" :disabled="busy || offline || !catalog.channels.length || !!confirmAction || catalog.conflict"
           @update:model-value="confirm($event ? 'enable' : 'disable')"><SwitchThumb class="channel-thumb" /></SwitchRoot>
       </div>
       <div v-if="confirmAction === 'enable' || confirmAction === 'disable'" class="channel-confirm">
@@ -169,7 +171,7 @@ onBeforeUnmount(() => {
         <template v-else>
           <p>当前接入 · {{ catalog.provider || 'Codex 默认' }}　默认渠道 · {{ selected?.name }}</p>
           <p v-if="count">保留 {{ count }} 个对话原有渠道</p>
-          <p>将修改本机接入设置。重启 Codex 后生效，使用期间请保持 Mobile 服务运行。</p>
+          <p>将修改{{ remote ? computer : '本机' }}接入设置。重启 Codex 后生效，使用期间请保持 Mobile 服务运行。</p>
         </template>
         <button ref="actionButton" class="secondary-button" @click="cancel">取消</button>
         <button class="primary-button" @click="change(confirmAction)">{{ catalog.enabled ? '关闭转发' : '启用转发' }}</button>
@@ -184,7 +186,7 @@ onBeforeUnmount(() => {
           <button v-if="item.bound" class="channel-status inline-link" :disabled="!!confirmAction" @click="showThreads(item)">{{ item.bound }} 个对话</button>
           <span v-else class="channel-status">0 个对话</span>
           <DropdownMenuRoot>
-            <DropdownMenuTrigger class="quiet-button" :aria-label="item.name + '的更多操作'" :disabled="busy || !!confirmAction"><Ellipsis /></DropdownMenuTrigger>
+            <DropdownMenuTrigger class="quiet-button" :aria-label="item.name + '的更多操作'" :disabled="busy || offline || !!confirmAction"><Ellipsis /></DropdownMenuTrigger>
             <DropdownMenuContent class="channel-menu" align="end" :side-offset="4" :collision-padding="10">
               <DropdownMenuItem v-if="item.id !== catalog.defaultId" @select="change('default', item.id)">设为默认</DropdownMenuItem>
               <DropdownMenuItem @select="edit(item)">编辑</DropdownMenuItem>

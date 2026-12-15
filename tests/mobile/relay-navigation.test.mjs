@@ -7,7 +7,7 @@ import { relayLinkAccountError } from '../../apps/mobile/src/features/conversati
 
 const source = fs.readFileSync(new URL('../../apps/mobile/src/features/relay/RelayHome.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('RelayHome.ts', source, ts.ScriptTarget.Latest, true);
-const methods = ['initialize', 'choose', 'directoryUrl', 'closePicker', 'openPicker', 'notifiedThreadOpened'];
+const methods = ['initialize', 'choose', 'directoryUrl', 'closePicker', 'openPicker', 'notifiedThreadOpened', 'computerWindowResult'];
 const compiled = ts.transpileModule(ast.statements.filter(node => ts.isFunctionDeclaration(node) && methods.includes(node.name?.text)).map(node => node.getText(ast)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 
 test('设备目录打开时同步外观，进入聊天和卸载后让出浏览器栏', t => {
@@ -80,12 +80,12 @@ function fixture(url, pairedIds = ['current', 'previous']) {
   state.binding = ref();
   const location = { href: url, origin: 'https://mobile.example', replace(href) { this.href = href; }, reload() {} };
   const history = { state: {}, replaceState(_, __, href) { location.href = href; } };
-  const bindings = { ...state, location, history, props: { desktopWorkspace: false }, connectionDesktops: computed(() => state.desktops.value), window: { isSecureContext: true }, navigator: { serviceWorker: { controller: {}, register: async () => {} } },
+  const bindings = { ...state, location, history, detached: false, props: { desktopWorkspace: false }, connectionDesktops: computed(() => state.desktops.value), window: { isSecureContext: true }, navigator: { serviceWorker: { controller: {}, register: async () => {} } },
     selectionKey: id => 'active:' + id, localStorage: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key) },
     readAccount: async () => ({ id: 'account', desktops: [{ id: 'current', name: '当前电脑' }, { id: 'previous', name: '原电脑' }] }),
     loadDesktops: async () => pairedIds.map(id => ({ id })), incomingLink: () => false, relayLinkAccountError,
     RelayConnection: class { request() {} close() {} }, bindRelayDesktop: () => () => {}, listenForRelayMedia: () => () => {}, cancelApproval() {} };
-  const actions = new Function(...Object.keys(bindings), 'let initializationFailed, activeConnection, releaseConnection, removalTrigger;\n' + compiled + '\nreturn { initialize, choose, openPicker, notifiedThreadOpened };')(...Object.values(bindings));
+  const actions = new Function(...Object.keys(bindings), 'let initializationFailed, activeConnection, releaseConnection, removalTrigger;\n' + compiled + '\nreturn { initialize, choose, openPicker, notifiedThreadOpened, computerWindowResult };')(...Object.values(bindings));
   return { ...state, ...actions, saved, location };
 }
 
@@ -98,6 +98,24 @@ test('通知冷启动优先链接所属电脑，保存后普通入口仍恢复�
   f.location.href = 'https://mobile.example/';
   await f.initialize();
   assert.equal(f.active.value.id, 'current');
+});
+
+test('移出当前电脑沿用原工作区，保留聊天地址，后续通知不覆盖主窗口选择', async () => {
+  const f = fixture('https://mobile.example/?desktop=current&workspace=desktop&client=native#thread=message');
+  await f.initialize();
+  const original = f.active.value;
+  f.computerWindowResult({ detail: { id: 'current', error: '创建失败' } });
+  assert.equal(f.saved.get('active:account'), 'current');
+  assert.equal(f.pickerOpen.value, true);
+  f.computerWindowResult({ detail: { id: 'current', opened: true, moved: true } });
+  assert.equal(f.pickerOpen.value, false);
+  assert.equal(f.active.value, original);
+  assert.equal(new URL(f.location.href).hash, '#thread=message');
+  assert.equal(new URL(f.location.href).searchParams.get('detached'), '1');
+  assert.equal(f.saved.has('active:account'), false);
+  f.saved.set('active:account', 'previous');
+  f.notifiedThreadOpened();
+  assert.equal(f.saved.get('active:account'), 'previous');
 });
 
 test('通知目标的账号已切换、电脑已移除或手机未配对时说明原因并保留原电脑选择', async () => {

@@ -50,6 +50,14 @@ await context.addInitScript(() => {
     if (command === 'plugin:window|minimize' || command === 'plugin:window|close') return;
     if (fixture.failure === command) { fixture.failure = ''; throw new Error('合成保存失败，请重试。'); }
     if (command === 'status') return structuredClone(status);
+    if (command === 'codex_defaults') {
+      if (args.change.action === 'save') fixture.defaults = { model: args.change.model, effort: args.change.effort };
+      return structuredClone(fixture.defaults || { model: 'test-model', effort: 'medium' });
+    }
+    if (command === 'allow_workspace_management') {
+      status.relay.allowManagement = args.enabled;
+      return structuredClone(status);
+    }
     if (command === 'channels') {
       if (args.change.action === 'threads') return [
         { id: 'sample-thread', title: '更新界面', project: '工作台', active: true },
@@ -98,13 +106,25 @@ try {
   assert.equal(await page.locator('#management').isVisible(), false);
   await page.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
   await page.locator('#settings-computers').waitFor();
-  assert.deepEqual(await page.locator('[data-setting]').allTextContents(), ['电脑', '手机连接', '本机用量', '远程访问', '渠道', '通用', '外观', '软件更新']);
+  assert.deepEqual(await page.locator('[data-setting]').allTextContents(), ['电脑', '手机连接', '本机用量', '远程访问', '渠道', 'Codex 配置', '通用', '外观', '软件更新']);
   assert.equal(await page.locator('#settings-computers #workspace-local').getAttribute('aria-pressed'), 'true');
   results.push({ id: 'HOST-019', scenario: 'gear-opens-settings-with-all-client-destinations', status: 'passed' });
   assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.find(item => item.command === 'open_workspace')?.args), { target: 'local', theme: 'system' });
   assert.equal(await page.locator('.sidebar').count(), 0);
   assert.equal(await page.locator('#workspace-local').innerText(), '本机');
   const categories = page.getByRole('toolbar', { name: '设置分类' });
+  await categories.locator('[data-setting="defaults"]').click();
+  const defaultsPanel = page.locator('#settings-defaults');
+  await defaultsPanel.getByLabel('默认模型').fill('next-model');
+  await defaultsPanel.getByRole('button', { name: '保存', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.updateFixture.defaults), undefined);
+  await defaultsPanel.getByRole('button', { name: '确认保存' }).click();
+  await defaultsPanel.getByRole('status').filter({ hasText: '重启' }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.updateFixture.defaults), { model: 'next-model', effort: 'medium' });
+  await categories.locator('[data-setting="remote"]').click();
+  assert.equal(await page.locator('#allow-management').isChecked(), false);
+  assert.equal(await page.locator('#allow-management').isDisabled(), true);
+  results.push({ id: 'HOST-020', scenario: 'local-defaults-confirm-and-remote-management-off', status: 'passed' });
   await categories.locator('[data-setting="remote"]').focus();
   await page.keyboard.press('ArrowDown');
   await page.waitForFunction(() => document.activeElement?.dataset.setting === 'channels');

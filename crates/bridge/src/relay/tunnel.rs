@@ -129,8 +129,8 @@ pub(super) async fn serve(
         }
         let auth = serde_json::from_slice::<Value>(data)?;
         // 云端将设备授权绑定到本次连接和 Noise 公钥，不写入手机长期信任。
-        let allowed = if let Some(peer) = peer {
-            peer == phone_id
+        let allowed = if let Some(peer) = &peer {
+            peer == &phone_id
         } else {
             access
                 .authorize(
@@ -153,8 +153,14 @@ pub(super) async fn serve(
         return Ok(());
     }
 
+    // 仅中转确认的电脑互访且握手公钥匹配时，绑定目标电脑身份。
+    let client = if peer.is_some() {
+        RelayPhone::workspace(&phone_id, identity.id()?)
+    } else {
+        RelayPhone::new(&phone_id)
+    };
     tokio::select! {
-        result = requests(app, sender, session, origin, cipher, frames, RelayPhone::new(&phone_id)) => result,
+        result = requests(app, sender, session, origin, cipher, frames, client) => result,
         _ = async {
             loop {
                 match revoked.recv().await {

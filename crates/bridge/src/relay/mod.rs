@@ -57,6 +57,7 @@ struct Phone {
 
 #[derive(Default)]
 struct Trust {
+    allow_management: bool,
     phones: BTreeMap<String, Phone>,
     ticket: Option<(String, i64)>,
     approval: Option<approval::Invite>,
@@ -197,6 +198,7 @@ impl RemoteAccess {
             settings: watch::channel(settings).0,
             phase: watch::channel("stopped").0,
             trust: Mutex::new(Trust {
+                allow_management: false,
                 phones,
                 ticket: None,
                 approval: None,
@@ -206,6 +208,19 @@ impl RemoteAccess {
             revoked: broadcast::channel(16).0,
             link_requested: Notify::new(),
         })
+    }
+
+    pub(crate) async fn allow_management(&self, enabled: bool) -> Result<()> {
+        let mut trust = self.trust.lock().await;
+        if enabled && *self.phase.borrow() != "online" {
+            return Err(BridgeError::unavailable("请先连接云服务并绑定这台电脑。"));
+        }
+        trust.allow_management = enabled;
+        Ok(())
+    }
+
+    pub(crate) async fn management_allowed(&self) -> bool {
+        self.trust.lock().await.allow_management
     }
 
     pub async fn status(&self) -> Value {
@@ -219,6 +234,7 @@ impl RemoteAccess {
         let phones: Vec<_> = trust.phones.values().cloned().collect();
         json!({
             "state": state,
+            "allowManagement": trust.allow_management,
             "url": settings.as_ref().map(|settings| settings.url.as_str()).unwrap_or(""),
             "name": settings.as_ref().map(|settings| settings.name.as_str()).unwrap_or(""),
             "hasToken": settings.as_ref().is_some_and(|settings| !settings.token.starts_with("cm_device_")),
@@ -287,6 +303,7 @@ impl RemoteAccess {
         trust.ticket = None;
         trust.approval = None;
         trust.direct_pairing = None;
+        trust.allow_management = false;
         trust.phones = phones;
         self.phase.send_replace("stopped");
         self.settings.send_replace(settings);
@@ -487,6 +504,9 @@ impl RemoteAccess {
                     result = self.control(&app, &settings) => {
                         self.trust.lock().await.approval = None;
                         let unlinked = settings.token.starts_with("cm_device_") && result.is_err_and(|error| error.status == 403);
+                        if unlinked {
+                            self.trust.lock().await.allow_management = false;
+                        }
                         self.phase.send_replace(if unlinked { "unlinked" } else { "offline" });
                         let linking = self.trust.lock().await.direct_pairing.as_ref()
                             .is_some_and(|(_, expiration)| *expiration > crate::now_ms());
@@ -514,6 +534,7 @@ impl RemoteAccess {
             }
         }
         let mut trust = self.trust.lock().await;
+        trust.allow_management = false;
         trust.ticket = None;
         trust.approval = None;
         trust.direct_pairing = None;
@@ -595,5 +616,55 @@ impl Phone {
             name,
             paired_at: crate::now_ms(),
         }
+    }
+}
+
+#[cfg(test)]
+mod management_tests {
+    use super::*;
+    use crate::{auth::RelayPhone, config::ServiceConfig, test_support::Fixture};
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+
+    #[tokio::test]
+    async fn settings_require_a_workspace_grant_and_the_original_target() {
+        let fixture = Fixture::new();
+        let relay = Arc::new(RemoteAccess::open(fixture.paths.data_home.clone()).unwrap());
+        let app = Bridge::open_with_host(
+            fixture.paths.clone(),
+            ServiceConfig::default(),
+            false,
+            std::sync::Weak::new(),
+            relay.clone(),
+        )
+        .unwrap();
+        let workspace = RelayPhone::workspace("workspace", "target".into());
+        let execute = |peer: RelayPhone, target: &str| {
+            let request = Request::post("/api/workspace-settings")
+                .body(Body::from(json!({
+                    "section":"channels","target":target,
+                    "change":{"action":"save","name":"测试渠道","base":"https://example.org/v1","key":"synthetic-key"}
+                }).to_string())).unwrap();
+            app.relay_http(request, peer)
+        };
+        assert_eq!(execute(workspace.clone(), "target").await.status(), 403);
+        relay.phase.send_replace("online");
+        relay.allow_management(true).await.unwrap();
+        assert_eq!(
+            execute(RelayPhone::new("phone"), "target").await.status(),
+            403
+        );
+        assert_eq!(execute(workspace.clone(), "other").await.status(), 409);
+        assert!(!fixture.paths.data_home.join("channels.json").exists());
+        let response = execute(workspace.clone(), "target").await;
+        assert_eq!(response.status(), 200);
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("测试渠道"));
+        assert!(!text.contains("synthetic-key"));
+        relay.allow_management(false).await.unwrap();
+        assert_eq!(execute(workspace, "target").await.status(), 403);
     }
 }

@@ -1,10 +1,30 @@
 <script setup lang="ts">
 import { useId } from 'vue';
+import { SquareArrowOutUpRight } from '@lucide/vue';
+import { supportsComputerWindows } from '../../desktopHost';
 import { ArrowRight, Check, Close, Monitor } from '@element-plus/icons-vue';
 import { formatRelayLatency } from './useRelayLatency';
 
 defineProps<{ name: string; status: string; online: boolean; paired: boolean; latency?: number | null; current?: boolean; disabled?: boolean; confirmRemoval?: boolean; removing?: boolean; desktopWorkspace?: boolean }>();
-defineEmits<{ select: []; toggleRemoval: [event: MouseEvent]; cancelRemoval: []; forget: []; removeAccount: [] }>();
+const emit = defineEmits<{ select: []; detach: []; toggleRemoval: [event: MouseEvent]; cancelRemoval: []; forget: []; removeAccount: [] }>();
+const native = supportsComputerWindows();
+let dragging = false;
+function dragStart(event: PointerEvent) {
+  if (!native || event.button !== 0 || event.pointerType !== 'mouse') return;
+  const row = event.currentTarget as HTMLButtonElement;
+  dragging = false;
+  row.setPointerCapture(event.pointerId);
+}
+function dragEnd(event: PointerEvent) {
+  const row = event.currentTarget as HTMLButtonElement;
+  if (!row.hasPointerCapture(event.pointerId)) return;
+  const bounds = row.getBoundingClientRect();
+  if (event.clientX < bounds.left - 16 || event.clientX > bounds.right + 16
+    || event.clientY < -4 || event.clientY > innerHeight + 4) {
+    dragging = true;
+    emit('detach');
+  }
+}
 const statusId = useId();
 const removalId = useId();
 </script>
@@ -13,7 +33,9 @@ const removalId = useId();
   <div class="relay-device-entry">
     <div class="relay-device-row" :class="{ 'is-current': current }">
       <button class="relay-device-choice" type="button" :aria-label="name" :aria-describedby="statusId"
-        :aria-current="current ? 'true' : undefined" :disabled="disabled" @click="$emit('select')">
+        :aria-current="current ? 'true' : undefined" :disabled="disabled"
+        @pointerdown="paired && dragStart($event)" @pointerup="dragEnd"
+        @click="if (!dragging || !$event.detail) emit('select'); dragging = false">
         <span class="relay-device-symbol" aria-hidden="true"><Monitor /></span>
         <span class="relay-device-copy">
           <strong>{{ name }}</strong>
@@ -26,6 +48,8 @@ const removalId = useId();
         <Check v-if="current" class="relay-device-current" aria-hidden="true" />
         <ArrowRight v-else class="relay-device-chevron" aria-hidden="true" />
       </button>
+      <button v-if="native && desktopWorkspace && paired" type="button" class="icon-button relay-device-remove"
+        :aria-label="'在新窗口打开 ' + name" title="在新窗口打开" :disabled="disabled" @click="emit('detach')"><SquareArrowOutUpRight /></button>
       <button v-if="!desktopWorkspace" class="icon-button relay-device-remove" type="button" :disabled="disabled"
         :aria-label="'移除 ' + name" :aria-expanded="!!confirmRemoval" :aria-controls="removalId"
         @click="$emit('toggleRemoval', $event)"><Close /></button>

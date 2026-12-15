@@ -16,17 +16,34 @@ use subtle::ConstantTimeEq;
 pub const SESSION_AGE: i64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Clone)]
-pub(crate) struct RelayPhone(Arc<str>);
+pub(crate) struct RelayPhone {
+    owner: Arc<str>,
+    workspace_target: Option<Arc<str>>,
+}
 
 impl RelayPhone {
     const PREFIX: &str = "relay:";
 
     pub(crate) fn new(fingerprint: &str) -> Self {
-        Self(format!("{}{fingerprint}", Self::PREFIX).into())
+        Self {
+            owner: format!("{}{fingerprint}", Self::PREFIX).into(),
+            workspace_target: None,
+        }
+    }
+
+    pub(crate) fn workspace(fingerprint: &str, target: String) -> Self {
+        Self {
+            workspace_target: Some(target.into()),
+            ..Self::new(fingerprint)
+        }
+    }
+
+    pub(crate) fn workspace_target(&self) -> Option<&str> {
+        self.workspace_target.as_deref()
     }
 
     pub(crate) fn owner(&self) -> &str {
-        &self.0
+        &self.owner
     }
 
     pub(crate) fn owns_subscription(owner: &str) -> bool {

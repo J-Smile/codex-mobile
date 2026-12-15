@@ -4,6 +4,7 @@ import { ToolbarButton, ToolbarRoot } from 'reka-ui';
 import { ChartNoAxesColumn, Check, ChevronLeft, Cloud, Globe, Monitor, Network, RefreshCw, SlidersHorizontal, Smartphone, SunMoon } from '@lucide/vue';
 import UsagePanel from '../../mobile/src/features/usage/UsagePanel.vue';
 import ChannelSettings from './ChannelSettings.vue';
+import CodexDefaults from '../../mobile/src/features/settings/CodexDefaults.vue';
 import type { RequestOptions } from '../../mobile/src/api';
 import { request, type Status, type RelayPairing } from './api';
 import './style.css';
@@ -79,8 +80,14 @@ document.querySelector('#app')!.innerHTML = `
             </div>
             <button id="save-relay" class="primary-button" type="submit" disabled>保存连接</button>
           </form>
+          <div class="settings-group" data-feedback>
+            <label class="startup-row" for="allow-management"><span><strong>允许其他电脑管理设置</strong><span class="hint">同账号已授权的电脑可修改渠道与 Codex 默认配置。退出连接服务后关闭。</span></span>
+              <span class="startup-switch"><input id="allow-management" type="checkbox" role="switch" disabled><span class="startup-track" aria-hidden="true"></span></span>
+            </label>
+          </div>
         </section>
         <section id="settings-channels" class="settings-panel" aria-labelledby="channels-title" hidden></section>
+        <section id="settings-defaults" class="settings-panel" aria-label="Codex 配置" hidden></section>
         <section id="settings-general" class="settings-panel" aria-labelledby="general-title" hidden>
           <header class="settings-heading"><h2 id="general-title">通用</h2></header>
           <div class="settings-group" data-feedback><label class="startup-row" for="launch-on-login"><span><strong id="startup-title">登录时启动</strong><span id="startup-hint" class="hint" hidden></span></span><span class="startup-switch"><input id="launch-on-login" type="checkbox" role="switch" aria-labelledby="startup-title" aria-describedby="startup-hint" disabled><span class="startup-track" aria-hidden="true"></span></span></label></div>
@@ -209,6 +216,8 @@ function render() {
   element('connection-dot').classList.toggle('connected', ready);
   statusText('connection-summary', !running ? '本机连接服务未启动' : !synced ? syncLabel : '本机已连接');
   button('save-relay').disabled = busy;
+  field('allow-management').checked = !!relay.allowManagement;
+  field('allow-management').disabled = busy || (!relay.allowManagement && relay.state !== 'online');
   for (const id of ['relay-url', 'relay-name']) field(id).disabled = button('save-relay').getAttribute('aria-busy') === 'true';
   const invitation = !!relayPairing && relay.linkExpiresAt === relayPairing.expiresAt && relayPairing.expiresAt > Date.now();
   const restorePairingFocus = inviteVisible && !invitation && document.activeElement === button('copy-relay');
@@ -377,6 +386,7 @@ function renderPage(page: 'chat' | 'home' | 'usage' | 'settings') {
   element('settings-page').hidden = page === 'chat';
   if (page === 'chat') {
     channelsVisible.value = false;
+    defaultsVisible.value = false;
     usageVisible.value = false;
     return;
   }
@@ -401,9 +411,15 @@ async function showPage(page: 'chat' | 'home' | 'usage' | 'settings') {
   }
 }
 const channelsVisible = ref(false);
+const defaultsVisible = ref(false);
+createApp({ render: () => defaultsVisible.value ? h(CodexDefaults, {
+  computer: state?.relay.name || '本机',
+  manage: change => request('codex_defaults', { change }),
+}) : null }).mount(element('settings-defaults'));
 const returnToChannel = ref('');
 createApp({ render: () => channelsVisible.value ? h(ChannelSettings, {
   computer: state?.relay.name, returnTo: returnToChannel.value,
+  manage: <T,>(change: Record<string, string | undefined>) => request<T>('channels', { change }),
   onOpenThread(thread: string, channel: string) {
     returnToChannel.value = channel;
     void openWorkspace('local', thread);
@@ -416,6 +432,7 @@ const sections = [
   { key: 'usage', name: '本机用量', icon: ChartNoAxesColumn, id: 'open-usage', panel: 'usage-page' },
   { key: 'remote', name: '远程访问', icon: Globe, id: 'open-settings' },
   { key: 'channels', name: '渠道', icon: Network },
+  { key: 'defaults', name: 'Codex 配置', icon: SlidersHorizontal },
   { key: 'general', name: '通用', icon: SlidersHorizontal },
   { key: 'appearance', name: '外观', icon: SunMoon },
   { key: 'updates', name: '软件更新', icon: RefreshCw },
@@ -448,6 +465,7 @@ function selectSettings(section: string) {
   currentSection.value = section;
   for (const item of sections) element(item.panel).hidden = item.key !== section;
   channelsVisible.value = section === 'channels';
+  defaultsVisible.value = section === 'defaults';
   usageVisible.value = section === 'usage';
   if (usageVisible.value && !usageMounted) {
     createApp({ render: () => h(UsagePanel, { visible: usageVisible.value, embedded: true, request: readUsage }) }).mount(element('usage-page'));
@@ -531,6 +549,13 @@ for (const input of themeInputs) input.addEventListener('change', () => {
   applyTheme();
 });
 systemTheme.addEventListener('change', applyTheme);
+field('allow-management').addEventListener('change', () => {
+  const enabled = field('allow-management').checked;
+  void run('allow-management', '正在保存…', async () => {
+    state = await request<Status>('allow_workspace_management', { enabled });
+    feedback('');
+  });
+});
 field('launch-on-login').addEventListener('change', () => {
   const enabled = field('launch-on-login').checked;
   void run('launch-on-login','正在保存开机启动设置…',async () => {
@@ -542,6 +567,10 @@ on('check-update','正在检查并准备更新…', async () => { state=await re
 on('apply-update','正在完成当前请求并切换版本…', async () => { await request('apply_update'); });
 on('release-page','', async () => { await request('open_external',{destination:'releases'}); });
 
+window.addEventListener('codex-focus-workspace', event => {
+  const target = (event as CustomEvent<string>).detail;
+  if (target === 'local' || target === 'remote') void openWorkspace(target);
+});
 window.addEventListener('codex-desktop-navigation', event => {
   const detail = (event as CustomEvent<{ action: string; source: string }>).detail;
   if (!detail || detail.source !== 'workspace-' + activeWorkspace) return;

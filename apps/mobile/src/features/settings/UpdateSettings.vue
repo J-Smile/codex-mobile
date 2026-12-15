@@ -5,7 +5,7 @@ import NativeSheet from '../../components/NativeSheet.vue';
 import { request } from '../../api';
 import type { DesktopUpdateSettings } from './useDesktopUpgrade';
 
-const props = defineProps<{ open: boolean; upgrading: boolean; progress?: DesktopUpdateSettings['update']; startUpgrade: (version: string) => Promise<void> }>();
+const props = defineProps<{ open: boolean; computer?: string; offline?: boolean; upgrading: boolean; progress?: DesktopUpdateSettings['update']; startUpgrade: (version: string) => Promise<void> }>();
 const emit = defineEmits<{ close: []; closed: [] }>();
 const status = ref<DesktopUpdateSettings>();
 const loading = ref(false);
@@ -29,7 +29,7 @@ async function load() {
   }
 }
 async function upgrade() {
-  if (!status.value || !canUpgrade.value || busy.value || props.upgrading) return;
+  if (!status.value || !canUpgrade.value || busy.value || props.upgrading || props.offline) return;
   busy.value = 'starting'; error.value = '';
   try {
     await props.startUpgrade(status.value.version);
@@ -47,6 +47,7 @@ onBeforeUnmount(() => controller?.abort());
 <template>
   <NativeSheet :open="open" labelledby="update-settings-title" panel-class="settings-modal update-settings" :dismissible="!busy" @close="emit('close')" @after-close="error = ''; emit('closed')">
     <div class="modal-heading"><h2 id="update-settings-title">在线升级</h2><button class="icon-button" aria-label="关闭在线升级" :disabled="!!busy" @click="emit('close')"><Close /></button></div>
+    <p v-if="computer" class="muted">{{ computer }}{{ offline ? ' · 离线' : '' }}</p>
     <p v-if="loading" class="muted" role="status">正在读取版本…</p>
     <template v-else-if="status">
       <dl class="update-versions">
@@ -60,7 +61,7 @@ onBeforeUnmount(() => controller?.abort());
       <p v-if="status.mode === 'source'" class="update-mode muted">电脑正在从源码运行。安装版支持在线升级。</p>
       <p v-else-if="!status.update" class="update-mode muted">请先在电脑上更新 Codex Mobile，即可从手机发起升级。</p>
       <p v-else class="update-mode muted">自动获取正式版本。</p>
-      <button v-if="canUpgrade" type="button" class="primary-button" :disabled="!!busy || upgrading" :aria-busy="upgrading" @click="upgrade">{{ upgrading ? '正在后台升级…' : '立即升级' }}</button>
+      <button v-if="canUpgrade" type="button" class="primary-button" :disabled="!!busy || upgrading || offline" :aria-busy="upgrading" @click="upgrade">{{ upgrading ? '正在后台升级…' : '立即升级' }}</button>
       <p v-if="upgrading && progress?.message" class="update-mode muted" role="status">{{ progress.message }}</p>
     </template>
     <p v-if="error" class="error-text" role="alert">{{ error }}</p>

@@ -54,6 +54,7 @@ const TurnView = defineAsyncComponent(() => import('./features/conversation/Turn
 const FileChangeSummary = defineAsyncComponent(() => import('./features/conversation/FileChangeSummary.vue'));
 const ItemView = defineAsyncComponent(() => import('./features/conversation/ItemView.vue'));
 const ModelSettings = defineAsyncComponent(() => import('./features/settings/ModelSettings.vue'));
+const ComputerSettings = defineAsyncComponent(() => import('./features/settings/ComputerSettings.vue'));
 const PermissionSettings = defineAsyncComponent(() => import('./features/settings/PermissionSettings.vue'));
 const HookReview = defineAsyncComponent(() => import('./features/settings/HookReview.vue'));
 const AgentDelegation = defineAsyncComponent(() => import('./features/composer/AgentDelegation.vue'));
@@ -223,6 +224,7 @@ function searchShortcut(event: KeyboardEvent) {
   toggleSearch();
 }
 const settingsOpen = ref(false);
+const computerSettingsOpen = ref(false);
 const chatMenuTrigger = ref<HTMLButtonElement>();
 const disconnecting = ref(false);
 const disconnectError = ref('');
@@ -391,6 +393,7 @@ const voice = useVoiceInput({
   },
 });
 function canReloadApp(switchingDevice = false) {
+  if (computerSettingsOpen.value) return false;
   return (switchingDevice || !props.devicePickerOpen) && (switchingDevice || !booting.value) && !pendingSends.size && !stopping.value && !voice.busy.value && !settingsOpen.value && !updateSettingsOpen.value && !goalOpen.value && !modeBusy.value
     && !pendingMessages.value.some(message => !message.accepted) && !scanOpen.value && !projectPickerOpen.value && !filterOpen.value
     && !notifications.busy.value && !delegationOpen.value && !contextOpen.value && !queueBusy.value && !interactions.value.some(entry => entry.replySupported)
@@ -542,6 +545,12 @@ function restoreComposerFocus() {
     composer.value?.focus();
     void nextTick(resizeComposer);
   }
+}
+
+function openWorkspaceSettings(event: MouseEvent) {
+  if (!desktopClient) openSettings(event);
+  else if (props.desktopName) computerSettingsOpen.value = true;
+  else navigateDesktopHost('settings');
 }
 
 function openSettings(event: MouseEvent, trigger = event.currentTarget as HTMLButtonElement) {
@@ -1910,7 +1919,12 @@ onUnmounted(() => {
       <div class="navigation-content">
       <header class="navigation-header">
         <div class="navigation-toolbar">
-          <h1><img v-if="desktopWorkspace" class="desktop-brand-mark" src="/icon.svg" alt="" />{{ archivedCatalog ? '已归档聊天' : desktopWorkspace ? 'Codex Mobile' : '聊天' }}</h1>
+          <h1 v-if="desktopClient && !archivedCatalog">
+            <button class="computer-picker" type="button" :title="desktopName || '本机'" aria-label="选择电脑" @click="desktopName ? emit('chooseDesktop') : navigateDesktopHost('remote')">
+              <img class="desktop-brand-mark" src="/icon.svg" alt="" /><span>{{ desktopName || '本机' }}</span><ChevronDown />
+            </button>
+          </h1>
+          <h1 v-else><img v-if="desktopWorkspace" class="desktop-brand-mark" src="/icon.svg" alt="" />{{ archivedCatalog ? '已归档聊天' : desktopWorkspace ? 'Codex Mobile' : '聊天' }}</h1>
           <button v-if="desktopWorkspace && view === 'chat'" ref="desktopSidebarCollapse" type="button" class="icon-button desktop-sidebar-toggle" aria-label="收起对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
           <button v-if="archivedCatalog" type="button" class="icon-button" aria-label="返回聊天" @click="closeCatalog"><ArrowLeft /></button>
           <button v-else :disabled="!capabilities.create" title="新建聊天" type="button" class="navigation-create" @click="startNewChat()"><SquarePen v-if="desktopWorkspace" aria-hidden="true" /><Plus v-else aria-hidden="true" /><span>新聊天</span></button>
@@ -1941,7 +1955,7 @@ onUnmounted(() => {
       <footer class="navigation-footer">
         <span class="navigation-connection" role="status"><span :class="['connection-dot', { online: !catalogError && (view !== 'chat' || !selectedId || streamStatus === 'connected') }]" aria-hidden="true"></span><span v-if="desktopWorkspace" class="navigation-device" :title="navigationConnectionLabel">{{ desktopName || '本机' }}</span><span :class="{ 'sr-only': desktopWorkspace }">{{ navigationConnectionLabel }}</span></span>
         <button type="button" class="workspace-utility usage-navigation-button" aria-label="Codex Token 用量" title="Codex Token 用量" @click="openUsage()"><component :is="desktopWorkspace ? ChartNoAxesColumn : Histogram" aria-hidden="true" /><span>Token 用量</span></button>
-        <button type="button" class="workspace-utility settings-trigger" aria-label="打开设置" :aria-haspopup="desktopClient ? undefined : 'dialog'" @click="desktopClient ? navigateDesktopHost('settings') : openSettings($event)"><component :is="desktopWorkspace ? Settings : Setting" aria-hidden="true" /><span>设置</span></button>
+        <button type="button" class="workspace-utility settings-trigger" aria-label="打开设置" :aria-haspopup="desktopClient && !desktopName ? undefined : 'dialog'" @click="openWorkspaceSettings"><component :is="desktopWorkspace ? Settings : Setting" aria-hidden="true" /><span>设置</span></button>
       </footer>
       </div>
       <div class="navigation-shade" aria-hidden="true"></div>
@@ -2205,7 +2219,10 @@ onUnmounted(() => {
         <p v-if="disconnectError" id="disconnect-error" ref="disconnectFailure" class="error-text" role="alert">{{ disconnectError }}</p>
       </section>
     </NativeSheet>
-    <UpdateSettings :open="updateSettingsOpen" :upgrading="desktopUpgrade.upgrading.value" :progress="desktopUpgrade.progress.value" :start-upgrade="desktopUpgrade.start" @close="updateSettingsOpen = false" @closed="appUpdate.reload" />
+    <ComputerSettings v-if="computerSettingsOpen && desktopName" :computer="desktopName" :online="desktopStatus === 'online'"
+      @close="computerSettingsOpen = false" @usage="computerSettingsOpen = false; openUsage()"
+      @thread="computerSettingsOpen = false; openNotifiedThread($event)" @update="computerSettingsOpen = false; updateSettingsOpen = true" />
+    <UpdateSettings :open="updateSettingsOpen" :computer="desktopName" :offline="!!desktopName && desktopStatus === 'offline'" :upgrading="desktopUpgrade.upgrading.value" :progress="desktopUpgrade.progress.value" :start-upgrade="desktopUpgrade.start" @close="updateSettingsOpen = false" @closed="appUpdate.reload" />
   </div>
   <QrConnect v-if="scanOpen && !authenticated" @close="scanOpen = false" @connect="connectScanned" />
 </template>

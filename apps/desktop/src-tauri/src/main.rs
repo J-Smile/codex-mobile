@@ -30,13 +30,21 @@ async fn channels(state: State<'_, AppState>, change: Value) -> Result<Value> {
         .app()
         .await
         .ok_or_else(|| BridgeError::unavailable("请先启动本机服务。"))?;
-    if change["action"] == "enable" && !matches!(app.config.bind.as_str(), "127.0.0.1" | "0.0.0.0")
-    {
-        return Err(BridgeError::invalid(
-            "当前服务未监听 127.0.0.1，无法启用本机转发。",
-        ));
-    }
     app.manage_channels(change).await
+}
+#[tauri::command]
+async fn codex_defaults(state: State<'_, AppState>, change: Value) -> Result<Value> {
+    let app = state
+        .host
+        .app()
+        .await
+        .ok_or_else(|| BridgeError::unavailable("请先启动本机服务。"))?;
+    app.channels.codex_defaults(change)
+}
+#[tauri::command]
+async fn allow_workspace_management(state: State<'_, AppState>, enabled: bool) -> Result<Value> {
+    state.host.allow_workspace_management(enabled).await?;
+    state.host.status().await
 }
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // 保持现有 Tauri 命令参数，日期筛选为可选扩展。
@@ -107,7 +115,14 @@ async fn configure_relay(
     state.host.configure_relay(url, name, "").await?;
     let current = state.host.status().await?;
     if previous["relay"]["url"] != current["relay"]["url"] {
-        if let Some(view) = app.get_webview("workspace-remote") {
+        for (label, window) in app.windows() {
+            if label.starts_with(workspace::DETACHED) {
+                window
+                    .destroy()
+                    .map_err(|error| BridgeError::unavailable(error.to_string()))?;
+            }
+        }
+        if let Some(view) = workspace::main_workspace(&app, "workspace-remote") {
             view.close().map_err(|error| {
                 codex_mobile_bridge::BridgeError::unavailable(error.to_string())
             })?;
@@ -234,6 +249,8 @@ fn main() {
     let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         status,
         channels,
+        codex_defaults,
+        allow_workspace_management,
         read_usage,
         get_autostart,
         set_autostart,

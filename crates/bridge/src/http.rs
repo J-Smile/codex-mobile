@@ -169,6 +169,11 @@ impl AsyncWrite for ServiceSocket {
 impl Bridge {
     pub async fn manage_channels(&self, change: Value) -> Result<Value> {
         let action = change["action"].as_str().unwrap_or_default();
+        if action == "enable" && !matches!(self.config.bind.as_str(), "127.0.0.1" | "0.0.0.0") {
+            return Err(BridgeError::invalid(
+                "当前服务未监听 127.0.0.1，无法启用本机转发。",
+            ));
+        }
         let id = change["id"].as_str().unwrap_or_default().trim();
         if action == "threads" {
             return self.history.channel_threads(&self.channels.associated(id)?);
@@ -448,6 +453,42 @@ impl Bridge {
             Some(phone) => phone.owner().to_owned(),
             None => format!("local:{}", crate::digest(self.auth.lock().await.key())),
         };
+        if route == "workspace-settings" && parts.len() == 2 {
+            if method != Method::POST {
+                return Err(not_allowed());
+            }
+            let target = phone
+                .as_ref()
+                .and_then(RelayPhone::workspace_target)
+                .ok_or_else(|| BridgeError::new(403, "仅允许已授权的电脑互访。"))?;
+            let mut input = body(request).await?;
+            if input["target"] != target {
+                return Err(BridgeError::new(409, "目标电脑已变化，请重新连接。"));
+            }
+            let allowed = self.relay.management_allowed().await;
+            if input["section"] == "status" {
+                return Ok(json_response(
+                    200,
+                    json!({
+                        "allowed":allowed, "version":env!("CARGO_PKG_VERSION"),
+                        "sync":self.desktop.sync_status().await
+                    }),
+                ));
+            }
+            if !allowed {
+                return Err(BridgeError::new(
+                    403,
+                    "请在目标电脑的「远程访问」中允许管理设置。",
+                ));
+            }
+            let change = input["change"].take();
+            let result = match input["section"].as_str() {
+                Some("defaults") => self.channels.codex_defaults(change)?,
+                Some("channels") => self.manage_channels(change).await?,
+                _ => return Err(BridgeError::invalid("不支持这项电脑设置。")),
+            };
+            return Ok(json_response(200, result));
+        }
         if route == "operations" {
             if method == Method::GET {
                 let mut result =

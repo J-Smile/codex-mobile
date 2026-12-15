@@ -42,6 +42,11 @@
 .desktop-workspace .navigation-toolbar { display: contents; }
 .desktop-workspace .navigation-header h1 { grid-area: 1 / 1; display: flex; align-items: center; gap: 9px; min-height: 40px; padding-left: 8px; font-size: 15px; font-weight: 600; letter-spacing: -.02em; white-space: nowrap; }
 .desktop-brand-mark { width: 22px; height: 22px; flex: none; }
+.desktop-workspace .navigation-header h1:has(.computer-picker) { min-width: 0; padding-left: 0; }
+.desktop-workspace .computer-picker { display: flex; align-items: center; min-width: 0; gap: 8px; background: transparent; color: var(--text); font: inherit; min-height: 36px; padding: 4px 8px; border: 0; border-radius: 8px; }
+.desktop-workspace .computer-picker span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.desktop-workspace .computer-picker svg { flex: none; color: var(--muted); }
+.desktop-workspace .computer-picker:hover { background: var(--hover); }
 .desktop-workspace .lucide { stroke-width: 1.75; }
 .desktop-workspace :is(.navigation-toolbar, .workspace-utility, .chat-header, .composer-toolbar) .lucide { width: 17px; height: 17px; }
 .desktop-workspace .navigation-device { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0; font-size: 13px; font-weight: 500; color: var(--text); }

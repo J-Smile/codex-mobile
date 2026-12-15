@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { navigateDesktopHost } from '../../desktopHost';
+import { navigateDesktopHost, supportsComputerWindows } from '../../desktopHost';
 import { computed, defineAsyncComponent, effectScope, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { ArrowDown, Close, FullScreen, Key, Loading, Monitor, Iphone } from '@element-plus/icons-vue';
 import NativeSheet from '../../components/NativeSheet.vue';
@@ -20,6 +20,8 @@ import { useRelayLatency } from './useRelayLatency';
 const App = defineAsyncComponent(() => import('../../App.vue'));
 const QrConnect = defineAsyncComponent(() => import('../pairing/QrConnect.vue'));
 const props = defineProps<{ desktopWorkspace?: boolean; initialSession?: Promise<unknown> }>();
+const native = supportsComputerWindows();
+let detached = native && new URL(location.href).searchParams.get('detached') === '1';
 const accountPath = '/relay/account';
 const accountChangeKey = 'codex-mobile-account-change';
 const selectionKey = (accountId: string) => 'codex-mobile-active-desktop:' + accountId;
@@ -126,6 +128,11 @@ watch(
       statusKnown.value = true;
       if (active.value && !current.desktops.some(item => item.id === active.value?.id)) {
         releaseConnection?.();
+        if (detached) {
+          active.value = undefined;
+          error.value = '这台电脑已被移除。';
+          return;
+        }
         choose();
       }
     }
@@ -269,6 +276,32 @@ function directoryUrl() {
   return url;
 }
 
+function openComputer(id: string, detach: boolean) {
+  const desktop = connectionDesktops.value.find(item => item.id === id);
+  if (!native || !desktop) return;
+  if (active.value?.id === id && !detached && !workspaceApp.value?.prepareDeviceSwitch()) {
+    closePicker();
+    return;
+  }
+  const query = new URLSearchParams({ id, name: desktop.name });
+  location.href = 'codex-mobile://workspace/' + (detach ? 'detach' : 'select') + '?' + query;
+}
+
+function computerWindowResult(event: Event) {
+  const result = (event as CustomEvent<{ id: string; opened?: boolean; moved?: boolean; error?: string }>).detail;
+  if (result.error) { error.value = result.error; return; }
+  const desktop = connectionDesktops.value.find(item => item.id === result.id);
+  if (!desktop) return;
+  if (!result.opened) { choose(desktop); return; }
+  closePicker();
+  if (!result.moved || active.value?.id !== result.id) return;
+  detached = true;
+  const url = new URL(location.href);
+  url.searchParams.set('detached', '1');
+  history.replaceState(history.state, '', url.href);
+  if (account.value) localStorage.removeItem(selectionKey(account.value.id));
+}
+
 function selectDesktop(target: PairingTarget, desktop?: Desktop) {
   if (removing.value) return;
   if (!desktop) {
@@ -277,8 +310,10 @@ function selectDesktop(target: PairingTarget, desktop?: Desktop) {
     pairingTarget.value = target;
     scanOpen.value = true;
   } else if (desktop.id === active.value?.id) {
-    if (account.value) localStorage.setItem(selectionKey(account.value.id), desktop.id);
+    if (!detached && account.value) localStorage.setItem(selectionKey(account.value.id), desktop.id);
     closePicker();
+  } else if (native) {
+    openComputer(desktop.id, false);
   } else {
     choose(desktop);
   }
@@ -502,7 +537,7 @@ async function initialize() {
         activeConnection = undefined;
       };
       active.value = { ...desktop, name: listed.name };
-      localStorage.setItem(selectionKey(current.id), desktop.id);
+      if (!detached) localStorage.setItem(selectionKey(current.id), desktop.id);
     } else if (linkedDesktop) {
       error.value = listed ? `请用手机重新扫码，授权连接「${listed.name}」后再打开这条链接。` : '当前账号中找不到链接指定的电脑。';
     }
@@ -516,7 +551,7 @@ function notifiedThreadOpened() {
   closePicker();
   binding.value = undefined;
   scanOpen.value = false;
-  if (account.value && active.value) localStorage.setItem(selectionKey(account.value.id), active.value.id);
+  if (!detached && account.value && active.value) localStorage.setItem(selectionKey(account.value.id), active.value.id);
 }
 
 function openPicker(message = '') {
@@ -556,6 +591,7 @@ function accountChanged(event: StorageEvent) {
 }
 
 onMounted(() => {
+  if (native) window.addEventListener('codex-computer-window', computerWindowResult);
   window.addEventListener('hashchange', incomingLink);
   window.addEventListener('storage', accountChanged);
   window.addEventListener('online', retryInitialization);
@@ -564,6 +600,7 @@ onMounted(() => {
   void initialize();
 });
 onUnmounted(() => {
+  window.removeEventListener('codex-computer-window', computerWindowResult);
   cancelApproval();
   releaseConnection?.();
   window.removeEventListener('hashchange', incomingLink);
@@ -601,7 +638,7 @@ onUnmounted(() => {
             <div class="relay-directory-heading"><h2 id="relay-directory-title">已添加</h2><span>{{ deviceRows.length }} 台</span></div>
             <div class="relay-device-list">
               <RelayDeviceRow v-for="{ id, name, paired, online, status } in deviceRows" :key="id"
-                :desktop-workspace="desktopWorkspace"
+                :desktop-workspace="desktopWorkspace" @detach="openComputer(id, true)"
                 :name="name" :paired="!!paired" :online="online" :status="status" :latency="desktopLatency.get(id)" :disabled="changingAccount || pairing || !!removing"
                 :confirm-removal="remove === id" :removing="removing === id" @select="selectDesktop({ id, name }, paired)"
                 @toggle-removal="toggleRemoval(id, $event)" @cancel-removal="cancelRemoval" @forget="paired && forget(paired)" @remove-account="removeFromAccount(id)" />
@@ -676,7 +713,7 @@ onUnmounted(() => {
       <RelayServerLatency class="relay-picker-latency" :sample="serverLatency" />
       <div v-if="deviceRows.length" class="relay-device-list">
         <RelayDeviceRow v-for="{ id, name, paired, online, status } in deviceRows" :key="id"
-          :desktop-workspace="desktopWorkspace"
+          :desktop-workspace="desktopWorkspace" @detach="openComputer(id, true)"
           :name="name" :paired="!!paired" :online="online" :status="status" :latency="desktopLatency.get(id)" :current="id === active?.id"
           :disabled="pairing || changingAccount || !!removing" :confirm-removal="remove === id" :removing="removing === id"
           @select="selectDesktop({ id, name }, paired)" @toggle-removal="toggleRemoval(id, $event)" @cancel-removal="cancelRemoval"

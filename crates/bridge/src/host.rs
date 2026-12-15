@@ -182,6 +182,9 @@ impl Host {
         }
         self.pairing().await
     }
+    pub async fn allow_workspace_management(&self, enabled: bool) -> Result<()> {
+        self.relay.allow_management(enabled).await
+    }
     pub async fn configure_relay(&self, url: &str, name: &str, token: &str) -> Result<()> {
         self.relay.configure(url, name, token).await
     }

@@ -349,16 +349,68 @@ impl Channels {
         Ok(())
     }
 
-    fn switch(&self, catalog: &mut Catalog, enable: bool) -> Result<()> {
+    // 默认模型与渠道开关写入同一个文件，复用渠道变更的锁与保留注释的写法。
+    pub fn codex_defaults(&self, change: Value) -> Result<Value> {
+        let _routes = self.routes.lock().unwrap();
+        let (path, _, mut doc) = self.config_document()?;
+        let current = |doc: &DocumentMut, name: &str| -> Result<String> {
+            match doc.get(name) {
+                None => Ok(String::new()),
+                Some(item) => item
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| BridgeError::invalid("请在目标电脑检查 Codex 模型配置。")),
+            }
+        };
+        let before = json!({
+            "model": current(&doc, "model")?,
+            "effort": current(&doc, "model_reasoning_effort")?
+        });
+        if change["action"] == "list" {
+            return Ok(before);
+        }
+        if change["action"] != "save" || change["confirm"] != true {
+            return Err(BridgeError::invalid("请确认修改 Codex 默认配置。"));
+        }
+        if change["before"] != before {
+            return Err(BridgeError::new(409, "默认配置已更改，请刷新后重试。"));
+        }
+        let invalid = || BridgeError::invalid("模型名称或思考强度无效。");
+        let model = change["model"].as_str().ok_or_else(invalid)?.trim();
+        let effort = change["effort"].as_str().ok_or_else(invalid)?;
+        if (!model.is_empty() && !crate::config::valid_model(model))
+            || (!effort.is_empty() && !crate::config::EFFORTS.contains(&effort))
+        {
+            return Err(invalid());
+        }
+        for (key, value) in [("model", model), ("model_reasoning_effort", effort)] {
+            if value.is_empty() {
+                doc.remove(key);
+            } else {
+                set_config_string(&mut doc, key, value);
+            }
+        }
+        let edited = doc.to_string();
+        edited.parse::<DocumentMut>().map_err(|_| invalid())?;
+        write_private(&path, edited.as_bytes())?;
+        Ok(json!({"model":model, "effort":effort}))
+    }
+
+    fn config_document(&self) -> Result<(std::path::PathBuf, String, DocumentMut)> {
         let path = self.paths.codex_home.join("config.toml");
         let original = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e.into()),
         };
-        let mut doc = original
+        let doc = original
             .parse::<DocumentMut>()
             .map_err(|_| BridgeError::invalid("Codex 配置格式有误，请先检查 config.toml。"))?;
+        Ok((path, original, doc))
+    }
+
+    fn switch(&self, catalog: &mut Catalog, enable: bool) -> Result<()> {
+        let (path, original, mut doc) = self.config_document()?;
         let conflict =
             || BridgeError::new(409, "Codex 渠道配置已变化，请核对 config.toml 后再操作。");
         let previous = doc
@@ -387,7 +439,7 @@ impl Channels {
             let mut headers = toml_edit::InlineTable::new();
             headers.insert(LOCAL_KEY, catalog.token.clone().into());
             provider["http_headers"] = value(headers);
-            set_provider(&mut doc, PROVIDER);
+            set_config_string(&mut doc, "model_provider", PROVIDER);
             if !doc.contains_key("model_providers") {
                 let mut providers = Table::new();
                 providers.set_implicit(true);
@@ -401,7 +453,7 @@ impl Channels {
                 .ok_or_else(conflict)?
                 .remove(PROVIDER);
             if let Some(previous) = catalog.previous.take() {
-                set_provider(&mut doc, &previous);
+                set_config_string(&mut doc, "model_provider", &previous);
             } else {
                 doc.remove("model_provider");
             }
@@ -637,12 +689,12 @@ impl Catalog {
     }
 }
 
-fn set_provider(doc: &mut DocumentMut, provider: &str) {
-    let mut next = toml_edit::Value::from(provider);
-    if let Some(previous) = doc.get("model_provider").and_then(|v| v.as_value()) {
+fn set_config_string(doc: &mut DocumentMut, key: &str, text: &str) {
+    let mut next = toml_edit::Value::from(text);
+    if let Some(previous) = doc.get(key).and_then(|v| v.as_value()) {
         *next.decor_mut() = previous.decor().clone();
     }
-    doc["model_provider"] = toml_edit::Item::Value(next);
+    doc[key] = toml_edit::Item::Value(next);
 }
 
 fn strip_transport_headers(headers: &mut HeaderMap, upgrade: bool) {
@@ -837,6 +889,32 @@ mod tests {
         assert!(channels.binding(Some("a")).unwrap().is_none());
         channels.manage(json!({"action":"disable"})).unwrap();
         assert!(channels.route(&chat("b")).is_err());
+    }
+
+    #[test]
+    fn defaults_preserve_other_fields_and_reject_stale_or_unconfirmed_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let channels = local(dir.path());
+        let path = channels.paths.codex_home.join("config.toml");
+        let text = "model = 'old' # keep\n[profiles.other]\nmodel = 'other'\n";
+        write_private(&path, text.as_bytes()).unwrap();
+        let before = channels.codex_defaults(json!({"action":"list"})).unwrap();
+        assert_eq!(before, json!({"model":"old","effort":""}));
+        let mut change = json!({"action":"save","model":"new","effort":"high","before":before});
+        assert!(channels.codex_defaults(change.clone()).is_err());
+        change["confirm"] = json!(true);
+        change["model"] = json!("invalid\nmodel");
+        assert!(channels.codex_defaults(change.clone()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        change["model"] = json!("new");
+        let result = channels.codex_defaults(change.clone()).unwrap();
+        assert_eq!(result, json!({"model":"new","effort":"high"}));
+        assert_eq!(channels.codex_defaults(change).unwrap_err().status, 409);
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("# keep"));
+        let doc = updated.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["profiles"]["other"]["model"].as_str(), Some("other"));
+        assert_eq!(doc["model_reasoning_effort"].as_str(), Some("high"));
     }
 
     #[test]

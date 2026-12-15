@@ -67,7 +67,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
     newChat: ref(false), navigationOpen: ref(false), usageOpen: ref(false), usagePresented: ref(false), searchOpen: ref(false), returnToSearch: ref(false), searchAutofocus: ref(false), stickToBottom: ref(false), newOutput: ref(false),
     delegationOpen: ref(false), delegationError: ref(''), delegationSource: ref('未发送的草稿'), contextOpen: ref(false), sendMenu: ref(false), chatMenu: ref(false),
     composerMenu: ref(false), notice: ref(''),
-    booting: ref(false), managementOpen: ref(false), settingsOpen: ref(false), updateSettingsOpen: ref(false), goalOpen: ref(false), modeBusy: ref(false),
+    booting: ref(false), managementOpen: ref(false), settingsOpen: ref(false), computerSettingsOpen: ref(false), updateSettingsOpen: ref(false), goalOpen: ref(false), modeBusy: ref(false),
     scanOpen: ref(false), filterOpen: ref(false), projectPickerOpen: ref(false), queueBusy: ref(false),
   };
   if (!globalThis.CSS) {
@@ -1330,6 +1330,9 @@ test('连接等待中可切换电脑并保存草稿，未完成写入、内存�
   const app = fixture(t, () => assert.fail('切换检查不应发送请求'));
   app.booting.value = true;
   assert.equal(app.canReloadApp(), false, '连接初始化仍阻止自动刷新');
+  app.computerSettingsOpen.value = true;
+  assert.equal(app.prepareDeviceSwitch(), false);
+  app.computerSettingsOpen.value = false;
   app.pendingSends.add('child');
   assert.equal(app.prepareDeviceSwitch(), false);
   app.pendingSends.clear();

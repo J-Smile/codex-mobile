@@ -9,6 +9,7 @@ export interface Status {
     state: 'disabled' | 'stopped' | 'unlinked' | 'connecting' | 'online' | 'offline';
     url: string;
     name: string;
+    allowManagement: boolean;
     linkExpiresAt: number | null;
     phones: { id: string; name: string; pairedAt: number }[];
   };

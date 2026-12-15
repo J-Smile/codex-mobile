@@ -5,6 +5,7 @@ RUN --mount=type=cache,id=codex-mobile-npm,target=/root/.npm npm ci --no-audit -
 
 FROM node-dependencies AS mobile
 COPY apps/mobile/ apps/mobile/
+COPY apps/desktop/src/ChannelSettings.vue apps/desktop/src/ChannelSettings.vue
 COPY shared/ shared/
 RUN CODEX_MOBILE_RELAY_WEB=1 npm run build:mobile
 
