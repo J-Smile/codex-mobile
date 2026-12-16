@@ -652,6 +652,23 @@ test('恢复旧位置后，迟到排版仍对齐原文，随后直接滚动不�
   assert.equal(app.newOutput.value, false);
 });
 
+test('返回聊天时可视区高度微调一像素，不能撤销同一帧的继续滚动', async t => {
+  const app = fixture(t, () => assert.fail('阅读不发请求'));
+  const list = app.scroller.value;
+  app.turns.value = turns(1, 20);
+  list.scrollTop = 600;
+  const frame = app.capture();
+  await app.activateConversation('other', 'project');
+  await app.activateConversation('child', 'project', frame);
+  list.clientHeight += 1;
+  list.scrollTop += 100;
+  app.onScroll();
+  app.scrollBottom();
+  await settled();
+  assert.equal(list.scrollTop, 700);
+  assert.equal(app.newOutput.value, true);
+});
+
 test('补页途中离开再回到同一父对话，旧响应与下一帧回调都不能写入新视图', async t => {
   const pending = deferred();
   let signal;

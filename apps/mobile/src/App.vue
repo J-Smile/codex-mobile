@@ -1136,10 +1136,9 @@ function restoreHistoryAnchor() {
   const anchor = historyAnchor;
   if (!element || !anchor) return;
   if (!anchor.pinned && anchor.place.width === element.clientWidth) return;
-  // 补页或返回后，布局未变的滚动来自读者。惯性滚动和滚动条不一定先发出新的输入事件。
-  const { top, width, contentHeight, viewportHeight } = anchor.position;
-  if (Math.abs(element.scrollTop - top) > 1 && element.clientWidth === width
-    && element.scrollHeight === contentHeight && element.clientHeight === viewportHeight) {
+  // 返回时输入栏会微调可视高度。正文宽高未变时，保留读者继续滚动的位置。
+  const { top, width, contentHeight } = anchor.position;
+  if (Math.abs(element.scrollTop - top) > 1 && element.clientWidth === width && element.scrollHeight === contentHeight) {
     releaseHistoryAnchor();
     return;
   }
@@ -1176,7 +1175,7 @@ function userScrolledBack(element: HTMLElement) {
 }
 
 function scrollPosition(element: HTMLElement) {
-  return { top: element.scrollTop, width: element.clientWidth, contentHeight: element.scrollHeight, viewportHeight: element.clientHeight };
+  return { top: element.scrollTop, width: element.clientWidth, contentHeight: element.scrollHeight };
 }
 
 function jumpToLatest(event: PointerEvent | MouseEvent) {
