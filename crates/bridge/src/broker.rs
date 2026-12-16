@@ -63,7 +63,7 @@ struct ServerRequest {
     message: Value,
     recipients: HashSet<Option<String>>,
 }
-struct ImageCreation {
+struct FirstTurn {
     channel: Option<Destination>,
     client: String,
     output: String,
@@ -85,7 +85,7 @@ struct Router {
     server_requests: HashMap<String, ServerRequest>,
     desktop_threads: HashSet<String>,
     forwarding_threads: HashSet<String>,
-    image_creations: HashMap<String, ImageCreation>,
+    first_turns: HashMap<String, FirstTurn>,
 }
 impl Router {
     fn new(instance: String) -> Self {
@@ -98,7 +98,7 @@ impl Router {
             server_requests: HashMap::new(),
             desktop_threads: HashSet::new(),
             forwarding_threads: HashSet::new(),
-            image_creations: HashMap::new(),
+            first_turns: HashMap::new(),
         }
     }
     fn deliver(&self, client: &str, message: Value) {
@@ -112,6 +112,9 @@ impl Router {
         self.clients.remove(id);
         self.pending
             .retain(|_, pending| pending.client.as_deref() != Some(id));
+        // 已转发的回执只属于原连接。尚在途的官方创建仍须核对输入和渠道。
+        self.first_turns
+            .retain(|_, turn| turn.client != id || turn.thread.is_none());
         for request in self.server_requests.values_mut() {
             request.recipients.remove(&Some(id.into()));
         }
@@ -139,6 +142,7 @@ impl Router {
                             .cloned()
                             .map(|mut value| {
                                 value["codexMobileNativeImages"] = json!(true);
+                                value["codexMobileNativeTextCreation"] = json!(true);
                                 value["codexMobileChannelBinding"] = json!(true);
                                 value["codexMobileChannelKeys"] = json!(true);
                                 value["codexMobileChannelActivity"] = json!(true);
@@ -163,20 +167,21 @@ impl Router {
                             None
                         }
                     }
+                    // 保留已有代理协议名，文字、图片与渠道共用一次首轮登记。
                     "codexMobile/createImage/prepare" => {
-                        Some(self.prepare_image_creation(client, &message["params"]))
+                        Some(self.prepare_first_turn(client, &message["params"]))
                     }
                     "codexMobile/createImage/finish" => Some(Ok({
                         let key = message["params"]["parentTurnId"]
                             .as_str()
                             .unwrap_or_default();
                         let thread = self
-                            .image_creations
+                            .first_turns
                             .get(key)
                             .filter(|creation| creation.client == client)
                             .and_then(|creation| creation.thread.clone());
                         if thread.is_some() {
-                            self.image_creations.remove(key);
+                            self.first_turns.remove(key);
                         }
                         json!({"threadId":thread})
                     })),
@@ -242,12 +247,12 @@ impl Router {
                     }
                 }
             }
-            // 官方创建首轮先确认渠道归属。只有已登记图片的消息需要换成附件输入。
+            // 仅改写本次官方创建的首轮，先绑定指定渠道，再交付登记的原生输入。
             if client.is_none() && method == "turn/start" {
                 let key = message["params"]["parentTurnId"]
                     .as_str()
                     .unwrap_or_default();
-                if let Some(creation) = self.image_creations.get_mut(key) {
+                if let Some(creation) = self.first_turns.get_mut(key) {
                     let params = &mut message["params"];
                     if creation.thread.is_some()
                         || params["toolOutput"]["name"] != "create_thread"
@@ -279,7 +284,7 @@ impl Router {
                     }
                     creation.thread = Some(thread.to_owned());
                     if !creation.input.is_null() {
-                        params["input"] = creation.input.clone();
+                        params["input"] = creation.input.take();
                         params["clientUserMessageId"] = json!(creation.message_id);
                         params.as_object_mut().unwrap().remove("toolOutput");
                     }
@@ -321,7 +326,7 @@ impl Router {
         }
         None
     }
-    fn prepare_image_creation(
+    fn prepare_first_turn(
         &mut self,
         client: &str,
         params: &Value,
@@ -331,14 +336,20 @@ impl Router {
         let message_id = params["messageId"].as_str().unwrap_or_default();
         let prompt = params["prompt"].as_str().unwrap_or_default();
         let channel = Destination::selected(params).map_err(|_| "首轮渠道或 Key 编号无效。")?;
+        let valid_input = match params["input"].as_array().map(Vec::as_slice) {
+            Some([text]) if text["type"] == "text" => {
+                !prompt.trim().is_empty()
+                    && text == &json!({"type":"text","text":prompt,"text_elements":[]})
+            }
+            Some(items) => items.iter().any(|item| item["type"] == "localImage"),
+            // 旧版客户端指定渠道时只登记绑定信息。
+            None => channel.is_some() && params["input"].is_null(),
+        };
         if source.is_empty()
-            || message_id.len() < 16
+            || !crate::submissions::valid_request_id(message_id)
             || key != format!("mobile-operation-{message_id}")
-            || self.image_creations.contains_key(key)
-            || channel.is_none()
-                && !params["input"]
-                    .as_array()
-                    .is_some_and(|input| input.iter().any(|item| item["type"] == "localImage"))
+            || self.first_turns.contains_key(key)
+            || !valid_input
         {
             return Err("首轮登记无效，请检查当前官方桌面连接。");
         }
@@ -346,11 +357,18 @@ impl Router {
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
-        self.image_creations.insert(key.into(), ImageCreation {
-            channel,
-            client:client.into(), output:format!("<codex_delegation>\n  <source_thread_id>{source}</source_thread_id>\n  <input>{escaped}</input>\n</codex_delegation>"),
-            input:params["input"].clone(), message_id:message_id.into(), thread:None,
-        });
+        let output = format!("<codex_delegation>\n  <source_thread_id>{source}</source_thread_id>\n  <input>{escaped}</input>\n</codex_delegation>");
+        self.first_turns.insert(
+            key.into(),
+            FirstTurn {
+                channel,
+                client: client.into(),
+                output,
+                input: params["input"].clone(),
+                message_id: message_id.into(),
+                thread: None,
+            },
+        );
         Ok(json!({"prepared":true}))
     }
     fn incoming(&mut self, mut message: Value) -> Option<Value> {
@@ -718,6 +736,13 @@ mod tests {
     }
     #[test]
     fn channel_binding_precedes_first_turn_and_preserves_original_input() {
+        check_channel_first_turn(Value::Null);
+    }
+    #[test]
+    fn channel_binding_precedes_native_text_creation() {
+        check_channel_first_turn(json!([{"type":"text","text":"原始请求","text_elements":[]}]));
+    }
+    fn check_channel_first_turn(input: Value) {
         let directory = tempfile::tempdir().unwrap();
         let mut router = Router::new("instance".into());
         router.directory = Some(directory.path().to_owned());
@@ -726,22 +751,22 @@ mod tests {
         let provider = uuid::Uuid::new_v4().to_string();
         let selected_key = uuid::Uuid::new_v4().to_string();
         router
-            .prepare_image_creation(
+            .prepare_first_turn(
                 "phone",
                 &json!({
                     "sourceThreadId":"source","parentTurnId":key,"messageId":"channel-create-12345",
-                    "channelId":provider,"channelKeyId":selected_key,"prompt":"原始请求","input":null
+                    "channelId":provider,"channelKeyId":selected_key,"prompt":"原始请求","input":input
                 }),
             )
             .unwrap();
         let start = json!({"id":42,"method":"turn/start","params":{
             "threadId":id,"parentTurnId":key,"model":"same-model","input":[],
             "toolOutput":{"name":"create_thread","namespace":"codex_app",
-                "output":router.image_creations[key].output,"retain":true},
+                "output":router.first_turns[key].output,"retain":true},
         }});
         router.desktop_threads.insert(id.to_owned());
         assert!(router.outgoing(None, start.clone(), None).unwrap()["error"].is_object());
-        assert!(router.image_creations[key].thread.is_none());
+        assert!(router.first_turns[key].thread.is_none());
         let create = router
             .outgoing(
                 None,
@@ -753,7 +778,13 @@ mod tests {
             "thread":{"id":id},"modelProvider":crate::channels::PROVIDER
         }}));
         let forwarded = router.outgoing(None, start.clone(), None).unwrap();
-        assert_eq!(forwarded["params"], start["params"]);
+        if input.is_null() {
+            assert_eq!(forwarded["params"], start["params"]);
+        } else {
+            assert_eq!(forwarded["params"]["input"], input);
+            assert_eq!(forwarded["params"]["model"], "same-model");
+            assert!(forwarded["params"].get("toolOutput").is_none());
+        }
         let db =
             rusqlite::Connection::open(directory.path().join("channel-bindings.sqlite")).unwrap();
         let bound: String = db
@@ -762,7 +793,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(bound, selected_key);
-        assert_eq!(router.image_creations[key].thread.as_deref(), Some(id));
+        assert_eq!(router.first_turns[key].thread.as_deref(), Some(id));
         assert!(crate::channels::Channels::bind_first(
             directory.path(),
             id,
@@ -770,6 +801,117 @@ mod tests {
         )
         .is_err());
         assert!(router.outgoing(None, start, None).unwrap()["error"].is_object());
+    }
+    #[test]
+    fn text_creation_only_replaces_the_matching_official_delegation() {
+        let mut router = Router::new("instance".into());
+        let (phone, mut replies) = client();
+        router.clients.insert("phone".into(), phone);
+        let key = "mobile-operation-text-create-12345";
+        let prompt = "  看 <文字> &amp;\n下一行  ";
+        let input = json!([{"type":"text","text":prompt,"text_elements":[]}]);
+        let params = json!({"sourceThreadId":"source","parentTurnId":key,
+            "messageId":"text-create-12345","prompt":prompt,"input":input});
+        for invalid in [
+            Value::Null,
+            json!([]),
+            json!([{"type":"text","text":"另一条消息","text_elements":[]}]),
+            json!([input[0], input[0]]),
+            json!([{"type":"image","url":"other"}]),
+        ] {
+            let mut wrong = params.clone();
+            wrong["input"] = invalid;
+            assert!(router.prepare_first_turn("phone", &wrong).is_err());
+        }
+        let mut blank = params.clone();
+        blank["prompt"] = json!(" ");
+        blank["input"][0]["text"] = json!(" ");
+        assert!(router.prepare_first_turn("phone", &blank).is_err());
+        router.prepare_first_turn("phone", &params).unwrap();
+        assert!(router.prepare_first_turn("phone", &params).is_err());
+
+        let output = "<codex_delegation>\n  <source_thread_id>source</source_thread_id>\n  <input>  看 &lt;文字&gt; &amp;amp;\n下一行  </input>\n</codex_delegation>";
+        let start = json!({"id":2,"method":"turn/start","params":{
+            "threadId":"created","parentTurnId":key,"model":"selected-model","input":[],
+            "toolOutput":{"name":"create_thread","namespace":"codex_app","output":output},
+        }});
+        assert!(router.outgoing(None, start.clone(), None).unwrap()["error"].is_object());
+        router.desktop_threads.insert("created".into());
+        for (path, value) in [
+            ("/params/toolOutput/namespace", json!("other")),
+            ("/params/toolOutput/name", json!("send_message_to_thread")),
+            (
+                "/params/toolOutput/output",
+                json!(output.replace(">source<", ">other<")),
+            ),
+            (
+                "/params/toolOutput/output",
+                json!(output.replace("下一行", "已改写")),
+            ),
+            ("/params/input", input.clone()),
+        ] {
+            let mut wrong = start.clone();
+            *wrong.pointer_mut(path).unwrap() = value;
+            assert!(router.outgoing(None, wrong, None).unwrap()["error"].is_object());
+        }
+        let mut unrelated = start.clone();
+        unrelated["params"]["parentTurnId"] = json!("other");
+        assert_eq!(
+            router.outgoing(None, unrelated.clone(), None).unwrap()["params"],
+            unrelated["params"]
+        );
+        let sent = router.outgoing(None, start.clone(), None).unwrap();
+        assert_eq!(
+            sent["params"],
+            json!({"threadId":"created","parentTurnId":key,
+            "model":"selected-model","input":input,"clientUserMessageId":"text-create-12345"})
+        );
+        assert!(router.outgoing(None, start, None).unwrap()["error"].is_object());
+        router.outgoing(
+            Some("phone"),
+            json!({"id":3,"method":"codexMobile/createImage/finish",
+            "params":{"parentTurnId":key}}),
+            None,
+        );
+        assert_eq!(replies.try_recv().unwrap()["result"]["threadId"], "created");
+        assert!(router.first_turns.is_empty());
+    }
+    #[test]
+    fn disconnect_releases_only_the_owners_completed_first_turn_receipts() {
+        let mut router = Router::new("instance".into());
+        for (owner, message, thread) in [
+            ("phone", "text-create-done-01", Some("created")),
+            ("phone", "text-create-pending-02", None),
+            ("other", "text-create-other-03", Some("other")),
+        ] {
+            let key = format!("mobile-operation-{message}");
+            router
+                .prepare_first_turn(
+                    owner,
+                    &json!({
+                        "parentTurnId":key,"sourceThreadId":"source","messageId":message,
+                        "prompt":"原文","input":[{"type":"text","text":"原文","text_elements":[]}]
+                    }),
+                )
+                .unwrap();
+            if let Some(id) = thread {
+                router.desktop_threads.insert(id.into());
+                let start = json!({"id":message,"method":"turn/start","params":{
+                    "threadId":id,"parentTurnId":key,"input":[],
+                    "toolOutput":{"name":"create_thread","namespace":"codex_app",
+                        "output":router.first_turns[&key].output}
+                }});
+                assert_eq!(
+                    router.outgoing(None, start, None).unwrap()["params"]["clientUserMessageId"],
+                    message
+                );
+            }
+        }
+        router.disconnect("phone");
+        assert_eq!(router.first_turns.len(), 2);
+        assert!(!router
+            .first_turns
+            .contains_key("mobile-operation-text-create-done-01"));
     }
     #[test]
     fn image_creation_uses_the_official_first_turn_once() {
@@ -789,7 +931,7 @@ mod tests {
         assert_eq!(replies.try_recv().unwrap()["result"]["prepared"], true);
         router.outgoing(Some("phone"), prepare, None);
         assert!(replies.try_recv().unwrap()["error"].is_object());
-        let output = router.image_creations[key].output.clone();
+        let output = router.first_turns[key].output.clone();
         let start = json!({"id":2,"method":"turn/start","params":{
             "threadId":"created","parentTurnId":key,"model":"selected-model","input":[],
             "toolOutput":{"name":"create_thread","namespace":"codex_app","output":output,"retain":true},
@@ -809,7 +951,7 @@ mod tests {
             None,
         );
         assert_eq!(replies.try_recv().unwrap()["result"]["threadId"], "created");
-        assert!(router.image_creations.is_empty());
+        assert!(router.first_turns.is_empty());
         let ordinary = json!({"id":4,"method":"turn/start","params":{"threadId":"created","input":[{"type":"text","text":"ordinary"}]}});
         assert_eq!(
             router.outgoing(None, ordinary.clone(), None).unwrap()["params"],
@@ -1067,7 +1209,8 @@ mod tests {
         );
         assert_eq!(
             replies.try_recv().unwrap()["result"],
-            json!({"codexMobileNativeImages":true,"codexMobileChannelBinding":true,"codexMobileChannelKeys":true,
+            json!({"codexMobileNativeImages":true,"codexMobileNativeTextCreation":true,
+                "codexMobileChannelBinding":true,"codexMobileChannelKeys":true,
                 "codexMobileChannelActivity":true,"codexMobileCatalogEvents":true})
         );
         // 完成 attach 不授予此前没有收到的服务请求回复权。
@@ -1244,6 +1387,7 @@ mod tests {
             .unwrap();
         let mut expected = initialized["result"].clone();
         expected["codexMobileNativeImages"] = json!(true);
+        expected["codexMobileNativeTextCreation"] = json!(true);
         expected["codexMobileChannelBinding"] = json!(true);
         expected["codexMobileChannelKeys"] = json!(true);
         expected["codexMobileChannelActivity"] = json!(true);
@@ -1426,6 +1570,7 @@ mod tests {
             .unwrap();
         let mut expected = initialized["result"].clone();
         expected["codexMobileNativeImages"] = json!(true);
+        expected["codexMobileNativeTextCreation"] = json!(true);
         expected["codexMobileChannelBinding"] = json!(true);
         expected["codexMobileChannelKeys"] = json!(true);
         expected["codexMobileChannelActivity"] = json!(true);

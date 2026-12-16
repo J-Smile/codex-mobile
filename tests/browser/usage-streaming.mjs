@@ -249,6 +249,8 @@ try {
     assert.deepEqual(await page.locator('.turn').evaluateAll(rows => rows.slice(12).map(row => getComputedStyle(row).contentVisibility)),
       Array(12).fill('visible'), '最近轮次以及当前活动轮保持正常排版');
     await page.waitForFunction(() => { const list = document.querySelector('.conversation-scroll'); return list.scrollHeight - list.scrollTop - list.clientHeight <= 2; });
+    const nextFrame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const beforeFind = await scroller.evaluate(list => list.scrollHeight);
     const found = await page.evaluate(needle => {
       const selection = getSelection();
       selection.removeAllRanges();
@@ -256,6 +258,8 @@ try {
       return { match, selected: selection.toString(), row: selection.anchorNode?.parentElement?.closest('[data-history-row]')?.dataset.historyRow };
     }, needle);
     assert.deepEqual(found, { match: true, selected: needle, row: 'layout-row-0' }, '浏览器页内查找可揭示并选取屏外原文');
+    await nextFrame();
+    assert.ok(Math.abs(await scroller.evaluate(list => list.scrollHeight) - beforeFind) <= 2, '首批历史消息进入视口时不再修正纯文字占位高度');
     await page.locator('.turn').first().locator('.activity-toggle').click();
     const tool = page.locator('[data-history-row="layout-tool"]');
     await tool.locator('summary').click();
@@ -277,7 +281,6 @@ try {
       return top();
     }, move);
     await readingOffset(true);
-    const nextFrame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await nextFrame();
     const beforeReturn = await readingOffset(false);
     await page.getByRole('button', { name: '返回项目与聊天' }).click();
@@ -286,6 +289,14 @@ try {
     await nextFrame();
     const afterReturn = await readingOffset(false);
     assert.ok(beforeReturn > 0 && Math.abs(afterReturn - beforeReturn) <= 30, '返回旋转后的聊天，原句仍在同一行附近');
+    const moved = await scroller.evaluate(list => list.scrollTop += 100);
+    await nextFrame();
+    assert.ok(Math.abs(await scroller.evaluate(list => list.scrollTop) - moved) <= 1, '恢复阅读后继续滚动不回跳');
+    // 触屏在惯性滚动中点按时，浏览器可能只发指针事件。
+    const latest = page.getByRole('button', { name: '回到最新消息', exact: true });
+    await latest.dispatchEvent('pointerup', { pointerType: 'touch', isPrimary: true });
+    await latest.waitFor({ state: 'hidden' });
+    assert.ok(await scroller.evaluate(list => list.scrollHeight - list.clientHeight - list.scrollTop <= 2));
     results.push({ feature: 'return-to-reading-after-rotation', beforeReturn, afterReturn });
     await context.close();
   }

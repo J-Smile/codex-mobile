@@ -22,7 +22,7 @@ import ThreadBrowser from './features/threads/ThreadBrowser.vue';
 import ThreadManagement from './features/threads/ThreadManagement.vue';
 import GoalPanel from './features/goals/GoalPanel.vue';
 import { goalStatusLabels, matchesGoal, useGoalDrafts, type GoalInput, type GoalState } from './features/goals/goals';
-import { preloadMarkdownPreview } from './features/conversation/preview/markdownPreview';
+import { markdownPreview, markdownPreviewFailed, preloadMarkdownPreview } from './features/conversation/preview/markdownPreview';
 import { composeDraftContext, splitDraftContext } from './features/composer/composerContext';
 import { ApiError, request, threadUrl } from './api';
 import { desktopStorageKey } from './transport';
@@ -563,7 +563,7 @@ function managedThread(result: { threadId: string; title?: string; pinned?: bool
 
 function restoreComposerFocus() {
   if (view.value === 'chat' && !interactionState.value.expanded) {
-    composer.value?.focus();
+    composer.value?.focus({ preventScroll: newChat.value });
     void nextTick(resizeComposer);
   }
 }
@@ -860,7 +860,7 @@ async function activateConversation(threadId: string, projectId: string, saved?:
     const element = scroller.value;
     element.scrollTop = saved.stickToBottom ? element.scrollHeight : saved.scrollTop;
     if (!saved.stickToBottom && saved.readingPlace) {
-      historyAnchor = { place: saved.readingPlace, scrollTop: element.scrollTop, pinned: true };
+      historyAnchor = { place: saved.readingPlace, position: scrollPosition(element), pinned: true };
       restoreHistoryAnchor();
     }
   }
@@ -980,7 +980,11 @@ function onNavigationScrollEnd() {
   if (!shell.value) return;
   const position = shell.value.scrollLeft;
   if (navigationTarget !== undefined) {
-    if (Math.abs(position - navigationTarget) > 2) return;
+    if (Math.abs(position - navigationTarget) > 2) {
+      // 选项目后面板退场和键盘弹出可能中断横向滚动。触摸接管时已清掉目标。
+      if (newChat.value && navigationTarget === chatStart && !navigationTouching) alignNavigation();
+      return;
+    }
     navigationTarget = undefined;
   }
   if (usageOpen.value) {
@@ -1002,9 +1006,8 @@ function onNavigationScrollEnd() {
 
 function onNavigationScroll() {
   clearTimeout(navigationTimer);
-  // Native scrollend waits for both the gesture and snap to settle. Only browsers
-  // without it use an idle timer; running both can commit a swipe during a finger pause.
-  if (shell.value && !navigationTouching && !('onscrollend' in shell.value)) {
+  // 程序滚动被中断时可能没有 scrollend。手势仍等原生吸附结束，不能在手指停顿时翻页。
+  if (shell.value && !navigationTouching && (!('onscrollend' in shell.value) || (newChat.value && navigationTarget === chatStart))) {
     navigationTimer = setTimeout(onNavigationScrollEnd, 180);
   }
 }
@@ -1070,7 +1073,6 @@ function startNewChat(projectId = '', restoring = false) {
   creationSource.value = pickerSource.value;
   newChatProject.value = project;
   returnToSearch.value = false;
-  const fromPicker = projectPickerOpen.value;
   if (!restoring) conversationHistory.reset(undefined, view.value === 'projects');
   clearConversation();
   selectedProjectId.value = project.projectId;
@@ -1078,10 +1080,7 @@ function startNewChat(projectId = '', restoring = false) {
   newChat.value = true;
   navigationOpen.value = false;
   updateAddress();
-  void nextTick(() => {
-    resizeComposer();
-    if (!fromPicker) composer.value?.focus();
-  });
+  void nextTick(resizeComposer);
 }
 
 async function loadCreationSources() {
@@ -1114,22 +1113,22 @@ async function chooseCreationSource(source: string) {
 
 let bottomScroll = 0;
 let bottomScrollKey = '';
-let historyAnchor: { place: ConversationReadingPlace; scrollTop: number; pinned: boolean } | undefined;
+let historyAnchor: { place: ConversationReadingPlace; position: ReturnType<typeof scrollPosition>; pinned: boolean } | undefined;
 let readingTimer: ReturnType<typeof setTimeout> | undefined;
-let followedScroll: { top: number; contentHeight: number; viewportHeight: number } | undefined;
+let followedScroll: ReturnType<typeof scrollPosition> | undefined;
 let readingScroll: { top: number; time: number } | undefined;
 
 function currentReadingPlace() {
   const element = scroller.value;
   if (!element || stickToBottom.value) return;
   if (historyAnchor && (historyAnchor.pinned || view.value !== 'chat' || element.clientWidth !== historyAnchor.place.width
-    || Math.abs(element.scrollTop - historyAnchor.scrollTop) < 1)) return historyAnchor.place;
+    || Math.abs(element.scrollTop - historyAnchor.position.top) < 1)) return historyAnchor.place;
   return captureReadingPlace(element);
 }
 
 function captureHistoryAnchor(pinned = true) {
   const place = currentReadingPlace();
-  if (place && scroller.value) historyAnchor = { place, scrollTop: scroller.value.scrollTop, pinned };
+  if (place && scroller.value) historyAnchor = { place, position: scrollPosition(scroller.value), pinned };
 }
 
 function restoreHistoryAnchor() {
@@ -1137,10 +1136,17 @@ function restoreHistoryAnchor() {
   const anchor = historyAnchor;
   if (!element || !anchor) return;
   if (!anchor.pinned && anchor.place.width === element.clientWidth) return;
+  // 补页或返回后，布局未变的滚动来自读者。惯性滚动和滚动条不一定先发出新的输入事件。
+  const { top, width, contentHeight, viewportHeight } = anchor.position;
+  if (Math.abs(element.scrollTop - top) > 1 && element.clientWidth === width
+    && element.scrollHeight === contentHeight && element.clientHeight === viewportHeight) {
+    releaseHistoryAnchor();
+    return;
+  }
   anchor.pinned = true;
   // 快照可能删除整轮。释放已经失效的定位，保留浏览器可用的滚动位置。
   if (!restoreReadingPlace(element, anchor.place)) { releaseHistoryAnchor(); return; }
-  anchor.scrollTop = element.scrollTop;
+  anchor.position = scrollPosition(element);
 }
 
 function releaseHistoryAnchor() {
@@ -1162,15 +1168,21 @@ function beginReadingScroll(event: WheelEvent | TouchEvent | KeyboardEvent) {
 
 function userScrolledBack(element: HTMLElement) {
   const { scrollTop, scrollHeight, clientHeight } = element;
-  // 视口和正文都没变时，滚动条、文字焦点等也能主动带读者离开末尾。
-  if (followedScroll?.contentHeight === scrollHeight && followedScroll.viewportHeight === clientHeight
-    && scrollTop < followedScroll.top - 1) return true;
+  // 键盘只改变视口高度时，浏览器最多把原位置限制到新底部。继续向上移动才是主动阅读。
+  if (followedScroll?.contentHeight === scrollHeight && followedScroll.width === element.clientWidth
+    && scrollTop < Math.min(followedScroll.top, scrollHeight - clientHeight) - 1) return true;
   return readingScroll && performance.now() - readingScroll.time < 300
     && scrollTop < Math.min(readingScroll.top, scrollHeight - clientHeight) - 1;
 }
 
-function rememberFollowedScroll(element: HTMLElement) {
-  followedScroll = { top: element.scrollTop, contentHeight: element.scrollHeight, viewportHeight: element.clientHeight };
+function scrollPosition(element: HTMLElement) {
+  return { top: element.scrollTop, width: element.clientWidth, contentHeight: element.scrollHeight, viewportHeight: element.clientHeight };
+}
+
+function jumpToLatest(event: PointerEvent | MouseEvent) {
+  // 惯性滚动期间轻点可能只有 pointerup，没有 click。滑动会触发 pointercancel。
+  if (stickToBottom.value) return;
+  if (event.type === 'click' || ('pointerType' in event && event.pointerType === 'touch' && event.isPrimary)) scrollBottom(true);
 }
 
 function scrollBottom(force = false) {
@@ -1191,7 +1203,7 @@ function scrollBottom(force = false) {
     if (stickToBottom.value && userScrolledBack(element)) onScroll();
     if (stickToBottom.value) {
       element.scrollTop = element.scrollHeight;
-      rememberFollowedScroll(element);
+      followedScroll = scrollPosition(element);
       newOutput.value = false;
     } else {
       restoreHistoryAnchor();
@@ -1204,13 +1216,13 @@ function onScroll() {
   const element = scroller.value;
   if (!element || view.value !== 'chat' || usagePresented.value) return;
   if (historyAnchor && (historyAnchor.pinned || element.clientWidth !== historyAnchor.place.width)) {
-    if (!historyAnchor.pinned || Math.abs(element.scrollTop - historyAnchor.scrollTop) > 1) restoreHistoryAnchor();
-    return;
+    if (!historyAnchor.pinned || Math.abs(element.scrollTop - historyAnchor.position.top) > 1) restoreHistoryAnchor();
+    if (historyAnchor) return;
   }
   if (element.scrollHeight - element.scrollTop - element.clientHeight <= 1) {
     if (!stickToBottom.value) readingScroll = undefined;
     stickToBottom.value = true;
-    rememberFollowedScroll(element);
+    followedScroll = scrollPosition(element);
   } else if (stickToBottom.value && userScrolledBack(element)) {
     stickToBottom.value = false;
     followedScroll = undefined;
@@ -1370,6 +1382,8 @@ watch(selectedId, (threadId) => {
   contextOpen.value = false;
   chatMenu.value = false;
   notice.value = '';
+  stickToBottom.value = restoringFrame?.stickToBottom ?? true;
+  newOutput.value = restoringFrame?.newOutput ?? false;
   if (!threadId) return;
   composerMenu.value = false;
   selectedThread.value = restoringFrame?.thread || knownThreads.value.find(thread => thread.id === threadId) || null;
@@ -1378,8 +1392,6 @@ watch(selectedId, (threadId) => {
   connectionError.value = '';
   historyCursor.value = restoringFrame?.historyCursor ?? null;
   changedFileCount.value = restoringFrame?.changedFileCount;
-  stickToBottom.value = restoringFrame?.stickToBottom ?? true;
-  newOutput.value = restoringFrame?.newOutput ?? false;
 }, { flush: 'sync' });
 
 async function loadOlder() {
@@ -2006,7 +2018,7 @@ onUnmounted(() => {
           </div>
           <button v-if="desktopWorkspace" type="button" class="desktop-switch chat-host" :title="desktopName || '本机'" :aria-label="desktopClient || desktopName ? '切换电脑' : '本机连接设置'" aria-haspopup="dialog" :aria-expanded="desktopClient || desktopName ? localPickerOpen || !!devicePickerOpen : settingsOpen" @click="desktopClient || desktopName ? openDesktopPicker() : openSettings($event)"><DesktopMonitor aria-hidden="true" /><span>{{ desktopName || '本机' }}</span><ChevronDown class="desktop-switch-chevron" aria-hidden="true" /></button>
           <div class="header-actions glass-control">
-            <button v-if="newOutput && latestInHeader" type="button" class="icon-button" aria-label="回到最新消息" @mousedown.prevent @click="scrollBottom(true)"><ArrowDown /></button>
+            <button v-if="newOutput && latestInHeader" type="button" class="icon-button" aria-label="回到最新消息" @mousedown.prevent @pointerup="jumpToLatest" @click="jumpToLatest"><ArrowDown /></button>
             <button v-if="active && hasMessage && capabilities.interrupt" type="button" class="icon-button" aria-label="停止任务" :disabled="!capabilities.interrupt || stopping || streamStatus !== 'connected'" @click="stopTurn"><Loading v-if="stopping" class="is-spin" /><span v-else class="task-stop-mark" aria-hidden="true"></span></button>
             <button v-else type="button" class="icon-button" aria-label="新建聊天" :disabled="!capabilities.create" @click="startNewChat()"><component :is="desktopWorkspace ? SquarePen : EditPen" /></button>
             <button ref="chatMenuTrigger" type="button" class="icon-button settings-trigger" :aria-label="panelLabel" :title="panelLabel" :aria-haspopup="wideDesktop ? undefined : 'menu'" aria-controls="chat-options" :aria-expanded="dockedChatPanel || chatMenu" @click="toggleChatPanel">
@@ -2064,14 +2076,15 @@ onUnmounted(() => {
               <h2>还没有消息</h2>
               <p>{{ capabilities.send ? '在下方输入第一条消息。' : '尚无已保存的消息，请在官方 Codex 查看。' }}</p>
             </section>
-            <TurnView v-for="(turn, index) in turns" :key="turn.id" :turn="turn" :defer-layout="!desktopWorkspace && index < turns.length - 12" :layout-width="historyLayoutWidth" :arrive="arrivingTurns.has(turn.id)" :thread-id="selectedId" :theme="theme" :live="view === 'chat' && !usagePresented && livePresentation" :cwd="selectedThread?.cwd" @rendered="scrollBottom()" />
+            <!-- 等正文排版方式确定后再测离屏高度，避免上翻时逐轮修正纯文字占位。 -->
+            <TurnView v-for="(turn, index) in turns" :key="turn.id" :turn="turn" :defer-layout="!desktopWorkspace && index < turns.length - 12 && (!!markdownPreview || markdownPreviewFailed)" :layout-width="historyLayoutWidth" :arrive="arrivingTurns.has(turn.id)" :thread-id="selectedId" :theme="theme" :live="view === 'chat' && !usagePresented && livePresentation" :cwd="selectedThread?.cwd" @rendered="scrollBottom()" />
             <ItemView v-for="message in pendingBubbles" :key="message.requestId" class="message-arrival" :thread-id="selectedId" :theme="theme" :item="{ id: message.requestId, type: 'userMessage', content: [...(message.prompt ? [{ type: 'text', text: message.prompt }] : []), ...message.images.map(image => ({ type: 'image', url: image.url }))], pending: true, pendingLabel: message.accepted ? '已发送，等待同步…' : '正在发送…' }" />
           </template>
         </ImagePreview>
         <FilePreview :key="selectedId" ref="filePreview" :theme="theme" />
       </div>
       <div v-if="selectedId || newChat" ref="composerRegion" class="composer-region" :class="{ 'short-keyboard': shortKeyboardViewport, 'keyboard-open': keyboardOpen, 'question-mode': interactionState.expanded && !desktopWorkspace }">
-        <Transition name="latest-output"><button v-if="newOutput && !latestInHeader" type="button" class="new-output-button" aria-label="回到最新消息" @mousedown.prevent @click="scrollBottom(true)"><ArrowDown /></button></Transition>
+        <Transition v-if="selectedId" name="latest-output"><button v-if="newOutput && !latestInHeader" type="button" class="new-output-button" aria-label="回到最新消息" @mousedown.prevent @pointerup="jumpToLatest" @click="jumpToLatest"><ArrowDown /></button></Transition>
         <div class="composer-support">
         <FileChangeSummary v-if="desktopWorkspace && runningTurn && selectedId" :items="runningTurn.items" :turn-id="runningTurn.id" :thread-id="selectedId" :theme="theme" :cwd="selectedThread?.cwd" compact @open-link="openConversationLink" />
         <button v-if="goalSummary" v-show="!interactionState.expanded" type="button" class="goal-summary" :disabled="!capabilities.goals" :aria-label="'查看目标：' + goalSummary.objective" @click="openGoal"><Aim /><span><strong>{{ goalSummary.objective }}</strong><small>{{ goalStatusLabels[goalSummary.status] }} · {{ goalSummary.tokensUsed.toLocaleString('zh-CN') }} Token<template v-if="goalSummary.tokenBudget !== null"> / {{ goalSummary.tokenBudget.toLocaleString('zh-CN') }}</template></small></span><ArrowRight /></button>

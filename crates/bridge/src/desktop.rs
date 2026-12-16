@@ -438,28 +438,44 @@ impl Desktop {
                 BridgeError::unavailable("请重启 Codex 后再为新聊天指定 Key。").before_send(),
             );
         }
-        if !images.is_empty() || channel.is_some() {
-            if !images.is_empty() {
-                self.session.require("images")?;
-            }
-            let mut prepare = json!({
-                "parentTurnId":format!("mobile-operation-{request_id}"),
-                "sourceThreadId":source,"prompt":if prompt.is_empty() {"请查看这些图片。"} else {prompt},
-                "channelId":channel.map(|c| &c.channel_id), "input":(!images.is_empty()).then(|| Self::input(prompt, images)),"messageId":request_id,
-            });
-            if let Some(key) = channel.and_then(|c| c.channel_key_id.as_ref()) {
-                prepare["channelKeyId"] = json!(key);
-            }
-            control
-                .rpc("codexMobile/createImage/prepare", prepare)
-                .await
-                .map_err(BridgeError::before_send)?;
+        if !images.is_empty() {
+            self.session.require("images")?;
         }
         let connection = control
             .native_tools()
             .ok_or_else(|| BridgeError::unavailable("新建需要官方原生桌面入口。").before_send())?;
+        let creation_prompt = if prompt.is_empty() {
+            "请查看这些图片。"
+        } else {
+            prompt
+        };
+        // 旧代理仅支持图片或渠道登记，单独连接 App Tools 时没有共享首轮可改写。
+        let native_input = !images.is_empty()
+            || (!control.is_native()
+                && control.initialized["codexMobileNativeTextCreation"] == true);
+        let parent_turn_id =
+            (native_input || channel.is_some()).then(|| format!("mobile-operation-{request_id}"));
+        if let Some(parent) = &parent_turn_id {
+            let mut prepare = json!({
+                "parentTurnId":parent, "sourceThreadId":source, "prompt":creation_prompt,
+                "channelId":channel.map(|c| &c.channel_id), "messageId":request_id,
+                "input":native_input.then(|| Self::input(prompt, images)),
+            });
+            if let Some(key) = channel.and_then(|c| c.channel_key_id.as_ref()) {
+                prepare["channelKeyId"] = json!(key);
+            }
+            let registration = control
+                .rpc("codexMobile/createImage/prepare", prepare)
+                .await
+                .map_err(BridgeError::before_send)?;
+            if registration["prepared"] != true {
+                return Err(
+                    BridgeError::unavailable("官方桌面未确认首轮登记，未创建聊天。").before_send(),
+                );
+            }
+        }
         let mut args = json!({
-            "prompt":if prompt.is_empty() {"请查看这些图片。"} else {prompt}, "target":{"type":"project","projectId":project,"environment":{"type":"local"}},
+            "prompt":creation_prompt, "target":{"type":"project","projectId":project,"environment":{"type":"local"}},
         });
         if let Some(title) = title {
             args["title"] = json!(title);
@@ -476,16 +492,15 @@ impl Desktop {
                 "创建尚未返回正式本机聊天 ID，请在桌面核对；不会再次创建。",
             ));
         }
-        if !images.is_empty() || channel.is_some() {
+        if let Some(parent) = parent_turn_id {
+            // 官方已返回正式聊天，核对请求自身断线也不能把整次创建记成未投递。
             let receipt = control
                 .rpc(
                     "codexMobile/createImage/finish",
-                    json!({
-                        "parentTurnId":format!("mobile-operation-{request_id}"),
-                    }),
+                    json!({"parentTurnId":parent}),
                 )
-                .await?;
-            if receipt["threadId"].as_str() != id {
+                .await;
+            if !receipt.is_ok_and(|value| value["threadId"].as_str() == id) {
                 return Err(BridgeError::unavailable(
                     "官方桌面尚未确认首轮请求，请核对原聊天；不会重复创建。",
                 ));

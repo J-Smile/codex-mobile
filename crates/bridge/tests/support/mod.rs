@@ -141,6 +141,7 @@ pub struct MockDesktop {
     pub reject_thread_list: AtomicBool,
     pub reject_init: AtomicBool,
     pub native_images: AtomicBool,
+    pub native_text_thread: Mutex<Option<String>>,
     pub catalog_events: AtomicBool,
     pub user_agent: Mutex<String>,
     pub missing_desktop_tools: AtomicBool,
@@ -206,6 +207,7 @@ impl MockDesktop {
             reject_thread_list: AtomicBool::new(false),
             reject_init: AtomicBool::new(false),
             native_images: AtomicBool::new(false),
+            native_text_thread: Mutex::new(None),
             catalog_events: AtomicBool::new(false),
             user_agent: Mutex::new("Codex Desktop/0.171.0-alpha.13 (fixture)".into()),
             missing_desktop_tools: AtomicBool::new(false),
@@ -365,7 +367,10 @@ impl MockDesktop {
                 true
             );
             return Ok(Some(
-                json!({"userAgent":*self.user_agent.lock().await,"codexHome":if self.wrong_home.load(Ordering::Acquire){&self.other_home}else{&self.codex_home},"codexMobileNativeImages":self.native_images.load(Ordering::Acquire),"codexMobileCatalogEvents":self.catalog_events.load(Ordering::Acquire)}),
+                json!({"userAgent":*self.user_agent.lock().await,"codexHome":if self.wrong_home.load(Ordering::Acquire){&self.other_home}else{&self.codex_home},
+                    "codexMobileNativeImages":self.native_images.load(Ordering::Acquire),
+                    "codexMobileNativeTextCreation":self.native_text_thread.lock().await.is_some(),
+                    "codexMobileCatalogEvents":self.catalog_events.load(Ordering::Acquire)}),
             ));
         }
         let id = params["threadId"].as_str().unwrap_or("chat");
@@ -382,6 +387,10 @@ impl MockDesktop {
             ));
         }
         let result = match method {
+            "codexMobile/createImage/prepare" => json!({"prepared":true}),
+            "codexMobile/createImage/finish" => {
+                json!({"threadId":*self.native_text_thread.lock().await})
+            }
             "thread/loaded/list" => {
                 json!({"data":self.loaded_threads.lock().await.iter().collect::<Vec<_>>(),"nextCursor":null})
             }
@@ -778,6 +787,7 @@ fn mutation(value: &Value) -> bool {
     matches!(
         method,
         "thread/settings/update"
+            | "codexMobile/createImage/prepare"
             | "turn/start"
             | "turn/steer"
             | "turn/interrupt"

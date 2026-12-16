@@ -34,7 +34,8 @@ methods.add('restoreHistoryAnchor');
 methods.add('releaseHistoryAnchor');
 methods.add('beginReadingScroll');
 methods.add('userScrolledBack');
-methods.add('rememberFollowedScroll');
+methods.add('scrollPosition');
+methods.add('jumpToLatest');
 methods.add('markDraftEdited');
 declarations.add('draftEdits');
 declarations.add('historyAnchor');
@@ -627,6 +628,30 @@ test('跨聊天优先恢复条目，失去条目回到同轮，失去轮次使�
   }
 });
 
+test('恢复旧位置后，迟到排版仍对齐原文，随后直接滚动不被拉回', async t => {
+  const app = fixture(t, () => assert.fail('阅读不发请求'));
+  const list = app.scroller.value;
+  app.turns.value = turns(2, 20);
+  list.scrollTop = 600;
+  const frame = app.capture();
+  await app.activateConversation('other', 'project');
+  await app.activateConversation('child', 'project', frame);
+  app.turns.value = [turns(1, 1)[0], ...app.turns.value];
+  list.scrollTop += 80;
+  app.onScroll();
+  assert.equal(list.scrollTop, 840, '浏览器只补偿部分高度时对齐原文');
+  list.scrollTop += 140;
+  app.onScroll();
+  app.scrollBottom();
+  await settled();
+  assert.equal(list.scrollTop, 980, '布局没变时接受浏览器的滚动');
+  assert.equal(app.newOutput.value, true);
+  list.scrollTop = list.scrollHeight - list.clientHeight;
+  app.onScroll();
+  assert.equal(app.stickToBottom.value, true);
+  assert.equal(app.newOutput.value, false);
+});
+
 test('补页途中离开再回到同一父对话，旧响应与下一帧回调都不能写入新视图', async t => {
   const pending = deferred();
   let signal;
@@ -988,6 +1013,42 @@ test('离开底部即提供返回入口，阅读时保留位置，点击后立�
   assert.equal(app.scroller.value.scrollTop, app.scroller.value.scrollHeight);
 });
 
+test('从上翻的长聊天进入空草稿不沿用旧的回最新按钮', async t => {
+  const app = fixture(t, () => assert.fail('切换草稿不发送'));
+  app.turns.value = turns(1, 20);
+  app.scroller.value.scrollTop = 25;
+  app.onScroll();
+  assert.equal(app.newOutput.value, true);
+  app.selectedId.value = '';
+  app.turns.value = [];
+  app.newChat.value = true;
+  app.scrollBottom();
+  await settled();
+  assert.equal(app.newOutput.value, false);
+  assert.equal(app.stickToBottom.value, true);
+});
+
+test('惯性滑动吞掉 click 时主触点松开可回最新，鼠标和键盘仍走 click', async t => {
+  const app = fixture(t, () => assert.fail('滚动不会写入'));
+  app.turns.value = turns(1, 20);
+  const list = app.scroller.value;
+  list.scrollTop = 800;
+  app.onScroll();
+  app.jumpToLatest({ type: 'pointerup', pointerType: 'mouse', isPrimary: true });
+  app.jumpToLatest({ type: 'pointerup', pointerType: 'touch', isPrimary: false });
+  await settled();
+  assert.equal(list.scrollTop, 800);
+  app.jumpToLatest({ type: 'pointerup', pointerType: 'touch', isPrimary: true });
+  await settled();
+  assert.equal(list.scrollTop, list.scrollHeight);
+  assert.equal(app.newOutput.value, false);
+  list.scrollTop = 500;
+  app.onScroll();
+  app.jumpToLatest({ type: 'click' });
+  await settled();
+  assert.equal(list.scrollTop, list.scrollHeight);
+});
+
 test('轻微上翻暂停流式跟随，视口变化保留跟随，手动回到底部可恢复', async t => {
   const app = fixture(t, () => assert.fail('滚动不会写入'));
   app.turns.value = turns(1, 20);
@@ -997,7 +1058,12 @@ test('轻微上翻暂停流式跟随，视口变化保留跟随，手动回到�
   list.clientHeight -= 70;
   app.onScroll();
   assert.equal(app.stickToBottom.value, true, '键盘或布局改变可视高度时继续跟随');
+  list.clientHeight -= 70;
+  list.scrollTop -= 60;
+  app.onScroll();
+  assert.equal(app.stickToBottom.value, false, '视口缩短时同一帧发生的主动上翻也应保留');
   list.scrollTop = list.scrollHeight - list.clientHeight;
+  app.onScroll();
   app.beginReadingScroll({ deltaY: -60 });
   list.scrollTop -= 60;
   const readingTop = list.scrollTop;
@@ -1185,6 +1251,27 @@ test('根列表位于零点，首次显示聊天测量真实位置', () => {
   app.alignNavigation(true);
   assert.ok(app.measurements.offsetReads > 0);
   assert.deepEqual(app.measurements.scrolls, [{ left: 390, behavior: 'smooth' }]);
+});
+
+test('选项目的平滑滚动中断时回到草稿，手势返回仍交给目录', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const hasEndEvent of [true, false]) {
+    const app = navigationFixture({ initialView: 'projects' });
+    app.selectedId.value = '';
+    app.newChat.value = true;
+    app.navigationOpen.value = false;
+    app.alignNavigation(true);
+    app.shell.value.scrollLeft = 180;
+    app.onNavigationScroll();
+    if (hasEndEvent) app.onNavigationScrollEnd();
+    t.mock.timers.tick(500);
+    assert.deepEqual(app.measurements.scrolls, [{ left: 390, behavior: 'smooth' }, { left: 390, behavior: 'instant' }]);
+    assert.equal(app.view.value, 'chat');
+    app.onNavigationPointerDown({ pointerType: 'touch' });
+    app.shell.value.scrollLeft = 0;
+    app.onNavigationScrollEnd();
+    assert.deepEqual(app.calls, ['back']);
+  }
 });
 
 test('键盘只改变高度时不打断横向拖动，宽度变化才重测并对齐页面', () => {

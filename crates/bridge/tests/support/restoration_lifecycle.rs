@@ -635,6 +635,107 @@ async fn official_creation_keeps_durable_identity_across_restart_without_separat
     restarted.stop().await.unwrap();
 }
 
+// SEND-017：共享代理可独立声明原生文字首轮。旧版只支持图片时仍能创建纯文字聊天。
+#[tokio::test]
+async fn shared_text_creation_registers_once_and_never_replays_after_a_wrong_receipt() {
+    for receipt in [Some(CREATED), Some(OTHER), None] {
+        let fixture = Fixture::new();
+        let (server, peer, official, client, cookie) = start(&fixture).await;
+        let mock = crate::test_support::MockDesktop::start_control_fixture(&fixture).await;
+        mock.native_images
+            .store(receipt.is_none(), Ordering::Release);
+        *mock.native_text_thread.lock().await = receipt.map(str::to_owned);
+        let runtime = crate::runtime::read_runtime(&fixture.paths.runtime_home)
+            .unwrap()
+            .unwrap();
+        let control = AppServerConnection::connect_broker(&runtime.url, &runtime.auth_token)
+            .await
+            .unwrap();
+        control.bind_runtime(fixture.paths.runtime_home.clone(), runtime);
+        control.bind_official(official).unwrap();
+        server.app.session.install_native(control);
+
+        let prompt = "  <测试> & 原文\n保留末尾空格  ";
+        let input = json!({"sourceThreadId":CHAT,"projectId":"project","prompt":prompt,
+            "requestId":"text-create-shared-001","model":"test-model","thinking":"high"});
+        let submit = || post(&server, &client, &cookie, "threads").json(&input);
+        if receipt == Some(CREATED) {
+            mock.fail_next.store(true, Ordering::Release);
+            let (_, rejected) = result(submit()).await;
+            assert_eq!(rejected["outcome"], "not-dispatched");
+            assert_eq!(peer.count("create_thread").await, 0);
+            assert_eq!(mock.count("codexMobile/createImage/finish").await, 0);
+        }
+        let (status, first) = result(submit()).await;
+        let (_, repeated) = result(submit()).await;
+        if receipt == Some(OTHER) {
+            assert_ne!(status, 200);
+            assert_eq!(first["outcome"], "unknown");
+            assert_eq!(repeated["outcome"], "unknown");
+            assert_eq!(
+                lookup(&server, &client, &cookie, "text-create-shared-001").await["phase"],
+                "unknown"
+            );
+        } else {
+            assert_eq!(status, 200, "{first}");
+            assert_eq!(first["threadId"], CREATED);
+            assert_eq!(first["firstTurnAccepted"], false);
+            assert_eq!(repeated, first);
+        }
+        assert_eq!(peer.count("create_thread").await, 1);
+        assert_eq!(peer.count("send_message_to_thread").await, 0);
+        assert_eq!(mock.count("thread/start").await, 0);
+        assert_eq!(mock.count("turn/start").await, 0);
+        let created = peer
+            .calls
+            .lock()
+            .await
+            .iter()
+            .find(|call| call["params"]["tool"] == "create_thread")
+            .unwrap()["params"]
+            .clone();
+        assert_eq!(created["threadId"], CHAT);
+        assert_eq!(created["arguments"]["target"]["projectId"], "project");
+        assert_eq!(created["arguments"]["prompt"], prompt);
+        assert_eq!(created["arguments"]["model"], "test-model");
+        assert_eq!(created["arguments"]["thinking"], "high");
+        let registrations: Vec<_> = mock
+            .calls
+            .lock()
+            .await
+            .iter()
+            .filter(|call| call["method"] == "codexMobile/createImage/prepare")
+            .map(|call| call["params"].clone())
+            .collect();
+        if receipt.is_some() {
+            assert_eq!(
+                registrations.len(),
+                if receipt == Some(CREATED) { 2 } else { 1 }
+            );
+            let registration = registrations.last().unwrap();
+            assert_eq!(
+                registration["input"],
+                json!([{"type":"text","text":prompt,"text_elements":[]}])
+            );
+            assert_eq!(registration["prompt"], prompt);
+            assert_eq!(registration["sourceThreadId"], CHAT);
+            assert_eq!(registration["messageId"], input["requestId"]);
+            assert_eq!(registration["parentTurnId"], created["turnId"]);
+            assert_eq!(mock.count("codexMobile/createImage/finish").await, 1);
+            let calls = mock.calls.lock().await;
+            let finish = calls
+                .iter()
+                .find(|call| call["method"] == "codexMobile/createImage/finish")
+                .unwrap();
+            assert_eq!(finish["params"]["parentTurnId"], created["turnId"]);
+        } else {
+            assert!(registrations.is_empty());
+            assert_eq!(mock.count("codexMobile/createImage/finish").await, 0);
+        }
+        server.stop().await.unwrap();
+    }
+}
+
 // 官方创建包含首条指令，回执无法确认时原创建身份阻止重建，不拆出另一条模型请求。
 #[tokio::test]
 async fn lost_official_creation_receipt_remains_queryable_and_never_recreates_or_replays() {

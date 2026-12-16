@@ -107,6 +107,16 @@ test('the actual ItemView renderer displays the request once without a collapsed
   assert.deepEqual(requests, []);
 });
 
+test('纯文字原生首轮只显示一次正文，不显示创建请求或来源标签', async () => {
+  const text = '核对 <项目> &amp;\n保留换行';
+  const item = { type: 'userMessage', id: 'first', content: [{ type: 'text', text, text_elements: [] }] };
+  const { html, previews, requests } = await render(item);
+  assert.match(html, /class="user-row"/);
+  assert.doesNotMatch(html, /creation-request-label|创建聊天请求|用户追加消息|工具返回/);
+  assert.deepEqual(previews, [{ id: 'user-first', text }]);
+  assert.deepEqual(requests, []);
+});
+
 test('the actual renderer keeps other tools labelled as tool output', async () => {
   const { html, previews } = await render({ ...seed, namespace: 'other_server' });
   assert.ok(html.includes('工具返回'));

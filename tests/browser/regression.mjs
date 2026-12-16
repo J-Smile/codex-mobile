@@ -627,12 +627,19 @@ async function verifySubmission(page) {
 }
 
 async function verifyCreation(page) {
+  if (page.viewportSize().width === 390) await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.goto(origin);
   await page.getByRole('button', { name: '新聊天', exact: true }).click();
   await page.locator('dialog[open]').getByRole('button', { name: source.title }).click();
   await page.locator('dialog[open]').getByRole('button', { name: project.label }).click();
   await page.locator('dialog[open]').waitFor({ state: 'hidden' });
   const input = page.getByRole('textbox', { name: '消息内容' });
+  await page.waitForFunction(() => {
+    const chat = document.querySelector('.chat-pane');
+    const shell = document.querySelector('.app-shell');
+    return !chat.inert && Math.abs(chat.getBoundingClientRect().left - shell.getBoundingClientRect().left) <= 2
+      && document.activeElement === chat.querySelector('.composer-input');
+  });
   const options = page.getByRole('button', { name: '模型与思考强度', exact: true });
   assert.match(await options.innerText(), /桌面默认/);
   await options.click();

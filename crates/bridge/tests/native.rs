@@ -441,6 +441,9 @@ async fn official_native_http_send_and_reconnect() {
         return;
     }
     if std::env::var_os("MOBILE_ACCEPTANCE_CREATE").is_some() {
+        let native_text = server.app.session.connect().await.unwrap().initialized
+            ["codexMobileNativeTextCreation"]
+            == true;
         let project_path = std::env::var("MOBILE_ACCEPTANCE_PROJECT")
             .expect("明确授权的测试项目路径")
             .replace('\\', "/");
@@ -522,19 +525,34 @@ async fn official_native_http_send_and_reconnect() {
                 server.stop().await.unwrap();
                 panic!("官方已创建聊天，但首轮失败：{error}");
             }
-            if snapshot["firstTurnPending"] == false
-                && snapshot["turns"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|turn| completed_answer(turn, "手机新建验收通过"))
+            if snapshot["firstTurnPending"] != false {
+                continue;
+            }
+            if let Some(turn) = snapshot["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|turn| completed_answer(turn, "手机新建验收通过"))
             {
+                if native_text {
+                    let items = turn["items"].as_array().unwrap();
+                    let mut messages = items.iter().filter(|item| item["type"] == "userMessage");
+                    let user = messages.next().expect("首轮缺少原生用户消息");
+                    assert!(messages.next().is_none(), "首轮出现重复用户消息");
+                    assert_eq!(user["content"][0]["type"], "text");
+                    assert_eq!(user["content"][0]["text"], input["prompt"]);
+                    assert!(
+                        !items.iter().any(|item| item["type"] == "functionCallOutput"
+                            && item["namespace"] == "codex_app"
+                            && item["name"] == "create_thread")
+                    );
+                }
                 done = true;
                 break;
             }
         }
         assert!(done, "正式 ID 的首轮未通过手机接口确认");
-        std::fs::write(artifact.join("http-create-result.json"),json!({"threadId":created,"createdOnce":true,"firstTurnObserved":true,"officialReplyRead":true,"selection":selection}).to_string()).unwrap();
+        std::fs::write(artifact.join("http-create-result.json"),json!({"threadId":created,"createdOnce":true,"firstTurnObserved":true,"nativeTextVerified":native_text,"officialReplyRead":true,"selection":selection}).to_string()).unwrap();
         server.stop().await.unwrap();
         return;
     }
