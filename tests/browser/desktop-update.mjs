@@ -51,6 +51,14 @@ await context.addInitScript(() => {
     if (fixture.failure === command) { fixture.failure = ''; throw new Error('合成保存失败，请重试。'); }
     if (command === 'status') return structuredClone(status);
     if (command === 'channels') {
+      if (args.change.action === 'ccSwitch') {
+        if (!args.change.selected) return [
+          { name: '合成备用', base: 'https://backup.example/v1', reason: null },
+          { name: '工作台', base: 'https://work.example/v1', reason: null },
+          { name: '开发', base: 'https://one.example.com/v1', reason: '已有同名渠道' },
+        ];
+        for (const row of args.change.selected) catalog.channels.push({ ...row, id: row.name, bound: 0, needsKey: true });
+      }
       if (args.change.action === 'threads') return [
         { id: 'sample-thread', title: '更新界面', project: '工作台', active: true },
         { id: 'archived-thread', title: '旧聊天', project: '工作台', archived: true },
@@ -115,6 +123,36 @@ try {
   assert.equal(await forwarding.isChecked(), false);
   assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(x => x.command === 'channels').map(x => x.args.change.action)), ['list']);
   assert.equal(await page.locator('#default-channel').count(), 0);
+  const openImport = page.getByRole('button', { name: '从 CC Switch 导入' });
+  await openImport.click();
+  await page.getByText('已有同名渠道').waitFor();
+  assert.equal(await page.getByRole('checkbox', { name: /开发/ }).isDisabled(), true);
+  const selectAll = page.getByRole('checkbox', { name: '全选可导入渠道' });
+  await selectAll.check();
+  await page.getByRole('button', { name: '导入所选（2）' }).waitFor();
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.activeElement?.textContent.includes('从 CC Switch 导入'));
+  await openImport.click();
+  await page.getByRole('checkbox', { name: /合成备用/ }).check();
+  await page.evaluate(() => { window.dispatchEvent(new Event('focus')); window.updateFixture.failure = 'channels'; });
+  const commit = page.getByRole('button', { name: '导入所选（1）' });
+  await commit.click();
+  await page.locator('#settings-channels [role=alert]').filter({ hasText: '合成保存失败' }).waitFor();
+  await commit.click();
+  await page.getByRole('button', { name: '填写 API Key' }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.at(-1).args.change),
+    { action: 'ccSwitch', selected: [{ name: '合成备用', base: 'https://backup.example/v1' }] });
+  assert.equal(await forwarding.isChecked(), false);
+  await page.getByRole('button', { name: '合成备用的更多操作' }).click();
+  await page.getByRole('menuitem', { name: '编辑', exact: true }).waitFor();
+  assert.equal(await page.getByRole('menuitem', { name: '设为默认' }).count(), 0);
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '填写 API Key' }).click();
+  assert.equal(await page.locator('#channel-base').inputValue(), 'https://backup.example/v1');
+  assert.equal(await page.locator('#channel-key').inputValue(), '');
+  assert.equal(await page.getByRole('button', { name: '保存', exact: true }).isDisabled(), true);
+  await page.keyboard.press('Escape');
+  results.push({ id: 'CONTROL-032', scenario: 'local-channel-import-selection-retry-and-key-required', status: 'passed' });
   await page.getByRole('button', { name: '2 个对话', exact: true }).click();
   await page.getByText('已归档', { exact: true }).waitFor();
   await page.getByText('更新界面', { exact: true }).waitFor();

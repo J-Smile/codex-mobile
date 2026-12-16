@@ -1,16 +1,22 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
-import { ArrowLeft, Ellipsis, Monitor, Plus, RefreshCw } from '@lucide/vue';
+import { ArrowLeft, Download, Ellipsis, Monitor, Plus, RefreshCw } from '@lucide/vue';
 import { DropdownMenuContent, DropdownMenuItem, DropdownMenuRoot, DropdownMenuTrigger, SwitchRoot, SwitchThumb } from 'reka-ui';
 import { request } from './api';
 
-type Channel = { id: string; name: string; base: string; bound: number };
+type Channel = { id: string; name: string; base: string; bound: number; needsKey?: boolean };
+type Candidate = { name: string; base: string; reason: string | null };
 type Catalog = { enabled: boolean; channels: Channel[]; defaultId: string; received: boolean; conflict: boolean; restart: boolean; provider?: string };
 type Linked = { id: string; title: string; project: string; archived: boolean; active: boolean };
 const props = defineProps<{ computer?: string; returnTo?: string }>();
 const emit = defineEmits<{ openThread: [thread: string, channel: string]; back: [] }>();
 const catalog = ref<Catalog>();
 const editing = ref<Channel>();
+const candidates = ref<Candidate[]>();
+const checked = ref<Candidate[]>([]);
+const available = computed(() => candidates.value?.filter(row => !row.reason) ?? []);
+const importButton = ref<HTMLButtonElement>();
+const selectAll = ref<HTMLInputElement>();
 const key = ref('');
 const typedName = ref(false);
 const busy = ref(false);
@@ -25,7 +31,8 @@ const count = computed(() => catalog.value?.channels.reduce((n, item) => n + ite
 const stage = computed(() => catalog.value?.conflict ? '配置已变更' : catalog.value?.restart ? '待重启'
   : !catalog.value?.enabled ? '' : catalog.value.received ? '已接入' : '待接入');
 const original = computed(() => catalog.value?.channels.find(item => item.id === editing.value?.id));
-const keyRequired = computed(() => !original.value || original.value.base !== editing.value?.base.replace(/\/+$/, ''));
+const keyRequired = computed(() => !original.value || original.value.needsKey || original.value.base !== editing.value?.base.replace(/\/+$/, ''));
+const otherDefault = computed(() => catalog.value?.channels.some(item => !item.needsKey && item.id !== catalog.value?.defaultId));
 const duplicate = computed(() => catalog.value?.channels.some(item => item.id !== editing.value?.id && item.name === editing.value?.name.trim()));
 const baseError = computed(() => {
   const base = editing.value?.base;
@@ -44,8 +51,14 @@ function suggestName() {
   if (!item || item.id || typedName.value) return;
   item.name = !item.base || baseError.value ? '' : new URL(item.base).hostname.slice(0, 64);
 }
+function closeImport() {
+  candidates.value = undefined;
+  checked.value = [];
+  void nextTick(() => importButton.value?.focus());
+}
 function cancel() {
   if (busy.value) return;
+  if (candidates.value) closeImport();
   key.value = '';
   editing.value = undefined;
   confirmAction.value = '';
@@ -80,10 +93,18 @@ async function change(action: string, id?: string) {
   busy.value = true;
   error.value = '';
   try {
+    if (action === 'preview') {
+      candidates.value = await request<Candidate[]>('channels', { change: { action: 'ccSwitch' } });
+      checked.value = [];
+      void nextTick(() => (available.value.length ? selectAll : actionButton).value?.focus());
+      return;
+    }
     const change = action === 'save' && editing.value
       ? { action, id: editing.value.id, name: editing.value.name, base: editing.value.base, key: key.value }
+      : action === 'import' ? { action: 'ccSwitch', selected: checked.value.map(({ name, base }) => ({ name, base })) }
       : { action, id };
     catalog.value = await request<Catalog>('channels', { change });
+    if (action === 'import') closeImport();
     confirmAction.value = '';
     editing.value = undefined;
     key.value = '';
@@ -92,11 +113,11 @@ async function change(action: string, id?: string) {
   } finally { busy.value = false; }
 }
 function refresh() {
-  if (!editing.value && !confirmAction.value && !linked.value) void change('list');
+  if (!editing.value && !confirmAction.value && !linked.value && !candidates.value) void change('list');
 }
 function escape(event: KeyboardEvent) {
   if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-  if (editing.value || confirmAction.value || linked.value) {
+  if (editing.value || confirmAction.value || linked.value || candidates.value) {
     event.preventDefault();
     cancel();
   }
@@ -118,14 +139,45 @@ onBeforeUnmount(() => {
 <template>
   <header class="settings-heading channel-heading">
     <div>
-      <h2 id="channels-title">{{ editing ? editing.id ? '编辑渠道' : '添加渠道' : linked ? '关联对话' : '渠道' }}</h2>
+      <h2 id="channels-title">{{ candidates ? '从 CC Switch 导入' : editing ? editing.id ? '编辑渠道' : '添加渠道' : linked ? '关联对话' : '渠道' }}</h2>
       <p><Monitor aria-hidden="true" />本机<span v-if="computer"> · {{ computer }}</span></p>
     </div>
-    <button v-if="catalog && !editing && !linked" class="primary-button add-channel" :disabled="busy || !!confirmAction" @click="edit()"><Plus />添加渠道</button>
+    <div v-if="catalog && !editing && !linked && !candidates" class="channel-actions">
+      <button ref="importButton" class="secondary-button add-channel" :disabled="busy || !!confirmAction" @click="change('preview')"><Download />从 CC Switch 导入</button>
+      <button class="primary-button add-channel" :disabled="busy || !!confirmAction" @click="edit()"><Plus />添加渠道</button>
+    </div>
   </header>
   <p v-if="!catalog && busy" role="status">正在读取渠道…</p>
   <fieldset v-if="catalog" class="channel-list" :disabled="busy">
-    <template v-if="linked">
+    <template v-if="candidates">
+      <div class="import-toolbar">
+        <label class="import-choice">
+          <input ref="selectAll" type="checkbox" :disabled="!available.length"
+            :checked="!!available.length && checked.length === available.length"
+            :indeterminate="checked.length > 0 && checked.length < available.length"
+            @change="checked = checked.length === available.length ? [] : [...available]" />
+          全选可导入渠道
+        </label>
+        <button type="button" class="quiet-button" title="刷新渠道" aria-label="刷新渠道" @click="change('preview')"><RefreshCw /></button>
+      </div>
+      <p v-if="!candidates.length" class="hint" role="status">CC Switch 中没有 Codex 渠道</p>
+      <div v-else class="channel-group import-list">
+        <label v-for="(row, index) in candidates" :key="index" class="import-choice">
+          <input v-model="checked" type="checkbox" :value="row" :disabled="!!row.reason" />
+          <span class="channel-label">
+            <strong>{{ row.name || '未命名渠道' }}</strong>
+            <span v-if="row.base" class="hint" :title="row.base">{{ row.base }}</span>
+            <span v-if="row.reason" class="hint">{{ row.reason }}</span>
+          </span>
+        </label>
+      </div>
+      <p v-if="available.length" class="hint import-hint">仅导入名称和接口地址，API Key 需单独填写。</p>
+      <div class="form-actions">
+        <button ref="actionButton" type="button" class="secondary-button" @click="cancel">取消</button>
+        <button type="button" class="primary-button" :disabled="!checked.length" @click="change('import')">导入所选（{{ checked.length }}）</button>
+      </div>
+    </template>
+    <template v-else-if="linked">
       <button type="button" class="quiet-button channel-back" @click="cancel"><ArrowLeft />{{ linked.name }} · {{ linked.bound }} 个对话</button>
       <button v-for="thread in threads" :key="thread.id" class="channel-row linked-thread" type="button"
         @click="emit('openThread', thread.id, linked.id)">
@@ -160,7 +212,7 @@ onBeforeUnmount(() => {
         <span v-if="stage" class="channel-status" role="status" :class="{ 'error-text': catalog.conflict }">{{ stage }}</span>
         <button v-if="catalog.conflict" class="inline-link" @click="refresh">重新检查</button>
         <button v-else-if="catalog.restart || (catalog.enabled && !catalog.received)" class="quiet-button" aria-label="刷新接入状态" @click="refresh"><RefreshCw /></button>
-        <SwitchRoot id="channel-switch" class="channel-switch" :model-value="catalog.enabled" :disabled="busy || !catalog.channels.length || !!confirmAction || catalog.conflict"
+        <SwitchRoot id="channel-switch" class="channel-switch" :model-value="catalog.enabled" :disabled="busy || !catalog.defaultId || !!confirmAction || catalog.conflict"
           @update:model-value="confirm($event ? 'enable' : 'disable')"><SwitchThumb class="channel-thumb" /></SwitchRoot>
       </div>
       <div v-if="confirmAction === 'enable' || confirmAction === 'disable'" class="channel-confirm">
@@ -181,24 +233,25 @@ onBeforeUnmount(() => {
             <strong>{{ item.name }}</strong><span v-if="item.id === catalog.defaultId" class="default-mark">默认</span>
             <span class="hint" :title="item.base">{{ item.base }}</span>
           </button>
-          <button v-if="item.bound" class="channel-status inline-link" :disabled="!!confirmAction" @click="showThreads(item)">{{ item.bound }} 个对话</button>
+          <button v-if="item.needsKey" class="channel-status inline-link" :disabled="!!confirmAction" @click="edit(item)">填写 API Key</button>
+          <button v-else-if="item.bound" class="channel-status inline-link" :disabled="!!confirmAction" @click="showThreads(item)">{{ item.bound }} 个对话</button>
           <span v-else class="channel-status">0 个对话</span>
           <DropdownMenuRoot>
             <DropdownMenuTrigger class="quiet-button" :aria-label="item.name + '的更多操作'" :disabled="busy || !!confirmAction"><Ellipsis /></DropdownMenuTrigger>
             <DropdownMenuContent class="channel-menu" align="end" :side-offset="4" :collision-padding="10">
-              <DropdownMenuItem v-if="item.id !== catalog.defaultId" @select="change('default', item.id)">设为默认</DropdownMenuItem>
+              <DropdownMenuItem v-if="!item.needsKey && item.id !== catalog.defaultId" @select="change('default', item.id)">设为默认</DropdownMenuItem>
               <DropdownMenuItem @select="edit(item)">编辑</DropdownMenuItem>
               <DropdownMenuItem class="error-text" @select="confirm(item.id)">删除</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenuRoot>
           <div v-if="confirmAction === item.id" class="channel-confirm">
             <p v-if="item.bound">{{ item.bound }} 个对话仍在使用「{{ item.name }}」</p>
-            <p v-else-if="catalog.defaultId === item.id && catalog.channels.length > 1">请先设置其他默认渠道</p>
+            <p v-else-if="catalog.defaultId === item.id && otherDefault">请先设置其他默认渠道</p>
             <p v-else-if="catalog.defaultId === item.id && (catalog.enabled || catalog.restart)">请先关闭转发并重启 Codex</p>
             <p v-else>删除「{{ item.name }}」和已保存的密钥？</p>
             <button class="secondary-button" @click="cancel">取消</button>
             <button v-if="item.bound" class="primary-button" @click="showThreads(item)">查看关联对话</button>
-            <button v-else-if="catalog.defaultId !== item.id || (catalog.channels.length === 1 && !catalog.enabled && !catalog.restart)" class="primary-button" @click="change('delete', item.id)">确认删除</button>
+            <button v-else-if="catalog.defaultId !== item.id || (!otherDefault && !catalog.enabled && !catalog.restart)" class="primary-button" @click="change('delete', item.id)">确认删除</button>
           </div>
         </div>
       </div>
@@ -208,7 +261,21 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.channel-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.channel-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.channel-actions, .import-toolbar, .import-choice { display: flex; align-items: center; gap: 10px; }
+.channel-actions { flex-wrap: wrap; }
+.channel-actions .primary-button { margin-left: 0; }
+.import-toolbar { justify-content: space-between; padding: 8px 0; }
+.import-toolbar button { display: grid; place-items: center; width: 36px; height: 36px; }
+.import-choice { min-height: 40px; font-size: 14px; cursor: pointer; }
+.import-choice:has(:disabled) { color: var(--muted); cursor: default; }
+.channel-list .import-choice input { flex: none; width: 16px; height: 16px; padding: 0; margin: 0; accent-color: var(--sd-link, var(--indigo-9)); }
+.import-list { max-height: 44vh; overflow-y: auto; }
+.import-list .import-choice { margin-inline: 16px; padding-block: 12px; }
+.import-list .import-choice + .import-choice { border-top: 1px solid var(--border); }
+.import-choice .channel-label { overflow-wrap: anywhere; }
+.import-choice .hint { display: block; margin-top: 3px; }
+.import-hint { margin: 12px 0 0; }
 .channel-heading div { min-width: 0; }
 .channel-heading p { display: flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
 .channel-heading svg { flex: none; width: 15px; height: 15px; }

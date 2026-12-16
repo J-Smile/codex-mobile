@@ -1,3 +1,5 @@
+mod cc_switch;
+
 use crate::{
     paths::{read_json_optional, write_private, Paths},
     BridgeError, Result,
@@ -161,8 +163,19 @@ impl Channels {
     }
 
     pub(crate) fn manage_local(&self, change: Value, instance: Option<String>) -> Result<Value> {
+        // 读取外部数据库时不持有转发锁，避免影响正在运行的聊天。
+        let source = if change["action"] == "ccSwitch" {
+            let home =
+                dirs::home_dir().ok_or_else(|| BridgeError::unavailable("无法找到用户目录。"))?;
+            self.cc_switch_rows(&home.join(".cc-switch/cc-switch.db"))?
+        } else {
+            Vec::new()
+        };
         let mut routes = self.routes.lock().unwrap();
         let mut catalog = self.read()?;
+        if change["action"] == "ccSwitch" && change.get("selected").is_none() {
+            return Ok(catalog.preview_channels(source));
+        }
         let db = Self::bindings(&self.paths.runtime_home)?;
         let mut counts = db.prepare("SELECT channel,count(*) FROM bindings GROUP BY channel")?;
         let counts = counts
@@ -174,37 +187,14 @@ impl Channels {
         let id = field("id");
         match field("action") {
             "list" => {}
+            "ccSwitch" => {
+                catalog.import_channels(&source, &change["selected"])?;
+                self.save(&catalog)?;
+            }
             "save" => {
                 let name = field("name");
                 let base = field("base").trim_end_matches('/');
-                let url = url::Url::parse(base)
-                    .map_err(|_| BridgeError::invalid("请输入有效的渠道地址。"))?;
-                let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-                if url
-                    .path()
-                    .trim_end_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|v| v.eq_ignore_ascii_case("responses"))
-                {
-                    return Err(BridgeError::invalid("请填写基础地址。"));
-                }
-                if name.is_empty()
-                    || name.chars().count() > 64
-                    || !url.has_host()
-                    || base.chars().any(char::is_whitespace)
-                    || !base.contains("://")
-                    || !(url.scheme() == "https" || local && url.scheme() == "http")
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                    || local && url.port_or_known_default() == Some(self.port)
-                {
-                    return Err(BridgeError::invalid(
-                        "请检查名称和地址。仅接受 HTTPS 或本机 HTTP，不含凭据、参数或本服务地址。",
-                    ));
-                }
+                self.validate_channel(name, base)?;
                 if catalog
                     .channels
                     .iter()
@@ -215,7 +205,7 @@ impl Channels {
                 let id = if id.is_empty() {
                     Uuid::new_v4().to_string()
                 } else {
-                    catalog.require(id)?;
+                    catalog.entry(id)?;
                     id.to_owned()
                 };
                 let mut key = field("key").to_owned();
@@ -223,7 +213,7 @@ impl Channels {
                     key = catalog
                         .channels
                         .get(&id)
-                        .filter(|entry| entry.base == base)
+                        .filter(|entry| entry.base == base && !entry.key.is_empty())
                         .ok_or_else(|| BridgeError::invalid("新渠道或修改地址时请填写 API Key。"))?
                         .key
                         .clone();
@@ -270,14 +260,17 @@ impl Channels {
                 self.save(&catalog)?;
             }
             "delete" => {
-                catalog.require(id)?;
+                catalog.entry(id)?;
                 if counts.contains_key(id) {
                     return Err(BridgeError::invalid(
                         "还有聊天绑定此渠道，请先为这些聊天改选渠道。",
                     ));
                 }
                 if catalog.default == id {
-                    if catalog.channels.len() > 1
+                    if catalog
+                        .channels
+                        .iter()
+                        .any(|(other, c)| other != id && !c.key.is_empty())
                         || !catalog.token.is_empty()
                         || catalog.awaiting_restart(instance.as_deref())
                     {
@@ -302,14 +295,53 @@ impl Channels {
             .and_then(|text| text.parse::<DocumentMut>().ok())
             .and_then(|doc| doc.get("model_provider")?.as_str().map(str::to_owned));
         let pending = catalog.awaiting_restart(instance.as_deref()) && routes.is_empty();
-        let rows: Vec<_> = catalog.channels.iter().map(|(id, c)| json!({
-            "id":id,"name":c.name,"base":c.base,"bound":counts.get(id).copied().unwrap_or_default()
-        })).collect();
+        let rows: Vec<_> = catalog
+            .channels
+            .iter()
+            .map(|(id, c)| {
+                json!({
+                    "id":id,"name":c.name,"base":c.base,"needsKey":c.key.is_empty(),
+                    "bound":counts.get(id).copied().unwrap_or_default()
+                })
+            })
+            .collect();
         Ok(
             json!({"enabled":!catalog.token.is_empty(), "channels":rows, "defaultId":catalog.default,
                 "received":!routes.is_empty(), "restart":pending, "provider":provider,
                 "conflict":!catalog.token.is_empty() && self.check_config(&catalog).is_err()}),
         )
+    }
+
+    fn validate_channel(&self, name: &str, base: &str) -> Result<()> {
+        let url =
+            url::Url::parse(base).map_err(|_| BridgeError::invalid("请输入有效的渠道地址。"))?;
+        let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        if url
+            .path()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_some_and(|v| v.eq_ignore_ascii_case("responses"))
+        {
+            return Err(BridgeError::invalid("请填写基础地址。"));
+        }
+        if name.is_empty()
+            || name.chars().count() > 64
+            || !url.has_host()
+            || base.chars().any(char::is_whitespace)
+            || !base.contains("://")
+            || !(url.scheme() == "https" || local && url.scheme() == "http")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || local && url.port_or_known_default() == Some(self.port)
+        {
+            return Err(BridgeError::invalid(
+                "请检查名称和地址。仅接受 HTTPS 或本机 HTTP，不含凭据、参数或本服务地址。",
+            ));
+        }
+        Ok(())
     }
 
     fn check_config(&self, catalog: &Catalog) -> Result<()> {
@@ -532,6 +564,7 @@ impl Channels {
         let rows: Vec<_> = catalog
             .channels
             .iter()
+            .filter(|(_, c)| !c.key.is_empty())
             .map(|(id, c)| json!({"id":id,"name":c.name}))
             .collect();
         Ok(
@@ -630,10 +663,18 @@ impl Catalog {
             && (instance.is_none() || self.restart_from.as_deref() == instance)
     }
 
-    fn require(&self, id: &str) -> Result<&Channel> {
+    fn entry(&self, id: &str) -> Result<&Channel> {
         self.channels
             .get(id)
             .ok_or_else(|| BridgeError::invalid("渠道已不可用，请重新选择。"))
+    }
+
+    fn require(&self, id: &str) -> Result<&Channel> {
+        let channel = self.entry(id)?;
+        if channel.key.is_empty() {
+            return Err(BridgeError::invalid("请先填写此渠道的 API Key。"));
+        }
+        Ok(channel)
     }
 }
 
@@ -709,6 +750,130 @@ mod tests {
             .as_str()
             .unwrap()
             .into()
+    }
+
+    #[test]
+    fn cc_switch_only_previews_compatible_codex_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let channels = local(dir.path());
+        let path = dir.path().join("test.db");
+        assert!(channels.cc_switch_rows(&path).is_err());
+        assert!(!path.exists());
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE providers(id INTEGER PRIMARY KEY, name TEXT, app_type TEXT, sort_index INTEGER, settings_config TEXT, meta TEXT);
+             INSERT INTO providers VALUES(1, '其他', 'claude', 0, '{}', '{}');
+             INSERT INTO providers VALUES(2, '异常', 'codex', 5, '{', '{}');",
+        )
+        .unwrap();
+        let config = r#"model_provider = "chosen"
+[model_providers.unused]
+base_url = "https://unused.example/v1"
+[model_providers.chosen]
+base_url = "https://chosen.example/v1/"
+wire_api = "responses"
+"#;
+        for (index, name, text, meta) in [
+            (1, "工作", config, "{}"),
+            (2, "备用", "base_url='https://other.example/v1'", "{}"),
+            (3, "其他协议", config, r#"{"apiFormat":"openai_chat"}"#),
+            (
+                4,
+                "带参数",
+                "base_url='https://one.example/v1?private=omit'",
+                "{}",
+            ),
+            (6, "工作", config, "{}"),
+            (7, "本服务", "base_url='http://127.0.0.1:4319/v1'", "{}"),
+        ] {
+            let settings = json!({"config":text,"auth":{"example":"fixture-private"}});
+            db.execute(
+                "INSERT INTO providers(name,app_type,sort_index,settings_config,meta) VALUES(?,'codex',?,?,?)",
+                rusqlite::params![name,index,settings.to_string(),meta],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let before = fs::read(&path).unwrap();
+        let rows = channels.cc_switch_rows(&path).unwrap();
+        let preview = Catalog::default().preview_channels(rows);
+        assert_eq!(preview.as_array().unwrap().len(), 7);
+        assert_eq!(preview[0]["base"], "https://chosen.example/v1");
+        assert_eq!(preview[1]["base"], "https://other.example/v1");
+        assert!(preview[0]["reason"].is_null());
+        assert!(preview.as_array().unwrap()[2..]
+            .iter()
+            .all(|row| row["reason"].is_string()));
+        for excluded in [
+            "unused.example",
+            "fixture-private",
+            "private=omit",
+            "127.0.0.1",
+        ] {
+            assert!(!preview.to_string().contains(excluded));
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!channels.paths.data_home.join("channels.json").exists());
+    }
+
+    #[test]
+    fn cc_switch_import_needs_a_key_before_routing_and_keeps_existing_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let channels = local(dir.path());
+        let source = || {
+            ["one", "two", "three"].map(|name| {
+                channels.cc_switch_candidate(
+                    name,
+                    &format!("base_url='https://{name}.example/v1'"),
+                    None,
+                )
+            })
+        };
+        let rows = source();
+        let selected = json!([rows[0], rows[1]]);
+        let mut catalog = Catalog::default();
+        let mut stale = selected.clone();
+        stale[1]["base"] = json!("https://stale.example");
+        assert!(catalog.import_channels(&rows, &stale).is_err());
+        assert!(channels.read().unwrap().channels.is_empty());
+        let mut catalog = channels.read().unwrap();
+        catalog.import_channels(&rows, &selected).unwrap();
+        channels.save(&catalog).unwrap();
+        let list = channels.manage(json!({"action":"list"})).unwrap();
+        assert_eq!(list["enabled"], false);
+        assert_eq!(list["defaultId"], "");
+        assert_eq!(list["channels"].as_array().unwrap().len(), 2);
+        assert_eq!(list["channels"][0]["needsKey"], true);
+        assert!(channels.manage(json!({"action":"enable"})).is_err());
+        let pending = &list["channels"][0]["id"];
+        let ready = &list["channels"][1]["id"];
+        assert!(channels
+            .manage(json!({"action":"default","id":pending}))
+            .is_err());
+        let mut save =
+            json!({"action":"save","id":ready,"name":"two","base":"https://two.example/v1"});
+        assert!(channels.manage(save.clone()).is_err());
+        save["key"] = json!("synthetic-only");
+        assert_eq!(channels.manage(save).unwrap()["defaultId"], *ready);
+        channels.manage(json!({"action":"enable"})).unwrap();
+        let choices = channels.choices(None, None).unwrap();
+        assert_eq!(choices["channels"].as_array().unwrap().len(), 1);
+        assert_eq!(choices["channels"][0]["id"], *ready);
+        let first = ready.as_str().unwrap();
+        channels.check_destination(Some("chat"), first).unwrap();
+        assert!(channels
+            .bind("chat", pending.as_str().unwrap(), first)
+            .is_err());
+        let mut catalog = channels.read().unwrap();
+        assert!(catalog.preview_channels(source().into())[0]["reason"].is_string());
+        assert!(catalog.import_channels(&rows, &selected).is_err());
+        catalog.import_channels(&rows, &json!([rows[2]])).unwrap();
+        channels.save(&catalog).unwrap();
+        assert_eq!(channels.read().unwrap().default, first);
+        assert_eq!(channels.associated(first).unwrap(), vec!["chat"]);
+        channels
+            .manage(json!({"action":"delete","id":pending}))
+            .unwrap();
     }
 
     #[test]
