@@ -403,6 +403,7 @@ async function verifyChannelKeys(page) {
   await settings.click();
   const keys = page.getByLabel('API Key', { exact: true });
   assert.equal(await keys.locator('option:checked').textContent(), '自动 · 已分配 主用');
+  await page.locator('dialog[open].sheet-ready').screenshot({ path: path.join(output, 'channel-keys-open-' + scenario.width + '.png') });
   await keys.selectOption('two');
   const [response] = await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/channel')),

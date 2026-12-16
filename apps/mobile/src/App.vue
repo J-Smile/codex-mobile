@@ -662,13 +662,13 @@ const shouldQueue = computed(() => !newChat.value && (active.value
   || !!selectedThread.value && threadActive(selectedThread.value) || !!queueState.value?.messages.length));
 const channelLock = computed(() => {
   if (currentOperation.value || !operationsReady.value || sending.value) return '正在核对投递结果';
-  if (newChat.value) return '';
+  if (newChat.value) return false;
   if (interactions.value.length) return '等待审批或回答';
   const count = queueState.value?.messages.length;
   if (count) return '还有 ' + count + ' 条排队消息';
   if (queueLoading.value || queueBusy.value || queueError.value) return '正在核对队列';
   if (shouldQueue.value || firstTurnPending.value || visiblePending.value.length) return '任务进行中';
-  return '';
+  return false;
 });
 const resumableTurn = computed(() => {
   if (!capabilities.value.resume || newChat.value || !selectedId.value || shouldQueue.value) return;

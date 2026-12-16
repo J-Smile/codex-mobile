@@ -195,6 +195,7 @@ try {
   await page.getByRole('radio', { name: '按顺序轮换' }).check();
   await page.getByRole('button', { name: '设为默认 Key 2', exact: true }).click();
   assert.equal(await page.getByRole('button', { name: '移除 Key 1' }).count(), 0);
+  await page.locator('#settings-channels').screenshot({ path: path.join(output, 'channel-keys-desktop.png') });
   await saveKeys.click();
   await page.getByText('3 把 Key · 轮换').waitFor();
   const changed = await page.evaluate(() => window.updateFixture.requests.findLast(row => row.args?.change?.action === 'save').args.change);
