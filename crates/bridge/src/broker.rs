@@ -1,5 +1,5 @@
 //! 保留官方 stdio 的单实例代理；手机只接入代理，不再初始化或启动官方后端。
-use crate::{runtime::RuntimeInfo, transport::Pipe, Result};
+use crate::{channels::Destination, runtime::RuntimeInfo, transport::Pipe, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
@@ -64,7 +64,7 @@ struct ServerRequest {
     recipients: HashSet<Option<String>>,
 }
 struct ImageCreation {
-    channel: Option<String>,
+    channel: Option<Destination>,
     client: String,
     output: String,
     input: Value,
@@ -140,6 +140,7 @@ impl Router {
                             .map(|mut value| {
                                 value["codexMobileNativeImages"] = json!(true);
                                 value["codexMobileChannelBinding"] = json!(true);
+                                value["codexMobileChannelKeys"] = json!(true);
                                 value["codexMobileChannelActivity"] = json!(true);
                                 value["codexMobileCatalogEvents"] = json!(true);
                                 Ok(value)
@@ -329,9 +330,7 @@ impl Router {
         let key = params["parentTurnId"].as_str().unwrap_or_default();
         let message_id = params["messageId"].as_str().unwrap_or_default();
         let prompt = params["prompt"].as_str().unwrap_or_default();
-        let channel = params["channelId"]
-            .as_str()
-            .filter(|id| uuid::Uuid::parse_str(id).is_ok());
+        let channel = Destination::selected(params).map_err(|_| "首轮渠道或 Key 编号无效。")?;
         if source.is_empty()
             || message_id.len() < 16
             || key != format!("mobile-operation-{message_id}")
@@ -348,7 +347,7 @@ impl Router {
             .replace('<', "&lt;")
             .replace('>', "&gt;");
         self.image_creations.insert(key.into(), ImageCreation {
-            channel: channel.map(str::to_owned),
+            channel,
             client:client.into(), output:format!("<codex_delegation>\n  <source_thread_id>{source}</source_thread_id>\n  <input>{escaped}</input>\n</codex_delegation>"),
             input:params["input"].clone(), message_id:message_id.into(), thread:None,
         });
@@ -725,12 +724,13 @@ mod tests {
         let id = "created";
         let key = "mobile-operation-channel-create-12345";
         let provider = uuid::Uuid::new_v4().to_string();
+        let selected_key = uuid::Uuid::new_v4().to_string();
         router
             .prepare_image_creation(
                 "phone",
                 &json!({
                     "sourceThreadId":"source","parentTurnId":key,"messageId":"channel-create-12345",
-                    "channelId":provider,"prompt":"原始请求","input":null
+                    "channelId":provider,"channelKeyId":selected_key,"prompt":"原始请求","input":null
                 }),
             )
             .unwrap();
@@ -754,8 +754,21 @@ mod tests {
         }}));
         let forwarded = router.outgoing(None, start.clone(), None).unwrap();
         assert_eq!(forwarded["params"], start["params"]);
+        let db =
+            rusqlite::Connection::open(directory.path().join("channel-bindings.sqlite")).unwrap();
+        let bound: String = db
+            .query_row("SELECT key_id FROM bindings WHERE thread=?", [id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(bound, selected_key);
         assert_eq!(router.image_creations[key].thread.as_deref(), Some(id));
-        assert!(crate::channels::Channels::bind_first(directory.path(), id, "another").is_err());
+        assert!(crate::channels::Channels::bind_first(
+            directory.path(),
+            id,
+            &Destination::automatic("another")
+        )
+        .is_err());
         assert!(router.outgoing(None, start, None).unwrap()["error"].is_object());
     }
     #[test]
@@ -1054,7 +1067,7 @@ mod tests {
         );
         assert_eq!(
             replies.try_recv().unwrap()["result"],
-            json!({"codexMobileNativeImages":true,"codexMobileChannelBinding":true,
+            json!({"codexMobileNativeImages":true,"codexMobileChannelBinding":true,"codexMobileChannelKeys":true,
                 "codexMobileChannelActivity":true,"codexMobileCatalogEvents":true})
         );
         // 完成 attach 不授予此前没有收到的服务请求回复权。
@@ -1232,6 +1245,7 @@ mod tests {
         let mut expected = initialized["result"].clone();
         expected["codexMobileNativeImages"] = json!(true);
         expected["codexMobileChannelBinding"] = json!(true);
+        expected["codexMobileChannelKeys"] = json!(true);
         expected["codexMobileChannelActivity"] = json!(true);
         expected["codexMobileCatalogEvents"] = json!(true);
         assert_eq!(phone.initialized, expected);
@@ -1413,6 +1427,7 @@ mod tests {
         let mut expected = initialized["result"].clone();
         expected["codexMobileNativeImages"] = json!(true);
         expected["codexMobileChannelBinding"] = json!(true);
+        expected["codexMobileChannelKeys"] = json!(true);
         expected["codexMobileChannelActivity"] = json!(true);
         expected["codexMobileCatalogEvents"] = json!(true);
         assert_eq!(phone.initialized, expected);

@@ -1,5 +1,6 @@
 use crate::{
     app_server::{AppServerConnection, AppServerEvent},
+    channels::Destination,
     config::MessageModel,
     history::History,
     live::LiveState,
@@ -411,7 +412,7 @@ impl Desktop {
         project: &str,
         content: (&str, &[Value]),
         request_id: &str,
-        creation: (Option<&str>, Option<&str>),
+        creation: (Option<&str>, Option<&Destination>),
         selection: &MessageModel,
     ) -> Result<Value> {
         let (title, channel) = creation;
@@ -430,15 +431,29 @@ impl Desktop {
                 BridgeError::unavailable("请先连接支持首轮渠道选择的官方桌面。").before_send(),
             );
         }
+        if channel.is_some_and(|c| c.channel_key_id.is_some())
+            && control.initialized["codexMobileChannelKeys"] != true
+        {
+            return Err(
+                BridgeError::unavailable("请重启 Codex 后再为新聊天指定 Key。").before_send(),
+            );
+        }
         if !images.is_empty() || channel.is_some() {
             if !images.is_empty() {
                 self.session.require("images")?;
             }
-            control.rpc("codexMobile/createImage/prepare", json!({
+            let mut prepare = json!({
                 "parentTurnId":format!("mobile-operation-{request_id}"),
                 "sourceThreadId":source,"prompt":if prompt.is_empty() {"请查看这些图片。"} else {prompt},
-                "channelId":channel, "input":(!images.is_empty()).then(|| Self::input(prompt, images)),"messageId":request_id,
-            })).await.map_err(BridgeError::before_send)?;
+                "channelId":channel.map(|c| &c.channel_id), "input":(!images.is_empty()).then(|| Self::input(prompt, images)),"messageId":request_id,
+            });
+            if let Some(key) = channel.and_then(|c| c.channel_key_id.as_ref()) {
+                prepare["channelKeyId"] = json!(key);
+            }
+            control
+                .rpc("codexMobile/createImage/prepare", prepare)
+                .await
+                .map_err(BridgeError::before_send)?;
         }
         let connection = control
             .native_tools()
@@ -1710,11 +1725,11 @@ impl Desktop {
     pub(crate) async fn change_channel(
         self: &Arc<Self>,
         id: &str,
-        channel: &str,
-        expected: &str,
+        channel: &Destination,
+        expected: &Destination,
         channels: &crate::channels::Channels,
         operations: &crate::operations::Operations,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let lock = self.queue_lock(id).await;
         let state = lock.lock().await;
         let current = self.snapshot(id).await?;

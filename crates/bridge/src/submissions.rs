@@ -1,4 +1,5 @@
 use crate::{
+    channels::Destination,
     config::MessageModel,
     delivery::{Delivery, OperationIdentity},
     desktop::Desktop,
@@ -89,16 +90,8 @@ impl Submissions {
                     .before_send(),
             );
         }
-        let channel = input
-            .get("channelId")
-            .map(|value| {
-                value
-                    .as_str()
-                    .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-                    .map(str::to_string)
-                    .ok_or_else(|| BridgeError::invalid("渠道编号无效。").before_send())
-            })
-            .transpose()?;
+        let channel = Destination::selected(&input).map_err(BridgeError::before_send)?;
+        let expected = Destination::expected(&input).map_err(BridgeError::before_send)?;
         let (images, prompt, request_id, selection, title, source, project) = async {
             let images = image_ids(input.get("images"))?;
             if !images.is_empty() {
@@ -110,6 +103,7 @@ impl Submissions {
                     "requestId",
                     "sourceThreadId",
                     "channelId",
+                    "channelKeyId",
                     "expectedChannelId",
                     "projectId",
                     "images",
@@ -161,10 +155,7 @@ impl Submissions {
         let target = format!("new:{project}");
         let mut identity = json!([source, project, prompt, title]);
         if let Some(id) = &channel {
-            identity
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"channelId": id}));
+            identity.as_array_mut().unwrap().push(json!(id));
         }
         if !images.is_empty() || !selection.is_empty() {
             identity
@@ -185,7 +176,7 @@ impl Submissions {
                     kind: CREATE,
                 },
                 async move {
-                    if let Some(id) = input["expectedChannelId"].as_str() {
+                    if let Some(id) = &expected {
                         this.channels
                             .check_destination(None, id)
                             .map_err(BridgeError::before_send)?;
@@ -205,7 +196,7 @@ impl Submissions {
                             &project,
                             (&prompt, &attachments),
                             &request_id,
-                            (title.as_deref(), channel.as_deref()),
+                            (title.as_deref(), channel.as_ref()),
                             &selection,
                         )
                         .await
@@ -301,12 +292,13 @@ impl Submissions {
         .await
         .map_err(|error: BridgeError| error.before_send())?;
         let mut identity = json!([id, prompt, mode, images]);
-        let expected = input["expectedChannelId"].as_str().map(str::to_owned);
+        let expected = Destination::expected(&input).map_err(BridgeError::before_send)?;
         if let Some(id) = &expected {
-            identity
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"expectedChannelId":id}));
+            let mut destination = json!({"expectedChannelId":id.channel_id});
+            if let Some(key) = &id.channel_key_id {
+                destination["expectedChannelKeyId"] = json!(key);
+            }
+            identity.as_array_mut().unwrap().push(destination);
         }
         if bridge_queue {
             let operation = OperationIdentity {
@@ -323,7 +315,7 @@ impl Submissions {
                     prompt,
                     self.delivery.clone(),
                     &self.channels,
-                    expected.as_deref(),
+                    expected.as_ref(),
                 )
                 .await?;
             return Ok(
@@ -415,7 +407,7 @@ impl Submissions {
         owner: String,
         id: &str,
         turn: &str,
-        expected: Option<String>,
+        expected: Option<Destination>,
     ) -> Result<Value> {
         let desktop = self.desktop.clone();
         let channels = self.channels.clone();

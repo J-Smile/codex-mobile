@@ -7,9 +7,10 @@ import { request, threadUrl } from '../../api';
 import NativeSheet from '../../components/NativeSheet.vue';
 
 const SettingsSelect = defineAsyncComponent(() => import('../../../../../shared/SettingsSelect.vue'));
+type Recipient = { id: string; name: string; keyId?: string };
 const props = defineProps<{ thread: DesktopThread | null; connected: boolean; newThread?: boolean; selection: MessageModel; channelLocked?: boolean | string; desktop?: boolean;
-  routingEnabled?: boolean; refresh?: number; hasDraft?: boolean; sending?: boolean; recipient?: { id: string; name: string } }>();
-const emit = defineEmits<{ 'update:selection': [value: MessageModel]; recipient: [value?: { id: string; name: string }]; routing: [value: boolean] }>();
+  routingEnabled?: boolean; refresh?: number; hasDraft?: boolean; sending?: boolean; recipient?: Recipient }>();
+const emit = defineEmits<{ 'update:selection': [value: MessageModel]; recipient: [value?: Recipient]; routing: [value: boolean] }>();
 const open = ref(false);
 const presented = ref(false);
 const loading = ref(false);
@@ -21,9 +22,11 @@ const recentModels = ref<string[]>([]);
 const efforts = ref<string[]>([]);
 const customModel = ref(false);
 type Routing = {
-  channels: { id: string; name: string }[];
+  channels: { id: string; name: string; keys?: { id: string; name: string }[]; defaultKeyId?: string; roundRobin?: boolean }[];
   defaultId: string;
   channelId: string | null;
+  channelKeyId?: string | null;
+  assignedKeyId?: string | null;
   canBindFirst: boolean;
   restart?: boolean;
   canBind?: boolean;
@@ -32,24 +35,47 @@ type Routing = {
 };
 const routing = ref<Routing>();
 const channel = ref('');
+const keyId = ref('');
 const saving = ref(false);
 const checked = ref(false);
 const checking = ref(false);
-const uncertain = ref('');
+const uncertain = ref<Recipient>();
 const fieldsDisabled = computed(() => !loaded.value || loading.value || !props.connected);
 const canChoose = computed(() => !!routing.value && !routing.value.restart && (props.newThread ? routing.value.canBindFirst : routing.value.canBind !== false));
 const channelDisabled = computed(() => fieldsDisabled.value || !!props.channelLocked || routing.value?.conflict || !canChoose.value);
 const currentId = computed(() => props.newThread ? props.selection.channelId || routing.value?.defaultId || ''
   : routing.value?.channelId || routing.value?.defaultId || '');
 const findChannel = (id: string) => routing.value?.channels.find(item => item.id === id);
-const current = computed(() => canChoose.value && !routing.value?.conflict ? findChannel(currentId.value) : undefined);
+const currentKey = computed(() => (props.newThread ? props.selection.channelKeyId : routing.value?.channelKeyId) || '');
+function recipient(id: string, key: string): Recipient | undefined {
+  const item = findChannel(id);
+  const chosen = item?.keys?.find(row => row.id === key);
+  if (!item || (key && !chosen)) return;
+  return chosen ? { id, name: item.name + ' · ' + chosen.name, keyId: key } : { id, name: item.name };
+}
+const current = computed(() => canChoose.value && !routing.value?.conflict ? recipient(currentId.value, currentKey.value) : undefined);
+const chosen = computed(() => recipient(channel.value, keyId.value));
+const selectedChannel = computed(() => findChannel(channel.value));
+const keyUnavailable = computed(() => !!keyId.value && !chosen.value);
+const keyOptions = computed(() => {
+  const item = selectedChannel.value;
+  const keys = item?.keys ?? [];
+  const assigned = !props.newThread && channel.value === currentId.value && !currentKey.value
+    ? keys.find(key => key.id === routing.value?.assignedKeyId) : undefined;
+  const defaultName = keys.find(key => key.id === item?.defaultKeyId)?.name;
+  const automatic = assigned ? '自动 · 已分配 ' + assigned.name
+    : item?.roundRobin ? '自动 · 按顺序轮换' : '自动 · 默认 ' + (defaultName || 'Key');
+  return [{ id: '', name: automatic }, ...keys];
+});
+watch(channel, id => { keyId.value = id === currentId.value ? currentKey.value : ''; }, { flush: 'sync' });
 const channelUnavailable = computed(() => !!channel.value && (!findChannel(channel.value) || (props.newThread && !canChoose.value)));
-const channelChanged = computed(() => !!props.thread && !!channel.value && channel.value !== currentId.value);
-const previous = computed(() => checked.value && props.recipient && props.hasDraft && props.recipient.id !== current.value?.id ? props.recipient : undefined);
+const channelChanged = computed(() => !!props.thread && !!channel.value && (channel.value !== currentId.value || keyId.value !== currentKey.value));
+const previous = computed(() => checked.value && props.recipient && props.hasDraft &&
+  (props.recipient.id !== current.value?.id || props.recipient.keyId !== current.value?.keyId) ? props.recipient : undefined);
 const label = computed(() => uncertain.value ? '正在核对' : routing.value?.conflict ? '配置已变更' : routing.value?.restart ? '待重启' : previous.value ? '渠道已变更'
   : current.value?.name || (props.selection.channelId && checked.value ? '原渠道不可用' : ''));
 const lockReason = computed(() => typeof props.channelLocked === 'string' ? props.channelLocked : '任务进行中');
-const chosenName = computed(() => findChannel(channel.value)?.name || '');
+const chosenName = computed(() => chosen.value?.name || '');
 const channelOptions = computed(() => (routing.value?.channels ?? []).map(item => ({
   ...item, name: item.name + (item.id === routing.value?.defaultId ? '（默认）' : ''),
 })));
@@ -70,8 +96,8 @@ function destination() {
     throw new Error('请确认当前渠道');
   }
   if (!current.value) return {};
-  if (!props.newThread) return { expectedChannelId: current.value.id };
-  if (props.selection.channelId) return { channelId: current.value.id };
+  if (!props.newThread) return { expectedChannelId: current.value.id, ...(currentKey.value ? { expectedChannelKeyId: currentKey.value } : {}) };
+  if (props.selection.channelId) return { channelId: current.value.id, ...(currentKey.value ? { channelKeyId: currentKey.value } : {}) };
   return { channelId: current.value.id, expectedChannelId: current.value.id };
 }
 defineExpose({ destination, review: () => { open.value = true; } });
@@ -109,9 +135,10 @@ async function readOptions(background = false) {
     routing.value = data.routing;
     if (props.routingEnabled !== undefined && !!data.routing !== props.routingEnabled) emit('routing', !!data.routing);
     checked.value = true;
-    if (uncertain.value && routing.value?.channelId === uncertain.value && props.hasDraft) emit('recipient', current.value);
-    uncertain.value = '';
+    if (uncertain.value && routing.value?.channelId === uncertain.value.id && currentKey.value === (uncertain.value.keyId || '') && props.hasDraft) emit('recipient', current.value);
+    uncertain.value = undefined;
     channel.value = !props.newThread && !canChoose.value ? '' : currentId.value;
+    keyId.value = channel.value ? currentKey.value : '';
     if (background) return;
     recentModels.value = [...new Set([currentModel.value, ...data.recentModels].filter((value): value is string => !!value))];
     efforts.value = data.efforts;
@@ -172,6 +199,10 @@ async function save() {
     error.value = '请选择当前桌面支持的思考强度。';
     return;
   }
+  if (keyUnavailable.value) {
+    error.value = '原 Key 不可用，请重新选择';
+    return;
+  }
   if (channelUnavailable.value || routing.value?.conflict || (channelChanged.value && !canChoose.value)) {
     error.value = '渠道不可用，请重新选择';
     return;
@@ -180,19 +211,22 @@ async function save() {
     if (props.channelLocked) { error.value = lockReason.value; return; }
     saving.value = true;
     try {
-      await request(threadUrl(props.thread.id, 'channel'), { method: 'POST',
-        body: JSON.stringify({ channelId: channel.value, expectedChannelId: currentId.value }) });
+      const result = await request<{ assignedKeyId?: string }>(threadUrl(props.thread.id, 'channel'), { method: 'POST',
+        body: JSON.stringify({ channelId: channel.value, expectedChannelId: currentId.value,
+          ...(keyId.value ? { channelKeyId: keyId.value } : {}), ...(currentKey.value ? { expectedChannelKeyId: currentKey.value } : {}) }) });
       if (disposed) return;
       routing.value.channelId = channel.value;
+      routing.value.channelKeyId = keyId.value;
+      routing.value.assignedKeyId = result.assignedKeyId;
     } catch (failure) {
       if (disposed) return;
       const { status, message } = failure as Error & { status?: number };
       if (status === 0 || status === 408 || (status && status >= 500)) {
-        const requested = channel.value;
+        const requested = chosen.value;
         uncertain.value = requested;
         await readOptions();
         if (uncertain.value || disposed) return;
-        if (routing.value?.channelId !== requested) { error.value = message; return; }
+        if (!requested || routing.value?.channelId !== requested.id || currentKey.value !== (requested.keyId || '')) { error.value = message; return; }
       } else {
         if (status === 409) await readOptions();
         error.value = message;
@@ -200,10 +234,11 @@ async function save() {
       }
     } finally { saving.value = false; }
   }
-  if (props.hasDraft) emit('recipient', findChannel(channel.value));
-  const explicit = channel.value && (channel.value !== routing.value?.defaultId || channel.value === props.selection.channelId || previous.value);
+  if (props.hasDraft) emit('recipient', chosen.value);
+  const explicit = channel.value && (keyId.value || channel.value !== routing.value?.defaultId || channel.value === props.selection.channelId || previous.value);
   emit('update:selection', { ...(value ? { model: value } : {}), ...(effort.value ? { thinking: effort.value } : {}),
-    ...(props.newThread && explicit && routing.value?.canBindFirst ? { channelId: channel.value } : {}) });
+    ...(props.newThread && explicit && routing.value?.canBindFirst
+      ? { channelId: channel.value, ...(keyId.value ? { channelKeyId: keyId.value } : {}) } : {}) });
   open.value = false;
 }
 </script>
@@ -231,11 +266,19 @@ async function save() {
           <p v-if="channelLocked" class="muted small">{{ lockReason }}</p>
           <p v-else-if="channelChanged" class="muted small">后续请求可能包含本对话的历史内容。</p>
           <p v-else-if="previous && current" class="small">渠道已变更 · {{ previous.name }} → {{ current.name }}
-            <button v-if="findChannel(previous.id)" type="button" class="text-button" @click="channel = previous.id">{{ newThread ? '仍用' : '改回' }}{{ previous.name }}</button>
+            <button v-if="recipient(previous.id, previous.keyId || '')" type="button" class="text-button" @click="channel = previous.id; keyId = previous.keyId || ''">{{ newThread ? '仍用' : '改回' }}{{ previous.name }}</button>
           </p>
         </template>
       </div>
-      <p v-if="loaded && !routing?.conflict && (channelUnavailable || (previous && !current))" class="error-text small">原渠道不可用
+      <div v-if="canChoose && !routing?.conflict && selectedChannel && (keyOptions.length > 2 || keyId || currentKey)" class="model-settings-field channel-field">
+        <label for="chat-channel-key">API Key</label>
+        <SettingsSelect v-if="desktop" id="chat-channel-key" v-model="keyId" :options="keyOptions" :disabled="channelDisabled" />
+        <select v-else id="chat-channel-key" v-model="keyId" :disabled="channelDisabled">
+          <option v-for="item in keyOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
+        </select>
+        <p v-if="keyUnavailable" class="error-text small">原 Key 不可用，请重新选择</p>
+      </div>
+      <p v-if="loaded && !routing?.conflict && (channelUnavailable || (previous && !current && !currentKey))" class="error-text small">原渠道不可用
         <button v-if="newThread" type="button" class="text-button" @click="channel = canChoose ? routing?.defaultId || '' : ''; error = ''">取消指定渠道</button>
       </p>
       <div class="model-settings-field">

@@ -103,7 +103,12 @@ const server = http.createServer(async (request, response) => {
         ? json({ message: '连接协议已更新，请保留草稿后刷新页面。', outcome: 'not-dispatched' }, 426)
         : json({ threadId: 'fixture-created', firstTurnAccepted: !scenario.failedCreation });
     }
-    if (url.pathname === '/api/model-options') return json({ recentModels: ['gpt-6.1-sol'], efforts: ['low', 'high'] });
+    if (url.pathname === '/api/model-options') return json({ recentModels: ['gpt-6.1-sol'], efforts: ['low', 'high'], routing: scenario.routing });
+    if (scenario.routing && url.pathname === '/api/threads/' + source.id + '/channel' && request.method === 'POST') {
+      scenario.routing.channelKeyId = input.channelKeyId || null;
+      scenario.routing.assignedKeyId = input.channelKeyId || 'one';
+      return json(scenario.routing);
+    }
     if (url.pathname === '/api/images' && request.method === 'POST') return json({
       id: imageId, name: 'synthetic.png', size: syntheticImage.length, type: 'image/png', url: '/api/images/' + imageId,
     });
@@ -388,6 +393,36 @@ async function verifyStickyCode(page) {
   await page.screenshot({ path: path.join(output, 'sticky-code-webkit-pinned-' + scenario.width + '.png') });
   await header.click({ position: { x: 16, y: 16 } });
   await code.waitFor({ state: 'hidden' });
+}
+
+async function verifyChannelKeys(page) {
+  scenario.routing = { channels: [{ id: 'work', name: '开发', keys: [{ id: 'one', name: '主用' }, { id: 'two', name: '备用' }],
+    roundRobin: true, defaultKeyId: 'one' }], channelId: 'work', defaultId: 'work', assignedKeyId: 'one', canBind: true };
+  await page.goto(origin + '/?thread=' + source.id);
+  const settings = page.getByRole('button', { name: '模型与思考强度', exact: true });
+  await settings.click();
+  const keys = page.getByLabel('API Key', { exact: true });
+  assert.equal(await keys.locator('option:checked').textContent(), '自动 · 已分配 主用');
+  await page.locator('dialog[open].sheet-ready').screenshot({ path: path.join(output, 'channel-keys-open-' + scenario.width + '.png') });
+  await keys.selectOption('two');
+  const [response] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/channel')),
+    page.getByRole('button', { name: '切换到开发 · 备用', exact: true }).click(),
+  ]);
+  assert.deepEqual(response.request().postDataJSON(), { channelId: 'work', expectedChannelId: 'work', channelKeyId: 'two' });
+  await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+  await settings.click();
+  assert.equal(await keys.inputValue(), 'two');
+  await keys.selectOption('');
+  await page.getByRole('button', { name: '关闭模型设置' }).click();
+  await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+  assert.equal(scenario.routing.channelKeyId, 'two');
+  await page.getByRole('textbox', { name: '消息内容' }).fill('核对收件方');
+  const [sent] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/messages') && response.request().method() === 'POST'),
+    page.getByRole('button', { name: '发送消息', exact: true }).click(),
+  ]);
+  assert.equal(sent.request().postDataJSON().expectedChannelKeyId, 'two');
 }
 
 async function verifyCurrentModel(page) {
@@ -1470,6 +1505,7 @@ try {
       { name: 'composer-menu-over-markdown', ids: ['UI-005'], composerMenu: true },
       { name: 'sticky-code-webkit', ids: ['UI-008'], stickyCode: true },
       { name: 'current-model-in-settings', ids: ['SEND-009', 'UI-006'], currentModel: true },
+      { name: 'channel-key-switch-in-chat', ids: ['CONTROL-033'], channelKeys: true },
     ]) {
       scenario = { ...item, width: viewport.width, rejectCreation: !item.failedCreation && !item.referenceCreation, createdInputs: [] };
       const { context, page } = await pageFor(viewport, item.stickyCode ? webkitBrowser : browser);
@@ -1480,6 +1516,7 @@ try {
         else if (item.composerMenu) await verifyComposerMenu(page);
         else if (item.stickyCode) await verifyStickyCode(page);
         else if (item.currentModel) await verifyCurrentModel(page);
+        else if (item.channelKeys) await verifyChannelKeys(page);
         else if (item.webUpgrade) await verifyWebUpgrade(page);
         else if (item.references) await verifyContextReferences(page);
         else if (item.creation) await verifyCreation(page);

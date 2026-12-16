@@ -1,5 +1,6 @@
 use crate::{
     auth::{check_origin, header, Auth, RelayPhone},
+    channels::Destination,
     config::{valid_model, ServiceConfig, EFFORTS},
     delivery::Delivery,
     desktop::{Desktop, LiveView, QueueChange},
@@ -173,17 +174,12 @@ impl Bridge {
         if action == "threads" {
             return self.history.channel_threads(&self.channels.associated(id)?);
         }
-        let replacing = action == "save"
-            && !id.is_empty()
-            && change["key"]
-                .as_str()
-                .is_some_and(|key| !key.trim().is_empty());
-        if matches!(action, "enable" | "disable") || replacing || action == "delete" {
-            let ids = if replacing || action == "delete" {
-                Some(self.channels.associated(id)?)
-            } else {
-                None
-            };
+        let ids = if action == "delete" {
+            Some(self.channels.associated(id)?)
+        } else {
+            self.channels.affected(id, &change)?
+        };
+        if matches!(action, "enable" | "disable") || ids.is_some() {
             self.desktop.check_channel_activity(ids.as_deref()).await?;
             self.delivery
                 .operations
@@ -966,22 +962,25 @@ impl Bridge {
         if operation == "channel" && method == Method::POST && parts.len() == 4 {
             self.submissions.require_first_turn(id)?;
             let input = body(request).await?;
-            let channel = input["channelId"]
-                .as_str()
+            let channel = Destination::selected(&input)?
                 .ok_or_else(|| BridgeError::invalid("请选择渠道。"))?;
-            let expected = input["expectedChannelId"]
-                .as_str()
+            let expected = Destination::expected(&input)?
                 .ok_or_else(|| BridgeError::invalid("请重新打开渠道选择。"))?;
-            self.desktop
+            let assigned = self
+                .desktop
                 .change_channel(
                     id,
-                    channel,
-                    expected,
+                    &channel,
+                    &expected,
                     &self.channels,
                     &self.delivery.operations,
                 )
                 .await?;
-            return Ok(json_response(200, json!({"channelId":channel})));
+            return Ok(json_response(
+                200,
+                json!({"channelId":channel.channel_id,
+                "channelKeyId":channel.channel_key_id,"assignedKeyId":assigned}),
+            ));
         }
         if operation == "interactions" && parts.len() == 5 {
             if method != Method::POST {
@@ -1155,12 +1154,7 @@ impl Bridge {
                 Ok(json_response(
                     200,
                     self.submissions
-                        .resume(
-                            operation_owner,
-                            id,
-                            turn,
-                            input["expectedChannelId"].as_str().map(str::to_owned),
-                        )
+                        .resume(operation_owner, id, turn, Destination::expected(&input)?)
                         .await?,
                 ))
             }

@@ -1,3 +1,9 @@
+mod cc_switch;
+mod keys;
+
+use keys::ApiKey;
+pub use keys::Destination;
+
 use crate::{
     paths::{read_json_optional, write_private, Paths},
     BridgeError, Result,
@@ -12,7 +18,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
 };
 use indexmap::IndexMap;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -39,11 +45,18 @@ pub(crate) fn uses_channel(thread: &Value, received: bool) -> bool {
         .unwrap_or(received)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct Channel {
     name: String,
     base: String,
-    key: String,
+    #[serde(default, rename = "key", skip_serializing)]
+    legacy_key: String,
+    #[serde(default)]
+    keys: IndexMap<String, ApiKey>,
+    #[serde(default)]
+    default_key: String,
+    #[serde(default)]
+    round_robin: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -54,6 +67,27 @@ struct Catalog {
     default: String,
     token: String,
     previous: Option<String>,
+}
+
+struct Binding {
+    choice: Destination,
+    assigned: Option<String>,
+}
+
+impl Binding {
+    fn automatic(channel: &str) -> Self {
+        Self {
+            choice: Destination::automatic(channel),
+            assigned: None,
+        }
+    }
+
+    fn key_id(&self) -> Option<&str> {
+        self.choice
+            .channel_key_id
+            .as_deref()
+            .or(self.assigned.as_deref())
+    }
 }
 
 pub struct Channels {
@@ -67,40 +101,60 @@ pub struct Channels {
 impl Channels {
     fn bindings(directory: &Path) -> Result<Connection> {
         fs::create_dir_all(directory)?;
-        let db = Connection::open(directory.join("channel-bindings.sqlite"))?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS bindings(thread TEXT PRIMARY KEY, channel TEXT NOT NULL)",
-        )?;
+        let mut db = Connection::open(directory.join("channel-bindings.sqlite"))?;
+        if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 0 {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 0 {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS bindings(thread TEXT PRIMARY KEY, channel TEXT NOT NULL);
+                     ALTER TABLE bindings ADD COLUMN key_id TEXT;
+                     ALTER TABLE bindings ADD COLUMN assigned TEXT;
+                     UPDATE bindings SET assigned=channel;
+                     CREATE TABLE key_cursor(channel TEXT PRIMARY KEY,last_key TEXT NOT NULL);
+                     PRAGMA user_version=1;"
+                )?;
+            }
+            tx.commit()?;
+        }
         Ok(db)
     }
 
-    pub(crate) fn bind_first(directory: &Path, thread: &str, channel: &str) -> Result<()> {
+    pub(crate) fn bind_first(directory: &Path, thread: &str, target: &Destination) -> Result<()> {
         Self::bindings(directory)?.execute(
-            "INSERT INTO bindings(thread,channel) VALUES(?1,?2)",
-            [thread, channel],
+            "INSERT INTO bindings(thread,channel,key_id) VALUES(?1,?2,?3)",
+            params![thread, target.channel_id, target.channel_key_id],
         )?;
         Ok(())
     }
 
-    fn binding(&self, thread: Option<&str>) -> Result<Option<String>> {
-        let Some(thread) = thread else {
-            return Ok(None);
-        };
-        Self::bindings(&self.paths.runtime_home)?
-            .query_row(
-                "SELECT channel FROM bindings WHERE thread=?1",
-                [thread],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(Into::into)
+    fn binding(db: &Connection, thread: &str) -> Result<Option<Binding>> {
+        db.query_row(
+            "SELECT channel,key_id,assigned FROM bindings WHERE thread=?1",
+            [thread],
+            |row| {
+                Ok(Binding {
+                    choice: Destination {
+                        channel_id: row.get(0)?,
+                        channel_key_id: row.get(1)?,
+                    },
+                    assigned: row.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     // 仅在独立子对话的首次请求读取官方归属。后续始终以子对话自身的绑定为准。
-    fn initial_channel(&self, thread: &str, catalog: &Catalog) -> Result<String> {
+    fn initial_channel(
+        &self,
+        bindings: &Connection,
+        thread: &str,
+        catalog: &Catalog,
+    ) -> Result<Binding> {
         let path = self.paths.codex_home.join("state_5.sqlite");
         if !path.try_exists()? {
-            return Ok(catalog.default.clone());
+            return Ok(Binding::automatic(&catalog.default));
         }
         let db = crate::history::read_only(&path)?;
         let row: Option<(String, String)> = db
@@ -116,12 +170,58 @@ impl Channels {
                 let parent = source["subagent"]["thread_spawn"]["parent_thread_id"]
                     .as_str()
                     .filter(|p| !p.is_empty() && *p != thread);
-                return self
-                    .binding(parent)?
+                return parent
+                    .map(|id| Self::binding(bindings, id))
+                    .transpose()?
+                    .flatten()
                     .ok_or_else(|| BridgeError::new(409, "无法确认子对话渠道，未转发。"));
             }
         }
-        Ok(catalog.default.clone())
+        Ok(Binding::automatic(&catalog.default))
+    }
+
+    // 自动分配与首次绑定一起提交，读列表、手选和同一聊天后续请求不推进轮换。
+    fn resolve(
+        &self,
+        thread: &str,
+        catalog: &Catalog,
+        expected: Option<&Destination>,
+        replacement: Option<&Destination>,
+    ) -> Result<(String, String)> {
+        let mut db = Self::bindings(&self.paths.runtime_home)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let saved = Self::binding(&tx, thread)?;
+        let first = saved.is_none();
+        let binding = match saved {
+            Some(binding) => binding,
+            None => self.initial_channel(&tx, thread, catalog)?,
+        };
+        if expected.is_some_and(|target| target != &binding.choice) {
+            return Err(BridgeError::new(409, "渠道或 Key 已变更，请确认后再发送。"));
+        }
+        let choice = replacement.unwrap_or(&binding.choice);
+        let id = &choice.channel_id;
+        let channel = catalog.require(id)?;
+        let assigned = if choice == &binding.choice {
+            binding.assigned
+        } else {
+            None
+        };
+        let key = match choice.channel_key_id.as_ref().or(assigned.as_ref()) {
+            Some(key) => {
+                channel.key(key)?;
+                key.clone()
+            }
+            None => channel.assign(&tx, id)?,
+        };
+        if first || replacement.is_some() || (choice.channel_key_id.is_none() && assigned.is_none())
+        {
+            tx.execute("INSERT INTO bindings(thread,channel,key_id,assigned) VALUES(?,?,?,?)
+                    ON CONFLICT(thread) DO UPDATE SET channel=excluded.channel,key_id=excluded.key_id,assigned=excluded.assigned",
+                params![thread,id,choice.channel_key_id,choice.channel_key_id.is_none().then_some(&key)])?;
+        }
+        tx.commit()?;
+        Ok((id.clone(), key))
     }
 
     pub(crate) fn new(paths: Paths, port: u16) -> Self {
@@ -135,10 +235,24 @@ impl Channels {
 
     fn read(&self) -> Result<Catalog> {
         let data = read_json_optional(&self.paths.data_home.join("channels.json"))?;
-        Ok(data
+        let mut catalog: Catalog = data
             .map(serde_json::from_value)
             .transpose()?
-            .unwrap_or_default())
+            .unwrap_or_default();
+        // 旧渠道的首把 Key 以渠道编号作为稳定标识，与已有聊天的迁移一致。
+        for (id, channel) in &mut catalog.channels {
+            if channel.keys.is_empty() && !channel.legacy_key.is_empty() {
+                channel.default_key = id.clone();
+                channel.keys.insert(
+                    id.clone(),
+                    ApiKey {
+                        name: "Key 1".into(),
+                        value: std::mem::take(&mut channel.legacy_key),
+                    },
+                );
+            }
+        }
+        Ok(catalog)
     }
 
     fn save(&self, catalog: &Catalog) -> Result<()> {
@@ -161,50 +275,43 @@ impl Channels {
     }
 
     pub(crate) fn manage_local(&self, change: Value, instance: Option<String>) -> Result<Value> {
+        // 读取外部数据库时不持有转发锁，避免影响正在运行的聊天。
+        let source = if change["action"] == "ccSwitch" {
+            let home =
+                dirs::home_dir().ok_or_else(|| BridgeError::unavailable("无法找到用户目录。"))?;
+            self.cc_switch_rows(&home.join(".cc-switch/cc-switch.db"))?
+        } else {
+            Vec::new()
+        };
         let mut routes = self.routes.lock().unwrap();
         let mut catalog = self.read()?;
+        if change["action"] == "ccSwitch" && change.get("selected").is_none() {
+            return Ok(catalog.preview_channels(source));
+        }
         let db = Self::bindings(&self.paths.runtime_home)?;
-        let mut counts = db.prepare("SELECT channel,count(*) FROM bindings GROUP BY channel")?;
-        let counts = counts
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        let mut counts: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+        let mut query = db.prepare(
+            "SELECT channel,COALESCE(key_id,assigned,''),count(*) FROM bindings GROUP BY 1,2",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            counts
+                .entry(row.get(0)?)
+                .or_default()
+                .insert(row.get(1)?, row.get(2)?);
+        }
         let field = |name: &str| change[name].as_str().unwrap_or("").trim();
         let id = field("id");
         match field("action") {
             "list" => {}
+            "ccSwitch" => {
+                catalog.import_channels(&source, &change["selected"])?;
+                self.save(&catalog)?;
+            }
             "save" => {
                 let name = field("name");
                 let base = field("base").trim_end_matches('/');
-                let url = url::Url::parse(base)
-                    .map_err(|_| BridgeError::invalid("请输入有效的渠道地址。"))?;
-                let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-                if url
-                    .path()
-                    .trim_end_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|v| v.eq_ignore_ascii_case("responses"))
-                {
-                    return Err(BridgeError::invalid("请填写基础地址。"));
-                }
-                if name.is_empty()
-                    || name.chars().count() > 64
-                    || !url.has_host()
-                    || base.chars().any(char::is_whitespace)
-                    || !base.contains("://")
-                    || !(url.scheme() == "https" || local && url.scheme() == "http")
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                    || local && url.port_or_known_default() == Some(self.port)
-                {
-                    return Err(BridgeError::invalid(
-                        "请检查名称和地址。仅接受 HTTPS 或本机 HTTP，不含凭据、参数或本服务地址。",
-                    ));
-                }
+                self.validate_channel(name, base)?;
                 if catalog
                     .channels
                     .iter()
@@ -215,45 +322,24 @@ impl Channels {
                 let id = if id.is_empty() {
                     Uuid::new_v4().to_string()
                 } else {
-                    catalog.require(id)?;
+                    catalog.entry(id)?;
                     id.to_owned()
                 };
-                let mut key = field("key").to_owned();
-                if key.is_empty() {
-                    key = catalog
-                        .channels
-                        .get(&id)
-                        .filter(|entry| entry.base == base)
-                        .ok_or_else(|| BridgeError::invalid("新渠道或修改地址时请填写 API Key。"))?
-                        .key
-                        .clone();
-                }
-                if !key.bytes().all(|b| b.is_ascii_graphic()) {
-                    return Err(BridgeError::invalid("请检查 API Key。"));
-                }
                 if counts.contains_key(&id) && catalog.channels[&id].base != base {
                     return Err(BridgeError::new(
                         409,
                         "此渠道已有绑定的对话。如需更换地址，请添加新渠道后在对话中选择。",
                     ));
                 }
-                let replaced = if catalog
-                    .channels
-                    .get(&id)
-                    .is_some_and(|c| c.key != key || c.base != base)
-                {
-                    self.associated(&id)?
-                } else {
-                    vec![]
-                };
-                catalog.channels.insert(
-                    id.clone(),
-                    Channel {
-                        name: name.to_owned(),
-                        base: base.to_owned(),
-                        key,
-                    },
-                );
+                let channel = Channel::edited(
+                    catalog.channels.get(&id),
+                    &change,
+                    name,
+                    base,
+                    counts.get(&id).unwrap_or(&BTreeMap::new()),
+                )?;
+                let replaced = self.affected(&id, &change)?.unwrap_or_default();
+                catalog.channels.insert(id.clone(), channel);
                 if catalog.default.is_empty() {
                     catalog.default = id;
                 }
@@ -270,14 +356,17 @@ impl Channels {
                 self.save(&catalog)?;
             }
             "delete" => {
-                catalog.require(id)?;
+                catalog.entry(id)?;
                 if counts.contains_key(id) {
                     return Err(BridgeError::invalid(
                         "还有聊天绑定此渠道，请先为这些聊天改选渠道。",
                     ));
                 }
                 if catalog.default == id {
-                    if catalog.channels.len() > 1
+                    if catalog
+                        .channels
+                        .iter()
+                        .any(|(other, c)| other != id && !c.keys.is_empty())
                         || !catalog.token.is_empty()
                         || catalog.awaiting_restart(instance.as_deref())
                     {
@@ -302,14 +391,58 @@ impl Channels {
             .and_then(|text| text.parse::<DocumentMut>().ok())
             .and_then(|doc| doc.get("model_provider")?.as_str().map(str::to_owned));
         let pending = catalog.awaiting_restart(instance.as_deref()) && routes.is_empty();
-        let rows: Vec<_> = catalog.channels.iter().map(|(id, c)| json!({
-            "id":id,"name":c.name,"base":c.base,"bound":counts.get(id).copied().unwrap_or_default()
-        })).collect();
+        let rows: Vec<_> = catalog
+            .channels
+            .iter()
+            .map(|(id, c)| {
+                let bound = counts.get(id);
+                let keys:Vec<_> = c.keys.iter().map(|(key_id,key)| json!({
+                    "id":key_id,"name":key.name,"bound":bound.and_then(|m|m.get(key_id)).copied().unwrap_or_default()
+                })).collect();
+                json!({
+                    "id":id,"name":c.name,"base":c.base,"needsKey":c.keys.is_empty(),
+                    "keys":keys,"roundRobin":c.round_robin,"defaultKeyId":c.default_key,
+                    "bound":bound.map(|m|m.values().sum::<i64>()).unwrap_or_default()
+                })
+            })
+            .collect();
         Ok(
             json!({"enabled":!catalog.token.is_empty(), "channels":rows, "defaultId":catalog.default,
                 "received":!routes.is_empty(), "restart":pending, "provider":provider,
                 "conflict":!catalog.token.is_empty() && self.check_config(&catalog).is_err()}),
         )
+    }
+
+    fn validate_channel(&self, name: &str, base: &str) -> Result<()> {
+        let url =
+            url::Url::parse(base).map_err(|_| BridgeError::invalid("请输入有效的渠道地址。"))?;
+        let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        if url
+            .path()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_some_and(|v| v.eq_ignore_ascii_case("responses"))
+        {
+            return Err(BridgeError::invalid("请填写基础地址。"));
+        }
+        if name.is_empty()
+            || name.chars().count() > 64
+            || !url.has_host()
+            || base.chars().any(char::is_whitespace)
+            || !base.contains("://")
+            || !(url.scheme() == "https" || local && url.scheme() == "http")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || local && url.port_or_known_default() == Some(self.port)
+        {
+            return Err(BridgeError::invalid(
+                "请检查名称和地址。仅接受 HTTPS 或本机 HTTP，不含凭据、参数或本服务地址。",
+            ));
+        }
+        Ok(())
     }
 
     fn check_config(&self, catalog: &Catalog) -> Result<()> {
@@ -431,23 +564,16 @@ impl Channels {
         }
         // session-id 可能是缓存标识。仅没有聊天归属的全局请求可用默认渠道。
         let mut ids = headers.get_all("thread-id").iter();
-        let (channel, route) = match ids.next() {
+        let (channel, key_id, route) = match ids.next() {
             Some(raw) => {
                 let id = raw
                     .to_str()
                     .ok()
                     .filter(|v| !v.is_empty() && !v.contains(',') && ids.next().is_none())
                     .ok_or_else(|| BridgeError::invalid("聊天标识无效，未转发。"))?;
-                let channel = if let Some(binding) = self.binding(Some(id))? {
-                    catalog.require(&binding)?
-                } else {
-                    let initial = self.initial_channel(id, &catalog)?;
-                    let channel = catalog.require(&initial)?;
-                    Self::bind_first(&self.paths.runtime_home, id, &initial)?;
-                    channel
-                };
+                let (channel, key) = self.resolve(id, &catalog, None, None)?;
                 let route = routes.entry(id.to_owned()).or_default().clone();
-                (channel, Some(route))
+                (catalog.entry(&channel)?, key, Some(route))
             }
             None if !headers.contains_key(header::UPGRADE)
                 && matches!(
@@ -459,7 +585,8 @@ impl Channels {
                     Some("/models" | "/models/")
                 ) =>
             {
-                (catalog.require(&catalog.default)?, None)
+                let channel = catalog.require(&catalog.default)?;
+                (channel, channel.default_key.clone(), None)
             }
             None => {
                 return Err(BridgeError::new(
@@ -468,7 +595,11 @@ impl Channels {
                 ))
             }
         };
-        Ok((channel.base.clone(), channel.key.clone(), route))
+        Ok((
+            channel.base.clone(),
+            channel.key(&key_id)?.value.clone(),
+            route,
+        ))
     }
 
     pub(crate) async fn forward(&self, mut request: Request<Body>) -> Result<Response<Body>> {
@@ -532,14 +663,23 @@ impl Channels {
         let rows: Vec<_> = catalog
             .channels
             .iter()
-            .map(|(id, c)| json!({"id":id,"name":c.name}))
+            .filter(|(_, c)| !c.keys.is_empty())
+            .map(|(id, c)| {
+                let keys:Vec<_> = c.keys.iter().map(|(key_id,key)|json!({"id":key_id,"name":key.name})).collect();
+                json!({"id":id,"name":c.name,"keys":keys,"defaultKeyId":c.default_key,"roundRobin":c.round_robin})
+            })
             .collect();
-        Ok(
-            json!({"channels":rows,"defaultId":catalog.default,"channelId":self.binding(thread)?,
+        let binding = match thread {
+            Some(thread) => Self::binding(&Self::bindings(&self.paths.runtime_home)?, thread)?,
+            None => None,
+        };
+        Ok(json!({"channels":rows,"defaultId":catalog.default,
+            "channelId":binding.as_ref().map(|b| &b.choice.channel_id),
+            "channelKeyId":binding.as_ref().and_then(|b| b.choice.channel_key_id.as_ref()),
+            "assignedKeyId":binding.as_ref().and_then(Binding::key_id),
             "restart":catalog.awaiting_restart(instance.as_deref()) && routes.is_empty(),
             "received":thread.is_some_and(|id| routes.contains_key(id)),
-            "conflict":self.check_config(&catalog).is_err()}),
-        )
+            "conflict":self.check_config(&catalog).is_err()}))
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -547,63 +687,59 @@ impl Channels {
     }
 
     // 只核对界面展示过的收件方。进入投递账本后再检查，已确认的操作仍能读取原回执。
-    pub(crate) fn check_destination(&self, thread: Option<&str>, expected: &str) -> Result<()> {
+    pub(crate) fn check_destination(
+        &self,
+        thread: Option<&str>,
+        expected: &Destination,
+    ) -> Result<()> {
         let _guard = self.routes.lock().unwrap();
         let catalog = self.read()?;
-        let current = self.binding(thread)?;
-        let destination = match (current.as_deref(), thread) {
-            (Some(id), _) => id.to_owned(),
-            (None, Some(thread)) => self.initial_channel(thread, &catalog)?,
-            (None, None) => catalog.default.clone(),
-        };
-        if catalog.token.is_empty() || destination != expected {
+        if catalog.token.is_empty() {
             return Err(BridgeError::new(409, "渠道已变更，请确认后再发送。"));
         }
         self.check_config(&catalog)?;
-        catalog.require(expected)?;
-        if let Some(id) = thread.filter(|_| current.is_none()) {
-            Self::bind_first(&self.paths.runtime_home, id, expected)?;
+        if let Some(thread) = thread {
+            self.resolve(thread, &catalog, Some(expected), None)?;
+        } else {
+            if expected.channel_id != catalog.default || expected.channel_key_id.is_some() {
+                return Err(BridgeError::new(409, "默认渠道已变更，请确认后再发送。"));
+            }
+            catalog.require(&catalog.default)?;
         }
         Ok(())
     }
 
-    pub(crate) fn require_enabled(&self, id: &str) -> Result<()> {
+    pub(crate) fn require_enabled(&self, target: &Destination) -> Result<()> {
         let _guard = self.routes.lock().unwrap();
         let catalog = self.read()?;
         if catalog.token.is_empty() {
             return Err(BridgeError::invalid("本机转发已关闭，请重新选择。"));
         }
         self.check_config(&catalog)?;
-        catalog.require(id)?;
+        let channel = catalog.require(&target.channel_id)?;
+        if let Some(key) = &target.channel_key_id {
+            channel.key(key)?;
+        }
         Ok(())
     }
 
-    pub(crate) fn bind(&self, thread: &str, id: &str, expected: &str) -> Result<()> {
+    pub(crate) fn bind(
+        &self,
+        thread: &str,
+        target: &Destination,
+        expected: &Destination,
+    ) -> Result<String> {
         let mut routes = self.routes.lock().unwrap();
         let catalog = self.read()?;
         if catalog.token.is_empty() {
             return Err(BridgeError::invalid("本机转发已关闭。"));
         }
         self.check_config(&catalog)?;
-        catalog.require(id)?;
-        let mut db = Self::bindings(&self.paths.runtime_home)?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let binding: Option<String> = tx
-            .query_row(
-                "SELECT channel FROM bindings WHERE thread=?",
-                [thread],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if binding.as_deref().unwrap_or(&catalog.default) != expected {
-            return Err(BridgeError::new(409, "当前渠道已变更，请重新选择。"));
-        }
-        tx.execute("INSERT INTO bindings(thread,channel) VALUES(?1,?2) ON CONFLICT(thread) DO UPDATE SET channel=excluded.channel", [thread,id])?;
-        tx.commit()?;
+        let (_, key) = self.resolve(thread, &catalog, Some(expected), Some(target))?;
         if let Some(route) = routes.get_mut(thread) {
             std::mem::take(route).cancel();
         }
-        Ok(())
+        Ok(key)
     }
 
     pub(crate) fn forget(&self, thread: &str) -> Result<()> {
@@ -630,10 +766,18 @@ impl Catalog {
             && (instance.is_none() || self.restart_from.as_deref() == instance)
     }
 
-    fn require(&self, id: &str) -> Result<&Channel> {
+    fn entry(&self, id: &str) -> Result<&Channel> {
         self.channels
             .get(id)
             .ok_or_else(|| BridgeError::invalid("渠道已不可用，请重新选择。"))
+    }
+
+    fn require(&self, id: &str) -> Result<&Channel> {
+        let channel = self.entry(id)?;
+        if channel.keys.is_empty() {
+            return Err(BridgeError::invalid("请先填写此渠道的 API Key。"));
+        }
+        Ok(channel)
     }
 }
 
@@ -712,6 +856,260 @@ mod tests {
     }
 
     #[test]
+    fn cc_switch_only_previews_compatible_codex_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let channels = local(dir.path());
+        let path = dir.path().join("test.db");
+        assert!(channels.cc_switch_rows(&path).is_err());
+        assert!(!path.exists());
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE providers(id INTEGER PRIMARY KEY, name TEXT, app_type TEXT, sort_index INTEGER, settings_config TEXT, meta TEXT);
+             INSERT INTO providers VALUES(1, '其他', 'claude', 0, '{}', '{}');
+             INSERT INTO providers VALUES(2, '异常', 'codex', 5, '{', '{}');",
+        )
+        .unwrap();
+        let config = r#"model_provider = "chosen"
+[model_providers.unused]
+base_url = "https://unused.example/v1"
+[model_providers.chosen]
+base_url = "https://chosen.example/v1/"
+wire_api = "responses"
+"#;
+        for (index, name, text, meta) in [
+            (1, "工作", config, "{}"),
+            (2, "备用", "base_url='https://other.example/v1'", "{}"),
+            (3, "其他协议", config, r#"{"apiFormat":"openai_chat"}"#),
+            (
+                4,
+                "带参数",
+                "base_url='https://one.example/v1?private=omit'",
+                "{}",
+            ),
+            (6, "工作", config, "{}"),
+            (7, "本服务", "base_url='http://127.0.0.1:4319/v1'", "{}"),
+        ] {
+            let settings = json!({"config":text,"auth":{"example":"fixture-private"}});
+            db.execute(
+                "INSERT INTO providers(name,app_type,sort_index,settings_config,meta) VALUES(?,'codex',?,?,?)",
+                rusqlite::params![name,index,settings.to_string(),meta],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let before = fs::read(&path).unwrap();
+        let rows = channels.cc_switch_rows(&path).unwrap();
+        let preview = Catalog::default().preview_channels(rows);
+        assert_eq!(preview.as_array().unwrap().len(), 7);
+        assert_eq!(preview[0]["base"], "https://chosen.example/v1");
+        assert_eq!(preview[1]["base"], "https://other.example/v1");
+        assert!(preview[0]["reason"].is_null());
+        assert!(preview.as_array().unwrap()[2..]
+            .iter()
+            .all(|row| row["reason"].is_string()));
+        for excluded in [
+            "unused.example",
+            "fixture-private",
+            "private=omit",
+            "127.0.0.1",
+        ] {
+            assert!(!preview.to_string().contains(excluded));
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!channels.paths.data_home.join("channels.json").exists());
+    }
+
+    #[test]
+    fn cc_switch_import_needs_a_key_before_routing_and_keeps_existing_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let channels = local(dir.path());
+        let source = || {
+            ["one", "two", "three"].map(|name| {
+                channels.cc_switch_candidate(
+                    name,
+                    &format!("base_url='https://{name}.example/v1'"),
+                    None,
+                )
+            })
+        };
+        let rows = source();
+        let selected = json!([rows[0], rows[1]]);
+        let mut catalog = Catalog::default();
+        let mut stale = selected.clone();
+        stale[1]["base"] = json!("https://stale.example");
+        assert!(catalog.import_channels(&rows, &stale).is_err());
+        assert!(channels.read().unwrap().channels.is_empty());
+        let mut catalog = channels.read().unwrap();
+        catalog.import_channels(&rows, &selected).unwrap();
+        channels.save(&catalog).unwrap();
+        let list = channels.manage(json!({"action":"list"})).unwrap();
+        assert_eq!(list["enabled"], false);
+        assert_eq!(list["defaultId"], "");
+        assert_eq!(list["channels"].as_array().unwrap().len(), 2);
+        assert_eq!(list["channels"][0]["needsKey"], true);
+        assert!(channels.manage(json!({"action":"enable"})).is_err());
+        let pending = &list["channels"][0]["id"];
+        let ready = &list["channels"][1]["id"];
+        assert!(channels
+            .manage(json!({"action":"default","id":pending}))
+            .is_err());
+        let mut save =
+            json!({"action":"save","id":ready,"name":"two","base":"https://two.example/v1"});
+        assert!(channels.manage(save.clone()).is_err());
+        save["key"] = json!("synthetic-only");
+        assert_eq!(channels.manage(save).unwrap()["defaultId"], *ready);
+        channels.manage(json!({"action":"enable"})).unwrap();
+        let choices = channels.choices(None, None).unwrap();
+        assert_eq!(choices["channels"].as_array().unwrap().len(), 1);
+        assert_eq!(choices["channels"][0]["id"], *ready);
+        let first = ready.as_str().unwrap();
+        channels
+            .check_destination(Some("chat"), &Destination::automatic(first))
+            .unwrap();
+        assert!(channels
+            .bind(
+                "chat",
+                &Destination::automatic(pending.as_str().unwrap()),
+                &Destination::automatic(first)
+            )
+            .is_err());
+        let mut catalog = channels.read().unwrap();
+        assert!(catalog.preview_channels(source().into())[0]["reason"].is_string());
+        assert!(catalog.import_channels(&rows, &selected).is_err());
+        catalog.import_channels(&rows, &json!([rows[2]])).unwrap();
+        channels.save(&catalog).unwrap();
+        assert_eq!(channels.read().unwrap().default, first);
+        assert_eq!(channels.associated(first).unwrap(), vec!["chat"]);
+        channels
+            .manage(json!({"action":"delete","id":pending}))
+            .unwrap();
+    }
+
+    #[test]
+    fn legacy_key_stays_with_existing_threads_after_adding_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let channels = local(dir.path());
+        let id = Uuid::new_v4().to_string();
+        let base = "https://legacy.example/v1";
+        let old = json!({"channels":{(id.clone()):{"name":"已有","base":base,"key":"legacy-fixture"}},
+            "token":"","previous":null,"default":id});
+        let file = channels.paths.data_home.join("channels.json");
+        write_private(&file, old.to_string().as_bytes()).unwrap();
+        fs::create_dir_all(&channels.paths.runtime_home).unwrap();
+        let db =
+            Connection::open(channels.paths.runtime_home.join("channel-bindings.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE bindings(thread TEXT PRIMARY KEY, channel TEXT NOT NULL)")
+            .unwrap();
+        db.execute("INSERT INTO bindings VALUES('old',?)", [&id])
+            .unwrap();
+        drop(db);
+        let list = channels.manage(json!({"action":"list"})).unwrap();
+        assert_eq!(list["channels"][0]["keys"][0]["bound"], 1);
+        assert!(!list.to_string().contains("legacy-fixture"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), old.to_string());
+        let mut change = json!({"action":"save","id":id,"name":"已有","base":base,"keys":[
+            {"id":id,"name":"保留","key":""},
+            {"name":"第二把","key":"legacy-fixture","default":true}
+        ]});
+        let saved = channels.manage(change.clone()).unwrap();
+        let second = &saved["channels"][0]["keys"][1]["id"];
+        assert_ne!(second, &id);
+        assert!(!saved.to_string().contains("legacy-fixture"));
+        assert!(channels.manage(change.clone()).is_err());
+        change["keys"][1]["id"] = second.clone();
+        change["keys"][1]["key"] = json!("second-fixture");
+        channels.manage(change.clone()).unwrap();
+        channels.manage(json!({"action":"enable"})).unwrap();
+        let channels = local(dir.path());
+        let token = channels.read().unwrap().token;
+        let chat = |thread: &str| {
+            Request::builder()
+                .header(LOCAL_KEY, &token)
+                .header("thread-id", thread)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (_, old_key, first_route) = channels.route(&chat("old")).unwrap();
+        let (_, new_key, second_route) = channels.route(&chat("new")).unwrap();
+        assert_eq!(old_key, "legacy-fixture");
+        assert_eq!(new_key, "second-fixture");
+        assert_eq!(
+            channels.affected(&id, &change).unwrap().unwrap(),
+            vec!["new"]
+        );
+        change["keys"][1]["key"] = json!("updated-fixture");
+        channels.manage(change.clone()).unwrap();
+        assert!(!first_route.unwrap().is_cancelled());
+        assert!(second_route.unwrap().is_cancelled());
+        assert_eq!(channels.route(&chat("new")).unwrap().1, "updated-fixture");
+        change["keys"][0]["remove"] = json!(true);
+        assert!(channels.manage(change.clone()).is_err());
+        assert_eq!(channels.route(&chat("old")).unwrap().1, "legacy-fixture");
+        channels.forget("old").unwrap();
+        change["keys"][1]["key"] = json!("");
+        channels.manage(change).unwrap();
+        assert!(!fs::read_to_string(file).unwrap().contains("legacy-fixture"));
+    }
+
+    #[test]
+    fn automatic_round_robin_is_per_chat_and_explicit_choices_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let channels = local(dir.path());
+        let list=channels.manage(json!({"action":"save","name":"轮换","base":"https://keys.example/v1",
+            "roundRobin":true,"keys":[{"name":"一","key":"fixture-a"},{"name":"二","key":"fixture-b","default":true}]})).unwrap();
+        let channel = &list["channels"][0];
+        let id = channel["id"].as_str().unwrap();
+        let auto = Destination::automatic(id);
+        let manual = Destination {
+            channel_id: id.to_owned(),
+            channel_key_id: Some(channel["keys"][1]["id"].as_str().unwrap().to_owned()),
+        };
+        let other = add(&channels, "其他", "https://other.example/v1");
+        channels.manage(json!({"action":"enable"})).unwrap();
+        let token = channels.read().unwrap().token;
+        let chat = |thread: &str| {
+            Request::builder()
+                .header(LOCAL_KEY, &token)
+                .header("thread-id", thread)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let global = Request::builder()
+            .header(LOCAL_KEY, &token)
+            .uri("/codex-forward/v1/models")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(channels.route(&global).unwrap().1, "fixture-b");
+        let options = channels.choices(None, None).unwrap().to_string();
+        assert!(!options.contains("fixture-") && !options.contains("keys.example"));
+        channels.check_destination(Some("first"), &auto).unwrap();
+        Channels::bind_first(&channels.paths.runtime_home, "manual", &manual).unwrap();
+        assert_eq!(channels.route(&chat("manual")).unwrap().1, "fixture-b");
+        for _ in 0..2 {
+            assert_eq!(channels.route(&chat("first")).unwrap().1, "fixture-a");
+        }
+        let channels = local(dir.path());
+        assert_eq!(channels.route(&chat("second")).unwrap().1, "fixture-b");
+        assert_eq!(channels.route(&chat("third")).unwrap().1, "fixture-a");
+        let wrong = Destination {
+            channel_id: other,
+            channel_key_id: manual.channel_key_id.clone(),
+        };
+        assert!(channels.require_enabled(&wrong).is_err());
+        assert!(channels.bind("first", &wrong, &auto).is_err());
+        let route = channels.route(&chat("first")).unwrap().2.unwrap();
+        channels.bind("first", &manual, &auto).unwrap();
+        assert!(route.is_cancelled());
+        assert!(channels.check_destination(Some("first"), &auto).is_err());
+        assert!(channels.bind("first", &auto, &auto).is_err());
+        assert_eq!(channels.route(&chat("first")).unwrap().1, "fixture-b");
+        channels.bind("first", &auto, &manual).unwrap();
+        assert!(channels.check_destination(Some("first"), &manual).is_err());
+        assert_eq!(channels.route(&chat("first")).unwrap().1, "fixture-b");
+        assert_eq!(channels.route(&chat("third")).unwrap().1, "fixture-a");
+    }
+
+    #[test]
     fn order_validation_restart_and_stale_destination() {
         let dir = tempfile::tempdir().unwrap();
         let channels = local(dir.path());
@@ -738,19 +1136,45 @@ mod tests {
             channels.choices(None, Some("next".into())).unwrap()["restart"],
             false
         );
-        channels.check_destination(Some("chat"), &first).unwrap();
+        channels
+            .check_destination(Some("chat"), &Destination::automatic(&first))
+            .unwrap();
         let list = channels
             .manage(json!({"action":"default","id":second}))
             .unwrap();
         assert_eq!(list["channels"][0]["id"], first);
         assert_eq!(list["channels"][1]["id"], second);
-        assert!(channels.check_destination(None, &first).is_err());
-        assert!(channels.check_destination(Some("chat"), &first).is_ok());
-        assert!(channels.bind("chat", "", &first).is_err());
-        assert!(channels.bind("chat", &second, &second).is_err());
+        assert!(channels
+            .check_destination(None, &Destination::automatic(&first))
+            .is_err());
+        assert!(channels
+            .check_destination(Some("chat"), &Destination::automatic(&first))
+            .is_ok());
+        assert!(channels
+            .bind(
+                "chat",
+                &Destination::automatic(""),
+                &Destination::automatic(&first)
+            )
+            .is_err());
+        assert!(channels
+            .bind(
+                "chat",
+                &Destination::automatic(&second),
+                &Destination::automatic(&second)
+            )
+            .is_err());
         assert_eq!(channels.associated(&first).unwrap(), vec!["chat"]);
-        channels.bind("chat", &second, &first).unwrap();
-        assert!(channels.check_destination(Some("chat"), &first).is_err());
+        channels
+            .bind(
+                "chat",
+                &Destination::automatic(&second),
+                &Destination::automatic(&first),
+            )
+            .unwrap();
+        assert!(channels
+            .check_destination(Some("chat"), &Destination::automatic(&first))
+            .is_err());
         assert!(channels.associated(&first).unwrap().is_empty());
     }
 
@@ -769,11 +1193,30 @@ mod tests {
         state
             .execute("INSERT INTO threads VALUES('child',?,'subagent')", [source])
             .unwrap();
-        assert!(channels.check_destination(Some("child"), &a).is_err());
-        channels.bind("parent", &b, &a).unwrap();
-        channels.check_destination(Some("child"), &b).unwrap();
-        channels.bind("parent", &a, &b).unwrap();
-        assert_eq!(channels.binding(Some("child")).unwrap(), Some(b));
+        assert!(channels
+            .check_destination(Some("child"), &Destination::automatic(&a))
+            .is_err());
+        channels
+            .bind(
+                "parent",
+                &Destination::automatic(&b),
+                &Destination::automatic(&a),
+            )
+            .unwrap();
+        channels
+            .check_destination(Some("child"), &Destination::automatic(&b))
+            .unwrap();
+        channels
+            .bind(
+                "parent",
+                &Destination::automatic(&a),
+                &Destination::automatic(&b),
+            )
+            .unwrap();
+        assert_eq!(
+            channels.choices(Some("child"), None).unwrap()["channelId"],
+            b
+        );
     }
 
     #[test]
@@ -827,14 +1270,20 @@ mod tests {
             channels.choices(Some("a"), None).unwrap()["channelId"],
             first
         );
-        channels.bind("a", &second, &first).unwrap();
+        channels
+            .bind(
+                "a",
+                &Destination::automatic(&second),
+                &Destination::automatic(&first),
+            )
+            .unwrap();
         assert!(route.unwrap().is_cancelled());
         assert_eq!(
             channels.route(&chat("a")).unwrap().0,
             "https://second.example/v1"
         );
         channels.forget("a").unwrap();
-        assert!(channels.binding(Some("a")).unwrap().is_none());
+        assert!(channels.choices(Some("a"), None).unwrap()["channelId"].is_null());
         channels.manage(json!({"action":"disable"})).unwrap();
         assert!(channels.route(&chat("b")).is_err());
     }
@@ -864,7 +1313,9 @@ mod tests {
         let modified = active.replace("4319", "4419");
         write_private(&path, modified.as_bytes()).unwrap();
         assert_eq!(channels.choices(None, None).unwrap()["conflict"], true);
-        assert!(channels.require_enabled(&id).is_err());
+        assert!(channels
+            .require_enabled(&Destination::automatic(&id))
+            .is_err());
         assert!(channels.manage(json!({"action":"disable"})).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), modified);
         write_private(&path, active.as_bytes()).unwrap();
@@ -972,8 +1423,19 @@ mod tests {
         let a = add(&channels, "one", &first);
         let b = add(&channels, "two", &second);
         channels.manage(json!({"action":"enable"})).unwrap();
-        channels.bind("chat-a", &a, &a).unwrap();
-        Channels::bind_first(&channels.paths.runtime_home, "chat-b", &b).unwrap();
+        channels
+            .bind(
+                "chat-a",
+                &Destination::automatic(&a),
+                &Destination::automatic(&a),
+            )
+            .unwrap();
+        Channels::bind_first(
+            &channels.paths.runtime_home,
+            "chat-b",
+            &Destination::automatic(&b),
+        )
+        .unwrap();
         assert!(channels.manage(json!({"action":"delete","id":b})).is_err());
         let channels = local(dir.path());
         let catalog = channels.read().unwrap();
