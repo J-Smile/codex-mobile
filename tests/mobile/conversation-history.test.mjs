@@ -123,6 +123,16 @@ test('云端列表、聊天、子聊天的前进后退保留当前电脑和原�
   assert.deepEqual(f.activations.at(-1), { draft: 'work' });
 });
 
+test('桌面切换后后退到旧电脑的地址，保留当前电脑和当前聊天', t => {
+  t.after(bindRelayDesktop('current', 'B', async () => {}));
+  const f = fixture(t, 'https://example.test/?workspace=desktop&client=native&desktop=B#thread=parent&project=work');
+  f.window.location = new URL('https://example.test/?workspace=desktop&client=native&desktop=A#thread=old-chat&project=old');
+  f.window.dispatchEvent(new Event('popstate'));
+  assert.equal(f.activations.length, 0);
+  assert.equal(f.window.location.searchParams.get('desktop'), 'B');
+  assert.equal(f.window.location.hash, '#thread=parent&project=work');
+});
+
 test('已打开的设备页面收到另一账号的通知地址时不激活同编号聊天', t => {
   t.after(bindRelayDesktop('current', 'B', async () => {}));
   const f = fixture(t, 'https://example.test/?desktop=B');

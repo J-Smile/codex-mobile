@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { ApiError, request, requestItem } from '../../apps/mobile/src/api.ts';
-import { RelayError } from '../../apps/mobile/src/transport.ts';
+import { bindRelayDesktop, RelayError } from '../../apps/mobile/src/transport.ts';
 
 test('服务不可达显示启动提示，主动取消不误报为服务故障', async (t) => {
   const original = globalThis.fetch;
@@ -55,6 +55,20 @@ test('已收到响应头后中转连接断开，保留中转错误和值', async
   }), { headers: { 'Content-Type': 'application/json' } }));
   await assert.rejects(request('/api/threads'), error => error instanceof ApiError
     && error.status === relayError.status && error.message === relayError.message);
+});
+
+test('换电脑后同编号文件详情独立读取，不复用原电脑的在途响应', async t => {
+  const old = Promise.withResolvers();
+  const pending = [old.promise, Promise.resolve(Response.json({ item: { id: 'B' } }))];
+  t.mock.method(globalThis, 'fetch', () => pending.shift());
+  const release = bindRelayDesktop('account', 'A', async () => {});
+  const first = requestItem('thread', 'file', 'v1');
+  release();
+  t.after(bindRelayDesktop('account', 'B', async () => {}));
+  const second = requestItem('thread', 'file', 'v1');
+  old.resolve(Response.json({ item: { id: 'A' } }));
+  assert.equal((await second).id, 'B');
+  assert.equal((await first).id, 'A');
 });
 
 test('同一版本的文件详情合并读取，失败后可重试，新版本读取最新输出', async (t) => {

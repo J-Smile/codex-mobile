@@ -236,7 +236,18 @@ export function useConversationHistory(options: {
   function onPopState() {
     if (disposed) return;
     backing = false;
-    const params = readConversationLink(new URL(window.location.href), options.onLinkError);
+    const address = new URL(window.location.href);
+    const desktop = relayDesktop();
+    if (desktop && address.searchParams.get('desktop') !== desktop) {
+      // 原地切换电脑后，旧历史项仍属于之前的工作区。
+      const current = options.capture();
+      address.searchParams.set('desktop', desktop);
+      address.hash = '';
+      setConversationAddress(address, current?.threadId || '', current?.projectId || '');
+      window.history.replaceState(state(false), '', address.href);
+      return;
+    }
+    const params = readConversationLink(address, options.onLinkError);
     if (!params) return;
     remember();
     const target = entry(window.history.state);
