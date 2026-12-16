@@ -279,7 +279,7 @@
 
 
 @media (pointer: coarse) {
-  .desktop-workspace :is(.thread-button, .catalog-manage, .navigation-toolbar > button, .navigation-search-launch, .navigation-range > button, .header-actions .icon-button, .chat-panel-actions > button, .chat-panel-threads a) { min-width: 44px; min-height: 44px; }
+  .desktop-workspace :is(.thread-button, .navigation-toolbar > button, .navigation-search-launch, .navigation-range > button, .header-actions .icon-button, .chat-panel-actions > button, .chat-panel-threads a) { min-width: 44px; min-height: 44px; }
 }
 
 :root[data-desktop-workspace] .native-sheet-panel:has(.search-modal) { background: var(--page); }

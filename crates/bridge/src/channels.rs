@@ -53,6 +53,8 @@ struct Channel {
     legacy_key: String,
     #[serde(default)]
     keys: IndexMap<String, ApiKey>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pending_keys: IndexMap<String, String>,
     #[serde(default)]
     default_key: String,
     #[serde(default)]
@@ -275,18 +277,43 @@ impl Channels {
     }
 
     pub(crate) fn manage_local(&self, change: Value, instance: Option<String>) -> Result<Value> {
+        let is_import = change["action"] == "ccSwitch";
+        let selected = change.get("selected");
+        let confirmation = change.get("confirmation");
         // 读取外部数据库时不持有转发锁，避免影响正在运行的聊天。
-        let source = if change["action"] == "ccSwitch" {
+        let source = if is_import {
+            if confirmation.is_some_and(|plan| !plan.is_array() || selected.is_none()) {
+                return Err(BridgeError::invalid("请先核对要导入的条目。"));
+            }
+            let ids = selected.map(cc_switch::selection_ids).transpose()?;
             let home =
                 dirs::home_dir().ok_or_else(|| BridgeError::unavailable("无法找到用户目录。"))?;
-            self.cc_switch_rows(&home.join(".cc-switch/cc-switch.db"))?
+            self.cc_switch_rows(
+                &home.join(".cc-switch/cc-switch.db"),
+                ids.as_deref(),
+                confirmation.is_some(),
+            )?
         } else {
             Vec::new()
         };
         let mut routes = self.routes.lock().unwrap();
         let mut catalog = self.read()?;
-        if change["action"] == "ccSwitch" && change.get("selected").is_none() {
-            return Ok(catalog.preview_channels(source));
+        if is_import && confirmation.is_none() {
+            let Some(selected) = selected else {
+                return Ok(json!(source));
+            };
+            let path = self.paths.runtime_home.join("channel-bindings.sqlite");
+            let mut bound = std::collections::HashSet::<String>::new();
+            if path.try_exists()? {
+                let db = crate::history::read_only(&path)?;
+                let mut query = db.prepare("SELECT DISTINCT channel FROM bindings")?;
+                for id in query.query_map([], |row| row.get(0))? {
+                    bound.insert(id?);
+                }
+            }
+            return Ok(json!(
+                catalog.cc_switch_plan(&source, selected, |id| bound.contains(id))?
+            ));
         }
         let db = Self::bindings(&self.paths.runtime_home)?;
         let mut counts: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
@@ -305,8 +332,14 @@ impl Channels {
         match field("action") {
             "list" => {}
             "ccSwitch" => {
-                catalog.import_channels(&source, &change["selected"])?;
-                self.save(&catalog)?;
+                if catalog.import_channels(
+                    &source,
+                    &change["selected"],
+                    &change["confirmation"],
+                    |id| counts.contains_key(id),
+                )? {
+                    self.save(&catalog)?;
+                }
             }
             "save" => {
                 let name = field("name");
@@ -398,7 +431,7 @@ impl Channels {
                 let bound = counts.get(id);
                 let keys:Vec<_> = c.keys.iter().map(|(key_id,key)| json!({
                     "id":key_id,"name":key.name,"bound":bound.and_then(|m|m.get(key_id)).copied().unwrap_or_default()
-                })).collect();
+                })).chain(c.pending_keys.iter().map(|(id, name)| json!({"id":id,"name":name,"bound":0,"pending":true}))).collect();
                 json!({
                     "id":id,"name":c.name,"base":c.base,"needsKey":c.keys.is_empty(),
                     "keys":keys,"roundRobin":c.round_robin,"defaultKeyId":c.default_key,
@@ -855,61 +888,78 @@ mod tests {
             .into()
     }
 
+    fn cc_switch_db(path: &Path) -> Connection {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE providers(id TEXT PRIMARY KEY, name TEXT, app_type TEXT, sort_index INTEGER, settings_config TEXT, meta TEXT);
+             INSERT INTO providers VALUES('other-app', '其他应用', 'claude', 0, '{}', '{}');",
+        )
+        .unwrap();
+        db
+    }
+
+    fn add_cc_source(db: &Connection, id: &str, name: &str, config: &str, key: Value, meta: &str) {
+        db.execute(
+            "INSERT INTO providers VALUES(?1,?2,'codex',NULL,?3,?4)",
+            params![
+                id,
+                name,
+                json!({"config":config,"auth":{"OPENAI_API_KEY":key}}).to_string(),
+                meta
+            ],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn cc_switch_only_previews_compatible_codex_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let channels = local(dir.path());
         let path = dir.path().join("test.db");
-        assert!(channels.cc_switch_rows(&path).is_err());
+        assert!(channels.cc_switch_rows(&path, None, false).is_err());
         assert!(!path.exists());
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(
-            "CREATE TABLE providers(id INTEGER PRIMARY KEY, name TEXT, app_type TEXT, sort_index INTEGER, settings_config TEXT, meta TEXT);
-             INSERT INTO providers VALUES(1, '其他', 'claude', 0, '{}', '{}');
-             INSERT INTO providers VALUES(2, '异常', 'codex', 5, '{', '{}');",
-        )
-        .unwrap();
+        let db = cc_switch_db(&path);
         let config = r#"model_provider = "chosen"
 [model_providers.unused]
 base_url = "https://unused.example/v1"
+experimental_bearer_token = "unused-fixture-key"
 [model_providers.chosen]
-base_url = "https://chosen.example/v1/"
+base_url = "https://CHOSEN.example:443/v1/"
 wire_api = "responses"
 "#;
-        for (index, name, text, meta) in [
-            (1, "工作", config, "{}"),
-            (2, "备用", "base_url='https://other.example/v1'", "{}"),
-            (3, "其他协议", config, r#"{"apiFormat":"openai_chat"}"#),
+        for (id, name, config, meta) in [
+            ("a", "工作", config, "{}"),
+            ("b", "工作", "base_url='https://other.example/v1'", "{}"),
+            ("c", "其他协议", config, r#"{"apiFormat":"openai_chat"}"#),
             (
-                4,
+                "d",
                 "带参数",
                 "base_url='https://one.example/v1?private=omit'",
                 "{}",
             ),
-            (6, "工作", config, "{}"),
-            (7, "本服务", "base_url='http://127.0.0.1:4319/v1'", "{}"),
+            ("e", "托管", config, r#"{"providerType":"codex_oauth"}"#),
+            ("f", "本服务", "base_url='http://127.0.0.1:4319/v1'", "{}"),
+            ("g", "完整端点", config, r#"{"isFullUrl":true}"#),
+            ("h", "无效", "not TOML", "{}"),
         ] {
-            let settings = json!({"config":text,"auth":{"example":"fixture-private"}});
-            db.execute(
-                "INSERT INTO providers(name,app_type,sort_index,settings_config,meta) VALUES(?,'codex',?,?,?)",
-                rusqlite::params![name,index,settings.to_string(),meta],
-            )
-            .unwrap();
+            add_cc_source(&db, id, name, config, json!("fixture-private"), meta);
         }
         drop(db);
         let before = fs::read(&path).unwrap();
-        let rows = channels.cc_switch_rows(&path).unwrap();
-        let preview = Catalog::default().preview_channels(rows);
-        assert_eq!(preview.as_array().unwrap().len(), 7);
+        let preview = json!(channels.cc_switch_rows(&path, None, false).unwrap());
+        assert_eq!(preview.as_array().unwrap().len(), 8);
         assert_eq!(preview[0]["base"], "https://chosen.example/v1");
         assert_eq!(preview[1]["base"], "https://other.example/v1");
-        assert!(preview[0]["reason"].is_null());
+        assert!(preview.as_array().unwrap()[..2]
+            .iter()
+            .all(|row| row["reason"].is_null()));
         assert!(preview.as_array().unwrap()[2..]
             .iter()
             .all(|row| row["reason"].is_string()));
         for excluded in [
             "unused.example",
             "fixture-private",
+            "unused-fixture-key",
             "private=omit",
             "127.0.0.1",
         ] {
@@ -920,69 +970,236 @@ wire_api = "responses"
     }
 
     #[test]
-    fn cc_switch_import_needs_a_key_before_routing_and_keeps_existing_bindings() {
+    fn cc_switch_groups_selected_rows_and_keeps_equal_values_and_pending_labels() {
         let dir = tempfile::tempdir().unwrap();
         let channels = local(dir.path());
-        let source = || {
-            ["one", "two", "three"].map(|name| {
-                channels.cc_switch_candidate(
-                    name,
-                    &format!("base_url='https://{name}.example/v1'"),
-                    None,
-                )
-            })
-        };
-        let rows = source();
-        let selected = json!([rows[0], rows[1]]);
+        let path = dir.path().join("test.db");
+        let db = cc_switch_db(&path);
+        let base = "https://fixture.example/v1";
+        let config = "base_url='https://fixture.example/v1'";
+        for (id, name, credential) in [
+            ("one", "条目", json!("equal-fixture")),
+            ("two", "条目", json!("equal-fixture")),
+            ("three", "待填写", json!("invalid fixture")),
+            ("unselected", "未勾选", json!("unselected-fixture")),
+        ] {
+            add_cc_source(&db, id, name, config, credential, "{}");
+        }
+        let ids = ["one", "two", "three"].map(str::to_owned);
+        let preview = channels.cc_switch_rows(&path, Some(&ids), false).unwrap();
+        let selected = json!(preview);
         let mut catalog = Catalog::default();
+        let plan = json!(catalog
+            .cc_switch_plan(&preview, &selected, |_| false)
+            .unwrap());
+        assert_eq!(plan[0]["entries"].as_array().unwrap().len(), 3);
+        assert!(catalog.channels.is_empty());
+        let source = channels.cc_switch_rows(&path, Some(&ids), true).unwrap();
+        assert_eq!(json!(source), selected);
         let mut stale = selected.clone();
-        stale[1]["base"] = json!("https://stale.example");
-        assert!(catalog.import_channels(&rows, &stale).is_err());
-        assert!(channels.read().unwrap().channels.is_empty());
-        let mut catalog = channels.read().unwrap();
-        catalog.import_channels(&rows, &selected).unwrap();
+        stale[1]["base"] = json!("https://stale.example/v1");
+        assert!(catalog
+            .import_channels(&source, &stale, &plan, |_| false)
+            .is_err());
+        assert!(catalog
+            .import_channels(&source, &selected, &json!([]), |_| false)
+            .is_err());
+        assert!(catalog.channels.is_empty());
+        assert!(catalog
+            .import_channels(&source, &selected, &plan, |_| false)
+            .unwrap());
+        let id = catalog.default.clone();
+        let channel = &catalog.channels[&id];
+        assert_eq!(channel.base, base);
+        assert_eq!(channel.keys.len(), 2);
+        assert_eq!(channel.keys[&channel.default_key].name, "条目");
+        assert_eq!(
+            channel
+                .keys
+                .values()
+                .map(|key| key.name.as_str())
+                .collect::<Vec<_>>(),
+            ["条目", "条目 (2)"]
+        );
+        assert!(channel
+            .keys
+            .values()
+            .all(|key| key.value == "equal-fixture"));
+        assert_eq!(channel.pending_keys.values().next().unwrap(), "待填写");
+        let pending_id = channel.pending_keys.first().unwrap().0.clone();
         channels.save(&catalog).unwrap();
-        let list = channels.manage(json!({"action":"list"})).unwrap();
-        assert_eq!(list["enabled"], false);
-        assert_eq!(list["defaultId"], "");
-        assert_eq!(list["channels"].as_array().unwrap().len(), 2);
-        assert_eq!(list["channels"][0]["needsKey"], true);
+        let visible = channels.manage(json!({"action":"list"})).unwrap();
+        assert_eq!(visible["enabled"], false);
+        assert_eq!(visible["channels"][0]["keys"][2]["pending"], true);
+        assert!(!visible.to_string().contains("equal-fixture"));
+        assert!(!serde_json::to_string(&catalog)
+            .unwrap()
+            .contains("unselected-fixture"));
+
+        let repeated = json!(catalog
+            .cc_switch_plan(&preview, &selected, |_| false)
+            .unwrap());
+        assert!(!catalog
+            .import_channels(&source, &selected, &repeated, |_| false)
+            .unwrap());
+        db.execute(
+            "UPDATE providers SET settings_config=json_set(settings_config,'$.auth.OPENAI_API_KEY',?1) WHERE id='one'",
+            ["source-replacement-fixture"],
+        ).unwrap();
+        db.execute("UPDATE providers SET settings_config=?1 WHERE id='three'", [json!({
+            "config": "base_url='https://fixture.example/v1'\nexperimental_bearer_token='filled-fixture'",
+            "auth":{"tokens":{"access_token":"unused-oauth-fixture"}}
+        }).to_string()]).unwrap();
+        let source = channels.cc_switch_rows(&path, Some(&ids), true).unwrap();
+        assert!(catalog
+            .import_channels(&source, &selected, &repeated, |_| false)
+            .unwrap());
+        assert_eq!(
+            catalog.channels[&id].keys[&pending_id].value,
+            "filled-fixture"
+        );
+        assert_eq!(
+            catalog.channels[&id].keys[&catalog.channels[&id].default_key].value,
+            "equal-fixture"
+        );
+        assert!(catalog.channels[&id].pending_keys.is_empty());
+    }
+
+    #[test]
+    fn cc_switch_confirms_legacy_empty_channel_merge_and_preserves_default_and_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let channels = local(dir.path());
+        let path = dir.path().join("test.db");
+        let db = cc_switch_db(&path);
+        let base = "https://fixture.example/v1";
+        for (id, name) in [("one", "甲"), ("two", "乙"), ("three", "丙")] {
+            add_cc_source(
+                &db,
+                id,
+                name,
+                "base_url='https://fixture.example/v1'",
+                json!("import-fixture"),
+                "{}",
+            );
+        }
+        let ids = ["one", "two", "three"].map(str::to_owned);
+        let source = channels.cc_switch_rows(&path, Some(&ids), true).unwrap();
+        let selected = json!(source);
+        let default = add(&channels, "现用", base);
+        let second = add(&channels, "其他有密钥", base);
+        let mut catalog = channels.read().unwrap();
+        let key = catalog.channels[&default].default_key.clone();
+        let binding = Destination {
+            channel_id: default.clone(),
+            channel_key_id: Some(key.clone()),
+        };
+        Channels::bind_first(&channels.paths.runtime_home, "chat", &binding).unwrap();
+        for (id, name) in [
+            ("legacy-a", "甲"),
+            ("legacy-b", "乙"),
+            ("legacy-c", "丙"),
+            ("unselected-empty", "另一个空渠道"),
+        ] {
+            catalog.channels.insert(
+                id.into(),
+                Channel {
+                    name: name.into(),
+                    base: base.into(),
+                    ..Channel::default()
+                },
+            );
+        }
+        let plan = json!(catalog
+            .cc_switch_plan(&source, &selected, |id| id == default)
+            .unwrap());
+        assert_eq!(plan[0]["targetId"], default);
+        assert_eq!(plan[0]["merge"].as_array().unwrap().len(), 3);
+        assert_eq!(plan[0]["retain"].as_array().unwrap().len(), 2);
+        assert!(catalog
+            .import_channels(&source, &selected, &plan, |id| id == "legacy-b")
+            .is_err());
+        assert_eq!(catalog.channels.len(), 6);
+        assert!(catalog
+            .import_channels(&source, &selected, &plan, |id| id == default)
+            .unwrap());
+        channels.save(&catalog).unwrap();
+        assert_eq!(catalog.channels.len(), 3);
+        assert_eq!(catalog.default, default);
+        assert_eq!(catalog.channels[&default].default_key, key);
+        assert_eq!(catalog.channels[&default].keys[&key].value, "synthetic-key");
+        assert_eq!(catalog.channels[&default].keys.len(), 4);
+        assert_eq!(catalog.channels[&second].keys.len(), 1);
+        assert!(catalog.channels.contains_key("unselected-empty"));
+        let bindings = Channels::bindings(&channels.paths.runtime_home).unwrap();
+        assert_eq!(
+            Channels::binding(&bindings, "chat")
+                .unwrap()
+                .unwrap()
+                .choice,
+            binding
+        );
+    }
+
+    #[test]
+    fn cc_switch_reimport_reuses_first_empty_channel_and_preserves_pending_until_filled() {
+        let dir = tempfile::tempdir().unwrap();
+        let channels = local(dir.path());
+        let path = dir.path().join("test.db");
+        let db = cc_switch_db(&path);
+        let base = "https://fixture.example/v1";
+        for (id, name) in [("one", "甲"), ("two", "乙"), ("three", "丙")] {
+            add_cc_source(
+                &db,
+                id,
+                name,
+                "base_url='https://fixture.example/v1'",
+                Value::Null,
+                "{}",
+            );
+        }
+        let ids = ["one", "two", "three"].map(str::to_owned);
+        let source = channels.cc_switch_rows(&path, Some(&ids), true).unwrap();
+        let selected = json!(source);
+        let mut catalog = Catalog::default();
+        let mut original = Vec::new();
+        for name in ["甲", "乙", "丙"] {
+            let id = Uuid::new_v4().to_string();
+            catalog.channels.insert(
+                id.clone(),
+                Channel {
+                    name: name.into(),
+                    base: base.into(),
+                    ..Channel::default()
+                },
+            );
+            original.push(id);
+        }
+        let target = &original[0];
+        let plan = json!(catalog
+            .cc_switch_plan(&source, &selected, |_| false)
+            .unwrap());
+        assert_eq!(plan[0]["targetId"], *target);
+        assert_eq!(plan[0]["merge"].as_array().unwrap().len(), 2);
+        assert!(catalog
+            .import_channels(&source, &selected, &plan, |_| false)
+            .unwrap());
+        assert_eq!(catalog.channels.len(), 1);
+        assert!(catalog.require(target).is_err());
+        assert!(catalog.default.is_empty());
+        channels.save(&catalog).unwrap();
         assert!(channels.manage(json!({"action":"enable"})).is_err());
-        let pending = &list["channels"][0]["id"];
-        let ready = &list["channels"][1]["id"];
-        assert!(channels
-            .manage(json!({"action":"default","id":pending}))
-            .is_err());
-        let mut save =
-            json!({"action":"save","id":ready,"name":"two","base":"https://two.example/v1"});
-        assert!(channels.manage(save.clone()).is_err());
-        save["key"] = json!("synthetic-only");
-        assert_eq!(channels.manage(save).unwrap()["defaultId"], *ready);
-        channels.manage(json!({"action":"enable"})).unwrap();
-        let choices = channels.choices(None, None).unwrap();
-        assert_eq!(choices["channels"].as_array().unwrap().len(), 1);
-        assert_eq!(choices["channels"][0]["id"], *ready);
-        let first = ready.as_str().unwrap();
-        channels
-            .check_destination(Some("chat"), &Destination::automatic(first))
+        let pending = &catalog.channels[target].pending_keys;
+        let keys: Vec<_> = pending.iter().enumerate().map(|(index, (id, name))| {
+            json!({"id":id,"name":name,"key":if index == 0 { "manual-fixture" } else { "" }, "default":index == 0})
+        }).collect();
+        let visible = channels
+            .manage(json!({"action":"save","id":target,"name":"甲","base":base,"keys":keys}))
             .unwrap();
-        assert!(channels
-            .bind(
-                "chat",
-                &Destination::automatic(pending.as_str().unwrap()),
-                &Destination::automatic(first)
-            )
-            .is_err());
-        let mut catalog = channels.read().unwrap();
-        assert!(catalog.preview_channels(source().into())[0]["reason"].is_string());
-        assert!(catalog.import_channels(&rows, &selected).is_err());
-        catalog.import_channels(&rows, &json!([rows[2]])).unwrap();
-        channels.save(&catalog).unwrap();
-        assert_eq!(channels.read().unwrap().default, first);
-        assert_eq!(channels.associated(first).unwrap(), vec!["chat"]);
-        channels
-            .manage(json!({"action":"delete","id":pending}))
-            .unwrap();
+        assert_eq!(visible["defaultId"], *target);
+        let saved = channels.read().unwrap();
+        assert_eq!(saved.channels[target].keys.len(), 1);
+        assert_eq!(saved.channels[target].pending_keys.len(), 2);
+        assert!(!visible.to_string().contains("manual-fixture"));
     }
 
     #[test]

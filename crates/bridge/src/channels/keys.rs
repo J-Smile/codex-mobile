@@ -12,6 +12,10 @@ pub(super) struct ApiKey {
     pub value: String,
 }
 
+pub(super) fn valid_api_key(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 // 对话选择只含编号。未指定 Key 时，首次分配的结果另存于绑定表。
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,13 +94,18 @@ impl Channel {
         let mut names = HashSet::new();
         for row in rows {
             let id = row["id"].as_str().unwrap_or_default();
+            let pending = original.is_some_and(|channel| channel.pending_keys.contains_key(id));
             let old = if id.is_empty() {
                 None
             } else {
                 if !seen.insert(id) {
                     return Err(stale());
                 }
-                Some(original.and_then(|c| c.keys.get(id)).ok_or_else(stale)?)
+                let old = original.and_then(|c| c.keys.get(id));
+                if old.is_none() && !pending {
+                    return Err(stale());
+                }
+                old
             };
             if row["remove"] == true {
                 if bound_keys.contains_key(id) {
@@ -114,6 +123,10 @@ impl Channel {
                 ));
             }
             let mut value = row["key"].as_str().unwrap_or_default().trim();
+            if pending && value.is_empty() && row["default"] != true {
+                channel.pending_keys.insert(id.to_owned(), label.to_owned());
+                continue;
+            }
             if value.is_empty() {
                 value = old
                     .filter(|_| original.is_some_and(|c| c.base == base))
@@ -121,7 +134,7 @@ impl Channel {
                     .value
                     .as_str();
             }
-            if !value.bytes().all(|b| b.is_ascii_graphic()) {
+            if !valid_api_key(value) {
                 return Err(BridgeError::invalid("请检查 API Key。"));
             }
             let id = if id.is_empty() {
@@ -143,7 +156,7 @@ impl Channel {
                 },
             );
         }
-        if original.is_some_and(|c| seen.len() != c.keys.len()) {
+        if original.is_some_and(|c| seen.len() != c.keys.len() + c.pending_keys.len()) {
             return Err(stale());
         }
         if channel.default_key.is_empty() {

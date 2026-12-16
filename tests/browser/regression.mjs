@@ -1333,11 +1333,11 @@ try {
       const chat = await page.locator('.chat-pane').boundingBox();
       const compose = await input.boundingBox();
       assert.ok(nav.x + nav.width <= chat.x && compose.x >= chat.x && compose.y + compose.height <= viewport.height);
-      assert.equal(await row.evaluate(el => el.closest('.catalog-row').getBoundingClientRect().height), 52, '桌面聊天行保持虚拟列表行高');
-      assert.equal((await row.boundingBox()).height, 48, '相邻聊天按钮之间保留 4 像素间距');
-      const rowTitle = await row.locator('.thread-title').boundingBox();
-      const rowProject = await row.locator('.browser-thread-copy small').boundingBox();
-      assert.ok(rowTitle.y + rowTitle.height <= rowProject.y + 1, '聊天标题和所属项目分两行显示');
+      assert.equal(await row.evaluate(el => el.closest('.catalog-row').getBoundingClientRect().height), 32, '桌面单行目录与虚拟行高一致');
+      assert.equal((await row.boundingBox()).height, 30);
+      await row.hover();
+      assert.equal(await row.locator('time, .browser-thread-copy small > span').count(), 0);
+      assert.equal(await page.locator('.navigation-pane .catalog-manage').count(), 0);
       assert.equal(await page.locator('.project-heading').count(), 0, '统一列表不再渲染项目预览树');
       const projectFilter = page.locator('.project-filter');
       await projectFilter.focus();

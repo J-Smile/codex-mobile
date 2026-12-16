@@ -62,6 +62,25 @@ test('改词期间旧结果不能点击打开，当前结果到达后恢复操�
   assert.equal(f.emitted[0][0], 'select');
 });
 
+test('桌面管理快捷键只打开目标聊天的面板，旧结果和手机不响应', async t => {
+  const f = fixture(t, { desktop: true });
+  const thread = f.catalog.threads.value[1];
+  const opener = { isConnected: true, focus() { document.activeElement = this; } };
+  let intercepted = 0;
+  const open = (key, shiftKey = false) => f.app.resultKeys({
+    key, shiftKey, currentTarget: opener, preventDefault() { intercepted++; },
+  }, thread);
+  open('ContextMenu');
+  open('F10', true);
+  f.catalog.stale.value = true;
+  open('ContextMenu');
+  f.catalog.stale.value = false;
+  f.props.desktop = false;
+  open('F10', true);
+  assert.equal(intercepted, 2);
+  assert.deepEqual(f.emitted.map(([event, target]) => [event, target]), [['manage', thread], ['manage', thread]]);
+});
+
 test('管理对话结束后保留原行，行移除后焦点移到旁边，并跳过置顶标题', async t => {
   const f = fixture(t);
   const catalogRows = [{ ...entries(1)[0], pinnedIndex: 1 }, ...entries(4).slice(1)];
