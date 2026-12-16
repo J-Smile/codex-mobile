@@ -106,7 +106,7 @@ try {
       const attention = waitingRow.getByText('需要我处理', { exact: true });
       await attention.waitFor();
       assert.equal(await waitingRow.getByText('执行中', { exact: true }).isVisible(), true);
-      assert.equal(await waitingRow.locator('.thread-unread').isVisible(), true);
+      assert.equal(await waitingRow.locator('.thread-unread').isVisible(), !desktop);
       assert.equal(await page.locator('.navigation-pane .thread-attention').count(), 1);
       if (desktop) {
         await waitingRow.hover();
@@ -129,7 +129,7 @@ try {
       state.waitingFlags = []; state.publishCatalog();
       await attention.waitFor({ state: 'detached' });
       assert.equal(await waitingRow.getByText('执行中', { exact: true }).isVisible(), true);
-      assert.equal(await waitingRow.locator('.thread-unread').isVisible(), true);
+      assert.equal(await waitingRow.locator('.thread-unread').isVisible(), !desktop);
       assert.equal(state.threadStreams, 0, '目录可以撤回等待状态，无需打开任何聊天');
       state.snapshotGate = Promise.withResolvers();
       await page.locator('.navigation-pane .browser-thread').first().click();

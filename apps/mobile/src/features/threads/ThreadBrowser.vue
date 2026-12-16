@@ -168,7 +168,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
         <template v-for="(row, index) in visibleRows" :key="row.id">
           <button v-if="row.kind === 'heading'" type="button" class="pinned-heading" :aria-expanded="pinnedOpen !== false" @click="emit('update:pinnedOpen', pinnedOpen === false)"><span><Pin v-if="desktop" aria-hidden="true" />置顶</span><component :is="desktop ? ChevronRight : ArrowRight" :class="{ expanded: pinnedOpen !== false }" aria-hidden="true" /></button>
           <div v-else class="catalog-row" :class="{ 'last-pin': desktop && row.id === pins.at(-1)?.id }">
-            <button type="button" :data-row-index="start + index" :class="['thread-button', 'browser-thread', { selected: desktop && selectedId === row.thread.id }]" :aria-current="desktop && selectedId === row.thread.id ? 'true' : undefined" :aria-keyshortcuts="desktop ? 'Shift+F10 ContextMenu' : undefined" :title="row.thread.title" @contextmenu.prevent="manage(row.thread, $event)" @keydown="resultKeys($event, row.thread)" @click="select(row.thread)">
+            <button type="button" :data-row-index="start + index" :class="['thread-button', 'browser-thread', { selected: desktop && selectedId === row.thread.id }]" :aria-current="desktop && selectedId === row.thread.id ? 'true' : undefined" :aria-description="desktop && row.thread.isUnread ? '有未读回复' : undefined" :aria-keyshortcuts="desktop ? 'Shift+F10 ContextMenu' : undefined" :title="row.thread.title" @contextmenu.prevent="manage(row.thread, $event)" @keydown="resultKeys($event, row.thread)" @click="select(row.thread)">
               <ChatDotRound v-if="!desktop" class="browser-thread-icon" aria-hidden="true" />
               <span class="browser-thread-copy">
                 <span class="thread-title">{{ row.thread.title || '未命名聊天' }}</span>
@@ -178,10 +178,8 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
                 </small>
               </span>
               <span class="browser-thread-detail">
-                <span class="browser-thread-flags">
-                  <span v-if="threadActive(row.thread)" class="thread-executing" title="执行中"><LoaderCircle v-if="desktop" class="is-spin" :size="14" aria-hidden="true" /><span :class="{ 'sr-only': desktop }">执行中</span></span>
-                  <span v-if="row.thread.isUnread" class="thread-unread" title="有未读回复"><span class="sr-only">有未读回复</span></span>
-                </span>
+                <span v-if="threadActive(row.thread)" class="thread-executing" title="执行中"><LoaderCircle v-if="desktop" class="is-spin" :size="14" aria-hidden="true" /><span :class="{ 'sr-only': desktop }">执行中</span></span>
+                <span v-if="!desktop && row.thread.isUnread" class="thread-unread" title="有未读回复"><span class="sr-only">有未读回复</span></span>
                 <time v-if="!compact && row.thread.updatedAt">{{ relativeTime(row.thread.updatedAt) }}</time>
               </span>
             </button>
@@ -209,7 +207,6 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
 .catalog-row > .browser-thread { flex: 1; min-width: 0; }
 .browser-list nav { display: flex; flex-direction: column; }
 .browser-thread-detail { display: flex; flex: none; flex-direction: column; align-items: flex-end; gap: 3px; }
-.browser-thread-flags { display: contents; }
 .browser-thread-icon { width: 18px; height: 18px; flex: none; }
 .browser-thread-detail time { color: var(--muted); font-size: 10px; font-weight: 400; }
 .browser-thread-detail .thread-executing { width: auto; font-size: 11px; }
@@ -245,8 +242,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
 @media (prefers-reduced-motion: reduce) { .desktop-catalog .thread-executing svg { animation: none; } }
 .desktop-catalog .catalog-status-bar { min-height: 32px; padding-inline: 18px; }
 .desktop-catalog .browser-thread-detail time { font-size: 11px; font-variant-numeric: tabular-nums; }
-.desktop-catalog .browser-thread-flags { display: flex; align-items: center; gap: 4px; }
-.desktop-catalog .browser-thread-flags:empty, .desktop-catalog .browser-thread-detail:not(:has(time, .thread-executing, .thread-unread)) { display: none; }
+.desktop-catalog .browser-thread-detail:empty { display: none; }
 .thread-browser { --catalog-inset: clamp(16px, 5vw, 24px); display: flex; flex: 1; flex-direction: column; min-height: 0; height: 100%; background: var(--sidebar); }
 .browser-search { display: flex; align-items: center; gap: 8px; min-height: 46px; margin: 6px var(--catalog-inset) 0; padding-left: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--page); color: var(--muted); }
 .browser-search > svg { width: 16px; height: 16px; }

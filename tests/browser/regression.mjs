@@ -1211,9 +1211,10 @@ try {
       assert.equal(await unopenedRows.locator('.thread-executing').count(), 1, '未打开聊天自动发现运行状态');
       scenario.catalogStatus = 'idle';
       scenario.catalogUnread = true;
-      await unopenedRows.locator('.thread-unread').first().waitFor({ state: 'attached', timeout: 5_000 });
+      await unopenedRows.and(page.locator('[aria-description="有未读回复"]')).waitFor({ state: 'attached', timeout: 5_000 });
       assert.equal(await unopenedRows.locator('.thread-executing').count(), 0);
-      assert.equal(await unopenedRows.locator('.thread-unread').count(), 1, '完成后的真实未读回复同步到列表');
+      assert.equal(await unopenedRows.locator('.thread-unread').count(), 0, '桌面未读聊天不显示蓝点');
+      assert.equal(await unopenedRows.locator('.browser-thread-detail').isVisible(), false, '空闲未读行不占用标题空间');
       assert.equal(calls.some(call => call.scenario === scenario.name && call.viewport === viewport.width && call.path === '/api/threads/' + referencedChat.id + '/events'), false, '刷新目录不点击或订阅未打开聊天');
       await page.locator('.turn-duration').getByText('用时 1 分钟 22 秒', { exact: true }).waitFor();
       await page.getByText('正在核对合成项目的构建记录。', { exact: true }).waitFor();
