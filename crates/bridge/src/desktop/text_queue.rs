@@ -190,7 +190,7 @@ impl Desktop {
         prompt: String,
         delivery: Arc<Delivery>,
         channels: &crate::channels::Channels,
-        expected: Option<&str>,
+        expected: Option<&crate::channels::Destination>,
     ) -> Result<Value> {
         let OperationIdentity {
             owner,

@@ -124,7 +124,7 @@ impl Catalog {
                 Channel {
                     name: row.name.clone(),
                     base: row.base.clone(),
-                    key: String::new(),
+                    ..Channel::default()
                 },
             );
         }

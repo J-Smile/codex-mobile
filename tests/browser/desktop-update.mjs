@@ -37,8 +37,8 @@ await context.addInitScript(() => {
   const catalog = {
     enabled: false, defaultId: 'first', received: false, conflict: false,
     channels: [
-      { id: 'first', name: '开发', base: 'https://one.example.com/v1', bound: 2 },
-      { id: 'second', name: '评审', base: 'https://two.example.com/v1', bound: 0 },
+      { id: 'first', name: '开发', base: 'https://one.example.com/v1', bound: 2, keys: [{ id: 'k1', name: 'Key 1', bound: 2 }], defaultKeyId: 'k1', roundRobin: false },
+      { id: 'second', name: '评审', base: 'https://two.example.com/v1', bound: 0, keys: [{ id: 'k2', name: 'Key 1', bound: 0 }], defaultKeyId: 'k2', roundRobin: false },
     ],
   };
   Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { fixture.clipboard = text; } } });
@@ -57,13 +57,22 @@ await context.addInitScript(() => {
           { name: '工作台', base: 'https://work.example/v1', reason: null },
           { name: '开发', base: 'https://one.example.com/v1', reason: '已有同名渠道' },
         ];
-        for (const row of args.change.selected) catalog.channels.push({ ...row, id: row.name, bound: 0, needsKey: true });
+        for (const row of args.change.selected) catalog.channels.push({ ...row, id: row.name, bound: 0, needsKey: true, keys: [], defaultKeyId: '', roundRobin: false });
       }
       if (args.change.action === 'threads') return [
         { id: 'sample-thread', title: '更新界面', project: '工作台', active: true },
         { id: 'archived-thread', title: '旧聊天', project: '工作台', archived: true },
       ];
       if (args.change.action === 'default') catalog.defaultId = args.change.id;
+      if (args.change.action === 'save' && args.change.id) {
+        const channel = catalog.channels.find(item => item.id === args.change.id);
+        channel.keys = args.change.keys.filter(item => !item.remove).map((item, index) => {
+          const id = item.id || 'added-' + index;
+          if (item.default) channel.defaultKeyId = id;
+          return { id, name: item.name, bound: channel.keys.find(key => key.id === id)?.bound || 0 };
+        });
+        channel.roundRobin = args.change.roundRobin;
+      }
       if (args.change.action === 'enable') catalog.enabled = true;
       return structuredClone(catalog);
     }
@@ -176,6 +185,32 @@ try {
   await page.getByRole('button', { name: '编辑 开发' }).click();
   assert.equal(await page.locator('#channel-key').inputValue(), '');
   assert.equal(await page.locator('#channel-base').isEditable(), false);
+  const addKey = page.getByRole('button', { name: '添加 Key', exact: true });
+  const saveKeys = page.getByRole('button', { name: '保存', exact: true });
+  await addKey.click();
+  assert.equal(await saveKeys.isDisabled(), true);
+  await page.locator('#channel-key-1').fill('duplicate-fixture');
+  await addKey.click();
+  await page.locator('#channel-key-2').fill('duplicate-fixture');
+  await page.getByRole('radio', { name: '按顺序轮换' }).check();
+  await page.getByRole('button', { name: '设为默认 Key 2', exact: true }).click();
+  assert.equal(await page.getByRole('button', { name: '移除 Key 1' }).count(), 0);
+  await saveKeys.click();
+  await page.getByText('3 把 Key · 轮换').waitFor();
+  const changed = await page.evaluate(() => window.updateFixture.requests.findLast(row => row.args?.change?.action === 'save').args.change);
+  assert.equal(changed.base, 'https://one.example.com/v1');
+  assert.deepEqual(changed.keys.map(item => [item.key, item.default]), [['', false], ['duplicate-fixture', true], ['duplicate-fixture', false]]);
+  await page.getByRole('button', { name: '编辑 开发' }).click();
+  assert.deepEqual(await page.locator('.key-value').evaluateAll(rows => rows.map(row => row.value)), ['', '', '']);
+  await page.getByRole('button', { name: '移除 Key 2' }).click();
+  await page.getByRole('button', { name: '撤销移除' }).click();
+  assert.equal(await page.locator('.key-value').count(), 3);
+  await page.getByRole('radio', { name: '使用默认 Key' }).check();
+  await page.getByRole('button', { name: '移除 Key 3' }).click();
+  await saveKeys.click();
+  await page.getByText('2 把 Key · 固定默认').waitFor();
+  results.push({ id: 'CONTROL-033', scenario: 'channel-keys-edit-duplicates-undo-and-routing-mode', status: 'passed' });
+  await page.getByRole('button', { name: '编辑 开发' }).click();
   await page.keyboard.press('Escape');
   const defaults = page.getByRole('button', { name: '评审的更多操作' });
   await defaults.click();

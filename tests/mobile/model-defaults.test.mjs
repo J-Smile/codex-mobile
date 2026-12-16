@@ -45,6 +45,70 @@ const twoChannels = {
 };
 const options = routing => ({ recentModels: ['same-model'], efforts: ['high'], routing: structuredClone(routing) });
 
+function multiKey() {
+  const routing = structuredClone(twoChannels);
+  Object.assign(routing.channels[0], { keys: [{ id: 'one', name: '主用' }, { id: 'two', name: '备用' }], defaultKeyId: 'one', roundRobin: true });
+  return routing;
+}
+
+test('默认渠道可单独指定 Key，草稿仅带编号，切渠道清空选择，撤销后恢复', async t => {
+  const routing = multiKey();
+  const model = fixture(t, () => options(routing));
+  model.app.open.value = true;
+  await settled();
+  assert.equal(model.app.keyOptions.value[0].name, '自动 · 按顺序轮换');
+  assert.deepEqual(model.app.destination(), { channelId: 'work', expectedChannelId: 'work' });
+  model.app.keyId.value = 'two';
+  await model.app.save();
+  model.props.selection = model.events.at(-1)[1];
+  assert.deepEqual(model.props.selection, { channelId: 'work', channelKeyId: 'two' });
+  assert.deepEqual(model.app.destination(), model.props.selection);
+  await settled();
+  model.app.open.value = true;
+  await settled();
+  model.app.channel.value = 'personal';
+  assert.equal(model.app.keyId.value, '');
+  model.app.open.value = false;
+  assert.deepEqual(model.app.destination(), { channelId: 'work', channelKeyId: 'two' });
+  await settled();
+  routing.channels[0].keys.pop();
+  model.app.open.value = true;
+  await settled();
+  assert.throws(() => model.app.destination(), /确认/);
+  await model.app.save();
+  assert.match(model.app.error.value, /Key 不可用/);
+  model.app.keyId.value = '';
+  await model.app.save();
+  assert.deepEqual(model.events.at(-1), ['update:selection', { channelId: 'work' }]);
+});
+
+test('同渠道换 Key 受队列保护，超时只读回一次，另一端改选后须确认草稿', async t => {
+  const routing = { ...multiKey(), channelId: 'work', assignedKeyId: 'one' };
+  const model = fixture(t, (_, request) => {
+    if (request.method === 'POST') {
+      routing.channelKeyId = 'two';
+      routing.assignedKeyId = 'two';
+      throw Object.assign(new Error('超时'), { status: 408 });
+    }
+    return options(routing);
+  }, { newThread: false, thread: { id: 'chat' }, channelLocked: '队列中', hasDraft: true });
+  model.app.open.value = true;
+  await settled();
+  model.app.keyId.value = 'two';
+  await model.app.save();
+  assert.equal(model.calls.length, 1);
+  assert.equal(model.app.error.value, '队列中');
+  model.props.channelLocked = false;
+  await model.app.save();
+  assert.equal(model.calls.filter(c => c.method === 'POST').length, 1);
+  assert.deepEqual(model.app.destination(), { expectedChannelId: 'work', expectedChannelKeyId: 'two' });
+  model.props.recipient = model.events.findLast(([name]) => name === 'recipient')[1];
+  routing.channelKeyId = 'one';
+  model.props.refresh = 1;
+  await settled();
+  assert.throws(() => model.app.destination(), /请确认/);
+});
+
 test('启用后默认首轮显示具体渠道，输入期间默认改变必须保稿确认', async t => {
   const routing = structuredClone(twoChannels);
   const model = fixture(t, () => options(routing), { routingEnabled: true, hasDraft: true });

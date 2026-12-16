@@ -65,7 +65,7 @@ const searchShortcutLabel = /Mac/.test(window.navigator?.platform || '') ? '⌘ 
 const authenticated = ref(false);
 const channelRouting = ref(false);
 const channelRefresh = ref(0);
-const recipients = reactive<Record<string, { id: string; name: string } | undefined>>({});
+const recipients = reactive<Record<string, { id: string; name: string; keyId?: string } | undefined>>({});
 const modelPicker = ref<InstanceType<typeof ModelSettings>>();
 const capabilities = ref<Record<string, boolean>>({});
 const submissions = useSubmission(submissionContext);
@@ -641,9 +641,10 @@ function readModelDrafts(): Record<string, MessageModel> {
     const saved = JSON.parse(sessionStorage.getItem(modelDraftsStorageKey) || '{}');
     return Object.fromEntries(Object.entries(saved).flatMap(([key, value]) => {
       if (!value || typeof value !== 'object') return [];
-      const { model, thinking, channelId } = value as MessageModel;
+      const { model, thinking, channelId, channelKeyId } = value as MessageModel;
       const selection = { ...(typeof model === 'string' && model ? { model } : {}), ...(typeof thinking === 'string' && thinking ? { thinking } : {}),
-        ...(key.startsWith('new:') && typeof channelId === 'string' && channelId ? { channelId } : {}) };
+        ...(key.startsWith('new:') && typeof channelId === 'string' && channelId
+          ? { channelId, ...(typeof channelKeyId === 'string' && channelKeyId ? { channelKeyId } : {}) } : {}) };
       return Object.keys(selection).length ? [[key, selection]] : [];
     }));
   } catch { return {}; }

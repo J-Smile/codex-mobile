@@ -4,20 +4,21 @@ import { ArrowLeft, Download, Ellipsis, Monitor, Plus, RefreshCw } from '@lucide
 import { DropdownMenuContent, DropdownMenuItem, DropdownMenuRoot, DropdownMenuTrigger, SwitchRoot, SwitchThumb } from 'reka-ui';
 import { request } from './api';
 
-type Channel = { id: string; name: string; base: string; bound: number; needsKey?: boolean };
+type KeyInfo = { id: string; name: string; bound: number };
+type KeyDraft = KeyInfo & { row: string; key: string; remove: boolean };
+type Channel = KeyInfo & { base: string; needsKey: boolean; keys: KeyInfo[]; defaultKeyId: string; roundRobin: boolean };
 type Candidate = { name: string; base: string; reason: string | null };
 type Catalog = { enabled: boolean; channels: Channel[]; defaultId: string; received: boolean; conflict: boolean; restart: boolean; provider?: string };
 type Linked = { id: string; title: string; project: string; archived: boolean; active: boolean };
 const props = defineProps<{ computer?: string; returnTo?: string }>();
 const emit = defineEmits<{ openThread: [thread: string, channel: string]; back: [] }>();
 const catalog = ref<Catalog>();
-const editing = ref<Channel>();
+const editing = ref<Omit<Channel, 'keys'> & { keys: KeyDraft[] }>();
 const candidates = ref<Candidate[]>();
 const checked = ref<Candidate[]>([]);
 const available = computed(() => candidates.value?.filter(row => !row.reason) ?? []);
 const importButton = ref<HTMLButtonElement>();
 const selectAll = ref<HTMLInputElement>();
-const key = ref('');
 const typedName = ref(false);
 const busy = ref(false);
 const error = ref('');
@@ -31,7 +32,14 @@ const count = computed(() => catalog.value?.channels.reduce((n, item) => n + ite
 const stage = computed(() => catalog.value?.conflict ? '配置已变更' : catalog.value?.restart ? '待重启'
   : !catalog.value?.enabled ? '' : catalog.value.received ? '已接入' : '待接入');
 const original = computed(() => catalog.value?.channels.find(item => item.id === editing.value?.id));
-const keyRequired = computed(() => !original.value || original.value.needsKey || original.value.base !== editing.value?.base.replace(/\/+$/, ''));
+const addressChanged = computed(() => original.value && original.value.base !== editing.value?.base.replace(/\/+$/, ''));
+const activeKeys = computed(() => editing.value?.keys.filter(key => !key.remove) ?? []);
+const duplicateKeys = computed(() => {
+  const names = activeKeys.value.map(key => key.name.trim());
+  return new Set(names).size !== names.length;
+});
+const invalidKeys = computed(() => duplicateKeys.value || activeKeys.value.some(item =>
+  !item.name.trim() || ((!item.id || addressChanged.value) && !item.key.trim())));
 const otherDefault = computed(() => catalog.value?.channels.some(item => !item.needsKey && item.id !== catalog.value?.defaultId));
 const duplicate = computed(() => catalog.value?.channels.some(item => item.id !== editing.value?.id && item.name === editing.value?.name.trim()));
 const baseError = computed(() => {
@@ -59,7 +67,6 @@ function closeImport() {
 function cancel() {
   if (busy.value) return;
   if (candidates.value) closeImport();
-  key.value = '';
   editing.value = undefined;
   confirmAction.value = '';
   error.value = '';
@@ -70,8 +77,31 @@ function cancel() {
 function edit(channel?: Channel) {
   cancel();
   typedName.value = false;
-  editing.value = channel ? { ...channel } : { id: '', name: '', base: '', bound: 0 };
+  editing.value = channel
+    ? { ...channel, keys: channel.keys.map(key => ({ ...key, row: key.id, key: '', remove: false })) }
+    : { id: '', name: '', base: '', bound: 0, needsKey: true, keys: [], defaultKeyId: '', roundRobin: false };
+  if (!editing.value.keys.length) addKey();
   void nextTick(() => nameField.value?.focus());
+}
+function addKey() {
+  const draft = editing.value;
+  if (!draft) return;
+  let number = draft.keys.length + 1;
+  while (draft.keys.some(key => key.name.trim() === 'Key ' + number)) number++;
+  const row = crypto.randomUUID();
+  draft.keys.push({ id: '', row, name: 'Key ' + number, key: '', bound: 0, remove: false });
+  if (!draft.defaultKeyId) draft.defaultKeyId = row;
+}
+function removeKey(item: KeyDraft) {
+  const draft = editing.value;
+  if (!draft || item.bound || activeKeys.value.length < 2) return;
+  if (item.id) {
+    item.remove = true;
+    item.key = '';
+  } else {
+    draft.keys.splice(draft.keys.indexOf(item), 1);
+  }
+  if (draft.defaultKeyId === item.row) draft.defaultKeyId = activeKeys.value[0].row;
 }
 function confirm(action: string) {
   error.value = '';
@@ -89,7 +119,7 @@ async function showThreads(item: Channel) {
   finally { busy.value = false; }
 }
 async function change(action: string, id?: string) {
-  if (busy.value || (action === 'save' && (baseError.value || duplicate.value))) return;
+  if (busy.value || (action === 'save' && (baseError.value || duplicate.value || invalidKeys.value))) return;
   busy.value = true;
   error.value = '';
   try {
@@ -100,14 +130,15 @@ async function change(action: string, id?: string) {
       return;
     }
     const change = action === 'save' && editing.value
-      ? { action, id: editing.value.id, name: editing.value.name, base: editing.value.base, key: key.value }
+      ? { action, id: editing.value.id, name: editing.value.name, base: editing.value.base, roundRobin: editing.value.roundRobin,
+        keys: editing.value.keys.map(({ id, row, name, key, remove }) => remove ? { id, remove } :
+          { id, name, key, default: row === editing.value?.defaultKeyId }) }
       : action === 'import' ? { action: 'ccSwitch', selected: checked.value.map(({ name, base }) => ({ name, base })) }
       : { action, id };
     catalog.value = await request<Catalog>('channels', { change });
     if (action === 'import') closeImport();
     confirmAction.value = '';
     editing.value = undefined;
-    key.value = '';
   } catch (failure) {
     error.value = (failure as Error).message || '读取渠道失败';
   } finally { busy.value = false; }
@@ -130,7 +161,7 @@ onMounted(async () => {
   if (previous) await showThreads(previous);
 });
 onBeforeUnmount(() => {
-  key.value = '';
+  editing.value = undefined;
   window.removeEventListener('keydown', escape, true);
   window.removeEventListener('focus', refresh);
 });
@@ -197,13 +228,42 @@ onBeforeUnmount(() => {
         <p v-if="baseError" class="hint error-text" role="alert">{{ baseError }}</p>
         <button v-if="editing.bound" type="button" class="inline-link" @click="edit()">添加新渠道</button>
       </div></div>
-      <div class="settings-field"><label for="channel-key">API Key</label><div>
-        <input id="channel-key" v-model="key" type="password" autocomplete="new-password" :required="keyRequired" :placeholder="keyRequired ? '' : '留空保留原密钥'" />
-        <p v-if="editing.bound && key.trim()" class="hint">将更新 {{ editing.bound }} 个对话使用的密钥</p>
+      <div v-if="activeKeys.length > 1" class="settings-field"><span>新聊天自动分配</span><div>
+        <div class="key-modes">
+          <label><input v-model="editing.roundRobin" type="radio" name="key-mode" :value="false" />使用默认 Key</label>
+          <label><input v-model="editing.roundRobin" type="radio" name="key-mode" :value="true" />按顺序轮换</label>
+        </div>
+        <p class="hint">每条聊天固定使用分到的 Key，也可以在聊天里单独指定。</p>
+      </div></div>
+      <div class="settings-field key-field"><span>API Key</span><div>
+        <div v-for="(item, index) in editing.keys" :key="item.row" class="key-row">
+          <template v-if="item.remove">
+            <span class="hint">保存后移除「{{ item.name }}」</span>
+            <button type="button" class="inline-link" @click="item.remove = false">撤销移除</button>
+          </template>
+          <template v-else>
+            <input v-model="item.name" class="key-name" :aria-label="'Key 名称 ' + (index + 1)" maxlength="40" required autocomplete="off" />
+            <div class="key-actions">
+              <span v-if="item.bound" class="hint">{{ item.bound }} 个对话</span>
+              <template v-if="activeKeys.length > 1">
+                <span v-if="item.row === editing.defaultKeyId" class="default-mark">默认</span>
+                <button v-else type="button" class="inline-link" :aria-label="'设为默认 ' + item.name" @click="editing.defaultKeyId = item.row">设为默认</button>
+                <button v-if="!item.bound" type="button" class="inline-link" :aria-label="'移除 ' + item.name" @click="removeKey(item)">移除</button>
+              </template>
+            </div>
+            <input :id="index === 0 ? 'channel-key' : 'channel-key-' + index" v-model="item.key" class="key-value" type="password"
+              :aria-label="'API Key ' + (index + 1)" autocomplete="new-password" :required="!item.id || addressChanged"
+              :placeholder="!item.id || addressChanged ? '填写 API Key' : '留空保留原密钥'" />
+            <p v-if="item.bound && item.key.trim()" class="hint">将更新 {{ item.bound }} 个对话使用的密钥</p>
+          </template>
+        </div>
+        <p v-if="duplicateKeys" class="hint error-text" role="alert">请为每把 Key 使用不同名称</p>
+        <p v-if="addressChanged" class="hint">更改地址后，请重新填写所有保留的 Key。</p>
+        <button type="button" class="inline-link add-key" @click="addKey"><Plus />添加 Key</button>
       </div></div>
       <div class="form-actions">
         <button type="button" class="secondary-button" @click="cancel">取消</button>
-        <button class="primary-button" type="submit" :disabled="!!duplicate || !!baseError || !editing.name.trim() || (keyRequired && !key.trim())">保存</button>
+        <button class="primary-button" type="submit" :disabled="!!duplicate || !!baseError || !editing.name.trim() || invalidKeys">保存</button>
       </div>
     </form>
     <template v-else>
@@ -231,6 +291,7 @@ onBeforeUnmount(() => {
           <span class="channel-icon" aria-hidden="true" :data-tint="index % 3">{{ Array.from(item.name)[0]?.toUpperCase() }}</span>
           <button type="button" class="channel-label" :aria-label="'编辑 ' + item.name" :disabled="!!confirmAction" @click="edit(item)">
             <strong>{{ item.name }}</strong><span v-if="item.id === catalog.defaultId" class="default-mark">默认</span>
+            <span v-if="item.keys.length > 1" class="key-count">{{ item.keys.length }} 把 Key · {{ item.roundRobin ? '轮换' : '固定默认' }}</span>
             <span class="hint" :title="item.base">{{ item.base }}</span>
           </button>
           <button v-if="item.needsKey" class="channel-status inline-link" :disabled="!!confirmAction" @click="edit(item)">填写 API Key</button>
@@ -289,6 +350,18 @@ onBeforeUnmount(() => {
 .form-actions { display: flex; justify-content: end; padding-block: 12px; }
 .channel-list .form-actions button, .channel-confirm button { min-height: 36px; padding: 7px 16px; }
 .channel-list form { padding-top: 10px; }
+.key-field { align-items: start; }
+.key-field > span { padding-top: 9px; }
+.key-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.key-row + .key-row { border-top: 1px solid var(--border); margin-top: 16px; padding-top: 16px; }
+.key-row .key-value, .key-row p { grid-column: 1 / -1; }
+.key-modes, .key-modes label, .key-actions, .add-key { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.key-modes { gap: 8px 22px; margin-bottom: 6px; }
+.key-modes label { cursor: pointer; font-size: 14px; gap: 6px; }
+.key-modes input { width: 16px; height: 16px; margin: 0; padding: 0; accent-color: var(--link); }
+.key-actions .default-mark { margin: 0; }
+.add-key { margin-top: 8px; gap: 5px; }
+.key-count { display: inline-block; margin-left: 8px; font-size: 12px; color: var(--muted); }
 .channel-list input[readonly] { color: var(--muted); background: var(--panel); }
 .channel-list :is(input, button) { font-size: 14px; }
 .channel-list .channel-label { font-size: 15px; }
@@ -326,6 +399,9 @@ onBeforeUnmount(() => {
 }
 @media (prefers-reduced-motion: reduce) { .channel-thumb { transition: none; } }
 @container (max-width: 640px) {
+  .key-row { grid-template-columns: minmax(0, 1fr); }
+  .key-field > span { padding-top: 0; }
+  .key-actions:empty { display: none; }
   .channel-group .channel-row { margin-inline: 14px; }
   .channel-list .startup-row { flex-wrap: wrap; }
   .channel-heading .add-channel { min-height: 44px; }
