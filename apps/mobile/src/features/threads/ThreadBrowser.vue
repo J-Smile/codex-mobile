@@ -42,7 +42,7 @@ function onScroll() {
   scrollTop.value = element.scrollTop;
   viewportHeight.value = element.clientHeight;
   updateBrowsing();
-  if (!waitingForQuery.value && !stale.value && !error.value && !loading.value && nextCursor.value
+  if (!waitingForQuery.value && !stale.value && !error.value && !loading.value && !props.catalog.retrying && nextCursor.value
     && threads.value.length > 0 && element.scrollHeight - element.scrollTop - element.clientHeight < 240) void props.catalog.load();
 }
 function select(thread: DesktopThread) { if (!stale.value) emit('select', thread); }

@@ -429,7 +429,8 @@ const desktopUpgrade = useDesktopUpgrade(result => {
 const visibleNotice = computed(() => notice.value || (desktopUpgrade.reconnecting.value
   ? '正在等待升级后的连接…' : desktopUpgrade.upgrading.value ? desktopUpgrade.progress.value?.message || '电脑正在后台升级…' : ''));
 const visibleConnectionError = computed(() => !selectedId.value || streamStatus.value === 'connected' || desktopUpgrade.reconnecting.value ? '' : connectionError.value);
-const connectingLabel = computed(() => turns.value.length ? '正在同步对话' : '正在读取对话');
+const connectingLabel = computed(() => streamStatus.value === 'checking' ? '正在核对对话' : turns.value.length ? '正在同步对话' : '正在读取对话');
+const livePresentation = computed(() => streamStatus.value === 'connected' || streamStatus.value === 'checking');
 const navigationConnectionLabel = computed(() => {
   if (catalogError.value) return '连接待恢复';
   if (view.value !== 'chat' || !selectedId.value) return '当前电脑';
@@ -1480,6 +1481,7 @@ function pasteImages(event: ClipboardEvent) {
 }
 
 async function send() {
+  if (!newChat.value && streamStatus.value === 'checking') return;
   if (sendDisabledReason.value) { if (hasMessage.value) error.value = sendDisabledReason.value; return; }
   if (!hasMessage.value) {
     if (resumableTurn.value) await resumeTurn(resumableTurn.value.id);
@@ -1964,7 +1966,7 @@ onUnmounted(() => {
               <h1 :title="selectedThread?.title">{{ newChat ? '新对话' : selectedThread?.title || 'Codex' }}</h1>
               <span v-if="selectedId" :class="['header-status', { disconnected: streamStatus === 'disconnected' }]" role="status">
                 <span :class="['connection-dot', { online: streamStatus === 'connected' }]" aria-hidden="true"></span>
-                <span :class="{ 'sr-only': streamStatus === 'connected' }">{{ streamStatus === 'connected' ? capabilities.native ? '桌面同步' : '实时连接' : streamStatus === 'connecting' ? connectingLabel : streamStatus === 'history' ? '历史阅读' : '连接已断开' }}</span>
+                <span :class="{ 'sr-only': livePresentation }">{{ streamStatus === 'connected' ? capabilities.native ? '桌面同步' : '实时连接' : streamStatus === 'history' ? '历史阅读' : streamStatus === 'disconnected' ? '连接已断开' : connectingLabel }}</span>
               </span>
             </div>
             <div v-if="selectedProjectId" class="header-detail">
@@ -2033,7 +2035,7 @@ onUnmounted(() => {
               <h2>还没有消息</h2>
               <p>{{ capabilities.send ? '在下方输入第一条消息。' : '尚无已保存的消息，请在官方 Codex 查看。' }}</p>
             </section>
-            <TurnView v-for="(turn, index) in turns" :key="turn.id" :turn="turn" :defer-layout="!desktopWorkspace && index < turns.length - 12" :layout-width="historyLayoutWidth" :arrive="arrivingTurns.has(turn.id)" :thread-id="selectedId" :theme="theme" :live="view === 'chat' && !usagePresented && streamStatus === 'connected'" :cwd="selectedThread?.cwd" @rendered="scrollBottom()" />
+            <TurnView v-for="(turn, index) in turns" :key="turn.id" :turn="turn" :defer-layout="!desktopWorkspace && index < turns.length - 12" :layout-width="historyLayoutWidth" :arrive="arrivingTurns.has(turn.id)" :thread-id="selectedId" :theme="theme" :live="view === 'chat' && !usagePresented && livePresentation" :cwd="selectedThread?.cwd" @rendered="scrollBottom()" />
             <ItemView v-for="message in pendingBubbles" :key="message.requestId" class="message-arrival" :thread-id="selectedId" :theme="theme" :item="{ id: message.requestId, type: 'userMessage', content: [...(message.prompt ? [{ type: 'text', text: message.prompt }] : []), ...message.images.map(image => ({ type: 'image', url: image.url }))], pending: true, pendingLabel: message.accepted ? '已发送，等待同步…' : '正在发送…' }" />
           </template>
         </ImagePreview>
@@ -2047,7 +2049,7 @@ onUnmounted(() => {
         <p v-if="firstTurnPending" class="muted small" role="status">聊天已创建，等待官方首轮确认；不会重复创建。</p>
         <p v-else-if="selectedId && !capabilities.send" class="muted small" role="status">当前仅供阅读，草稿会保留。</p>
         <p v-else-if="draftImages.length && !capabilities.images" class="muted small" role="status">原生图片连接尚未就绪，草稿已保留。请在电脑客户端检查 Codex 连接，原生图片控制连接恢复后重试。</p>
-        <div v-if="currentOperation || operationsError || ((hasMessage || resumableTurn) && sendDisabledReason)" class="composer-status muted small" role="status">
+        <div v-if="currentOperation || operationsError || (streamStatus !== 'checking' && (hasMessage || resumableTurn) && sendDisabledReason)" class="composer-status muted small" role="status">
           <span>{{ operationsError || sendDisabledReason || '本聊天有一笔操作等待确认，草稿已保留。' }}</span>
           <div v-if="currentOperation || operationsError" class="composer-status-actions">
           <button type="button" class="text-button" @click="loadOperations">重新核对</button>

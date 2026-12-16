@@ -46,12 +46,14 @@ export function desktopEvents(url: string | (() => string)) {
   }
   const target = new EventTarget();
   const controller = new AbortController();
-  let retry: ReturnType<typeof setTimeout>;
+  let retry: ReturnType<typeof setTimeout> | undefined;
   let delay = 800;
   let lastEventId = '';
   const current = {
     addEventListener: target.addEventListener.bind(target),
     onerror: null as (() => void) | null,
+    // 自动恢复包括退避和等待首个完整事件，不能在收到 HTTP 响应头时就结束。
+    get retrying() { return retry !== undefined; },
     close() { clearTimeout(retry); controller.abort(); },
   };
   async function consume() {
@@ -71,9 +73,12 @@ export function desktopEvents(url: string | (() => string)) {
         if (controller.signal.aborted) return;
         clearTimeout(timeout);
         timeout = setTimeout(abort, 45_000);
-        if (type !== 'heartbeat' && type !== 'scope-error' && type !== 'desktop-error') delay = 800;
         const complete = parts.receive(type, data);
         if (!complete) continue;
+        if (complete.type !== 'heartbeat') {
+          retry = undefined;
+          if (complete.type !== 'scope-error' && complete.type !== 'desktop-error') delay = 800;
+        }
         target.dispatchEvent(new MessageEvent(complete.type, { data: complete.data }));
         if (id !== undefined) lastEventId = id;
         if (controller.signal.aborted) return;

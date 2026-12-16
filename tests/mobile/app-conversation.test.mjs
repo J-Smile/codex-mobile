@@ -275,6 +275,17 @@ test('委派按本次图片和模型投递，保留后来输入，入队不显�
   assert.deepEqual(app.draftImages.value.map(image => image.id), ['next']);
 });
 
+test('回前台核对期间按回车保留输入，不投递、不残留错误提示', async t => {
+  const app = fixture(t, assert.fail);
+  app.streamStatus.value = 'checking';
+  assert.equal(app.composerAction.value.disabled, true);
+  await app.send();
+  app.streamStatus.value = 'connected';
+  assert.equal(app.error.value, '');
+  assert.equal(app.draft.value, '未发送的草稿');
+  assert.equal(app.composerAction.value.disabled, false);
+});
+
 test('旧连接忙时不能静默改成追加，文字与图片草稿保留', async t => {
   const calls=[];
   const app=fixture(t,async(url,options)=>{calls.push(JSON.parse(options.body));return {queued:false};});

@@ -34,7 +34,10 @@ test('500条聊天只渲染可见窗口，手动靠近末尾才补页', async t 
   const f = fixture(t); await vue.nextTick();
   assert.ok(f.app.visibleRows.value.length <= 15);
   assert.equal(f.loaded(), 0);
-  f.element.scrollTop = 31_450; f.app.onScroll();
+  f.element.scrollTop = 31_450;
+  f.catalog.retrying = true; f.app.onScroll();
+  assert.equal(f.loaded(), 0, '自动补页不能中断目录的重试');
+  f.catalog.retrying = false; f.app.onScroll();
   assert.ok(f.app.start.value > 450); assert.ok(f.app.visibleRows.value.length <= 20);
   assert.equal(f.loaded(), 1);
   f.props.active = false; f.app.onScroll(); assert.equal(f.loaded(), 1);

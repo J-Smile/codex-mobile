@@ -92,7 +92,7 @@ export function useThreadStream(options: {
   queueError?: (message: string | null, threadId: string) => void;
   expired: () => void;
 }) {
-  const status = ref<'connecting' | 'connected' | 'disconnected' | 'history'>('connecting');
+  const status = ref<'connecting' | 'checking' | 'connected' | 'disconnected' | 'history'>('connecting');
   const interactionAuthority = ref<InteractionAuthority>(false);
   const loading = ref(false);
   const error = ref('');
@@ -106,6 +106,7 @@ export function useThreadStream(options: {
   let returnedFromBackground = false;
   // 桌面每 15 秒发送心跳，留三个周期确认静默断流。
   const quietTimeout = 45_000;
+  const retrying = () => stream && 'retrying' in stream && stream.retrying;
 
   function cancelSessionCheck() {
     const pending = sessionCheck;
@@ -153,7 +154,7 @@ export function useThreadStream(options: {
     }
   }
 
-  function connect() {
+  function connect(phase: 'connecting' | 'checking' = 'connecting') {
     close();
     if (document.hidden || options.active?.() === false || !options.authenticated() || !options.threadId()) return;
     const threadId = options.threadId();
@@ -164,7 +165,7 @@ export function useThreadStream(options: {
     const current = desktopEvents(url);
     stream = current;
     lastActivity = Date.now();
-    status.value = 'connecting';
+    status.value = phase;
     error.value = '';
     const relevant = () => stream === current && options.threadId() === threadId;
     const received = (connection: string, syncError?: string | null) => {
@@ -270,18 +271,26 @@ export function useThreadStream(options: {
     if (options.active?.() === false) { close(); return; }
     if (document.hidden) {
       returnedFromBackground = true;
-      cancelSessionCheck();
+      if (retrying()) close();
+      else cancelSessionCheck();
       return;
     }
-    if (checkpoint && returnedFromBackground) {
-      returnedFromBackground = false;
+    const returning = returnedFromBackground;
+    returnedFromBackground = false;
+    // 15 秒只判断已建立的流。回前台时不要打断仍在等待首帧的请求。
+    const silence = Date.now() - lastActivity;
+    if (stream && event && event.type !== 'click') {
+      if (retrying()) return;
+      if ((status.value === 'checking' || status.value === 'connecting') && silence < quietTimeout) return;
+    }
+    if (checkpoint && returning) {
       recoveryAttempts = 0;
-      connect();
+      connect(stream && silence < 15_000 && status.value === 'connected' ? 'checking' : 'connecting');
       return;
     }
     // 回前台时已有一个心跳周期没收到数据就补快照，避免等满静默断流时限。
     const silenceLimit = event?.type === 'visibilitychange' || event?.type === 'pageshow' ? 15_000 : quietTimeout;
-    if (!stream || status.value === 'disconnected' || Date.now() - lastActivity >= silenceLimit) {
+    if (!stream || status.value === 'disconnected' || silence >= silenceLimit) {
       recoveryAttempts = 0;
       connect();
     }
@@ -289,7 +298,7 @@ export function useThreadStream(options: {
 
   // 浏览器未报告断线时，连续三个心跳周期无响应也重新拉取快照。
   const watchdog = setInterval(() => {
-    if (document.hidden || options.active?.() === false || !options.authenticated() || !options.threadId() || sessionCheck) return;
+    if (document.hidden || options.active?.() === false || !options.authenticated() || !options.threadId() || sessionCheck || retrying()) return;
     if (status.value === 'disconnected') {
       // 中转心跳不代表 core 订阅仍在工作；有限补订阅，持续失败保留错误供手动重试。
       if (recoveryAttempts >= 3) return;
@@ -303,7 +312,13 @@ export function useThreadStream(options: {
     else void checkSession(true);
   }, 5_000);
 
-  watch(status, value => { if (value !== 'connected') interactionAuthority.value = false; }, { flush: 'sync' });
+  watch(status, (value, _, onCleanup) => {
+    if (value !== 'connected') interactionAuthority.value = false;
+    if (value === 'checking') {
+      const timer = setTimeout(() => { status.value = 'connecting'; }, 1_500);
+      onCleanup(() => clearTimeout(timer));
+    }
+  }, { flush: 'sync' });
   watch([options.threadId, options.authenticated], ([threadId, authenticated]) => {
     recoveryAttempts = 0;
     checkpoint = undefined;

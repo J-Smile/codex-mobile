@@ -49,6 +49,15 @@ test('大基线中途断线只恢复最后完整版本，半份正文不触发�
   t.mock.timers.tick(800);
   await settle();
   assert.equal(requests[1].get('last-event-id'), 'first');
+  send('event: event-part\ndata: ' + JSON.stringify({ event: 'snapshot', index: 0, last: false, data: '{"checkpoint":' }) + '\n\n');
+  sources[1].close();
+  await settle();
+  t.mock.timers.tick(1_599);
+  await settle();
+  assert.equal(requests.length, 2, '只收到半份数据不能重置重试间隔');
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(requests[2].get('last-event-id'), 'first');
   send('id: second\nevent: event-part\ndata: ' + JSON.stringify({ event: 'snapshot', index: 0, last: true, data: '{"checkpoint":"second","text":"完整"}' }) + '\n\n');
   await settle();
   assert.deepEqual(received.at(-1), { checkpoint: 'second', text: '完整' });

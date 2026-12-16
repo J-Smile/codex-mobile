@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { effectScope, nextTick, ref } from 'vue';
+import { bindRelayDesktop } from '../../apps/mobile/src/transport.ts';
 import { mergeStreamUpdate, useThreadStream, StreamBaselineError } from '../../apps/mobile/src/core/useThreadStream.ts';
 
 const settle = async () => { await new Promise((resolve) => setImmediate(resolve)); await nextTick(); };
@@ -130,6 +131,84 @@ test('支持版本核对的聊天短暂回前台立即验证，相同基线不�
   assert.equal(f.sources[2].url.includes('checkpoint='), false);
 });
 
+test('云端重试等待首帧时，焦点和五秒检查不打断传输，真实桌面错误仍可补订阅', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'], now: 1_000 });
+  const requests = [], sources = [];
+  const release = bindRelayDesktop('fixture', 'test', async (url, init) => {
+    requests.push(url);
+    assert.equal(init.method ?? 'GET', 'GET');
+    if (url === '/api/session') return Response.json({ local: true });
+    return new Response(new ReadableStream({ start(controller) {
+      sources.push({ controller, signal: init.signal, headers: new Headers(init.headers) });
+    } }), { headers: { 'content-type': 'text/event-stream' } });
+  });
+  t.after(release);
+  const f = fixture(t, undefined, true);
+  const send = (type, value) => sources.at(-1).controller.enqueue(Buffer.from(
+    (value.checkpoint ? 'id: ' + value.checkpoint + '\n' : '') + 'event: ' + type + '\ndata: ' + JSON.stringify(value) + '\n\n'));
+  const version = { connection: 'live', checkpoint: 'test:1:meta' };
+  send('snapshot', { ...version, thread: { id: 'first' }, turns: [], interactions: [] });
+  await settle();
+  sources[0].controller.close();
+  await settle();
+  assert.equal(f.stream.interactionAuthority.value, false);
+  t.mock.timers.tick(800); await settle();
+  assert.equal(sources[1].headers.get('last-event-id'), version.checkpoint);
+  t.mock.timers.tick(5_000); await settle();
+  assert.equal(sources.length, 2, '慢首帧不能触发另一条订阅');
+  for (const event of ['focus', 'pageshow', 'online']) f.window.dispatchEvent(new Event(event));
+  t.mock.timers.tick(1_500); await settle();
+  assert.equal(sources.length, 2);
+  assert.equal(sources[1].signal.aborted, false);
+  assert.equal(requests.filter(url => url === '/api/session').length, 1);
+  send('ready', version); await settle();
+  assert.equal(f.stream.status.value, 'connected');
+  assert.equal(f.stream.interactionAuthority.value, true);
+  send('desktop-error', { message: '桌面同步失败' }); send('heartbeat', {}); await settle();
+  t.mock.timers.tick(5_000); await settle();
+  assert.equal(sources.length, 3);
+  assert.match(requests.at(-1), /checkpoint=test%3A1%3Ameta/);
+  t.mock.timers.tick(16_000);
+  f.document.hidden = true;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  f.document.hidden = false;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  f.window.dispatchEvent(new Event('pageshow'));
+  assert.equal(sources.length, 3, '慢首帧仍在传输时回前台应复用原订阅');
+  assert.equal(sources.at(-1).signal.aborted, false);
+  send('ready', version); await settle();
+  assert.equal(f.stream.status.value, 'connected');
+});
+
+test('回前台立即核对且不闪断，重复切换只等同一次核对，慢核对和真断线及时提示', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'], now: 1_000 });
+  const f = fixture(t);
+  const version = { connection: 'live', checkpoint: 'test:1:meta' };
+  const toggle = () => {
+    f.document.hidden = !f.document.hidden;
+    f.document.dispatchEvent(new Event('visibilitychange'));
+  };
+  f.sources[0].emit('snapshot', { ...version, thread: { id: 'first' }, turns: [], interactions: [] });
+  toggle(); t.mock.timers.tick(300); toggle();
+  assert.equal(f.stream.status.value, 'checking');
+  assert.equal(f.stream.interactionAuthority.value, false);
+  toggle(); t.mock.timers.tick(300); toggle();
+  assert.equal(f.sources.length, 2);
+  f.sources[1].emit('ready', version);
+  t.mock.timers.tick(2_000);
+  assert.equal(f.stream.status.value, 'connected');
+  assert.equal(f.stream.interactionAuthority.value, true);
+  assert.equal(f.snapshots.length, 1);
+  toggle(); toggle();
+  t.mock.timers.tick(1_500);
+  assert.equal(f.stream.status.value, 'connecting');
+  assert.equal(f.stream.interactionAuthority.value, false);
+  f.sources.at(-1).emit('ready', version);
+  toggle(); f.sources.at(-1).fail(); toggle();
+  assert.equal(f.stream.status.value, 'connecting');
+  assert.equal(f.sources.length, 4);
+});
+
 test('断线后只有相同的请求检查点或当前实时请求列表恢复响应权', async t => {
   const f = fixture(t);
   const current = f.sources[0], verified = f.stream.interactionAuthority;
@@ -174,9 +253,9 @@ test('断线后只有相同的请求检查点或当前实时请求列表恢复�
   assert.ok(!f.sources.at(-1).url.includes('checkpoint='));
 });
 
-function fixture(t, onUpdate) {
+function fixture(t, onUpdate, relay = false) {
   const original = Object.fromEntries(['document', 'window', 'EventSource', 'fetch'].map((key) => [key, globalThis[key]]));
-  const document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => null });
+  const document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => relay ? {} : null });
   const window = new EventTarget();
   const sources = [];
   class EventSource extends EventTarget {

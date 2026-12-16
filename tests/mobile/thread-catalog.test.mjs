@@ -19,7 +19,8 @@ function fixture(t, { realtime = true, search = false, initialScope = {}, initia
       const stream = { url };
       const body = new ReadableStream({ start(controller) {
         stream.send = (name, data) => controller.enqueue(new TextEncoder().encode('event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n'));
-        options.signal.addEventListener('abort', () => { stream.closed = true; controller.close(); });
+        stream.drop = () => controller.error(new Error('网络中断'));
+        options.signal.addEventListener('abort', () => { stream.closed = true; if (controller.desiredSize !== null) controller.close(); });
       } });
       streams.push(stream);
       return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
@@ -78,10 +79,18 @@ test('补页失败停止扩窗，手动重试仍是同一页并保留已读内�
   t.mock.timers.tick(3_000); await settle();
   assert.equal(f.streams.length, 2);
   assert.equal(f.catalog.threads.value.length, 50);
+  f.streams.at(-1).drop(); await settle();
+  assert.equal(f.catalog.error.value, '暂时失败');
+  assert.equal(f.catalog.retryFromStart.value, false);
   await f.catalog.load(f.catalog.retryFromStart.value); await settle();
   assert.equal(new URL(f.streams.at(-1).url, 'http://fixture').searchParams.get('limit'), '100');
   f.send(rows(0, 100), 2); await settle();
   assert.equal(f.catalog.threads.value.length, 100);
+  f.window.dispatchEvent(new Event('offline'));
+  await f.catalog.load(f.catalog.retryFromStart.value); await settle();
+  assert.ok(f.catalog.loading.value, '手动核对期间再次触底不能打断当前请求');
+  await f.catalog.load(); await settle();
+  assert.equal(new URL(f.streams.at(-1).url, 'http://fixture').searchParams.get('limit'), '100', '补页成功后重试只核对当前窗口');
 });
 
 test('隐藏列表停止订阅，恢复带基线核对，权限变更切换同步通道', async t => {
@@ -230,6 +239,99 @@ test('目录只标记官方活动状态中的审批或等待输入，浏览中�
   f.catalog.updateCatalogThread(page[0]);
   assert.equal(f.catalog.attentionIds.value.size, 0, '双栏聊天的较旧快照不能复活目录已撤回的提示');
   assert.equal(f.calls.length, 1, '整个过程仅订阅目录');
+});
+
+test('目录短断立即撤下等待标记，快速恢复不闪提示，持续断线和离线仍可见', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  await f.catalog.refresh(); await settle();
+  f.send([{ ...rows(0, 1)[0], status: { type: 'active', activeFlags: ['waitingOnApproval'] } }]);
+  await settle();
+  f.catalog.position.value = 120;
+  const ready = () => f.streams.at(-1).send('scope', { scope: 'catalog', mode: 'ready', epoch: 'fixture', revision: 1 });
+  f.streams[0].drop(); await settle();
+  assert.equal(f.catalog.attentionIds.value, undefined);
+  assert.equal(f.catalog.retrying, true);
+  assert.equal(f.catalog.error.value, '');
+  t.mock.timers.tick(900); await settle(); ready(); await settle();
+  assert.equal(f.catalog.retrying, false);
+  t.mock.timers.tick(1_500);
+  assert.equal(f.catalog.error.value, '');
+  assert.ok(f.catalog.attentionIds.value.has('chat-0'));
+  assert.equal(f.catalog.position.value, 120);
+  f.streams.at(-1).drop(); await settle();
+  t.mock.timers.tick(800); await settle();
+  f.streams.at(-1).drop(); await settle();
+  t.mock.timers.tick(700);
+  assert.match(f.catalog.error.value, /重新连接/);
+  t.mock.timers.tick(900); await settle(); ready(); await settle();
+  assert.equal(f.catalog.error.value, '');
+  f.streams.at(-1).drop(); await settle();
+  f.window.dispatchEvent(new Event('offline'));
+  assert.match(f.catalog.error.value, /网络已离线/);
+  t.mock.timers.tick(2_000);
+  assert.match(f.catalog.error.value, /网络已离线/);
+  f.window.dispatchEvent(new Event('online')); await settle();
+  f.streams.at(-1).drop(); await settle();
+  t.mock.timers.tick(1_500);
+  assert.match(f.catalog.error.value, /重新连接/);
+});
+
+test('离线时待执行搜索和页面恢复不重开订阅，手动重试可用，联网只查最新词一次', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t, { search: true, initialScope: { query: '已读' } });
+  await f.catalog.refresh(); await settle(); f.send(); await settle();
+  f.range.value = { query: '更新' }; await settle();
+  f.window.dispatchEvent(new Event('offline'));
+  t.mock.timers.tick(300); await settle();
+  f.document.hidden = true; f.document.dispatchEvent(new Event('visibilitychange'));
+  f.document.hidden = false; f.document.dispatchEvent(new Event('visibilitychange'));
+  f.window.dispatchEvent(new Event('pageshow')); await settle();
+  assert.equal(f.streams.length, 1);
+  assert.match(f.catalog.error.value, /离线/);
+  await f.catalog.load(f.catalog.retryFromStart.value); await settle();
+  assert.equal(f.streams.length, 2);
+  f.streams.at(-1).drop(); await settle();
+  t.mock.timers.tick(2_000); await settle();
+  assert.equal(f.streams.length, 2);
+  f.range.value = { query: '最后' }; await settle();
+  f.window.dispatchEvent(new Event('online')); await settle();
+  t.mock.timers.tick(300); await settle();
+  assert.equal(f.streams.length, 3);
+  assert.equal(new URL(f.streams.at(-1).url, 'http://fixture').searchParams.get('query'), '最后');
+  f.send(rows(20, 1)); await settle();
+  assert.equal(f.catalog.error.value, '');
+  assert.equal(f.catalog.stale.value, false);
+});
+
+test('首屏离线恢复后再次断开，可以立即点重试，真实 401 仍清理目录', async t => {
+  const f = fixture(t);
+  await f.catalog.refresh(); await settle();
+  f.window.dispatchEvent(new Event('offline'));
+  f.window.dispatchEvent(new Event('online')); await settle();
+  f.streams.at(-1).drop(); await settle();
+  assert.match(f.catalog.error.value, /重新连接/);
+  assert.equal(f.catalog.loading.value, false);
+  await f.catalog.load(f.catalog.retryFromStart.value); await settle();
+  assert.equal(f.streams.length, 3);
+  f.respond(() => Response.json({ message: '授权已过期' }, { status: 401 }));
+  f.streams.at(-1).drop(); await settle();
+  assert.equal(f.expired(), 1);
+  assert.equal(f.catalog.error.value, '');
+});
+
+test('目录自动重连后忽略旧会话探测返回的过期结果', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  await f.catalog.refresh(); await settle(); f.send(); await settle();
+  const probe = Promise.withResolvers();
+  f.respond(() => probe.promise);
+  f.streams[0].drop(); await settle();
+  t.mock.timers.tick(800); await settle(); f.send(rows(0, 3), 2); await settle();
+  probe.resolve(Response.json({ message: '旧会话过期' }, { status: 401 })); await settle();
+  assert.equal(f.expired(), 0);
+  assert.equal(f.catalog.threads.value.length, 3);
+  assert.equal(f.catalog.error.value, '');
 });
 
 test('目录书签、离线、源错误及前后台切换撤下提示，同版本还需服务器确认后才恢复', async t => {

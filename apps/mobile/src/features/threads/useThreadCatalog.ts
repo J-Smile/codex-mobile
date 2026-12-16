@@ -24,6 +24,9 @@ type ThreadPage = { threads: DesktopThread[]; nextCursor: string | null; project
 export type CatalogBookmark = { threads: DesktopThread[]; nextCursor: string | null; position: number; limit: number };
 export type ThreadCatalog = ReturnType<typeof useThreadCatalog>;
 
+const offlineMessage = '网络已离线，重新连接后将更新聊天列表。';
+const reconnectMessage = '聊天列表正在重新连接，状态可能不是最新。';
+
 export function useThreadCatalog(options: {
   authenticated: () => boolean;
   active: () => boolean;
@@ -51,6 +54,7 @@ export function useThreadCatalog(options: {
   let stream: ReturnType<typeof desktopEvents> | undefined;
   let controller: AbortController | undefined;
   let check: AbortController | undefined;
+  let disconnectNotice: ReturnType<typeof setTimeout> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let debounce: ReturnType<typeof setTimeout> | undefined;
   let baseline: { epoch: string; revision: number; attention?: ReadonlySet<string> } | undefined;
@@ -58,14 +62,20 @@ export function useThreadCatalog(options: {
   let initialized = !!options.initial;
   let browsing = position.value > 4;
   let disposed = false;
+  let offline = false;
   let forceOrder = false;
   let expanding = false;
 
+  function clearDisconnect() {
+    clearTimeout(disconnectNotice);
+    disconnectNotice = undefined;
+    check?.abort(); check = undefined;
+  }
   function stop() {
     attentionIds.value = undefined;
     stream?.close(); stream = undefined;
     controller?.abort(); controller = undefined;
-    check?.abort(); check = undefined;
+    clearDisconnect();
     clearTimeout(timer);
     loading.value = false;
   }
@@ -107,6 +117,8 @@ export function useThreadCatalog(options: {
     }
     if (!pending.value || append) nextCursor.value = page.nextCursor;
     initialized = true;
+    retryFromStart.value = true;
+    offline = false;
     stale.value = false;
     error.value = '';
     loading.value = false;
@@ -134,7 +146,7 @@ export function useThreadCatalog(options: {
     params.set('limit', String(limit));
     const current = desktopEvents(() => '/api/events?' + params + (baseline ? '&epoch=' + encodeURIComponent(baseline.epoch) + '&revision=' + baseline.revision : ''));
     stream = current;
-    loading.value = !initialized || stale.value || append;
+    if (!initialized || stale.value || append) loading.value = true;
     current.addEventListener('scope', event => {
       if (stream !== current || !enabled()) return;
       const value = JSON.parse((event as MessageEvent).data);
@@ -147,10 +159,12 @@ export function useThreadCatalog(options: {
       } else {
         baseline = undefined; stop(); subscribe(); return;
       }
+      clearDisconnect();
       error.value = ''; loading.value = false;
     });
     current.addEventListener('scope-error', event => {
       if (stream !== current) return;
+      clearDisconnect();
       attentionIds.value = undefined;
       error.value = JSON.parse((event as MessageEvent).data).message;
       loading.value = false;
@@ -159,8 +173,18 @@ export function useThreadCatalog(options: {
     current.onerror = () => {
       if (stream !== current) return;
       attentionIds.value = undefined;
-      error.value = '连接已断开，状态可能不是最新；正在重新连接…'; loading.value = false;
+      loading.value = false;
       retryFromStart.value = !expanding;
+      if (offline) {
+        stop();
+        if (!error.value) error.value = offlineMessage;
+        return;
+      }
+      // 旧列表继续可读，给首次自动重试留出时间。没有已确认的列表时立即提示。
+      if (!error.value && disconnectNotice === undefined) {
+        if (!initialized || stale.value || expanding) error.value = reconnectMessage;
+        else disconnectNotice = setTimeout(() => { error.value = reconnectMessage; }, 1_500);
+      }
       if (check) return;
       const probe = new AbortController(); check = probe;
       void request<{ capabilities?: Record<string, boolean> }>('/api/session', { signal: probe.signal, timeoutMs: 10_000 })
@@ -208,6 +232,10 @@ export function useThreadCatalog(options: {
   async function refresh(reorder = false) {
     if (reorder) { forceOrder = true; baseline = undefined; pending.value = undefined; stop(); }
     if (!enabled() || disposed) return;
+    if (offline && !reorder && !stream && !controller) {
+      error.value = offlineMessage;
+      return;
+    }
     if (options.events()) {
       subscribe();
     } else if (!controller) await load(true);
@@ -226,6 +254,7 @@ export function useThreadCatalog(options: {
   }
   function reset() {
     stop(); clearTimeout(debounce); baseline = undefined; limit = 50; expanding = false; initialized = false;
+    retryFromStart.value = true;
     pending.value = undefined; nextCursor.value = null; error.value = '';
     stale.value = !!options.search && !!scope.value.query?.trim();
     if (!stale.value) threads.value = [];
@@ -242,23 +271,33 @@ export function useThreadCatalog(options: {
     if (!enabled()) stop();
     else void refresh();
   });
-  function visibility() { if (!enabled()) stop(); else void refresh(); }
-  function offline() {
+  function visibility(event: Event) {
+    if (event.type === 'online') {
+      offline = false;
+      if (error.value === offlineMessage) error.value = reconnectMessage;
+    }
+    if (!enabled()) stop();
+    else void refresh();
+  }
+  function onOffline() {
+    offline = true;
+    clearTimeout(debounce);
     stop();
-    if (enabled()) error.value = '网络已离线，重新连接后将更新聊天列表。';
+    if (enabled()) error.value = offlineMessage;
   }
   document.addEventListener('visibilitychange', visibility);
-  window.addEventListener('offline', offline);
+  window.addEventListener('offline', onOffline);
   window.addEventListener('online', visibility);
   window.addEventListener('pageshow', visibility);
   onScopeDispose(() => {
     disposed = true; stop(); clearTimeout(debounce);
     document.removeEventListener('visibilitychange', visibility);
-    window.removeEventListener('offline', offline);
+    window.removeEventListener('offline', onOffline);
     window.removeEventListener('online', visibility);
     window.removeEventListener('pageshow', visibility);
   });
   return { threads, nextCursor, loading, error, stale, attentionIds, pending, position, resetVersion, retryFromStart,
+    get retrying() { return stream && 'retrying' in stream && stream.retrying; },
     refresh, load, applyPending, updateCatalogThread, removeCatalogThread, markThreadRead,
     bookmark(): CatalogBookmark { return { threads: threads.value, nextCursor: nextCursor.value, position: position.value, limit }; },
     setBrowsing(value: boolean) { browsing = value; }, reset };
