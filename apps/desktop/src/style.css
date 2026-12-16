@@ -63,9 +63,6 @@ h1:focus { outline: none; }
 .status-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--muted); }
 .status-dot.connected { background: var(--online); }
 .workspace { flex: 1; min-width: 0; min-height: 0; overflow: hidden; background: var(--page); }
-.content-page { max-width: 920px; margin-inline: auto; padding: 36px 40px; }
-.workspace-intro { margin-block: 10px 24px; color: var(--muted); }
-#chat-page { padding-top: min(30vh, 240px); text-align: center; }
 .relay-access { display: grid; grid-template-columns: minmax(0, 1fr) 248px; grid-template-areas: 'copy stage' 'feedback feedback'; gap: 0 20px; align-items: center; min-height: 280px; margin: 0 0 32px; padding: 22px 0 32px; border-bottom: 1px solid var(--border); }
 .connect-copy { grid-area: copy; min-width: 0; }
 .connect-description { margin-top: 10px; color: var(--muted); line-height: 1.8; }
@@ -111,18 +108,12 @@ h1:focus { outline: none; }
 .settings-navigation button { display: flex; align-items: center; gap: 11px; min-height: 36px; padding: 7px 12px; border: 0; border-radius: 8px; color: var(--text); background: transparent; font-size: 14px; text-align: left; transition: background-color 140ms ease; }
 .settings-navigation button:hover { background: var(--hover); }
 .settings-navigation button[aria-current="page"] { background: var(--workspace-item, var(--page)); box-shadow: inset 0 0 0 1px var(--border), var(--workspace-shadow, none); font-weight: 600; }
-.settings-navigation button[aria-current="page"] svg, .workspace-check { color: var(--link); }
+.settings-navigation button[aria-current="page"] svg { color: var(--link); }
 @media (pointer: coarse) { .settings-navigation button, .management-toolbar .nav-button { min-height: 44px; } }
-.settings-navigation svg, .workspace-option svg { display: block; flex: none; width: 16px; height: 16px; stroke-width: 1.8; color: var(--muted); }
+.settings-navigation svg { display: block; flex: none; width: 16px; height: 16px; stroke-width: 1.8; color: var(--muted); }
 .settings-content { min-width: 0; padding: clamp(40px, 7vh, 78px) clamp(40px, 6vw, 84px); overflow-y: auto; background: var(--page); margin: 9px 9px 9px 0; border: 1px solid var(--workspace-edge, var(--border)); border-radius: 14px; box-shadow: var(--workspace-shadow); }
 .settings-panel { max-width: 744px; margin-inline: auto; }
 .settings-content:has(> .desktop-usage:not([hidden])) { padding: 0; overflow: hidden; }
-.settings-group.workspace-options { display: grid; gap: 4px; padding: 6px; }
-.workspace-option { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 50px; padding: 12px; border: 0; border-radius: 7px; background: transparent; text-align: left; }
-.workspace-option:hover:not(:disabled) { background: var(--hover); }
-.workspace-option[aria-pressed="true"] { background: var(--signal-soft); }
-.workspace-option strong { flex: 1; min-width: 0; font-weight: 500; }
-.workspace-option[aria-pressed="false"] .workspace-check { visibility: hidden; }
 .settings-heading { margin-bottom: 28px; }
 .settings-heading h2 { font-size: 25px; font-weight: 600; letter-spacing: -.02em; line-height: 1.35; }
 .settings-heading p { margin-top: 6px; font-size: 13px; color: var(--muted); }
@@ -202,8 +193,7 @@ details[open] > summary::before { transform: rotate(45deg); }
 :root[data-theme="dopamine"] .settings-group { background: var(--panel); }
 :root[data-theme="dopamine"] .settings-sidebar { box-shadow: inset -1px 0 var(--border); }
 :root[data-theme="dopamine"] .settings-group { box-shadow: inset 0 0 0 1px var(--border); }
-:root[data-theme="dopamine"] .settings-navigation button[aria-current="page"],
-:root[data-theme="dopamine"] .workspace-option[aria-pressed="true"] { --muted: var(--sd-navigation-muted); background: var(--sd-navigation); box-shadow: inset 0 0 0 2px var(--border); font-weight: 600; }
+:root[data-theme="dopamine"] .settings-navigation button[aria-current="page"] { --muted: var(--sd-navigation-muted); background: var(--sd-navigation); box-shadow: inset 0 0 0 2px var(--border); font-weight: 600; }
 :root[data-theme="dopamine"] h1, :root[data-theme="dopamine"] .settings-heading h2 { font-weight: 700; }
 :root[data-theme="dopamine"] .primary-button { color: var(--sd-primary-text); background: var(--sd-primary); border-color: var(--border); box-shadow: inset 0 0 0 1px var(--border); font-weight: 600; }
 :root[data-theme="dopamine"] .primary-button:hover:not(:disabled) { background: var(--sd-primary-hover); }
@@ -219,12 +209,10 @@ details[open] > summary::before { transform: rotate(45deg); }
   .theme-choices { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .theme-preview-pair { height: 112px; }
   .theme-preview-chat { padding: 12px 8px; gap: 8px; }
-  .content-page { padding-inline: 28px; }
   .relay-access { grid-template-columns: minmax(0, 1fr) 208px; gap: 0 16px; }
 }
 @container (max-width: 800px) {
   .nav-button { padding-inline: 8px; }
-  .content-page { padding: 26px 22px; }
   .relay-access { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'copy' 'stage' 'feedback'; gap: 24px 0; }
   .pair-art { display: none; }
   .relay-access:has(.relay-invite[hidden]) { row-gap: 0; min-height: 230px; }
@@ -261,7 +249,6 @@ details[open] > summary::before { transform: rotate(45deg); }
 }
 @container (max-width: 520px) {
   .nav-button { padding-inline: 6px; }
-  .content-page { padding: 28px 22px; }
   .connection-stage { justify-items: center; }
   .phone-row { flex-wrap: wrap; }
   .phone-row .inline-actions { margin-left: auto; }

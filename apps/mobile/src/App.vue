@@ -45,6 +45,7 @@ import { mergeStreamUpdate, useThreadStream } from './core/useThreadStream';
 import { threadActive, useThreadCatalog } from './features/threads/useThreadCatalog';
 import { useAppUpdate } from './useAppUpdate';
 import { navigateDesktopHost } from './desktopHost';
+import DesktopPicker from './features/relay/DesktopPicker.vue';
 import { useDesktopUpgrade } from './features/settings/useDesktopUpgrade';
 import { Aim, ArrowDown, ArrowLeft, ArrowRight, Bell, ChatLineRound, Check, Close, Connection, DocumentAdd, EditPen, FolderOpened, FullScreen, Histogram, Loading, Microphone, Monitor, Moon, MoreFilled, Picture, Plus, Refresh, Search, Setting, Sunny, SwitchButton, Top, VideoPause } from '@element-plus/icons-vue';
 import { ArrowUp, ArrowUpRight, ChartNoAxesColumn, ChevronDown, FolderOpen, MessageSquare, Mic, Monitor as DesktopMonitor, PanelLeft, PanelRight, Plus as DesktopPlus, Search as DesktopSearch, Settings, SlidersHorizontal, SquarePen } from '@lucide/vue';
@@ -60,6 +61,28 @@ const AgentDelegation = defineAsyncComponent(() => import('./features/composer/A
 const props = defineProps<{ initialSession?: Promise<unknown>; desktopName?: string; desktopStatus?: 'online' | 'offline'; devicePickerOpen?: boolean; desktopWorkspace?: boolean }>();
 const emit = defineEmits<{ chooseDesktop: [message?: string]; notifiedThreadOpened: [] }>();
 const desktopClient = document.documentElement.hasAttribute('data-desktop-client');
+const localPickerOpen = ref(false);
+const localPickerMessage = ref('');
+function openDesktopPicker() {
+  if (props.desktopName) emit('chooseDesktop');
+  else {
+    localPickerMessage.value = '';
+    localPickerOpen.value = true;
+  }
+}
+function selectRemoteDesktop(id: string) {
+  if (!/^[a-f0-9]{64}$/.test(id)) return;
+  localPickerOpen.value = false;
+  if (prepareDeviceSwitch()) navigateDesktopHost(`remote?desktop=${id}`);
+}
+function onComputerError(event: Event) {
+  if (!desktopClient || props.desktopName || localPickerOpen.value) return;
+  const { switchFailed, error: message } = (event as CustomEvent).detail;
+  if (switchFailed && message) {
+    localPickerMessage.value = message;
+    localPickerOpen.value = true;
+  }
+}
 const searchShortcutLabel = /Mac/.test(window.navigator?.platform || '') ? '⌘ K' : 'Ctrl K';
 
 const authenticated = ref(false);
@@ -1836,6 +1859,7 @@ onMounted(() => {
   document.addEventListener('keydown', searchShortcut);
   window.addEventListener('hashchange', onConnectionLink);
   window.addEventListener('codex-local-workspace', onLocalWorkspace);
+  window.addEventListener('codex-workspace-computers', onComputerError);
   window.addEventListener('codex-reload-requested', reloadPage);
   window.addEventListener('online', retryDesktopConnection);
   window.addEventListener('pageshow', retryDesktopConnection);
@@ -1863,6 +1887,7 @@ onUnmounted(() => {
   clearTimeout(navigationTimer);
   window.removeEventListener('hashchange', onConnectionLink);
   window.removeEventListener('codex-local-workspace', onLocalWorkspace);
+  window.removeEventListener('codex-workspace-computers', onComputerError);
   window.removeEventListener('codex-reload-requested', reloadPage);
   window.removeEventListener('online', retryDesktopConnection);
   window.removeEventListener('pageshow', retryDesktopConnection);
@@ -1941,7 +1966,10 @@ onUnmounted(() => {
       <ThreadBrowser v-if="!archivedCatalog" key="normal" :catalog="normalCatalog" :active="listVisible" :project="filterProject" :unassigned="filterProjectId === '__unassigned__'" :selected-id="view === 'chat' ? selectedId : ''" :desktop="desktopWorkspace" :projects="projects" :can-create="!!capabilities.create" v-model:pinned-open="pinnedOpen" @select="returnToSearch = false; openThread($event)" @manage="manageFromList" @create="startNewChat()" @all="chooseFilter('')" />
       <ThreadBrowser v-else key="archived" :catalog="archiveCatalog" :active="listVisible" archived :project="filterProject" :unassigned="filterProjectId === '__unassigned__'" :selected-id="view === 'chat' ? selectedId : ''" :desktop="desktopWorkspace" :projects="projects" @select="returnToSearch = false; openThread($event)" @manage="manageFromList" @all="chooseFilter('')" />
       <footer class="navigation-footer">
-        <span class="navigation-connection" role="status"><span :class="['connection-dot', { online: !catalogError && (view !== 'chat' || !selectedId || streamStatus === 'connected') }]" aria-hidden="true"></span><span v-if="desktopWorkspace" class="navigation-device" :title="navigationConnectionLabel">{{ desktopName || '本机' }}</span><span :class="{ 'sr-only': desktopWorkspace }">{{ navigationConnectionLabel }}</span></span>
+        <button v-if="desktopClient && view !== 'chat'" class="navigation-connection desktop-switch" type="button" aria-haspopup="dialog" :aria-expanded="localPickerOpen || !!devicePickerOpen" aria-label="切换电脑" @click="openDesktopPicker">
+          <span class="connection-dot" :class="{ online: !catalogError }" aria-hidden="true"></span><span class="navigation-device" :title="navigationConnectionLabel">{{ desktopName || '本机' }}</span><ChevronDown class="desktop-switch-chevron" aria-hidden="true" />
+        </button>
+        <span v-else class="navigation-connection" role="status"><span :class="['connection-dot', { online: !catalogError && (view !== 'chat' || !selectedId || streamStatus === 'connected') }]" aria-hidden="true"></span><span v-if="desktopWorkspace" class="navigation-device" :title="navigationConnectionLabel">{{ desktopName || '本机' }}</span><span :class="{ 'sr-only': desktopWorkspace }">{{ navigationConnectionLabel }}</span></span>
         <button type="button" class="workspace-utility usage-navigation-button" aria-label="Codex Token 用量" title="Codex Token 用量" @click="openUsage()"><component :is="desktopWorkspace ? ChartNoAxesColumn : Histogram" aria-hidden="true" /><span>Token 用量</span></button>
         <button type="button" class="workspace-utility settings-trigger" aria-label="打开设置" :aria-haspopup="desktopClient ? undefined : 'dialog'" @click="desktopClient ? navigateDesktopHost('settings') : openSettings($event)"><component :is="desktopWorkspace ? Settings : Setting" aria-hidden="true" /><span>设置</span></button>
       </footer>
@@ -1975,7 +2003,7 @@ onUnmounted(() => {
               <span v-if="desktopWorkspace" aria-hidden="true">/</span>
             </div>
           </div>
-          <button v-if="desktopWorkspace" type="button" class="desktop-switch chat-host" :title="desktopName || '本机'" :aria-label="desktopName ? '切换电脑' : '本机连接设置'" aria-haspopup="dialog" :aria-expanded="desktopName ? !!devicePickerOpen : settingsOpen" @click="desktopName ? emit('chooseDesktop') : openSettings($event)"><DesktopMonitor aria-hidden="true" /><span>{{ desktopName || '本机' }}</span><ChevronDown class="desktop-switch-chevron" aria-hidden="true" /></button>
+          <button v-if="desktopWorkspace" type="button" class="desktop-switch chat-host" :title="desktopName || '本机'" :aria-label="desktopClient || desktopName ? '切换电脑' : '本机连接设置'" aria-haspopup="dialog" :aria-expanded="desktopClient || desktopName ? localPickerOpen || !!devicePickerOpen : settingsOpen" @click="desktopClient || desktopName ? openDesktopPicker() : openSettings($event)"><DesktopMonitor aria-hidden="true" /><span>{{ desktopName || '本机' }}</span><ChevronDown class="desktop-switch-chevron" aria-hidden="true" /></button>
           <div class="header-actions glass-control">
             <button v-if="newOutput && latestInHeader" type="button" class="icon-button" aria-label="回到最新消息" @mousedown.prevent @click="scrollBottom(true)"><ArrowDown /></button>
             <button v-if="active && hasMessage && capabilities.interrupt" type="button" class="icon-button" aria-label="停止任务" :disabled="!capabilities.interrupt || stopping || streamStatus !== 'connected'" @click="stopTurn"><Loading v-if="stopping" class="is-spin" /><span v-else class="task-stop-mark" aria-hidden="true"></span></button>
@@ -2209,5 +2237,6 @@ onUnmounted(() => {
     </NativeSheet>
     <UpdateSettings :open="updateSettingsOpen" :upgrading="desktopUpgrade.upgrading.value" :progress="desktopUpgrade.progress.value" :start-upgrade="desktopUpgrade.start" @close="updateSettingsOpen = false" @closed="appUpdate.reload" />
   </div>
+  <DesktopPicker v-if="desktopClient && !desktopName" :open="localPickerOpen" :message="localPickerMessage" @close="localPickerOpen = false" @select="selectRemoteDesktop" />
   <QrConnect v-if="scanOpen && !authenticated" @close="scanOpen = false" @connect="connectScanned" />
 </template>

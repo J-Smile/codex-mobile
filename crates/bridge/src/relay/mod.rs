@@ -47,6 +47,22 @@ struct Identity {
     public: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceDirectory {
+    source_desktop_id: String,
+    desktops: Vec<WorkspaceComputer>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceComputer {
+    id: String,
+    name: String,
+    online: bool,
+    public_key: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Phone {
@@ -330,6 +346,44 @@ impl RemoteAccess {
             })
             .ok_or_else(|| link::protocol_error("workspace session"))?;
         Ok((settings.url, session.to_owned()))
+    }
+
+    pub async fn workspace_computers(
+        &self,
+        previous: Option<String>,
+    ) -> Result<(String, String, Value)> {
+        let (origin, session) = self.workspace_session(previous).await?;
+        let directory: WorkspaceDirectory = reqwest::Client::builder()
+            .timeout(link::CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?
+            .get(format!("{origin}/relay/account"))
+            .header(
+                reqwest::header::COOKIE,
+                format!("__Host-codex-relay={session}"),
+            )
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let local_id = Identity::open(&self.directory)?.id()?;
+        if directory.source_desktop_id != local_id {
+            return Err(BridgeError::invalid("电脑会话已变化，请重新打开电脑列表。"));
+        }
+        // 本机网页只需要展示选项，账号、会话和目标公钥留在原生宿主。
+        let desktops: Vec<_> = directory
+            .desktops
+            .into_iter()
+            .filter(|desktop| desktop.id != local_id)
+            .map(|desktop| {
+                json!({
+                    "id": desktop.id, "name": desktop.name, "online": desktop.online,
+                    "paired": desktop.public_key.is_some(),
+                })
+            })
+            .collect();
+        Ok((origin, session, json!({ "desktops": desktops })))
     }
 
     pub async fn link_from_phone(&self) -> Result<Value> {

@@ -48,9 +48,10 @@ async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false)
   const entry = origin + (desktopWorkspace ? '/?workspace=desktop&client=native' : '');
   const selectionKey = 'codex-mobile-active-desktop:synthetic-account';
   try {
-    await page.goto(entry);
-    await page.getByRole('button', { name: '工作电脑 A', exact: true }).waitFor();
+    await page.goto(desktopWorkspace ? entry + '&desktop=' + a : entry);
+    if (!desktopWorkspace) await page.getByRole('button', { name: '工作电脑 A', exact: true }).waitFor();
     if (desktopWorkspace) {
+      assert.equal(await page.locator('.relay-entry, .relay-return-local').count(), 0);
       assert.equal(await page.getByRole('button', { name: '添加电脑', exact: true }).count(), 0, '桌面沿用手机管理设备的入口约定');
       assert.equal(await page.getByLabel('电脑端复制的连接链接').count(), 0);
     }
@@ -91,6 +92,7 @@ async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false)
     desktops = desktops.map(row => ({ ...row, online: true }));
     await recovered;
     await page.getByText('正在连接电脑…', { exact: true }).waitFor();
+    if (desktopWorkspace) await page.evaluate(() => { window.preservedWorkspace = true; });
     await switcher.click();
     const sheet = page.getByRole('dialog');
     if (!desktopWorkspace) await sheet.getByText('正在同步互访', { exact: true }).waitFor();
@@ -99,6 +101,7 @@ async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false)
     await page.getByRole('heading', { name: '备用电脑 B' }).waitFor();
     assert.equal(new URL(page.url()).searchParams.get('desktop'), b);
     if (desktopWorkspace) {
+      assert.equal(await page.evaluate(() => window.preservedWorkspace), true);
       assert.equal(new URL(page.url()).searchParams.get('workspace'), 'desktop');
       assert.equal(new URL(page.url()).searchParams.get('client'), 'native');
     }
@@ -146,22 +149,26 @@ try {
   accountEvents = true;
   sourceDesktopId = 'a'.repeat(64);
   const target = { id: 'b'.repeat(64), name: '已配对电脑', online: false };
-  desktops = [target];
+  const original = { id: 'c'.repeat(64), name: '当前电脑', online: false, publicKey: 'c'.repeat(64) };
+  desktops = [original, target];
   const desktopContext = await browser.newContext({ viewport: desktopViewport });
   try {
     const page = await desktopContext.newPage();
     page.on('pageerror', error => errors.push(String(error)));
-    const entry = 'http://127.0.0.1:' + server.address().port + '/?workspace=desktop&client=native';
+    const entry = 'http://127.0.0.1:' + server.address().port + '/?workspace=desktop&client=native&desktop=' + original.id;
     const connected = page.waitForResponse(response => response.url().endsWith('/relay/account/events'));
     await page.goto(entry);
     await connected;
+    await page.getByRole('button', { name: '切换电脑', exact: true }).click();
+    await page.getByRole('dialog', { name: '切换电脑' }).waitFor();
+    assert.equal(await page.getByRole('heading', { name: '其他电脑' }).count(), 0);
     const choice = page.getByRole('button', { name: target.name, exact: true });
     await page.getByText('待手机同步', { exact: true }).waitFor();
     await choice.click();
     const hint = page.getByText(/在已配对的手机上打开/);
     await hint.waitFor();
     await page.screenshot({ path: path.join(output, 'relay-access-pending.png') });
-    desktops = [{ ...target, publicKey: target.id }];
+    desktops = [original, { ...target, publicKey: target.id }];
     for (const stream of accountStreams) stream.write('event: account\ndata: ' + JSON.stringify(accountDirectory()) + '\n\n');
     await hint.waitFor({ state: 'detached' });
     assert.equal(await page.getByText('待手机同步', { exact: true }).count(), 0);

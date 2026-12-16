@@ -123,7 +123,7 @@ test('旧配对通过手机连接验证后只同步一次，撤销与迟到的�
     grants.push([url, options.method, JSON.parse(options.body)]);
     return new Response(null, { status: 204 });
   });
-  const state = scope.run(() => useDesktopAccess(() => pending.value, id => id === work.id ? active : undefined));
+  const { accessState: state } = scope.run(() => useDesktopAccess(() => pending.value, id => id === work.id ? active : undefined));
   assert.equal(state(work), 'checking');
   assert.deepEqual(grants, []);
   probes.get('revoked').reject(new Error('配对已撤销'));
@@ -150,7 +150,7 @@ test('互访同步失败时保留手机配对，离线再上线会重试，普�
   let count = 0;
   t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: ++count === 1 ? 503 : 204 }));
   const active = { measureLatency: async () => 20 };
-  const state = scope.run(() => useDesktopAccess(() => pending.value, () => active));
+  const { accessState: state } = scope.run(() => useDesktopAccess(() => pending.value, () => active));
   await settle();
   assert.equal(state(desktop), 'failed');
   pending.value = [desktop];
@@ -162,6 +162,54 @@ test('互访同步失败时保留手机配对，离线再上线会重试，普�
   await settle();
   assert.equal(state(desktop), 'done');
   assert.equal(count, 2);
+});
+
+test('列表复用本轮互访检查的成功和失败结果，收到已同步目录后仍按原周期刷新', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const scope = effectScope();
+  const previous = globalThis.location;
+  globalThis.location = new URL(origin);
+  t.after(() => {
+    scope.stop();
+    if (previous === undefined) delete globalThis.location;
+    else globalThis.location = previous;
+  });
+  const work = { id: 'work', publicKey: 'work-public' };
+  const revoked = { id: 'revoked', publicKey: 'revoked-public' };
+  const pending = shallowRef([work, revoked]);
+  const attempts = [];
+  const grants = [];
+  t.mock.method(RelayConnection.prototype, 'measureLatency', async function () {
+    attempts.push(this.desktop.id);
+    if (this.desktop === revoked) throw new Error('配对已撤销');
+    return attempts.length <= 2 ? 0 : 25;
+  });
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url !== '/relay/health') {
+      grants.push(url);
+      pending.value = [revoked];
+    }
+    return new Response(null, { status: 204 });
+  });
+  const { accessState, accessSample } = scope.run(() => useDesktopAccess(() => pending.value, () => undefined));
+  const { desktopLatency } = scope.run(() => useRelayLatency({
+    visibleAccount: () => 'account',
+    desktops: () => [work, revoked].filter(desktop => accessState(desktop) !== 'checking'),
+    activeConnection: () => undefined,
+    accessSample,
+  }));
+  await settle();
+  assert.deepEqual(attempts, ['work', 'revoked']);
+  assert.deepEqual(grants, ['/relay/account/desktops/work/access']);
+  assert.equal(accessState(work), undefined);
+  assert.equal(accessState(revoked), 'failed');
+  assert.equal(desktopLatency.get('work'), 0);
+  assert.equal(desktopLatency.get('revoked'), null);
+  t.mock.timers.tick(10_000);
+  await settle();
+  assert.deepEqual(attempts, ['work', 'revoked', 'work', 'revoked']);
+  assert.equal(desktopLatency.get('work'), 25);
+  assert.equal(grants.length, 1);
 });
 
 test('电脑列表按需测量，限制两台并发，关闭或切后台时保留聊天隧道', async t => {

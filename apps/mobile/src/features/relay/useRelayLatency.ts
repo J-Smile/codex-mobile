@@ -6,6 +6,11 @@ const refreshInterval = 10_000;
 const probeTimeout = 5_000;
 const maxDesktopProbes = 2;
 
+export interface LatencySample {
+  value: number | null;
+  measuredAt: number;
+}
+
 export function formatRelayLatency(sample?: number | null) {
   if (sample === undefined) return '测量中…';
   if (sample === null) return '暂不可测';
@@ -41,6 +46,7 @@ export function useRelayLatency(options: {
   visibleAccount: () => string | undefined;
   desktops: () => Desktop[];
   activeConnection: (id: string) => RelayConnection | undefined;
+  accessSample?: (desktop: Desktop) => LatencySample | undefined;
 }) {
   const serverLatency = shallowRef<number | null>();
   const desktopLatency = reactive(new Map<string, number | null>());
@@ -67,6 +73,11 @@ export function useRelayLatency(options: {
       });
       for (let offset = 0; offset < desktops.length && !signal.aborted; offset += maxDesktopProbes) {
         await Promise.all(desktops.slice(offset, offset + maxDesktopProbes).map(async desktop => {
+          const sample = options.accessSample?.(desktop);
+          if (sample && Date.now() - sample.measuredAt < refreshInterval) {
+            desktopLatency.set(desktop.id, sample.value);
+            return;
+          }
           const value = await probe(signal, async request => {
             const active = options.activeConnection(desktop.id);
             const connection = active?.hasTunnel ? active : new RelayConnection(desktop);

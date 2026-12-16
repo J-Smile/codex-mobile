@@ -191,6 +191,12 @@ impl Host {
     ) -> Result<(String, String)> {
         self.relay.workspace_session(previous).await
     }
+    pub async fn relay_workspace_computers(
+        &self,
+        previous: Option<String>,
+    ) -> Result<(String, String, Value)> {
+        self.relay.workspace_computers(previous).await
+    }
     pub async fn relay_pairing(&self) -> Result<Value> {
         self.relay.pairing().await
     }

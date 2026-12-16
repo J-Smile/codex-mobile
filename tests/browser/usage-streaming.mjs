@@ -298,6 +298,30 @@ try {
     await page.goto(origin + '/?' + (viewport.width >= 1000 ? 'workspace=desktop&client=native' : ''));
     const row = page.locator('.thread-button').filter({ hasText: '未打开的实时聊天' }).first();
     await row.waitFor();
+    if (viewport.width >= 1000) {
+      const entry = page.url();
+      const switcher = page.getByRole('button', { name: '切换电脑', exact: true });
+      await switcher.click();
+      const sheet = page.getByRole('dialog', { name: '切换电脑' });
+      await sheet.waitFor();
+      const directory = { desktops: [
+        { id: 'b'.repeat(64), name: '工作电脑', online: true, paired: true },
+        { id: 'c'.repeat(64), name: '家里电脑', online: false, paired: false },
+      ] };
+      const reply = detail => page.evaluate(data => window.dispatchEvent(new CustomEvent('codex-workspace-computers', { detail: data })), detail);
+      await reply(directory);
+      await sheet.getByRole('button', { name: '家里电脑' }).click();
+      await sheet.getByText(/在已配对的手机上打开/).waitFor();
+      assert.equal(await sheet.getByRole('button', { name: '本机' }).getAttribute('aria-current'), 'true');
+      await page.screenshot({ path: path.join(output, 'chat-switch-computers.png') });
+      await page.keyboard.press('Escape');
+      await sheet.waitFor({ state: 'hidden' });
+      await reply({ error: '迟到的目录响应' });
+      assert.equal(await sheet.isVisible(), false);
+      assert.equal(page.url(), entry);
+      assert.equal(await row.isVisible(), true);
+      results.push({ feature: 'local-chat-computer-picker' });
+    }
     assert.equal(await row.locator('.thread-executing').count(), 0);
     catalogRows[0].status = 'active'; pushCatalog();
     await row.locator('.thread-executing').waitFor();
@@ -506,7 +530,7 @@ try {
     await page.waitForFunction(() => document.querySelectorAll('.usage-thread-list li').length === 2);
     const beforeReopen = fixture.calls.length;
     if (desktop) {
-      await page.locator('[data-setting="computers"]').click();
+      await page.locator('[data-setting="home"]').click();
       fixture.revision++;
       await page.getByRole('button', { name: '本机用量', exact: true }).click();
     } else {

@@ -7,7 +7,7 @@ import { relayLinkAccountError } from '../../apps/mobile/src/features/conversati
 
 const source = fs.readFileSync(new URL('../../apps/mobile/src/features/relay/RelayHome.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('RelayHome.ts', source, ts.ScriptTarget.Latest, true);
-const methods = ['initialize', 'choose', 'directoryUrl', 'closePicker', 'openPicker', 'notifiedThreadOpened'];
+const methods = ['initialize', 'attachDesktop', 'switchRemote', 'choose', 'directoryUrl', 'closePicker', 'openPicker', 'notifiedThreadOpened'];
 const compiled = ts.transpileModule(ast.statements.filter(node => ts.isFunctionDeclaration(node) && methods.includes(node.name?.text)).map(node => node.getText(ast)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 
 test('设备目录打开时同步外观，进入聊天和卸载后让出浏览器栏', t => {
@@ -80,12 +80,12 @@ function fixture(url, pairedIds = ['current', 'previous']) {
   state.binding = ref();
   const location = { href: url, origin: 'https://mobile.example', replace(href) { this.href = href; }, reload() {} };
   const history = { state: {}, replaceState(_, __, href) { location.href = href; } };
-  const bindings = { ...state, location, history, props: { desktopWorkspace: false }, connectionDesktops: computed(() => state.desktops.value), window: { isSecureContext: true }, navigator: { serviceWorker: { controller: {}, register: async () => {} } },
+  const bindings = { ...state, nextTick, location, history, props: { desktopWorkspace: false }, connectionDesktops: computed(() => state.desktops.value), window: { isSecureContext: true }, navigator: { serviceWorker: { controller: {}, register: async () => {} } },
     selectionKey: id => 'active:' + id, localStorage: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key) },
     readAccount: async () => ({ id: 'account', desktops: [{ id: 'current', name: '当前电脑' }, { id: 'previous', name: '原电脑' }] }),
     loadDesktops: async () => pairedIds.map(id => ({ id })), incomingLink: () => false, relayLinkAccountError,
     RelayConnection: class { request() {} close() {} }, bindRelayDesktop: () => () => {}, listenForRelayMedia: () => () => {}, cancelApproval() {} };
-  const actions = new Function(...Object.keys(bindings), 'let initializationFailed, activeConnection, releaseConnection, removalTrigger;\n' + compiled + '\nreturn { initialize, choose, openPicker, notifiedThreadOpened };')(...Object.values(bindings));
+  const actions = new Function(...Object.keys(bindings), 'let initializationFailed, activeConnection, releaseConnection, removalTrigger;\n' + compiled + '\nreturn { initialize, switchRemote, choose, openPicker, notifiedThreadOpened };')(...Object.values(bindings));
   return { ...state, ...actions, saved, location };
 }
 
@@ -142,6 +142,23 @@ test('通知进入收起电脑列表、扫码、尚未确认的绑定与移除�
   f.choose({ id: 'previous' });
   assert.equal(new URL(f.location.href).searchParams.get('desktop'), 'previous');
   assert.equal(f.saved.get('active:account'), 'previous');
+});
+
+test('桌面切换先检查未完成的操作，再原地换到指定电脑并清除原对话地址', async () => {
+  const f = fixture('https://mobile.example/?workspace=desktop&client=native&desktop=current#thread=original');
+  f.location.replace = () => assert.fail('切换远程电脑不能重新加载页面');
+  await f.initialize();
+  f.workspaceApp.value.prepareDeviceSwitch = () => false;
+  await f.switchRemote('previous');
+  assert.equal(f.active.value.id, 'current');
+  assert.equal(new URL(f.location.href).hash, '#thread=original');
+  f.workspaceApp.value.prepareDeviceSwitch = () => true;
+  await f.switchRemote('missing');
+  assert.equal(f.active.value.id, 'current');
+  await f.switchRemote('previous');
+  assert.equal(f.active.value.id, 'previous');
+  assert.equal(f.saved.get('active:account'), 'previous');
+  assert.equal(f.location.href, 'https://mobile.example/?workspace=desktop&client=native&desktop=previous');
 });
 
 test('未完成操作阻止切换电脑，不改变选择缓存或地址', async () => {

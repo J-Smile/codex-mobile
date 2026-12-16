@@ -1,6 +1,7 @@
 use crate::AppState;
 use codex_mobile_bridge::{BridgeError, Result};
 use serde::Deserialize;
+use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tauri::{
     webview::{Cookie, NewWindowResponse},
@@ -52,6 +53,68 @@ pub(crate) struct WorkspaceLayout {
 }
 const WORKSPACES: [&str; 2] = ["workspace-local", "workspace-remote"];
 
+fn valid_desktop_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn is_active(app: &tauri::AppHandle, label: &str) -> bool {
+    let state = app.state::<AppState>();
+    let layout = state.workspace_layout.lock().unwrap();
+    layout.active == Some(label) && !layout.panel
+}
+
+fn send_computers(app: &tauri::AppHandle, detail: Value) {
+    if !is_active(app, "workspace-local") {
+        return;
+    }
+    if let Some(local) = app.get_webview("workspace-local") {
+        let _ = local.eval(format!("window.dispatchEvent(new CustomEvent('codex-workspace-computers', {{detail: {detail}}}));"));
+    }
+}
+
+fn workspace_navigation(app: &tauri::AppHandle, label: &str, next: &Url) {
+    if next.fragment().is_some() || !is_active(app, label) {
+        return;
+    }
+    let action = next.path().trim_start_matches('/');
+    let mut detail = json!({"action": action, "source": label});
+    match (label, action, next.query()) {
+        ("workspace-local", "computers", None) => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app.state::<AppState>();
+                let _opening = state.workspace_open.lock().await;
+                if !is_active(&app, "workspace-local") {
+                    return;
+                }
+                let result = read_computers(&app, &state).await;
+                send_computers(
+                    &app,
+                    result.unwrap_or_else(|error| json!({"error": error.message})),
+                );
+            });
+            return;
+        }
+        ("workspace-local", "remote", Some(query)) => {
+            let Some(id) = query
+                .strip_prefix("desktop=")
+                .filter(|id| valid_desktop_id(id))
+            else {
+                return;
+            };
+            detail["desktopId"] = json!(id);
+        }
+        (_, "local" | "settings" | "home" | "usage", None) => {}
+        _ => return,
+    }
+    if let Some(main) = app.get_webview("main") {
+        let _ = main.eval(format!("window.dispatchEvent(new CustomEvent('codex-desktop-navigation', {{detail: {detail}}}));"));
+    }
+}
+
 pub(crate) fn resize(window: &tauri::Window) -> Result<()> {
     let size = window
         .inner_size()
@@ -82,15 +145,18 @@ pub(crate) fn set_workspace_panel(
     state: State<'_, AppState>,
     open: bool,
 ) -> Result<()> {
-    state.workspace_layout.lock().unwrap().panel = open;
+    let active = {
+        let mut layout = state.workspace_layout.lock().unwrap();
+        layout.panel = open;
+        layout.active
+    };
     let window = app
         .get_window("main")
         .ok_or_else(|| BridgeError::unavailable("桌面窗口尚未就绪。"))?;
     resize(&window)?;
-    if open {
-        if let Some(main) = app.get_webview("main") {
-            main.set_focus().map_err(window_error)?;
-        }
+    let focus = if open { Some("main") } else { active };
+    if let Some(view) = focus.and_then(|label| app.get_webview(label)) {
+        view.set_focus().map_err(window_error)?;
     }
     Ok(())
 }
@@ -117,10 +183,32 @@ pub(crate) async fn open_workspace(
     target: WorkspaceTarget,
     theme: Option<WorkspaceTheme>,
     thread_id: Option<String>,
+    desktop_id: Option<String>,
 ) -> Result<()> {
     let _opening = state.workspace_open.lock().await;
+    let remote = matches!(target, WorkspaceTarget::Remote);
+    let result = show_workspace(&app, &state, target, theme, thread_id, desktop_id).await;
+    if let Err(error) = &result {
+        if remote {
+            send_computers(&app, json!({"switchFailed": true, "error": error.message}));
+        }
+    }
+    result
+}
+
+async fn show_workspace(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    target: WorkspaceTarget,
+    theme: Option<WorkspaceTheme>,
+    thread_id: Option<String>,
+    desktop_id: Option<String>,
+) -> Result<()> {
     let (label, mut url, bridge) = match target {
         WorkspaceTarget::Local => {
+            if desktop_id.is_some() {
+                return Err(BridgeError::invalid("本机工作区不需要远程电脑编号。"));
+            }
             state.host.start().await?;
             let (mut address, bridge) = state
                 .host
@@ -141,11 +229,12 @@ pub(crate) async fn open_workspace(
             ("workspace-local", url, Some(bridge))
         }
         WorkspaceTarget::Remote => {
-            let status = state.host.status().await?;
-            let url = status["relay"]["url"]
-                .as_str()
-                .and_then(|value| Url::parse(value).ok())
-                .ok_or_else(|| BridgeError::invalid("请先在设置中填写云连接地址。"))?;
+            let id = desktop_id
+                .as_deref()
+                .filter(|id| valid_desktop_id(id))
+                .ok_or_else(|| BridgeError::invalid("请先选择要连接的电脑。"))?;
+            let mut url = remote_url(state).await?;
+            url.query_pairs_mut().append_pair("desktop", id);
             ("workspace-remote", url, None)
         }
     };
@@ -169,9 +258,14 @@ pub(crate) async fn open_workspace(
                 let renewed = if let Some(bridge) = &bridge {
                     ensure_local_session(&view, bridge, &url).await?
                 } else {
-                    ensure_remote_session(&view, &state, &url).await?
+                    ensure_remote_session(&view, state, &url).await?
                 };
-                if renewed {
+                let changed = desktop_id.as_deref().is_some_and(|id| {
+                    !current
+                        .query_pairs()
+                        .any(|(key, value)| key == "desktop" && value == id)
+                });
+                if renewed || changed {
                     view.navigate(if bridge.is_some() && thread_id.is_none() {
                         current
                     } else {
@@ -212,15 +306,7 @@ pub(crate) async fn open_workspace(
     let mut builder = WebviewBuilder::new(label, WebviewUrl::External(initial_url))
         .on_navigation(move |next| {
             if next.scheme() == "codex-mobile" && next.host_str() == Some("workspace") {
-                let action = next.path().trim_start_matches('/');
-                if next.query().is_none() && next.fragment().is_none()
-                    && ["local", "remote", "settings", "home", "usage"].contains(&action)
-                    && navigator.state::<AppState>().workspace_layout.lock().unwrap().active == Some(label) {
-                    if let Some(main) = navigator.get_webview("main") {
-                        let detail = serde_json::json!({"action": action, "source": label});
-                        let _ = main.eval(format!("window.dispatchEvent(new CustomEvent('codex-desktop-navigation', {{detail: {detail}}}));"));
-                    }
-                }
+                workspace_navigation(&navigator, label, next);
                 return false;
             }
             next.origin() == origin || next.as_str() == "about:blank"
@@ -260,7 +346,7 @@ pub(crate) async fn open_workspace(
         if let Some(bridge) = bridge {
             ensure_local_session(&view, &bridge, &url).await?;
         } else {
-            ensure_remote_session(&view, &state, &url).await?;
+            ensure_remote_session(&view, state, &url).await?;
         }
         view.navigate(url).map_err(window_error)?;
         for other in WORKSPACES.into_iter().filter(|other| *other != label) {
@@ -284,15 +370,48 @@ pub(crate) async fn open_workspace(
     result
 }
 
-async fn ensure_remote_session(view: &tauri::Webview, state: &AppState, url: &Url) -> Result<bool> {
-    let saved = view
+async fn remote_url(state: &AppState) -> Result<Url> {
+    let status = state.host.status().await?;
+    status["relay"]["url"]
+        .as_str()
+        .and_then(|value| Url::parse(value).ok())
+        .ok_or_else(|| BridgeError::invalid("请先在设置中填写云连接地址。"))
+}
+
+async fn read_computers(app: &tauri::AppHandle, state: &AppState) -> Result<Value> {
+    let local = app
+        .get_webview("workspace-local")
+        .ok_or_else(|| BridgeError::unavailable("本机工作区尚未就绪。"))?;
+    let url = remote_url(state).await?;
+    let saved = remote_cookie(&local, &url)?;
+    let (origin, session, directory) = state.host.relay_workspace_computers(saved.clone()).await?;
+    set_remote_cookie(&local, &url, saved, &origin, session)?;
+    Ok(directory)
+}
+
+fn remote_cookie(view: &tauri::Webview, url: &Url) -> Result<Option<String>> {
+    Ok(view
         .cookies_for_url(url.clone())
         .map_err(window_error)?
         .into_iter()
         .find(|cookie| cookie.name() == "__Host-codex-relay")
-        .map(|cookie| cookie.value().to_owned());
+        .map(|cookie| cookie.value().to_owned()))
+}
+
+async fn ensure_remote_session(view: &tauri::Webview, state: &AppState, url: &Url) -> Result<bool> {
+    let saved = remote_cookie(view, url)?;
     let (origin, session) = state.host.relay_workspace_session(saved.clone()).await?;
-    if Url::parse(&origin).map_err(window_error)?.origin() != url.origin() {
+    set_remote_cookie(view, url, saved, &origin, session)
+}
+
+fn set_remote_cookie(
+    view: &tauri::Webview,
+    url: &Url,
+    saved: Option<String>,
+    origin: &str,
+    session: String,
+) -> Result<bool> {
+    if Url::parse(origin).map_err(window_error)?.origin() != url.origin() {
         return Err(BridgeError::unavailable(
             "云连接地址已变化，请重新打开电脑列表。",
         ));

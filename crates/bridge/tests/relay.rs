@@ -1540,8 +1540,9 @@ async fn phone_grants_device_access_and_removal_revokes_both_directions() {
             204
         );
         wait_online(&source).await;
-        // 旧绑定不自动扩大权限，必须由手机确认授权。
+        // 手机同步互访权限前，目录和远程工作区都不可用。
         assert!(source.relay_workspace_session(None).await.is_err());
+        assert!(source.relay_workspace_computers(None).await.is_err());
         let grant = |id: &str, public: &[u8], cookie: &str| {
             client
                 .post(format!("{origin}/relay/account/desktops/{id}/access"))
@@ -1573,7 +1574,13 @@ async fn phone_grants_device_access_and_removal_revokes_both_directions() {
                 .status(),
             204
         );
-        let (_, session) = source.relay_workspace_session(None).await.unwrap();
+        let (directory_origin, session, directory) = source.relay_workspace_computers(None).await.unwrap();
+        assert_eq!(directory_origin, origin);
+        assert_eq!(
+            directory,
+            json!({"desktops": [{"id": target_id, "name": "目标电脑", "online": true, "paired": false}]}),
+            "目录仅展示其他电脑和互访状态"
+        );
         assert_eq!(
             source
                 .relay_workspace_session(Some(session.clone()))
@@ -1594,7 +1601,7 @@ async fn phone_grants_device_access_and_removal_revokes_both_directions() {
                 .unwrap()
                 .status(),
             403,
-            "目标旧绑定也必须明确授权"
+            "目标旧绑定也需要手机同步权限"
         );
         assert_eq!(
             grant(&target_id, &target_public, &manager)
@@ -1609,6 +1616,16 @@ async fn phone_grants_device_access_and_removal_revokes_both_directions() {
             .await
             .unwrap();
         assert_ne!(session, target_session, "设备之间不能复用会话");
+        let (_, reused, directory) = source
+            .relay_workspace_computers(Some(session.clone()))
+            .await
+            .unwrap();
+        assert_eq!(reused, session);
+        assert_eq!(
+            directory,
+            json!({"desktops": [{"id": target_id, "name": "目标电脑", "online": true, "paired": true}]}),
+            "互访开启后也不向本机页面传递公钥或凭据"
+        );
         let target_cookie = format!("__Host-codex-relay={target_session}");
         let view: Value = client
             .get(format!("{origin}/relay/account"))
@@ -1725,6 +1742,7 @@ async fn phone_grants_device_access_and_removal_revokes_both_directions() {
                 .status(),
             401
         );
+        assert!(source.relay_workspace_computers(Some(session.clone())).await.is_err());
         assert!(source.relay_workspace_session(Some(session)).await.is_err());
         source.stop().await.unwrap();
         target.stop().await.unwrap();

@@ -1,7 +1,7 @@
 import QRCode from 'qrcode';
 import { createApp, h, nextTick, ref, render as renderIcon } from 'vue';
 import { ToolbarButton, ToolbarRoot } from 'reka-ui';
-import { ChartNoAxesColumn, Check, ChevronLeft, Cloud, Globe, Monitor, Network, RefreshCw, SlidersHorizontal, Smartphone, SunMoon } from '@lucide/vue';
+import { ChartNoAxesColumn, ChevronLeft, Globe, Monitor, Network, RefreshCw, SlidersHorizontal, Smartphone, SunMoon } from '@lucide/vue';
 import UsagePanel from '../../mobile/src/features/usage/UsagePanel.vue';
 import ChannelSettings from './ChannelSettings.vue';
 import type { RequestOptions } from '../../mobile/src/api';
@@ -21,10 +21,6 @@ document.querySelector('#app')!.innerHTML = `
   <section id="management" class="management" hidden>
   <p id="workspace-feedback" class="workspace-feedback" role="status" aria-live="polite"></p>
   <main class="workspace">
-    <section id="chat-page" class="content-page" aria-labelledby="workspace-title">
-      <h1 id="workspace-title" tabindex="-1">正在打开本机聊天</h1>
-      <p class="workspace-intro">直接连接这台电脑上的 Codex。</p>
-    </section>
     <section id="settings-page" class="settings-page" aria-labelledby="settings-title" hidden>
       <aside class="settings-sidebar">
         <header class="management-toolbar" aria-label="客户端设置">
@@ -34,13 +30,6 @@ document.querySelector('#app')!.innerHTML = `
         <div id="settings-tools"></div>
       </aside>
       <div class="settings-content">
-        <section id="settings-computers" class="settings-panel" aria-labelledby="computers-title">
-          <header class="settings-heading"><h2 id="computers-title">电脑</h2></header>
-          <div class="settings-group workspace-options" role="group" aria-label="选择电脑">
-            <button id="workspace-local" class="workspace-option" type="button" aria-pressed="true"><span id="local-icon"></span><strong>本机</strong><span class="workspace-check"></span></button>
-            <button id="workspace-remote" class="workspace-option" type="button" aria-pressed="false"><span id="remote-icon"></span><strong>其他电脑</strong><span class="workspace-check"></span></button>
-          </div>
-        </section>
     <div id="connection-page" class="settings-panel" hidden>
       <p class="connection-summary" role="status"><span id="connection-dot" class="status-dot" aria-hidden="true"></span><span id="connection-summary">正在读取…</span></p>
       <section id="relay-access" class="relay-access" aria-labelledby="connect-title" data-feedback>
@@ -116,9 +105,6 @@ const element = <T extends HTMLElement = HTMLElement>(id: string) => document.ge
 const button = (id: string) => element<HTMLButtonElement>(id);
 const field = (id: string) => element<HTMLInputElement>(id);
 renderIcon(h(ChevronLeft, { size: 16 }), element('back-icon'));
-renderIcon(h(Monitor), element('local-icon'));
-renderIcon(h(Cloud), element('remote-icon'));
-document.querySelectorAll('.workspace-check').forEach(node => renderIcon(h(Check), node));
 document.querySelectorAll('.phone-symbol').forEach(node => renderIcon(h(Smartphone), node));
 renderIcon(h(Monitor, { size: 28 }), document.querySelector('.monitor-symbol')!);
 const reminder = element<HTMLDialogElement>('restart-reminder');
@@ -209,6 +195,7 @@ function render() {
   element('connection-dot').classList.toggle('connected', ready);
   statusText('connection-summary', !running ? '本机连接服务未启动' : !synced ? syncLabel : '本机已连接');
   button('save-relay').disabled = busy;
+  renderWorkspace();
   for (const id of ['relay-url', 'relay-name']) field(id).disabled = button('save-relay').getAttribute('aria-busy') === 'true';
   const invitation = !!relayPairing && relay.linkExpiresAt === relayPairing.expiresAt && relayPairing.expiresAt > Date.now();
   const restorePairingFocus = inviteVisible && !invitation && document.activeElement === button('copy-relay');
@@ -297,42 +284,34 @@ async function refresh(initial = false) {
     field('relay-name').value = state.relay.name;
   }
   render();
-  renderWorkspace();
 }
 
 const openingWorkspace = ref(false);
-let activeWorkspace: 'local' | 'remote' = 'local';
+let activeWorkspace: 'local' | 'remote' | undefined;
 function renderWorkspace() {
-  document.querySelectorAll<HTMLButtonElement>('.management-toolbar .nav-button, .workspace-option').forEach(button => { button.disabled = openingWorkspace.value; });
-  for (const target of ['local', 'remote']) button('workspace-' + target).setAttribute('aria-pressed', String(target === activeWorkspace));
+  button('open-chat').disabled = openingWorkspace.value || button('save-relay').getAttribute('aria-busy') === 'true';
   element('workspace-feedback').title = element('workspace-feedback').textContent || '';
 }
 
-async function openWorkspace(target: 'local' | 'remote', threadId?: string) {
-  if (target === 'remote' && !state?.relay.url) {
-    await showPage('settings');
-    selectSettings('remote');
-    field('relay-url').focus();
-    return;
-  }
+async function openWorkspace(destination: { target: 'local'; threadId?: string } | { target: 'remote'; desktopId: string }) {
   if (openingWorkspace.value) return;
   const feedback = element('workspace-feedback');
   openingWorkspace.value = true;
   feedback.classList.remove('error-text');
-  feedback.textContent = target === 'local' ? '正在连接本机…' : '正在打开远程电脑…';
+  feedback.textContent = destination.target === 'local' ? '正在连接本机…' : '';
   renderWorkspace();
   try {
-    await request('open_workspace', { target, theme: currentTheme(), ...(threadId ? { threadId } : {}) });
-    activeWorkspace = target;
+    await request('open_workspace', { ...destination, theme: currentTheme() });
+    activeWorkspace = destination.target;
     renderPage('chat');
     feedback.textContent = '';
   } catch (error) {
+    // 远程失败由宿主通知发起切换的聊天页，保留当前工作区。
+    if (destination.target === 'remote') return;
     feedback.classList.add('error-text');
     feedback.textContent = errorMessage(error);
-    // 连接失败保留原工作区，错误留在当前管理容器，可直接重试。
     await request('set_workspace_panel', { open: true });
     renderPage('settings');
-    element('workspace-feedback').textContent = errorMessage(error);
   } finally {
     openingWorkspace.value = false;
     renderWorkspace();
@@ -372,24 +351,25 @@ let usageMounted = false;
 function renderPage(page: 'chat' | 'home' | 'usage' | 'settings') {
   element('management').hidden = page === 'chat';
   document.documentElement.toggleAttribute('data-management', page !== 'chat');
-  element('chat-page').hidden = page !== 'chat';
-  if (page === 'chat') renderWorkspace();
   element('settings-page').hidden = page === 'chat';
   if (page === 'chat') {
     channelsVisible.value = false;
     usageVisible.value = false;
     return;
   }
-  selectSettings(page === 'settings' ? returnToChannel.value ? 'channels' : 'computers' : page);
+  selectSettings(page === 'settings' ? returnToChannel.value ? 'channels' : 'home' : page);
   element('settings-title').focus();
 }
 async function showPage(page: 'chat' | 'home' | 'usage' | 'settings') {
-  if (page === 'chat') return openWorkspace(activeWorkspace);
   if (openingWorkspace.value) return;
+  if (page === 'chat') {
+    if (button('open-chat').disabled) return;
+    if (!activeWorkspace) return openWorkspace({ target: 'local' });
+  }
   openingWorkspace.value = true;
   renderWorkspace();
   try {
-    await request('set_workspace_panel', { open: true });
+    await request('set_workspace_panel', { open: page !== 'chat' });
     renderPage(page);
     element('workspace-feedback').textContent = '';
   } catch (error) {
@@ -406,12 +386,11 @@ createApp({ render: () => channelsVisible.value ? h(ChannelSettings, {
   computer: state?.relay.name, returnTo: returnToChannel.value,
   onOpenThread(thread: string, channel: string) {
     returnToChannel.value = channel;
-    void openWorkspace('local', thread);
+    void openWorkspace({ target: 'local', threadId: thread });
   },
   onBack() { returnToChannel.value = ''; },
 }) : null }).mount(element('settings-channels'));
 const sections = [
-  { key: 'computers', name: '电脑', icon: Monitor },
   { key: 'home', name: '手机连接', icon: Smartphone, id: 'open-home', panel: 'connection-page' },
   { key: 'usage', name: '本机用量', icon: ChartNoAxesColumn, id: 'open-usage', panel: 'usage-page' },
   { key: 'remote', name: '远程访问', icon: Globe, id: 'open-settings' },
@@ -420,7 +399,7 @@ const sections = [
   { key: 'appearance', name: '外观', icon: SunMoon },
   { key: 'updates', name: '软件更新', icon: RefreshCw },
 ].map(item => ({ ...item, panel: item.panel ?? 'settings-' + item.key }));
-const currentSection = ref('computers');
+const currentSection = ref('home');
 const orientation = ref<'vertical' | 'horizontal'>('vertical');
 createApp({
   render: () => h(ToolbarRoot, {
@@ -457,8 +436,6 @@ function selectSettings(section: string) {
   void nextTick(revealCurrentSetting);
 }
 button('open-chat').addEventListener('click', () => { void showPage('chat'); });
-button('workspace-local').addEventListener('click', () => { void openWorkspace('local'); });
-button('workspace-remote').addEventListener('click', () => { void openWorkspace('remote'); });
 for (const event of ['submit', 'cancel']) {
   reminder.addEventListener(event, () => localStorage.setItem(reminderKey, 'acknowledged'));
 }
@@ -466,9 +443,11 @@ for (const event of ['submit', 'cancel']) {
 element('relay-form').addEventListener('submit', event => {
   event.preventDefault();
   void run('save-relay', '正在保存云连接…', async () => {
+    const previousUrl = state?.relay.url;
     state = await request<Status>('configure_relay', {
       url: field('relay-url').value, name: field('relay-name').value,
     });
+    if (activeWorkspace === 'remote' && previousUrl !== state.relay.url) activeWorkspace = undefined;
     field('relay-url').value = state.relay.url;
     field('relay-name').value = state.relay.name;
     relayPairing = undefined;
@@ -543,9 +522,12 @@ on('apply-update','正在完成当前请求并切换版本…', async () => { aw
 on('release-page','', async () => { await request('open_external',{destination:'releases'}); });
 
 window.addEventListener('codex-desktop-navigation', event => {
-  const detail = (event as CustomEvent<{ action: string; source: string }>).detail;
-  if (!detail || detail.source !== 'workspace-' + activeWorkspace) return;
-  if (detail.action === 'local' || detail.action === 'remote') void openWorkspace(detail.action);
+  const detail = (event as CustomEvent<{ action: string; source: string; desktopId?: string }>).detail;
+  if (!detail || !activeWorkspace || detail.source !== 'workspace-' + activeWorkspace) return;
+  if (detail.action === 'remote') {
+    if (activeWorkspace !== 'local' || typeof detail.desktopId !== 'string' || !/^[0-9a-f]{64}$/.test(detail.desktopId)) return;
+    void openWorkspace({ target: 'remote', desktopId: detail.desktopId });
+  } else if (detail.action === 'local') void openWorkspace({ target: 'local' });
   else if (detail.action === 'settings' || detail.action === 'home' || detail.action === 'usage') void showPage(detail.action);
 });
 window.addEventListener('keydown', event => {
@@ -565,5 +547,5 @@ catch (error) {
 }
 try { startupEnabled = await request<boolean>('get_autostart');render(); }
 catch (error) { element('startup-hint').textContent=errorMessage(error);element('startup-hint').hidden=false;element('startup-hint').classList.add('error-text'); }
-if (state && !reminder.open) await openWorkspace('local');
+if (state && !reminder.open) await openWorkspace({ target: 'local' });
 setInterval(() => { if ((!busy || button('check-update').getAttribute('aria-busy') === 'true') && !document.hidden) void refresh(!state).catch(error => feedback(errorMessage(error), true)); }, 2500);

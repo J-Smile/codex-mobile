@@ -1,5 +1,5 @@
 import type { ThreadItem } from './types';
-import { desktopFetch, RelayError } from './transport.ts';
+import { desktopFetch, desktopStorageKey, RelayError } from './transport.ts';
 
 export class ApiError extends Error {
   status: number;
@@ -66,7 +66,7 @@ export function threadUrl(threadId: string, action: string) {
 const itemRequests = new Map<string, Promise<ThreadItem>>();
 
 export function requestItem(threadId: string, itemId: string, version: string): Promise<ThreadItem> {
-  const key = JSON.stringify([threadId, itemId, version]);
+  const key = desktopStorageKey(JSON.stringify([threadId, itemId, version]));
   let pending = itemRequests.get(key);
   if (!pending) {
     pending = request<{ item: ThreadItem }>(threadUrl(threadId, 'item') + '?itemId=' + encodeURIComponent(itemId) + '&version=' + encodeURIComponent(version))
