@@ -357,7 +357,9 @@ export class RelayConnection {
         redirect: 'error',
         cache: 'no-store',
       }).catch(() => { throw unavailable(); });
-      if (response.status === 403) throw new RelayError('请在手机上重新扫码授权这台电脑。', 403);
+      if (response.status === 403) throw new RelayError(this.desktop.authorization === 'account'
+        ? '请在已配对的手机上打开 Codex Mobile，同步电脑互访权限。'
+        : '这台电脑暂不允许连接，请检查手机配对状态。', 403);
       if (response.status === 409) throw new RelayError('请先更新目标电脑的 Codex Mobile，再重新连接。', 409);
       if (response.status === 404) throw new RelayError('这台电脑不在当前账号中，或暂时离线。', 404);
       if (response.status === 401) {

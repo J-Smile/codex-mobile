@@ -3,7 +3,7 @@ import { useId } from 'vue';
 import { ArrowRight, Check, Close, Monitor } from '@element-plus/icons-vue';
 import { formatRelayLatency } from './useRelayLatency';
 
-defineProps<{ name: string; status: string; online: boolean; paired: boolean; latency?: number | null; current?: boolean; disabled?: boolean; confirmRemoval?: boolean; removing?: boolean; desktopWorkspace?: boolean }>();
+defineProps<{ name: string; status: string; online: boolean; paired: boolean; latency?: number | null; current?: boolean; disabled?: boolean; confirmRemoval?: boolean; removing?: boolean; desktopWorkspace?: boolean; accessState?: 'checking' | 'failed' | 'done' }>();
 defineEmits<{ select: []; toggleRemoval: [event: MouseEvent]; cancelRemoval: []; forget: []; removeAccount: [] }>();
 const statusId = useId();
 const removalId = useId();
@@ -19,7 +19,9 @@ const removalId = useId();
           <strong>{{ name }}</strong>
           <span :id="statusId" class="relay-device-status">
             <span class="relay-device-presence"><span class="connection-dot" :class="{ online }" aria-hidden="true"></span>{{ status }}</span>
-            <span v-if="!paired" class="relay-device-unpaired">{{ desktopWorkspace ? '需手机授权' : '待配对' }}</span>
+            <span v-if="!paired" class="relay-device-unpaired">{{ desktopWorkspace ? '待手机同步' : '待配对' }}</span>
+            <span v-else-if="accessState === 'checking'" class="relay-device-latency">正在同步互访</span>
+            <span v-else-if="accessState === 'failed'" class="relay-device-unpaired">互访待重试</span>
             <span v-else-if="online" class="relay-device-latency">到电脑 {{ formatRelayLatency(latency) }}</span>
           </span>
         </span>

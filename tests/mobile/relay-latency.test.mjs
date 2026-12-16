@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as settle } from 'node:timers/promises';
-import { effectScope, ref } from 'vue';
+import { effectScope, ref, shallowRef } from 'vue';
 import Noise from 'noise-handshake';
 import Cipher from 'noise-handshake/cipher.js';
 import { createPhoneIdentity, RelayConnection } from '../../apps/mobile/src/features/relay/connection.ts';
 import { useRelayLatency } from '../../apps/mobile/src/features/relay/useRelayLatency.ts';
+import { useDesktopAccess } from '../../apps/mobile/src/features/relay/useDesktopAccess.ts';
 
 const origin = 'http://localhost';
 
@@ -93,6 +94,74 @@ test('电脑延迟排除握手，兼容新版 204 和旧版完整 JSON 响应', 
       assert.equal(await sample, status === 200 ? 66 : 47);
     });
   }
+});
+
+test('旧配对通过手机连接验证后只同步一次，撤销与迟到的结果不能授权', async t => {
+  const scope = effectScope();
+  const work = { id: 'work', publicKey: 'work-public' };
+  const revoked = { id: 'revoked', publicKey: 'revoked-public' };
+  const removed = { id: 'removed', publicKey: 'removed-public' };
+  const pending = shallowRef([work, revoked, removed]);
+  const probes = new Map();
+  const grants = [];
+  const previous = globalThis.location;
+  globalThis.location = new URL(origin);
+  t.after(() => {
+    scope.stop();
+    if (previous === undefined) delete globalThis.location;
+    else globalThis.location = previous;
+  });
+  const active = new RelayConnection(work, origin);
+  const closed = [];
+  t.mock.method(RelayConnection.prototype, 'close', function () { closed.push(this); });
+  t.mock.method(RelayConnection.prototype, 'measureLatency', function (signal) {
+    const item = Promise.withResolvers();
+    probes.set(this.desktop.id, { ...item, signal });
+    return item.promise;
+  });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    grants.push([url, options.method, JSON.parse(options.body)]);
+    return new Response(null, { status: 204 });
+  });
+  const state = scope.run(() => useDesktopAccess(() => pending.value, id => id === work.id ? active : undefined));
+  assert.equal(state(work), 'checking');
+  assert.deepEqual(grants, []);
+  probes.get('revoked').reject(new Error('配对已撤销'));
+  probes.get('work').resolve(0);
+  pending.value = [work, revoked];
+  await settle();
+  assert.equal(probes.get('removed').signal.aborted, true);
+  probes.get('removed').resolve(7);
+  pending.value = [work, revoked];
+  await settle();
+  assert.deepEqual(grants, [['/relay/account/desktops/work/access', 'POST', { publicKey: work.publicKey }]]);
+  assert.equal(state(work), 'done');
+  assert.equal(state(revoked), 'failed');
+  assert.equal(state(removed), undefined);
+  assert.equal(closed.length, 2);
+  assert.equal(closed.includes(active), false);
+});
+
+test('互访同步失败时保留手机配对，离线再上线会重试，普通目录推送不重发', async t => {
+  const scope = effectScope();
+  t.after(() => scope.stop());
+  const desktop = { id: 'old', publicKey: 'old-public' };
+  const pending = shallowRef([desktop]);
+  let count = 0;
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: ++count === 1 ? 503 : 204 }));
+  const active = { measureLatency: async () => 20 };
+  const state = scope.run(() => useDesktopAccess(() => pending.value, () => active));
+  await settle();
+  assert.equal(state(desktop), 'failed');
+  pending.value = [desktop];
+  await settle();
+  assert.equal(count, 1);
+  pending.value = [];
+  await settle();
+  pending.value = [desktop];
+  await settle();
+  assert.equal(state(desktop), 'done');
+  assert.equal(count, 2);
 });
 
 test('电脑列表按需测量，限制两台并发，关闭或切后台时保留聊天隧道', async t => {

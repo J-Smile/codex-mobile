@@ -106,11 +106,11 @@ export async function linkDesktop(desktopId: string, code: string) {
   if (!response.ok) throw new Error('暂时无法添加这台电脑，请重试。');
 }
 
-export async function grantDesktopAccess(id: string, publicKey: string) {
+export async function grantDesktopAccess(id: string, publicKey: string, signal?: AbortSignal) {
   const response = await fetch('/relay/account/desktops/' + encodeURIComponent(id) + '/access', {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ publicKey }), cache: 'no-store', redirect: 'error',
+    body: JSON.stringify({ publicKey }), cache: 'no-store', redirect: 'error', signal,
   });
   if (response.status === 401) throw new Error('登录已过期，请重新登录后授权。');
-  if (!response.ok) throw new Error('手机已配对，但电脑互访授权未完成。请确认云中转已更新，再重新扫码。');
+  if (!response.ok) throw new Error('手机已配对，电脑互访暂未同步。请检查云连接，稍后再打开手机网页。');
 }

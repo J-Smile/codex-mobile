@@ -311,7 +311,7 @@ impl RemoteAccess {
         if response.status() == reqwest::StatusCode::FORBIDDEN {
             return Err(BridgeError::new(
                 403,
-                "请用手机扫描本机二维码，确认允许本机访问账号中的其他电脑。",
+                "请在已配对的手机上打开 Codex Mobile，等待本机同步互访权限后重试。首次使用请先绑定本机。",
             ));
         }
         if !response.status().is_success() {
