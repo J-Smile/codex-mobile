@@ -688,10 +688,18 @@ async function verifyUpgrade(page) {
   await page.goto(origin + '/?thread=' + source.id);
   const input = page.getByRole('textbox', { name: '消息内容' });
   await input.fill('升级期间保留的合成草稿');
+  let workspaceSettingsPageVisited = false;
   async function openUpgrade() {
-    await page.getByRole('button', { name: '对话更多操作' }).click();
-    await page.getByRole('menuitem', { name: '对话设置', exact: true }).click();
-    await page.getByRole('button', { name: /在线升级/ }).click();
+    const settings = page.getByRole('dialog', { name: '设置', exact: true });
+    if (!await settings.isVisible()) {
+      if (!workspaceSettingsPageVisited) {
+        await page.getByRole('button', { name: '返回项目与聊天' }).click();
+        workspaceSettingsPageVisited = true;
+      }
+      await page.getByRole('button', { name: '打开设置' }).click();
+      await settings.waitFor();
+    }
+    await settings.getByRole('button', { name: /在线升级/ }).click();
     await page.getByRole('heading', { name: '在线升级', exact: true }).waitFor();
     await page.getByRole('dialog', { name: '设置', exact: true }).waitFor({ state: 'hidden' });
   }
@@ -704,7 +712,7 @@ async function verifyUpgrade(page) {
     downloadedBytes: 1048576, totalBytes: 2097152 };
   await page.getByRole('button', { name: '立即升级', exact: true }).click();
   await page.getByRole('dialog', { name: '在线升级', exact: true }).waitFor({ state: 'hidden' });
-  await page.getByText(scenario.update.message, { exact: true }).waitFor();
+  await page.getByText(scenario.update.message, { exact: true }).first().waitFor();
   await openUpgrade();
   const background = page.getByRole('button', { name: '正在后台升级…', exact: true });
   assert.equal(await background.isDisabled(), true, '升级期间不能重复提交');
@@ -726,7 +734,8 @@ async function verifyUpgrade(page) {
   await page.getByRole('button', { name: '立即升级', exact: true }).waitFor();
   await page.getByRole('button', { name: '关闭在线升级' }).click();
   await sheet.waitFor({ state: 'hidden' });
-  await page.getByText('已更新到 v0.3.29。', { exact: true }).waitFor();
+  await page.getByText('已更新到 v0.3.29。', { exact: true }).first().waitFor();
+  await page.locator('.navigation-pane .thread-button').filter({ hasText: source.title }).first().click();
   assert.equal(await input.innerText(), '升级期间保留的合成草稿');
   const writes = calls.filter(call => call.scenario === scenario.name && call.viewport === scenario.width && call.method === 'POST');
   assert.equal(writes.length, 1);
@@ -1141,7 +1150,9 @@ const viewports = [{ width: 390, height: 844 }, { width: 844, height: 390 }, { w
 const webkitBrowser = await webkit.launch({ headless: true });
 try {
   for (const [viewport, colorScheme] of [[{ width: 880, height: 580 }, 'dark'], [{ width: 1440, height: 900 }, 'light'], [{ width: 2048, height: 1064 }, 'light']]) {
-    scenario = { name: 'desktop-chat-workspace', width: viewport.width, desktopChat: true };
+    scenario = { name: 'desktop-chat-workspace', width: viewport.width, desktopChat: true,
+      routing: { channels: [{ id: 'work', name: '工作' }, { id: 'personal', name: '个人' }],
+        defaultId: 'work', channelId: 'work', canBind: true, canBindFirst: true } };
     const context = await browser.newContext({ viewport, colorScheme, serviceWorkers: 'block', reducedMotion: 'reduce' });
     const page = await context.newPage();
     page.setDefaultTimeout(12_000);
@@ -1169,6 +1180,20 @@ try {
       await page.waitForFunction(() => document.activeElement?.id === 'chat-model');
       await page.getByRole('button', { name: '关闭模型设置' }).click();
       await page.locator('#chat-model').waitFor({ state: 'hidden' });
+      if (viewport.width === 1440) {
+        await actions.getByRole('menuitem', { name: '对话设置', exact: true }).click();
+        const conversationSettings = page.getByRole('dialog', { name: '模型与思考强度', exact: true });
+        await conversationSettings.waitFor();
+        assert.equal(await page.getByRole('dialog', { name: '设置', exact: true }).count(), 0, '对话设置不打开工作区全局设置');
+        await page.locator('#chat-channel').click();
+        await page.getByRole('option', { name: '个人', exact: true }).click();
+        const [channelResponse] = await Promise.all([
+          page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/channel')),
+          page.getByRole('button', { name: '切换到个人', exact: true }).click(),
+        ]);
+        assert.deepEqual(channelResponse.request().postDataJSON(), { channelId: 'personal', expectedChannelId: 'work' });
+        await conversationSettings.waitFor({ state: 'hidden' });
+      }
       if (viewport.width >= 1180) {
         await actions.waitFor();
         const panel = await page.locator('#chat-options').boundingBox();

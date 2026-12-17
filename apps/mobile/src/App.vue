@@ -575,6 +575,12 @@ function openSettings(event: MouseEvent, trigger = event.currentTarget as HTMLBu
   settingsOpen.value = true;
 }
 
+function openConversationSettings() {
+  chatMenuTrigger.value?.focus({ preventScroll: true });
+  chatMenu.value = false;
+  modelPicker.value?.review();
+}
+
 function toggleComposerMenu() {
   composerMenu.value = !composerMenu.value;
   chatMenu.value = false;
@@ -2038,7 +2044,7 @@ onUnmounted(() => {
               <div v-if="workspaceDirectory"><FolderOpen aria-hidden="true" /><span :title="workspaceDirectory">{{ workspaceDirectory }}</span></div>
             </div>
             <div class="chat-panel-actions" role="menu" aria-label="对话操作" @keydown="menuKeys">
-              <button type="button" role="menuitem" @click="openSettings($event, chatMenuTrigger)"><component :is="desktopWorkspace ? SlidersHorizontal : Setting" />对话设置</button>
+              <button type="button" role="menuitem" :disabled="!capabilities.modelSelection || !(newChat ? authenticated : streamStatus === 'connected') || sending" @click="openConversationSettings"><component :is="desktopWorkspace ? SlidersHorizontal : Setting" />对话设置</button>
               <button v-if="selectedId" type="button" role="menuitem" @click="openManagement"><component :is="desktopWorkspace ? SquarePen : EditPen" />管理聊天</button>
               <button v-if="selectedId" type="button" role="menuitem" @click="openUsage(true)"><component :is="desktopWorkspace ? ChartNoAxesColumn : Histogram" />Token 用量<span class="menu-item-detail">此对话</span></button>
               <div v-if="desktopWorkspace && selectedId" class="chat-panel-divider" role="separator"></div>
