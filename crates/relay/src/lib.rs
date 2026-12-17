@@ -9,7 +9,7 @@ pub use accounts::{AccountKeys, Accounts};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -24,7 +24,7 @@ use std::{
     collections::{hash_map::Entry, HashMap},
     convert::Infallible,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
@@ -33,6 +33,8 @@ use uuid::Uuid;
 
 const MAX_BATCH_BYTES: usize = 8 * (65_535 + 2);
 const MAX_SESSIONS: usize = 32;
+const STREAM_LIFETIME: Duration = Duration::from_secs(15);
+const MOBILE_FLUSH_DELAY: Duration = Duration::from_millis(100);
 const SESSION_HEADER: &str = "x-codex-relay-session";
 const DESKTOP_NAME_HEADER: &str = "x-codex-desktop-name";
 const ACCOUNT_COOKIE: &str = "__Host-codex-relay";
@@ -53,8 +55,21 @@ struct Relay {
 struct Desktop {
     events: mpsc::Sender<DesktopEvent>,
     workspace: bool,
-    sessions: Mutex<HashMap<Uuid, MobileSession>>,
+    sessions: Mutex<MobileSessions>,
     closed: CancellationToken,
+}
+
+#[derive(Default)]
+struct MobileSessions {
+    active: HashMap<Uuid, MobileSession>,
+    pending: HashMap<Uuid, PendingStream>,
+}
+
+struct PendingStream {
+    key: SessionKey,
+    source_desktop: Option<String>,
+    peer: Option<String>,
+    expires: Instant,
 }
 
 struct MobileSession {
@@ -107,7 +122,13 @@ struct MobileRegistration {
 
 impl Drop for MobileRegistration {
     fn drop(&mut self) {
-        let registered = self.desktop.sessions.lock().unwrap().remove(&self.session);
+        let registered = self
+            .desktop
+            .sessions
+            .lock()
+            .unwrap()
+            .active
+            .remove(&self.session);
         if registered.is_some() && !self.desktop.closed.is_cancelled() {
             self.close
                 .take()
@@ -235,7 +256,9 @@ impl Relay {
         let _ = self.account_changes.send(None);
         let online = self.online.lock().unwrap();
         for desktop in online.values() {
-            for session in desktop.sessions.lock().unwrap().values() {
+            let mut sessions = desktop.sessions.lock().unwrap();
+            sessions.pending.retain(|_, stream| stream.key != key);
+            for session in sessions.active.values() {
                 if session.key == key {
                     session.closed.cancel();
                 }
@@ -408,7 +431,11 @@ async fn remove_desktop(
         desktop.closed.cancel();
     }
     for (_, desktop) in online.iter().filter(|((owner, _), _)| owner == &account.id) {
-        for session in desktop.sessions.lock().unwrap().values() {
+        let mut sessions = desktop.sessions.lock().unwrap();
+        sessions
+            .pending
+            .retain(|_, stream| stream.source_desktop.as_deref() != Some(&id));
+        for session in sessions.active.values() {
             if session.source_desktop.as_deref() == Some(&id) {
                 session.closed.cancel();
             }
@@ -526,7 +553,54 @@ async fn desktop_events(
     ))
 }
 
-async fn mobile_events(
+enum Downlink {
+    Fetch,
+    Reserve,
+    Attach(Uuid),
+}
+
+impl MobileSessions {
+    // 待接入与已连接共用名额，匹配成功后在同一把锁内将名额转给正式会话。
+    fn admit(
+        &mut self,
+        downlink: &Downlink,
+        key: SessionKey,
+        source: Option<&str>,
+        headers: &HeaderMap,
+    ) -> Result<Option<String>, StatusCode> {
+        let now = Instant::now();
+        self.pending.retain(|_, stream| stream.expires > now);
+        if let Downlink::Attach(id) = downlink {
+            let Entry::Occupied(entry) = self.pending.entry(*id) else {
+                return Err(StatusCode::NOT_FOUND);
+            };
+            if entry.get().key != key || entry.get().source_desktop.as_deref() != source {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            return Ok(entry.remove().peer);
+        }
+        if self.active.len() + self.pending.len() >= MAX_SESSIONS {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        if source.is_none() {
+            return Ok(None);
+        }
+        let peer = headers
+            .get("x-codex-client-key")
+            .and_then(|value| value.to_str().ok())
+            .and_then(workspace::public_key_id)
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        Ok(Some(peer))
+    }
+}
+
+fn same_origin_fetch(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site == "same-origin")
+}
+
+async fn mobile_session(
     State(relay): State<Relay>,
     Path(id): Path<String>,
     headers: HeaderMap,
@@ -534,41 +608,86 @@ async fn mobile_events(
     if !relay.mobile_allowed(&headers) || !valid_id(&id) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let key = session_key(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    // 缺少同源请求标记的旧浏览器继续使用原 POST 流。
+    let native = same_origin_fetch(&headers)
+        && headers
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|accept| accept.split(',').next())
+            == Some("application/json");
+    let downlink = if native {
+        Downlink::Reserve
+    } else {
+        Downlink::Fetch
+    };
+    open_mobile(&relay, id, &headers, downlink)
+}
+
+async fn mobile_events(
+    State(relay): State<Relay>,
+    Path((id, stream)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    // 同源 EventSource GET 通常不带 Origin，必须同时核对来源标记、登录会话及一次性编号。
+    if method != Method::GET
+        || !valid_id(&id)
+        || !same_origin_fetch(&headers)
+        || (headers.contains_key(header::ORIGIN) && !relay.mobile_allowed(&headers))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let stream = Uuid::parse_str(&stream).map_err(|_| StatusCode::BAD_REQUEST)?;
+    open_mobile(&relay, id, &headers, Downlink::Attach(stream))
+}
+
+fn open_mobile(
+    relay: &Relay,
+    id: String,
+    headers: &HeaderMap,
+    downlink: Downlink,
+) -> Result<Response, StatusCode> {
+    let key = session_key(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let (account, _) = relay.mobile_session(key)?;
     let source_desktop = relay.accounts.device_session(key).map_err(database_error)?;
-    let peer = if source_desktop.is_some() {
-        if !relay
+    if source_desktop.is_some()
+        && !relay
             .accounts
             .has_device_access(&account.id, &id)
             .map_err(database_error)?
-        {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        Some(
-            headers
-                .get("x-codex-client-key")
-                .and_then(|value| value.to_str().ok())
-                .and_then(workspace::public_key_id)
-                .ok_or(StatusCode::BAD_REQUEST)?,
-        )
-    } else {
-        None
-    };
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let desktop = relay.desktop(&(account.id, id))?;
-    if peer.is_some() && !desktop.workspace {
+    if source_desktop.is_some() && !desktop.workspace {
         return Err(StatusCode::CONFLICT);
     }
-    let session = Uuid::new_v4();
-    let (sender, receiver) = mpsc::channel(8);
-    let closed = desktop.closed.child_token();
-    let (close, remaining) = {
+    let (session, close, remaining, receiver, closed) = {
         let mut sessions = desktop.sessions.lock().unwrap();
         // 与退出账号关闭流使用同一把锁，确保刚建立的连接也能收到取消信号。
         let (_, remaining) = relay.mobile_session(key)?;
-        if sessions.len() >= MAX_SESSIONS {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
+        if desktop.closed.is_cancelled() {
+            return Err(StatusCode::NOT_FOUND);
         }
+        let peer = sessions.admit(&downlink, key, source_desktop.as_deref(), headers)?;
+        if matches!(downlink, Downlink::Reserve) {
+            let stream = Uuid::new_v4();
+            sessions.pending.insert(
+                stream,
+                PendingStream {
+                    key,
+                    source_desktop,
+                    peer,
+                    expires: Instant::now() + STREAM_LIFETIME,
+                },
+            );
+            return Ok((
+                [(header::CACHE_CONTROL, "private, no-store")],
+                Json(serde_json::json!({ "streamId": stream.simple().to_string() })),
+            )
+                .into_response());
+        }
+        let session = Uuid::new_v4();
         // 给每个手机的断开事件预留一个位置，转发队列满时也能释放桌面的会话。
         let close = desktop
             .events
@@ -579,7 +698,9 @@ async fn mobile_events(
             .events
             .try_send(DesktopEvent::Open(session, peer))
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        sessions.insert(
+        let (sender, receiver) = mpsc::channel(8);
+        let closed = desktop.closed.child_token();
+        sessions.active.insert(
             session,
             MobileSession {
                 sender,
@@ -589,19 +710,18 @@ async fn mobile_events(
                 uploads: closed.child_token(),
             },
         );
-        (close, remaining)
+        (session, close, remaining, receiver, closed)
     };
     let guard = MobileRegistration {
         desktop,
         session,
         close: Some(close),
     };
-    let events = ReceiverStream::new(receiver).map(move |bytes| {
-        let _registration = &guard;
-        Event::default()
-            .event("frame")
-            .data(URL_SAFE_NO_PAD.encode(bytes))
-    });
+    let events =
+        mobile_frame_events(receiver, matches!(downlink, Downlink::Fetch)).map(move |event| {
+            let _registration = &guard;
+            event
+        });
     let ready = futures_util::stream::once(async move {
         Event::default()
             .event("ready")
@@ -613,6 +733,30 @@ async fn mobile_events(
             _ = tokio::time::sleep(Duration::from_secs(remaining)) => {}
         }
     })))
+}
+
+fn mobile_frame_events(
+    receiver: mpsc::Receiver<Bytes>,
+    legacy_fetch: bool,
+) -> impl Stream<Item = Event> {
+    futures_util::stream::unfold(
+        (receiver, false),
+        move |(mut receiver, flush_pending)| async move {
+            let bytes = if flush_pending {
+                match tokio::time::timeout(MOBILE_FLUSH_DELAY, receiver.recv()).await {
+                    Ok(bytes) => bytes?,
+                    // WebKit 可能将大批响应的尾段留到下一次网络写入。密文队列空闲后补一条 SSE 注释。
+                    Err(_) => return Some((Event::default().comment(""), (receiver, false))),
+                }
+            } else {
+                receiver.recv().await?
+            };
+            let event = Event::default()
+                .event("frame")
+                .data(URL_SAFE_NO_PAD.encode(bytes));
+            Some((event, (receiver, legacy_fetch)))
+        },
+    )
 }
 
 async fn mobile_send(
@@ -630,6 +774,7 @@ async fn mobile_send(
     let desktop = relay.desktop(&(account.id, id))?;
     let sessions = desktop.sessions.lock().unwrap();
     if !sessions
+        .active
         .get(&session)
         .is_some_and(|session| session.key == key && !session.closed.is_cancelled())
     {
@@ -654,6 +799,7 @@ async fn desktop_send(
         .sessions
         .lock()
         .unwrap()
+        .active
         .get(&session)
         .filter(|session| !session.closed.is_cancelled())
         .map(|session| (session.sender.clone(), session.uploads.clone()))
@@ -722,7 +868,7 @@ async fn desktop_close(
     let session = session_id(&headers)?;
     let desktop = relay.desktop(&key)?;
     // 关闭发送端，让手机先收完已经提交的下行帧。
-    desktop.sessions.lock().unwrap().remove(&session);
+    desktop.sessions.lock().unwrap().active.remove(&session);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -750,9 +896,97 @@ pub fn router(origin: String, accounts: Accounts) -> Router {
         .route("/relay/desktop/{id}", get(desktop_events))
         .route("/relay/desktop/{id}/send", post(desktop_send))
         .route("/relay/desktop/{id}/close", post(desktop_close))
-        .route("/relay/mobile/{id}/session", post(mobile_events))
+        .route("/relay/mobile/{id}/session", post(mobile_session))
+        .route("/relay/mobile/{id}/events/{stream}", get(mobile_events))
         .route("/relay/mobile/{id}/send", post(mobile_send))
         .route("/relay/health", get(|| async { StatusCode::NO_CONTENT }))
         .layer(DefaultBodyLimit::max(MAX_BATCH_BYTES))
         .with_state(relay)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::timeout;
+
+    #[test]
+    fn pending_streams_share_capacity_and_expire_before_admission() {
+        let mut sessions = MobileSessions::default();
+        let headers = HeaderMap::new();
+        let key = [1; 32];
+        for _ in 0..MAX_SESSIONS {
+            sessions.pending.insert(
+                Uuid::new_v4(),
+                PendingStream {
+                    key,
+                    source_desktop: None,
+                    peer: None,
+                    expires: Instant::now() + STREAM_LIFETIME,
+                },
+            );
+        }
+        for request in [Downlink::Fetch, Downlink::Reserve] {
+            assert_eq!(
+                sessions.admit(&request, key, None, &headers),
+                Err(StatusCode::TOO_MANY_REQUESTS)
+            );
+        }
+        let expired = *sessions.pending.keys().next().unwrap();
+        sessions.pending.get_mut(&expired).unwrap().expires = Instant::now();
+        assert_eq!(
+            sessions.admit(&Downlink::Attach(expired), key, None, &headers),
+            Err(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            sessions.admit(&Downlink::Reserve, key, None, &headers),
+            Ok(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn native_downlink_needs_no_flush_comment() {
+        let (sender, receiver) = mpsc::channel(8);
+        let mut body = event_stream(mobile_frame_events(receiver, false))
+            .into_body()
+            .into_data_stream();
+        sender.send(Bytes::from(vec![42; 12_497])).await.unwrap();
+        assert_eq!(body.next().await.unwrap().unwrap().len(), 16_684);
+        assert!(timeout(MOBILE_FLUSH_DELAY * 2, body.next()).await.is_err());
+        drop(sender);
+        assert!(body.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn mobile_frames_emit_one_comment_after_draining_the_queue() {
+        let (sender, receiver) = mpsc::channel(8);
+        let mut body = event_stream(mobile_frame_events(receiver, true))
+            .into_body()
+            .into_data_stream();
+        assert!(timeout(MOBILE_FLUSH_DELAY, body.next()).await.is_err());
+
+        sender.send(Bytes::from_static(b"abc")).await.unwrap();
+        sender.send(Bytes::from_static(b"def")).await.unwrap();
+        for expected in ["YWJj", "ZGVm"] {
+            let chunk = body.next().await.unwrap().unwrap();
+            assert_eq!(
+                chunk.as_ref(),
+                format!("event: frame\ndata: {expected}\n\n").as_bytes()
+            );
+        }
+        let comment = timeout(Duration::from_secs(1), body.next())
+            .await
+            .expect("发完密文后应在常规心跳前写出注释")
+            .unwrap()
+            .unwrap();
+        assert_eq!(comment.as_ref(), b": \n\n");
+        assert!(timeout(MOBILE_FLUSH_DELAY * 2, body.next()).await.is_err());
+
+        sender.send(Bytes::from_static(b"ghi")).await.unwrap();
+        drop(sender);
+        assert_eq!(
+            body.next().await.unwrap().unwrap().as_ref(),
+            b"event: frame\ndata: Z2hp\n\n"
+        );
+        assert!(body.next().await.is_none());
+    }
 }

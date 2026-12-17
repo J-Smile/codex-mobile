@@ -1,6 +1,6 @@
 {
   "name": "codex-mobile",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "private": true,
   "type": "module",
   "engines": {
@@ -21,6 +21,7 @@
     "package": "node scripts/native.mjs package",
     "release:version": "node scripts/release-version.mjs",
     "release:check": "node scripts/release-version.mjs",
+    "release:plan": "node scripts/release-plan.mjs",
     "check:native": "node scripts/native.mjs check",
     "typecheck": "vue-tsc --noEmit -p apps/mobile/tsconfig.json && vue-tsc --noEmit -p apps/desktop/tsconfig.json",
     "test": "node scripts/docker-build.mjs test",

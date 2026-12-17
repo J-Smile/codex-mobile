@@ -54,7 +54,44 @@ function* decodeBatch(encoded: string) {
   }
 }
 
-async function* relayFrames(events: ReturnType<typeof readSse>, onActivity: () => void) {
+type RelayEvent = { type: string; data: string };
+
+async function* relayEvents(response: Response, endpoint: URL, signal: AbortSignal) {
+  if (!response.headers.get('content-type')?.startsWith('application/json')) {
+    yield* readSse(response);
+    return;
+  }
+  const result = await response.json().catch(() => { throw unavailable(); });
+  if (typeof result?.streamId !== 'string' || !/^[a-f0-9]{32}$/.test(result.streamId)) throw unavailable();
+  signal.throwIfAborted();
+  const source = new EventSource(new URL('events/' + result.streamId, endpoint));
+  const stream = new ReadableStream<RelayEvent>({
+    start(controller) {
+      // 密文依赖本次握手的顺序。断流时禁止 EventSource 自行重连，交回原连接恢复流程。
+      const close = () => {
+        signal.removeEventListener('abort', close);
+        source.close();
+        controller.close();
+      };
+      signal.addEventListener('abort', close, { once: true });
+      source.onerror = close;
+      for (const type of ['ready', 'frame', 'heartbeat']) {
+        source.addEventListener(type, event => {
+          if ((controller.desiredSize ?? 0) <= 0) return close();
+          controller.enqueue({ type, data: (event as MessageEvent<string>).data });
+        });
+      }
+    },
+  }, { highWaterMark: receiveWindow });
+  const reader = stream.getReader();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    yield value;
+  }
+}
+
+async function* relayFrames(events: AsyncIterable<RelayEvent>, onActivity: () => void) {
   for await (const { type, data } of events) {
     onActivity();
     if (type === 'heartbeat') continue;
@@ -349,9 +386,11 @@ export class RelayConnection {
     };
     try {
       const endpoint = '/relay/mobile/' + this.desktop.id;
-      const response = await fetch(new URL(endpoint + '/session', this.origin), {
+      const sessionUrl = new URL(endpoint + '/session', this.origin);
+      const accept = typeof EventSource === 'function' ? 'application/json, text/event-stream;q=0.9' : 'text/event-stream';
+      const response = await fetch(sessionUrl, {
         method: 'POST',
-        headers: { accept: 'text/event-stream', ...(this.desktop.authorization === 'account'
+        headers: { accept, ...(this.desktop.authorization === 'account'
           ? { 'x-codex-client-key': Array.from(this.desktop.phone.publicKey, byte => byte.toString(16).padStart(2, '0')).join('') } : {}) },
         signal,
         redirect: 'error',
@@ -367,7 +406,7 @@ export class RelayConnection {
         throw new RelayError('云端账号登录已过期，请重新登录。', 401);
       }
       if (!response.ok) throw unavailable();
-      const events = readSse(response);
+      const events = relayEvents(response, sessionUrl, signal);
       const ready = await events.next();
       if (ready.done) throw unavailable();
       if (ready.value.type !== 'ready' || !/^[a-f0-9]{32}$/.test(ready.value.data)) throw new Error('invalid session');

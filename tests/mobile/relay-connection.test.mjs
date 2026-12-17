@@ -52,7 +52,7 @@ const packetTypes = {
 };
 const networkReset = () => new TypeError('fixture network reset');
 
-function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, responseGate, responseCredit, authorization } = {}) {
+function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, responseGate, responseCredit, authorization, native } = {}) {
   const desktop = new Noise('IK', false).s;
   const identity = createPhoneIdentity();
   const sessionHeaders = [];
@@ -63,6 +63,32 @@ function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, r
   const requests = [], requestHeads = [], packets = [], batches = [], batchPackets = [], uploads = new Map();
   let attempts = 0;
   let session;
+  const sources = [];
+  if (native) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'EventSource');
+    globalThis.EventSource = class extends EventTarget {
+      constructor(url) {
+        super();
+        this.url = url.href;
+        sources.push(this);
+        session.controller = {
+          enqueue: bytes => this.dispatchEvent(new MessageEvent('frame', { data: bytes.toString('base64url') })),
+          error: () => this.onerror(),
+          close: () => this.onerror(),
+        };
+        queueMicrotask(() => {
+          if (startup === 'waiting') return;
+          this.dispatchEvent(new MessageEvent('ready', { data: 'c'.repeat(32) }));
+          this.dispatchEvent(new MessageEvent('heartbeat', { data: '0' }));
+        });
+      }
+      close() { this.closed = true; }
+    };
+    t.after(() => {
+      if (original) Object.defineProperty(globalThis, 'EventSource', original);
+      else delete globalThis.EventSource;
+    });
+  }
   t.after(() => connection.close());
 
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -78,9 +104,20 @@ function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, r
       }
       const handshake = new Noise('IK', false, desktop);
       handshake.initialise(Buffer.from('codex-mobile-relay/v1'));
+      if (native && startup !== 'legacy') {
+        session = { attempt, handshake };
+        return Response.json({ streamId: startup === 'bad-stream' ? '../invalid' : String(attempt).padStart(32, '0') });
+      }
       const stream = new ReadableStream({
         start(controller) {
-          session = { attempt, handshake, controller };
+          session = {
+            attempt, handshake,
+            controller: {
+              enqueue: batch => controller.enqueue(Buffer.from('event: frame\ndata: ' + batch.toString('base64url') + '\n\n')),
+              error: error => controller.error(error),
+              close: () => controller.close(),
+            },
+          };
           const id = 'c'.repeat(32);
           controller.enqueue(Buffer.from('event: ready\ndata: ' + id + '\n\n'));
         },
@@ -90,18 +127,22 @@ function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, r
 
     const current = session;
     const { attempt, handshake, controller } = current;
-    function sendFrame(encrypted) {
-      const batch = Buffer.alloc(2 + encrypted.length);
-      batch.writeUInt16BE(encrypted.length);
-      Buffer.from(encrypted).copy(batch, 2);
-      controller.enqueue(Buffer.from('event: frame\ndata: ' + batch.toString('base64url') + '\n\n'));
+    function sendFrame(...frames) {
+      controller.enqueue(Buffer.concat(frames.map(encrypted => {
+        const frame = Buffer.alloc(2 + encrypted.length);
+        frame.writeUInt16BE(encrypted.length);
+        frame.set(encrypted, 2);
+        return frame;
+      })));
     }
-    function send(kind, id, value = '') {
-      const message = Buffer.alloc(5 + Buffer.byteLength(value));
-      message[0] = kind;
-      message.writeUInt32BE(id, 1);
-      message.write(value, 5);
-      sendFrame(current.outgoing.encrypt(message));
+    function send(kind, id, first = '', ...more) {
+      sendFrame(...[first, ...more].map(value => {
+        const message = Buffer.alloc(5 + Buffer.byteLength(value));
+        message[0] = kind;
+        message.writeUInt32BE(id, 1);
+        message.write(value, 5);
+        return current.outgoing.encrypt(message);
+      }));
     }
 
     const batch = Buffer.from(options.body);
@@ -167,7 +208,13 @@ function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, r
         for (let index = 0; index < 8; index++) send(packetTypes.responseData, id, 'initial');
       } else if (path.endsWith('/events')) {
         send(packetTypes.response, id, JSON.stringify({ status: 200, headers: { 'content-type': 'text/event-stream' } }));
-        send(packetTypes.responseData, id, 'event: snapshot\ndata: {"ok":true}\n\n');
+        if (native) {
+          const snapshot = 'event: snapshot\ndata: ' + 'x'.repeat(12_427) + '\n\n';
+          assert.equal(snapshot.length, 12_451);
+          send(packetTypes.responseData, id, snapshot.slice(0, 7680), snapshot.slice(7680));
+        } else {
+          send(packetTypes.responseData, id, 'event: snapshot\ndata: {"ok":true}\n\n');
+        }
       } else if (method === 'POST' && attempt === 1 && disconnect) {
         if (disconnect === 'eof') controller.close();
         else if (disconnect === 'network-reset') controller.error(networkReset());
@@ -184,8 +231,71 @@ function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, r
     return new Response(null, { status: 204 });
   });
 
-  return { connection, identity, sessionHeaders, requests, requestHeads, packets, batches, batchPackets, attempts: () => attempts };
+  return { connection, identity, sessionHeaders, requests, requestHeads, packets, batches, batchPackets, sources, attempts: () => attempts };
 }
+
+test('原生下行共用握手，收齐两帧大回复，断流关闭旧流且不重发写入', async t => {
+  const f = relay(t, { native: true, authorization: 'account', disconnect: 'network-reset' });
+  const [status, events] = await Promise.all([
+    f.connection.request('/api/session'),
+    f.connection.request('/api/threads/fixture/events').then(readSse),
+  ]);
+  assert.deepEqual(await status.json(), { connected: true });
+  assert.deepEqual((await events.next()).value, { type: 'snapshot', data: 'x'.repeat(12_427) });
+  assert.equal(f.attempts(), 1);
+  assert.match(f.sessionHeaders[0].get('accept'), /^application\/json/);
+  assert.equal(f.sessionHeaders[0].get('x-codex-client-key'), Buffer.from(f.identity.publicKey).toString('hex'));
+  assert.equal(f.sources[0].url, origin + '/relay/mobile/' + 'a'.repeat(64) + '/events/' + '1'.padStart(32, '0'));
+  await Promise.all([
+    assert.rejects(events.next(), SseReadError),
+    assert.rejects(f.connection.request('/api/threads/fixture/turns', { method: 'POST' }), transportError),
+  ]);
+  assert.ok(f.sources[0].closed);
+  assert.equal(f.sources.length, 1);
+  assert.deepEqual(await (await f.connection.request('/api/session')).json(), { connected: true });
+  assert.equal(f.sources.length, 2);
+  assert.notEqual(f.sources[1].url, f.sources[0].url);
+  assert.equal(f.requests.filter(item => item.method === 'POST').length, 1);
+  f.connection.close();
+  assert.ok(f.sources[1].closed);
+});
+
+test('新版网页直接消费旧中转返回的 SSE，不另开连接', async t => {
+  const f = relay(t, { native: true, startup: 'legacy' });
+  assert.deepEqual(await (await f.connection.request('/api/session')).json(), { connected: true });
+  assert.equal(f.attempts(), 1);
+  assert.equal(f.sources.length, 0);
+});
+
+test('原生下行在握手期间断开或配对被撤销时释放连接，保留各自的错误', async t => {
+  for (const startup of ['handshake-eof', 'revoked']) {
+    await t.test(startup, async t => {
+      const f = relay(t, { native: true, startup });
+      await assert.rejects(f.connection.request('/api/session'), startup === 'revoked' ? { status: 401 } : transportError);
+      assert.ok(f.sources[0].closed);
+      assert.equal(f.connection.hasTunnel, false);
+      assert.equal(f.requests.length, 0);
+    });
+  }
+});
+
+test('无效流编号和等待 ready 时取消均不发握手或另开隧道', async t => {
+  for (const startup of ['bad-stream', 'waiting']) {
+    await t.test(startup, async t => {
+      const f = relay(t, { native: true, startup });
+      const rejected = assert.rejects(f.connection.request('/api/session'), transportError);
+      if (startup === 'waiting') {
+        await new Promise(resolve => setImmediate(resolve));
+        f.connection.close();
+        assert.ok(f.sources[0].closed);
+      }
+      await rejected;
+      if (startup === 'bad-stream') assert.equal(f.sources.length, 0);
+      assert.equal(f.attempts(), 1);
+      assert.deepEqual(f.batches, []);
+    });
+  }
+});
 
 test('窗口确认已送达但HTTP回执未返回时，继续消费会立即补充下一份额度', async t => {
   const gate = Promise.withResolvers(), granted = Promise.withResolvers();

@@ -667,6 +667,12 @@ impl EventStream {
             if let Some(end) = self.buffer.windows(2).position(|part| part == b"\n\n") {
                 let block = self.buffer.split_to(end + 2);
                 let text = std::str::from_utf8(&block).unwrap();
+                if text
+                    .lines()
+                    .all(|line| line.is_empty() || line.starts_with(':'))
+                {
+                    continue;
+                }
                 let field = |prefix| {
                     text.lines()
                         .find_map(|line| line.strip_prefix(prefix))
@@ -734,12 +740,28 @@ impl Phone {
             .post(format!("{endpoint}/session"))
             .header("origin", origin)
             .header("cookie", cookie);
-        let request = if let Some(key) = client_key {
-            request.header("x-codex-client-key", hex::encode(key))
+        let response = if let Some(key) = client_key {
+            let reservation: Value = request
+                .header("x-codex-client-key", hex::encode(key))
+                .header("sec-fetch-site", "same-origin")
+                .header("accept", "application/json, text/event-stream;q=0.9")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let stream = reservation["streamId"].as_str().unwrap();
+            client
+                .get(format!("{endpoint}/events/{stream}"))
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap()
         } else {
-            request
+            request.send().await.unwrap()
         };
-        let response = request.send().await.unwrap();
         let mut events = EventStream::new(response);
         let (ready, _, session) = events.next().await.unwrap();
         assert_eq!(ready, "ready");
@@ -1185,6 +1207,135 @@ async fn relay_forwards_complete_frames_before_upload_finishes_and_keeps_partial
             404
         );
         assert_eq!(desktop.next().await.unwrap().0, "close");
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn native_downlink_binds_one_consumer_to_the_original_login_and_desktop() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (origin, server, owner) = relay().await;
+        let client = Client::new();
+        let cookie = login(&client, &origin, &owner.login_key).await;
+        let other = login(&client, &origin, &owner.login_key).await;
+        let id = "a".repeat(64);
+        let mut desktop = register(&client, &origin, &id, &owner.desktop_key, "测试电脑").await;
+        let endpoint = format!("{origin}/relay/mobile/{id}");
+        let reserve = || {
+            client
+                .post(format!("{endpoint}/session"))
+                .header("origin", &origin)
+                .header("cookie", &cookie)
+                .header("sec-fetch-site", "same-origin")
+                .header("accept", "application/json, text/event-stream;q=0.9")
+        };
+        let response = reserve().send().await.unwrap();
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        let reservation: Value = response.json().await.unwrap();
+        let stream = reservation["streamId"].as_str().unwrap();
+        let url = format!("{endpoint}/events/{stream}");
+        let attach = |key: &str| {
+            client
+                .get(&url)
+                .header("cookie", key)
+                .header("sec-fetch-site", "same-origin")
+        };
+        assert_eq!(
+            client
+                .get(&url)
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            attach(&cookie)
+                .header("origin", "https://other.invalid")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(attach(&other).send().await.unwrap().status(), 404);
+        assert_eq!(
+            client
+                .post(format!("{endpoint}/send"))
+                .header("origin", &origin)
+                .header("cookie", &cookie)
+                .header(SESSION_HEADER, stream)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), desktop.next())
+                .await
+                .is_err()
+        );
+
+        let (a, b) = tokio::join!(attach(&cookie).send(), attach(&cookie).send());
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (accepted, rejected) = if a.status() == 200 { (a, b) } else { (b, a) };
+        assert_eq!(rejected.status(), 404);
+        let mut events = EventStream::new(accepted);
+        let (kind, _, session) = events.next().await.unwrap();
+        assert_eq!(kind, "ready");
+        assert_ne!(session, stream);
+        assert_eq!(
+            desktop.next().await.unwrap(),
+            ("open".into(), "".into(), session.clone())
+        );
+
+        let mut batch = Vec::new();
+        for len in [7701_u16, 4792] {
+            batch.extend_from_slice(&len.to_be_bytes());
+            batch.extend(vec![42; len as usize]);
+        }
+        let sent = client
+            .post(format!("{origin}/relay/desktop/{id}/send"))
+            .bearer_auth(&owner.desktop_key)
+            .header(SESSION_HEADER, &session)
+            .body(batch)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sent.status(), 204);
+        for len in [7701, 4792] {
+            assert_eq!(events.frame().await.unwrap(), Bytes::from(vec![42; len]));
+        }
+        let pending: Value = reserve().send().await.unwrap().json().await.unwrap();
+        let unused = pending["streamId"].as_str().unwrap();
+        assert_eq!(
+            client
+                .delete(format!("{origin}/relay/account"))
+                .header("origin", &origin)
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert!(events.next().await.is_none());
+        assert_eq!(desktop.next().await.unwrap().0, "close");
+        assert_eq!(
+            client
+                .get(format!("{endpoint}/events/{unused}"))
+                .header("cookie", &cookie)
+                .header("sec-fetch-site", "same-origin")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
         server.abort();
     })
     .await
