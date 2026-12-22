@@ -1,0 +1,39 @@
+name: Package cloud v0.9.5
+on:
+  push:
+    branches: ['codex/cloud-package-v0.9.5-20261222']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8fd288a13ce69a3849976c70380868f58708d3da
+          persist-credentials: false
+      - name: Build the production relay and mobile site
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          test "$sha" = 8fd288a13ce69a3849976c70380868f58708d3da
+          for service in web relay; do
+            docker build --file deploy/relay/Dockerfile --target "$service" --label org.opencontainers.image.revision="$sha" --label org.opencontainers.image.version=0.9.5 --tag "codex-mobile-$service:v0.9.5" .
+          done
+          mkdir -p "$RUNNER_TEMP/cloud-v095"
+          cd "$RUNNER_TEMP/cloud-v095"
+          docker run --rm --network none --entrypoint cat codex-mobile-web:v0.9.5 /srv/codex-mobile/index.html | grep -q 'name="codex-mobile-relay"'
+          docker run --rm --network none --entrypoint sh codex-mobile-web:v0.9.5 -c 'grep -ql dopamine /srv/codex-mobile/assets/*.css'
+          docker run --rm --network none --entrypoint sh codex-mobile-relay:v0.9.5 -c 'test -x /usr/local/bin/codex-mobile-relay && test -w /data'
+          docker image inspect --format '{{.RepoTags}} {{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' codex-mobile-web:v0.9.5 codex-mobile-relay:v0.9.5 > image-ids.txt
+          docker save codex-mobile-web:v0.9.5 codex-mobile-relay:v0.9.5 | gzip -1 > cloud-images.tar.gz
+          sha256sum cloud-images.tar.gz > cloud-images.tar.gz.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cloud-v0.9.5
+          path: ${{ runner.temp }}/cloud-v095/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
