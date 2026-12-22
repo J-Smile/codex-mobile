@@ -12,7 +12,7 @@ type Candidate = ImportEntry & { reason: string | null };
 type ImportGroup = { name: string; base: string; targetId: string | null; entries: ImportEntry[];
   merge: Pick<ImportEntry, 'id' | 'name'>[]; retain: Pick<ImportEntry, 'id' | 'name'>[] };
 type Catalog = { enabled: boolean; channels: Channel[]; defaultId: string; received: boolean; conflict: boolean; restart: boolean; provider?: string };
-type Linked = { id: string; title: string; project: string; archived: boolean; active: boolean };
+type Linked = { id: string; title: string; project: string; archived: boolean; active: boolean | null };
 const props = defineProps<{ computer?: string; returnTo?: string }>();
 const emit = defineEmits<{ openThread: [thread: string, channel: string]; back: [] }>();
 const catalog = ref<Catalog>();
@@ -28,7 +28,9 @@ const busy = ref(false);
 const error = ref('');
 const confirmAction = ref('');
 const linked = ref<Channel>();
+const listing = computed(() => !!catalog.value && !editing.value && !linked.value && !candidates.value);
 const threads = ref<Linked[]>([]);
+const switchLabel = ref<HTMLLabelElement>();
 const nameField = ref<HTMLInputElement>();
 const actionButton = ref<HTMLButtonElement>();
 const selected = computed(() => catalog.value?.channels.find(item => item.id === catalog.value?.defaultId));
@@ -159,11 +161,16 @@ async function change(action: string, id?: string) {
       : { action, id };
     catalog.value = await request<Catalog>('channels', { change });
     if (action === 'import') closeImport();
-    confirmAction.value = '';
     editing.value = undefined;
   } catch (failure) {
     error.value = (failure as Error).message || '读取渠道失败';
-  } finally { busy.value = false; }
+    if (action === 'enable' || action === 'disable') {
+      void nextTick(() => switchLabel.value?.control?.focus());
+    }
+  } finally {
+    confirmAction.value = '';
+    busy.value = false;
+  }
 }
 function refresh() {
   if (!editing.value && !confirmAction.value && !linked.value && !candidates.value) void change('list');
@@ -195,7 +202,7 @@ onBeforeUnmount(() => {
       <h2 id="channels-title">{{ candidates ? '从 CC Switch 导入' : editing ? editing.id ? '编辑渠道' : '添加渠道' : linked ? '关联对话' : '渠道' }}</h2>
       <p><Monitor aria-hidden="true" />本机<span v-if="computer"> · {{ computer }}</span></p>
     </div>
-    <div v-if="catalog && !editing && !linked && !candidates" class="channel-actions">
+    <div v-if="listing" class="channel-actions">
       <button ref="importButton" class="secondary-button add-channel" :disabled="busy || !!confirmAction" @click="change('preview')"><Download />从 CC Switch 导入</button>
       <button class="primary-button add-channel" :disabled="busy || !!confirmAction" @click="edit()"><Plus />添加渠道</button>
     </div>
@@ -251,7 +258,7 @@ onBeforeUnmount(() => {
       <button v-for="thread in threads" :key="thread.id" class="channel-row linked-thread" type="button"
         @click="emit('openThread', thread.id, linked.id)">
         <span class="channel-label"><strong>{{ thread.title || '未命名对话' }}</strong><span class="hint">{{ thread.project || '其他' }}</span></span>
-        <span class="channel-status">{{ thread.archived ? '已归档' : thread.active ? '进行中' : '' }}</span>
+        <span class="channel-status">{{ thread.archived ? '已归档' : thread.active === null ? '状态待核对' : thread.active ? '进行中' : '' }}</span>
       </button>
       <p v-if="threads.length < linked.bound" class="hint">另有 {{ linked.bound - threads.length }} 个对话暂时无法打开</p>
     </template>
@@ -306,13 +313,15 @@ onBeforeUnmount(() => {
     </form>
     <template v-else>
       <div class="startup-row">
-        <label for="channel-switch">启用转发</label>
+        <label ref="switchLabel" for="channel-switch">启用转发</label>
         <span v-if="stage" class="channel-status" role="status" :class="{ 'error-text': catalog.conflict }">{{ stage }}</span>
         <button v-if="catalog.conflict" class="inline-link" @click="refresh">重新检查</button>
         <button v-else-if="catalog.restart || (catalog.enabled && !catalog.received)" class="quiet-button" aria-label="刷新接入状态" @click="refresh"><RefreshCw /></button>
         <SwitchRoot id="channel-switch" class="channel-switch" :model-value="catalog.enabled" :disabled="busy || !catalog.defaultId || !!confirmAction || catalog.conflict"
+          :aria-describedby="error ? 'channel-notice' : undefined"
           @update:model-value="confirm($event ? 'enable' : 'disable')"><SwitchThumb class="channel-thumb" /></SwitchRoot>
       </div>
+      <p v-if="error" id="channel-notice" role="alert" class="error-text notice">{{ error }}</p>
       <div v-if="confirmAction === 'enable' || confirmAction === 'disable'" class="channel-confirm">
         <strong>{{ catalog.enabled ? '关闭转发？' : '在' + (computer || '本机') + '启用转发？' }}</strong>
         <p v-if="catalog.enabled">重启 Codex 后恢复原供应商设置。保留渠道和对话选择。</p>
@@ -357,7 +366,7 @@ onBeforeUnmount(() => {
       </div>
     </template>
   </fieldset>
-  <p v-if="error" role="alert" class="error-text notice">{{ error }} <button v-if="!catalog" type="button" class="secondary-button" @click="change('list')">重试</button></p>
+  <p v-if="error && !listing" role="alert" class="error-text notice">{{ error }} <button v-if="!catalog" type="button" class="secondary-button" @click="change('list')">重试</button></p>
 </template>
 
 <style scoped>
@@ -412,6 +421,8 @@ onBeforeUnmount(() => {
 .channel-list .channel-status.error-text { color: var(--error); }
 .channel-list { padding: 0; margin: 0; border: 0; min-width: 0; }
 .channel-list .startup-row { justify-content: flex-start; gap: 10px; padding: 18px 0 22px; border-top: 1px solid var(--border); }
+.channel-list .startup-row:has(+ .notice) { padding-bottom: 8px; }
+.channel-list .startup-row + .notice { margin: 0 0 18px; }
 .channel-list .startup-row label { font-size: 14px; font-weight: 500; cursor: pointer; }
 .channel-switch { display: flex; flex: none; align-items: center; width: 36px; height: 22px; padding: 3px; border: 0; margin-left: auto; border-radius: 12px; background: var(--slate-9); }
 .channel-switch[data-state="checked"] { background: var(--sd-link, var(--indigo-9)); }

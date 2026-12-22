@@ -21,6 +21,8 @@ const methods = new Set(['mergeTurns', 'cancelHistory', 'reconcilePending', 'app
 const declarations = new Set(['turns', 'view', 'afterSearchClosed', 'historyRequest', 'historyGap', 'restoringFrame', 'bottomScroll', 'bottomScrollKey', 'visibleConnectionError', 'visibleError', 'directSubagentInputError', 'subagentInputRejected', 'retryMessages', 'pendingSends', 'sending', 'draftKey', 'draft', 'hasMessage', 'active', 'resumableTurn', 'composerAction', 'conversationHistory', 'firstTurnPending', 'createdThread', 'createdDrafts', 'sendDisabledReason']);
 methods.add('captureDraft');
 declarations.add('shouldQueue');
+declarations.add('channelLock');
+declarations.add('currentOperation');
 methods.add('deferUntilSearchCloses');
 declarations.add('arrivingTurns');
 for (const name of ['visiblePending', 'pendingBubbles', 'sendingNativeText', 'currentMessageReceipt']) declarations.add(name);
@@ -70,6 +72,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
     composerMenu: ref(false), notice: ref(''),
     booting: ref(false), managementOpen: ref(false), settingsOpen: ref(false), updateSettingsOpen: ref(false), goalOpen: ref(false), modeBusy: ref(false),
     scanOpen: ref(false), filterOpen: ref(false), projectPickerOpen: ref(false), queueBusy: ref(false),
+    queueLoading: ref(false), queueError: ref(''),
   };
   if (!globalThis.CSS) {
     globalThis.CSS = { escape: String };
@@ -121,7 +124,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   Object.assign(bindings, { submissions, operationsReady: submissions.operationsReady, unresolvedOperations: submissions.unresolvedOperations });
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { ' + [...methods].join(', ') + ', turns, sending, pendingSends, draft, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, capture: conversationHistory.capture };')(...Object.values(bindings)));
+    + '\nreturn { ' + [...methods].join(', ') + ', turns, sending, pendingSends, draft, hasMessage, composerAction, channelLock, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, capture: conversationHistory.capture };')(...Object.values(bindings)));
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
@@ -317,6 +320,25 @@ test('聊天状态先于轮次到达时普通输入仍排队，空闲后直接�
     await app.send();
   }
   assert.deepEqual(calls, ['queue', 'queue', 'now']);
+});
+test('翻到中断前的旧轮次不锁定当前渠道，任务、审批和队列仍阻止改选', t => {
+  const app = fixture(t, assert.fail);
+  app.selectedThread.value.status = { type: 'idle' };
+  app.turns.value = [{ id: 'stale', status: 'inProgress', items: [] }, ...turns(1, 3)];
+  assert.equal(app.channelLock.value, false);
+  app.selectedThread.value.status = { type: 'active', activeFlags: [] };
+  assert.equal(app.channelLock.value, '任务进行中');
+  app.selectedThread.value.status = { type: 'idle' };
+  app.interactions.value = [{ id: 'request' }];
+  assert.equal(app.channelLock.value, '等待审批或回答');
+  app.interactions.value = [];
+  app.queueState.value = { messages: [{ id: 'queued' }] };
+  assert.equal(app.channelLock.value, '还有 1 条排队消息');
+  app.queueState.value = { messages: [] };
+  app.queueError.value = '读取失败';
+  assert.equal(app.channelLock.value, '正在核对队列');
+  app.queueError.value = '';
+  assert.equal(app.channelLock.value, false);
 });
 test('仅文字连接由目标电脑托管，保留原聊天身份且不做即时追加', async t => {
   const calls = [];

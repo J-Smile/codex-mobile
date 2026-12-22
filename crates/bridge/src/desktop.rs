@@ -9,11 +9,11 @@ use crate::{
     session::Session,
     BridgeError, Result,
 };
-use futures_util::{future::BoxFuture, future::Shared, FutureExt};
+use futures_util::{future::BoxFuture, future::Shared, FutureExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Weak,
@@ -52,6 +52,29 @@ struct QueueState {
     dispatches: HashMap<String, QueueDispatch>,
     text: text_queue::TextQueue,
 }
+
+#[derive(Default, Deserialize)]
+pub(crate) struct ChannelActivity {
+    #[serde(skip)]
+    pub running: HashSet<String>,
+    #[serde(rename = "pending")]
+    pub waiting: HashSet<String>,
+}
+
+enum ChannelThreadStatus {
+    Idle,
+    Running,
+    Waiting,
+    Inactive,
+}
+
+struct ChannelThread {
+    status: ChannelThreadStatus,
+    uses_channel: bool,
+}
+
+const CHANNEL_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
 enum QueueDispatch {
     Unconfirmed,
     Steered,
@@ -1639,102 +1662,234 @@ impl Desktop {
             .or_insert_with(|| Arc::new(Mutex::new(QueueState::default())))
             .clone()
     }
-    pub(crate) async fn uses_channel(self: &Arc<Self>, id: &str, received: bool) -> Result<bool> {
-        let follow = self.follows.lock().unwrap().get(id).cloned();
-        if let Some(follow) = follow {
-            let view = follow.updates.borrow();
-            if view.error.is_none() {
-                if let Some(snapshot) = &view.snapshot {
-                    return Ok(crate::channels::uses_channel(&snapshot["thread"], received));
+    pub(crate) async fn can_bind_channel(&self, id: &str, received: bool) -> Result<bool> {
+        self.session.require("readLive")?;
+        let connection = self.session.connect().await?;
+        if connection.is_native() {
+            // App Tools 不提供 App Server 的供应商状态，只认本聊天实际经过转发的请求。
+            self.check_instance(&connection).await;
+            self.native_read(&connection, id).await?;
+            return Ok(received);
+        }
+        Ok(self
+            .authorized_channel_thread(&connection, id)
+            .await?
+            .uses_channel)
+    }
+
+    async fn authorized_channel_thread(
+        &self,
+        connection: &Arc<AppServerConnection>,
+        id: &str,
+    ) -> Result<ChannelThread> {
+        // 后台预览和用户改选都先查状态。为未加载的聊天建立工具上下文可能启动积压的队列。
+        let current = Self::channel_thread(connection, id).await?;
+        if matches!(current.status, ChannelThreadStatus::Inactive) {
+            return Err(BridgeError::unavailable("请重新打开当前聊天后再切换渠道。"));
+        }
+        self.authorize_on(connection, id).await?;
+        Ok(current)
+    }
+
+    async fn channel_thread(connection: &AppServerConnection, id: &str) -> Result<ChannelThread> {
+        let response = connection
+            .request(
+                "thread/read",
+                json!({"threadId":id,"includeTurns":false}),
+                CHANNEL_READ_TIMEOUT,
+            )
+            .await?;
+        let unavailable = || BridgeError::unavailable("无法核对当前聊天状态，请重新同步。");
+        if response["thread"]["id"] != id {
+            return Err(unavailable());
+        }
+        let status = &response["thread"]["status"];
+        let status = match status["type"].as_str() {
+            Some("active") => {
+                let waiting = status["activeFlags"].as_array().is_some_and(|flags| {
+                    flags
+                        .iter()
+                        .any(|flag| flag == "waitingOnApproval" || flag == "waitingOnUserInput")
+                });
+                if waiting {
+                    ChannelThreadStatus::Waiting
+                } else {
+                    ChannelThreadStatus::Running
                 }
             }
+            Some("idle") => ChannelThreadStatus::Idle,
+            Some("notLoaded" | "systemError") => ChannelThreadStatus::Inactive,
+            _ => return Err(unavailable()),
+        };
+        Ok(ChannelThread {
+            status,
+            uses_channel: response["thread"]["modelProvider"] == crate::channels::PROVIDER,
+        })
+    }
+
+    async fn loaded_channel_threads(
+        connection: &AppServerConnection,
+        ids: Option<&[String]>,
+    ) -> Result<HashSet<String>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LoadedThreads {
+            data: Vec<String>,
+            next_cursor: Option<String>,
         }
-        let current = self.snapshot(id).await?;
-        Ok(crate::channels::uses_channel(&current["thread"], received))
+        let mut loaded = HashSet::new();
+        let mut cursor = None::<String>;
+        for _ in 0..64 {
+            let result = connection
+                .request(
+                    "thread/loaded/list",
+                    json!({"cursor":cursor,"limit":100}),
+                    CHANNEL_READ_TIMEOUT,
+                )
+                .await?;
+            let page: LoadedThreads = serde_json::from_value(result)?;
+            loaded.extend(
+                page.data
+                    .into_iter()
+                    .filter(|id| ids.is_none_or(|ids| ids.contains(id))),
+            );
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                return Ok(loaded);
+            }
+        }
+        Err(BridgeError::unavailable("无法完整核对已加载的聊天。"))
+    }
+
+    async fn channel_requests(connection: &AppServerConnection) -> Result<ChannelActivity> {
+        let pending = connection
+            .request(
+                "codexMobile/channel/activity",
+                json!({}),
+                CHANNEL_READ_TIMEOUT,
+            )
+            .await?;
+        Ok(serde_json::from_value(pending)?)
+    }
+
+    pub(crate) async fn channel_activity(&self, ids: Option<&[String]>) -> Result<ChannelActivity> {
+        if let Some([]) = ids {
+            return Ok(ChannelActivity::default());
+        }
+        let unavailable = || {
+            BridgeError::unavailable("无法核对本机任务，请检查共享连接或完全退出 Codex 后重试。")
+        };
+        let Some(runtime) = crate::runtime::read_runtime(&self.paths.runtime_home)? else {
+            // 只有 App Tools 时不能枚举全机任务。确认桌面已退出才可继续离线配置。
+            if self.session.status()["connected"] == true
+                || (crate::native::eligible(&self.paths)
+                    && crate::runtime::discover_desktop(&self.paths)?
+                        .is_some_and(|app| app.running))
+            {
+                return Err(unavailable());
+            }
+            return Ok(ChannelActivity::default());
+        };
+        let connection = self.session.connect().await.map_err(|_| unavailable())?;
+        if connection.runtime_id().as_deref() != Some(&runtime.instance_id)
+            || connection.initialized["codexMobileChannelActivity"] != true
+        {
+            return Err(unavailable());
+        }
+        // 只读当前实例。限制并发，避免多个聊天排队等待同一个超时。
+        let loaded = Self::loaded_channel_threads(&connection, ids)
+            .await
+            .map_err(|_| unavailable())?;
+        let server = connection.as_ref();
+        let reads = futures_util::stream::iter(loaded.into_iter().map(|id| async move {
+            let status = Self::channel_thread(server, &id).await;
+            (id, status)
+        }))
+        .buffer_unordered(4)
+        .collect::<HashMap<_, _>>();
+        let mut reads = tokio::time::timeout(CHANNEL_READ_TIMEOUT, reads)
+            .await
+            .map_err(|_| unavailable())?;
+        // 读取期间新加载的聊天尚未核对。已经卸载的聊天不再持有本实例的任务。
+        let after = Self::loaded_channel_threads(&connection, ids)
+            .await
+            .map_err(|_| unavailable())?;
+        let mut activity = Self::channel_requests(&connection)
+            .await
+            .map_err(|_| unavailable())?;
+        activity
+            .waiting
+            .retain(|id| ids.is_none_or(|ids| ids.contains(id)));
+        for id in after {
+            let Some(thread) = reads.remove(&id) else {
+                return Err(BridgeError::unavailable(
+                    "核对期间有新聊天启动，请重新确认。",
+                ));
+            };
+            match thread.map_err(|_| unavailable())?.status {
+                ChannelThreadStatus::Waiting => {
+                    activity.waiting.insert(id);
+                }
+                ChannelThreadStatus::Running => {
+                    activity.running.insert(id);
+                }
+                ChannelThreadStatus::Idle | ChannelThreadStatus::Inactive => {}
+            }
+        }
+        runtime.validate(&self.paths.runtime_home)?;
+        Ok(activity)
+    }
+
+    fn check_saved_channel_queue(&self, ids: Option<&[String]>) -> Result<()> {
+        match self.history.has_queued_messages(ids) {
+            Ok(Some(false)) => Ok(()),
+            Ok(Some(true)) => Err(BridgeError::new(
+                409,
+                "Codex 还有排队消息，请等队列清空后再操作。",
+            )),
+            // 未首次启动时可以没有队列库。运行中的官方实例会在初始化时创建它。
+            Ok(None) if self.session.status()["connected"] != true => Ok(()),
+            _ => Err(BridgeError::unavailable(
+                "无法核对 Codex 排队消息，请稍后重试。",
+            )),
+        }
     }
 
     pub(crate) async fn check_channel_activity(&self, ids: Option<&[String]>) -> Result<()> {
-        let affected = |id: &String| ids.is_none_or(|ids| ids.contains(id));
-        let busy = || BridgeError::new(409, "请等任务和队列结束后再操作。");
-        if !self.history.active_threads(ids)?.is_empty() {
-            return Err(busy());
-        }
-        if ids.is_none_or(|ids| !ids.is_empty())
-            && self.session.capabilities()["channelBinding"] == true
-        {
-            let connection = self.session.connect().await?;
-            if connection.initialized["codexMobileChannelActivity"] != true {
-                return Err(BridgeError::new(409, "请重启 Codex 后再操作。"));
-            }
-            let activity = connection
-                .rpc("codexMobile/channel/activity", json!({}))
-                .await?;
-            let relevant = |id: &str| ids.is_none_or(|ids| ids.iter().any(|v| v == id));
-            if activity["pending"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .any(relevant)
-            {
-                return Err(busy());
-            }
-            let known = activity["threads"].as_array().ok_or_else(busy)?;
-            let mut cursor = Value::Null;
-            loop {
-                let page = connection
-                    .rpc("thread/loaded/list", json!({"cursor":cursor,"limit":100}))
-                    .await?;
-                let rows = page["data"].as_array().ok_or_else(busy)?;
-                for id in rows
-                    .iter()
-                    .filter(|id| known.contains(id))
-                    .filter_map(Value::as_str)
-                    .filter(|id| relevant(id))
-                {
-                    if !Self::queue_rows(&connection, id).await?.is_empty() {
-                        return Err(busy());
-                    }
-                }
-                cursor = page["nextCursor"].clone();
-                if cursor.is_null() {
-                    break;
-                }
-            }
-        }
-        for (id, follow) in self.follows.lock().unwrap().iter() {
-            if !affected(id) {
-                continue;
-            }
-            let view = follow.updates.borrow();
-            if view
-                .queue
-                .as_ref()
-                .is_some_and(|q| q["messages"].as_array().is_some_and(|m| !m.is_empty()))
-                || view.snapshot.as_ref().is_some_and(|s| {
-                    let status = &s["thread"]["status"];
-                    status == "active"
-                        || status["type"] == "active"
-                        || s["interactions"]
-                            .as_array()
-                            .is_some_and(|rows| !rows.is_empty())
-                        || s["turns"]
-                            .as_array()
-                            .is_some_and(|rows| rows.iter().any(|t| t["status"] == "inProgress"))
-                })
-            {
-                return Err(busy());
-            }
+        if let Some([]) = ids {
+            return Ok(());
         }
         for (id, lock) in self.queue_locks.lock().await.iter() {
-            if affected(id) {
-                let state = lock.try_lock().map_err(|_| busy())?;
-                if !state.text.is_empty() || !state.dispatches.is_empty() {
-                    return Err(busy());
-                }
+            if ids.is_some_and(|ids| !ids.contains(id)) {
+                continue;
+            }
+            let state = lock
+                .try_lock()
+                .map_err(|_| BridgeError::new(409, "正在处理消息，请稍后重试。"))?;
+            if !state.text.is_empty() {
+                return Err(BridgeError::new(
+                    409,
+                    "电脑还有代排消息，请等队列清空后再操作。",
+                ));
+            }
+            if !state.dispatches.is_empty() {
+                return Err(BridgeError::new(409, "正在核对投递结果，请稍后再试。"));
             }
         }
-        Ok(())
+        let activity = self.channel_activity(ids).await?;
+        if !activity.waiting.is_empty() {
+            return Err(BridgeError::new(
+                409,
+                "有对话正在等待审批或回答，请先处理。",
+            ));
+        }
+        if !activity.running.is_empty() {
+            return Err(BridgeError::new(
+                409,
+                "有任务正在运行，请等任务结束后再操作。",
+            ));
+        }
+        self.check_saved_channel_queue(ids)
     }
 
     pub(crate) async fn change_channel(
@@ -1745,43 +1900,74 @@ impl Desktop {
         channels: &crate::channels::Channels,
         operations: &crate::operations::Operations,
     ) -> Result<String> {
+        self.session.require("readLive")?;
         let lock = self.queue_lock(id).await;
         let state = lock.lock().await;
-        let current = self.snapshot(id).await?;
+        let connection = self.session.connect().await?;
         let routing = channels.choices(Some(id), self.session.runtime_id())?;
         if routing["restart"] == true {
             return Err(BridgeError::new(409, "请重启 Codex 后再操作。"));
         }
-        if !crate::channels::uses_channel(&current["thread"], routing["received"] == true) {
+        let waiting = || BridgeError::new(409, "请先处理当前聊天的审批或回答。");
+        let running = || BridgeError::new(409, "请等当前任务结束后切换渠道。");
+        let target = [id.to_owned()];
+        let (uses_channel, mut recent) = if connection.is_native() {
+            self.check_instance(&connection).await;
+            let mut current = self.native_read(&connection, id).await?;
+            if current["thread"]["status"] != "idle" {
+                return Err(running());
+            }
+            self.check_saved_channel_queue(Some(&target))?;
+            (routing["received"] == true, current["turns"].take())
+        } else {
+            let current = self.authorized_channel_thread(&connection, id).await?;
+            match current.status {
+                ChannelThreadStatus::Waiting => return Err(waiting()),
+                ChannelThreadStatus::Running => return Err(running()),
+                _ => {}
+            }
+            if Self::channel_requests(&connection)
+                .await?
+                .waiting
+                .contains(id)
+            {
+                return Err(waiting());
+            }
+            if !Self::queue_rows(&connection, id).await?.is_empty() {
+                return Err(BridgeError::new(409, "请等队列清空后切换渠道。"));
+            }
+            let mut page = connection
+                .request(
+                    "thread/turns/list",
+                    json!({"threadId":id,"limit":5,"sortDirection":"desc","itemsView":"full"}),
+                    CHANNEL_READ_TIMEOUT,
+                )
+                .await?;
+            (current.uses_channel, page["data"].take())
+        };
+        if !uses_channel {
             return Err(BridgeError::new(
                 409,
                 "当前聊天尚未接入本机渠道，请检查官方 Codex 的接入设置。",
             ));
         }
-        let status = &current["thread"]["status"];
-        if !(status == "idle" || status["type"] == "idle")
-            || current["interactions"]
-                .as_array()
-                .is_some_and(|rows| !rows.is_empty())
-            || current["turns"]
-                .as_array()
-                .is_some_and(|turns| turns.iter().any(|turn| turn["status"] == "inProgress"))
-        {
-            return Err(BridgeError::new(409, "请等当前任务结束后切换渠道。"));
+        // 最近轮次只用于核对异步问题和代排回执，不从历史轮次推断任务状态。
+        let turns = recent
+            .as_array_mut()
+            .ok_or_else(|| BridgeError::unavailable("无法核对当前聊天的待答问题。"))?;
+        turns.reverse();
+        if !crate::interactions::async_pending(turns).is_empty() {
+            return Err(waiting());
         }
-        let connection = self.session.connect().await?;
-        let last_turn = current["turns"]
-            .as_array()
-            .and_then(|rows| rows.last())
+        if !state.dispatches.is_empty() {
+            return Err(BridgeError::new(409, "正在核对投递结果，请稍后再试。"));
+        }
+        let last_turn = turns
+            .last()
             .and_then(|turn| turn["id"].as_str())
             .unwrap_or_default();
         state.text.check_continue(&connection, last_turn)?;
-        if !state.dispatches.is_empty()
-            || (!connection.is_native() && !Self::queue_rows(&connection, id).await?.is_empty())
-        {
-            return Err(BridgeError::new(409, "请等队列清空后切换渠道。"));
-        }
-        operations.check_channel_change(Some(&[id.to_owned()]), false)?;
+        operations.check_channel_change(Some(&target), false)?;
         channels.bind(id, channel, expected)
     }
     async fn send_queued(

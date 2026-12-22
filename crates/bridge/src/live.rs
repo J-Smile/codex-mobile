@@ -92,9 +92,6 @@ impl LiveState {
         // Only applied events advance the content replay watermark.
         if reset || sequence >= self.snapshot_sequence {
             let mut thread = thread_metadata(&response["thread"]);
-            if let Some(provider) = response["modelProvider"].as_str() {
-                thread["usesChannel"] = json!(provider == crate::channels::PROVIDER);
-            }
             if sequence < self.status_sequence {
                 thread["status"] = self.thread["status"].clone();
             } else {

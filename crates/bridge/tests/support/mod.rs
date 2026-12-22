@@ -126,6 +126,7 @@ pub struct MockDesktop {
     runtime: codex_mobile_bridge::runtime::RuntimeInfo,
     pub threads: Mutex<HashMap<String, Value>>,
     pub loaded_threads: Mutex<HashSet<String>>,
+    pub loaded_after_read: Mutex<Option<HashSet<String>>>,
     pub unconfirmed_routes: Mutex<HashSet<String>>,
     pub reject_confirmed_route: AtomicBool,
     pub native_threads: Mutex<Vec<Value>>,
@@ -185,6 +186,7 @@ impl MockDesktop {
                     .collect(),
             ),
             loaded_threads: Mutex::new(HashSet::new()),
+            loaded_after_read: Mutex::new(None),
             unconfirmed_routes: Mutex::new(HashSet::new()),
             reject_confirmed_route: AtomicBool::new(false),
             native_threads: Mutex::new(vec![
@@ -369,6 +371,7 @@ impl MockDesktop {
             return Ok(Some(
                 json!({"userAgent":*self.user_agent.lock().await,"codexHome":if self.wrong_home.load(Ordering::Acquire){&self.other_home}else{&self.codex_home},
                     "codexMobileNativeImages":self.native_images.load(Ordering::Acquire),
+                    "codexMobileChannelActivity":true,
                     "codexMobileNativeTextCreation":self.native_text_thread.lock().await.is_some(),
                     "codexMobileCatalogEvents":self.catalog_events.load(Ordering::Acquire)}),
             ));
@@ -387,6 +390,14 @@ impl MockDesktop {
             ));
         }
         let result = match method {
+            "codexMobile/channel/activity" => {
+                let requests = self.pending_requests.lock().await;
+                let pending: Vec<_> = requests
+                    .values()
+                    .filter_map(|request| request["params"]["threadId"].as_str())
+                    .collect();
+                json!({"pending":pending})
+            }
             "codexMobile/createImage/prepare" => json!({"prepared":true}),
             "codexMobile/createImage/finish" => {
                 json!({"threadId":*self.native_text_thread.lock().await})
@@ -426,10 +437,21 @@ impl MockDesktop {
                 state
             }
             "thread/read" => {
+                if let Some(next) = self.loaded_after_read.lock().await.take() {
+                    *self.loaded_threads.lock().await = next;
+                }
                 if id == "created" && self.empty_created_rollout.load(Ordering::Acquire) {
                     return Err("failed to read thread: rollout is empty".into());
                 }
                 json!({"thread":self.threads.lock().await.get(id).ok_or_else(||"thread not found".to_owned())?["thread"]})
+            }
+            "thread/turns/list" => {
+                let threads = self.threads.lock().await;
+                let turns = threads.get(id).ok_or("thread not found")?["thread"]["turns"]
+                    .as_array()
+                    .ok_or("missing turns")?;
+                assert_eq!(params["sortDirection"], "desc");
+                json!({"data":turns.iter().rev().take(params["limit"].as_u64().unwrap() as usize).collect::<Vec<_>>(),"nextCursor":null})
             }
             "thread/list" => {
                 if self.reject_thread_list.load(Ordering::Acquire) {

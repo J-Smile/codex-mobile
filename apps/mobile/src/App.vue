@@ -696,7 +696,8 @@ const channelLock = computed(() => {
   const count = queueState.value?.messages.length;
   if (count) return '还有 ' + count + ' 条排队消息';
   if (queueLoading.value || queueBusy.value || queueError.value) return '正在核对队列';
-  if (shouldQueue.value || firstTurnPending.value || visiblePending.value.length) return '任务进行中';
+  if (firstTurnPending.value || visiblePending.value.length
+    || (selectedThread.value && threadActive(selectedThread.value))) return '任务进行中';
   return false;
 });
 const resumableTurn = computed(() => {

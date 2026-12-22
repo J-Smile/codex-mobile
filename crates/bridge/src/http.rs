@@ -172,7 +172,16 @@ impl Bridge {
         let action = change["action"].as_str().unwrap_or_default();
         let id = change["id"].as_str().unwrap_or_default().trim();
         if action == "threads" {
-            return self.history.channel_threads(&self.channels.associated(id)?);
+            let ids = self.channels.associated(id)?;
+            let mut threads = self.history.channel_threads(&ids)?;
+            let activity = self.desktop.channel_activity(Some(&ids)).await.ok();
+            for thread in &mut threads {
+                let id = thread["id"].as_str().unwrap();
+                thread["active"] = json!(activity
+                    .as_ref()
+                    .map(|state| { state.running.contains(id) || state.waiting.contains(id) }));
+            }
+            return Ok(Value::Array(threads));
         }
         let ids = if action == "delete" {
             Some(self.channels.associated(id)?)
@@ -738,22 +747,21 @@ impl Bridge {
             if preview && !self.channels.enabled() {
                 return Ok(json_response(200, json!({"routing":null})));
             }
-            if let Some(id) = thread {
-                self.desktop.authorize(id).await?;
-            }
             let mut routing = self.channels.choices(thread, self.session.runtime_id())?;
-            if !routing.is_null() {
+            if routing.is_null() {
+                if let Some(id) = thread {
+                    self.desktop.authorize(id).await?;
+                }
+            } else {
                 let restart = routing["restart"] == true;
                 routing["canBindFirst"] =
                     json!(!restart && self.session.capabilities()["channelBinding"] == true);
                 if let Some(id) = thread {
-                    routing["canBind"] = json!(
-                        !restart
-                            && self
-                                .desktop
-                                .uses_channel(id, routing["received"] == true)
-                                .await?
-                    );
+                    let can_bind = self
+                        .desktop
+                        .can_bind_channel(id, routing["received"] == true)
+                        .await?;
+                    routing["canBind"] = json!(!restart && can_bind);
                 }
             }
             if preview {
@@ -923,10 +931,38 @@ impl Bridge {
                 self.submissions.send(operation_owner, id, input).await?,
             ));
         }
+        if operation == "channel" {
+            if method != Method::POST || parts.len() != 4 {
+                return Err(not_allowed());
+            }
+            self.session.require("send")?;
+            self.submissions.require_first_turn(id)?;
+            let input = body(request).await?;
+            let channel = Destination::selected(&input)?
+                .ok_or_else(|| BridgeError::invalid("请选择渠道。"))?;
+            let expected = Destination::expected(&input)?
+                .ok_or_else(|| BridgeError::invalid("请重新打开渠道选择。"))?;
+            // 在改选入口核对当前实例和本机归属，避免通用授权步骤先恢复未加载的聊天。
+            let assigned = self
+                .desktop
+                .change_channel(
+                    id,
+                    &channel,
+                    &expected,
+                    &self.channels,
+                    &self.delivery.operations,
+                )
+                .await?;
+            return Ok(json_response(
+                200,
+                json!({"channelId":channel.channel_id,
+                "channelKeyId":channel.channel_key_id,"assignedKeyId":assigned}),
+            ));
+        }
         let metadata = self.desktop.metadata(id).await?;
         if method != Method::GET && method != Method::HEAD {
             let capability = match operation {
-                "messages" | "channel" => "send",
+                "messages" => "send",
                 "queue" => "queue",
                 "settings" => "settings",
                 "resume" => "resume",
@@ -958,29 +994,6 @@ impl Bridge {
             if operation != "manage" {
                 self.desktop.authorize(id).await?;
             }
-        }
-        if operation == "channel" && method == Method::POST && parts.len() == 4 {
-            self.submissions.require_first_turn(id)?;
-            let input = body(request).await?;
-            let channel = Destination::selected(&input)?
-                .ok_or_else(|| BridgeError::invalid("请选择渠道。"))?;
-            let expected = Destination::expected(&input)?
-                .ok_or_else(|| BridgeError::invalid("请重新打开渠道选择。"))?;
-            let assigned = self
-                .desktop
-                .change_channel(
-                    id,
-                    &channel,
-                    &expected,
-                    &self.channels,
-                    &self.delivery.operations,
-                )
-                .await?;
-            return Ok(json_response(
-                200,
-                json!({"channelId":channel.channel_id,
-                "channelKeyId":channel.channel_key_id,"assignedKeyId":assigned}),
-            ));
         }
         if operation == "interactions" && parts.len() == 5 {
             if method != Method::POST {

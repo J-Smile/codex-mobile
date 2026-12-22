@@ -195,9 +195,7 @@ impl Router {
                             .values()
                             .filter_map(|request| request.message["params"]["threadId"].as_str())
                             .collect();
-                        Some(Ok(
-                            json!({"threads": self.desktop_threads, "pending":pending}),
-                        ))
+                        Some(Ok(json!({"pending":pending})))
                     }
                     "thread/unsubscribe" => {
                         if let Some(thread) = message["params"]["threadId"].as_str() {

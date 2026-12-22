@@ -34,17 +34,6 @@ use uuid::Uuid;
 pub(crate) const PROVIDER: &str = "codex_mobile";
 const LOCAL_KEY: &str = "x-codex-mobile-route";
 
-pub(crate) fn uses_channel(thread: &Value, received: bool) -> bool {
-    thread["usesChannel"]
-        .as_bool()
-        .or_else(|| {
-            thread["modelProvider"]
-                .as_str()
-                .map(|name| name == PROVIDER)
-        })
-        .unwrap_or(received)
-}
-
 #[derive(Default, Serialize, Deserialize)]
 struct Channel {
     name: String,

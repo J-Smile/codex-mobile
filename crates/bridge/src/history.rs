@@ -275,32 +275,26 @@ impl History {
             .filter(|path| !path.is_empty())
             .map(PathBuf::from))
     }
-    pub(crate) fn active_threads(&self, ids: Option<&[String]>) -> Result<Vec<String>> {
-        if !self
-            .codex_home
-            .join("thread_history_1.sqlite")
-            .try_exists()?
-        {
-            return Ok(vec![]);
+    pub(crate) fn has_queued_messages(&self, ids: Option<&[String]>) -> Result<Option<bool>> {
+        // 未加载的聊天也能有官方排队消息。只检查是否存在，不读取输入内容。
+        let path = self.codex_home.join("queue_1.sqlite");
+        if !path.try_exists()? {
+            return Ok(None);
         }
-        let db = self.history()?;
-        let mut statement = db.prepare(
-            "SELECT thread_id FROM thread_turns t WHERE status='inProgress'
-             AND (?1 IS NULL OR thread_id IN (SELECT value FROM json_each(?1)))
-             AND rollout_ordinal=(SELECT MAX(rollout_ordinal) FROM thread_turns WHERE thread_id=t.thread_id)",
+        let queued = read_only(&path)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queued_items
+             WHERE ?1 IS NULL OR thread_id IN (SELECT value FROM json_each(?1)))",
+            [ids.map(|values| json!(values).to_string())],
+            |row| row.get(0),
         )?;
-        let rows = statement.query_map([ids.map(|values| json!(values).to_string())], |row| {
-            row.get(0)
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        Ok(Some(queued))
     }
 
-    pub(crate) fn channel_threads(&self, ids: &[String]) -> Result<Value> {
+    pub(crate) fn channel_threads(&self, ids: &[String]) -> Result<Vec<Value>> {
         if ids.is_empty() {
-            return Ok(json!([]));
+            return Ok(vec![]);
         }
         let state = self.project_state()?;
-        let active = self.active_threads(Some(ids))?;
         let db = self.state()?;
         let mut query = db.prepare(
             "SELECT id,COALESCE(NULLIF(name,''),title,''),cwd,project_id,COALESCE(archived,0)
@@ -325,10 +319,10 @@ impl History {
                 });
             Ok(
                 json!({"id":id,"title":row.get::<_,String>(1)?,"project":project,
-                "archived":row.get::<_,bool>(4)?,"active":active.contains(&id)}),
+                "archived":row.get::<_,bool>(4)?}),
             )
         })?;
-        Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn metadata(&self, id: &str, include_mode: bool) -> Result<Value> {

@@ -70,7 +70,7 @@ await context.addInitScript(() => {
         catalog.channels = catalog.channels.filter(row => row.id !== 'legacy-second');
       }
       if (args.change.action === 'threads') return [
-        { id: 'sample-thread', title: '更新界面', project: '工作台', active: true },
+        { id: 'sample-thread', title: '更新界面', project: '工作台', active: fixture.activityUnavailable ? null : true },
         { id: 'archived-thread', title: '旧聊天', project: '工作台', archived: true },
       ];
       if (args.change.action === 'default') catalog.defaultId = args.change.id;
@@ -83,7 +83,10 @@ await context.addInitScript(() => {
         });
         channel.roundRobin = args.change.roundRobin;
       }
-      if (args.change.action === 'enable') catalog.enabled = true;
+      if (args.change.action === 'enable' || args.change.action === 'disable') {
+        if (fixture.channelBlock) throw new Error(fixture.channelBlock);
+        catalog.enabled = args.change.action === 'enable';
+      }
       return structuredClone(catalog);
     }
     if (command === 'open_workspace' && fixture.holdWorkspace) return new Promise(resolve => { fixture.finishWorkspace = resolve; });
@@ -187,6 +190,7 @@ try {
   await page.getByRole('button', { name: '2 个对话', exact: true }).click();
   await page.getByText('已归档', { exact: true }).waitFor();
   await page.getByText('更新界面', { exact: true }).waitFor();
+  await page.getByRole('button', { name: /更新界面.*进行中/ }).waitFor();
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: '添加渠道', exact: true }).click();
   await page.locator('#channel-base').fill('https://test.example.com/v1');
@@ -244,11 +248,36 @@ try {
   await defaults.click();
   await page.getByRole('menuitem', { name: '设为默认' }).click();
   await page.getByRole('button', { name: '编辑 评审' }).getByText('默认', { exact: true }).waitFor();
-  await forwarding.click();
-  await page.getByRole('button', { name: '启用转发', exact: true }).click();
-  await page.locator('#channel-switch[aria-checked="true"]').waitFor();
+  for (const [action, message] of [['启用转发', '有任务正在运行'], ['关闭转发', 'Codex 还有排队消息']]) {
+    const enabled = action === '关闭转发';
+    await page.evaluate(reason => { window.updateFixture.channelBlock = reason; }, message);
+    await forwarding.click();
+    await page.getByRole('button', { name: action, exact: true }).click();
+    await page.locator('.startup-row + [role=alert]').filter({ hasText: message }).waitFor();
+    assert.equal(await forwarding.isChecked(), enabled);
+    assert.equal(await page.locator('.channel-confirm').count(), 0);
+    assert.equal(await forwarding.isEnabled(), true);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'channel-switch');
+    assert.equal(await defaults.isEnabled(), true);
+    if (enabled) {
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await page.locator('#channel-notice').waitFor({ state: 'hidden' });
+      assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(r => r.command === 'channels')
+        .slice(-2).map(r => r.args.change.action)), ['disable', 'list']);
+    }
+    await page.getByRole('button', { name: '编辑 评审' }).click();
+    await page.locator('#channel-name').waitFor();
+    await page.keyboard.press('Escape');
+    await page.evaluate(() => { window.updateFixture.channelBlock = ''; });
+    await forwarding.click();
+    await page.getByRole('button', { name: action, exact: true }).click();
+    await page.locator(`#channel-switch[aria-checked="${!enabled}"]`).waitFor();
+    assert.equal(await page.locator('#settings-channels [role=alert]').count(), 0);
+  }
+  results.push({ id: 'CONTROL-031', scenario: 'channel-switch-failure-unlocks-list-and-allows-explicit-retry', status: 'passed' });
+  await page.evaluate(() => { window.updateFixture.activityUnavailable = true; });
   await page.getByRole('button', { name: '2 个对话', exact: true }).click();
-  await page.getByRole('button', { name: /更新界面/ }).click();
+  await page.getByRole('button', { name: /更新界面.*状态待核对/ }).click();
   await page.locator('#management').waitFor({ state: 'hidden' });
   assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(r => r.command === 'open_workspace').at(-1).args),
     {target: 'local', theme: 'system', threadId: 'sample-thread'});

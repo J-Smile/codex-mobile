@@ -622,6 +622,20 @@ mod tests {
         }
         assert!(desktop.has_queued_text(CHAT).await);
         assert!(!desktop.has_queued_text(OTHER).await);
+        assert!(desktop
+            .check_channel_activity(None)
+            .await
+            .unwrap_err()
+            .message
+            .contains("代排消息"));
+        assert_eq!(
+            desktop
+                .check_channel_activity(Some(&[OTHER.into()]))
+                .await
+                .unwrap_err()
+                .status,
+            503
+        );
         assert_eq!(
             desktop.queue(CHAT).await.unwrap()["messages"]
                 .as_array()
