@@ -93,6 +93,7 @@ export function useThreadStream(options: {
   expired: () => void;
 }) {
   const status = ref<'connecting' | 'checking' | 'connected' | 'disconnected' | 'history'>('connecting');
+  const showDisconnect = ref(false);
   const interactionAuthority = ref<InteractionAuthority>(false);
   const loading = ref(false);
   const error = ref('');
@@ -314,6 +315,12 @@ export function useThreadStream(options: {
 
   watch(status, (value, _, onCleanup) => {
     if (value !== 'connected') interactionAuthority.value = false;
+    showDisconnect.value = false;
+    if (value === 'disconnected') {
+      // 写操作立即停用。给自动重连一次恢复机会，避免短暂切网时反复显示断线横幅。
+      const timer = setTimeout(() => { showDisconnect.value = true; }, 1_500);
+      onCleanup(() => clearTimeout(timer));
+    }
     if (value === 'checking') {
       const timer = setTimeout(() => { status.value = 'connecting'; }, 1_500);
       onCleanup(() => clearTimeout(timer));
@@ -344,5 +351,5 @@ export function useThreadStream(options: {
     window.removeEventListener('pageshow', resume);
     window.removeEventListener('focus', resume);
   });
-  return { status, loading, error, resume, interactionAuthority };
+  return { status, showDisconnect, loading, error, resume, interactionAuthority };
 }

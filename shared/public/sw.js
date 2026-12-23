@@ -146,12 +146,18 @@ self.addEventListener('notificationclick', (event) => {
     });
     const target = existing ? await existing.focus() : await self.clients.openWindow(url.href);
     if (!target || !event.notification.data?.threadId) return target;
-    // 先唤醒页面；旧版本或尚未加载的页面无法确认时，使用带对话参数的导航。
+    const message = { type: 'codex-open-thread', threadId: event.notification.data.threadId, ...(desktop && { desktop, account: event.notification.data.account }) };
+    // 新窗口按完整地址初始化，慢启动时不能因监听器还未挂载就再次导航。
+    if (!existing && target.url === url.href) {
+      target.postMessage(message);
+      return target;
+    }
+    // 已打开或被系统复用的旧窗口可能仍停在其他聊天，保留回执与导航兜底。
     const received = await new Promise((resolve) => {
       const channel = new MessageChannel();
       const timeout = setTimeout(() => { channel.port1.close(); resolve(false); }, 1000);
       channel.port1.onmessage = () => { clearTimeout(timeout); channel.port1.close(); resolve(true); };
-      target.postMessage({ type: 'codex-open-thread', threadId: event.notification.data.threadId, ...(desktop && { desktop, account: event.notification.data.account }) }, [channel.port2]);
+      target.postMessage(message, [channel.port2]);
     });
     if (!received) return target.navigate(url.href);
     return target;

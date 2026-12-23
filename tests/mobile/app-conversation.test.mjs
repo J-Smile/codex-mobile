@@ -65,7 +65,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
     selectedThread: ref({ id: 'child', title: '子对话' }), threads: ref([]),
     historyCursor: ref(null), changedFileCount: ref(undefined), loadingHistory: ref(false), historyError: ref(''),
     drafts: reactive({ child: '未发送的草稿' }), draftImages: ref([]), stopping: ref(false), resuming: ref(false), streamStatus: ref('connected'), imagesUploading: ref(false), imageErrors: ref(false), queueState: ref(null),
-    voice, composer: ref(null),
+    voice, composer: ref(null), showDisconnect: ref(false),
     pendingMessages: ref([]), interactions: ref([]), error: ref(''), connectionError: ref(''), catalogError: ref(''),
     newChat: ref(false), navigationOpen: ref(false), usageOpen: ref(false), usagePresented: ref(false), searchOpen: ref(false), returnToSearch: ref(false), searchAutofocus: ref(false), stickToBottom: ref(false), newOutput: ref(false),
     delegationOpen: ref(false), delegationError: ref(''), delegationSource: ref('未发送的草稿'), contextOpen: ref(false), sendMenu: ref(false), chatMenu: ref(false),
@@ -353,6 +353,31 @@ test('仅文字连接由目标电脑托管，保留原聊天身份且不做即�
   assert.equal(calls[0].bridgeQueue, true);
   assert.equal(app.pendingMessages.value.length, 0);
 });
+for (const bridgeQueue of [true, false]) {
+  test((bridgeQueue ? '电脑代排' : '官方队列') + '仅在明确选择立即发送时追加，保留已有队列', async t => {
+    const calls = [];
+    const app = fixture(t, async (url, options) => {
+      calls.push({ url, ...JSON.parse(options.body) });
+      return { accepted: true, queued: false };
+    });
+    app.capabilities.value = { native: true, queue: true, bridgeQueue, send: true, queueStart: true };
+    app.turns.value = [{ id: 'running', status: 'inProgress', items: [] }];
+    app.queueState.value = { revision: 'before', messages: [{ id: 'original', prompt: '已排队' }] };
+    app.queueBusy.value = true;
+    await app.send(true);
+    assert.equal(calls.length, 0);
+    app.queueBusy.value = false;
+    await app.send(true);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].url, /threads\/child\/messages$/);
+    assert.equal(calls[0].mode, 'now');
+    assert.equal(calls[0].steer, true);
+    assert.equal(calls[0].bridgeQueue, undefined);
+    assert.equal(calls[0].prompt, '未发送的草稿');
+    assert.equal(app.queueState.value.messages[0].id, 'original');
+    assert.equal(app.draft.value, '');
+  });
+}
 test('同实例原生消息通道接入控制后，忙时提交官方队列', async t => {
   const calls = [];
   const app = fixture(t, async (url, options) => { calls.push(JSON.parse(options.body)); return { queued: true }; });
@@ -449,6 +474,8 @@ test('目录同步失败只在项目页提示，实时聊天继续显示真实�
   assert.equal(app.subagentInputRejected.value, true);
   assert.equal(app.visibleError.value, '');
   app.streamStatus.value = 'disconnected';
+  assert.equal(app.visibleError.value, '');
+  app.showDisconnect.value = true;
   assert.equal(app.visibleError.value, '已恢复的旧连接错误');
 });
 

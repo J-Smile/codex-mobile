@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { Close, Loading } from '@element-plus/icons-vue';
-import { ArrowUp, CornerDownRight, Ellipsis, ListEnd, Pencil, Trash2 } from '@lucide/vue';
+import { ArrowDown, ArrowUp, Ellipsis, ListEnd, Pencil, Send, Trash2 } from '@lucide/vue';
 import type { QueueSnapshot } from '../../types';
 import type { QueueActions } from './useMessageQueue';
 import { composeDraftContext, splitDraftContext, type DraftContext } from './composerContext';
@@ -20,6 +20,9 @@ const menuPosition = ref({ left: '0px', bottom: '0px' });
 let menuAnchor: HTMLElement | undefined;
 const menuRow = computed(() => rows.value.find(message => message.id === menuMessage.value));
 const menuIndex = computed(() => rows.value.findIndex(message => message.id === menuMessage.value));
+const locked = computed(() => !!(props.disabled || props.busy || props.loading));
+const queueBlocked = computed(() => !!props.queue?.error || !!props.queue?.messages.some(message => message.sending));
+const canEdit = computed(() => props.capabilities?.queueEdit && !locked.value && !queueBlocked.value);
 const editing = ref<{ id: string; prompt: string; prefix: string; contexts: DraftContext[]; revision: string }>();
 const editingOpen = ref(false);
 const editingMessage = computed(() => props.queue?.messages.find(message => message.id === editing.value?.id));
@@ -29,6 +32,7 @@ const latestContent = computed(() => {
   return splitDraftContext(userMessageContent(message?.prompt || '', !!message?.attachmentCount).text);
 });
 function edit(message: { id: string; prompt: string; attachmentCount?: number }) {
+  if (!canEdit.value) return;
   menu.value?.hidePopover();
   const content = userMessageContent(message.prompt, !!message.attachmentCount);
   if (props.queue) {
@@ -40,7 +44,7 @@ function edit(message: { id: string; prompt: string; attachmentCount?: number })
 function closeEditor() { if (!props.busy) editingOpen.value = false; }
 async function save() {
   const draft = editing.value;
-  if (draft && editingMessage.value && !editingChanged.value
+  if (draft && canEdit.value && editingMessage.value && !editingChanged.value
     && await props.actions.edit?.(draft.id, draft.prefix + composeDraftContext(draft.contexts, draft.prompt), draft.revision)) editingOpen.value = false;
 }
 function keepEditing() {
@@ -50,17 +54,23 @@ function keepEditing() {
   editing.value.contexts = splitDraftContext(content.text).contexts;
   editing.value.revision = props.queue.revision;
 }
-function move(index: number) {
+function move(offset: -1 | 1) {
+  const index = menuIndex.value;
+  const target = index + offset;
   menu.value?.hidePopover();
-  if (!props.queue || index <= 0) return;
+  if (!props.queue || index < 0 || !props.queue.messages[target]) return;
   const ids = props.queue.messages.map(message => message.id);
-  [ids[index - 1], ids[index]] = [ids[index]!, ids[index - 1]!];
+  [ids[target], ids[index]] = [ids[index]!, ids[target]!];
   void props.actions.reorder?.(ids, props.queue.revision);
 }
-const rows = computed(() => (props.queue?.messages || []).map(message => ({ ...message,
-  preview: splitDraftContext(questionReplyText(userMessageContent(message.prompt, !!message.attachmentCount).text)),
-  imageUrls: (message.images || []).map(path => mediaUrl(threadUrl(props.threadId, 'attachment') + '?' + new URLSearchParams({ queueMessageId: message.id, path }))),
-})));
+const rows = computed(() => (props.queue?.messages || []).map(message => {
+  const preview = splitDraftContext(questionReplyText(userMessageContent(message.prompt, !!message.attachmentCount).text));
+  return {
+    ...message, preview,
+    summary: props.desktop ? preview.text : preview.text.trim().replace(/[\r\n][\s\S]*/, '…'),
+    imageUrls: (message.images || []).map(path => mediaUrl(threadUrl(props.threadId, 'attachment') + '?' + new URLSearchParams({ queueMessageId: message.id, path }))),
+  };
+}));
 watch(() => rows.value.map(message => message.id), (ids) => {
   if (menuMessage.value && !ids.includes(menuMessage.value)) menu.value?.hidePopover();
 });
@@ -68,7 +78,7 @@ function closeMenu() { menu.value?.hidePopover(); }
 function positionMenu() {
   if (!menuAnchor) return;
   const rect = menuAnchor.getBoundingClientRect();
-  menuPosition.value = { left: Math.max(8, Math.min(innerWidth - 216, rect.right - 208)) + 'px', bottom: innerHeight - rect.top + 4 + 'px' };
+  menuPosition.value = { left: Math.max(8, Math.min(innerWidth - 216, rect.right - 208)) + 'px', bottom: Math.min(innerHeight - 196, innerHeight - rect.top + 4) + 'px' };
 }
 function onScroll(event: Event) {
   if (menuMessage.value && event.target instanceof Element && queueElement.value && event.target.contains(queueElement.value)) positionMenu();
@@ -81,7 +91,7 @@ async function openMenu(messageId: string, event: MouseEvent) {
   menu.value?.showPopover();
   menu.value?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
 }
-watch(() => props.disabled || props.busy || props.loading, disabled => { if (disabled) closeMenu(); });
+watch(locked, disabled => { if (disabled) closeMenu(); });
 window.addEventListener('resize', closeMenu);
 window.addEventListener('scroll', onScroll, true);
 onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.removeEventListener('scroll', onScroll, true); });
@@ -95,17 +105,21 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
     <ol class="queue-list">
       <li v-for="(message, index) in rows" :key="message.id" class="queue-row">
         <ListEnd class="queue-row-icon" aria-hidden="true" />
-        <div class="queued-content" :title="message.preview.text">
+        <div class="queued-content" :class="{ editable: canEdit }" :title="message.preview.text" @click="edit(message)">
           <Loading v-if="message.sending" class="is-spin" aria-label="正在发送" />
           <div v-if="message.preview.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in message.preview.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
-          <p>{{ message.preview.text || (message.imageUrls.length ? message.imageUrls.length + ' 张图像' : '附件消息') }}</p>
-          <div v-if="message.imageUrls.length" class="queued-images"><img v-for="(url, index) in message.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" loading="lazy" /></div>
-          <span v-if="message.attachmentCount && message.attachmentCount > Math.min(message.imageUrls.length, 2)" class="queued-attachment-count muted small">{{ message.attachmentCount }} 个附件</span>
+          <p>{{ message.summary || (message.imageUrls.length ? message.imageUrls.length + ' 张图像' : '附件消息') }}</p>
+          <div v-if="message.imageUrls.length" class="queued-images">
+            <img v-for="(url, index) in message.imageUrls.slice(0, desktop ? 2 : 1)" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" loading="lazy" />
+            <span v-if="!desktop && message.attachmentCount && message.attachmentCount > 1" class="queue-image-count" :aria-label="message.attachmentCount + ' 个附件'">{{ message.attachmentCount }}</span>
+          </div>
+          <span v-if="message.attachmentCount && (!message.imageUrls.length || desktop && message.attachmentCount > Math.min(message.imageUrls.length, 2))" class="queued-attachment-count muted small">{{ message.attachmentCount }} 个附件</span>
         </div>
         <div class="queue-actions">
-          <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="disabled || busy || loading" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><CornerDownRight aria-hidden="true" /><span>{{ active ? '引导' : '执行' }}</span></button>
-          <button type="button" class="icon-button" :disabled="disabled || busy || loading || message.sending" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="actions.remove(message.id)"><Trash2 /></button>
-          <button v-if="capabilities?.queueEdit || capabilities?.queueReorder && index > 0" type="button" class="icon-button" :disabled="disabled || busy || loading" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><Ellipsis /></button>
+          <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="locked || queueBlocked" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><Send aria-hidden="true" /><span>立即发送</span></button>
+          <button v-if="capabilities?.queueEdit" type="button" class="icon-button" :disabled="!canEdit" title="编辑消息" :aria-label="'编辑第 ' + (index + 1) + ' 条消息'" @click="edit(message)"><Pencil /></button>
+          <button v-if="desktop || !capabilities?.queueEdit" type="button" class="icon-button" :disabled="locked || message.sending" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="actions.remove(message.id)"><Trash2 /></button>
+          <button v-if="capabilities?.queueEdit || capabilities?.queueReorder && rows.length > 1" type="button" class="icon-button" :disabled="locked || message.sending" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><Ellipsis /></button>
         </div>
       </li>
     </ol>
@@ -113,8 +127,10 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
   <Teleport to="body">
     <div ref="menu" popover="auto" class="composer-menu queue-menu" :class="{ 'desktop-queue-menu': desktop }" role="menu" aria-label="待执行消息操作" :style="menuPosition" @toggle="($event as ToggleEvent).newState === 'closed' && (menuMessage = '')" @keydown="menuKeys">
       <template v-if="menuRow">
-        <button v-if="capabilities?.queueEdit" type="button" role="menuitem" @click="edit(menuRow)"><Pencil />编辑消息</button>
-        <button v-if="capabilities?.queueReorder && menuIndex > 0" type="button" role="menuitem" @click="move(menuIndex)"><ArrowUp />上移消息</button>
+        <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="!canEdit" @click="edit(menuRow)"><Pencil />编辑消息</button>
+        <button v-if="capabilities?.queueReorder && menuIndex > 0" type="button" role="menuitem" :disabled="queueBlocked" @click="move(-1)"><ArrowUp />上移消息</button>
+        <button v-if="capabilities?.queueReorder && menuIndex < rows.length - 1" type="button" role="menuitem" :disabled="queueBlocked" @click="move(1)"><ArrowDown />下移消息</button>
+        <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="menuRow.sending" @click="actions.remove(menuRow.id); closeMenu()"><Trash2 />删除消息</button>
       </template>
     </div>
   </Teleport>
@@ -134,7 +150,7 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
       </div>
       <p v-if="error" role="alert" class="queue-error">{{ error }}</p>
       <div class="queue-edit-actions"><button type="button" class="secondary-button" :disabled="busy" @click="closeEditor">取消</button>
-      <button type="submit" class="primary-button" :disabled="disabled || busy || !editingMessage || editingChanged"><Loading v-if="busy" class="is-spin" />{{ busy ? '正在保存…' : '保存' }}</button></div>
+      <button type="submit" class="primary-button" :disabled="!canEdit || !editingMessage || editingChanged"><Loading v-if="busy" class="is-spin" />{{ busy ? '正在保存…' : '保存' }}</button></div>
     </form>
   </NativeSheet>
 </template>
@@ -156,6 +172,7 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
 .queue-edit-actions button:disabled { opacity: .45; cursor: default; }
 .queue-editor { width: 100%; min-height: 120px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--sidebar); color: var(--text); font: inherit; resize: vertical; }
 .queued-content { display: flex; align-items: center; flex: 1; flex-wrap: wrap; min-width: 0; gap: 4px 8px; padding-block: 4px; }
+.queued-content.editable { cursor: pointer; align-self: stretch; align-content: center; }
 .queued-content p { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; }
 .queued-contexts { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; color: var(--muted); font-size: 12px; }
 .queued-content > .queued-contexts { order: -2; flex-basis: 100%; }
@@ -175,13 +192,24 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
 .desktop-queue .queued-content p { font-size: 13px; }
 .queued-content .queued-images { order: -1; flex: none; gap: 4px; margin: 0; }
 .queued-content .queued-images img { width: 24px; height: 24px; border-radius: 4px; }
-.queued-content .queued-images img:nth-child(n + 3) { display: none; }
 .desktop-queue .queue-actions .icon-button { width: 28px; min-width: 28px; height: 28px; border-radius: 6px; }
 .desktop-queue .queue-actions .queue-send { width: auto; }
 .queue-menu.composer-menu { position: fixed; inset: auto; width: 208px; min-width: 0; max-height: calc(100dvh - 80px); margin: 0; padding: 4px; border: 1px solid var(--border); border-radius: 12px; background: var(--page); color: var(--text); box-shadow: 0 4px 20px rgb(0 0 0 / .1); backdrop-filter: none; }
 .queue-menu.composer-menu button { width: 100%; min-height: 44px; padding: 8px 12px; font-size: 13px; border-radius: 8px; }
 .desktop-queue-menu.composer-menu button { min-height: 40px; }
-@media (max-width: 360px) { .queue-send > span { display: none; } }
+.message-queue:not(.desktop-queue) .queue-actions .icon-button > svg { width: 18px; height: 18px; }
+.message-queue:not(.desktop-queue) .queue-send { color: var(--signal); }
+.message-queue:not(.desktop-queue) .queued-content { flex-wrap: nowrap; column-gap: 4px; }
+.message-queue:not(.desktop-queue) .queued-content .queued-contexts { display: block; flex-basis: auto; max-width: 35%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.message-queue:not(.desktop-queue) .queued-content .queued-images { position: relative; }
+.queue-image-count { position: absolute; inset: 0; display: grid; place-items: center; border-radius: 4px; color: white; background: rgb(0 0 0 / .58); font-size: 12px; }
+@media (max-width: 480px) {
+  .message-queue { width: calc(100% - 12px); padding-inline: 12px 2px; }
+  .queue-row { gap: 0; }
+  .queue-row-icon, .queue-send > span { display: none; }
+  .queue-actions .queue-send { padding-inline: 16px 4px; }
+  .queue-actions [aria-haspopup="menu"] { padding-inline: 4px 16px; }
+}
 @media (pointer: coarse) {
   .desktop-queue { min-height: 44px; }
   .desktop-queue .queue-actions .icon-button { min-width: 44px; min-height: 44px; }

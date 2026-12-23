@@ -9,6 +9,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{collections::VecDeque, sync::Arc};
 
+#[derive(Clone)]
 struct TextItem {
     id: String,
     owner: String,
@@ -32,7 +33,7 @@ impl LiveView {
 pub(super) struct TextQueue {
     items: VecDeque<Arc<TextItem>>,
     running: bool,
-    sending: bool,
+    sending: Option<String>,
     error: Option<&'static str>,
     // 官方工具回执可能先于新轮次到达。保留投递前的轮次，直到看到新轮次。
     pub(super) previous: Option<(String, String)>,
@@ -78,9 +79,9 @@ impl TextQueue {
     }
 
     pub(super) fn snapshot(&self) -> Value {
-        let messages: Vec<_> = self.items.iter().enumerate().map(|(index, item)| {
+        let messages: Vec<_> = self.items.iter().map(|item| {
             json!({"id":item.id,"clientUserMessageId":item.request_id,"prompt":item.prompt,
-                "status":"queued","attachmentCount":0,"images":[],"sending":index == 0 && self.sending})
+                "status":"queued","attachmentCount":0,"images":[],"sending":self.sending.as_ref() == Some(&item.id)})
         }).collect();
         let revision = crate::digest(serde_json::to_vec(&(&messages, self.error)).unwrap());
         json!({"messages":messages,"revision":revision,"error":self.error,"bridgeQueue":true})
@@ -111,12 +112,24 @@ impl TextQueue {
     }
 
     fn ready<'a>(&self, snapshot: Option<&'a Value>, instance: &str) -> Option<&'a str> {
-        if self.error.is_some() {
+        if self.error.is_some() || self.sending.is_some() {
             return None;
         }
         // 已结束的轮次都释放下一条，绝不重放上一条。正在重试仍属运行中。
         let (turn, _) = idle_turn(snapshot?)?;
         (!self.awaiting_turn(instance, turn)).then_some(turn)
+    }
+
+    fn begin_send(
+        &mut self,
+        item: &TextItem,
+        operations: &Operations,
+        follow: &Follow,
+    ) -> Result<()> {
+        operations.take_queued_text(&item.owner, &item.request_id, &item.instance, false)?;
+        self.sending = Some(item.id.clone());
+        self.publish(follow);
+        Ok(())
     }
 
     pub(super) fn check_continue(
@@ -294,7 +307,7 @@ impl Desktop {
         self: &Arc<Self>,
         id: &str,
         change: QueueChange,
-        operations: &Operations,
+        delivery: &Arc<Delivery>,
     ) -> Result<Value> {
         let lock = self.queue_lock(id).await;
         let mut state = lock.lock().await;
@@ -302,27 +315,123 @@ impl Desktop {
         if queue.snapshot()["revision"] != change.revision {
             return Err(stale());
         }
+        let follow = self
+            .follows
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(stale)?;
+        if !matches!(&change.operation, QueueOperation::Delete { .. }) {
+            if queue.sending.is_some() {
+                return Err(stale());
+            }
+            if let Some(error) = queue.error {
+                return Err(BridgeError::new(409, error).before_send());
+            }
+            if self.session.capabilities()["bridgeQueue"] != true
+                || self.session.runtime_id().as_deref()
+                    != queue.items.front().map(|item| item.instance.as_str())
+            {
+                return Err(BridgeError::new(409, ROUTE_CHANGED).before_send());
+            }
+        }
         match change.operation {
             QueueOperation::Delete { message_id } => {
                 let index = queue
                     .items
                     .iter()
                     .position(|item| item.id == message_id)
-                    .filter(|index| !(*index == 0 && queue.sending))
+                    .filter(|_| queue.sending.as_ref() != Some(&message_id))
                     .ok_or_else(stale)?;
                 let item = &queue.items[index];
-                operations.take_queued_text(&item.owner, &item.request_id, &item.instance, true)?;
+                delivery.operations.take_queued_text(
+                    &item.owner,
+                    &item.request_id,
+                    &item.instance,
+                    true,
+                )?;
                 queue.items.remove(index);
                 // 移除未知回执对应的队首不能解锁后续内容。
                 if queue.items.is_empty() {
                     queue.error = None;
                 }
             }
-            _ => return Err(BridgeError::invalid("仅支持移除等待中的消息。").before_send()),
+            QueueOperation::Edit { message_id, prompt } => {
+                if prompt.trim().is_empty() {
+                    return Err(BridgeError::invalid("请输入待执行内容。").before_send());
+                }
+                let item = queue
+                    .items
+                    .iter_mut()
+                    .find(|item| item.id == message_id)
+                    .ok_or_else(stale)?;
+                Arc::make_mut(item).prompt = prompt;
+            }
+            QueueOperation::Reorder { message_ids } => {
+                if message_ids.len() != queue.items.len() {
+                    return Err(stale());
+                }
+                let mut pending: std::collections::HashMap<_, _> = queue
+                    .items
+                    .iter()
+                    .map(|item| (item.id.as_str(), item))
+                    .collect();
+                let ordered = message_ids
+                    .iter()
+                    .map(|id| pending.remove(id.as_str()).cloned().ok_or_else(stale))
+                    .collect::<Result<VecDeque<_>>>()?;
+                queue.items = ordered;
+            }
+            QueueOperation::Send { message_id } => {
+                let item = queue
+                    .items
+                    .iter()
+                    .find(|item| item.id == message_id)
+                    .cloned()
+                    .ok_or_else(stale)?;
+                let (connection, checked) = self.check_text_queue(id, Some(&item.instance)).await?;
+                let status = &checked["thread"]["status"];
+                let active = (status == "active" || status["type"] == "active")
+                    && checked["thread"]["archived"] != true
+                    && checked["interactions"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty)
+                    && !status["activeFlags"].as_array().is_some_and(|flags| {
+                        flags
+                            .iter()
+                            .any(|flag| flag == "waitingOnApproval" || flag == "waitingOnUserInput")
+                    })
+                    && checked["turns"]
+                        .as_array()
+                        .and_then(|turns| turns.last())
+                        .is_some_and(|turn| turn["status"] == "inProgress");
+                // 追加不产生新轮次。只有从空闲开始时，后续代排才需等待新的轮次编号。
+                let previous_turn = if active {
+                    None
+                } else {
+                    Some(
+                        queue
+                            .ready(Some(&checked), &item.instance)
+                            .ok_or_else(stale)?
+                            .to_owned(),
+                    )
+                };
+                queue.begin_send(&item, &delivery.operations, &follow)?;
+                drop(state);
+                // 即使手机切页取消 HTTP 等待，仍由原电脑完成回执核对。
+                let this = self.clone();
+                let thread = id.to_owned();
+                let delivery = delivery.clone();
+                return self.tasks.spawn(async move {
+                    tokio::select! {
+                        _ = this.cancel.cancelled() => Err(BridgeError::unavailable("连接服务已关闭，请核对投递结果。")),
+                        result = this.deliver_text(&thread, &item, &connection, previous_turn.as_deref(), &delivery.operations) => result,
+                    }
+                }).await.map_err(|_| BridgeError::unavailable(UNCERTAIN))?;
+            }
         }
-        if let Some(follow) = self.follows.lock().unwrap().get(id) {
-            queue.publish(follow);
-        }
+        queue.publish(&follow);
         if queue.items.is_empty() && self.session.capabilities()["bridgeQueue"] != true {
             drop(state);
             return self.queue(id).await;
@@ -411,53 +520,69 @@ impl Desktop {
                 }
                 continue;
             };
-            if operations
-                .take_queued_text(&item.owner, &item.request_id, &item.instance, false)
-                .is_err()
-            {
+            if queue.begin_send(&item, operations, follow).is_err() {
                 queue.error = Some("队列记录待核对");
                 queue.publish(follow);
                 continue;
             }
-            queue.sending = true;
-            queue.publish(follow);
             drop(state);
-            let result = self
-                .native_send(
-                    &connection,
-                    id,
-                    &item.prompt,
-                    &item.request_id,
-                    &MessageModel::default(),
-                )
+            let _ = self
+                .deliver_text(id, &item, &connection, Some(turn), operations)
                 .await;
-            // 已确认未写入时仍占用原排队编号，用户移除后按取消处理，避免旧请求重新入队。
-            let before_send = result.as_ref().is_err_and(|error| error.before_send);
-            let saved = if before_send {
-                operations.finish(
-                    &item.owner,
-                    &item.request_id,
-                    MESSAGE,
-                    &Ok(queued_receipt(&item.request_id, id)),
-                )
-            } else {
-                operations.finish(&item.owner, &item.request_id, MESSAGE, &result)
-            };
-            let mut state = lock.lock().await;
-            let queue = &mut state.text;
-            queue.sending = false;
-            if result.is_ok() && saved.is_ok() {
+        }
+    }
+
+    async fn deliver_text(
+        &self,
+        id: &str,
+        item: &TextItem,
+        connection: &Arc<AppServerConnection>,
+        previous_turn: Option<&str>,
+        operations: &Operations,
+    ) -> Result<Value> {
+        let result = self
+            .native_send(
+                connection,
+                id,
+                &item.prompt,
+                &item.request_id,
+                &MessageModel::default(),
+            )
+            .await;
+        // 已确认未写入时仍占用原排队编号，用户移除后按取消处理，避免旧请求重新入队。
+        let before_send = result.as_ref().is_err_and(|error| error.before_send);
+        let saved = if before_send {
+            operations.finish(
+                &item.owner,
+                &item.request_id,
+                MESSAGE,
+                &Ok(queued_receipt(&item.request_id, id)),
+            )
+        } else {
+            operations.finish(&item.owner, &item.request_id, MESSAGE, &result)
+        };
+        let lock = self.queue_lock(id).await;
+        let mut state = lock.lock().await;
+        let queue = &mut state.text;
+        queue.sending = None;
+        if result.is_ok() && saved.is_ok() {
+            if let Some(turn) = previous_turn {
                 queue.previous = Some((item.instance.clone(), turn.to_owned()));
-                queue.items.pop_front();
-            } else if before_send && saved.is_ok() {
-                if connection.is_alive() {
-                    queue.error = Some("投递失败");
-                }
-            } else {
-                queue.error = Some(UNCERTAIN);
             }
+            queue.items.retain(|entry| entry.id != item.id);
+        } else if before_send && saved.is_ok() {
+            if connection.is_alive() {
+                queue.error = Some("投递失败");
+            }
+        } else {
+            queue.error = Some(UNCERTAIN);
+        }
+        if let Some(follow) = self.follows.lock().unwrap().get(id) {
             queue.publish(follow);
         }
+        saved.map_err(|_| BridgeError::unavailable(UNCERTAIN))?;
+        result?;
+        Ok(queue.snapshot())
     }
 }
 
@@ -567,7 +692,7 @@ mod tests {
         assert_eq!(capabilities["queue"], true);
         assert_eq!(capabilities["bridgeQueue"], true);
         for name in ["queueStart", "queueEdit", "queueReorder"] {
-            assert_eq!(capabilities[name], false);
+            assert_eq!(capabilities[name], true);
         }
         let mut now = json!({"requestId":"synthetic-now-test","prompt":"普通追问","mode":"now"});
         set_turn(&peer, &desktop, 1, "inProgress").await;
@@ -602,6 +727,70 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(overlap.status, 409);
+        assert_eq!(peer.count("send_message_to_thread").await, 2);
+        desktop.close().await;
+        desktop.session.close().await;
+    }
+
+    #[tokio::test]
+    async fn edit_and_reorder_then_send_only_the_selected_text_once() {
+        let (_fixture, desktop, peer, _) = super::super::native_tests::read_fixture().await;
+        let (submissions, delivery) = submissions(&desktop);
+        set_turn(&peer, &desktop, 1, "inProgress").await;
+        for index in 1..=3 {
+            submissions
+                .send("phone".into(), CHAT, input(index))
+                .await
+                .unwrap();
+        }
+        let original = desktop.queue(CHAT).await.unwrap();
+        let rows = &original["messages"];
+        let change =
+            |input| desktop.update_text_queue(CHAT, QueueChange::parse(input).unwrap(), &delivery);
+        let edit = json!({"action":"edit","messageId":rows[1]["id"],
+            "revision":original["revision"],"prompt":"第二条修改后"});
+        let edited = change(edit.clone()).await.unwrap();
+        assert_eq!(change(edit).await.unwrap_err().status, 409);
+        let reordered = change(json!({"action":"reorder","revision":edited["revision"],
+            "messageIds":[rows[2]["id"],rows[0]["id"],rows[1]["id"]]}))
+        .await
+        .unwrap();
+        assert_eq!(reordered["messages"][0]["prompt"], "合成消息3");
+        assert_eq!(reordered["messages"][2]["prompt"], "第二条修改后");
+        let send =
+            json!({"action":"send","messageId":rows[1]["id"],"revision":reordered["revision"]});
+        peer.hold_sends
+            .store(true, std::sync::atomic::Ordering::Release);
+        let sending = change(send.clone());
+        let check = async {
+            peer.wait_calls("send_message_to_thread", 1).await;
+            let pending = wait_queue(&desktop, |q| q["messages"][2]["sending"] == true).await;
+            assert_eq!(pending["messages"][0]["sending"], false);
+            assert_eq!(change(send).await.unwrap_err().status, 409);
+            let cancelled = desktop
+                .update_text_queue(CHAT, remove_head(&pending), &delivery)
+                .await
+                .unwrap();
+            assert_eq!(cancelled["messages"][1]["sending"], true);
+            peer.hold_sends
+                .store(false, std::sync::atomic::Ordering::Release);
+            peer.release_sends.add_permits(1);
+        };
+        let (result, ()) = tokio::join!(sending, check);
+        let remaining = result.unwrap();
+        assert_eq!(remaining["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(remaining["messages"][0]["prompt"], "合成消息1");
+        assert_eq!(peer.count("send_message_to_thread").await, 1);
+        let calls = peer.calls.lock().await;
+        let sent = calls
+            .iter()
+            .find(|call| call["params"]["tool"] == "send_message_to_thread")
+            .unwrap();
+        assert_eq!(sent["params"]["arguments"]["prompt"], "第二条修改后");
+        drop(calls);
+        set_turn(&peer, &desktop, 1, "completed").await;
+        peer.wait_calls("send_message_to_thread", 2).await;
+        wait_queue(&desktop, |q| q["messages"] == json!([])).await;
         assert_eq!(peer.count("send_message_to_thread").await, 2);
         desktop.close().await;
         desktop.session.close().await;
@@ -817,7 +1006,7 @@ mod tests {
         assert_eq!(sending["messages"][0]["sending"], true);
         assert_eq!(
             desktop
-                .update_text_queue(CHAT, remove_head(&sending), &delivery.operations)
+                .update_text_queue(CHAT, remove_head(&sending), &delivery)
                 .await
                 .unwrap_err()
                 .status,
@@ -928,12 +1117,12 @@ mod tests {
         }
         let snapshot = desktop.queue(CHAT).await.unwrap();
         desktop
-            .update_text_queue(CHAT, remove_head(&snapshot), &delivery.operations)
+            .update_text_queue(CHAT, remove_head(&snapshot), &delivery)
             .await
             .unwrap();
         assert_eq!(
             desktop
-                .update_text_queue(CHAT, remove_head(&snapshot), &delivery.operations)
+                .update_text_queue(CHAT, remove_head(&snapshot), &delivery)
                 .await
                 .unwrap_err()
                 .status,
@@ -950,13 +1139,13 @@ mod tests {
         peer.wait_calls("send_message_to_thread", 1).await;
         let unknown = wait_queue(&desktop, |queue| queue["error"].is_string()).await;
         let remaining = desktop
-            .update_text_queue(CHAT, remove_head(&unknown), &delivery.operations)
+            .update_text_queue(CHAT, remove_head(&unknown), &delivery)
             .await
             .unwrap();
         assert!(remaining["error"].is_string());
         assert_eq!(remaining["messages"][0]["prompt"], "合成消息3");
         let empty = desktop
-            .update_text_queue(CHAT, remove_head(&remaining), &delivery.operations)
+            .update_text_queue(CHAT, remove_head(&remaining), &delivery)
             .await
             .unwrap();
         assert!(empty["error"].is_null());

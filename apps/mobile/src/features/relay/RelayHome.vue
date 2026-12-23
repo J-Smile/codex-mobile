@@ -4,6 +4,7 @@ import { computed, defineAsyncComponent, effectScope, nextTick, onMounted, onUnm
 import { ArrowDown, Close, FullScreen, Key, Loading, Monitor, Iphone } from '@element-plus/icons-vue';
 import NativeSheet from '../../components/NativeSheet.vue';
 import { bindRelayDesktop, RelayError } from '../../transport';
+import { request } from '../../api';
 import { listenForRelayMedia } from '../../relayMedia';
 import { relayLinkAccountError } from '../conversation/links';
 import { useBrowserTheme } from '../../browserChrome';
@@ -99,6 +100,7 @@ function returnToLocal() {
 }
 let releaseConnection: (() => void) | undefined;
 let activeConnection: RelayConnection | undefined;
+let initialSession: Promise<unknown> | undefined;
 let initializationFailed = false;
 let approvalRequest: AbortController | undefined;
 const pendingPairingLink = shallowRef<PairingInvitation>();
@@ -275,6 +277,9 @@ function attachDesktop(accountId: string, desktop: Desktop) {
     activeConnection = undefined;
   };
   active.value = desktop;
+  // 目标和配对已核对，加载聊天组件期间即可建立同一条连接。错误交给 App 显示。
+  initialSession = desktopStatus.value === 'online' ? request('/api/session') : undefined;
+  void initialSession?.catch(() => {});
   localStorage.setItem(selectionKey(accountId), desktop.id);
 }
 
@@ -503,7 +508,8 @@ async function initialize() {
       incomingLink();
       return;
     }
-    await navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' });
+    // 已受控的页面由 useAppUpdate 在后台检查更新，进入通知对话无需再等一次注册。
+    if (!navigator.serviceWorker.controller) await navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' });
     if (!navigator.serviceWorker.controller) {
       await new Promise<void>((resolve, reject) => {
         const controller = new AbortController();
@@ -586,6 +592,7 @@ function closePicker() {
 
 function updateVisibility() {
   pageVisible.value = !document.hidden;
+  if (pageVisible.value) activeConnection?.resume();
   retryInitialization();
 }
 
@@ -617,7 +624,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <App v-if="active" ref="workspaceApp" :desktop-workspace="desktopWorkspace" :desktop-name="active.name" :desktop-status="desktopStatus" :device-picker-open="pickerOpen || scanOpen || !!binding || pairing" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened" />
+  <App v-if="active" ref="workspaceApp" :initial-session="initialSession" :desktop-workspace="desktopWorkspace" :desktop-name="active.name" :desktop-status="desktopStatus" :device-picker-open="pickerOpen || scanOpen || !!binding || pairing" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened" />
   <main v-else-if="!desktopWorkspace" class="login-screen relay-entry" :class="{ 'relay-welcome': showingWelcome, 'relay-directory': account }">
     <section class="login-card relay-card">
       <header class="relay-intro">

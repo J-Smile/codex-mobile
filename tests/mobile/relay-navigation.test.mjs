@@ -80,24 +80,46 @@ function fixture(url, pairedIds = ['current', 'previous']) {
   state.binding = ref();
   const location = { href: url, origin: 'https://mobile.example', replace(href) { this.href = href; }, reload() {} };
   const history = { state: {}, replaceState(_, __, href) { location.href = href; } };
-  const bindings = { ...state, nextTick, location, history, props: { desktopWorkspace: false }, connectionDesktops: computed(() => state.desktops.value), window: { isSecureContext: true }, navigator: { serviceWorker: { controller: {}, register: async () => {} } },
+  const sessions = [];
+  const worker = { controller: {}, register: async () => { throw new Error('已有控制器时不应阻塞进入聊天'); } };
+  const bindings = { ...state, nextTick, location, history, props: { desktopWorkspace: false }, connectionDesktops: computed(() => state.desktops.value), window: { isSecureContext: true }, navigator: { serviceWorker: worker },
+    desktopStatus: computed(() => state.account.value?.desktops.find(row => row.id === state.active.value?.id)?.online ? 'online' : 'offline'),
+    request: async path => { sessions.push([state.active.value.id, path]); return { capabilities: {} }; },
     selectionKey: id => 'active:' + id, localStorage: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key) },
-    readAccount: async () => ({ id: 'account', desktops: [{ id: 'current', name: '当前电脑' }, { id: 'previous', name: '原电脑' }] }),
+    readAccount: async () => ({ id: 'account', desktops: [{ id: 'current', name: '当前电脑', online: true }, { id: 'previous', name: '原电脑', online: false }] }),
     loadDesktops: async () => pairedIds.map(id => ({ id })), incomingLink: () => false, relayLinkAccountError,
     RelayConnection: class { request() {} close() {} }, bindRelayDesktop: () => () => {}, listenForRelayMedia: () => () => {}, cancelApproval() {} };
-  const actions = new Function(...Object.keys(bindings), 'let initializationFailed, activeConnection, releaseConnection, removalTrigger;\n' + compiled + '\nreturn { initialize, switchRemote, choose, openPicker, notifiedThreadOpened };')(...Object.values(bindings));
-  return { ...state, ...actions, saved, location };
+  const actions = new Function(...Object.keys(bindings), 'let initializationFailed, activeConnection, initialSession, releaseConnection, removalTrigger;\n' + compiled + '\nreturn { initialize, switchRemote, choose, openPicker, notifiedThreadOpened, session: () => initialSession };')(...Object.values(bindings));
+  return { ...state, ...actions, saved, location, sessions, worker };
 }
 
 test('通知冷启动优先链接所属电脑，保存后普通入口仍恢复同一台', async () => {
   const f = fixture('https://mobile.example/?desktop=current#thread=notice&account=account');
   await f.initialize();
   assert.equal(f.active.value.id, 'current');
+  assert.deepEqual(f.sessions, [['current', '/api/session']]);
+  assert.deepEqual(await f.session(), { capabilities: {} });
   assert.equal(f.saved.get('active:account'), 'current');
   assert.equal(new URL(f.location.href).hash, '#thread=notice&account=account');
   f.location.href = 'https://mobile.example/';
   await f.initialize();
   assert.equal(f.active.value.id, 'current');
+});
+
+test('通知首次接入等待 Worker 就绪，离线电脑不抢先请求会话', async () => {
+  const f = fixture('https://mobile.example/?desktop=previous#thread=notice&account=account');
+  const ready = Promise.withResolvers();
+  f.worker.controller = null;
+  f.worker.register = () => ready.promise;
+  const attaching = f.initialize();
+  await nextTick();
+  assert.equal(f.active.value, undefined);
+  f.worker.controller = {};
+  ready.resolve();
+  await attaching;
+  assert.equal(f.active.value.id, 'previous');
+  assert.equal(f.session(), undefined);
+  assert.deepEqual(f.sessions, []);
 });
 
 test('通知目标的账号已切换、电脑已移除或手机未配对时说明原因并保留原电脑选择', async () => {
@@ -109,6 +131,7 @@ test('通知目标的账号已切换、电脑已移除或手机未配对时说�
     const f = fixture(`https://mobile.example/?desktop=${target}#thread=same-id&account=${account}`, paired);
     await f.initialize();
     assert.equal(f.active.value, undefined);
+    assert.deepEqual(f.sessions, []);
     assert.match(f.error.value, reason);
     assert.equal(f.saved.get('active:account'), 'previous');
   }

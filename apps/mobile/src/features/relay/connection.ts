@@ -191,7 +191,7 @@ export function createPhoneIdentity(): PhoneIdentity {
 }
 
 interface Pending {
-  realtime: boolean;
+  subscription?: 'waiting' | 'streaming';
   head: (status: number, headers: Record<string, string>) => void;
   chunk: (bytes: Bytes) => void;
   finish: () => void;
@@ -213,7 +213,9 @@ class Channel {
 
   close() { this.closeTransport(); }
 
-  hasRealtime() { return [...this.pending.values()].some(request => request.realtime); }
+  hasRealtime() { return [...this.pending.values()].some(request => request.subscription); }
+
+  canResume() { return [...this.pending.values()].every(request => request.subscription === 'streaming'); }
 
   fail(error: RelayError) {
     for (const pending of this.pending.values()) pending.fail(error);
@@ -233,6 +235,7 @@ class Channel {
         break;
       }
       case frame.responseData:
+        if (pending.subscription === 'waiting') pending.subscription = 'streaming';
         pending.chunk(bytes);
         break;
       case frame.responseEnd:
@@ -302,7 +305,7 @@ class Channel {
         cancelRemote();
       };
       const pending: Pending = {
-        realtime: path.split('?')[0].endsWith('/events'),
+        subscription: path.split('?')[0].endsWith('/events') ? 'waiting' : undefined,
         head: (status, responseHeaders) => {
           const readable = method === 'HEAD' || [204, 205, 304].includes(status) ? null : new ReadableStream<Bytes>({
             start(controller) { stream = controller; },
@@ -357,7 +360,7 @@ export class RelayConnection {
   private readonly desktop: Desktop;
   private readonly origin: string;
   private readonly accountExpired?: () => void;
-  private live?: { controller: AbortController; connecting: Promise<Channel> };
+  private live?: { controller: AbortController; connecting: Promise<Channel>; stale?: () => boolean };
 
   constructor(desktop: Desktop, origin = location.origin, accountExpired?: () => void) {
     this.desktop = desktop;
@@ -378,9 +381,11 @@ export class RelayConnection {
 
   private async open(controller: AbortController, ticket: string, name: string) {
     const signal = controller.signal;
+    let lastActivity = Date.now();
     let timeout = setTimeout(() => controller.abort(unavailable()), 15_000);
     signal.addEventListener('abort', () => clearTimeout(timeout), { once: true });
     const watchHeartbeat = () => {
+      lastActivity = Date.now();
       clearTimeout(timeout);
       if (!signal.aborted) timeout = setTimeout(() => controller.abort(unavailable()), 45_000);
     };
@@ -448,6 +453,9 @@ export class RelayConnection {
       signal.addEventListener('abort', disconnected, { once: true });
       authenticated = true;
       watchHeartbeat();
+      if (this.live?.controller === controller) {
+        this.live.stale = () => Date.now() - lastActivity >= 15_000 && channel.canResume();
+      }
       void (async () => {
         try {
           for await (const encrypted of packets) {
@@ -473,6 +481,11 @@ export class RelayConnection {
   async pair(ticket: string, name: string) { await this.connect(ticket, name); }
 
   get hasTunnel() { return this.live !== undefined; }
+
+  resume() {
+    // 挂起期间计时器可能冻结。错过心跳后只重建已收到数据的订阅，保留慢首帧和在途操作。
+    if (this.live?.stale?.()) this.close();
+  }
 
   close() { this.live?.controller.abort(unavailable()); }
 

@@ -11,6 +11,7 @@ import ImagePreview from './features/conversation/preview/ImagePreview.vue';
 import FilePreview from './features/conversation/preview/FilePreview.vue';
 import { previewFile } from './features/conversation/preview/filePreview';
 import MessageQueue from './features/composer/MessageQueue.vue';
+import ComposerSendButton from './features/composer/ComposerSendButton.vue';
 import PendingInteractions from './features/conversation/PendingInteractions.vue';
 import ComposerContext from './features/composer/ComposerContext.vue';
 import NativeSheet from './components/NativeSheet.vue';
@@ -47,8 +48,8 @@ import { useAppUpdate } from './useAppUpdate';
 import { navigateDesktopHost } from './desktopHost';
 import DesktopPicker from './features/relay/DesktopPicker.vue';
 import { useDesktopUpgrade } from './features/settings/useDesktopUpgrade';
-import { Aim, ArrowDown, ArrowLeft, ArrowRight, Bell, ChatLineRound, Check, Close, Connection, DocumentAdd, EditPen, FolderOpened, FullScreen, Histogram, Loading, Microphone, Monitor, Moon, MoreFilled, Picture, Plus, Refresh, Search, Setting, Sunny, SwitchButton, Top, VideoPause } from '@element-plus/icons-vue';
-import { ArrowUp, ArrowUpRight, ChartNoAxesColumn, ChevronDown, FolderOpen, MessageSquare, Mic, Monitor as DesktopMonitor, PanelLeft, PanelRight, Plus as DesktopPlus, Search as DesktopSearch, Settings, SlidersHorizontal, SquarePen } from '@lucide/vue';
+import { Aim, ArrowDown, ArrowLeft, ArrowRight, Bell, ChatLineRound, Check, Close, Connection, DocumentAdd, EditPen, FolderOpened, FullScreen, Histogram, Loading, Microphone, Monitor, Moon, MoreFilled, Picture, Plus, Refresh, Search, Setting, Sunny, SwitchButton, VideoPause } from '@element-plus/icons-vue';
+import { ArrowUpRight, ChartNoAxesColumn, ChevronDown, FolderOpen, MessageSquare, Mic, Monitor as DesktopMonitor, PanelLeft, PanelRight, Plus as DesktopPlus, Search as DesktopSearch, Settings, SlidersHorizontal, SquarePen } from '@lucide/vue';
 
 const QrConnect = defineAsyncComponent(() => import('./features/pairing/QrConnect.vue'));
 const TurnView = defineAsyncComponent(() => import('./features/conversation/TurnView.vue'));
@@ -335,7 +336,7 @@ const modelDrafts = reactive<Record<string, MessageModel>>(readModelDrafts());
 const error = ref('');
 const messageQueue = useMessageQueue({ threadId: () => capabilities.value.queue ? selectedId.value : '', authenticated: () => authenticated.value });
 const { queue: queueState, loading: queueLoading, busy: queueBusy, error: queueError } = messageQueue;
-const { status: streamStatus, loading: loadingInitial, error: connectionError, resume: resumeStream, interactionAuthority } = useThreadStream({
+const { status: streamStatus, showDisconnect, loading: loadingInitial, error: connectionError, resume: resumeStream, interactionAuthority } = useThreadStream({
   threadId: () => selectedId.value,
   active: () => view.value === 'chat' && !usagePresented.value,
   authenticated: () => authenticated.value,
@@ -451,7 +452,7 @@ const desktopUpgrade = useDesktopUpgrade(result => {
 });
 const visibleNotice = computed(() => notice.value || (desktopUpgrade.reconnecting.value
   ? '正在等待升级后的连接…' : desktopUpgrade.upgrading.value ? desktopUpgrade.progress.value?.message || '电脑正在后台升级…' : ''));
-const visibleConnectionError = computed(() => !selectedId.value || streamStatus.value === 'connected' || desktopUpgrade.reconnecting.value ? '' : connectionError.value);
+const visibleConnectionError = computed(() => selectedId.value && showDisconnect.value && !desktopUpgrade.reconnecting.value ? connectionError.value : '');
 const connectingLabel = computed(() => streamStatus.value === 'checking' ? '正在核对对话' : turns.value.length ? '正在同步对话' : '正在读取对话');
 const livePresentation = computed(() => streamStatus.value === 'connected' || streamStatus.value === 'checking');
 const navigationConnectionLabel = computed(() => {
@@ -1522,7 +1523,8 @@ function pasteImages(event: ClipboardEvent) {
   void attachments.add(files);
 }
 
-async function send() {
+async function send(immediate = false) {
+  if (immediate && (!shouldQueue.value || !hasMessage.value || !capabilities.value.queueStart || queueBusy.value || stopping.value)) return;
   if (!newChat.value && streamStatus.value === 'checking') return;
   if (sendDisabledReason.value) { if (hasMessage.value) error.value = sendDisabledReason.value; return; }
   if (!hasMessage.value) {
@@ -1530,14 +1532,14 @@ async function send() {
     return;
   }
   if (newChat.value) { await createChat(); return; }
-  const mode: MessageMode = shouldQueue.value ? 'queue' : 'now';
+  const mode: MessageMode = shouldQueue.value && !immediate ? 'queue' : 'now';
   const threadId = selectedId.value;
   const images = attachments.readyImages();
   const sent = captureDraft(images);
   error.value = '';
   notice.value = '';
   try {
-    await sendMessage(sent.prompt, mode, images, sent.selection);
+    await sendMessage(sent.prompt, mode, images, sent.selection, immediate);
     clearSubmittedDraft(sent);
     if (selectedId.value === threadId) {
       await nextTick();
@@ -2013,7 +2015,7 @@ onUnmounted(() => {
               <h1 :title="selectedThread?.title">{{ newChat ? '新对话' : selectedThread?.title || 'Codex' }}</h1>
               <span v-if="selectedId" :class="['header-status', { disconnected: streamStatus === 'disconnected' }]" role="status">
                 <span :class="['connection-dot', { online: streamStatus === 'connected' }]" aria-hidden="true"></span>
-                <span :class="{ 'sr-only': livePresentation }">{{ streamStatus === 'connected' ? capabilities.native ? '桌面同步' : '实时连接' : streamStatus === 'history' ? '历史阅读' : streamStatus === 'disconnected' ? '连接已断开' : connectingLabel }}</span>
+                <span :class="{ 'sr-only': livePresentation || (streamStatus === 'disconnected' && (!showDisconnect || visibleConnectionError)) }">{{ streamStatus === 'connected' ? capabilities.native ? '桌面同步' : '实时连接' : streamStatus === 'history' ? '历史阅读' : streamStatus === 'disconnected' ? '连接已断开' : connectingLabel }}</span>
               </span>
             </div>
             <div v-if="selectedProjectId" class="header-detail">
@@ -2073,11 +2075,11 @@ onUnmounted(() => {
           <template v-if="!newChat">
             <p v-if="historyError" class="error-text small" role="alert">历史消息加载失败。{{ historyError }}</p>
             <button v-if="historyCursor || historyError || loadingHistory" type="button" class="older-button" :disabled="loadingHistory" @click="loadOlder()">{{ loadingHistory ? '加载中…' : historyError ? '重试加载历史消息' : '加载更早的消息' }}</button>
-            <div v-if="loadingInitial && !turns.length && !visiblePending.length && !currentMessageReceipt" class="conversation-loading" role="status">
+            <div v-if="(loadingInitial || streamStatus === 'connecting' || (streamStatus === 'disconnected' && !showDisconnect)) && !turns.length && !visiblePending.length && !currentMessageReceipt" class="conversation-loading" role="status">
               <span class="sr-only">正在读取对话…</span>
               <div class="conversation-skeleton" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
             </div>
-            <section v-else-if="!turns.length && !visiblePending.length && !currentMessageReceipt && !visibleError" class="conversation-empty">
+            <section v-else-if="(streamStatus === 'connected' || streamStatus === 'history') && !turns.length && !visiblePending.length && !currentMessageReceipt && !visibleError" class="conversation-empty">
               <span class="workspace-symbol" aria-hidden="true"><ChatLineRound /></span>
               <h2>还没有消息</h2>
               <p>{{ capabilities.send ? '在下方输入第一条消息。' : '尚无已保存的消息，请在官方 Codex 查看。' }}</p>
@@ -2095,9 +2097,8 @@ onUnmounted(() => {
         <FileChangeSummary v-if="desktopWorkspace && runningTurn && selectedId" :items="runningTurn.items" :turn-id="runningTurn.id" :thread-id="selectedId" :theme="theme" :cwd="selectedThread?.cwd" compact @open-link="openConversationLink" />
         <button v-if="goalSummary" v-show="!interactionState.expanded" type="button" class="goal-summary" :disabled="!capabilities.goals" :aria-label="'查看目标：' + goalSummary.objective" @click="openGoal"><Aim /><span><strong>{{ goalSummary.objective }}</strong><small>{{ goalStatusLabels[goalSummary.status] }} · {{ goalSummary.tokensUsed.toLocaleString('zh-CN') }} Token<template v-if="goalSummary.tokenBudget !== null"> / {{ goalSummary.tokenBudget.toLocaleString('zh-CN') }}</template></small></span><ArrowRight /></button>
         <p v-if="firstTurnPending" class="muted small" role="status">聊天已创建，等待官方首轮确认；不会重复创建。</p>
-        <p v-else-if="selectedId && !capabilities.send" class="muted small" role="status">当前仅供阅读，草稿会保留。</p>
-        <p v-else-if="draftImages.length && !capabilities.images" class="muted small" role="status">原生图片连接尚未就绪，草稿已保留。请在电脑客户端检查 Codex 连接，原生图片控制连接恢复后重试。</p>
-        <div v-if="currentOperation || operationsError || (streamStatus !== 'checking' && (hasMessage || resumableTurn) && sendDisabledReason)" class="composer-status muted small" role="status">
+        <p v-else-if="selectedId && !capabilities.send && (streamStatus === 'connected' || streamStatus === 'history')" class="muted small" role="status">当前仅供阅读，草稿会保留。</p>
+        <div v-if="currentOperation || operationsError || ((newChat || (streamStatus === 'connected' && capabilities.send)) && (hasMessage || resumableTurn) && sendDisabledReason)" class="composer-status muted small" role="status">
           <span>{{ operationsError || sendDisabledReason || '本聊天有一笔操作等待确认，草稿已保留。' }}</span>
           <div v-if="currentOperation || operationsError" class="composer-status-actions">
           <button type="button" class="text-button" @click="loadOperations">重新核对</button>
@@ -2155,7 +2156,9 @@ onUnmounted(() => {
                 @recipient="recipients[draftKey] = $event" @routing="channelRouting = $event"
                 :connected="!!capabilities.modelSelection && (newChat ? authenticated : streamStatus === 'connected')" />
               <button type="button" class="voice-button icon-button" :class="{ recording: voice.busy.value }" :aria-label="voiceButtonLabel" :aria-pressed="voice.busy.value" :disabled="sending" @click="toggleVoice"><Close v-if="voice.phase.value === 'starting' || voice.phase.value === 'stopping'" /><VideoPause v-else-if="voice.phase.value === 'listening'" /><component v-else :is="desktopWorkspace ? Mic : Microphone" /></button>
-              <button type="button" class="send-button" :class="{ 'stop-button': composerAction.kind === 'stop', 'is-busy': composerAction.busy }" :disabled="composerAction.disabled" :aria-label="composerAction.label" @click="composerAction.kind === 'stop' ? stopTurn() : send()"><Transition name="action-symbol" mode="out-in"><span :key="composerAction.busy ? 'busy' : composerAction.kind" class="action-symbol"><Loading v-if="composerAction.busy" class="is-spin" /><span v-else-if="composerAction.kind === 'stop'" class="stop-square"></span><component v-else :is="desktopWorkspace ? ArrowUp : Top" /></span></Transition></button>
+              <ComposerSendButton :key="draftKey" :action="composerAction" :desktop="desktopWorkspace"
+                :choice="view === 'chat' && shouldQueue && hasMessage && !!capabilities.queueStart && !queueBusy && !stopping"
+                @stop="stopTurn" @send="send" />
             </div>
           </div>
           <AnimatePresence :initial="false" @before-leave="(el: Element) => { (el as HTMLElement).inert = true }">
@@ -2169,8 +2172,8 @@ onUnmounted(() => {
               <button type="button" role="menuitemradio" :aria-checked="currentMode === 'default'" :disabled="!capabilities.settings || !selectedId || sending || modeBusy || streamStatus !== 'connected'" @click="changeMode('default')"><EditPen /><span>执行</span><Check v-if="currentMode === 'default'" class="mode-check" /></button>
               <button type="button" role="menuitemradio" :aria-checked="currentMode === 'plan'" :disabled="!capabilities.settings || !selectedId || sending || modeBusy || streamStatus !== 'connected'" @click="changeMode('plan')"><DocumentAdd /><span>规划</span><Check v-if="currentMode === 'plan'" class="mode-check" /></button>
               <button type="button" role="menuitemradio" :aria-checked="currentMode === 'goal'" :disabled="!capabilities.goals || sending || modeBusy" @click="openGoal"><Aim /><span>目标</span><Check v-if="currentMode === 'goal'" class="mode-check" /></button>
-              <p v-if="!capabilities.settings" class="composer-menu-hint">工作模式控制连接尚未就绪。请在电脑客户端检查 Codex 连接，控制连接恢复后即可切换。</p>
-              <p v-else-if="!selectedId" class="composer-menu-hint">新对话沿用桌面默认模式。</p>
+              <p v-if="!selectedId" class="composer-menu-hint">新对话沿用桌面默认模式</p>
+              <p v-else-if="!capabilities.settings && streamStatus === 'connected'" class="composer-menu-hint">可在电脑上的 Codex 切换模式</p>
               <p v-if="modeBusy" class="composer-menu-hint" role="status">正在应用模式…</p>
             </motion.div>
           </AnimatePresence>

@@ -7,6 +7,8 @@ import { chromium } from 'playwright-core';
 // 真实构建页面 + 合成共享协议 HTTP/SSE；不代表 App Tools 已提供这些控制入口。
 const root = path.resolve('dist/mobile');
 const output = path.resolve(process.argv[2] || 'test-results/browser');
+const phone = { width: 402, height: 874 };
+const landscape = { width: phone.height, height: phone.width };
 const thread = { id: 'managed-chat', title: 'Mobile 合成验收', status: 'idle', model: 'fixture-model' };
 const project = { projectId: 'managed-project', label: '合成项目', path: '/fixture/project' };
 const sharedCapabilities = { native: false, readLive: true, send: true,
@@ -207,7 +209,7 @@ const server = http.createServer(async (request, response) => {
     if (url.pathname === '/api/model-options') return json({ recentModels: ['fixture-model'], efforts: ['low', 'high'] });
     if (url.pathname === '/api/images') return json({ id: imageId, name: 'synthetic.png', type: 'image/png', size: image.length, url: '/api/images/' + imageId });
     if (url.pathname.startsWith('/api/images/')) { response.setHeader('content-type', 'image/png'); return response.end(image); }
-    if (url.pathname.endsWith('/attachment') && url.searchParams.get('path') === '/fixture/queued.png') { response.setHeader('content-type', 'image/png'); return response.end(image); }
+    if (url.pathname.endsWith('/attachment') && ['/fixture/queued.png', '/fixture/2.png', '/fixture/3.png'].includes(url.searchParams.get('path'))) { response.setHeader('content-type', 'image/png'); return response.end(image); }
     if (url.pathname.endsWith('/events')) {
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       const id = url.pathname.split('/')[3]; state.streams.set(response, id);
@@ -284,7 +286,7 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
 try {
-  for (const native of [false, true]) for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
+  for (const native of [false, true]) for (const viewport of [phone, landscape, { width: 1280, height: 900 }]) {
     capabilities = { ...sharedCapabilities, native, asyncReplies: native };
     state = { calls: [], streams: new Map(), turns: [], interactions: [], queue: { revision: 'empty', messages: [] } };
     const context = await browser.newContext({ viewport, hasTouch: true, isMobile: viewport.width < 900, serviceWorkers: 'block', reducedMotion: 'reduce' });
@@ -299,12 +301,15 @@ try {
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
       capabilities.settings = false; capabilities.images = false; publish();
       await page.getByRole('button', { name: '更多操作', exact: true }).click();
-      await page.getByText(/工作模式控制连接尚未就绪/).waitFor();
+      const modeHint = page.locator('#composer-menu .composer-menu-hint');
+      await page.getByText('可在电脑上的 Codex 切换模式', { exact: true }).waitFor();
+      assert.equal(await modeHint.evaluate(el => el.offsetHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1), true);
       assert.equal(await page.getByRole('menuitemradio', { name: '规划', exact: true }).isDisabled(), true);
       assert.equal(state.calls.filter(call => call.method === 'POST' && call.path.endsWith('/settings')).length, 0);
       await page.screenshot({path:path.join(output,`mode-disconnected-${native}-${viewport.width}.png`),animations:'disabled'});
       capabilities.settings = true; capabilities.images = true; publish();
       await page.waitForFunction(() => document.querySelector('[role="menuitemradio"][aria-checked="false"]')?.disabled === false);
+      assert.equal(await modeHint.count(), 0);
       await page.getByRole('button', { name: '收起更多操作', exact: true }).click();
       await composer.fill('问题出现前的草稿');
       state.interactions = [{ id: 'question-generation-one', turnId: 'question-turn', kind: 'questions', title: '合成问题', message: '', replySupported: true, questions: [{ id: 'answer', header: '', question: '输入合成答案', options: [] }] }]; publish();
@@ -337,6 +342,33 @@ try {
       await page.waitForFunction(() => document.querySelector('.queued-images img')?.naturalWidth > 0);
       const queueBounds = await page.locator('.queue-row').first().boundingBox();
       assert.ok(queueBounds.height >= 44 && queueBounds.height <= 48, '手机队列图片和操作保持单行');
+      const prompt = page.locator('.queue-row').first().locator('.queued-content p');
+      assert.ok((await prompt.boundingBox()).width >= 150, '带图队列仍为正文保留阅读宽度');
+      const multiline = '第一行\n第二行保留在编辑区';
+      const original = state.queue.messages[0];
+      const references = '[引用聊天](codex://threads/one)\n[另一个聊天](codex://threads/two)\n\n';
+      state.queue.messages[0] = { ...original, prompt: envelope + references + multiline,
+        images: [...original.images, '/fixture/2.png', '/fixture/3.png'], attachmentCount: 3 };
+      publish();
+      await page.locator('.queued-content').getByText('第一行…', { exact: true }).waitFor();
+      assert.equal(await page.locator('.queued-content').getAttribute('title'), multiline);
+      assert.equal((await page.locator('.queue-row').first().boundingBox()).height, queueBounds.height);
+      assert.ok((await prompt.boundingBox()).width >= 90, '多图和多条引用不遮挡正文');
+      assert.equal(await page.locator('.queue-image-count').innerText(), '3');
+      await page.getByRole('button', { name: '编辑第 1 条消息', exact: true }).click();
+      assert.equal(await page.getByRole('textbox', { name: '待执行内容', exact: true }).inputValue(), multiline);
+      assert.equal(await page.locator('.queue-edit-form .queued-images img').count(), 3);
+      assert.equal(await page.locator('.queue-edit-form .queued-contexts span').count(), 2);
+      await page.getByRole('button', { name: '取消', exact: true }).click();
+      await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+      state.queue.messages[0] = original;
+      state.queue.messages[0].prompt = envelope + '核对正文的完整显示'.repeat(12); publish();
+      await page.locator('.queued-content').getByText('核对正文的完整显示'.repeat(12), { exact: true }).waitFor();
+      assert.ok(await prompt.evaluate(p => p.scrollWidth > p.clientWidth
+        && p.clientHeight <= parseFloat(getComputedStyle(p).lineHeight) && getComputedStyle(p).textOverflow === 'ellipsis'));
+      state.queue.messages[0].prompt = envelope + '&#x20;图片排队'; publish();
+      await page.locator('.queued-content').getByText('图片排队', { exact: true }).waitFor();
+      assert.equal(await page.getByRole('button', { name: '编辑第 1 条消息', exact: true }).isVisible(), true);
       for (const action of await page.locator('.queue-row').first().locator('.queue-actions button').all()) {
         const bounds = await action.boundingBox();
         assert.ok(bounds.width >= 44 && bounds.height >= 44, '手机队列操作保留44px触控范围');
@@ -381,14 +413,16 @@ try {
       await page.waitForFunction(() => document.querySelectorAll('.queue-row').length === 1);
       assert.equal(state.turns.at(-1).id, 'queue-started-turn');
       assert.equal(state.turns.at(-1).items[0].id, 'second-row');
-      await page.getByRole('button', { name: '删除第 1 条消息', exact: true }).click();
+      await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).click();
+      await page.getByRole('menuitem', { name: '删除消息', exact: true }).click();
       await page.locator('.message-queue').waitFor({ state: 'hidden' });
       state.queue.messages.push({ id: 'image-only-row', prompt: '', status: 'queued', attachmentCount: 1, images: ['/fixture/queued.png'] });
       state.queue.revision += '-image-only'; publish();
       await page.locator('.queued-content').getByText('1 张图像', { exact: true }).waitFor();
       assert.equal(await page.locator('.queue-toggle').count(), 0, '清空后新消息也直接展示');
       assert.ok(await page.locator('.message-queue').evaluate(element => element.scrollWidth <= element.clientWidth + 1), '手机紧凑队列无横向溢出');
-      await page.getByRole('button', { name: '删除第 1 条消息', exact: true }).click();
+      await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).click();
+      await page.getByRole('menuitem', { name: '删除消息', exact: true }).click();
       await page.locator('.message-queue').waitFor({ state: 'hidden' });
       await page.getByRole('button', { name: '新建聊天', exact: true }).click();
       await page.locator('dialog[open]').getByRole('button', { name: project.label, exact: true }).click();
@@ -411,7 +445,7 @@ try {
       await page.getByRole('menuitemradio',{name:'目标',exact:true}).click();
       await page.getByLabel('希望完成什么',{exact:true}).fill('新聊天等待首轮后设置目标');
       await page.getByPlaceholder('不设预算',{exact:true}).fill('7000');
-      const retryGoal = native && viewport.width === 390;
+      const retryGoal = native && viewport === phone;
       state.rejectGoal = retryGoal;
       await page.getByRole('button',{name:'设置目标',exact:true}).click();
       if (retryGoal) {
@@ -586,7 +620,7 @@ try {
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
     finally { await page.screenshot({ path: path.join(output, `managed-controls-${native ? 'native-' : ''}${viewport.width}.png`) }); result.calls = state.calls; results.push(result); await context.close(); }
   }
-  for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
+  for (const viewport of [phone, landscape, { width: 1280, height: 900 }]) {
     capabilities = { ...sharedCapabilities, native: true, asyncReplies: true };
     const queueFailure = '当前 Codex 版本不支持读取待执行队列。请检查官方 Codex 与 Codex Mobile 更新后重试。';
     state = { calls: [], streams: new Map(), turns: [], interactions: [], queue: { revision: 'empty', messages: [] }, queueError: queueFailure };
@@ -748,7 +782,7 @@ try {
     finally { result.calls = state.calls; results.push(result); await context.close(); }
   }
   for (const desktop of [false, true]) {
-    const viewport = desktop ? { width: 1280, height: 900 } : { width: 390, height: 844 };
+    const viewport = desktop ? { width: 1280, height: 900 } : phone;
     Object.assign(capabilities, { native: true, interactions: true, asyncReplies: true, queue: true, queueEdit: true, queueStart: true });
     const prompt = '\\<send_user_message_question_reply>\\\n'
       + '[{"questionItemId":"["request_user_input_async","call_fixture",0]","question":"空","answer":"空"}]\\\n'
@@ -792,8 +826,7 @@ try {
   // 同一问题在桌面保留普通输入框，在手机让出作答空间；长内容不能挤走回复动作。
   for (const [viewport, desktop, colorScheme] of [
     [{ width: 880, height: 580 }, true, 'dark'], [{ width: 1440, height: 900 }, true, 'light'],
-    [{ width: 320, height: 568 }, false, 'light'], [{ width: 390, height: 844 }, false, 'light'],
-    [{ width: 844, height: 390 }, false, 'dark'],
+    [phone, false, 'light'], [landscape, false, 'dark'],
   ]) {
     Object.assign(capabilities, { native: true, interactions: true, asyncReplies: true, queue: true });
     state = { calls: [], streams: new Map(), interactions: [], turns: [{ id: 'question-turn', status: 'inProgress', items: [{ id: 'intro', type: 'agentMessage', text: '已完成检查，请选择接下来要处理的内容。' }] }], queue: { revision: 'question-empty', messages: [] } };
@@ -805,8 +838,8 @@ try {
     try {
       await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
-      if (viewport.width === 390 || viewport.width === 844 || viewport.width === 880) await checkEditingRequest(page, context, desktop, viewport);
-      if (viewport.width === 390 || viewport.width === 880) await checkRequestRecovery(page);
+      if (!desktop || viewport.width === 880) await checkEditingRequest(page, context, desktop, viewport);
+      if (viewport === phone || viewport.width === 880) await checkRequestRecovery(page);
       await composer.fill('保留普通消息草稿');
       await composer.blur();
       const entry = { id: 'compact-question', turnId: 'question-turn', kind: 'questions', title: '问题', message: '', replySupported: true, skipSupported: true,
@@ -848,8 +881,7 @@ try {
   }
   // 同一套共享组件覆盖窄手机、横屏、短桌面；不向真实聊天提交。
   for (const [viewport, desktop] of [
-    [{ width: 320, height: 568 }, false], [{ width: 390, height: 844 }, false],
-    [{ width: 844, height: 390 }, false], [{ width: 880, height: 580 }, true],
+    [phone, false], [landscape, false], [{ width: 880, height: 580 }, true],
     [{ width: 1440, height: 900 }, true],
   ]) {
     Object.assign(capabilities, { native: true, interactions: true, asyncReplies: true, queue: true, queueEdit: true });
@@ -919,6 +951,41 @@ try {
       assert.equal((await page.locator('.message-queue').innerText()).trim(), '另一条消息');
       assert.equal(await page.getByRole('button', { name: '继续任务', exact: true }).count(), 0);
       assert.equal(await page.getByRole('button', { name: '删除第 1 条消息' }).isEnabled(), true);
+      capabilities = { ...previousCapabilities, bridgeQueue: true, queueStart: true, queueEdit: true, queueReorder: true };
+      state.turns = [{ id: 'bridge-active', status: 'inProgress', items: [] }];
+      state.queue.messages.push({ id: 'bridge-next', prompt: '待发的第二条', status: 'queued' });
+      state.queue.revision = 'bridge-2';
+      publish();
+      await page.getByRole('button', { name: '编辑第 2 条消息', exact: true }).click();
+      await editor.fill('保留队列顺序');
+      await page.getByRole('button', { name: '保存', exact: true }).click();
+      await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+      await page.locator('.queued-content').getByText('保留队列顺序', { exact: true }).click();
+      assert.equal(await editor.inputValue(), '保留队列顺序');
+      await page.getByRole('button', { name: '取消', exact: true }).click();
+      await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+      await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).click();
+      await page.getByRole('menuitem', { name: '下移消息', exact: true }).click();
+      await page.locator('.queue-row').first().getByText('保留队列顺序').waitFor();
+      await page.getByRole('button', { name: '立即发送第 2 条消息', exact: true }).click();
+      await page.waitForFunction(() => document.querySelectorAll('.queue-row').length === 1);
+      assert.equal(state.turns.at(-1).items.at(-1).id, 'new-row');
+      assert.equal(state.queue.messages[0].id, 'bridge-next');
+      const field = page.getByRole('textbox', { name: '消息内容', exact: true });
+      await field.fill('长按后立即发送');
+      const before = state.calls.filter(call => call.path.endsWith('/messages')).length;
+      await page.getByRole('button', { name: '加入队列', exact: true }).click({ delay: 600 });
+      await page.getByRole('menuitem', { name: '立即发送', exact: true }).click();
+      await page.waitForFunction(() => !document.querySelector('.composer-input')?.innerText.trim());
+      const sent = state.calls.filter(call => call.path.endsWith('/messages')).slice(before);
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].input.mode, 'now');
+      assert.equal(sent[0].input.steer, true);
+      assert.equal(sent[0].input.bridgeQueue, undefined);
+      assert.equal(state.queue.messages[0].id, 'bridge-next');
+      // 发送后会恢复输入焦点。这里结束编辑，继续验证空闲时新请求会自动展开。
+      await field.blur();
+      capabilities = previousCapabilities;
       state.turns = [];
       state.queue = { revision: 'details-4', messages: [] };
       state.interactions = [{ id: 'form', kind: 'form', title: 'Codex 需要你确认', server: 'fixture-service', message: '确认集成来源', replySupported: true, fields: [] }]; publish();
@@ -952,8 +1019,7 @@ try {
     finally { result.calls = state.calls; results.push(result); await context.close(); }
   }
   for (const [viewport, desktop] of [
-    [{ width: 320, height: 568 }, false], [{ width: 390, height: 844 }, false],
-    [{ width: 844, height: 390 }, false], [{ width: 1440, height: 900 }, true],
+    [phone, false], [landscape, false], [{ width: 1440, height: 900 }, true],
   ]) {
     Object.assign(capabilities, { native: true, interactions: true, asyncReplies: true, queue: true });
     const plan = { explanation: '先确认当前状态，再完成修复。', steps: [

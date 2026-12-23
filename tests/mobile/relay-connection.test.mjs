@@ -52,7 +52,7 @@ const packetTypes = {
 };
 const networkReset = () => new TypeError('fixture network reset');
 
-function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, responseGate, responseCredit, authorization, native } = {}) {
+function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, responseGate, responseCredit, firstFrame, authorization, native } = {}) {
   const desktop = new Noise('IK', false).s;
   const identity = createPhoneIdentity();
   const sessionHeaders = [];
@@ -208,6 +208,7 @@ function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, r
         for (let index = 0; index < 8; index++) send(packetTypes.responseData, id, 'initial');
       } else if (path.endsWith('/events')) {
         send(packetTypes.response, id, JSON.stringify({ status: 200, headers: { 'content-type': 'text/event-stream' } }));
+        if (firstFrame) await firstFrame;
         if (native) {
           const snapshot = 'event: snapshot\ndata: ' + 'x'.repeat(12_427) + '\n\n';
           assert.equal(snapshot.length, 12_451);
@@ -258,6 +259,41 @@ test('原生下行共用握手，收齐两帧大回复，断流关闭旧流且�
   assert.equal(f.requests.filter(item => item.method === 'POST').length, 1);
   f.connection.close();
   assert.ok(f.sources[1].closed);
+});
+
+test('通知唤醒时复用有心跳的连接，后台静默后目标聊天直接使用新连接', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const f = relay(t, { native: true });
+  const previous = readSse(await f.connection.request('/api/threads/old/events'));
+  await previous.next();
+  t.mock.timers.tick(14_000);
+  f.sources[0].dispatchEvent(new MessageEvent('heartbeat', { data: '0' }));
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(2_000);
+  f.connection.resume();
+  assert.equal(f.connection.hasTunnel, true);
+  t.mock.timers.tick(14_000);
+  f.connection.resume();
+  assert.equal(f.sources[0].closed, true);
+  const target = readSse(await f.connection.request('/api/threads/target/events'));
+  assert.equal((await target.next()).value.type, 'snapshot');
+  assert.deepEqual(f.requests.map(({ attempt, path }) => [attempt, path]), [
+    [1, '/api/threads/old/events'], [2, '/api/threads/target/events'],
+  ]);
+});
+
+test('回前台保留已收到响应头但仍在等待第一帧的聊天订阅', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const frame = Promise.withResolvers();
+  t.after(frame.resolve);
+  const f = relay(t, { native: true, firstFrame: frame.promise });
+  const events = readSse(await f.connection.request('/api/threads/target/events'));
+  t.mock.timers.tick(16_000);
+  f.connection.resume();
+  assert.equal(f.connection.hasTunnel, true);
+  frame.resolve();
+  assert.equal((await events.next()).value.type, 'snapshot');
+  assert.equal(f.attempts(), 1);
 });
 
 test('新版网页直接消费旧中转返回的 SSE，不另开连接', async t => {
@@ -321,6 +357,7 @@ test('窗口确认已送达但HTTP回执未返回时，继续消费会立即补�
 });
 
 test('上传等待回执时控制请求优先，取消只移除未加密片段且 nonce 连续', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
   const gate = Promise.withResolvers(), entered = Promise.withResolvers(), cancelled = Promise.withResolvers();
   t.after(() => gate.resolve());
   const { connection, packets, attempts } = relay(t, {
@@ -333,6 +370,9 @@ test('上传等待回执时控制请求优先，取消只移除未加密片段�
   });
   const stopped = assert.rejects(uploading, { name: 'AbortError' });
   await entered.promise;
+  t.mock.timers.tick(16_000);
+  connection.resume();
+  assert.equal(connection.hasTunnel, true, '回前台不能中止在途上传');
   const before = packets.filter(packet => packet.kind === 4).length;
   assert.ok(before >= 1 && before <= 2, '单个上传批次不能占住全部窗口');
   const control = connection.request('/api/session');

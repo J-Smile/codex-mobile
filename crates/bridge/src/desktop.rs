@@ -167,10 +167,13 @@ impl Desktop {
                 json!({"state":"connected","message":"已连接官方桌面，支持原生图片、手机回复、审批、停止和官方队列。"})
             }
             None if status["controls"] == true => {
-                json!({"state":"partial","message":"文字和官方队列已连接，图片尚未接入。请在任务结束后退出 Codex，再点击“重新连接”。"})
+                json!({"state":"partial","message":"文字和官方队列已连接。需要发送图片时，请等任务和队列结束，退出 Codex 后点“重新连接”。"})
+            }
+            None if cfg!(windows) => {
+                json!({"state":"partial","message":"可以发送文字和管理文字队列。需要图片或官方队列时，请等任务和队列结束，退出 Codex 后点“重新连接”。下次直接打开 Codex Mobile，让它启动 Codex 即可。"})
             }
             None => {
-                json!({"state":"partial","message":"文字已连接，图片待接入"})
+                json!({"state":"partial","message":"可以发送文字和管理文字队列。图片和官方队列待接入。"})
             }
             Some(error) => json!({"state":"error","message":error}),
         }

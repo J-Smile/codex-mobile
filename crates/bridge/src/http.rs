@@ -1109,7 +1109,7 @@ impl Bridge {
                 let change = QueueChange::parse(body(request).await?)?;
                 let queue = self
                     .desktop
-                    .update_text_queue(id, change, &self.delivery.operations)
+                    .update_text_queue(id, change, &self.delivery)
                     .await?;
                 Ok(json_response(200, queue))
             }
@@ -1336,9 +1336,6 @@ impl Bridge {
         }
         if snapshot["syncMode"] == "desktop-poll" {
             for capability in [
-                "queueStart",
-                "queueEdit",
-                "queueReorder",
                 "interrupt",
                 "interactions",
                 "settings",
@@ -1351,7 +1348,8 @@ impl Bridge {
             snapshot["capabilities"]["queue"] =
                 json!(snapshot["capabilities"]["bridgeQueue"] == true);
         }
-        if view.has_queued_text() {
+        if view.has_queued_text() && snapshot["capabilities"]["bridgeQueue"] != true {
+            // 换到共享连接后只允许清理旧电脑上的代排，不能把消息改投给新实例。
             snapshot["capabilities"]["bridgeQueue"] = json!(true);
             snapshot["capabilities"]["queue"] = json!(true);
             for name in ["queueStart", "queueEdit", "queueReorder"] {

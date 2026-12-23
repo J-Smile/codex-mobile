@@ -27,7 +27,8 @@ function fixture({ activeWorker = false } = {}) {
   });
   const self = { location: { origin }, registration: { active: activeWorker ? {} : null }, addEventListener: (name, handler) => listeners.set(name, handler),
     skipWaiting: async () => { activated = true; }, clients: { claim: async () => {}, matchAll: async () => windows,
-      openWindow: async url => { opened.push(url); return { postMessage: (message, ports) => { posted.push(message); ports[0].postMessage(true); } }; } } };
+      openWindow: async url => { opened.push(url); return { url, postMessage: message => posted.push(message),
+        navigate: () => assert.fail('新窗口已带通知目标，页面尚未监听也不应重复导航') }; } } };
   const caches = { open: async name => cache(cacheEntries.get(name)),
     match: async request => {
       for (const contents of cacheEntries.values()) {

@@ -271,7 +271,7 @@ impl Session {
             "threadArchive":management("set_thread_archived"),"threadDelete":management("delete_thread"),
             "modelSelection":native && self.model_efforts().is_some(),
             "resume":connected && native,"resumeInterrupted":connected && native,"asyncReplies":connected && native,
-            "queueStart":controls,"queueReorder":controls,"queueEdit":controls,
+            "queueStart":connected,"queueReorder":connected,"queueEdit":connected,
             "interrupt":controls,"interactions":controls,"settings":controls,"goals":controls})
     }
     pub(crate) fn catalog_events_supported(&self) -> bool {

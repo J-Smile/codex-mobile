@@ -209,6 +209,28 @@ test('回前台立即核对且不闪断，重复切换只等同一次核对，�
   assert.equal(f.sources.length, 4);
 });
 
+test('短暂断线立即禁止回复，自动恢复不闪提示，持续断线显示一次提示', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  const snapshot = { thread: { id: 'first' }, turns: [], interactions: [], connection: 'live' };
+  const source = f.sources[0];
+  source.emit('snapshot', snapshot);
+  source.fail();
+  assert.equal(f.stream.status.value, 'disconnected');
+  assert.equal(f.stream.interactionAuthority.value, false);
+  t.mock.timers.tick(800);
+  assert.equal(f.stream.showDisconnect.value, false);
+  source.emit('snapshot', snapshot);
+  t.mock.timers.tick(1500);
+  assert.equal(f.stream.showDisconnect.value, false);
+  source.emit('desktop-error', { message: '电脑连接中断' });
+  t.mock.timers.tick(1500);
+  assert.equal(f.stream.showDisconnect.value, true);
+  assert.equal(f.stream.error.value, '电脑连接中断');
+  source.emit('snapshot', snapshot);
+  assert.equal(f.stream.showDisconnect.value, false);
+});
+
 test('断线后只有相同的请求检查点或当前实时请求列表恢复响应权', async t => {
   const f = fixture(t);
   const current = f.sources[0], verified = f.stream.interactionAuthority;

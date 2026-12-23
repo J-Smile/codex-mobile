@@ -294,10 +294,14 @@ impl Host {
         }
         if prepared["status"] == "restart-required" {
             *restart_required = runtime::desktop_launch_status(&self.paths)["enabled"] == true;
+            // 已能收发文字时沿用实际能力提示，避免把正常的部分连接显示成启动失败。
+            if !*restart_required && app.desktop.sync_status().await["state"] == "partial" {
+                return Ok(());
+            }
             return Err(BridgeError::unavailable(if *restart_required {
                 "自动接入已配置。请在当前任务结束后正常重开一次 Codex；以后两个应用可按任意顺序打开。"
             } else {
-                "Codex 已在运行，但尚未接入图片和官方队列控制。请在任务结束后退出 Codex，再点击“重新连接”。"
+                "Codex 已在运行，连接尚未就绪。请等任务和队列结束，退出 Codex 后点“重新连接”。下次请由 Codex Mobile 启动 Codex。"
             }));
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -487,21 +491,26 @@ mod tests {
         app.session.install_native(native.clone());
         let preparations = std::sync::atomic::AtomicUsize::new(0);
         let mut restart_required = false;
-        let error = host
-            .connect_shared_desktop(
-                &app,
-                || async {
-                    preparations.fetch_add(1, Ordering::SeqCst);
-                    Ok(json!({"status":"restart-required"}))
-                },
-                &mut restart_required,
-            )
-            .await
-            .unwrap_err();
-        assert!(error.message.contains("任务结束后"));
+        host.connect_shared_desktop(
+            &app,
+            || async {
+                preparations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({"status":"restart-required"}))
+            },
+            &mut restart_required,
+        )
+        .await
+        .unwrap();
         assert!(!restart_required);
         assert!(native.is_alive());
-        assert_eq!(app.desktop.sync_status().await["state"], "partial");
+        let partial = app.desktop.sync_status().await;
+        assert_eq!(partial["state"], "partial");
+        let message = partial["message"].as_str().unwrap();
+        assert!(message.contains("管理文字队列"));
+        if cfg!(windows) {
+            assert!(message.contains("任务和队列结束"));
+            assert!(message.contains("下次直接打开 Codex Mobile"));
+        }
 
         let started = tokio::sync::Notify::new();
         let connecting = host.connect_shared_desktop(
