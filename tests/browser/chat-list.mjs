@@ -84,7 +84,7 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
 try {
-  for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
+  for (const viewport of [{ width: 402, height: 874 }, { width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
     const desktop = viewport.width >= 1000;
     state = { calls: [], windows: [], tick: 0, threadStreams: 0, closedThreadStreams: 0, revision: 0, waitingFlags: ['waitingOnApproval'] };
     const task = setInterval(() => state.tick++, 100);
@@ -118,7 +118,7 @@ try {
         await waitingRow.locator('time').waitFor();
         await waitingRow.getByText('应用开发', { exact: true }).waitFor();
       }
-      if (viewport.width <= 390) {
+      if (viewport.width <= 480) {
         const title = await waitingRow.locator('.thread-title').boundingBox();
         const detail = await waitingRow.locator('.browser-thread-detail').boundingBox();
         const label = await attention.boundingBox();

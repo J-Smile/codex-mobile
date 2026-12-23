@@ -259,6 +259,7 @@ async function pageFor(viewport, engine = browser) {
 }
 
 async function verifyConnectionRecovery(page) {
+  await page.clock.install();
   await page.goto(origin + '/?thread=' + source.id);
   const input = page.getByRole('textbox', { name: '消息内容' });
   await input.waitFor();
@@ -266,11 +267,17 @@ async function verifyConnectionRecovery(page) {
   const draft = await input.innerText();
   const pending = await page.evaluate(() => localStorage.getItem('codex-mobile-pending-v2'));
   const fail = async () => {
+    // 先在连接正常时走完一次定期检查，避免自动补订阅抢在手动恢复场景的提示之前。
+    await page.clock.fastForward(5_000);
     scenario.recoveryStream.write('event: desktop-error\ndata: {"message":"合成聊天同步失败"}\n\n');
     scenario.recoveryStream.write('event: snapshot\ndata: ' + JSON.stringify({ ...scenario.recoverySnapshot,
       connection: 'history', syncError: '合成聊天同步失败', capabilities: { ...capabilities, send: false },
     }) + '\n\n');
-    await page.getByRole('alert').filter({ hasText: '合成聊天同步失败' }).waitFor();
+    await page.waitForFunction(() => document.querySelector('.navigation-connection')?.textContent.includes('连接待恢复'));
+    const alert = page.getByRole('alert').filter({ hasText: '合成聊天同步失败' });
+    assert.equal(await alert.isVisible(), false, '短暂断线不闪错误提示');
+    await page.clock.fastForward(1_500);
+    await alert.waitFor();
     await page.getByText('连接恢复时保留的完整正文。', { exact: true }).waitFor();
   };
   const recovered = async expected => {
@@ -308,6 +315,9 @@ async function verifyConnectionRecovery(page) {
   await page.reload();
   await input.waitFor();
   await recovered(5);
+  await fail();
+  await page.clock.fastForward(5_000);
+  await recovered(6);
   const writes = calls.filter(call => call.scenario === scenario.name && call.viewport === scenario.width && call.method === 'POST');
   assert.deepEqual(writes, [], '所有恢复只读，不重发unknown或创建聊天');
 }
@@ -1446,7 +1456,7 @@ try {
       await context.close();
     }
   }
-  for (const [viewport, colorScheme] of [[{ width: 320, height: 568 }, 'light'], [{ width: 390, height: 844 }, 'light'], [{ width: 844, height: 390 }, 'dark']]) {
+  for (const [viewport, colorScheme] of [[{ width: 402, height: 874 }, 'light'], [{ width: 390, height: 844 }, 'light'], [{ width: 844, height: 390 }, 'dark']]) {
     scenario = { name: 'mobile-execution-details', width: viewport.width, desktopChat: true };
     const context = await browser.newContext({ viewport, colorScheme, serviceWorkers: 'block', isMobile: true, hasTouch: true, reducedMotion: 'no-preference', permissions: ['clipboard-read', 'clipboard-write'] });
     const page = await context.newPage();

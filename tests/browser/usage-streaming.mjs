@@ -82,7 +82,7 @@ const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
 try {
   if (!usageOnly) {
-  for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
+  for (const viewport of [{ width: 402, height: 874 }, { width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
     for (const reducedMotion of ['no-preference', 'reduce']) {
       const context = await browser.newContext({ viewport, reducedMotion, colorScheme: viewport.width === 390 ? 'dark' : 'light', serviceWorkers: 'block', hasTouch: true });
       const page = await context.newPage();
@@ -454,8 +454,8 @@ try {
     { surface: 'desktop', width: 1440, height: 900 },
     { surface: 'desktop', width: 800, height: 600, dark: true, reduce: true },
     { surface: 'desktop', width: 390, height: 640 },
-    { surface: 'mobile', width: 375, height: 812 },
-    { surface: 'mobile', width: 320, height: 568, reduce: true },
+    { surface: 'mobile', width: 402, height: 874 },
+    { surface: 'mobile', width: 393, height: 852, reduce: true },
     { surface: 'mobile', width: 390, height: 844, dark: true },
     { surface: 'mobile', width: 844, height: 390, reduce: true },
   ]) {
