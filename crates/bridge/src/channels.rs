@@ -58,6 +58,15 @@ struct Catalog {
     default: String,
     token: String,
     previous: Option<String>,
+    // 旧版固定写入 Codex Mobile 和 true，保留原校验，直到重新启用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forward_provider: Option<ForwardProvider>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ForwardProvider {
+    name: String,
+    supports_websockets: bool,
 }
 
 struct Binding {
@@ -71,13 +80,6 @@ impl Binding {
             choice: Destination::automatic(channel),
             assigned: None,
         }
-    }
-
-    fn key_id(&self) -> Option<&str> {
-        self.choice
-            .channel_key_id
-            .as_deref()
-            .or(self.assigned.as_deref())
     }
 }
 
@@ -188,7 +190,7 @@ impl Channels {
             None => self.initial_channel(&tx, thread, catalog)?,
         };
         if expected.is_some_and(|target| target != &binding.choice) {
-            return Err(BridgeError::new(409, "渠道或 Key 已变更，请确认后再发送。"));
+            return Err(BridgeError::new(409, "渠道已变更，请确认后再发送。"));
         }
         let choice = replacement.unwrap_or(&binding.choice);
         let id = &choice.channel_id;
@@ -484,13 +486,19 @@ impl Channels {
             .and_then(|item| item.as_table())
             .ok_or_else(conflict)?;
         let base = format!("http://127.0.0.1:{}/codex-forward/v1", self.port);
+        let (name, websockets) = catalog
+            .forward_provider
+            .as_ref()
+            .map_or(("Codex Mobile", true), |p| {
+                (p.name.as_str(), p.supports_websockets)
+            });
         if catalog.token.is_empty()
             || doc.get("model_provider").and_then(|v| v.as_str()) != Some(PROVIDER)
             || entry.len() != 5
-            || entry.get("name").and_then(|v| v.as_str()) != Some("Codex Mobile")
+            || entry.get("name").and_then(|v| v.as_str()) != Some(name)
             || entry.get("base_url").and_then(|v| v.as_str()) != Some(base.as_str())
             || entry.get("wire_api").and_then(|v| v.as_str()) != Some("responses")
-            || entry.get("supports_websockets").and_then(|v| v.as_bool()) != Some(true)
+            || entry.get("supports_websockets").and_then(|v| v.as_bool()) != Some(websockets)
             || entry
                 .get("http_headers")
                 .and_then(|v| v.as_inline_table())
@@ -533,12 +541,30 @@ impl Channels {
                 return Err(conflict());
             }
             catalog.token = Uuid::new_v4().simple().to_string();
+            // Codex 按供应商名称生成推理流与消息元数据。只继承名称和传输方式，不复制原认证。
+            let original = previous.as_deref().unwrap_or("openai");
+            let settings = doc
+                .get("model_providers")
+                .and_then(|providers| providers.get(original));
+            let builtin = original == "openai";
+            let name = settings
+                .and_then(|provider| provider.get("name"))
+                .and_then(|item| item.as_str())
+                .unwrap_or(if builtin { "OpenAI" } else { "Codex Mobile" });
+            let websockets = settings
+                .and_then(|provider| provider.get("supports_websockets"))
+                .and_then(|item| item.as_bool())
+                .unwrap_or(builtin);
+            catalog.forward_provider = Some(ForwardProvider {
+                name: name.to_owned(),
+                supports_websockets: websockets,
+            });
             catalog.previous = previous;
             let mut provider = Table::new();
-            provider["name"] = value("Codex Mobile");
+            provider["name"] = value(name);
             provider["base_url"] = value(base);
             provider["wire_api"] = value("responses");
-            provider["supports_websockets"] = value(true);
+            provider["supports_websockets"] = value(websockets);
             let mut headers = toml_edit::InlineTable::new();
             headers.insert(LOCAL_KEY, catalog.token.clone().into());
             provider["http_headers"] = value(headers);
@@ -561,6 +587,7 @@ impl Channels {
                 doc.remove("model_provider");
             }
             catalog.token.clear();
+            catalog.forward_provider = None;
         }
         let edited = doc.to_string();
         edited.parse::<DocumentMut>().map_err(|_| conflict())?;
@@ -575,7 +602,7 @@ impl Channels {
     fn route(
         &self,
         request: &Request<Body>,
-    ) -> Result<(String, String, Option<CancellationToken>)> {
+    ) -> Result<(String, String, Option<CancellationToken>, bool)> {
         let mut routes = self.routes.lock().unwrap();
         let headers = request.headers();
         let catalog = self.read()?;
@@ -621,11 +648,13 @@ impl Channels {
             channel.base.clone(),
             channel.key(&key_id)?.value.clone(),
             route,
+            catalog.forward_provider.is_some()
+                && catalog.previous.as_deref().unwrap_or("openai") == "openai",
         ))
     }
 
     pub(crate) async fn forward(&self, mut request: Request<Body>) -> Result<Response<Body>> {
-        let (base, key, route) = self.route(&request)?;
+        let (base, key, route, builtin) = self.route(&request)?;
         let path = request
             .uri()
             .path_and_query()
@@ -639,6 +668,17 @@ impl Channels {
         strip_transport_headers(headers, upgrade);
         headers.remove(header::HOST);
         headers.remove(LOCAL_KEY);
+        // 内置 OpenAI 另发 version。自定义转发入口只能从同一请求的官方 User-Agent 取得该值。
+        if builtin && !headers.contains_key("version") {
+            if let Some(version) = headers
+                .get(header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+                .and_then(crate::session::client_version)
+                .and_then(|v| header::HeaderValue::from_str(v).ok())
+            {
+                headers.insert("version", version);
+            }
+        }
         let mut auth = header::HeaderValue::from_str(&format!("Bearer {key}"))
             .map_err(|_| BridgeError::invalid("渠道密钥无效。"))?;
         auth.set_sensitive(true);
@@ -686,10 +726,7 @@ impl Channels {
             .channels
             .iter()
             .filter(|(_, c)| !c.keys.is_empty())
-            .map(|(id, c)| {
-                let keys:Vec<_> = c.keys.iter().map(|(key_id,key)|json!({"id":key_id,"name":key.name})).collect();
-                json!({"id":id,"name":c.name,"keys":keys,"defaultKeyId":c.default_key,"roundRobin":c.round_robin})
-            })
+            .map(|(id, c)| json!({"id":id,"name":c.name}))
             .collect();
         let binding = match thread {
             Some(thread) => Self::binding(&Self::bindings(&self.paths.runtime_home)?, thread)?,
@@ -698,7 +735,6 @@ impl Channels {
         Ok(json!({"channels":rows,"defaultId":catalog.default,
             "channelId":binding.as_ref().map(|b| &b.choice.channel_id),
             "channelKeyId":binding.as_ref().and_then(|b| b.choice.channel_key_id.as_ref()),
-            "assignedKeyId":binding.as_ref().and_then(Binding::key_id),
             "restart":catalog.awaiting_restart(instance.as_deref()) && routes.is_empty(),
             "received":thread.is_some_and(|id| routes.contains_key(id)),
             "conflict":self.check_config(&catalog).is_err()}))
@@ -738,11 +774,8 @@ impl Channels {
             return Err(BridgeError::invalid("本机转发已关闭，请重新选择。"));
         }
         self.check_config(&catalog)?;
-        let channel = catalog.require(&target.channel_id)?;
-        if let Some(key) = &target.channel_key_id {
-            channel.key(key)?;
-        }
-        Ok(())
+        catalog.require(&target.channel_id)?;
+        target.require_automatic()
     }
 
     pub(crate) fn bind(
@@ -750,18 +783,22 @@ impl Channels {
         thread: &str,
         target: &Destination,
         expected: &Destination,
-    ) -> Result<String> {
+    ) -> Result<()> {
         let mut routes = self.routes.lock().unwrap();
         let catalog = self.read()?;
         if catalog.token.is_empty() {
             return Err(BridgeError::invalid("本机转发已关闭。"));
         }
         self.check_config(&catalog)?;
-        let (_, key) = self.resolve(thread, &catalog, Some(expected), Some(target))?;
+        target.require_automatic()?;
+        if target.channel_id == expected.channel_id && expected.channel_key_id.is_some() {
+            return Err(BridgeError::invalid("请选择不同的渠道。"));
+        }
+        self.resolve(thread, &catalog, Some(expected), Some(target))?;
         if let Some(route) = routes.get_mut(thread) {
             std::mem::take(route).cancel();
         }
-        Ok(key)
+        Ok(())
     }
 
     pub(crate) fn forget(&self, thread: &str) -> Result<()> {
@@ -834,13 +871,13 @@ fn strip_transport_headers(headers: &mut HeaderMap, upgrade: bool) {
     ] {
         headers.remove(name);
     }
-    if upgrade {
+    if !upgrade {
+        headers.remove(header::CONNECTION);
+    } else if !connection.eq_ignore_ascii_case("upgrade") {
         headers.insert(
             header::CONNECTION,
-            header::HeaderValue::from_static("upgrade"),
+            header::HeaderValue::from_static("Upgrade"),
         );
-    } else {
-        headers.remove(header::CONNECTION);
     }
 }
 
@@ -1235,8 +1272,8 @@ wire_api = "responses"
                 .body(Body::empty())
                 .unwrap()
         };
-        let (_, old_key, first_route) = channels.route(&chat("old")).unwrap();
-        let (_, new_key, second_route) = channels.route(&chat("new")).unwrap();
+        let (_, old_key, first_route, _) = channels.route(&chat("old")).unwrap();
+        let (_, new_key, second_route, _) = channels.route(&chat("new")).unwrap();
         assert_eq!(old_key, "legacy-fixture");
         assert_eq!(new_key, "second-fixture");
         assert_eq!(
@@ -1286,8 +1323,11 @@ wire_api = "responses"
             .body(Body::empty())
             .unwrap();
         assert_eq!(channels.route(&global).unwrap().1, "fixture-b");
-        let options = channels.choices(None, None).unwrap().to_string();
-        assert!(!options.contains("fixture-") && !options.contains("keys.example"));
+        let options = channels.choices(None, None).unwrap();
+        assert_eq!(options["channels"][0], json!({"id": id, "name":"轮换"}));
+        let visible = options.to_string();
+        assert!(!visible.contains("fixture-") && !visible.contains("keys.example"));
+        assert!(channels.require_enabled(&manual).is_err());
         channels.check_destination(Some("first"), &auto).unwrap();
         Channels::bind_first(&channels.paths.runtime_home, "manual", &manual).unwrap();
         assert_eq!(channels.route(&chat("manual")).unwrap().1, "fixture-b");
@@ -1303,15 +1343,27 @@ wire_api = "responses"
         };
         assert!(channels.require_enabled(&wrong).is_err());
         assert!(channels.bind("first", &wrong, &auto).is_err());
-        let route = channels.route(&chat("first")).unwrap().2.unwrap();
-        channels.bind("first", &manual, &auto).unwrap();
+        let route = channels.route(&chat("manual")).unwrap().2.unwrap();
+        assert!(channels.bind("first", &manual, &auto).is_err());
+        assert!(channels.bind("manual", &auto, &manual).is_err());
+        assert!(!route.is_cancelled());
+        assert_eq!(
+            channels.choices(Some("manual"), None).unwrap()["channelKeyId"],
+            channel["keys"][1]["id"]
+        );
+        channels.check_destination(Some("manual"), &manual).unwrap();
+        assert!(channels.check_destination(Some("manual"), &auto).is_err());
+        assert_eq!(channels.route(&chat("manual")).unwrap().1, "fixture-b");
+        let next = Destination::automatic(&wrong.channel_id);
+        assert!(channels.bind("manual", &next, &auto).is_err());
+        channels.bind("manual", &next, &manual).unwrap();
         assert!(route.is_cancelled());
-        assert!(channels.check_destination(Some("first"), &auto).is_err());
-        assert!(channels.bind("first", &auto, &auto).is_err());
-        assert_eq!(channels.route(&chat("first")).unwrap().1, "fixture-b");
-        channels.bind("first", &auto, &manual).unwrap();
-        assert!(channels.check_destination(Some("first"), &manual).is_err());
-        assert_eq!(channels.route(&chat("first")).unwrap().1, "fixture-b");
+        assert!(channels.check_destination(Some("manual"), &manual).is_err());
+        assert_eq!(
+            channels.route(&chat("manual")).unwrap().0,
+            "https://other.example/v1"
+        );
+        assert_eq!(channels.route(&chat("first")).unwrap().1, "fixture-a");
         assert_eq!(channels.route(&chat("third")).unwrap().1, "fixture-a");
     }
 
@@ -1446,7 +1498,7 @@ wire_api = "responses"
                 .body(Body::empty())
                 .unwrap()
         };
-        let (url, _, route) = channels.route(&chat("a")).unwrap();
+        let (url, _, route, _) = channels.route(&chat("a")).unwrap();
         assert_eq!(url, "https://first.example/v1");
         channels
             .manage(json!({"action":"default","id":second}))
@@ -1495,6 +1547,75 @@ wire_api = "responses"
     }
 
     #[test]
+    fn websocket_preserves_the_original_upgrade_token_without_other_hop_headers() {
+        for token in ["Upgrade", "upgrade", "keep-alive, Upgrade, x-local"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONNECTION, token.parse().unwrap());
+            headers.insert(header::UPGRADE, "websocket".parse().unwrap());
+            headers.insert("x-local", "fixture".parse().unwrap());
+            strip_transport_headers(&mut headers, true);
+            assert_eq!(headers[header::UPGRADE], "websocket");
+            if token.contains(',') {
+                assert_eq!(headers[header::CONNECTION], "Upgrade");
+                assert!(!headers.contains_key("x-local"));
+            } else {
+                assert_eq!(headers[header::CONNECTION], token);
+                assert_eq!(headers["x-local"], "fixture");
+            }
+        }
+    }
+
+    #[test]
+    fn forward_uses_original_transport_and_guards_legacy_config() {
+        for (original, enabled) in [
+            ("", true),
+            ("model_provider='openai'\n", true),
+            (
+                "model_provider='custom'\n[model_providers.custom]\nsupports_websockets=true\n",
+                true,
+            ),
+            (
+                "model_provider='custom'\n[model_providers.custom]\nsupports_websockets=false\n",
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let channels = local(dir.path());
+            let path = channels.paths.codex_home.join("config.toml");
+            write_private(&path, original.as_bytes()).unwrap();
+            add(&channels, "one", "https://example.org/v1");
+            channels.manage(json!({"action":"enable"})).unwrap();
+            let active = fs::read_to_string(&path).unwrap();
+            let mut doc = active.parse::<DocumentMut>().unwrap();
+            let mut catalog = channels.read().unwrap();
+            let builtin = !original.contains("custom");
+            assert_eq!(
+                doc["model_providers"][PROVIDER]["name"].as_str(),
+                Some(if builtin { "OpenAI" } else { "Codex Mobile" })
+            );
+            assert_eq!(
+                doc["model_providers"][PROVIDER]["supports_websockets"].as_bool(),
+                Some(enabled)
+            );
+            channels.verify_provider(&doc, &catalog).unwrap();
+            doc["model_providers"][PROVIDER]["supports_websockets"] = value(!enabled);
+            assert!(channels.verify_provider(&doc, &catalog).is_err());
+            catalog.forward_provider = None;
+            doc["model_providers"][PROVIDER]["name"] = value("Codex Mobile");
+            doc["model_providers"][PROVIDER]["supports_websockets"] = value(true);
+            write_private(&path, doc.to_string().as_bytes()).unwrap();
+            channels.save(&catalog).unwrap();
+            channels.manage(json!({"action":"disable"})).unwrap();
+            let restored = fs::read_to_string(path).unwrap();
+            assert!(!restored.contains(PROVIDER));
+            assert_eq!(
+                toml::from_str::<toml::Table>(&restored).unwrap(),
+                toml::from_str::<toml::Table>(original).unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn config_round_trip_and_manual_edits() {
         let dir = tempfile::tempdir().unwrap();
         let channels = local(dir.path());
@@ -1514,6 +1635,11 @@ wire_api = "responses"
         channels.manage(json!({"action":"enable"})).unwrap();
         let active = fs::read_to_string(&path).unwrap();
         assert!(active.contains("codex-forward/v1"));
+        assert!(active.contains("supports_websockets = false"));
+        assert_eq!(
+            active.parse::<DocumentMut>().unwrap()["model_providers"][PROVIDER]["name"].as_str(),
+            Some("original")
+        );
         assert!(!active.contains("synthetic-key"));
         assert!(channels.route(&Request::new(Body::empty())).is_err());
         let modified = active.replace("4319", "4419");
@@ -1547,6 +1673,7 @@ wire_api = "responses"
             );
             assert_eq!(r.headers()["authorization"], "Bearer synthetic-key");
             assert_eq!(r.headers()["x-test"], "pass");
+            assert_eq!(r.headers()["version"], "explicit");
             assert!(!r.headers().contains_key(LOCAL_KEY));
             Response::builder()
                 .status(429)
@@ -1572,6 +1699,7 @@ wire_api = "responses"
             let mut pending = pending.clone();
             async move {
                 assert_eq!(request.uri().path(), "/v1/responses");
+                assert_eq!(request.headers()["version"], "1.2.3-alpha.1");
                 assert_eq!(
                     &to_bytes(request.into_body(), 1024).await.unwrap()[..],
                     body
@@ -1598,6 +1726,7 @@ wire_api = "responses"
             .method("POST")
             .header(LOCAL_KEY, channels.read().unwrap().token)
             .header("thread-id", "stream")
+            .header("user-agent", "fixture/1.2.3-alpha.1 (synthetic)")
             .body(Body::from(body.as_slice()))
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1654,6 +1783,8 @@ wire_api = "responses"
                     .header("thread-id", thread)
                     .header("authorization", "Bearer original")
                     .header("x-test", "pass")
+                    .header("version", "explicit")
+                    .header("user-agent", "fixture/2.0.0")
                     .body(Body::from(vec![0, 255, 13, 10, 32]))
                     .unwrap(),
             )

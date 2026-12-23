@@ -12,6 +12,10 @@ use std::{
 use tokio::sync::{broadcast, Mutex};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) fn client_version(agent: &str) -> Option<&str> {
+    agent.split_once('/')?.1.split_whitespace().next()
+}
+
 pub struct Session {
     paths: Paths,
     #[cfg(test)]
@@ -209,8 +213,7 @@ impl Session {
         });
         let version = connection
             .and_then(|connection| connection.initialized["userAgent"].as_str())
-            .and_then(|agent| agent.split_once('/'))
-            .and_then(|(_, rest)| rest.split_whitespace().next());
+            .and_then(client_version);
         json!({"connected":connection.is_some(),"native":connection.is_some_and(|c| c.native_tools().is_some()),
             "controls":connection.is_some_and(|c| !c.is_native() && c.native_tools().is_some()),"version":version})
     }

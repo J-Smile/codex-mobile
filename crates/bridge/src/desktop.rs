@@ -457,13 +457,6 @@ impl Desktop {
                 BridgeError::unavailable("请先连接支持首轮渠道选择的官方桌面。").before_send(),
             );
         }
-        if channel.is_some_and(|c| c.channel_key_id.is_some())
-            && control.initialized["codexMobileChannelKeys"] != true
-        {
-            return Err(
-                BridgeError::unavailable("请重启 Codex 后再为新聊天指定 Key。").before_send(),
-            );
-        }
         if !images.is_empty() {
             self.session.require("images")?;
         }
@@ -482,14 +475,11 @@ impl Desktop {
         let parent_turn_id =
             (native_input || channel.is_some()).then(|| format!("mobile-operation-{request_id}"));
         if let Some(parent) = &parent_turn_id {
-            let mut prepare = json!({
+            let prepare = json!({
                 "parentTurnId":parent, "sourceThreadId":source, "prompt":creation_prompt,
                 "channelId":channel.map(|c| &c.channel_id), "messageId":request_id,
                 "input":native_input.then(|| Self::input(prompt, images)),
             });
-            if let Some(key) = channel.and_then(|c| c.channel_key_id.as_ref()) {
-                prepare["channelKeyId"] = json!(key);
-            }
             let registration = control
                 .rpc("codexMobile/createImage/prepare", prepare)
                 .await
@@ -1902,7 +1892,7 @@ impl Desktop {
         expected: &Destination,
         channels: &crate::channels::Channels,
         operations: &crate::operations::Operations,
-    ) -> Result<String> {
+    ) -> Result<()> {
         self.session.require("readLive")?;
         let lock = self.queue_lock(id).await;
         let state = lock.lock().await;

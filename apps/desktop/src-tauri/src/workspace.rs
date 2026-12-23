@@ -35,8 +35,58 @@ fn theme_script(theme: WorkspaceTheme) -> String {
     format!("if (location.protocol === 'http:' || location.protocol === 'https:') {{ const value = {value}; if (value) localStorage.setItem('codex-mobile-theme', value); else localStorage.removeItem('codex-mobile-theme'); window.dispatchEvent(new StorageEvent('storage', {{key: 'codex-mobile-theme', newValue: value}})); }}")
 }
 
+#[cfg(windows)]
+fn set_caption_colors(window: &tauri::Window, colors: Option<[[u8; 3]; 2]>) {
+    use std::ffi::c_void;
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            window: *mut c_void,
+            attribute: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+    const DWMWA_COLOR_DEFAULT: u32 = 0xffff_ffff;
+    let Ok(handle) = window.hwnd() else {
+        return;
+    };
+    for (index, attribute) in [DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR]
+        .into_iter()
+        .enumerate()
+    {
+        let value = colors.map_or(DWMWA_COLOR_DEFAULT, |palette| {
+            let [r, g, b] = palette[index];
+            u32::from_le_bytes([r, g, b, 0])
+        });
+        // 只传入当前窗口句柄与调用期内有效的 COLORREF。旧版 Windows 不支持时保留原生配色。
+        unsafe {
+            DwmSetWindowAttribute(
+                handle.0,
+                attribute,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of_val(&value) as u32,
+            );
+        }
+    }
+}
+
 #[tauri::command]
-pub(crate) fn set_workspace_theme(app: tauri::AppHandle, theme: WorkspaceTheme) -> Result<()> {
+pub(crate) fn set_workspace_theme(
+    app: tauri::AppHandle,
+    theme: WorkspaceTheme,
+    caption: Option<[[u8; 3]; 2]>,
+) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(window) = app.get_window("main") {
+        set_caption_colors(&window, caption);
+    }
+    #[cfg(not(windows))]
+    let _ = caption;
     for label in WORKSPACES {
         if let Some(view) = app.get_webview(label) {
             view.eval(theme_script(theme)).map_err(window_error)?;

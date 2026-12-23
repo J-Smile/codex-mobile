@@ -744,7 +744,7 @@ impl Bridge {
             self.session.require("modelSelection")?;
             let thread = query.get("threadId").map(String::as_str);
             let preview = query.get("routing").is_some_and(|value| value == "1");
-            if preview && !self.channels.enabled() {
+            if preview && thread.is_some() && !self.channels.enabled() {
                 return Ok(json_response(200, json!({"routing":null})));
             }
             let mut routing = self.channels.choices(thread, self.session.runtime_id())?;
@@ -764,17 +764,15 @@ impl Bridge {
                     routing["canBind"] = json!(!restart && can_bind);
                 }
             }
-            if preview {
-                return Ok(json_response(200, json!({"routing":routing})));
+            let mut options = json!({"routing":routing});
+            if thread.is_none() {
+                options["composerModel"] = json!(self.history.composer_model());
             }
-            return Ok(json_response(
-                200,
-                json!({
-                    "routing":routing,
-                    "recentModels":self.history.recent_models()?,
-                    "efforts":self.session.model_efforts().unwrap_or_default(),
-                }),
-            ));
+            if !preview {
+                options["recentModels"] = json!(self.history.recent_models()?);
+                options["efforts"] = json!(self.session.model_efforts().unwrap_or_default());
+            }
+            return Ok(json_response(200, options));
         }
         if ["new-thread-settings", "context"].contains(&route) && method == Method::GET {
             let catalog = self.session.capabilities()["catalog"] == true;
@@ -943,8 +941,7 @@ impl Bridge {
             let expected = Destination::expected(&input)?
                 .ok_or_else(|| BridgeError::invalid("请重新打开渠道选择。"))?;
             // 在改选入口核对当前实例和本机归属，避免通用授权步骤先恢复未加载的聊天。
-            let assigned = self
-                .desktop
+            self.desktop
                 .change_channel(
                     id,
                     &channel,
@@ -953,11 +950,7 @@ impl Bridge {
                     &self.delivery.operations,
                 )
                 .await?;
-            return Ok(json_response(
-                200,
-                json!({"channelId":channel.channel_id,
-                "channelKeyId":channel.channel_key_id,"assignedKeyId":assigned}),
-            ));
+            return Ok(json_response(200, json!({"channelId":channel.channel_id})));
         }
         let metadata = self.desktop.metadata(id).await?;
         if method != Method::GET && method != Method::HEAD {

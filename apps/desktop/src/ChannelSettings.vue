@@ -278,7 +278,7 @@ onBeforeUnmount(() => {
           <label><input v-model="editing.roundRobin" type="radio" name="key-mode" :value="false" />使用默认 Key</label>
           <label><input v-model="editing.roundRobin" type="radio" name="key-mode" :value="true" />按顺序轮换</label>
         </div>
-        <p class="hint">每条聊天固定使用分到的 Key，也可以在聊天里单独指定。</p>
+        <p class="hint">新聊天按此方式分配，已有聊天继续使用原 Key。</p>
       </div></div>
       <div class="settings-field key-field"><span>API Key</span><div>
         <div v-for="(item, index) in editing.keys" :key="item.row" class="key-row">

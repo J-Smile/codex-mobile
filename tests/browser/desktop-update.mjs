@@ -120,12 +120,17 @@ await context.addInitScript(() => {
 const page = await context.newPage();
 page.setDefaultTimeout(10_000);
 page.on('pageerror', error => errors.push(error.message));
+const lastTheme = client => client.evaluate(() => window.updateFixture.requests.findLast(item => item.command === 'set_workspace_theme')?.args);
+const lightCaption = [[249, 249, 251], [28, 32, 36]];
+const darkCaption = [[17, 17, 19], [237, 238, 240]];
+const dopamineCaption = [[255, 254, 245], [32, 33, 31]];
 try {
   await page.clock.install();
   await page.goto(origin);
   await page.waitForFunction(() => window.updateFixture.requests.some(item => item.command === 'open_workspace'));
   assert.equal(await page.locator('.desktop-toolbar').count(), 0);
   assert.equal(await page.locator('#management').isVisible(), false);
+  assert.deepEqual(await lastTheme(page), { theme: 'system', caption: lightCaption }, '首次进入聊天就同步标题栏颜色');
   await page.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
   await page.locator('#connection-page').waitFor();
   assert.deepEqual(await page.locator('[data-setting]').allTextContents(), ['手机连接', '本机用量', '远程访问', '渠道', '通用', '外观', '软件更新']);
@@ -461,6 +466,7 @@ try {
   await page.getByRole('radio', { name: '深色', exact: true }).check();
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   assert.equal(await page.evaluate(() => localStorage.getItem('codex-mobile-desktop-theme')), 'dark');
+  assert.deepEqual(await lastTheme(page), { theme: 'dark', caption: darkCaption });
   await page.emulateMedia({ colorScheme: 'light' });
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   await page.clock.runFor(300);
@@ -470,7 +476,7 @@ try {
   assert.deepEqual(await page.locator('.theme-choices').boundingBox(), choiceBounds, '加深描边时保持设置控件尺寸和位置');
   assert.equal(await page.locator('#theme-current').innerText(), '当前：多巴胺');
   assert.equal(await page.evaluate(() => localStorage.getItem('codex-mobile-desktop-theme')), 'dopamine');
-  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'set_workspace_theme').at(-1).args), { theme: 'dopamine' });
+  assert.deepEqual(await lastTheme(page), { theme: 'dopamine', caption: dopamineCaption });
   await page.emulateMedia({ colorScheme: 'dark' });
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'dopamine');
   assert.equal(await page.locator('#theme-preferences').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(255, 251, 230)');
@@ -481,6 +487,7 @@ try {
   await themedClient.waitForFunction(() => window.updateFixture.requests.some(item => item.command === 'open_workspace'));
   assert.deepEqual(await themedClient.evaluate(() => window.updateFixture.requests.find(item => item.command === 'open_workspace').args), { target: 'local', theme: 'dopamine' });
   assert.equal(await themedClient.locator('html').getAttribute('data-theme'), 'dopamine');
+  assert.deepEqual(await lastTheme(themedClient), { theme: 'dopamine', caption: dopamineCaption });
   await themedClient.close();
   await page.emulateMedia({ colorScheme: 'light' });
   await page.getByRole('radio', { name: '跟随系统', exact: true }).check();
@@ -488,9 +495,16 @@ try {
   assert.equal(await page.evaluate(() => localStorage.getItem('codex-mobile-desktop-theme')), null);
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+  assert.deepEqual(await lastTheme(page), { theme: 'system', caption: darkCaption });
   await page.getByRole('radio', { name: '浅色', exact: true }).check();
   assert.equal(await page.locator('#theme-current').innerText(), '当前：浅色');
-  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'set_workspace_theme').at(-1).args), { theme: 'light' });
+  assert.deepEqual(await lastTheme(page), { theme: 'light', caption: lightCaption });
+  await page.emulateMedia({ forcedColors: 'active' });
+  await page.waitForFunction(() => window.updateFixture.requests.findLast(item => item.command === 'set_workspace_theme').args.caption === null);
+  await page.emulateMedia({ forcedColors: 'none' });
+  await page.waitForFunction(() => window.updateFixture.requests.findLast(item => item.command === 'set_workspace_theme').args.caption !== null);
+  assert.deepEqual(await lastTheme(page), { theme: 'light', caption: lightCaption });
+  results.push({ id: 'UI-041', scenario: 'window-caption-follows-sidebar-and-respects-forced-colors', status: 'passed' });
   await page.getByRole('radio', { name: '浅色', exact: true }).focus();
   await page.keyboard.press('ArrowRight');
   assert.equal(await page.getByRole('radio', { name: '深色', exact: true }).isChecked(), true);

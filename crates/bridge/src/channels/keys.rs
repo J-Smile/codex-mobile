@@ -37,6 +37,15 @@ impl Destination {
         Self::parse(input.get("channelId"), input.get("channelKeyId"))
     }
 
+    pub(super) fn require_automatic(&self) -> Result<()> {
+        if self.channel_key_id.is_some() {
+            return Err(BridgeError::invalid(
+                "密钥由渠道统一分配，请刷新后重新确认渠道。",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn expected(input: &Value) -> Result<Option<Self>> {
         Self::parse(
             input.get("expectedChannelId"),
@@ -111,7 +120,7 @@ impl Channel {
                 if bound_keys.contains_key(id) {
                     return Err(BridgeError::new(
                         409,
-                        "仍有对话使用此 Key，请先为这些对话切换 Key。",
+                        "仍有对话使用此 Key，请先将关联对话切换到其他渠道。",
                     ));
                 }
                 continue;
@@ -168,7 +177,7 @@ impl Channel {
     pub(super) fn key(&self, id: &str) -> Result<&ApiKey> {
         self.keys
             .get(id)
-            .ok_or_else(|| BridgeError::new(409, "原 Key 不可用，请重新选择。"))
+            .ok_or_else(|| BridgeError::new(409, "原 Key 不可用，请在「设置 → 渠道」检查。"))
     }
 
     pub(super) fn assign(&self, db: &Connection, channel: &str) -> Result<String> {

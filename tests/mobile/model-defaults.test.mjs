@@ -51,62 +51,85 @@ function multiKey() {
   return routing;
 }
 
-test('默认渠道可单独指定 Key，草稿仅带编号，切渠道清空选择，撤销后恢复', async t => {
+test('新聊天只选择渠道，旧版多 Key 响应不进入选项、草稿或接收方名称', async t => {
   const routing = multiKey();
-  const model = fixture(t, () => options(routing));
-  model.app.open.value = true;
+  const model = fixture(t, () => options(routing), { hasDraft: true, routingEnabled: true });
   await settled();
-  assert.equal(model.app.keyOptions.value[0].name, '自动 · 按顺序轮换');
+  assert.equal(model.app.label.value, '工作');
+  assert.deepEqual(model.app.channelOptions.value[0], { id: 'work', name: '工作（默认）' });
   assert.deepEqual(model.app.destination(), { channelId: 'work', expectedChannelId: 'work' });
-  model.app.keyId.value = 'two';
-  await model.app.save();
-  model.props.selection = model.events.at(-1)[1];
-  assert.deepEqual(model.props.selection, { channelId: 'work', channelKeyId: 'two' });
-  assert.deepEqual(model.app.destination(), model.props.selection);
-  await settled();
   model.app.open.value = true;
   await settled();
   model.app.channel.value = 'personal';
-  assert.equal(model.app.keyId.value, '');
-  model.app.open.value = false;
-  assert.deepEqual(model.app.destination(), { channelId: 'work', channelKeyId: 'two' });
+  await model.app.save();
+  model.props.selection = model.events.at(-1)[1];
+  assert.deepEqual(model.props.selection, { channelId: 'personal' });
+  assert.deepEqual(model.app.destination(), { channelId: 'personal' });
   await settled();
-  routing.channels[0].keys.pop();
   model.app.open.value = true;
   await settled();
-  assert.throws(() => model.app.destination(), /确认/);
-  await model.app.save();
-  assert.match(model.app.error.value, /Key 不可用/);
-  model.app.keyId.value = '';
-  await model.app.save();
-  assert.deepEqual(model.events.at(-1), ['update:selection', { channelId: 'work' }]);
+  model.app.channel.value = 'work';
+  model.app.open.value = false;
+  await settled();
+  assert.deepEqual(model.app.destination(), { channelId: 'personal' });
+  assert.ok(model.calls.every(c => !c.method));
 });
 
-test('同渠道换 Key 受队列保护，超时只读回一次，另一端改选后须确认草稿', async t => {
-  const routing = { ...multiKey(), channelId: 'work', assignedKeyId: 'one' };
+test('旧草稿指定的 Key 即使已移除也不静默改投，确认渠道才改用自动分配', async t => {
+  const routing = multiKey();
+  routing.channels[0].keys.pop();
+  const selection = { channelId: 'work', channelKeyId: 'two', model: 'same-model', thinking: 'high' };
+  const model = fixture(t, () => options(routing), { selection, desktop: true });
+  await settled();
+  assert.throws(() => model.app.destination(), /确认/);
+  assert.equal(model.app.open.value, false);
+  model.app.open.value = true;
+  await settled();
+  assert.ok(model.app.confirmChannel.value);
+  await model.app.save();
+  model.props.selection = model.events.at(-1)[1];
+  assert.deepEqual(model.props.selection, { channelId: 'work', model: 'same-model', thinking: 'high' });
+  assert.deepEqual(model.app.destination(), { channelId: 'work' });
+});
+
+test('旧绑定只用于核对，改模型不改绑定，切渠道有队列保护，超时仅读回一次', async t => {
+  const routing = { ...twoChannels, channelId: 'work', channelKeyId: 'two' };
   const model = fixture(t, (_, request) => {
     if (request.method === 'POST') {
-      routing.channelKeyId = 'two';
-      routing.assignedKeyId = 'two';
+      routing.channelId = 'personal';
+      routing.channelKeyId = null;
       throw Object.assign(new Error('超时'), { status: 408 });
     }
     return options(routing);
   }, { newThread: false, thread: { id: 'chat' }, channelLocked: '队列中', hasDraft: true });
   model.app.open.value = true;
   await settled();
-  model.app.keyId.value = 'two';
+  assert.equal(model.app.label.value, '工作');
+  assert.deepEqual(model.app.destination(), { expectedChannelId: 'work', expectedChannelKeyId: 'two' });
+  model.app.effort.value = 'high';
   await model.app.save();
-  assert.equal(model.calls.length, 1);
+  assert.deepEqual(model.events.at(-1), ['update:selection', { thinking: 'high' }]);
+  assert.deepEqual(model.app.destination(), { expectedChannelId: 'work', expectedChannelKeyId: 'two' });
+  await settled();
+  model.app.open.value = true;
+  await settled();
+  model.app.channel.value = 'personal';
+  await model.app.save();
+  assert.equal(model.calls.length, 2);
   assert.equal(model.app.error.value, '队列中');
   model.props.channelLocked = false;
   await model.app.save();
-  assert.equal(model.calls.filter(c => c.method === 'POST').length, 1);
-  assert.deepEqual(model.app.destination(), { expectedChannelId: 'work', expectedChannelKeyId: 'two' });
+  assert.equal(model.calls.length, 4);
+  const posts = model.calls.filter(c => c.method === 'POST');
+  assert.equal(posts.length, 1);
+  assert.deepEqual(JSON.parse(posts[0].body), { channelId: 'personal', expectedChannelId: 'work', expectedChannelKeyId: 'two' });
+  assert.deepEqual(model.app.destination(), { expectedChannelId: 'personal' });
   model.props.recipient = model.events.findLast(([name]) => name === 'recipient')[1];
   routing.channelKeyId = 'one';
   model.props.refresh = 1;
   await settled();
   assert.throws(() => model.app.destination(), /请确认/);
+  assert.equal(model.app.open.value, false);
 });
 
 test('启用后默认首轮显示具体渠道，输入期间默认改变必须保稿确认', async t => {
@@ -121,6 +144,8 @@ test('启用后默认首轮显示具体渠道，输入期间默认改变必须�
   model.props.refresh = 1;
   await settled();
   assert.throws(() => model.app.destination(), /请确认/);
+  assert.equal(model.app.open.value, false);
+  model.app.open.value = true;
   await settled();
   assert.equal(model.app.submitLabel.value, '使用个人');
   model.app.channel.value = 'work';
@@ -167,6 +192,8 @@ test('等待重启和配置冲突都不能绕过原渠道，取消切换不提�
   const model = fixture(t, () => options(routing), {routingEnabled:true});
   await settled();
   assert.throws(() => model.app.destination(), /确认/);
+  assert.equal(model.app.open.value, false);
+  model.app.open.value = true;
   await settled();
   routing.restart = false;
   routing.conflict = true;
@@ -179,6 +206,45 @@ test('等待重启和配置冲突都不能绕过原渠道，取消切换不提�
   await settled();
   assert.equal(model.app.destination().channelId, 'work');
   assert.deepEqual(model.events, []);
+});
+
+test('后台渠道核对失败时保留草稿，主动打开前不弹窗也不重复发请求', async t => {
+  const selection = { model: 'same-model', thinking: 'high', channelId: 'work' };
+  const model = fixture(t, (_, __, index) => {
+    if (!index) throw new Error('读取失败');
+    return options(twoChannels);
+  }, { selection, routingEnabled: true, desktop: true });
+  await settled();
+  assert.throws(() => model.app.destination(), /对话设置/);
+  await settled();
+  assert.equal(model.app.open.value, false);
+  assert.equal(model.calls.length, 1);
+  model.app.open.value = true;
+  await settled();
+  assert.equal(model.app.model.value, 'same-model');
+  assert.equal(model.app.effort.value, 'high');
+  assert.deepEqual(model.app.destination(), { channelId: 'work' });
+});
+
+test('桌面滑杆按可用档位选值，默认首轮不传强度，已有对话定位当前档位', async t => {
+  const data = { recentModels: [], efforts: ['low', 'high', 'max'] };
+  const draft = fixture(t, () => data, { desktop: true });
+  draft.app.open.value = true;
+  await settled();
+  assert.equal(draft.app.effortIndex.value, 0);
+  draft.app.effortIndex.value = draft.app.lastStep.value;
+  assert.equal(draft.app.effort.value, 'max');
+  draft.app.effortIndex.value = 0;
+  await draft.app.save();
+  assert.deepEqual(draft.events, [['update:selection', {}]]);
+  const chat = fixture(t, () => data, { desktop: true, newThread: false, thread: { id: 'chat', reasoningEffort: 'high' } });
+  chat.app.open.value = true;
+  await settled();
+  assert.equal(chat.app.effortIndex.value, 1);
+  assert.equal(chat.app.effort.value, '');
+  chat.app.effortIndex.value = 0;
+  await chat.app.save();
+  assert.deepEqual(chat.events, [['update:selection', { thinking: 'low' }]]);
 });
 
 test('已有聊天切换渠道只提交本聊天编号，任务进行中或服务端拒绝时保留原选择', async t => {
@@ -229,18 +295,73 @@ test('换电脑或转发关闭后，草稿中已指定的渠道不会静默变�
   assert.deepEqual(model.events, [['update:selection', { model: 'original' }]]);
 });
 
-test('新建默认不读取 CLI 设置，也不把最近模型当成默认值', async t => {
-  const model = fixture(t, () => ({ recentModels: ['recent-model'], efforts: ['low', 'high'] }));
-  assert.equal(model.calls.length, 0);
+test('预览桌面最近选择，按实际档位定位，未操作时不覆盖模型和强度', async t => {
+  const data = { composerModel: { model: 'gpt-6.3-astra', reasoningEffort: 'max' },
+    recentModels: ['other'], efforts: ['low', 'high', 'max', 'ultra'] };
+  const model = fixture(t, () => data, { desktop: true, routingEnabled: false });
+  await settled();
+  assert.equal(model.calls[0].url, '/api/model-options?routing=1');
+  assert.equal(model.app.open.value, false);
+  assert.equal(model.app.modelLabel.value, '6.3 Astra');
+  assert.equal(model.app.effortLabel.value, 'Max');
+  model.app.open.value = true;
+  await settled();
+  assert.equal(model.calls[1].url, '/api/model-options');
+  assert.equal(model.app.modelOptions.value[0].name, '6.3 Astra');
+  assert.equal(model.app.effortIndex.value, 2);
+  assert.equal(model.app.effortTitle.value, 'Max');
+  assert.equal(model.app.model.value, '');
+  assert.equal(model.app.effort.value, '');
+  await model.app.save();
+  assert.deepEqual(model.events, [['update:selection', {}]]);
+  assert.equal(model.calls.length, 2);
+});
+
+test('预览失败、缺失或旧服务只返回模型列表时沿用桌面，关闭转发时不阻塞首轮', async t => {
+  const preview = deferred();
+  const model = fixture(t, (_, __, index) => index ? { recentModels: ['recent-model'], efforts: ['low', 'high'] } : preview.promise);
+  assert.deepEqual(model.app.destination(), {});
   assert.equal(model.app.modelLabel.value, '桌面默认');
   model.app.open.value = true;
   await settled();
-  assert.equal(model.calls[0].url, '/api/model-options');
-  assert.equal(model.app.model.value, '');
-  assert.equal(model.app.effort.value, '');
-  model.app.save();
+  assert.ok(model.calls[0].signal.aborted);
+  preview.resolve({ composerModel: { model: 'stale', reasoningEffort: 'high' } });
+  await settled();
+  assert.equal(model.app.modelLabel.value, '桌面默认');
+  assert.equal(model.app.effortTitle.value, '默认强度');
+  await model.app.save();
   assert.deepEqual(model.events, [['update:selection', {}]]);
-  assert.equal(model.calls.length, 1);
+  const failed = fixture(t, () => { throw new Error('读取失败'); }, { routingEnabled: false });
+  await settled();
+  assert.equal(failed.app.open.value, false);
+  assert.deepEqual(failed.app.destination(), {});
+});
+
+test('桌面最近强度已不可选时不把滑杆误标成最低档，手选只传强度', async t => {
+  const data = { composerModel: { model: 'gpt-other', reasoningEffort: 'ultra' },
+    recentModels: [], efforts: ['low', 'high'] };
+  const model = fixture(t, () => data, { desktop: true });
+  model.app.open.value = true;
+  await settled();
+  assert.equal(model.app.modelLabel.value, 'Other');
+  assert.equal(model.app.effortTitle.value, '默认强度');
+  assert.equal(model.app.sliderEfforts.value[model.app.effortIndex.value], '');
+  model.app.effortIndex.value = model.app.lastStep.value;
+  await model.app.save();
+  assert.deepEqual(model.events.at(-1), ['update:selection', { thinking: 'high' }]);
+});
+
+test('显式草稿优先于最近选择，切渠道不写入预览', async t => {
+  const data = { ...options(twoChannels), composerModel: { model: 'gpt-other', reasoningEffort: 'high' } };
+  const model = fixture(t, () => data, { desktop: true, selection: { model: 'same-model' } });
+  await settled();
+  assert.equal(model.app.modelLabel.value, 'Same Model');
+  model.props.selection = {};
+  model.app.open.value = true;
+  await settled();
+  model.app.channel.value = 'personal';
+  await model.app.save();
+  assert.deepEqual(model.events.at(-1), ['update:selection', { channelId: 'personal' }]);
 });
 
 test('选择模型仅更新本次草稿，不改写真实聊天元数据', async t => {
@@ -269,7 +390,7 @@ test('只选择强度时不携带模型覆盖', async t => {
 
 test('选项读取失败可重试，已有草稿选择保留', async t => {
   const model = fixture(t, (_, __, index) => {
-    if (!index) throw new Error('桌面连接暂时不可用');
+    if (index === 1) throw new Error('桌面连接暂时不可用');
     return { recentModels: [], efforts: ['high'] };
   }, { selection: { model: 'custom/model', thinking: 'high' } });
   model.app.open.value = true;
@@ -290,7 +411,7 @@ test('关闭面板取消请求，迟到的目录不修改组件状态', async t 
   await settled();
   model.app.open.value = false;
   await settled();
-  assert.equal(model.calls[0].signal.aborted, true);
+  assert.equal(model.calls.at(-1).signal.aborted, true);
   response.resolve({ recentModels: ['stale-model'], efforts: ['high'] });
   await settled();
   assert.equal(model.app.loaded.value, false);

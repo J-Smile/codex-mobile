@@ -9,6 +9,53 @@ use serde_json::{json, Value};
 use support::{Fixture, MockDesktop};
 
 #[test]
+fn composer_preview_uses_only_the_latest_selection_of_an_unambiguous_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let history = codex_mobile_bridge::history::History::new(home.to_owned());
+    assert!(history.composer_model().is_none());
+    let legacy = json!({"electron-owner-atoms:signed-out":{
+        "composer-recent-model-configurations-v1":[{"model":"legacy","reasoningEffort":"low"}]
+    }});
+    std::fs::write(home.join(".codex-global-state.json"), legacy.to_string()).unwrap();
+    assert_eq!(history.composer_model().unwrap()["model"], "legacy");
+
+    let db = Connection::open(home.join(".codex-global-state.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE settings(scope TEXT,key TEXT,value TEXT)")
+        .unwrap();
+    assert!(history.composer_model().is_none());
+    let recent = json!([
+        {"model":"gpt-fixture","reasoningEffort":"max","serviceTier":"private"},
+        {"model":"earlier","reasoningEffort":"low"}
+    ]);
+    db.execute(
+        "INSERT INTO settings VALUES('electron-owner-atoms:signed-out',
+        'composer-recent-model-configurations-v1',?)",
+        [recent.to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        history.composer_model(),
+        Some(json!({"model":"gpt-fixture","reasoningEffort":"max"}))
+    );
+    db.execute(
+        "INSERT INTO settings VALUES('electron-owner-atoms:other','another-setting','{}')",
+        [],
+    )
+    .unwrap();
+    assert!(history.composer_model().is_none());
+    db.execute(
+        "DELETE FROM settings WHERE scope='electron-owner-atoms:other'",
+        [],
+    )
+    .unwrap();
+    for bad in ["invalid", "[]", r#"[{"model":"invalid model"}]"#] {
+        db.execute("UPDATE settings SET value=?", [bad]).unwrap();
+        assert!(history.composer_model().is_none());
+    }
+}
+
+#[test]
 fn official_read_receipts_flow_through_catalog_pins_and_metadata() {
     let f = Fixture::new();
     let history = codex_mobile_bridge::history::History::new(f.paths.codex_home.clone());

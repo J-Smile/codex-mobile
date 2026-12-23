@@ -873,6 +873,46 @@ impl History {
             .optional()?;
         Ok(text.map(|t| serde_json::from_str(&t)).transpose()?)
     }
+    // 只读官方输入区最近一次选择。无法确定唯一账号时不跨账号猜测，缺失也不阻塞投递。
+    pub fn composer_model(&self) -> Option<Value> {
+        const KEY: &str = "composer-recent-model-configurations-v1";
+        let path = self.codex_home.join(".codex-global-state.sqlite");
+        let recent = if path.try_exists().ok()? {
+            let raw: String = read_only(&path)
+                .ok()?
+                .query_row(
+                    "SELECT value FROM settings WHERE key=? AND scope=(
+                        SELECT min(scope) FROM settings WHERE scope GLOB 'electron-owner-atoms:*'
+                        HAVING count(DISTINCT scope)=1
+                    )",
+                    [KEY],
+                    |row| row.get(0),
+                )
+                .ok()?;
+            serde_json::from_str::<Value>(&raw).ok()?
+        } else {
+            let settings =
+                read_json_optional(&self.codex_home.join(".codex-global-state.json")).ok()??;
+            let mut owners = settings
+                .as_object()?
+                .iter()
+                .filter(|(key, _)| key.starts_with("electron-owner-atoms:"));
+            let (_, owner) = owners.next()?;
+            if owners.next().is_some() {
+                return None;
+            }
+            owner.get(KEY)?.clone()
+        };
+        let first = recent.as_array()?.first()?;
+        let model = first["model"]
+            .as_str()
+            .filter(|v| crate::config::valid_model(v))?;
+        let effort = first["reasoningEffort"]
+            .as_str()
+            .filter(|v| crate::config::EFFORTS.contains(v));
+        Some(json!({"model":model,"reasoningEffort":effort}))
+    }
+
     pub fn recent_models(&self) -> Result<Vec<String>> {
         let connection = self.state()?;
         let mut statement=connection.prepare("SELECT DISTINCT model FROM threads WHERE model IS NOT NULL AND model!='' ORDER BY model")?;

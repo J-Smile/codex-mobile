@@ -32,46 +32,44 @@
 .desktop-workspace .navigation-shade { display: none; }
 .desktop-workspace .navigation-header {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 2px 8px;
-  padding: 10px 12px 3px;
+  column-gap: 3px;
+  padding: 10px 8px 2px;
   border: 0;
   background: var(--sidebar);
 }
-.desktop-workspace .navigation-toolbar { display: contents; }
-.desktop-workspace .navigation-header h1 { grid-area: 1 / 1; display: flex; align-items: center; gap: 9px; min-height: 40px; padding-left: 8px; font-size: 15px; font-weight: 600; letter-spacing: -.02em; white-space: nowrap; }
-.desktop-brand-mark { width: 22px; height: 22px; flex: none; }
+.desktop-workspace .navigation-toolbar { min-height: 52px; gap: 4px; }
+.desktop-workspace .navigation-toolbar .icon-button { order: -1; }
+.desktop-workspace .navigation-header h1 { font-size: 14px; font-weight: 500; letter-spacing: 0; }
 .desktop-workspace .lucide { stroke-width: 1.75; }
-.desktop-workspace :is(.navigation-toolbar, .workspace-utility, .chat-header, .composer-toolbar) .lucide { width: 17px; height: 17px; }
+.desktop-workspace :is(.navigation-toolbar, .desktop-sidebar-toggle, .workspace-utility, .chat-header, .composer-toolbar) .lucide { width: 17px; height: 17px; }
 .desktop-workspace .navigation-device { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0; font-size: 13px; font-weight: 500; color: var(--text); }
-.desktop-workspace .navigation-toolbar > button:not(.desktop-sidebar-toggle), .desktop-workspace .navigation-search-launch {
-  grid-area: 2 / 1 / 3 / -1;
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
+.desktop-workspace .navigation-create {
   gap: 10px;
   width: 100%;
-  min-width: 0;
   min-height: 36px;
-  height: auto;
-  margin: 10px 0 0;
   padding: 0 10px;
-  border: 0;
   border-radius: 8px;
   background: transparent;
   color: var(--text);
-  font-size: 14px;
   font-weight: 500;
 }
-.desktop-workspace .navigation-toolbar > .desktop-sidebar-toggle { grid-area: 1 / 2; width: 34px; height: 34px; min-height: 34px; }
 .desktop-workspace .desktop-sidebar-toggle { flex: none; color: var(--muted); border-radius: 7px; }
 .desktop-workspace :is(.navigation-toolbar > button, .navigation-search-launch, .desktop-sidebar-toggle, .workspace-utility, .navigation-range button):hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .desktop-workspace .desktop-switch { min-height: 44px; border-radius: 9px; font-size: 13px; }
-.desktop-workspace .navigation-search-launch { grid-area: 3 / 1 / 4 / -1; margin: 0; }
-.desktop-workspace .navigation-search-launch span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.desktop-workspace .navigation-search-launch kbd { flex: none; margin-left: auto; padding: 0 5px; color: var(--muted); font-family: inherit; font-size: 11px; font-weight: 400; line-height: 18px; border: 1px solid var(--border); border-radius: 5px; }
-.desktop-workspace .navigation-range { grid-area: 4 / 1 / 5 / -1; margin: 12px 0 0; padding-top: 9px; border-top: 1px solid var(--border); }
+.desktop-workspace .navigation-header :is(.icon-button, .navigation-search-launch) {
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+}
+.desktop-workspace .navigation-range { grid-column: 1 / -1; margin: 0; padding-top: 4px; border-top: 1px solid var(--border); }
 .desktop-workspace .navigation-range > button { min-height: 30px; padding-inline: 8px; color: var(--muted); font-size: 12px; font-weight: 500; border-radius: 6px; }
 .desktop-workspace .list-heading { font-size: 13px; font-weight: 400; color: var(--muted); padding-inline: 8px; }
 .desktop-workspace .thread-button { border-radius: 8px; padding-block: 4px; color: var(--text); }
@@ -200,12 +198,16 @@
 :root[data-theme="dopamine"] .desktop-workspace .composer-input[data-empty="true"]::before { color: var(--muted); }
 .desktop-workspace .composer-toolbar .permission-control { font-size: 13px; }
 .desktop-workspace .composer-toolbar .permission-control svg { width: 16px; height: 16px; }
-.desktop-workspace .composer-toolbar .model-button { max-width: min(270px, 65%); gap: 6px; padding-inline: 10px; }
-.desktop-workspace .composer-toolbar .model-button svg { width: 14px; height: 14px; }
+.desktop-workspace .composer .composer-toolbar .model-button {
+  max-width: min(270px, 65%); gap: 5px; padding-inline: 11px;
+  border-radius: 999px; background: var(--hover); font-size: 14px;
+}
 .desktop-workspace .composer-toolbar .model-name { font-weight: 500; }
 @media (pointer: fine) {
-  .desktop-workspace .composer .composer-toolbar :is(.permission-control, .model-button, .voice-button, .composer-plus) { border-radius: 8px; }
+  .desktop-workspace .composer .composer-toolbar .model-button { height: 36px; }
+  .desktop-workspace .composer .composer-toolbar :is(.permission-control, .voice-button, .composer-plus) { border-radius: 8px; }
   .desktop-workspace .composer-toolbar button:not(.send-button, .recording, :disabled):is(:hover, [aria-expanded="true"]) { background: var(--hover); }
+  .desktop-workspace .composer .composer-toolbar .model-button:is(:hover, [aria-expanded="true"]):enabled { background: var(--selected); color: var(--text); }
 }
 .desktop-workspace .activity-toggle, .desktop-workspace .activity-items .tool-card > summary { min-height: 28px; }
 .desktop-workspace .activity-items .agent-row { margin-block: 8px 12px; }
@@ -247,16 +249,11 @@
 :root[data-desktop-workspace] .native-sheet-layer[open] { display: grid; place-items: center; padding: 20px; }
 :root[data-desktop-workspace] .native-sheet-panel { position: relative; inset: auto; max-height: 100%; border-bottom: 1px solid var(--border); border-radius: 16px; }
 :root[data-desktop-workspace] .native-sheet-handle { height: 28px; min-height: 28px; }
-:root[data-desktop-workspace] .native-sheet-panel:has(.model-settings-form) { --sheet-width: 476px; }
-:root[data-desktop-workspace] .native-sheet-panel:has(.model-settings-form) > .native-sheet-handle { display: none; }
-:root[data-desktop-workspace] .native-sheet-panel:has(.model-settings-form) .modal-heading { padding-block: 14px; margin-bottom: 9px; }
-:root[data-desktop-workspace] .native-sheet-panel:has(.model-settings-form) .modal-heading .icon-button { width: 32px; height: 32px; min-width: 32px; border-radius: 7px; background: transparent; }
-:root[data-desktop-workspace] .native-sheet-panel:has(.model-settings-form) .modal-heading .icon-button:hover { background: var(--hover); }
-:root[data-desktop-workspace] .model-settings-form input { min-height: 38px; padding: 8px 12px; border-radius: 8px; font-size: 14px; }
-:root[data-desktop-workspace] .native-sheet-panel:has(.app-settings, .model-settings-form),
+:root[data-pointer-focus] .model-popover :is(button, input):focus-visible { outline: none; }
+:root[data-desktop-workspace] .native-sheet-panel:has(.app-settings),
 :root[data-desktop-workspace] .app-settings,
-:root[data-desktop-workspace] .native-sheet-panel:has(.app-settings, .model-settings-form) .modal-heading { background: var(--page); }
-:root[data-desktop-workspace] .native-sheet-panel:has(.app-settings, .model-settings-form) .modal-heading h2 { font-size: 16px; font-weight: 600; }
+:root[data-desktop-workspace] .native-sheet-panel:has(.app-settings) .modal-heading { background: var(--page); }
+:root[data-desktop-workspace] .native-sheet-panel:has(.app-settings) .modal-heading h2 { font-size: 16px; font-weight: 600; }
 :root[data-desktop-workspace] .app-settings .settings-cluster { border-inline: 0; border-radius: 0; }
 :root[data-desktop-workspace] .app-settings .settings-item-icon { background: transparent; }
 :root[data-desktop-workspace] .app-settings .settings-cluster { background: transparent; }
@@ -279,7 +276,7 @@
 
 
 @media (pointer: coarse) {
-  .desktop-workspace :is(.thread-button, .navigation-toolbar > button, .navigation-search-launch, .navigation-range > button, .header-actions .icon-button, .chat-panel-actions > button, .chat-panel-threads a) { min-width: 44px; min-height: 44px; }
+  .desktop-workspace :is(.thread-button, .navigation-header button, .header-actions .icon-button, .chat-panel-actions > button, .chat-panel-threads a) { min-width: 44px; min-height: 44px; }
 }
 
 :root[data-desktop-workspace] .native-sheet-panel:has(.search-modal) { background: var(--page); }
