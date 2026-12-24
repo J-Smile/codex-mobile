@@ -57,7 +57,7 @@ const server = http.createServer(async (request, response) => {
     const input = request.headers['content-type']?.includes('application/json') && bytes.length ? JSON.parse(bytes) : null;
     calls.push({ scenario: scenario.name, viewport: scenario.width, method: request.method,
       path: url.pathname, query: url.search, input, contract: request.headers['x-codex-mobile-contract'] });
-    const currentCapabilities = { ...capabilities, desktopNavigation: !!scenario.desktopNavigation, contextReferences: !!scenario.references,
+    const currentCapabilities = { ...capabilities, desktopNavigation: !!scenario.desktopNavigation, contextReferences: !!scenario.references || !!scenario.desktopChat,
       ...(scenario.historyOnly ? { native: false, readLive: false, send: false, create: false, images: false, modelSelection: false } : {}) };
     if (url.pathname === '/api/session') return json({ capabilities: currentCapabilities });
     if (scenario.desktopChat && url.pathname.startsWith('/api/usage')) return json({ message: '合成用量暂不可用，请重试。' }, 503);
@@ -1206,8 +1206,36 @@ try {
       const projectLabel = await page.locator('.chat-header .cwd-label').boundingBox();
       assert.ok(projectLabel.x + projectLabel.width < title.x && Math.abs(projectLabel.y - title.y) <= 1, '项目与标题同一行');
       assert.ok(await page.locator('.composer .permission-control svg').isVisible(), '窄窗隐藏权限文字时仍有图标');
-      const picker = page.getByRole('button', { name: '模型与思考强度', exact: true });
+      const permissions = page.locator('.composer .permission-control');
+      await permissions.click();
+      const permissionPanel = page.getByRole('dialog', { name: '访问权限', exact: true });
+      await permissionPanel.waitFor();
+      const left = await permissions.boundingBox(), panelBounds = await permissionPanel.boundingBox();
+      assert.ok(panelBounds.y + panelBounds.height <= left.y && Math.abs(panelBounds.x - left.x) < 2);
+      assert.equal(await page.locator('dialog[open]').count(), 0);
+      await page.keyboard.press('Escape');
+      await permissionPanel.waitFor({ state: 'hidden' });
+      await input.press('ArrowUp');
+      assert.equal(await input.innerText(), '检查项目首页的构建结果。');
+      await input.press('ArrowDown');
+      assert.equal(await input.innerText(), '');
+      await input.pressSequentially('@review');
+      const results = page.getByRole('listbox', { name: '上下文候选' });
+      await results.getByRole('option').filter({ hasText: referencedFile.label }).waitFor();
+      assert.equal(await input.evaluate(element => element === document.activeElement), true);
+      await input.press('Tab');
+      await page.locator('.composer-context').getByText(referencedFile.label, { exact: true }).waitFor();
+      assert.equal(await input.innerText(), '');
+      await page.locator('.composer-context button').click();
+      await input.pressSequentially('/model');
+      await page.getByRole('listbox', { name: '输入命令' }).waitFor();
+      await input.press('Enter');
       const conversationSettings = page.getByRole('dialog', { name: '模型与思考强度', exact: true });
+      await conversationSettings.waitFor();
+      assert.equal(await input.innerText(), '');
+      await page.keyboard.press('Escape');
+      await conversationSettings.waitFor({ state: 'hidden' });
+      const picker = page.getByRole('button', { name: '模型与思考强度', exact: true });
       assert.equal(await conversationSettings.count(), 0);
       await picker.click();
       const effort = conversationSettings.getByRole('slider', { name: '思考强度', disabled: false });

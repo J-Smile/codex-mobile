@@ -764,13 +764,27 @@ impl Bridge {
                     routing["canBind"] = json!(!restart && can_bind);
                 }
             }
-            let mut options = json!({"routing":routing});
-            if thread.is_none() {
-                options["composerModel"] = json!(self.history.composer_model());
-            }
+            let mut options = if thread.is_none() {
+                self.history.composer_preview().unwrap_or_else(|| json!({}))
+            } else {
+                json!({})
+            };
+            options["routing"] = routing;
             if !preview {
-                options["recentModels"] = json!(self.history.recent_models()?);
-                options["efforts"] = json!(self.session.model_efforts().unwrap_or_default());
+                let efforts = self.session.model_efforts().unwrap_or_default();
+                // 目录不可用时仍允许选历史型号和手填 ID，不影响后台渠道核对。
+                let catalog = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.session.model_catalog(&efforts),
+                )
+                .await
+                .ok()
+                .flatten();
+                if let Some(models) = catalog {
+                    options["models"] = json!(models);
+                }
+                options["recentModels"] = json!(self.history.recent_models().unwrap_or_default());
+                options["efforts"] = json!(efforts);
             }
             return Ok(json_response(200, options));
         }

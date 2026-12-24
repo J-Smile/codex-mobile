@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, useId, watch } from 'vue';
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, useId, watch } from 'vue';
 import { Check, Close, Loading, Lock, Warning } from '@element-plus/icons-vue';
 import { request, threadUrl } from '../../api';
 import type { DesktopThread } from '../../types';
 import NativeSheet from '../../components/NativeSheet.vue';
 
-const props = withDefaults(defineProps<{ thread: DesktopThread | null; connected: boolean; active: boolean; newThread?: boolean; editable?: boolean }>(), { editable: true });
+const DesktopComposerPopover = defineAsyncComponent(() => import('../composer/DesktopComposerPopover.vue'));
+const props = withDefaults(defineProps<{ desktop?: boolean; preview?: string; thread: DesktopThread | null; connected: boolean; active: boolean; newThread?: boolean; editable?: boolean }>(), { editable: true });
 const titleId = useId();
 const open = ref(false);
+defineExpose({ review: () => { open.value = true; } });
 const presented = ref<'thread' | 'defaults' | null>(null);
 const saving = ref(false);
 const error = ref('');
@@ -23,9 +25,10 @@ const reading = computed(() => !permissions.value && !error.value);
 const canChoose = computed(() => props.editable !== false && !!permissions.value && props.connected && !saving.value);
 const canApply = computed(() => canChoose.value && selected.value !== permissions.value?.mode
   && choices.some(choice => choice.id === selected.value));
-const fullAccess = computed(() => !props.newThread && (props.thread?.permissionProfile === ':danger-full-access'
+const fullAccess = computed(() => props.newThread ? props.desktop && props.preview === 'full-access' : (props.thread?.permissionProfile === ':danger-full-access'
   || (!props.thread?.permissionProfile && props.thread?.permissionMode === 'dangerFullAccess')));
-const label = computed(() => props.newThread ? '桌面默认' : fullAccess.value ? '完全访问'
+const previewLabel = computed(() => props.desktop && choices.find(choice => choice.id === props.preview)?.label);
+const label = computed(() => props.newThread ? previewLabel.value || '桌面默认' : fullAccess.value ? '完全访问'
   : props.thread?.permissionProfile === ':read-only' || (!props.thread?.permissionProfile && props.thread?.permissionMode === 'readOnly') ? '只读'
   : props.thread?.permissionProfile === ':workspace' || (!props.thread?.permissionProfile && props.thread?.permissionMode === 'workspaceWrite') ? '工作区访问' : '访问权限');
 
@@ -72,13 +75,19 @@ async function apply() {
 </script>
 
 <template>
-  <button type="button" class="permission-control permission-indicator" :class="{ 'full-access': fullAccess }" :disabled="(!newThread && !thread) || !connected" :aria-label="'访问权限：' + label" :title="'访问权限：' + label" aria-haspopup="dialog" :aria-expanded="!!presented" @click="open = true"><Warning v-if="fullAccess" /><Lock v-else /><span>{{ label }}</span></button>
-  <NativeSheet :open="open" :labelledby="titleId" :dismissible="!saving" panel-class="settings-modal" style="--sheet-width: 420px" @close="open = false" @after-close="presented = null">
+  <button v-if="!desktop" type="button" class="permission-control permission-indicator" :class="{ 'full-access': fullAccess }" :disabled="(!newThread && !thread) || !connected" :aria-label="'访问权限：' + label" :title="'访问权限：' + label" aria-haspopup="dialog" :aria-expanded="!!presented" @click="open = true"><Warning v-if="fullAccess" /><Lock v-else /><span>{{ label }}</span></button>
+  <component :is="desktop ? DesktopComposerPopover : NativeSheet" :open="open" :labelledby="titleId" :dismissible="!saving"
+    v-bind="desktop ? {} : { panelClass: 'settings-modal', style: '--sheet-width: 420px' }"
+    @open="open = true" @close="open = false" @after-close="presented = null">
+    <template #trigger>
+      <button type="button" class="permission-control permission-indicator" :class="{ 'full-access': fullAccess }" :disabled="(!newThread && !thread) || !connected" :aria-label="'访问权限：' + label" :title="'访问权限：' + label" aria-haspopup="dialog"><Warning v-if="fullAccess" /><Lock v-else /><span>{{ label }}</span></button>
+    </template>
       <section>
         <header class="modal-heading"><h2 :id="titleId">访问权限</h2><button class="icon-button" type="button" aria-label="关闭访问权限" :disabled="saving" @click="open = false"><Close /></button></header>
         <template v-if="presented === 'defaults' || editable === false">
-          <p class="permission-description">{{ newThread ? '新对话使用桌面默认权限。' : '手机沿用当前对话的桌面权限。' }}{{ editable === false ? '当前连接不支持修改权限，请在桌面调整。' : '创建后可在这里调整。' }}</p>
-          <footer><button type="button" class="primary-button permission-apply" @click="open = false">知道了</button></footer>
+          <p v-if="!desktop" class="permission-description">{{ newThread ? '新对话使用桌面默认权限。' : '手机沿用当前对话的桌面权限。' }}{{ editable === false ? '当前连接不支持修改权限，请在桌面调整。' : '创建后可在这里调整。' }}</p>
+          <p v-else class="permission-description">{{ newThread ? (previewLabel ? '桌面最近选择了「' + previewLabel + '」。' : '新聊天沿用桌面默认权限。') : '当前权限为「' + label + '」。' }}{{ editable === false ? '请在官方 Codex 调整权限。' : '创建后可在这里调整。' }}</p>
+          <footer v-if="!desktop"><button type="button" class="primary-button permission-apply" @click="open = false">知道了</button></footer>
         </template>
         <template v-else>
           <p class="permission-description">{{ active ? '当前任务继续使用已有权限，下次发送时生效。' : '下次发送消息时生效。' }}</p>
@@ -100,7 +109,7 @@ async function apply() {
           </form>
         </template>
       </section>
-  </NativeSheet>
+  </component>
 </template>
 
 <style scoped>
@@ -124,4 +133,11 @@ footer { display: flex; justify-content: flex-end; padding-top: 16px; }
 .permission-apply svg { width: 15px; height: 15px; }
 button:disabled { opacity: .5; cursor: default; }
 button:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.composer-popover .permission-choices { gap: 2px; }
+.composer-popover .permission-choice { min-height: 52px; padding: 7px 9px; border: 0; border-radius: 9px; }
+.composer-popover .permission-choice:has(input:enabled):hover { background: var(--hover); }
+.composer-popover .permission-choice:has(input:checked) { background: var(--selected); }
+.composer-popover .permission-choice strong { font-size: 14px; }
+.composer-popover .permission-description { margin: 4px 0 9px; }
+.composer-popover .permission-apply { min-height: 36px; padding: 6px 14px; font-size: 14px; }
 </style>

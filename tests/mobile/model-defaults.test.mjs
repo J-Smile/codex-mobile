@@ -435,3 +435,33 @@ test('断连或无效的模型和强度不能提交草稿选择', async t => {
   assert.equal(model.app.error.value, '请选择当前桌面支持的思考强度。');
   assert.deepEqual(model.events, []);
 });
+
+test('桌面目录按模型限定强度，切型号和手填已知 ID 都清除不兼容的档位', async t => {
+  const data = {
+    composerPermission: 'workspace-write', composerModel: { model: 'gpt-first', reasoningEffort: 'high' },
+    recentModels: ['obsolete'], efforts: ['low', 'high', 'max'],
+    models: [{ model: 'gpt-first', efforts: ['high', 'max'] }, { model: 'gpt-second', efforts: ['low'] }, { model: 'fixed', efforts: [] }],
+  };
+  const f = fixture(t, () => data, { desktop: true });
+  await settled();
+  assert.equal(f.app.composerPermission.value, 'workspace-write');
+  assert.deepEqual(f.events, []);
+  f.app.open.value = true;
+  await settled();
+  assert.deepEqual(f.app.modelOptions.value.map(item => item.id), ['', 'gpt-first', 'gpt-second', 'fixed', '__custom__']);
+  assert.deepEqual(f.app.sliderEfforts.value, ['high', 'max']);
+  f.app.effortIndex.value = f.app.lastStep.value;
+  f.app.modelChoice.value = 'gpt-second';
+  assert.equal(f.app.effort.value, '');
+  assert.deepEqual(f.app.sliderEfforts.value, ['', 'low']);
+  f.app.modelChoice.value = '__custom__';
+  f.app.model.value = 'custom';
+  f.app.effort.value = 'high';
+  f.app.model.value = 'fixed';
+  assert.equal(f.app.lastStep.value, 0);
+  await f.app.save();
+  assert.deepEqual(f.events, [['update:selection', { model: 'fixed' }]]);
+  f.props.connected = false;
+  await settled();
+  assert.equal(f.app.composerPermission.value, undefined);
+});

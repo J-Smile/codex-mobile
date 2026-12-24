@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { computed, ref } from 'vue';
 import ts from 'typescript';
-import { questionReplyParts, questionReplyText, userMessageContent } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { questionReplyParts, questionReplyText, userMessageContent, userMessageText } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/conversation/ItemView.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('ItemView.ts', source, ts.ScriptTarget.Latest, true);
 const declaration = ast.statements.filter(node => ts.isVariableStatement(node)
   && node.declarationList.declarations.some(entry => ['userText', 'userReply', 'userCopy'].includes(entry.name.getText(ast))));
 const script = ts.transpileModule(declaration.map(node => node.getText(ast)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
-const view = content => new Function('computed', 'item', 'creationRequest', 'questionReplyParts', 'questionReplyText', 'userMessageContent', script + '\nreturn { reply: userReply.value, copy: userCopy.value };')(computed, ref({ content }), ref(), questionReplyParts, questionReplyText, userMessageContent);
+const view = content => new Function('computed', 'item', 'creationRequest', 'questionReplyParts', 'questionReplyText', 'userMessageText', script + '\nreturn { reply: userReply.value, copy: userCopy.value };')(computed, ref({ content }), ref(), questionReplyParts, questionReplyText, userMessageText);
 const display = content => view(content).copy;
 const text = value => ({ type: 'text', text: value });
 const reply = entries => '<send_user_message_question_reply>\n' + JSON.stringify(entries) + '\n</send_user_message_question_reply>\n';

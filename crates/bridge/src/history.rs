@@ -873,23 +873,30 @@ impl History {
             .optional()?;
         Ok(text.map(|t| serde_json::from_str(&t)).transpose()?)
     }
-    // 只读官方输入区最近一次选择。无法确定唯一账号时不跨账号猜测，缺失也不阻塞投递。
-    pub fn composer_model(&self) -> Option<Value> {
-        const KEY: &str = "composer-recent-model-configurations-v1";
+    // 仅在账号唯一时预览本机输入区，不使用其他主机的选择。
+    pub fn composer_preview(&self) -> Option<Value> {
+        const RECENT: &str = "composer-recent-model-configurations-v1";
+        const MODE: &str = "agent-mode-by-host-id";
         let path = self.codex_home.join(".codex-global-state.sqlite");
-        let recent = if path.try_exists().ok()? {
-            let raw: String = read_only(&path)
-                .ok()?
-                .query_row(
-                    "SELECT value FROM settings WHERE key=? AND scope=(
-                        SELECT min(scope) FROM settings WHERE scope GLOB 'electron-owner-atoms:*'
-                        HAVING count(DISTINCT scope)=1
-                    )",
-                    [KEY],
-                    |row| row.get(0),
+        let owner = if path.try_exists().ok()? {
+            let db = read_only(&path).ok()?;
+            let mut query = db
+                .prepare(
+                    "SELECT key,value FROM settings WHERE key IN (?,?) AND scope=(
+                    SELECT min(scope) FROM settings WHERE scope GLOB 'electron-owner-atoms:*'
+                    HAVING count(DISTINCT scope)=1
+                )",
                 )
                 .ok()?;
-            serde_json::from_str::<Value>(&raw).ok()?
+            let mut rows = query.query([RECENT, MODE]).ok()?;
+            let mut settings = serde_json::Map::new();
+            while let Some(row) = rows.next().ok()? {
+                let raw: String = row.get(1).ok()?;
+                if let Ok(value) = serde_json::from_str(&raw) {
+                    settings.insert(row.get(0).ok()?, value);
+                }
+            }
+            Value::Object(settings)
         } else {
             let settings =
                 read_json_optional(&self.codex_home.join(".codex-global-state.json")).ok()??;
@@ -901,16 +908,25 @@ impl History {
             if owners.next().is_some() {
                 return None;
             }
-            owner.get(KEY)?.clone()
+            json!({(RECENT): &owner[RECENT], (MODE): &owner[MODE]})
         };
-        let first = recent.as_array()?.first()?;
+        let first = &owner[RECENT][0];
         let model = first["model"]
             .as_str()
-            .filter(|v| crate::config::valid_model(v))?;
-        let effort = first["reasoningEffort"]
-            .as_str()
-            .filter(|v| crate::config::EFFORTS.contains(v));
-        Some(json!({"model":model,"reasoningEffort":effort}))
+            .filter(|v| crate::config::valid_model(v))
+            .map(|model| {
+                let effort = first["reasoningEffort"]
+                    .as_str()
+                    .filter(|v| crate::config::EFFORTS.contains(v));
+                json!({"model":model,"reasoningEffort":effort})
+            });
+        let permission = match owner[MODE]["local"].as_str() {
+            Some("full-access") => Some("full-access"),
+            Some("read-only") => Some("read-only"),
+            Some("auto") => Some("workspace-write"),
+            _ => None,
+        };
+        Some(json!({"composerModel":model,"composerPermission":permission}))
     }
 
     pub fn recent_models(&self) -> Result<Vec<String>> {

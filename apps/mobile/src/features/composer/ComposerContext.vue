@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, useId, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, ref, useId, watch } from 'vue';
 import { ChatLineRound, Close, Connection, Document, Monitor, Search } from '@element-plus/icons-vue';
 import { request } from '../../api';
 import { threadContext } from './composerContext';
@@ -7,10 +7,20 @@ import type { ContextCatalog, ContextEntry } from './composerContext';
 import type { DesktopThread } from '../../types';
 import NativeSheet from '../../components/NativeSheet.vue';
 
-const props = defineProps<{ open: boolean; searchFirst: boolean; threadId?: string; projectId?: string; sourceThreadId?: string }>();
-const emit = defineEmits<{ close: []; select: [mention: string]; 'after-close': [] }>();
+const DesktopComposerPopover = defineAsyncComponent(() => import('./DesktopComposerPopover.vue'));
+const props = defineProps<{ anchor?: HTMLElement; inlineQuery?: string; commands?: { id: string; label: string }[];
+  open: boolean; searchFirst: boolean; threadId?: string; projectId?: string; sourceThreadId?: string }>();
+const emit = defineEmits<{ close: []; select: [mention: string]; command: [id: string]; 'after-close': [] }>();
 const titleId = useId();
-const query = ref('');
+const searchText = ref('');
+const inline = computed(() => props.inlineQuery !== undefined);
+const query = computed({
+  get: () => props.inlineQuery ?? searchText.value,
+  set: value => { searchText.value = value; },
+});
+watch(() => props.open, open => { if (!open && props.anchor) searchText.value = ''; });
+const results = ref<HTMLElement>();
+const highlighted = ref(0);
 const loading = ref(false);
 const error = ref('');
 const retry = ref(0);
@@ -27,11 +37,11 @@ const sections = computed(() => [
   .sort((a, b) => Number(b.items.length > 0) - Number(a.items.length > 0)));
 const icons = { plugin: Connection, file: Document, browser: Monitor, thread: ChatLineRound };
 
-watch([() => props.open, () => props.threadId, () => props.projectId, query, retry, () => props.sourceThreadId], ([open, threadId, projectId, search, , sourceThreadId], _, cleanup) => {
+watch([() => props.open, () => props.threadId, () => props.projectId, query, retry, () => props.commands !== undefined, () => props.sourceThreadId], ([open, threadId, projectId, search, , , sourceThreadId], _, cleanup) => {
   catalog.value = { mode: catalog.value.mode, plugins: [], browserTabs: [], files: [] };
   loading.value = false;
   error.value = '';
-  if (!open) return;
+  if (!open || props.commands) return;
   loading.value = true;
   const controller = new AbortController();
   const timer = setTimeout(async () => {
@@ -50,11 +60,11 @@ watch([() => props.open, () => props.threadId, () => props.projectId, query, ret
   cleanup(() => { clearTimeout(timer); controller.abort(); });
 }, { immediate: true });
 
-watch([() => props.open, () => props.threadId, query, retry], ([open, threadId, search], _, cleanup) => {
+watch([() => props.open, () => props.threadId, query, retry, () => props.commands !== undefined], ([open, threadId, search], _, cleanup) => {
   chatResults.value = [];
   chatError.value = '';
   chatLoading.value = false;
-  if (!open || !search.trim()) return;
+  if (!open || props.commands || !search.trim()) return;
   const controller = new AbortController();
   chatLoading.value = true;
   const timer = setTimeout(async () => {
@@ -67,32 +77,88 @@ watch([() => props.open, () => props.threadId, query, retry], ([open, threadId, 
   cleanup(() => { clearTimeout(timer); controller.abort(); });
 }, { immediate: true });
 
+const entries = computed(() => sections.value.flatMap(section => section.items));
+const candidates = computed(() => props.commands ?? entries.value);
+const activeOption = computed(() => candidates.value.length ? titleId + '-option-' + highlighted.value : undefined);
+watch(candidates, () => {
+  highlighted.value = 0;
+  if (results.value) results.value.scrollTop = 0;
+});
+function navigate(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229 || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return;
+  const count = candidates.value.length;
+  if (event.key === 'Enter' || (inline.value && event.key === 'Tab' && count)) {
+    event.preventDefault();
+    if (event.repeat) return;
+    const command = props.commands?.[highlighted.value];
+    const entry = entries.value[highlighted.value];
+    if (command) emit('command', command.id);
+    else if (entry) select(entry);
+  } else if (['ArrowUp', 'ArrowDown'].includes(event.key)) {
+    event.preventDefault();
+    if (!count) return;
+    highlighted.value = (highlighted.value + (event.key === 'ArrowDown' ? 1 : count - 1)) % count;
+    void nextTick(() => results.value?.querySelector('.highlighted')?.scrollIntoView({ block: 'nearest' }));
+  }
+}
+defineExpose({ navigate, activeOption, titleId });
 function select(entry: ContextEntry) { emit('select', entry.mention); }
 </script>
 
 <template>
-  <NativeSheet :open="open" :labelledby="titleId" panel-class="settings-modal" style="--sheet-width: 460px" @close="emit('close')" @after-close="query = ''; emit('after-close')">
-      <section class="context-sheet">
-        <header class="modal-heading"><h2 :id="titleId">添加上下文</h2><button type="button" class="icon-button" aria-label="关闭上下文选择" :autofocus="!searchFirst" @click="emit('close')"><Close /></button></header>
-        <label class="context-search"><Search /><input v-model="query" :aria-label="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" :placeholder="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" autocomplete="off" :autofocus="searchFirst" /><span v-if="loading || chatLoading" class="context-loading" role="status" aria-label="正在查找" /></label>
-        <p v-if="catalog.mode === 'references'" class="context-empty">文件和聊天会作为文字引用加入消息，由当前聊天读取。</p>
-        <div class="context-results" :aria-busy="loading || chatLoading">
-          <div v-if="error" class="context-error" role="alert"><span>{{ error }}</span><button type="button" class="text-button" @click="retry++">重新读取上下文</button></div>
-          <div v-if="chatError" class="context-error" role="alert"><span>聊天搜索：{{ chatError }}</span><button type="button" class="text-button" @click="retry++">重试聊天搜索</button></div>
-          <section v-for="section in sections" :key="section.id" class="context-section" :aria-labelledby="titleId + '-' + section.id">
-            <h3 :id="titleId + '-' + section.id">{{ section.title }}</h3>
-            <button v-for="entry in section.items" :key="entry.id" type="button" class="context-result" :title="entry.description" @click="select(entry)">
-              <component :is="icons[entry.kind]" class="context-entry-icon" />
-              <span class="context-result-copy"><strong>{{ entry.label }}</strong><small>{{ entry.description }}</small></span>
-            </button>
-            <p v-if="!section.items.length && !loading && (section.id !== 'files' || !chatLoading)" class="context-empty">{{ section.empty }}</p>
-          </section>
+  <component :is="inline ? 'div' : anchor ? DesktopComposerPopover : NativeSheet"
+    v-bind="inline ? { class: 'inline-candidates' } : { anchor, open, labelledby: titleId, panelClass: 'settings-modal' }"
+    @close="emit('close')" @after-close="query = ''; emit('after-close')">
+      <section class="context-sheet" @mousedown="inline && $event.preventDefault()">
+        <template v-if="!inline">
+          <header class="modal-heading"><h2 :id="titleId">添加上下文</h2><button type="button" class="icon-button" aria-label="关闭上下文选择" :autofocus="!searchFirst" @click="emit('close')"><Close /></button></header>
+          <label class="context-search"><Search /><input v-model="query" @keydown="anchor && navigate($event)" :aria-label="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" :placeholder="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" autocomplete="off" :autofocus="searchFirst" /><span v-if="loading || chatLoading" class="context-loading" role="status" aria-label="正在查找" /></label>
+          <p v-if="catalog.mode === 'references'" class="context-empty">文件和聊天会作为文字引用加入消息，由当前聊天读取。</p>
+        </template>
+        <div :id="titleId + '-results'" ref="results" class="context-results" :aria-busy="loading || chatLoading" :role="inline ? 'listbox' : 'group'" :aria-label="commands ? '输入命令' : '上下文候选'">
+          <template v-if="commands">
+            <button v-for="(command, index) in commands" :id="titleId + '-option-' + index" :key="command.id"
+              type="button" class="context-result command-result" role="option" :class="{ highlighted: index === highlighted }" :aria-selected="index === highlighted"
+              @click="emit('command', command.id)"><strong>/{{ command.id }}</strong><span>{{ command.label }}</span></button>
+          </template>
+          <template v-else>
+            <p v-if="inline && (loading || chatLoading)" class="context-empty" role="status">正在查找…</p>
+            <div v-if="error" class="context-error" role="alert"><span>{{ error }}</span><button type="button" class="text-button" @click="retry++">重新读取上下文</button></div>
+            <div v-if="chatError" class="context-error" role="alert"><span>聊天搜索：{{ chatError }}</span><button type="button" class="text-button" @click="retry++">重试聊天搜索</button></div>
+            <section v-for="section in sections" :key="section.id" class="context-section" :aria-labelledby="titleId + '-' + section.id">
+              <h3 :id="titleId + '-' + section.id">{{ section.title }}</h3>
+              <button v-for="entry in section.items" :key="entry.id" type="button" class="context-result" :role="inline ? 'option' : undefined"
+                :id="titleId + '-option-' + entries.indexOf(entry)" :class="{ highlighted: (inline || anchor) && entries[highlighted] === entry }" :aria-selected="inline ? entries[highlighted] === entry : undefined"
+                :title="entry.description" @click="select(entry)">
+                <component :is="icons[entry.kind]" class="context-entry-icon" />
+                <span class="context-result-copy"><strong>{{ entry.label }}</strong><small>{{ entry.description }}</small></span>
+              </button>
+              <p v-if="!section.items.length && !loading && (section.id !== 'files' || !chatLoading)" class="context-empty">{{ section.empty }}</p>
+            </section>
+          </template>
         </div>
       </section>
-  </NativeSheet>
+  </component>
 </template>
 
 <style scoped>
+.inline-candidates {
+  position: absolute; bottom: calc(100% + 8px); inset-inline: 0; z-index: 36;
+  max-height: max(88px, var(--app-height, 100dvh) - var(--chat-top, 80px) - 100% - 30px);
+  display: flex; flex-direction: column;
+  padding: 6px; background: var(--page); border-radius: 14px;
+  box-shadow: inset 0 0 0 1px var(--border), 0 6px 22px rgb(0 0 0 / .1);
+}
+.inline-candidates .context-sheet { max-height: min(320px, 40dvh); }
+.inline-candidates .context-result, .composer-popover .context-result { min-height: 38px; padding-block: 6px; }
+.context-result.highlighted { background: var(--selected); }
+@media (pointer: coarse) {
+  .inline-candidates .context-result, .composer-popover .context-result { min-height: 44px; }
+}
+.command-result strong { min-width: 106px; font-size: 14px; font-weight: 550; }
+.command-result span { color: var(--muted); font-size: 13px; }
+.composer-popover .context-sheet { max-height: min(420px, var(--reka-popover-content-available-height) - 30px); }
+
 .context-sheet { display: flex; flex-direction: column; max-height: min(560px, calc(var(--app-height, 100dvh) - var(--safe-top-visible) - 82px)); min-height: 0; }
 .context-sheet .modal-heading { flex: none; }
 .context-sheet .context-search { display: flex; flex: none; align-items: center; gap: 8px; min-height: 48px; margin: 4px 0 12px; padding: 0 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--page); }

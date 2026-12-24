@@ -35,6 +35,7 @@ import { useAppViewport } from './useAppViewport';
 import type { DesktopThread, HistoryPage, MessageMode, MessageModel, Project, StreamSnapshot, StreamUpdate, Turn } from './types';
 import { InteractionReplyState, type PendingInteraction } from './features/conversation/interactions';
 import { subagentTargets, type DelegationRequest } from './features/composer/subagentDelegation';
+import { useComposerShortcuts } from './features/composer/useComposerShortcuts';
 import { useMessageQueue } from './features/composer/useMessageQueue';
 import { useVoiceInput } from './features/composer/useVoiceInput';
 import { useCreatedThread } from './core/useCreatedThread';
@@ -355,6 +356,13 @@ const chatPane = ref<HTMLElement>();
 const chatTopbar = ref<HTMLElement>();
 const composerRegion = ref<HTMLElement>();
 const composer = ref<InstanceType<typeof PlainTextInput>>();
+const queuePanel = ref<InstanceType<typeof MessageQueue>>();
+const editingQueue = computed(() => props.desktopWorkspace && queuePanel.value?.editingOpen);
+const composerDock = ref<HTMLElement>();
+const composerForm = ref<HTMLFormElement>();
+const desktopAnchor = computed(() => props.desktopWorkspace ? composerForm.value : undefined);
+const permissionPicker = ref<InstanceType<typeof PermissionSettings>>();
+const contextPicker = ref<InstanceType<typeof ComposerContext>>();
 const imagePicker = ref<HTMLInputElement>();
 const stickToBottom = ref(true);
 const newOutput = ref(false);
@@ -418,7 +426,7 @@ function canReloadApp(switchingDevice = false) {
   return (switchingDevice || !props.devicePickerOpen) && (switchingDevice || !booting.value) && !pendingSends.size && !stopping.value && !voice.busy.value && !settingsOpen.value && !updateSettingsOpen.value && !goalOpen.value && !modeBusy.value
     && !pendingMessages.value.some(message => !message.accepted) && !scanOpen.value && !projectPickerOpen.value && !filterOpen.value
     && !notifications.busy.value && !delegationOpen.value && !contextOpen.value && !queueBusy.value && !interactions.value.some(entry => entry.replySupported)
-    && attachments.canReload.value
+    && attachments.canReload.value && !document.querySelector('.composer-popover, .queue-edit-form')
     && !document.querySelector(switchingDevice ? 'dialog[open]:not([aria-labelledby="desktop-picker-title"])' : 'dialog[open]');
 }
 function openConversationLink(event: MouseEvent) {
@@ -1593,6 +1601,28 @@ function openDelegation() {
   delegationOpen.value = true;
 }
 
+const canSwitchMode = computed(() => !!capabilities.value.settings && !!selectedId.value && !sending.value && !modeBusy.value && streamStatus.value === 'connected');
+const canDelegate = computed(() => !!selectedId.value && !!capabilities.value.delegation && !!capabilities.value.send && !sending.value && !imagesUploading.value && !imageErrors.value && streamStatus.value === 'connected');
+const canOpenGoal = computed(() => !!capabilities.value.goals && !sending.value && !modeBusy.value);
+const canReference = computed(() => !!(capabilities.value.contextReferences || capabilities.value.catalog));
+const composerConnected = computed(() => newChat.value ? authenticated.value : streamStatus.value === 'connected');
+const shortcuts = useComposerShortcuts({
+  draftKey, text: draftText, editor: composer, picker: contextPicker,
+  canReference: () => canReference.value,
+  canRecall: () => !!selectedId.value && !draftImages.value.length && !draftParts.value.contexts.length && !voice.busy.value,
+  turns: () => turns.value,
+  commands: () => [
+    { id: 'model', label: '模型与思考强度', enabled: !!capabilities.value.modelSelection && composerConnected.value && !sending.value, run: () => modelPicker.value?.review() },
+    { id: 'permissions', label: '访问权限', enabled: composerConnected.value && !sending.value, run: () => permissionPicker.value?.review() },
+    { id: 'context', label: '添加上下文', enabled: canReference.value, run: () => openContext(true) },
+    { id: 'plan', label: '切换到规划模式', enabled: canSwitchMode.value, run: () => changeMode('plan') },
+    { id: 'default', label: '切换到执行模式', enabled: canSwitchMode.value, run: () => changeMode('default') },
+    { id: 'goal', label: '目标', enabled: canOpenGoal.value, run: openGoal },
+    { id: 'delegate', label: '交给子智能体', enabled: canDelegate.value, run: openDelegation },
+  ],
+});
+const { inline, commands } = shortcuts;
+
 function openContext(fromEditor = false) {
   if (!capabilities.value.contextReferences && !capabilities.value.catalog) return;
   const canBrowse = capabilities.value.contextPlugins || capabilities.value.catalog;
@@ -1607,6 +1637,7 @@ function closeContext() {
 }
 
 function insertContext(mention: string) {
+  shortcuts.consume();
   const parts = draftParts.value;
   if (!parts.contexts.some((entry) => entry.mention === mention)) {
     draft.value = composeDraftContext([...parts.contexts, { mention }], parts.text);
@@ -1628,6 +1659,11 @@ function onComposerInput(event: Event) {
   const text = draftText.value;
   const editor = composer.value;
   const caret = editor?.selectionStart() ?? text.length;
+  if (props.desktopWorkspace) {
+    composerMenu.value = false;
+    shortcuts.input(caret);
+    return;
+  }
   if ((capabilities.value.contextReferences || capabilities.value.catalog) && input.data === '@' && !input.isComposing && /(?:^|\s)@$/.test(text.slice(0, caret))) {
     draftText.value = text.slice(0, caret - 1) + text.slice(caret);
     // 同一帧消费触发符时，Vue 可能看到的是和上次相同的输入属性。
@@ -1752,6 +1788,8 @@ async function stopTurn() {
 }
 
 function onKeydown(event: KeyboardEvent) {
+  if (props.desktopWorkspace) shortcuts.keydown(event);
+  if (event.defaultPrevented) return;
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229 && !matchMedia('(pointer: coarse)').matches) {
     event.preventDefault();
     if (!event.repeat) void send();
@@ -2094,7 +2132,7 @@ onUnmounted(() => {
         <Transition v-if="selectedId" name="latest-output"><button v-if="newOutput && !latestInHeader" type="button" class="new-output-button" aria-label="回到最新消息" @mousedown.prevent @pointerup="jumpToLatest" @click="jumpToLatest"><ArrowDown /></button></Transition>
         <div class="composer-support">
         <FileChangeSummary v-if="desktopWorkspace && runningTurn && selectedId" :items="runningTurn.items" :turn-id="runningTurn.id" :thread-id="selectedId" :theme="theme" :cwd="selectedThread?.cwd" compact @open-link="openConversationLink" />
-        <button v-if="goalSummary" v-show="!interactionState.expanded" type="button" class="goal-summary" :disabled="!capabilities.goals" :aria-label="'查看目标：' + goalSummary.objective" @click="openGoal"><Aim /><span><strong>{{ goalSummary.objective }}</strong><small>{{ goalStatusLabels[goalSummary.status] }} · {{ goalSummary.tokensUsed.toLocaleString('zh-CN') }} Token<template v-if="goalSummary.tokenBudget !== null"> / {{ goalSummary.tokenBudget.toLocaleString('zh-CN') }}</template></small></span><ArrowRight /></button>
+        <button v-if="goalSummary" v-show="!interactionState.expanded && !editingQueue" type="button" class="goal-summary" :disabled="!capabilities.goals" :aria-label="'查看目标：' + goalSummary.objective" @click="openGoal"><Aim /><span><strong>{{ goalSummary.objective }}</strong><small>{{ goalStatusLabels[goalSummary.status] }} · {{ goalSummary.tokensUsed.toLocaleString('zh-CN') }} Token<template v-if="goalSummary.tokenBudget !== null"> / {{ goalSummary.tokenBudget.toLocaleString('zh-CN') }}</template></small></span><ArrowRight /></button>
         <p v-if="firstTurnPending" class="muted small" role="status">聊天已创建，等待官方首轮确认；不会重复创建。</p>
         <p v-else-if="selectedId && !capabilities.send && (streamStatus === 'connected' || streamStatus === 'history')" class="muted small" role="status">当前仅供阅读，草稿会保留。</p>
         <div v-if="currentOperation || operationsError || ((newChat || (streamStatus === 'connected' && capabilities.send)) && (hasMessage || resumableTurn) && sendDisabledReason)" class="composer-status muted small" role="status">
@@ -2111,7 +2149,7 @@ onUnmounted(() => {
           </div>
         </div>
         <p v-if="currentCreation" class="muted small" role="status">聊天已创建，草稿已保留。 <button type="button" class="text-button" @click="restoreCreation(currentCreation)">查看原聊天</button></p>
-        <MessageQueue v-if="selectedId && capabilities.queue" :key="selectedId" :thread-id="selectedId" :desktop="desktopWorkspace" :queue="queueState" :loading="queueLoading" :busy="queueBusy" :error="queueError" :actions="messageQueue" :capabilities="capabilities" :active="active" :disabled="!capabilities.queue || sending || streamStatus !== 'connected'" @reload="messageQueue.reload" />
+        <MessageQueue ref="queuePanel" :editor-host="desktopWorkspace ? composerDock : undefined" @edited="restoreComposerFocus" v-if="selectedId && capabilities.queue" :key="selectedId" :thread-id="selectedId" :desktop="desktopWorkspace" :queue="queueState" :loading="queueLoading" :busy="queueBusy" :error="queueError" :actions="messageQueue" :capabilities="capabilities" :active="active" :disabled="!capabilities.queue || sending || streamStatus !== 'connected'" @reload="messageQueue.reload" />
         <PendingInteractions v-if="selectedId" :state="interactionReplies" :ready="interactionAuthority" :composer="composer" :keyboard-open="keyboardOpen" :thread-id="selectedId" :interactions="interactions" :desktop-supported="!!capabilities.desktopNavigation" :disabled="!(capabilities.native && interactionReplies.active?.source === 'async-message' ? capabilities.asyncReplies : capabilities.interactions)" :checking-label="streamStatus === 'disconnected' || streamStatus === 'history' ? '等待连接后核对' : undefined" unavailable-reason="当前连接不支持回复此请求，请在电脑上的 Codex 处理。" @state="interactionState = $event" @desktop="openDesktop" />
         <Transition name="composer-notice">
           <div v-if="(visibleNotice || subagentInputRejected) && !interactionState.expanded" class="composer-notice" role="status">
@@ -2123,8 +2161,12 @@ onUnmounted(() => {
           </div>
         </Transition>
         </div>
-        <div class="composer-dock" :inert="!desktopWorkspace && interactionState.expanded && !!(capabilities.interactions || capabilities.asyncReplies)" :aria-hidden="!desktopWorkspace && interactionState.expanded && !!(capabilities.interactions || capabilities.asyncReplies) || undefined"><div class="composer-dock-content">
-        <form class="composer" :class="{ expanded: composerExpanded, 'has-message': hasMessage, 'task-active': active }" @submit.prevent="send()" @click.self="voice.clear(); composer?.focus()">
+        <div class="composer-dock" :inert="!desktopWorkspace && interactionState.expanded && !!(capabilities.interactions || capabilities.asyncReplies)" :aria-hidden="!desktopWorkspace && interactionState.expanded && !!(capabilities.interactions || capabilities.asyncReplies) || undefined"><div ref="composerDock" class="composer-dock-content">
+        <form v-show="!editingQueue" ref="composerForm" class="composer" :class="{ expanded: composerExpanded, 'has-message': hasMessage, 'task-active': active }" @submit.prevent="send()" @click.self="voice.clear(); composer?.focus()">
+          <ComposerContext ref="contextPicker" :anchor="desktopAnchor" :open="!!inline || contextOpen && canReference"
+            :inline-query="inline?.query" :commands="inline ? commands : undefined" :search-first="contextSearchFirst"
+            :thread-id="selectedId" :project-id="selectedProjectId" :source-thread-id="creationSource"
+            @close="closeContext" @select="insertContext" @command="shortcuts.command" @after-close="contextSearchFirst && restoreComposerFocus()" />
           <input ref="imagePicker" class="hidden-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple aria-label="选择发送的图片" @change="addImages" />
           <div class="composer-content" @input="($event as InputEvent).isComposing && resizeComposer()">
             <ImagePreview v-if="draftImages.length" class="composer-attachments" aria-label="待发送的图片">
@@ -2139,21 +2181,26 @@ onUnmounted(() => {
               </TransitionGroup>
             </ImagePreview>
             <div v-if="draftParts.contexts.length" class="composer-contexts" aria-label="已添加的上下文"><span v-for="entry in draftParts.contexts" :key="entry.mention" class="composer-context"><span>{{ entry.label }}</span><button type="button" :aria-label="'移除 ' + entry.label" @click="removeContext(entry.mention)"><Close /></button></span></div>
-            <PlainTextInput :key="draftKey" ref="composer" v-model="draftText" class="composer-input" multiline :placeholder="!(newChat ? capabilities.create : capabilities.send) ? '记录草稿（当前仅供阅读）' : desktopWorkspace ? '和 Codex 一起工作' : newChat ? '描述任务…' : '发送消息'" aria-label="消息内容" @click="voice.clear(); composer?.focus()" @focus="voice.clear" @beforeinput="voice.clear" @compositionstart="voice.clear(); markDraftEdited()" @paste="pasteImages" @input="onComposerInput" @keydown="onKeydown" />
+            <PlainTextInput :key="draftKey" ref="composer" v-model="draftText" class="composer-input" multiline :placeholder="!(newChat ? capabilities.create : capabilities.send) ? '记录草稿（当前仅供阅读）' : desktopWorkspace ? '和 Codex 一起工作，@ 引用上下文，/ 使用命令' : newChat ? '描述任务…' : '发送消息'" aria-label="消息内容"
+              :aria-controls="inline && contextPicker ? contextPicker.titleId + '-results' : undefined"
+              :aria-activedescendant="inline ? contextPicker?.activeOption : undefined" :aria-autocomplete="desktopWorkspace ? 'list' : undefined"
+              @blur="shortcuts.dismiss" @click="shortcuts.dismiss(); voice.clear(); composer?.focus()" @focus="voice.clear" @beforeinput="voice.clear" @compositionstart="voice.clear(); markDraftEdited()" @paste="pasteImages" @input="onComposerInput" @keydown="onKeydown" />
             <p v-if="attachments.error.value || imageErrors" class="image-upload-error" role="alert">{{ attachments.error.value || '有图片尚未上传，请重试或移除后发送。' }}</p>
             <div v-if="voiceNotice" :class="['voice-notice', { 'voice-error': !!voice.error.value }]" role="status"><span v-if="voice.busy.value" class="voice-dot"></span><span>{{ voiceNotice }}</span><button v-if="voice.error.value" type="button" class="voice-dismiss" aria-label="关闭语音提示" @click="voice.error.value = ''"><Close /></button></div>
           </div>
-          <div class="composer-toolbar" @mousedown.prevent>
+          <div class="composer-toolbar" @mousedown.prevent="shortcuts.dismiss">
             <div class="composer-left">
               <button ref="composerPlus" type="button" class="composer-plus icon-button" :aria-label="composerMenu ? '收起更多操作' : '更多操作'" aria-haspopup="menu" aria-controls="composer-menu" :aria-expanded="composerMenu" @click.stop="toggleComposerMenu"><motion.span class="composer-plus-icon" :initial="false" :animate="{ rotate: composerMenu ? 45 : 0 }" :transition="controlSpring" aria-hidden="true"><component :is="desktopWorkspace ? DesktopPlus : Plus" /></motion.span></button>
-              <PermissionSettings :thread="selectedThread" :new-thread="newChat" :editable="!!capabilities.settings" :connected="newChat ? authenticated && !sending : streamStatus === 'connected'" :active="active" />
+              <PermissionSettings ref="permissionPicker" :desktop="desktopWorkspace" :preview="modelPicker?.composerPermission" :thread="selectedThread" :new-thread="newChat" :editable="!!capabilities.settings" :connected="newChat ? authenticated && !sending : streamStatus === 'connected'" :active="active" />
+              <button v-if="desktopWorkspace && currentMode === 'plan'" type="button" class="mode-chip" :disabled="!canSwitchMode" aria-label="退出规划模式" @click="changeMode('default')"><DocumentAdd />规划<Close /></button>
+              <button v-else-if="desktopWorkspace && currentMode === 'goal'" type="button" class="mode-chip" :disabled="!canOpenGoal" aria-label="管理目标" @click="openGoal"><Aim />目标</button>
             </div>
             <div class="composer-actions">
               <ModelSettings ref="modelPicker" :desktop="desktopWorkspace" :key="draftKey" v-model:selection="modelSelection"
                 :thread="selectedThread" :new-thread="newChat" :channel-locked="channelLock" :routing-enabled="channelRouting"
                 :refresh="channelRefresh" :has-draft="hasMessage" :recipient="recipients[draftKey]" :sending="sending"
                 @recipient="recipients[draftKey] = $event" @routing="channelRouting = $event"
-                :connected="!!capabilities.modelSelection && (newChat ? authenticated : streamStatus === 'connected')" />
+                :connected="!!capabilities.modelSelection && composerConnected" />
               <button type="button" class="voice-button icon-button" :class="{ recording: voice.busy.value }" :aria-label="voiceButtonLabel" :aria-pressed="voice.busy.value" :disabled="sending" @click="toggleVoice"><Close v-if="voice.phase.value === 'starting' || voice.phase.value === 'stopping'" /><VideoPause v-else-if="voice.phase.value === 'listening'" /><component v-else :is="desktopWorkspace ? Mic : Microphone" /></button>
               <ComposerSendButton :key="draftKey" :action="composerAction" :desktop="desktopWorkspace"
                 :choice="view === 'chat' && shouldQueue && hasMessage && !!capabilities.queueStart && !queueBusy && !stopping"
@@ -2164,13 +2211,13 @@ onUnmounted(() => {
             <motion.div v-if="composerMenu" key="composer-menu" id="composer-menu" class="composer-menu" role="menu" aria-label="添加内容和工作模式" :initial="closedComposerMenu" :animate="{ opacity: 1, y: 0, scale: 1 }" :exit="closedComposerMenu" :transition="controlSpring" @click.stop @keydown="menuKeys" @keydown.esc.stop.prevent="composerMenu = false; composerPlus?.focus({ preventScroll: true })">
               <p class="composer-menu-heading">添加内容</p>
               <button type="button" role="menuitem" @click="pickImages"><Picture />添加照片</button>
-              <button type="button" role="menuitem" :disabled="!capabilities.contextReferences && !capabilities.catalog" @click="openContext()"><DocumentAdd />添加上下文</button>
-              <button v-if="selectedId && capabilities.delegation" type="button" role="menuitem" :disabled="!capabilities.send || sending || imagesUploading || imageErrors || streamStatus !== 'connected'" @click="openDelegation"><Connection />交给子智能体</button>
+              <button type="button" role="menuitem" :disabled="!canReference" @click="openContext()"><DocumentAdd />添加上下文</button>
+              <button v-if="selectedId && capabilities.delegation" type="button" role="menuitem" :disabled="!canDelegate" @click="openDelegation"><Connection />交给子智能体</button>
               <div class="composer-menu-divider"></div>
               <p class="composer-menu-heading">工作模式</p>
-              <button type="button" role="menuitemradio" :aria-checked="currentMode === 'default'" :disabled="!capabilities.settings || !selectedId || sending || modeBusy || streamStatus !== 'connected'" @click="changeMode('default')"><EditPen /><span>执行</span><Check v-if="currentMode === 'default'" class="mode-check" /></button>
-              <button type="button" role="menuitemradio" :aria-checked="currentMode === 'plan'" :disabled="!capabilities.settings || !selectedId || sending || modeBusy || streamStatus !== 'connected'" @click="changeMode('plan')"><DocumentAdd /><span>规划</span><Check v-if="currentMode === 'plan'" class="mode-check" /></button>
-              <button type="button" role="menuitemradio" :aria-checked="currentMode === 'goal'" :disabled="!capabilities.goals || sending || modeBusy" @click="openGoal"><Aim /><span>目标</span><Check v-if="currentMode === 'goal'" class="mode-check" /></button>
+              <button type="button" role="menuitemradio" :aria-checked="currentMode === 'default'" :disabled="!canSwitchMode" @click="changeMode('default')"><EditPen /><span>执行</span><Check v-if="currentMode === 'default'" class="mode-check" /></button>
+              <button type="button" role="menuitemradio" :aria-checked="currentMode === 'plan'" :disabled="!canSwitchMode" @click="changeMode('plan')"><DocumentAdd /><span>规划</span><Check v-if="currentMode === 'plan'" class="mode-check" /></button>
+              <button type="button" role="menuitemradio" :aria-checked="currentMode === 'goal'" :disabled="!canOpenGoal" @click="openGoal"><Aim /><span>目标</span><Check v-if="currentMode === 'goal'" class="mode-check" /></button>
               <p v-if="!selectedId" class="composer-menu-hint">新对话沿用桌面默认模式</p>
               <p v-else-if="!capabilities.settings && streamStatus === 'connected'" class="composer-menu-hint">可在电脑上的 Codex 切换模式</p>
               <p v-if="modeBusy" class="composer-menu-hint" role="status">正在应用模式…</p>
@@ -2180,7 +2227,7 @@ onUnmounted(() => {
         </div></div>
       </div>
     </section>
-    <AgentDelegation v-if="selectedId && capabilities.send && capabilities.delegation" :open="delegationOpen" :targets="delegationTargets" :queue-supported="!!capabilities.queue" :initial-task="splitDraftContext(delegationSource).text" :busy="sending" :error="delegationError" :unavailable="streamStatus !== 'connected' ? '连接恢复后可委派任务' : imagesUploading ? '图片上传完成后可委派任务' : imageErrors ? '请先重试或移除上传失败的图片' : ''" @submit="delegate" @close="closeDelegation" @after-close="restoreComposerFocus" />
+    <AgentDelegation :anchor="desktopAnchor" v-if="selectedId && capabilities.send && capabilities.delegation" :open="delegationOpen" :targets="delegationTargets" :queue-supported="!!capabilities.queue" :initial-task="splitDraftContext(delegationSource).text" :busy="sending" :error="delegationError" :unavailable="streamStatus !== 'connected' ? '连接恢复后可委派任务' : imagesUploading ? '图片上传完成后可委派任务' : imageErrors ? '请先重试或移除上传失败的图片' : ''" @submit="delegate" @close="closeDelegation" @after-close="restoreComposerFocus" />
     <NativeSheet :open="searchOpen" labelledby="global-search-title" panel-class="search-modal" style="--sheet-width: 760px" @close="closeSearch" @after-close="finishSearchClose">
       <h2 id="global-search-title" class="sr-only">{{ searchArchived ? '搜索归档聊天' : '搜索聊天' }}</h2>
       <ThreadBrowser v-if="searchOpen" :catalog="searchCatalog" :active="searchOpen" :archived="searchArchived" v-model:query="search" :autofocus="searchAutofocus" :projects="projects" :selected-id="selectedId" :desktop="desktopWorkspace" search-mode @back="closeSearch" @select="selectSearchThread" @manage="manageFromList" />
@@ -2196,8 +2243,7 @@ onUnmounted(() => {
       </div>
     </NativeSheet>
     <ThreadManagement :open="managementOpen" :thread="managementTarget || selectedThread" :capabilities="capabilities" :connected="authenticated && !!capabilities.native" @close="managementOpen = false; managementTarget = null" @changed="managedThread" @after-close="finishManagementClose" />
-    <ComposerContext :open="contextOpen && !!(capabilities.contextReferences || capabilities.catalog)" :search-first="contextSearchFirst" :thread-id="selectedId" :project-id="selectedProjectId" :source-thread-id="creationSource" @close="closeContext" @select="insertContext" @after-close="contextSearchFirst && restoreComposerFocus()" />
-    <GoalPanel :open="goalOpen" :thread-id="selectedId" :goal="selectedThread?.goal" :completed-goal="selectedThread?.completedGoal" :initial-objective="draftParts.text" :pending-goal="goalDrafts.entries[draftKey]?.input" :waiting-for-turn="!!selectedId && firstTurnPending" :create-goal="createGoal" @close="goalOpen = false" @changed="applyGoal" @after-close="restoreComposerFocus" />
+    <GoalPanel :anchor="desktopAnchor" :open="goalOpen" :thread-id="selectedId" :goal="selectedThread?.goal" :completed-goal="selectedThread?.completedGoal" :initial-objective="draftParts.text" :pending-goal="goalDrafts.entries[draftKey]?.input" :waiting-for-turn="!!selectedId && firstTurnPending" :create-goal="createGoal" @close="goalOpen = false" @changed="applyGoal" @after-close="restoreComposerFocus" />
     <NativeSheet :open="projectPickerOpen" labelledby="project-picker-title" panel-class="settings-modal workspace-sheet" @close="projectPickerOpen = false" @after-close="newChat && restoreComposerFocus()">
       <div class="modal-heading"><h2 id="project-picker-title">{{ pickerSource ? '选择项目' : '选择来源聊天' }}</h2><button type="button" class="icon-button" aria-label="关闭新建选择" @click="projectPickerOpen = false"><Close aria-hidden="true" /></button></div>
       <div v-if="!pickerSource" class="settings-cluster">

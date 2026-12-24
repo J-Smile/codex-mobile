@@ -13,17 +13,20 @@ fn composer_preview_uses_only_the_latest_selection_of_an_unambiguous_owner() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let history = codex_mobile_bridge::history::History::new(home.to_owned());
-    assert!(history.composer_model().is_none());
+    assert!(history.composer_preview().unwrap_or_default()["composerModel"].is_null());
     let legacy = json!({"electron-owner-atoms:signed-out":{
         "composer-recent-model-configurations-v1":[{"model":"legacy","reasoningEffort":"low"}]
     }});
     std::fs::write(home.join(".codex-global-state.json"), legacy.to_string()).unwrap();
-    assert_eq!(history.composer_model().unwrap()["model"], "legacy");
+    assert_eq!(
+        history.composer_preview().unwrap()["composerModel"]["model"],
+        "legacy"
+    );
 
     let db = Connection::open(home.join(".codex-global-state.sqlite")).unwrap();
     db.execute_batch("CREATE TABLE settings(scope TEXT,key TEXT,value TEXT)")
         .unwrap();
-    assert!(history.composer_model().is_none());
+    assert!(history.composer_preview().unwrap_or_default()["composerModel"].is_null());
     let recent = json!([
         {"model":"gpt-fixture","reasoningEffort":"max","serviceTier":"private"},
         {"model":"earlier","reasoningEffort":"low"}
@@ -34,24 +37,55 @@ fn composer_preview_uses_only_the_latest_selection_of_an_unambiguous_owner() {
         [recent.to_string()],
     )
     .unwrap();
+    db.execute(
+        "INSERT INTO settings VALUES('electron-owner-atoms:signed-out','agent-mode-by-host-id',?)",
+        [json!({"local":"full-access","remote":"read-only"}).to_string()],
+    )
+    .unwrap();
     assert_eq!(
-        history.composer_model(),
-        Some(json!({"model":"gpt-fixture","reasoningEffort":"max"}))
+        history.composer_preview(),
+        Some(
+            json!({"composerModel":{"model":"gpt-fixture","reasoningEffort":"max"},"composerPermission":"full-access"})
+        )
     );
     db.execute(
         "INSERT INTO settings VALUES('electron-owner-atoms:other','another-setting','{}')",
         [],
     )
     .unwrap();
-    assert!(history.composer_model().is_none());
+    assert!(history.composer_preview().unwrap_or_default()["composerModel"].is_null());
+    assert!(history.composer_preview().unwrap_or_default()["composerPermission"].is_null());
     db.execute(
         "DELETE FROM settings WHERE scope='electron-owner-atoms:other'",
         [],
     )
     .unwrap();
+    for (mode, expected) in [
+        ("auto", json!("workspace-write")),
+        ("read-only", json!("read-only")),
+        ("custom", Value::Null),
+        ("full-access", json!("full-access")),
+    ] {
+        db.execute(
+            "UPDATE settings SET value=? WHERE key='agent-mode-by-host-id'",
+            [json!({"local":mode}).to_string()],
+        )
+        .unwrap();
+        let preview = history.composer_preview().unwrap();
+        assert_eq!(preview["composerPermission"], expected);
+        assert_eq!(preview["composerModel"]["model"], "gpt-fixture");
+    }
     for bad in ["invalid", "[]", r#"[{"model":"invalid model"}]"#] {
-        db.execute("UPDATE settings SET value=?", [bad]).unwrap();
-        assert!(history.composer_model().is_none());
+        db.execute(
+            "UPDATE settings SET value=? WHERE key='composer-recent-model-configurations-v1'",
+            [bad],
+        )
+        .unwrap();
+        assert_eq!(
+            history.composer_preview().unwrap()["composerPermission"],
+            "full-access"
+        );
+        assert!(history.composer_preview().unwrap_or_default()["composerModel"].is_null());
     }
 }
 

@@ -191,6 +191,25 @@ pub(crate) fn model_efforts(catalog: &Value) -> Option<Vec<String>> {
     (!efforts.is_empty()).then_some(efforts)
 }
 
+pub(crate) fn model_option(row: &Value, efforts: &[String]) -> Option<Value> {
+    let model = row["model"]
+        .as_str()
+        .filter(|v| crate::config::valid_model(v))?;
+    if row["hidden"] == true {
+        return None;
+    }
+    let supported = row["supportedReasoningEfforts"].as_array()?;
+    let levels: Vec<_> = efforts
+        .iter()
+        .filter(|level| {
+            supported
+                .iter()
+                .any(|entry| entry["reasoningEffort"].as_str() == Some(level.as_str()))
+        })
+        .collect();
+    Some(serde_json::json!({"model":model,"efforts":levels}))
+}
+
 pub(crate) fn navigation_supported(catalog: &Value) -> bool {
     catalog["tools"].as_array().is_some_and(|tools| {
         tools.iter().any(|tool| {
@@ -247,6 +266,30 @@ pub(crate) fn management_supported(catalog: &Value, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn visible_models_use_only_efforts_supported_by_both_interfaces() {
+        let efforts = vec!["low".to_string(), "high".to_string(), "max".to_string()];
+        let mut row = serde_json::json!({
+            "model":"fixture-model","displayName":"label","supportedReasoningEfforts":[
+                {"reasoningEffort":"high"},{"reasoningEffort":"ultra"},{"reasoningEffort":"low"}
+            ]
+        });
+        assert_eq!(
+            model_option(&row, &efforts),
+            Some(serde_json::json!({"model":"fixture-model","efforts":["low","high"]}))
+        );
+        row["hidden"] = Value::Bool(true);
+        assert!(model_option(&row, &efforts).is_none());
+        row["hidden"] = Value::Bool(false);
+        row["supportedReasoningEfforts"] = serde_json::json!([]);
+        assert_eq!(
+            model_option(&row, &efforts).unwrap()["efforts"],
+            serde_json::json!([])
+        );
+        row["model"] = serde_json::json!("bad id");
+        assert!(model_option(&row, &efforts).is_none());
+    }
+
     #[test]
     fn navigation_requires_its_own_confirmed_tool_contract() {
         let mut catalog = serde_json::json!({"tools":[{

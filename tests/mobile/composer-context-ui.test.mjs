@@ -235,3 +235,25 @@ test('关闭搜索防抖和卸载在途读取均结束当前寿命，不额外�
   assert.deepEqual(app.catalog.value.files, []);
   assert.equal(app.error.value, '');
 });
+
+test('斜杠不触发上下文查询，方向键循环选择，输入法和换行不执行命令', async t => {
+  const f = fixture(t, { inlineQuery: '', open: true, commands: [{ id: 'model' }, { id: 'plan' }] }, async () => references);
+  t.mock.timers.tick(200);
+  assert.equal(f.calls.length + f.chatCalls.length, 0);
+  const key = (key, options) => f.app.navigate({ key, preventDefault() {}, ...options });
+  key('ArrowUp');
+  await settled();
+  key('Enter', { isComposing: true });
+  key('Enter', { shiftKey: true });
+  assert.deepEqual(f.events, []);
+  key('Tab');
+  assert.deepEqual(f.events, [['command', 'plan']]);
+  f.props.commands = undefined;
+  f.props.inlineQuery = 'review';
+  await settled();
+  t.mock.timers.tick(150);
+  await settled();
+  assert.equal(f.calls.length, 1);
+  key('Enter');
+  assert.deepEqual(f.events.at(-1), ['select', file.mention]);
+});

@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
 import { Close, EditPen, Loading, Refresh, VideoPause, VideoPlay } from '@element-plus/icons-vue';
 import { request, threadUrl } from '../../api';
 import NativeSheet from '../../components/NativeSheet.vue';
 import { goalStatusLabels, matchesGoal, type GoalInput, type GoalState, type ThreadGoal } from './goals';
 
+const DesktopComposerPopover = defineAsyncComponent(() => import('../composer/DesktopComposerPopover.vue'));
 const props = defineProps<{
-  open: boolean;
+  anchor?: HTMLElement; open: boolean;
   threadId: string;
   goal?: ThreadGoal | null;
   completedGoal?: ThreadGoal | null;
@@ -106,6 +107,10 @@ watch([() => props.goal, () => props.completedGoal], ([value, completed]) => {
   if (completed !== undefined) completedGoal.value = completed;
   if (value?.status === 'complete') formOpen.value = false;
 }, { deep: true });
+// 目标服务异步就绪时，浮层可能已经把焦点放在关闭按钮上。
+watch(objectiveInput, field => {
+  if (props.anchor && props.open && field) field.focus({ preventScroll: true });
+}, { flush: 'post' });
 onBeforeUnmount(() => reader?.abort());
 
 async function edit(newGoal = false) {
@@ -191,7 +196,7 @@ async function endGoal() {
 </script>
 
 <template>
-  <NativeSheet :open="open" :labelledby="titleId" :dismissible="!busy" panel-class="settings-modal goal-panel" @close="emit('close')" @after-close="emit('after-close')">
+  <component :is="anchor ? DesktopComposerPopover : NativeSheet" :anchor="anchor" :open="open" :labelledby="titleId" :dismissible="!busy" panel-class="settings-modal goal-panel" @close="emit('close')" @after-close="emit('after-close')">
     <section class="goal-content">
     <header class="modal-heading"><h2 :id="titleId">目标</h2><button type="button" class="icon-button" aria-label="关闭目标" :disabled="!!busy" @click="emit('close')"><Close /></button></header>
     <p v-if="loading" class="goal-description" role="status">{{ threadId ? '正在读取目标…' : '正在连接目标服务…' }}</p>
@@ -227,7 +232,7 @@ async function endGoal() {
       <form v-if="formOpen" :aria-busy="busy === 'saving'" @submit.prevent="save">
         <p v-if="waitingForTurn" class="goal-description" role="status">聊天已创建，正在确认首条消息。</p>
         <label :for="titleId + '-objective'">{{ editingExisting ? '目标内容' : '希望完成什么' }}</label>
-        <textarea :id="titleId + '-objective'" ref="objectiveInput" v-model="objective" rows="4" :disabled="!!busy" required placeholder="描述希望达成的结果" />
+        <textarea :id="titleId + '-objective'" ref="objectiveInput" :autofocus="!!anchor" v-model="objective" rows="4" :disabled="!!busy" required placeholder="描述希望达成的结果" />
         <label :for="titleId + '-budget'">Token 预算<span class="goal-optional">选填</span></label>
         <input :id="titleId + '-budget'" v-model="tokenBudget" type="number" min="1" step="1" inputmode="numeric" :disabled="!!busy" :aria-invalid="!budgetValid" :aria-describedby="titleId + '-budget-hint'" placeholder="不设预算" />
         <p :id="titleId + '-budget-hint'" class="goal-description">{{ budgetValid ? editingExisting ? '留空会取消当前预算。' : '留空不设置 Token 预算。' : '请输入正整数，或留空不设预算。' }}</p>
@@ -239,7 +244,7 @@ async function endGoal() {
       <p v-if="actionError" class="error-text" role="alert">{{ actionError }}</p>
     </template>
     </section>
-  </NativeSheet>
+  </component>
 </template>
 
 <style scoped>
@@ -269,5 +274,11 @@ async function endGoal() {
 .goal-optional { margin-left: 8px; color: var(--muted); font-size: 12px; font-weight: 400; }
 .goal-content :is(.primary-button, .secondary-button) > svg { width: 16px; height: 16px; flex: none; }
 .goal-form-actions { margin-top: 20px; }
+.composer-popover .goal-content form > label { margin: 10px 0 6px; }
+.composer-popover .goal-content form :is(textarea, input) { padding: 8px 10px; font-size: 14px; }
+.composer-popover .goal-content textarea { min-height: 84px; }
+.composer-popover .goal-content input { min-height: 40px; }
+.composer-popover .goal-form-actions { margin-top: 12px; }
+.composer-popover .goal-form-actions .primary-button { min-height: 40px; padding: 8px; font-size: 14px; }
 .goal-read-error { padding-top: 8px; }
 </style>

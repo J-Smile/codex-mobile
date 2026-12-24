@@ -196,6 +196,14 @@
 .desktop-workspace .composer-input { min-height: 48px; padding: 8px 6px; font-size: 15px; line-height: 24px; transition: none; }
 .desktop-workspace .composer .composer-input[data-empty="true"]::before { color: color-mix(in srgb, var(--muted) 92%, var(--page)); }
 :root[data-theme="dopamine"] .desktop-workspace .composer-input[data-empty="true"]::before { color: var(--muted); }
+.desktop-workspace .mode-chip {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 30px; margin-inline-start: 4px;
+  padding: 4px 9px; border: 0; border-radius: 999px; background: var(--selected); color: var(--text);
+  font: inherit; font-size: 13px; white-space: nowrap;
+}
+.desktop-workspace .mode-chip svg { width: 14px; height: 14px; }
+@media (pointer: coarse) { .desktop-workspace .mode-chip { min-height: 44px; } }
+.desktop-workspace .composer-toolbar { container: composer-toolbar / inline-size; }
 .desktop-workspace .composer-toolbar .permission-control { font-size: 13px; }
 .desktop-workspace .composer-toolbar .permission-control svg { width: 16px; height: 16px; }
 .desktop-workspace .composer .composer-toolbar .model-button {
@@ -249,7 +257,7 @@
 :root[data-desktop-workspace] .native-sheet-layer[open] { display: grid; place-items: center; padding: 20px; }
 :root[data-desktop-workspace] .native-sheet-panel { position: relative; inset: auto; max-height: 100%; border-bottom: 1px solid var(--border); border-radius: 16px; }
 :root[data-desktop-workspace] .native-sheet-handle { height: 28px; min-height: 28px; }
-:root[data-pointer-focus] .model-popover :is(button, input):focus-visible { outline: none; }
+:root[data-pointer-focus] .composer-popover :is(button, input):focus-visible { outline: none; }
 :root[data-desktop-workspace] .native-sheet-panel:has(.app-settings),
 :root[data-desktop-workspace] .app-settings,
 :root[data-desktop-workspace] .native-sheet-panel:has(.app-settings) .modal-heading { background: var(--page); }
@@ -262,6 +270,8 @@
   .app-shell.desktop-workspace { --workspace-gutter: 24px; --desktop-content-width: 792px; }
   .desktop-workspace .chat-header { padding-inline: 14px; gap: 6px; }
   .desktop-workspace .chat-host { max-width: 150px; padding-inline: 6px; }
+}
+@container composer-toolbar (max-width: 510px) {
   .desktop-workspace .composer .permission-control > span, .desktop-workspace .model-button:has(.channel-name) .model-effort { display: none; }
 }
 

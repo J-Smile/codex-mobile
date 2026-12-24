@@ -6,7 +6,7 @@ import { copyText } from './clipboard';
 import { requestItem, threadUrl } from '../../api';
 import { mediaUrl } from '../../relayMedia';
 import { previewFile } from './preview/filePreview';
-import { activityIconKind, activityPrefix as itemActivityPrefix, assistantMessageText, browserCompletionTitle, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning, questionReplyParts, questionReplyText, userMessageContent } from './itemPresentation';
+import { activityIconKind, activityPrefix as itemActivityPrefix, assistantMessageText, browserCompletionTitle, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning, questionReplyParts, questionReplyText, userMessageText } from './itemPresentation';
 import { isSubagentItem } from './subagentPresentation';
 import SubagentActivity from './SubagentActivity.vue';
 import FileDiff from './FileDiff.vue';
@@ -118,10 +118,7 @@ function markdown(text: string) {
   });
 }
 
-const userText = computed<string[]>(() => (item.value.content || [])
-  .filter((part: any) => part.type === 'text' || part.type === 'inputText')
-  .map((part: any) => userMessageContent(part.text || '',
-    (item.value.content || []).some((entry: any) => ['localImage', 'image'].includes(entry.type))).text));
+const userText = computed(() => userMessageText(item.value));
 const userReply = computed(() => {
   const parts = (creationRequest.value === undefined ? userText.value : [creationRequest.value]).map(questionReplyParts);
   return { answers: parts.flatMap(part => part.answers), text: parts.map(part => part.text).filter(Boolean).join('\n') };

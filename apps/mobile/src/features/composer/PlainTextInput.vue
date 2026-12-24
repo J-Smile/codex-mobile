@@ -70,6 +70,14 @@ function selectionStart() {
   return editorText(range.cloneContents()).replace(/\r\n?/g, '\n').length;
 }
 
+function setCaret(offset: number) {
+  const field = element.value;
+  if (!field || field.ownerDocument.activeElement !== field) return;
+  sync();
+  const node = field.firstChild;
+  if (node instanceof Text) field.ownerDocument.getSelection()?.collapse(node, Math.min(offset, node.length));
+}
+
 function isEditing() {
   const field = element.value;
   return !!field && (composing || field.ownerDocument.activeElement === field);
@@ -93,7 +101,7 @@ function captureFocus() {
 
 watch(() => props.modelValue, sync, { flush: 'post' });
 onMounted(sync);
-defineExpose({ element, selectionStart, isEditing, captureFocus, sync, focus: (options?: FocusOptions) => element.value?.focus(options), blur: () => element.value?.blur() });
+defineExpose({ element, selectionStart, setCaret, isEditing, captureFocus, sync, focus: (options?: FocusOptions) => element.value?.focus(options), blur: () => element.value?.blur() });
 </script>
 
 <template>

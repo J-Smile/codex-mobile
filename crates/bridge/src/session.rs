@@ -295,6 +295,28 @@ impl Session {
             .filter(|connection| connection.is_alive() && connection.owner_valid())
             .and_then(|connection| crate::native::model_efforts(&connection.tool_catalog()))
     }
+    // 复用当前共享实例。仅有 App Tools 时不能用它调用 App Server。
+    pub(crate) async fn model_catalog(&self, efforts: &[String]) -> Option<Vec<Value>> {
+        let connection = self.current.read().unwrap().clone()?;
+        if connection.is_native() || !connection.is_alive() {
+            return None;
+        }
+        let mut models = Vec::new();
+        let mut params = json!({});
+        loop {
+            let page = connection.rpc("model/list", params).await.ok()?;
+            for row in page["data"].as_array()? {
+                if let Some(model) = crate::native::model_option(row, efforts) {
+                    models.push(model);
+                }
+            }
+            let Some(cursor) = page["nextCursor"].as_str().filter(|v| !v.is_empty()) else {
+                break;
+            };
+            params = json!({"cursor":cursor});
+        }
+        (!models.is_empty()).then_some(models)
+    }
     pub fn require(&self, capability: &str) -> Result<()> {
         let capabilities = self.capabilities();
         if capabilities[capability] != true {

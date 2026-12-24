@@ -7,7 +7,7 @@ import { request, threadUrl } from '../../api';
 import NativeSheet from '../../components/NativeSheet.vue';
 
 const SettingsSelect = defineAsyncComponent(() => import('../../../../../shared/SettingsSelect.vue'));
-const DesktopModelPopover = defineAsyncComponent(() => import('./DesktopModelPopover.vue'));
+const DesktopComposerPopover = defineAsyncComponent(() => import('../composer/DesktopComposerPopover.vue'));
 type Recipient = { id: string; name: string; keyId?: string };
 const props = defineProps<{ thread: DesktopThread | null; connected: boolean; newThread?: boolean; selection: MessageModel; channelLocked?: boolean | string; desktop?: boolean;
   routingEnabled?: boolean; refresh?: number; hasDraft?: boolean; sending?: boolean; recipient?: Recipient }>();
@@ -22,7 +22,10 @@ const effort = ref('');
 type ComposerModel = { model: string; reasoningEffort?: string | null };
 const composerModel = ref<ComposerModel | null>();
 const recentModels = ref<string[]>([]);
-const efforts = ref<string[]>([]);
+type ModelOption = { model: string; efforts: string[] };
+const catalog = ref<ModelOption[]>([]);
+const connectionEfforts = ref<string[]>([]);
+const composerPermission = ref<string>();
 const customModel = ref(false);
 type Routing = {
   channels: { id: string; name: string }[];
@@ -89,23 +92,29 @@ function destination() {
   if (props.selection.channelId) return { channelId: current.value.id };
   return { channelId: current.value.id, expectedChannelId: current.value.id };
 }
-defineExpose({ destination, review: () => { open.value = true; } });
+defineExpose({ destination, composerPermission, review: () => { open.value = true; } });
 const inheritLabel = computed(() => props.newThread ? '桌面默认' : '沿用当前对话');
 const modelName = (value: string) => value.replace(/^gpt-/, '').replace(/(^|[- ])([a-z])/g, (_, prefix, char) => (prefix ? ' ' : '') + char.toUpperCase());
 const effortName = (value: string) => ({ none: '无', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: props.desktop ? 'Max' : '最高', ultra: props.desktop ? 'Ultra' : '超高' }[value] || value);
 // 桌面最近一次选择仅供预览，不能写入首轮的显式覆盖。
 const currentModel = computed(() => (props.newThread ? composerModel.value : props.thread)?.model || '');
+const efforts = computed(() => catalog.value.find(item => item.model === (model.value.trim() || currentModel.value))?.efforts ?? connectionEfforts.value);
+const inheritedEffort = computed(() => (props.newThread ? composerModel.value : props.thread)?.reasoningEffort || '');
 const currentEffort = computed(() => {
-  if (!props.newThread) return props.thread?.reasoningEffort || '';
-  const recent = composerModel.value?.reasoningEffort;
-  return recent && (!loaded.value || efforts.value.includes(recent)) ? recent : '';
+  if (model.value && model.value !== currentModel.value) return '';
+  return !loaded.value || efforts.value.includes(inheritedEffort.value) ? inheritedEffort.value : '';
 });
 const modelLabel = computed(() => {
   const id = props.selection.model || currentModel.value;
   if (label.value && !props.desktop && id.startsWith('gpt-')) return 'GPT-' + id.slice(4);
   return modelName(id || (props.newThread ? '桌面默认' : 'Codex'));
 });
-const effortLabel = computed(() => effortName(props.selection.thinking || currentEffort.value));
+const effortLabel = computed(() => {
+  if (props.selection.thinking) return effortName(props.selection.thinking);
+  if (props.selection.model && props.selection.model !== currentModel.value) return '';
+  const supported = catalog.value.find(item => item.model === currentModel.value)?.efforts ?? connectionEfforts.value;
+  return !loaded.value || supported.includes(inheritedEffort.value) ? effortName(inheritedEffort.value) : '';
+});
 let optionsRequest: AbortController | undefined;
 let disposed = false;
 async function readOptions(background = false) {
@@ -124,9 +133,10 @@ async function readOptions(background = false) {
     if (!props.newThread && props.thread?.id) query.set('threadId', props.thread.id);
     if (background) query.set('routing', '1');
     const url = '/api/model-options' + (query.size ? '?' + query : '');
-    const data = await request<{ composerModel?: ComposerModel | null; recentModels: string[]; efforts: string[]; routing?: Routing }>(url, { signal: controller.signal });
+    const data = await request<{ composerModel?: ComposerModel | null; composerPermission?: string; models?: ModelOption[]; recentModels: string[]; efforts: string[]; routing?: Routing }>(url, { signal: controller.signal });
     if (controller.signal.aborted) return;
     composerModel.value = data.composerModel;
+    composerPermission.value = data.composerPermission;
     routing.value = data.routing;
     if (props.routingEnabled !== undefined && !!data.routing !== props.routingEnabled) emit('routing', !!data.routing);
     checked.value = true;
@@ -135,11 +145,16 @@ async function readOptions(background = false) {
     channel.value = !props.newThread && !canChoose.value ? '' : currentId.value;
     if (background) return;
     recentModels.value = [...new Set([currentModel.value, ...data.recentModels].filter((value): value is string => !!value))];
-    efforts.value = data.efforts;
-    customModel.value = !!model.value && !recentModels.value.includes(model.value);
+    catalog.value = data.models ?? [];
+    connectionEfforts.value = data.efforts;
+    customModel.value = !!model.value && !modelIds.value.includes(model.value);
     loaded.value = true;
   } catch (failure) {
     if (!controller.signal.aborted) {
+      if (props.newThread) {
+        composerModel.value = undefined;
+        composerPermission.value = undefined;
+      }
       checked.value = false;
       error.value = (failure as Error).message;
     }
@@ -160,17 +175,25 @@ watch(open, value => {
   }
 });
 watch([() => props.routingEnabled, () => props.refresh, () => props.connected], ([enabled, refresh, connected], old) => {
-  if (!connected || saving.value || (old.length && enabled !== old[0] && checked.value)) return;
+  if (!connected) {
+    optionsRequest?.abort();
+    composerModel.value = undefined;
+    composerPermission.value = undefined;
+    checked.value = loading.value = checking.value = false;
+    return;
+  }
+  if (saving.value || (old.length && enabled !== old[0] && checked.value)) return;
   if (props.newThread || enabled || uncertain.value || props.selection.channelId || props.recipient || (old.length && refresh !== old[1])) {
     void readOptions(!open.value);
   }
 }, { immediate: true });
 onBeforeUnmount(() => { disposed = true; optionsRequest?.abort(); });
+const modelIds = computed(() => catalog.value.length ? catalog.value.map(item => item.model) : recentModels.value);
 const modelOptions = computed(() => {
   const suffix = props.newThread ? (props.desktop ? '' : '（最近）') : '（当前）';
   return [
     { id: '', name: currentModel.value ? modelName(currentModel.value) + suffix : inheritLabel.value },
-    ...recentModels.value.map(id => ({ id, name: modelName(id) + (!suffix && id === currentModel.value ? '（指定）' : '') })),
+    ...modelIds.value.map(id => ({ id, name: modelName(id) + (!suffix && id === currentModel.value ? '（指定）' : '') })),
     { id: '__custom__', name: '输入模型 ID…' },
   ];
 });
@@ -197,6 +220,9 @@ const modelChoice = computed({
     model.value = customModel.value ? '' : selected;
   },
 });
+watch(model, () => {
+  if (loaded.value && effort.value && !efforts.value.includes(effort.value)) effort.value = '';
+}, { flush: 'sync' });
 async function save() {
   if (fieldsDisabled.value || saving.value) return;
   const value = model.value.trim();
@@ -252,13 +278,13 @@ async function save() {
     <span v-if="label" class="channel-name">{{ label }}</span><span v-if="label" aria-hidden="true">·</span>
     <span class="model-name">{{ modelLabel }}</span><span v-if="!label" class="model-effort">{{ effortLabel }}</span><ArrowDown />
   </button>
-  <component :is="desktop ? DesktopModelPopover : NativeSheet" :open="open" :dismissible="!saving"
-    v-bind="desktop ? {} : { labelledby: 'model-title', panelClass: 'settings-modal' }"
+  <component :is="desktop ? DesktopComposerPopover : NativeSheet" :open="open" :dismissible="!saving"
+    v-bind="desktop ? { align: 'end' as const, label: '模型与思考强度' } : { labelledby: 'model-title', panelClass: 'settings-modal' }"
     @open="open = true" @close="open = false" @after-close="presented = false">
     <template #trigger>
       <button type="button" class="model-button" :disabled="!connected || sending" aria-label="模型与思考强度" :title="[label, modelLabel, effortLabel].filter(Boolean).join(' · ')">
         <span v-if="label" class="channel-name">{{ label }}</span><span v-if="label" aria-hidden="true">·</span>
-        <span class="model-name">{{ modelLabel }}</span><span v-if="effortLabel" class="model-effort">{{ effortLabel }}</span>
+        <span class="model-name">{{ modelLabel }}</span><span v-if="effortLabel" class="model-effort">{{ effortLabel }}</span><ArrowDown />
       </button>
     </template>
     <div v-if="!desktop" class="modal-heading"><h2 id="model-title">模型与思考强度</h2><button class="icon-button" :disabled="saving" aria-label="关闭模型设置" @click="open = false"><Close /></button></div>
@@ -325,6 +351,7 @@ async function save() {
           <option v-for="item in effortOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
         </select>
       </div>
+      <p v-if="loaded && effort && !efforts.includes(effort)" class="error-text small">当前模型不支持所选强度，请重新选择或恢复默认。</p>
       <p v-if="error" class="error-text" role="alert">{{ error }}</p>
       <p v-if="!connected" class="muted small" role="status">连接恢复后可选择模型。</p>
       <button v-if="!loaded && error" type="button" class="primary-button" :disabled="!connected" @click="readOptions()">重新读取选项</button>

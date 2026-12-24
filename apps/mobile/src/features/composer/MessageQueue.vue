@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, Teleport, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { Close, Loading } from '@element-plus/icons-vue';
 import { ArrowDown, ArrowUp, Ellipsis, ListEnd, Pencil, Send, Trash2 } from '@lucide/vue';
 import type { QueueSnapshot } from '../../types';
@@ -11,8 +11,8 @@ import { mediaUrl } from '../../relayMedia';
 import NativeSheet from '../../components/NativeSheet.vue';
 import { menuKeys } from '../../components/menuKeys';
 
-const props = defineProps<{ threadId: string; queue: QueueSnapshot | null; loading: boolean; busy: boolean; error: string; actions: QueueActions; disabled?: boolean; desktop?: boolean; capabilities?: Record<string, boolean>; active?: boolean }>();
-const emit = defineEmits<{ reload: [] }>();
+const props = defineProps<{ editorHost?: HTMLElement; threadId: string; queue: QueueSnapshot | null; loading: boolean; busy: boolean; error: string; actions: QueueActions; disabled?: boolean; desktop?: boolean; capabilities?: Record<string, boolean>; active?: boolean }>();
+const emit = defineEmits<{ reload: []; edited: [] }>();
 const queueElement = ref<HTMLElement>();
 const menu = ref<HTMLElement>();
 const menuMessage = ref('');
@@ -25,6 +25,16 @@ const queueBlocked = computed(() => !!props.queue?.error || !!props.queue?.messa
 const canEdit = computed(() => props.capabilities?.queueEdit && !locked.value && !queueBlocked.value);
 const editing = ref<{ id: string; prompt: string; prefix: string; contexts: DraftContext[]; revision: string }>();
 const editingOpen = ref(false);
+const editor = ref<HTMLTextAreaElement>();
+defineExpose({ editingOpen });
+watch(editingOpen, open => {
+  if (!props.desktop) return;
+  if (open) void nextTick(() => editor.value?.focus({ preventScroll: true }));
+  else {
+    editing.value = undefined;
+    void nextTick(() => emit('edited'));
+  }
+});
 const editingMessage = computed(() => props.queue?.messages.find(message => message.id === editing.value?.id));
 const editingChanged = computed(() => !!editing.value && props.queue?.revision !== editing.value.revision);
 const latestContent = computed(() => {
@@ -32,7 +42,7 @@ const latestContent = computed(() => {
   return splitDraftContext(userMessageContent(message?.prompt || '', !!message?.attachmentCount).text);
 });
 function edit(message: { id: string; prompt: string; attachmentCount?: number }) {
-  if (!canEdit.value) return;
+  if (!canEdit.value || editingOpen.value) return;
   menu.value?.hidePopover();
   const content = userMessageContent(message.prompt, !!message.attachmentCount);
   if (props.queue) {
@@ -102,7 +112,7 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
     <p v-if="queue?.error" class="queue-error small" role="alert">{{ queue.error }}</p>
     <p v-if="loading" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</p>
     <p v-if="error" class="queue-error small" role="alert">{{ error }} <button type="button" class="text-button" :disabled="busy || loading" @click="emit('reload')">重新读取</button></p>
-    <ol class="queue-list">
+    <ol class="queue-list" :inert="desktop && editingOpen">
       <li v-for="(message, index) in rows" :key="message.id" class="queue-row">
         <ListEnd class="queue-row-icon" aria-hidden="true" />
         <div class="queued-content" :class="{ editable: canEdit }" :title="message.preview.text" @click="edit(message)">
@@ -134,11 +144,13 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
       </template>
     </div>
   </Teleport>
-  <NativeSheet :open="editingOpen" labelledby="queue-edit-title" panel-class="settings-modal" :dismissible="!busy" @close="closeEditor" @after-close="editing = undefined">
-    <form v-if="editing" class="queue-edit-form" :aria-busy="busy" @submit.prevent="save">
+  <component v-if="!desktop || editingOpen && editorHost" :is="desktop ? Teleport : NativeSheet"
+    v-bind="desktop ? { to: editorHost } : { open: editingOpen, labelledby: 'queue-edit-title', panelClass: 'settings-modal', dismissible: !busy }"
+    @close="closeEditor" @after-close="editing = undefined">
+    <form v-if="editing" class="queue-edit-form" :class="{ 'desktop-editor': desktop }" aria-labelledby="queue-edit-title" :aria-busy="busy" @keydown.esc="desktop && !$event.isComposing && closeEditor()" @submit.prevent="save">
       <header class="modal-heading"><h2 id="queue-edit-title">编辑待执行消息</h2><button type="button" class="icon-button" aria-label="关闭队列编辑" :disabled="busy" @click="closeEditor"><Close /></button></header>
       <div v-if="editing.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in editing.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
-      <textarea v-model="editing.prompt" aria-label="待执行内容" class="queue-editor" :disabled="disabled || busy" autofocus />
+      <textarea ref="editor" v-model="editing.prompt" aria-label="待执行内容" class="queue-editor" :disabled="disabled || busy" autofocus />
       <div v-if="rows.find(message => message.id === editing?.id)?.imageUrls.length" class="queued-images"><img v-for="(url, index) in rows.find(message => message.id === editing?.id)?.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" /></div>
       <div v-if="!editingMessage" class="queue-edit-recovery" role="status"><p>消息已执行或移除</p></div>
       <div v-else-if="editingChanged" class="queue-edit-recovery" role="status">
@@ -152,7 +164,7 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
       <div class="queue-edit-actions"><button type="button" class="secondary-button" :disabled="busy" @click="closeEditor">取消</button>
       <button type="submit" class="primary-button" :disabled="!canEdit || !editingMessage || editingChanged"><Loading v-if="busy" class="is-spin" />{{ busy ? '正在保存…' : '保存' }}</button></div>
     </form>
-  </NativeSheet>
+  </component>
 </template>
 
 <style scoped>
@@ -166,6 +178,17 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
 .queue-actions .icon-button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .queue-error { color: var(--muted); }
 .queue-edit-form { display: flex; flex-direction: column; gap: 16px; }
+.desktop-editor {
+  min-height: 0; max-height: 45dvh; overflow: auto; overscroll-behavior: contain;
+  width: 100%; max-width: 780px; margin: 0 auto; padding: 10px 14px; gap: 8px;
+  border-radius: 16px; background: var(--page); box-shadow: inset 0 0 0 1px var(--border);
+}
+.desktop-editor .modal-heading { margin: 0; }
+.desktop-editor .modal-heading h2 { font-size: 14px; }
+.desktop-editor .modal-heading .icon-button { width: 32px; height: 32px; }
+.desktop-editor .queue-editor { min-height: 68px; padding: 6px; border: 0; background: transparent; }
+.desktop-editor .queue-edit-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.desktop-editor .queue-edit-actions button { width: auto; min-height: 34px; padding: 6px 16px; font-size: 14px; }
 .queue-edit-form > p { margin: 0; }
 .queue-edit-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .queue-edit-actions .primary-button { margin: 0; }
@@ -211,6 +234,7 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
   .queue-actions [aria-haspopup="menu"] { padding-inline: 4px 16px; }
 }
 @media (pointer: coarse) {
+  .desktop-editor .queue-edit-actions button, .desktop-editor .modal-heading .icon-button { min-width: 44px; min-height: 44px; }
   .desktop-queue { min-height: 44px; }
   .desktop-queue .queue-actions .icon-button { min-width: 44px; min-height: 44px; }
   .desktop-queue-menu.composer-menu button { min-height: 44px; }

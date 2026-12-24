@@ -55,6 +55,13 @@ export function questionReplyText(text: string) {
   return [...reply.answers.map(answer => [answer.question, answer.answer].filter(Boolean).join('\n')), reply.text].filter(Boolean).join('\n\n');
 }
 
+export function userMessageText(item: ThreadItem): string[] {
+  const content = item.content || [];
+  const hasImages = content.some((part: { type: string }) => ['localImage', 'image'].includes(part.type));
+  return content.filter((part: { type: string }) => part.type === 'text' || part.type === 'inputText')
+    .map((part: { text?: string }) => userMessageContent(part.text || '', hasImages).text);
+}
+
 export function userMessageContent(text: string, hasAttachments: boolean) {
   const envelope = hasAttachments && /^\s*# Files mentioned by the user:[\s\S]*?\r?\n## My request:\r?\n/.exec(text);
   if (!envelope) return { prefix: '', text };

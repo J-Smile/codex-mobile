@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, ref, watch } from 'vue';
 import { ArrowDown, Close, Loading } from '@element-plus/icons-vue';
 import { delegationPrompt, type DelegationRequest, type SubagentTarget } from './subagentDelegation';
 import NativeSheet from '../../components/NativeSheet.vue';
 
+const DesktopComposerPopover = defineAsyncComponent(() => import('./DesktopComposerPopover.vue'));
 const props = withDefaults(defineProps<{
-  open: boolean;
+  anchor?: HTMLElement; open: boolean;
   targets: SubagentTarget[];
   initialTask?: string;
   busy?: boolean;
@@ -39,7 +40,7 @@ watch(() => props.queueSupported, supported => { if (supported === false) mode.v
 </script>
 
 <template>
-  <NativeSheet :open="open" labelledby="delegation-title" :dismissible="!busy" panel-class="settings-modal" @close="close" @after-close="emit('after-close')">
+  <component :is="anchor ? DesktopComposerPopover : NativeSheet" :anchor="anchor" :open="open" labelledby="delegation-title" :dismissible="!busy" panel-class="settings-modal" @close="close" @after-close="emit('after-close')">
       <section class="delegation-sheet">
         <div class="modal-heading">
           <h2 id="delegation-title">交给子智能体</h2>
@@ -73,7 +74,7 @@ watch(() => props.queueSupported, supported => { if (supported === false) mode.v
           </button>
         </form>
       </section>
-  </NativeSheet>
+  </component>
 </template>
 
 <style scoped>
@@ -88,5 +89,10 @@ watch(() => props.queueSupported, supported => { if (supported === false) mode.v
 .delegation-task:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .delegation-hint { margin: 12px 0 20px; }
 .delegation-sheet form > label { margin-block: 12px 8px; font-weight: 600; }
+.composer-popover .delegation-options { margin: 10px 0; }
+.composer-popover .delegation-field-row { min-height: 44px; }
+.composer-popover .delegation-field-row select { font-size: 14px; }
+.composer-popover .delegation-task { min-height: 84px; padding: 8px 10px; font-size: 14px; }
+.composer-popover .delegation-sheet .primary-button { min-height: 40px; margin-top: 10px; padding: 8px; font-size: 14px; }
 @media (max-height: 450px) { .delegation-task { min-height: 84px; } }
 </style>

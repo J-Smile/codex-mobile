@@ -495,8 +495,9 @@ function permissionFixture(t) {
   const state = scope.run(() => module.exports.default.setup(props, { expose() {} }));
   t.after(() => { cleanup.forEach(fn => fn()); scope.stop(); });
   const icon = () => vue.h('svg');
-  const view = { ...module.exports.default, template: permissionTemplate.template.content, setup: () => ({ ...state }),
-    components: { NativeSheet: (_, { slots }) => slots.default(), Check: icon, Close: icon, Loading: icon, Lock: icon, Warning: icon } };
+  const view = { ...module.exports.default, template: permissionTemplate.template.content,
+    setup: () => ({ ...state, NativeSheet: (_, { slots }) => slots.default() }),
+    components: { Check: icon, Close: icon, Loading: icon, Lock: icon, Warning: icon } };
   return { props, state, requests, async open() { state.open.value = true; await settled(); }, async render() {
     const html = await renderToString(vue.createSSRApp(view, props));
     return { html, radios: html.match(/<input type="radio"[^>]*>/g) ?? [], footer: html.match(/<footer[^>]*>(.*?)<\/footer>/s)?.[1] };
@@ -579,4 +580,20 @@ test('切换对话会取消读取并保持退场内容，旧响应不能选中�
   f.requests[1].reject(new Error('连接中断'));
   await settled();
   assert.match((await f.render()).footer, /重新读取权限/);
+});
+
+test('桌面新聊天只展示已知权限预览，不发出修改，切到已有聊天按实际权限显示', async t => {
+  const f = permissionFixture(t);
+  Object.assign(f.props, { desktop: true, newThread: true, preview: 'auto-unknown' });
+  await settled();
+  assert.equal(f.state.label.value, '桌面默认');
+  f.props.preview = 'workspace-write';
+  await f.open();
+  assert.equal(f.state.label.value, '工作区访问');
+  await f.state.apply();
+  assert.equal(f.requests.length, 0);
+  f.props.newThread = false;
+  await settled();
+  assert.equal(f.state.label.value, '完全访问');
+  assert.equal(f.state.open.value, false);
 });
