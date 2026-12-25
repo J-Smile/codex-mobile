@@ -104,6 +104,14 @@ async function expand() {
   if (active.value && key === draft.value?.requestKey && !minimized.value) (responseBody.value || panel.value)?.focus({ preventScroll: true });
 }
 
+defineExpose({
+  async showRequest(id: string) {
+    replies.select(id);
+    await nextTick();
+    if (active.value?.id === id) await expand();
+  },
+});
+
 function minimize() {
   if (!draft.value || draft.value.busy) return;
   draft.value.minimized = true;

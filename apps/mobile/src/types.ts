@@ -1,6 +1,4 @@
 export interface MessageModel {
-  channelId?: string;
-  channelKeyId?: string;
   model?: string;
   thinking?: string;
 }

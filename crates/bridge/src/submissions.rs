@@ -1,5 +1,4 @@
 use crate::{
-    channels::Destination,
     config::MessageModel,
     delivery::{Delivery, OperationIdentity},
     desktop::Desktop,
@@ -64,7 +63,6 @@ pub(crate) struct Submissions {
     delivery: Arc<Delivery>,
     session: Arc<Session>,
     desktop: Arc<Desktop>,
-    channels: Arc<crate::channels::Channels>,
     images: Images,
 }
 impl Submissions {
@@ -72,26 +70,23 @@ impl Submissions {
         delivery: Arc<Delivery>,
         session: Arc<Session>,
         desktop: Arc<Desktop>,
-        channels: Arc<crate::channels::Channels>,
         images: Images,
     ) -> Arc<Self> {
         Arc::new(Self {
             delivery,
             session,
             desktop,
-            channels,
             images,
         })
     }
     pub async fn create(self: &Arc<Self>, operation_owner: String, input: Value) -> Result<Value> {
+        check_legacy_destination(&input)?;
         if input.get("execution").is_some() {
             return Err(
                 BridgeError::invalid("新建聊天统一由官方桌面执行，请刷新手机页面后重试。")
                     .before_send(),
             );
         }
-        let channel = Destination::selected(&input).map_err(BridgeError::before_send)?;
-        let expected = Destination::expected(&input).map_err(BridgeError::before_send)?;
         let (images, prompt, request_id, selection, title, source, project) = async {
             let images = image_ids(input.get("images"))?;
             if !images.is_empty() {
@@ -102,9 +97,6 @@ impl Submissions {
                     "prompt",
                     "requestId",
                     "sourceThreadId",
-                    "channelId",
-                    "channelKeyId",
-                    "expectedChannelId",
                     "projectId",
                     "images",
                     "title",
@@ -154,9 +146,6 @@ impl Submissions {
         .map_err(|error: BridgeError| error.before_send())?;
         let target = format!("new:{project}");
         let mut identity = json!([source, project, prompt, title]);
-        if let Some(id) = &channel {
-            identity.as_array_mut().unwrap().push(json!(id));
-        }
         if !images.is_empty() || !selection.is_empty() {
             identity
                 .as_array_mut()
@@ -176,16 +165,6 @@ impl Submissions {
                     kind: CREATE,
                 },
                 async move {
-                    if let Some(id) = &expected {
-                        this.channels
-                            .check_destination(None, id)
-                            .map_err(BridgeError::before_send)?;
-                    }
-                    if let Some(id) = &channel {
-                        this.channels
-                            .require_enabled(id)
-                            .map_err(BridgeError::before_send)?;
-                    }
                     let attachments = this
                         .images
                         .attachments(&images)
@@ -196,7 +175,7 @@ impl Submissions {
                             &project,
                             (&prompt, &attachments),
                             &request_id,
-                            (title.as_deref(), channel.as_ref()),
+                            title.as_deref(),
                             &selection,
                         )
                         .await
@@ -252,6 +231,7 @@ impl Submissions {
         id: &str,
         input: Value,
     ) -> Result<Value> {
+        check_legacy_destination(&input)?;
         let bridge_queue = input["bridgeQueue"] == true;
         let steer = input["steer"] == true;
         let (images, prompt, request_id, selection, mode) = async {
@@ -292,14 +272,6 @@ impl Submissions {
         .await
         .map_err(|error: BridgeError| error.before_send())?;
         let mut identity = json!([id, prompt, mode, images]);
-        let expected = Destination::expected(&input).map_err(BridgeError::before_send)?;
-        if let Some(id) = &expected {
-            let mut destination = json!({"expectedChannelId":id.channel_id});
-            if let Some(key) = &id.channel_key_id {
-                destination["expectedChannelKeyId"] = json!(key);
-            }
-            identity.as_array_mut().unwrap().push(destination);
-        }
         if bridge_queue {
             let operation = OperationIdentity {
                 owner: operation_owner,
@@ -310,13 +282,7 @@ impl Submissions {
             };
             let result = self
                 .desktop
-                .enqueue_text(
-                    operation,
-                    prompt,
-                    self.delivery.clone(),
-                    &self.channels,
-                    expected.as_ref(),
-                )
+                .enqueue_text(operation, prompt, self.delivery.clone())
                 .await?;
             return Ok(
                 json!({"accepted":true,"queued":result["status"] == "queued","result":result}),
@@ -344,11 +310,6 @@ impl Submissions {
                     kind: MESSAGE,
                 },
                 async move {
-                    if let Some(id) = &expected {
-                        this.channels
-                            .check_destination(Some(&thread), id)
-                            .map_err(BridgeError::before_send)?;
-                    }
                     let attachments = this
                         .images
                         .attachments(&images)
@@ -402,15 +363,8 @@ impl Submissions {
             )
             .await
     }
-    pub async fn resume(
-        self: &Arc<Self>,
-        owner: String,
-        id: &str,
-        turn: &str,
-        expected: Option<Destination>,
-    ) -> Result<Value> {
+    pub async fn resume(self: &Arc<Self>, owner: String, id: &str, turn: &str) -> Result<Value> {
         let desktop = self.desktop.clone();
-        let channels = self.channels.clone();
         let target = format!("continue:{id}:{turn}");
         let key = crate::digest(&target);
         let id = id.to_owned();
@@ -424,14 +378,7 @@ impl Submissions {
                     target,
                     kind: CONTINUE,
                 },
-                async move {
-                    if let Some(channel) = expected {
-                        channels
-                            .check_destination(Some(&id), &channel)
-                            .map_err(BridgeError::before_send)?;
-                    }
-                    desktop.resume_turn(&id, &turn).await
-                },
+                async move { desktop.resume_turn(&id, &turn).await },
             )
             .await
     }
@@ -518,4 +465,23 @@ pub fn creation_pending(
     }
     transaction.commit()?;
     Ok(pending)
+}
+
+// 老页面携带指定收件方时不能按新默认值静默投递。
+pub(crate) fn check_legacy_destination(input: &Value) -> Result<()> {
+    if [
+        "channelId",
+        "channelKeyId",
+        "expectedChannelId",
+        "expectedChannelKeyId",
+    ]
+    .iter()
+    .any(|key| input.get(*key).is_some())
+    {
+        return Err(BridgeError::invalid(
+            "转发已移除，请刷新页面并确认官方 Codex 的模型配置后再发送。",
+        )
+        .before_send());
+    }
+    Ok(())
 }

@@ -105,14 +105,9 @@ const server = http.createServer(async (request, response) => {
     }
     if (url.pathname === '/api/model-options') return json({
       composerModel: url.searchParams.has('threadId') ? undefined : scenario.composerModel,
-      ...(!url.searchParams.has('routing') ? { recentModels: ['gpt-6.1-sol'], efforts: ['low', 'high'] } : {}),
-      routing: scenario.routing,
+      ...(!url.searchParams.has('preview') ? { recentModels: ['gpt-6.1-sol'], efforts: ['low', 'high'] } : {}),
+      ...(scenario.officialModel ? { models: Array.from({length: 31}, (_, i) => ({ model: 'gpt-sample-' + i, efforts: ['low', 'high'] })) } : {}),
     });
-    if (scenario.routing && url.pathname === '/api/threads/' + source.id + '/channel' && request.method === 'POST') {
-      scenario.routing.channelId = input.channelId;
-      scenario.routing.channelKeyId = null;
-      return json(scenario.routing);
-    }
     if (url.pathname === '/api/images' && request.method === 'POST') return json({
       id: imageId, name: 'synthetic.png', size: syntheticImage.length, type: 'image/png', url: '/api/images/' + imageId,
     });
@@ -409,39 +404,27 @@ async function verifyStickyCode(page) {
   await code.waitFor({ state: 'hidden' });
 }
 
-async function verifyChannelKeys(page) {
-  scenario.routing = { channels: [{ id: 'work', name: '开发', keys: [{ id: 'one', name: '主用' }, { id: 'two', name: '备用' }],
-    roundRobin: true, defaultKeyId: 'one' }, { id: 'personal', name: '个人' }],
-    channelId: 'work', defaultId: 'work', channelKeyId: 'two', canBind: true };
+async function verifyOfficialModel(page) {
   await page.goto(origin + '/?thread=' + source.id);
   const settings = page.getByRole('button', { name: '模型与思考强度', exact: true });
   await settings.click();
   const sheet = page.locator('dialog[open].sheet-ready');
-  const channel = sheet.getByRole('combobox', { name: '当前渠道', exact: true, disabled: false });
-  await channel.waitFor();
-  assert.equal(await channel.inputValue(), 'work');
-  assert.equal(await page.locator('#chat-channel-key').count(), 0);
-  assert.doesNotMatch(await sheet.innerText(), /API Key|主用|备用/);
-  await sheet.screenshot({ path: path.join(output, 'channel-keys-open-' + scenario.width + '.png') });
-  await channel.selectOption('personal');
-  await page.getByRole('button', { name: '关闭模型设置' }).click();
+  await sheet.locator('#chat-model:not(:disabled)').waitFor();
+  assert.equal(await sheet.locator('#chat-channel, #chat-channel-key').count(), 0);
+  await sheet.getByRole('searchbox', {name:'模型'}).fill('sample-27');
+  const list = sheet.getByRole('group', { name:'可用模型' });
+  assert.equal(await list.getByRole('button').count(), 1);
+  await list.getByRole('button').click();
+  await sheet.getByRole('button', { name: '用于下次发送' }).click();
   await sheet.waitFor({ state: 'hidden' });
-  assert.equal(scenario.routing.channelKeyId, 'two');
-  await settings.click();
-  await channel.waitFor();
-  assert.equal(await channel.inputValue(), 'work');
-  await sheet.getByRole('button', { name: '完成', exact: true }).click();
-  await sheet.waitFor({ state: 'hidden' });
-  assert.doesNotMatch(await settings.innerText(), /备用/);
-  await page.getByRole('textbox', { name: '消息内容' }).fill('核对收件方');
+  await page.getByRole('textbox', { name: '消息内容' }).fill('核对模型');
   const [sent] = await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/messages') && response.request().method() === 'POST'),
     page.getByRole('button', { name: '发送消息', exact: true }).click(),
   ]);
   const payload = sent.request().postDataJSON();
-  assert.equal(payload.expectedChannelId, 'work');
-  assert.equal(payload.expectedChannelKeyId, 'two');
-  assert.equal(payload.channelKeyId, undefined);
+  assert.equal(payload.model, 'gpt-sample-27');
+  assert.ok(!Object.keys(payload).some(key => /channel/i.test(key)));
   assert.equal(calls.filter(call => call.scenario === scenario.name && call.viewport === scenario.width && call.path.endsWith('/channel')).length, 0);
 }
 
@@ -454,7 +437,7 @@ async function verifyCurrentModel(page) {
   const effort = page.getByLabel('思考强度', { exact: true });
   const modelChoice = await model.locator('option:checked').textContent();
   const effortChoice = await effort.locator('option:checked').textContent();
-  assert.deepEqual([modelChoice, effortChoice], ['6.2 Sol（当前）', '极高（当前）']);
+  assert.deepEqual([modelChoice, effortChoice], ['6.2 Sol（当前对话）', '极高（当前）']);
   assert.deepEqual([await model.inputValue(), await effort.inputValue()], ['', '']);
   const dialog = page.locator('dialog[open].sheet-ready');
   await dialog.screenshot({ path: path.join(output, 'current-model-open-' + scenario.width + '.png'), animations: 'disabled' });
@@ -1178,9 +1161,7 @@ const viewports = [{ width: 390, height: 844 }, { width: 844, height: 390 }, { w
 const webkitBrowser = await webkit.launch({ headless: true });
 try {
   for (const [viewport, colorScheme] of [[{ width: 880, height: 580 }, 'dark'], [{ width: 1440, height: 900 }, 'light'], [{ width: 2048, height: 1064 }, 'light']]) {
-    scenario = { name: 'desktop-chat-workspace', width: viewport.width, desktopChat: true,
-      routing: { channels: [{ id: 'work', name: '工作', keys: [{ id: 'one', name: '主用' }, { id: 'two', name: '备用' }] }, { id: 'personal', name: '个人' }],
-        defaultId: 'work', channelId: 'work', canBind: true, canBindFirst: true } };
+    scenario = { name: 'desktop-chat-workspace', width: viewport.width, desktopChat: true };
     const context = await browser.newContext({ viewport, colorScheme, serviceWorkers: 'block', reducedMotion: 'reduce' });
     const page = await context.newPage();
     page.setDefaultTimeout(12_000);
@@ -1261,14 +1242,8 @@ try {
         await conversationSettings.waitFor();
         assert.equal(await page.getByRole('dialog', { name: '设置', exact: true }).count(), 0, '对话设置不打开工作区全局设置');
         assert.equal(await conversationSettings.locator('#chat-channel-key').count(), 0);
-        assert.doesNotMatch(await conversationSettings.innerText(), /API Key|主用|备用/);
-        await page.locator('#chat-channel').click();
-        await page.getByRole('option', { name: '个人', exact: true }).click();
-        const [channelResponse] = await Promise.all([
-          page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/channel')),
-          page.getByRole('button', { name: '切换到个人', exact: true }).click(),
-        ]);
-        assert.deepEqual(channelResponse.request().postDataJSON(), { channelId: 'personal', expectedChannelId: 'work' });
+        assert.doesNotMatch(await conversationSettings.innerText(), /API Key|主用|备用|渠道/);
+        await conversationSettings.getByRole('button', { name: '关闭模型设置' }).click();
         await conversationSettings.waitFor({ state: 'hidden' });
       }
       if (viewport.width >= 1180) {
@@ -1284,6 +1259,18 @@ try {
         await actions.waitFor();
       }
       if (viewport.width === 1440) {
+        await page.keyboard.press('Control+f');
+        const search = page.getByRole('searchbox', {name:'搜索对话内容'});
+        await search.fill('项目首页');
+        await search.press('Enter');
+        await page.locator('[data-history-row="desktop-user"].reading-hit').waitFor();
+        await page.getByRole('button', {name:'回到刚才'}).click();
+        await page.locator('.reading-hit').waitFor({state:'detached'});
+        await input.fill('已有草稿');
+        await page.locator('[data-history-row="desktop-user"]').getByRole('button', {name:'引用到草稿'}).click();
+        assert.match(await input.innerText(), /已有草稿[\s\S]*检查项目首页/);
+        await page.getByRole('button', {name:'查看来源 · 消息'}).click();
+        await page.getByRole('button', {name:'回到刚才'}).click();
         await input.fill('缩放窗口后仍保留这份草稿');
         await actions.getByRole('menuitem', { name: '对话设置' }).focus();
         await page.setViewportSize({ width: 1179, height: viewport.height });
@@ -1348,6 +1335,23 @@ try {
       await fileSummary.locator('.file-summary-entry > summary').first().click();
       await fileSummary.getByRole('button', { name: '再显示 1 个文件' }).click();
       assert.equal(await fileSummary.locator('.file-summary-entry').count(), 4);
+      if (viewport.width === 1440) {
+        const review = page.getByRole('region', {name:'任务审阅'});
+        await review.getByText('命令与验证', {exact:false}).click();
+        await review.getByText('未记录退出码').waitFor();
+        await review.getByRole('button', {name:/main\.ts/}).click();
+        const sheet = page.getByRole('dialog', {name:'本轮编辑记录'});
+        await sheet.getByRole('button', {name:'批注原第 1 行'}).click();
+        await sheet.getByRole('textbox', {name:'行批注'}).fill('保留原始值');
+        await sheet.getByRole('button', {name:'加入草稿'}).click();
+        await sheet.waitFor({state:'hidden'});
+        assert.match(await input.innerText(), /main\.ts · 原第 1 行[\s\S]*desktop-turn[\s\S]*-old[\s\S]*保留原始值/);
+        await page.locator('.quote-source').click();
+        await sheet.locator('.quoted-line').filter({ hasText:'-old' }).waitFor();
+        await sheet.getByRole('button', {name:'返回审阅摘要'}).click();
+        await sheet.waitFor({state:'hidden'});
+        await input.fill('');
+      }
       await fileSummary.getByRole('button', { name: '收起文件' }).click();
       const activeTurn = { id: 'desktop-active-turn', status: 'inProgress', items: [
         { ...scenario.desktopSnapshot.turns[0].items.find(item => item.type === 'fileChange'), id: 'desktop-running-files' },
@@ -1362,6 +1366,16 @@ try {
       publishActive();
       const activeProcess = page.locator('.turn').last();
       await activeProcess.getByText('正在检查下一轮构建。', { exact: true }).waitFor();
+      if (viewport.width === 1440) {
+        const review = page.getByRole('region', { name: '任务审阅' });
+        await review.getByRole('button', { name: '审阅上一轮' }).click();
+        await review.getByText('命令与验证', { exact: false }).click();
+        await page.getByRole('button', { name: '收起对话面板' }).click();
+        await page.getByRole('button', { name: '展开对话面板' }).click();
+        await review.getByText('前 1 轮').waitFor();
+        await review.getByText('未记录退出码').waitFor();
+        await review.getByRole('button', { name: '审阅下一轮' }).click();
+      }
       await activeProcess.locator('.tool-title.execution-sheen').waitFor();
       assert.equal(await activeProcess.locator(':scope > .activity-group.activity-running > .activity-toggle').count(), 0, '运行时去掉重复的顶部状态');
       assert.equal(await activeProcess.locator('.tool-card').count(), 2, '单条已完成命令直接显示摘要，当前运行项独立显示');
@@ -1630,7 +1644,7 @@ try {
       { name: 'composer-menu-over-markdown', ids: ['UI-005'], composerMenu: true },
       { name: 'sticky-code-webkit', ids: ['UI-008'], stickyCode: true },
       { name: 'current-model-in-settings', ids: ['SEND-009', 'UI-006'], currentModel: true },
-      { name: 'channel-key-switch-in-chat', ids: ['CONTROL-033'], channelKeys: true },
+      { name: 'official-model-without-routing', ids: ['CONTROL-033'], officialModel: true },
     ]) {
       scenario = { ...item, width: viewport.width, rejectCreation: !item.failedCreation && !item.referenceCreation, createdInputs: [] };
       const { context, page } = await pageFor(viewport, item.stickyCode ? webkitBrowser : browser);
@@ -1641,7 +1655,7 @@ try {
         else if (item.composerMenu) await verifyComposerMenu(page);
         else if (item.stickyCode) await verifyStickyCode(page);
         else if (item.currentModel) await verifyCurrentModel(page);
-        else if (item.channelKeys) await verifyChannelKeys(page);
+        else if (item.officialModel) await verifyOfficialModel(page);
         else if (item.webUpgrade) await verifyWebUpgrade(page);
         else if (item.references) await verifyContextReferences(page);
         else if (item.creation) await verifyCreation(page);

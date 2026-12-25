@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "codex-mobile-bridge"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -890,9 +890,6 @@ dependencies = [
  "dirs 6.0.0",
  "futures-util",
  "hex",
- "hyper",
- "hyper-rustls",
- "hyper-util",
  "if-addrs",
  "indexmap 2.14.2",
  "libc",
@@ -935,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "codex-mobile-desktop"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "codex-mobile-bridge",
  "serde",
@@ -950,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "codex-mobile-relay"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

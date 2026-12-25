@@ -103,14 +103,17 @@ try {
       if (!desktop) assert.ok(await page.locator('.navigation-header').getByRole('heading', { name: '聊天', exact: true }).isVisible());
       const visibleCount = await page.locator('.navigation-pane .browser-list').evaluate(el => Math.ceil(el.clientHeight / el.querySelector('.catalog-row').getBoundingClientRect().height));
       assert.ok(result.firstScreen.renderedRows <= visibleCount + 5, '只渲染可见行和预留的五行');
-      const waitingRow = page.locator('.navigation-pane .browser-thread[title="隔离聊天 3"]');
-      const attention = waitingRow.getByText('需要我处理', { exact: true });
+      const waitingRow = page.locator('.navigation-pane .browser-thread').filter({has: page.getByText('隔离聊天 3', {exact:true})});
+      const attention = waitingRow.getByText('待审批', { exact: true });
       await attention.waitFor();
-      assert.equal(await waitingRow.getByText('执行中', { exact: true }).isVisible(), true);
+      assert.equal(await waitingRow.locator('.thread-executing').count(), 0, '待审批优先于执行图标');
       assert.equal(await waitingRow.locator('.thread-unread').isVisible(), !desktop);
       assert.equal(await page.locator('.navigation-pane .thread-attention').count(), 1);
       if (desktop) {
         await waitingRow.hover();
+        await page.locator('.thread-preview').getByText('待审批', {exact:true}).waitFor();
+        assert.equal(state.windows.length, result.firstScreen.subscriptions, '只读预览不重新加载目录');
+        assert.equal(await waitingRow.getAttribute('aria-current'), null);
         assert.equal(await page.locator('.navigation-pane .catalog-row :is(time, .catalog-manage, small > span)').count(), 0);
         const title = await waitingRow.locator('.thread-title').boundingBox();
         const flag = await attention.boundingBox();

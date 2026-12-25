@@ -371,7 +371,6 @@ impl MockDesktop {
             return Ok(Some(
                 json!({"userAgent":*self.user_agent.lock().await,"codexHome":if self.wrong_home.load(Ordering::Acquire){&self.other_home}else{&self.codex_home},
                     "codexMobileNativeImages":self.native_images.load(Ordering::Acquire),
-                    "codexMobileChannelActivity":true,
                     "codexMobileNativeTextCreation":self.native_text_thread.lock().await.is_some(),
                     "codexMobileCatalogEvents":self.catalog_events.load(Ordering::Acquire)}),
             ));
@@ -390,14 +389,6 @@ impl MockDesktop {
             ));
         }
         let result = match method {
-            "codexMobile/channel/activity" => {
-                let requests = self.pending_requests.lock().await;
-                let pending: Vec<_> = requests
-                    .values()
-                    .filter_map(|request| request["params"]["threadId"].as_str())
-                    .collect();
-                json!({"pending":pending})
-            }
             "codexMobile/createImage/prepare" => json!({"prepared":true}),
             "codexMobile/createImage/finish" => {
                 json!({"threadId":*self.native_text_thread.lock().await})

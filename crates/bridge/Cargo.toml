@@ -17,9 +17,6 @@ chrono-tz = "0.10"
 dirs = "6"
 futures-util = "0.3"
 hex = "0.4"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "webpki-tokio"] }
 if-addrs = "0.14"
 indexmap = { version = "2", features = ["serde"] }
 mime_guess = "2"

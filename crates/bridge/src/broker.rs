@@ -1,5 +1,5 @@
 //! 保留官方 stdio 的单实例代理；手机只接入代理，不再初始化或启动官方后端。
-use crate::{channels::Destination, runtime::RuntimeInfo, transport::Pipe, Result};
+use crate::{runtime::RuntimeInfo, transport::Pipe, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
@@ -64,7 +64,6 @@ struct ServerRequest {
     recipients: HashSet<Option<String>>,
 }
 struct FirstTurn {
-    channel: Option<Destination>,
     client: String,
     output: String,
     input: Value,
@@ -77,27 +76,23 @@ enum Event {
     Disconnected(String),
 }
 struct Router {
-    directory: Option<PathBuf>,
     instance: String,
     next_id: u64,
     clients: HashMap<String, Client>,
     pending: HashMap<String, Pending>,
     server_requests: HashMap<String, ServerRequest>,
     desktop_threads: HashSet<String>,
-    forwarding_threads: HashSet<String>,
     first_turns: HashMap<String, FirstTurn>,
 }
 impl Router {
     fn new(instance: String) -> Self {
         Self {
-            directory: None,
             instance,
             next_id: 0,
             clients: HashMap::new(),
             pending: HashMap::new(),
             server_requests: HashMap::new(),
             desktop_threads: HashSet::new(),
-            forwarding_threads: HashSet::new(),
             first_turns: HashMap::new(),
         }
     }
@@ -112,7 +107,7 @@ impl Router {
         self.clients.remove(id);
         self.pending
             .retain(|_, pending| pending.client.as_deref() != Some(id));
-        // 已转发的回执只属于原连接。尚在途的官方创建仍须核对输入和渠道。
+        // 已发送的回执只属于原连接。尚在途的官方创建仍须核对输入。
         self.first_turns
             .retain(|_, turn| turn.client != id || turn.thread.is_none());
         for request in self.server_requests.values_mut() {
@@ -143,9 +138,6 @@ impl Router {
                             .map(|mut value| {
                                 value["codexMobileNativeImages"] = json!(true);
                                 value["codexMobileNativeTextCreation"] = json!(true);
-                                value["codexMobileChannelBinding"] = json!(true);
-                                value["codexMobileChannelKeys"] = json!(true);
-                                value["codexMobileChannelActivity"] = json!(true);
                                 value["codexMobileCatalogEvents"] = json!(true);
                                 Ok(value)
                             })
@@ -167,7 +159,7 @@ impl Router {
                             None
                         }
                     }
-                    // 保留已有代理协议名，文字、图片与渠道共用一次首轮登记。
+                    // 保留已有代理协议名，文字与图片共用一次首轮登记。
                     "codexMobile/createImage/prepare" => {
                         Some(self.prepare_first_turn(client, &message["params"]))
                     }
@@ -189,14 +181,6 @@ impl Router {
                         json!({"threadId":message["params"]["threadId"], "instanceId":self.instance,
                         "available":message["params"]["threadId"].as_str().is_some_and(|id| self.desktop_threads.contains(id))}),
                     )),
-                    "codexMobile/channel/activity" => {
-                        let pending: HashSet<_> = self
-                            .server_requests
-                            .values()
-                            .filter_map(|request| request.message["params"]["threadId"].as_str())
-                            .collect();
-                        Some(Ok(json!({"pending":pending})))
-                    }
                     "thread/unsubscribe" => {
                         if let Some(thread) = message["params"]["threadId"].as_str() {
                             self.clients.get_mut(client)?.subscribed.remove(thread);
@@ -245,7 +229,7 @@ impl Router {
                     }
                 }
             }
-            // 仅改写本次官方创建的首轮，先绑定指定渠道，再交付登记的原生输入。
+            // 仅改写本次官方创建的首轮，交付登记的原生输入。
             if client.is_none() && method == "turn/start" {
                 let key = message["params"]["parentTurnId"]
                     .as_str()
@@ -266,20 +250,6 @@ impl Router {
                         );
                     }
                     let thread = params["threadId"].as_str().unwrap();
-                    if let Some(channel) = &creation.channel {
-                        if !self.forwarding_threads.contains(thread) {
-                            return Some(json!({"id":message["id"],"error":{"code":-32600,
-                                "message":"官方 Codex 未确认本机渠道，请在任务结束后重启 Codex。首轮未发送。"}}));
-                        }
-                        let bound = self.directory.as_ref().is_some_and(|dir| {
-                            crate::channels::Channels::bind_first(dir, thread, channel).is_ok()
-                        });
-                        if !bound {
-                            return Some(
-                                json!({"id":message["id"],"error":{"code":-32600,"message":"首轮渠道绑定失败，未发送。"}}),
-                            );
-                        }
-                    }
                     creation.thread = Some(thread.to_owned());
                     if !creation.input.is_null() {
                         params["input"] = creation.input.take();
@@ -333,17 +303,16 @@ impl Router {
         let key = params["parentTurnId"].as_str().unwrap_or_default();
         let message_id = params["messageId"].as_str().unwrap_or_default();
         let prompt = params["prompt"].as_str().unwrap_or_default();
-        let channel = Destination::selected(params).map_err(|_| "首轮渠道或 Key 编号无效。")?;
         let valid_input = match params["input"].as_array().map(Vec::as_slice) {
             Some([text]) if text["type"] == "text" => {
                 !prompt.trim().is_empty()
                     && text == &json!({"type":"text","text":prompt,"text_elements":[]})
             }
             Some(items) => items.iter().any(|item| item["type"] == "localImage"),
-            // 旧版客户端指定渠道时只登记绑定信息。
-            None => channel.is_some() && params["input"].is_null(),
+            None => false,
         };
         if source.is_empty()
+            || crate::submissions::check_legacy_destination(params).is_err()
             || !crate::submissions::valid_request_id(message_id)
             || key != format!("mobile-operation-{message_id}")
             || self.first_turns.contains_key(key)
@@ -359,7 +328,6 @@ impl Router {
         self.first_turns.insert(
             key.into(),
             FirstTurn {
-                channel,
                 client: client.into(),
                 output,
                 input: params["input"].clone(),
@@ -419,7 +387,6 @@ impl Router {
             if message["method"] == "thread/closed" {
                 if let Some(thread) = thread {
                     self.desktop_threads.remove(thread);
-                    self.forwarding_threads.remove(thread);
                 }
             }
             for recipient in recipients {
@@ -467,11 +434,6 @@ impl Router {
                         && message["result"]["thread"]["ephemeral"] != true
                     {
                         self.desktop_threads.insert(thread.into());
-                        if message["result"]["modelProvider"] == crate::channels::PROVIDER {
-                            self.forwarding_threads.insert(thread.into());
-                        } else {
-                            self.forwarding_threads.remove(thread);
-                        }
                     }
                     if let Some(client) = pending
                         .client
@@ -499,7 +461,6 @@ impl Router {
             if pending.client.is_none() && pending.method == "thread/unsubscribe" {
                 if let Some(thread) = pending.thread {
                     self.desktop_threads.remove(&thread);
-                    self.forwarding_threads.remove(&thread);
                 }
             }
         }
@@ -613,7 +574,6 @@ pub(crate) async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     writer.flush().await?;
     let mut initialized = None;
     let mut router = Router::new(record.instance_id.clone());
-    router.directory = Some(directory.clone());
     let (events, mut incoming) = mpsc::channel(64);
     let tasks = TaskTracker::new();
     let cancel = CancellationToken::new();
@@ -733,74 +693,6 @@ mod tests {
         }
     }
     #[test]
-    fn channel_binding_precedes_first_turn_and_preserves_original_input() {
-        check_channel_first_turn(Value::Null);
-    }
-    #[test]
-    fn channel_binding_precedes_native_text_creation() {
-        check_channel_first_turn(json!([{"type":"text","text":"原始请求","text_elements":[]}]));
-    }
-    fn check_channel_first_turn(input: Value) {
-        let directory = tempfile::tempdir().unwrap();
-        let mut router = Router::new("instance".into());
-        router.directory = Some(directory.path().to_owned());
-        let id = "created";
-        let key = "mobile-operation-channel-create-12345";
-        let provider = uuid::Uuid::new_v4().to_string();
-        let selected_key = uuid::Uuid::new_v4().to_string();
-        router
-            .prepare_first_turn(
-                "phone",
-                &json!({
-                    "sourceThreadId":"source","parentTurnId":key,"messageId":"channel-create-12345",
-                    "channelId":provider,"channelKeyId":selected_key,"prompt":"原始请求","input":input
-                }),
-            )
-            .unwrap();
-        let start = json!({"id":42,"method":"turn/start","params":{
-            "threadId":id,"parentTurnId":key,"model":"same-model","input":[],
-            "toolOutput":{"name":"create_thread","namespace":"codex_app",
-                "output":router.first_turns[key].output,"retain":true},
-        }});
-        router.desktop_threads.insert(id.to_owned());
-        assert!(router.outgoing(None, start.clone(), None).unwrap()["error"].is_object());
-        assert!(router.first_turns[key].thread.is_none());
-        let create = router
-            .outgoing(
-                None,
-                json!({"id":1,"method":"thread/start","params":{}}),
-                None,
-            )
-            .unwrap();
-        router.incoming(json!({"id":create["id"],"result":{
-            "thread":{"id":id},"modelProvider":crate::channels::PROVIDER
-        }}));
-        let forwarded = router.outgoing(None, start.clone(), None).unwrap();
-        if input.is_null() {
-            assert_eq!(forwarded["params"], start["params"]);
-        } else {
-            assert_eq!(forwarded["params"]["input"], input);
-            assert_eq!(forwarded["params"]["model"], "same-model");
-            assert!(forwarded["params"].get("toolOutput").is_none());
-        }
-        let db =
-            rusqlite::Connection::open(directory.path().join("channel-bindings.sqlite")).unwrap();
-        let bound: String = db
-            .query_row("SELECT key_id FROM bindings WHERE thread=?", [id], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(bound, selected_key);
-        assert_eq!(router.first_turns[key].thread.as_deref(), Some(id));
-        assert!(crate::channels::Channels::bind_first(
-            directory.path(),
-            id,
-            &Destination::automatic("another")
-        )
-        .is_err());
-        assert!(router.outgoing(None, start, None).unwrap()["error"].is_object());
-    }
-    #[test]
     fn text_creation_only_replaces_the_matching_official_delegation() {
         let mut router = Router::new("instance".into());
         let (phone, mut replies) = client();
@@ -911,6 +803,21 @@ mod tests {
             .first_turns
             .contains_key("mobile-operation-text-create-done-01"));
     }
+    #[test]
+    fn stale_route_must_not_be_sent_as_a_default_first_turn() {
+        let mut router = Router::new("instance".into());
+        let mut params = json!({
+            "parentTurnId":"mobile-operation-first-123456789012",
+            "messageId":"first-123456789012","sourceThreadId":"source","prompt":"原文",
+            "input":[{"type":"text","text":"原文","text_elements":[]}],
+            "channelId":"old"
+        });
+        assert!(router.prepare_first_turn("phone", &params).is_err());
+        assert!(router.first_turns.is_empty());
+        params.as_object_mut().unwrap().remove("channelId");
+        assert!(router.prepare_first_turn("phone", &params).is_ok());
+    }
+
     #[test]
     fn image_creation_uses_the_official_first_turn_once() {
         let mut router = Router::new("instance".into());
@@ -1208,8 +1115,7 @@ mod tests {
         assert_eq!(
             replies.try_recv().unwrap()["result"],
             json!({"codexMobileNativeImages":true,"codexMobileNativeTextCreation":true,
-                "codexMobileChannelBinding":true,"codexMobileChannelKeys":true,
-                "codexMobileChannelActivity":true,"codexMobileCatalogEvents":true})
+                "codexMobileCatalogEvents":true})
         );
         // 完成 attach 不授予此前没有收到的服务请求回复权。
         assert!(router
@@ -1386,9 +1292,6 @@ mod tests {
         let mut expected = initialized["result"].clone();
         expected["codexMobileNativeImages"] = json!(true);
         expected["codexMobileNativeTextCreation"] = json!(true);
-        expected["codexMobileChannelBinding"] = json!(true);
-        expected["codexMobileChannelKeys"] = json!(true);
-        expected["codexMobileChannelActivity"] = json!(true);
         expected["codexMobileCatalogEvents"] = json!(true);
         assert_eq!(phone.initialized, expected);
         assert_eq!(
@@ -1569,9 +1472,6 @@ mod tests {
         let mut expected = initialized["result"].clone();
         expected["codexMobileNativeImages"] = json!(true);
         expected["codexMobileNativeTextCreation"] = json!(true);
-        expected["codexMobileChannelBinding"] = json!(true);
-        expected["codexMobileChannelKeys"] = json!(true);
-        expected["codexMobileChannelActivity"] = json!(true);
         expected["codexMobileCatalogEvents"] = json!(true);
         assert_eq!(phone.initialized, expected);
         let phone_loaded = phone.rpc("thread/loaded/list", json!({})).await.unwrap();

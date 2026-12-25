@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, Teleport, nextTick, onBeforeUnmount, ref, watch } from 'vue';
-import { Close, Loading } from '@element-plus/icons-vue';
+import { ArrowDown as Expand, Close, CopyDocument, Loading } from '@element-plus/icons-vue';
 import { ArrowDown, ArrowUp, Ellipsis, ListEnd, Pencil, Send, Trash2 } from '@lucide/vue';
 import type { QueueSnapshot } from '../../types';
 import type { QueueActions } from './useMessageQueue';
 import { composeDraftContext, splitDraftContext, type DraftContext } from './composerContext';
 import { questionReplyText, userMessageContent } from '../conversation/itemPresentation';
+import { copyText } from '../conversation/clipboard';
 import { threadUrl } from '../../api';
 import { mediaUrl } from '../../relayMedia';
 import NativeSheet from '../../components/NativeSheet.vue';
@@ -56,6 +57,22 @@ async function save() {
   const draft = editing.value;
   if (draft && canEdit.value && editingMessage.value && !editingChanged.value
     && await props.actions.edit?.(draft.id, draft.prefix + composeDraftContext(draft.contexts, draft.prompt), draft.revision)) editingOpen.value = false;
+}
+const copyStatus = ref('');
+watch(() => editing.value?.prompt, () => { copyStatus.value = ''; });
+async function copyEdits() {
+  const current = editing.value;
+  if (!current) return;
+  const text = current.prompt;
+  try {
+    await copyText(composeDraftContext(current.contexts, text));
+    if (editing.value === current && current.prompt === text) copyStatus.value = '已复制修改';
+  } catch {
+    if (editing.value === current) {
+      editor.value?.select();
+      copyStatus.value = '请手动复制选中的文字';
+    }
+  }
 }
 function keepEditing() {
   if (!editing.value || !editingMessage.value || !props.queue || props.busy || props.disabled) return;
@@ -152,13 +169,17 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
       <div v-if="editing.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in editing.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
       <textarea ref="editor" v-model="editing.prompt" aria-label="待执行内容" class="queue-editor" :disabled="disabled || busy" autofocus />
       <div v-if="rows.find(message => message.id === editing?.id)?.imageUrls.length" class="queued-images"><img v-for="(url, index) in rows.find(message => message.id === editing?.id)?.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" /></div>
-      <div v-if="!editingMessage" class="queue-edit-recovery" role="status"><p>消息已执行或移除</p></div>
-      <div v-else-if="editingChanged" class="queue-edit-recovery" role="status">
-        <details open><summary>队列中的最新内容</summary>
+      <div v-if="!editingMessage || editingChanged" class="queue-edit-recovery">
+        <p v-if="!editingMessage" role="status">消息已执行或移除</p>
+        <details v-else open><summary>队列中的最新内容<Expand aria-hidden="true" /></summary>
           <div v-if="latestContent.contexts.length" class="queued-contexts"><span v-for="context in latestContent.contexts" :key="context.mention">{{ context.label }}</span></div>
-          <p class="queue-latest-text">{{ latestContent.text || '附件消息' }}</p>
+          <p class="queue-latest-text" role="status">{{ latestContent.text || '附件消息' }}</p>
         </details>
-        <button type="button" class="secondary-button" :disabled="disabled || busy" @click="keepEditing">保留输入，继续编辑</button>
+        <div class="row-recovery">
+          <button type="button" class="text-button" @click="copyEdits"><CopyDocument aria-hidden="true" />复制修改</button>
+          <button v-if="editingMessage" type="button" class="text-button" :disabled="disabled || busy" @click="keepEditing">保留输入，继续编辑</button>
+        </div>
+        <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
       </div>
       <p v-if="error" role="alert" class="queue-error">{{ error }}</p>
       <div class="queue-edit-actions"><button type="button" class="secondary-button" :disabled="busy" @click="closeEditor">取消</button>
@@ -168,6 +189,10 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
 </template>
 
 <style scoped>
+.row-recovery { display: flex; align-items: center; justify-content: space-between; gap: 4px; flex-wrap: wrap; }
+.row-recovery button { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; color: var(--text); font-size: 14px; }
+.row-recovery button + button { font-weight: 550; color: var(--sd-link, var(--signal)); }
+.row-recovery svg, .queue-edit-recovery summary svg { width: 15px; height: 15px; }
 .message-queue { flex-shrink: 1; width: calc(100% - 24px); max-width: 780px; min-width: 0; min-height: 44px; margin: 0 auto -1px; padding: 0 8px; border: 1px solid var(--border); border-bottom: 0; border-radius: 20px 20px 0 0; background: var(--page); color: var(--text); overflow: auto; max-height: 36dvh; }
 .queue-list { list-style: none; margin: 0; padding: 0; }
 .queue-row { display: flex; align-items: center; gap: 8px; min-height: 44px; }
@@ -194,6 +219,8 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
 .queue-edit-actions .primary-button { margin: 0; }
 .queue-edit-actions button:disabled { opacity: .45; cursor: default; }
 .queue-editor { width: 100%; min-height: 120px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--sidebar); color: var(--text); font: inherit; resize: vertical; }
+.queue-edit-form:not(.desktop-editor) .queue-editor { border: 0; border-radius: 14px; padding: 14px; background: var(--page); line-height: 1.5; font-size: 16px; }
+:root[data-pointer-focus] .queue-editor:focus-visible { outline: none; }
 .queued-content { display: flex; align-items: center; flex: 1; flex-wrap: wrap; min-width: 0; gap: 4px 8px; padding-block: 4px; }
 .queued-content.editable { cursor: pointer; align-self: stretch; align-content: center; }
 .queued-content p { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; }
@@ -203,10 +230,11 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
 .queued-contexts > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 6px; border-radius: 6px; background: var(--panel); }
 .queue-edit-recovery { display: grid; gap: 8px; min-width: 0; }
 .queue-edit-recovery p { margin: 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
-.queue-edit-recovery summary { min-height: 44px; padding-block: 12px; cursor: pointer; }
-.queue-edit-recovery details { max-height: 24dvh; overflow: auto; }
-.queue-edit-recovery .queue-latest-text { white-space: pre-wrap; }
-.queue-edit-recovery > button { min-height: 44px; }
+.queue-edit-recovery summary { display: flex; align-items: center; justify-content: space-between; min-height: 44px; cursor: pointer; font-size: 13px; font-weight: 550; }
+.queue-edit-recovery summary::-webkit-details-marker { display: none; }
+.queue-edit-recovery details:not([open]) svg { transform: rotate(-90deg); }
+.queue-edit-recovery details { max-height: 24dvh; overflow: auto; background: var(--panel); border-radius: 14px; padding-inline: 14px; }
+.queue-edit-recovery .queue-latest-text { white-space: pre-wrap; padding-bottom: 14px; color: var(--text); }
 .queued-images { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
 .queued-images img { width: 80px; height: 80px; object-fit: cover; border: 1px solid var(--border); border-radius: 8px; }
 .message-queue > p, .message-queue .muted { overflow-wrap: anywhere; }

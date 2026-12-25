@@ -202,8 +202,6 @@ impl Desktop {
         operation: OperationIdentity,
         prompt: String,
         delivery: Arc<Delivery>,
-        channels: &crate::channels::Channels,
-        expected: Option<&crate::channels::Destination>,
     ) -> Result<Value> {
         let OperationIdentity {
             owner,
@@ -240,13 +238,6 @@ impl Desktop {
         {
             Claim::Saved(result) => return result,
             Claim::Dispatch => {}
-        }
-        if let Some(id) = expected {
-            if let Err(error) = channels.check_destination(Some(&target), id) {
-                let result = Err(error.before_send());
-                delivery.operations.finish(&owner, &key, kind, &result)?;
-                return result;
-            }
         }
         let result = Ok(queued_receipt(&key, &target));
         delivery.operations.finish(&owner, &key, kind, &result)?;
@@ -608,7 +599,6 @@ mod tests {
             delivery.clone(),
             desktop.session.clone(),
             desktop.clone(),
-            Arc::new(crate::channels::Channels::new(desktop.paths.clone(), 4319)),
             Images {
                 directory: desktop.paths.data_home.join("images"),
             },
@@ -811,20 +801,6 @@ mod tests {
         }
         assert!(desktop.has_queued_text(CHAT).await);
         assert!(!desktop.has_queued_text(OTHER).await);
-        assert!(desktop
-            .check_channel_activity(None)
-            .await
-            .unwrap_err()
-            .message
-            .contains("代排消息"));
-        assert_eq!(
-            desktop
-                .check_channel_activity(Some(&[OTHER.into()]))
-                .await
-                .unwrap_err()
-                .status,
-            503
-        );
         assert_eq!(
             desktop.queue(CHAT).await.unwrap()["messages"]
                 .as_array()

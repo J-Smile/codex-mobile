@@ -21,7 +21,6 @@ const methods = new Set(['mergeTurns', 'cancelHistory', 'reconcilePending', 'app
 const declarations = new Set(['turns', 'view', 'afterSearchClosed', 'historyRequest', 'historyGap', 'restoringFrame', 'bottomScroll', 'bottomScrollKey', 'visibleConnectionError', 'visibleError', 'directSubagentInputError', 'subagentInputRejected', 'retryMessages', 'pendingSends', 'sending', 'draftKey', 'draft', 'hasMessage', 'active', 'resumableTurn', 'composerAction', 'conversationHistory', 'firstTurnPending', 'createdThread', 'createdDrafts', 'sendDisabledReason']);
 methods.add('captureDraft');
 declarations.add('shouldQueue');
-declarations.add('channelLock');
 declarations.add('currentOperation');
 methods.add('deferUntilSearchCloses');
 declarations.add('arrivingTurns');
@@ -38,6 +37,15 @@ methods.add('beginReadingScroll');
 methods.add('userScrolledBack');
 methods.add('scrollPosition');
 methods.add('jumpToLatest');
+methods.add('locateMessage');
+methods.add('returnToReading');
+methods.add('clearReadingHit');
+declarations.add('currentHit');
+declarations.add('readingTurn');
+declarations.add('returnPlace');
+declarations.add('reviewTarget');
+declarations.add('focusAfterReview');
+declarations.add('chatPanel');
 methods.add('markDraftEdited');
 declarations.add('draftEdits');
 declarations.add('historyAnchor');
@@ -88,7 +96,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
           const top = state.turns.value.findIndex(entry => entry.id === turn.id) * 240 - this.scrollTop;
           return { top, bottom: top + 240, height: 240 };
         };
-        const row = { dataset: { historyRow: turn.id + '-row' }, getBoundingClientRect, ownerDocument: {} };
+        const row = { dataset: { historyRow: turn.id + '-row' }, getBoundingClientRect, ownerDocument: {}, classList: { add() {}, remove() {} } };
         return { dataset: { historyTurn: turn.id }, getBoundingClientRect, querySelectorAll: () => [row],
           querySelector: selector => selector === `[data-history-row="${row.dataset.historyRow}"]` ? row : null };
       });
@@ -124,7 +132,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   Object.assign(bindings, { submissions, operationsReady: submissions.operationsReady, unresolvedOperations: submissions.unresolvedOperations });
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { ' + [...methods].join(', ') + ', turns, sending, pendingSends, draft, hasMessage, composerAction, channelLock, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, capture: conversationHistory.capture };')(...Object.values(bindings)));
+    + '\nreturn { ' + [...methods].join(', ') + ', turns, readingTurn, returnPlace, sending, pendingSends, draft, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, capture: conversationHistory.capture };')(...Object.values(bindings)));
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
@@ -320,25 +328,6 @@ test('聊天状态先于轮次到达时普通输入仍排队，空闲后直接�
     await app.send();
   }
   assert.deepEqual(calls, ['queue', 'queue', 'now']);
-});
-test('翻到中断前的旧轮次不锁定当前渠道，任务、审批和队列仍阻止改选', t => {
-  const app = fixture(t, assert.fail);
-  app.selectedThread.value.status = { type: 'idle' };
-  app.turns.value = [{ id: 'stale', status: 'inProgress', items: [] }, ...turns(1, 3)];
-  assert.equal(app.channelLock.value, false);
-  app.selectedThread.value.status = { type: 'active', activeFlags: [] };
-  assert.equal(app.channelLock.value, '任务进行中');
-  app.selectedThread.value.status = { type: 'idle' };
-  app.interactions.value = [{ id: 'request' }];
-  assert.equal(app.channelLock.value, '等待审批或回答');
-  app.interactions.value = [];
-  app.queueState.value = { messages: [{ id: 'queued' }] };
-  assert.equal(app.channelLock.value, '还有 1 条排队消息');
-  app.queueState.value = { messages: [] };
-  app.queueError.value = '读取失败';
-  assert.equal(app.channelLock.value, '正在核对队列');
-  app.queueError.value = '';
-  assert.equal(app.channelLock.value, false);
 });
 test('仅文字连接由目标电脑托管，保留原聊天身份且不做即时追加', async t => {
   const calls = [];
@@ -1077,6 +1066,49 @@ test('离开底部即提供返回入口，阅读时保留位置，点击后立�
   app.applySnapshot({ thread: { id: 'child' }, turns: turns(21, 22), connection: 'live' });
   await settled();
   assert.equal(app.scroller.value.scrollTop, app.scroller.value.scrollHeight);
+});
+
+test('连续定位保留最初读处，提问刻度跟随命中行，回最新和切会话清除定位', async t => {
+  const app = fixture(t, () => assert.fail('查找只读已加载内容'));
+  app.turns.value = turns(1, 20);
+  const list = app.scroller.value;
+  list.scrollTop = 820;
+  app.locateMessage('turn-7', 'turn-7-row');
+  app.onScroll();
+  assert.equal(app.readingTurn.value, 'turn-7');
+  assert.equal(list.scrollTop, 6 * 240 - 58);
+  assert.equal(app.newOutput.value, true);
+  app.locateMessage('turn-2', 'turn-2-row');
+  app.returnToReading();
+  assert.equal(list.scrollTop, 820);
+  assert.equal(app.returnPlace.value, undefined);
+  app.locateMessage('turn-5', 'turn-5-row');
+  app.jumpToLatest({ type: 'click' });
+  await settled();
+  assert.equal(app.returnPlace.value, undefined);
+  assert.equal(app.newOutput.value, false);
+  app.locateMessage('turn-3', 'turn-3-row');
+  assert.equal(app.returnPlace.value, 'latest');
+  app.returnToReading();
+  await settled();
+  assert.equal(list.scrollTop, list.scrollHeight);
+  app.locateMessage('turn-3', 'turn-3-row');
+  app.selectedId.value = 'other';
+  await settled();
+  assert.equal(app.returnPlace.value, undefined);
+  assert.equal(app.readingTurn.value, '');
+});
+
+test('图片短评按附件和标注的顺序随原图发出，不覆盖正文', async t => {
+  const sent = [];
+  const app = fixture(t, async (_, options) => { sent.push(JSON.parse(options.body)); return { accepted: true }; });
+  app.draft.value = '请核对';
+  const images = ['b', 'c'].map(id => ({ id: id.repeat(32) + '.png', name: '图.png', size: 12, type: 'image/png' }));
+  images[1].notes = [{ x: 12.5, y: 20, text: '左上' }, { x: 100, y: 99, text: '右下' }];
+  app.draftImages.value = images;
+  await app.send();
+  assert.deepEqual(sent[0].images, images.map(image => image.id));
+  assert.equal(sent[0].prompt, '请核对\n\n图片 2 标注 1（距左 12.5%，距顶 20%）左上\n图片 2 标注 2（距左 100%，距顶 99%）右下');
 });
 
 test('从上翻的长聊天进入空草稿不沿用旧的回最新按钮', async t => {

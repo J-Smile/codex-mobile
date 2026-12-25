@@ -1,17 +1,20 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue';
 import { ArrowDown, Close } from '@element-plus/icons-vue';
-import { Infinity as InfinityIcon, RotateCcw, X } from '@lucide/vue';
+import { Check, Infinity as InfinityIcon, RotateCcw, Search, X } from '@lucide/vue';
 import type { DesktopThread, MessageModel } from '../../types';
-import { request, threadUrl } from '../../api';
+import { request } from '../../api';
 import NativeSheet from '../../components/NativeSheet.vue';
 
 const SettingsSelect = defineAsyncComponent(() => import('../../../../../shared/SettingsSelect.vue'));
 const DesktopComposerPopover = defineAsyncComponent(() => import('../composer/DesktopComposerPopover.vue'));
-type Recipient = { id: string; name: string; keyId?: string };
-const props = defineProps<{ thread: DesktopThread | null; connected: boolean; newThread?: boolean; selection: MessageModel; channelLocked?: boolean | string; desktop?: boolean;
-  routingEnabled?: boolean; refresh?: number; hasDraft?: boolean; sending?: boolean; recipient?: Recipient }>();
-const emit = defineEmits<{ 'update:selection': [value: MessageModel]; recipient: [value?: Recipient]; routing: [value: boolean] }>();
+const props = defineProps<{ thread: DesktopThread | null; connected: boolean; newThread?: boolean; selection: MessageModel;
+  desktop?: boolean; sending?: boolean; refresh?: number }>();
+const emit = defineEmits<{ 'update:selection': [value: MessageModel] }>();
+const filter = ref('');
+const modelSearch = ref<HTMLInputElement>();
+const modelList = ref<HTMLElement>();
+const focusSearch = ref(false);
 const open = ref(false);
 const presented = ref(false);
 const loading = ref(false);
@@ -27,72 +30,8 @@ const catalog = ref<ModelOption[]>([]);
 const connectionEfforts = ref<string[]>([]);
 const composerPermission = ref<string>();
 const customModel = ref(false);
-type Routing = {
-  channels: { id: string; name: string }[];
-  defaultId: string;
-  channelId: string | null;
-  channelKeyId?: string | null;
-  canBindFirst: boolean;
-  restart?: boolean;
-  canBind?: boolean;
-  received: boolean;
-  conflict: boolean;
-};
-const routing = ref<Routing>();
-const channel = ref('');
-const saving = ref(false);
-const checked = ref(false);
-const checking = ref(false);
-const uncertain = ref<Recipient>();
 const fieldsDisabled = computed(() => !loaded.value || loading.value || !props.connected);
-const canChoose = computed(() => !!routing.value && !routing.value.restart && (props.newThread ? routing.value.canBindFirst : routing.value.canBind !== false));
-const channelDisabled = computed(() => fieldsDisabled.value || !!props.channelLocked || routing.value?.conflict || !canChoose.value);
-const currentId = computed(() => props.newThread ? props.selection.channelId || routing.value?.defaultId || ''
-  : routing.value?.channelId || routing.value?.defaultId || '');
-const findChannel = (id: string) => routing.value?.channels.find(item => item.id === id);
-// 旧对话指定过的 Key 只参与收件方核对。未发送的旧草稿须先确认改用渠道分配。
-const currentKey = computed(() => props.newThread ? '' : routing.value?.channelKeyId || '');
-const legacyDraft = computed(() => props.newThread && !!props.selection.channelKeyId);
-const current = computed<Recipient | undefined>(() => {
-  if (!canChoose.value || routing.value?.conflict) return;
-  const channel = findChannel(currentId.value);
-  if (channel) return { id: channel.id, name: channel.name, ...(currentKey.value ? { keyId: currentKey.value } : {}) };
-});
-const chosen = computed<Recipient | undefined>(() => {
-  if (channel.value === currentId.value) return current.value;
-  const item = findChannel(channel.value);
-  if (item) return { id: item.id, name: item.name };
-});
-const channelUnavailable = computed(() => !!channel.value && (!findChannel(channel.value) || (props.newThread && !canChoose.value)));
-const channelChanged = computed(() => !!props.thread && !!channel.value && channel.value !== currentId.value);
-const previous = computed(() => checked.value && props.recipient && props.hasDraft &&
-  (props.recipient.id !== current.value?.id || props.recipient.keyId !== current.value?.keyId) ? props.recipient : undefined);
-const label = computed(() => uncertain.value ? '正在核对' : routing.value?.conflict ? '配置已变更' : routing.value?.restart ? '待重启' : previous.value || legacyDraft.value ? '请确认渠道'
-  : current.value?.name || (props.selection.channelId && checked.value ? '原渠道不可用' : ''));
-const lockReason = computed(() => typeof props.channelLocked === 'string' ? props.channelLocked : '任务进行中');
-const chosenName = computed(() => chosen.value?.name || '');
-const channelOptions = computed(() => (routing.value?.channels ?? []).map(item => ({
-  id: item.id, name: item.name + (item.id === routing.value?.defaultId ? '（默认）' : ''),
-})));
-const submitLabel = computed(() => loading.value ? '正在读取选项…' : channelChanged.value ? '切换到' + chosenName.value
-  : previous.value && chosenName.value ? '使用' + chosenName.value : routing.value || props.selection.channelId ? '完成' : '用于下次发送');
-watch([current, () => props.hasDraft], ([item, hasDraft]) => {
-  if (!hasDraft && props.recipient) emit('recipient', undefined);
-  if (hasDraft && item && !props.recipient) emit('recipient', item);
-});
-
-function destination() {
-  if (saving.value || checking.value) throw new Error('正在核对当前渠道，请稍后再试。');
-  if (legacyDraft.value || uncertain.value || (!checked.value && (props.routingEnabled || props.recipient)) || previous.value
-    || routing.value?.conflict || routing.value?.restart || (props.selection.channelId && !current.value)) {
-    throw new Error('请确认当前渠道，可在「对话设置」中核对。');
-  }
-  if (!current.value) return {};
-  if (!props.newThread) return { expectedChannelId: current.value.id, ...(currentKey.value ? { expectedChannelKeyId: currentKey.value } : {}) };
-  if (props.selection.channelId) return { channelId: current.value.id };
-  return { channelId: current.value.id, expectedChannelId: current.value.id };
-}
-defineExpose({ destination, composerPermission, review: () => { open.value = true; } });
+defineExpose({ composerPermission, review: () => { open.value = true; } });
 const inheritLabel = computed(() => props.newThread ? '桌面默认' : '沿用当前对话');
 const modelName = (value: string) => value.replace(/^gpt-/, '').replace(/(^|[- ])([a-z])/g, (_, prefix, char) => (prefix ? ' ' : '') + char.toUpperCase());
 const effortName = (value: string) => ({ none: '无', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: props.desktop ? 'Max' : '最高', ultra: props.desktop ? 'Ultra' : '超高' }[value] || value);
@@ -106,7 +45,6 @@ const currentEffort = computed(() => {
 });
 const modelLabel = computed(() => {
   const id = props.selection.model || currentModel.value;
-  if (label.value && !props.desktop && id.startsWith('gpt-')) return 'GPT-' + id.slice(4);
   return modelName(id || (props.newThread ? '桌面默认' : 'Codex'));
 });
 const effortLabel = computed(() => {
@@ -116,14 +54,13 @@ const effortLabel = computed(() => {
   return !loaded.value || supported.includes(inheritedEffort.value) ? effortName(inheritedEffort.value) : '';
 });
 let optionsRequest: AbortController | undefined;
-let disposed = false;
-async function readOptions(background = false) {
+async function readOptions(background = false, initialOpen = false) {
   if ((!open.value && !background) || !props.connected) return;
   optionsRequest?.abort();
   const controller = new AbortController();
   optionsRequest = controller;
-  checking.value = !background || !!(props.routingEnabled || props.selection.channelId || props.recipient);
   if (!background) {
+    focusSearch.value = false;
     loading.value = true;
     loaded.value = false;
     error.value = '';
@@ -131,71 +68,75 @@ async function readOptions(background = false) {
   try {
     const query = new URLSearchParams();
     if (!props.newThread && props.thread?.id) query.set('threadId', props.thread.id);
-    if (background) query.set('routing', '1');
+    if (background) query.set('preview', '1');
     const url = '/api/model-options' + (query.size ? '?' + query : '');
-    const data = await request<{ composerModel?: ComposerModel | null; composerPermission?: string; models?: ModelOption[]; recentModels: string[]; efforts: string[]; routing?: Routing }>(url, { signal: controller.signal });
+    const data = await request<{ composerModel?: ComposerModel | null; composerPermission?: string; models?: ModelOption[]; recentModels: string[]; efforts: string[] }>(url, { signal: controller.signal });
     if (controller.signal.aborted) return;
     composerModel.value = data.composerModel;
     composerPermission.value = data.composerPermission;
-    routing.value = data.routing;
-    if (props.routingEnabled !== undefined && !!data.routing !== props.routingEnabled) emit('routing', !!data.routing);
-    checked.value = true;
-    if (uncertain.value && routing.value?.channelId === uncertain.value.id && !currentKey.value && props.hasDraft) emit('recipient', current.value);
-    uncertain.value = undefined;
-    channel.value = !props.newThread && !canChoose.value ? '' : currentId.value;
     if (background) return;
     recentModels.value = [...new Set([currentModel.value, ...data.recentModels].filter((value): value is string => !!value))];
     catalog.value = data.models ?? [];
     connectionEfforts.value = data.efforts;
     customModel.value = !!model.value && !modelIds.value.includes(model.value);
     loaded.value = true;
+    if (initialOpen && !props.desktop && modelIds.value.length >= 31) {
+      focusSearch.value = true;
+      loading.value = false;
+      await nextTick();
+      const active = modelSearch.value?.ownerDocument.activeElement;
+      if (open.value && !controller.signal.aborted && !filter.value && (!active || active.matches('body, dialog, .native-sheet-handle'))) {
+        modelSearch.value?.focus({ preventScroll: true });
+      }
+    }
   } catch (failure) {
     if (!controller.signal.aborted) {
       if (props.newThread) {
         composerModel.value = undefined;
         composerPermission.value = undefined;
       }
-      checked.value = false;
       error.value = (failure as Error).message;
     }
   } finally {
-    if (!controller.signal.aborted) { loading.value = false; checking.value = false; }
+    if (!controller.signal.aborted) { loading.value = false; }
   }
 }
 watch(open, value => {
   if (value) {
+    filter.value = '';
     if (!props.desktop) presented.value = true;
     model.value = props.selection.model || '';
     effort.value = props.selection.thinking || '';
-    void readOptions();
+    void readOptions(false, true);
   } else {
     optionsRequest?.abort();
     loading.value = false;
-    checking.value = false;
   }
 });
-watch([() => props.routingEnabled, () => props.refresh, () => props.connected], ([enabled, refresh, connected], old) => {
+watch([() => props.connected, () => props.refresh], ([connected], old) => {
   if (!connected) {
     optionsRequest?.abort();
     composerModel.value = undefined;
     composerPermission.value = undefined;
-    checked.value = loading.value = checking.value = false;
-    return;
-  }
-  if (saving.value || (old.length && enabled !== old[0] && checked.value)) return;
-  if (props.newThread || enabled || uncertain.value || props.selection.channelId || props.recipient || (old.length && refresh !== old[1])) {
-    void readOptions(!open.value);
-  }
+    loaded.value = loading.value = false;
+  } else if (open.value) {
+    if (!old[0]) void readOptions();
+  } else if (props.newThread) void readOptions(true);
 }, { immediate: true });
-onBeforeUnmount(() => { disposed = true; optionsRequest?.abort(); });
-const modelIds = computed(() => catalog.value.length ? catalog.value.map(item => item.model) : recentModels.value);
+onBeforeUnmount(() => { optionsRequest?.abort(); });
+const modelIds = computed(() => catalog.value.length ? [...new Set(catalog.value.map(item => item.model))] : recentModels.value);
 const modelOptions = computed(() => {
-  const suffix = props.newThread ? (props.desktop ? '' : '（最近）') : '（当前）';
+  const suffix = props.newThread ? '（最近使用）' : '（当前对话）';
   return [
     { id: '', name: currentModel.value ? modelName(currentModel.value) + suffix : inheritLabel.value },
-    ...modelIds.value.map(id => ({ id, name: modelName(id) + (!suffix && id === currentModel.value ? '（指定）' : '') })),
+    ...modelIds.value.map(id => ({ id, name: modelName(id) + (id === currentModel.value ? '（本轮指定）' : '') })),
     { id: '__custom__', name: '输入模型 ID…' },
   ];
+});
+const filteredModels = computed(() => {
+  const query = filter.value.trim().toLowerCase();
+  return query ? modelOptions.value.filter(item => item.id && item.id !== '__custom__'
+    && (item.name.toLowerCase().includes(query) || item.id.toLowerCase().includes(query))) : modelOptions.value;
 });
 const effortOptions = computed(() => [
   { id: '', name: currentEffort.value ? effortName(currentEffort.value) + (props.newThread ? '（最近）' : '（当前）') : inheritLabel.value },
@@ -209,8 +150,6 @@ const effortIndex = computed({
   set: (index: number) => { effort.value = sliderEfforts.value[index]!; },
 });
 const effortTitle = computed(() => effortName(effort.value || currentEffort.value) || '默认强度');
-const confirmChannel = computed(() => previous.value || channelChanged.value || channelUnavailable.value || legacyDraft.value
-  || (props.newThread && channel.value !== currentId.value));
 const modelChanged = computed(() => model.value !== (props.selection.model || '') || effort.value !== (props.selection.thinking || '')
   || (customModel.value && !model.value));
 const modelChoice = computed({
@@ -220,11 +159,20 @@ const modelChoice = computed({
     model.value = customModel.value ? '' : selected;
   },
 });
+watch([modelList, filter], ([list, keyword], _, cleanup) => {
+  if (!list) return;
+  // 选项可能先于底部面板返回，等 dialog 打开后再量列表。
+  const frame = requestAnimationFrame(() => {
+    const choice = !keyword && list.querySelector<HTMLElement>('[aria-pressed=true]');
+    list.scrollTop = choice ? Math.max(0, choice.offsetTop - list.clientHeight / 2 + choice.offsetHeight / 2) : 0;
+  });
+  cleanup(() => cancelAnimationFrame(frame));
+}, { flush: 'post' });
 watch(model, () => {
   if (loaded.value && effort.value && !efforts.value.includes(effort.value)) effort.value = '';
 }, { flush: 'sync' });
-async function save() {
-  if (fieldsDisabled.value || saving.value) return;
+function save() {
+  if (fieldsDisabled.value) return;
   const value = model.value.trim();
   if ((customModel.value || value) && !/^[a-zA-Z0-9_.:/-]{1,150}$/.test(value)) {
     error.value = '请输入有效的模型 ID。';
@@ -234,61 +182,25 @@ async function save() {
     error.value = '请选择当前桌面支持的思考强度。';
     return;
   }
-  if (channelUnavailable.value || routing.value?.conflict || (channelChanged.value && !canChoose.value)) {
-    error.value = '渠道不可用，请重新选择';
-    return;
-  }
-  if (props.thread && routing.value && channelChanged.value) {
-    if (props.channelLocked) { error.value = lockReason.value; return; }
-    saving.value = true;
-    try {
-      await request(threadUrl(props.thread.id, 'channel'), { method: 'POST',
-        body: JSON.stringify({ channelId: channel.value, expectedChannelId: currentId.value,
-          ...(currentKey.value ? { expectedChannelKeyId: currentKey.value } : {}) }) });
-      if (disposed) return;
-      routing.value.channelId = channel.value;
-      routing.value.channelKeyId = null;
-    } catch (failure) {
-      if (disposed) return;
-      const { status, message } = failure as Error & { status?: number };
-      if (status === 0 || status === 408 || (status && status >= 500)) {
-        const requested = chosen.value;
-        uncertain.value = requested;
-        await readOptions();
-        if (uncertain.value || disposed) return;
-        if (!requested || routing.value?.channelId !== requested.id || currentKey.value) { error.value = message; return; }
-      } else {
-        if (status === 409) await readOptions();
-        error.value = message;
-        return;
-      }
-    } finally { saving.value = false; }
-  }
-  if (props.hasDraft) emit('recipient', chosen.value);
-  const explicit = channel.value && (channel.value !== routing.value?.defaultId || channel.value === props.selection.channelId || previous.value);
-  emit('update:selection', { ...(value ? { model: value } : {}), ...(effort.value ? { thinking: effort.value } : {}),
-    ...(props.newThread && explicit && routing.value?.canBindFirst
-      ? { channelId: channel.value } : {}) });
+  emit('update:selection', { ...(value ? { model: value } : {}), ...(effort.value ? { thinking: effort.value } : {}) });
   open.value = false;
 }
 </script>
 
 <template>
-  <button v-if="!desktop" type="button" class="model-button" :disabled="!connected || sending" aria-label="模型与思考强度" aria-haspopup="dialog" :aria-expanded="presented" :title="[label, selection.model || currentModel || (newThread ? '桌面默认' : '模型与思考强度')].filter(Boolean).join(' · ')" @click="open = true">
-    <span v-if="label" class="channel-name">{{ label }}</span><span v-if="label" aria-hidden="true">·</span>
-    <span class="model-name">{{ modelLabel }}</span><span v-if="!label" class="model-effort">{{ effortLabel }}</span><ArrowDown />
+  <button v-if="!desktop" type="button" class="model-button" :disabled="!connected || sending" aria-label="模型与思考强度" aria-haspopup="dialog" :aria-expanded="presented" :title="selection.model || currentModel || (newThread ? '桌面默认' : '模型与思考强度')" @click="open = true">
+    <span class="model-name">{{ modelLabel }}</span><span v-if="effortLabel" class="model-effort">{{ effortLabel }}</span><ArrowDown />
   </button>
-  <component :is="desktop ? DesktopComposerPopover : NativeSheet" :open="open" :dismissible="!saving"
+  <component :is="desktop ? DesktopComposerPopover : NativeSheet" :open="open"
     v-bind="desktop ? { align: 'end' as const, label: '模型与思考强度' } : { labelledby: 'model-title', panelClass: 'settings-modal' }"
     @open="open = true" @close="open = false" @after-close="presented = false">
     <template #trigger>
-      <button type="button" class="model-button" :disabled="!connected || sending" aria-label="模型与思考强度" :title="[label, modelLabel, effortLabel].filter(Boolean).join(' · ')">
-        <span v-if="label" class="channel-name">{{ label }}</span><span v-if="label" aria-hidden="true">·</span>
+      <button type="button" class="model-button" :disabled="!connected || sending" aria-label="模型与思考强度" :title="[modelLabel, effortLabel].filter(Boolean).join(' · ')">
         <span class="model-name">{{ modelLabel }}</span><span v-if="effortLabel" class="model-effort">{{ effortLabel }}</span><ArrowDown />
       </button>
     </template>
-    <div v-if="!desktop" class="modal-heading"><h2 id="model-title">模型与思考强度</h2><button class="icon-button" :disabled="saving" aria-label="关闭模型设置" @click="open = false"><Close /></button></div>
-    <form class="model-settings-form" :class="{ 'desktop-model-form': desktop }" :aria-busy="loading || saving" :inert="saving" @submit.prevent="save">
+    <div v-if="!desktop" class="modal-heading"><h2 id="model-title">模型与思考强度</h2><button class="icon-button" aria-label="关闭模型设置" @click="open = false"><Close /></button></div>
+    <form class="model-settings-form" :class="{ 'desktop-model-form': desktop }" :aria-busy="loading" @submit.prevent="save">
       <template v-if="desktop">
         <div class="model-heading">
           <button type="button" aria-label="关闭模型设置" @click="open = false"><X /></button>
@@ -312,64 +224,66 @@ async function save() {
             @click="effortIndex = lastStep"><InfinityIcon /></button>
         </div>
       </template>
-      <div v-if="routing" class="model-settings-field channel-field">
-        <label for="chat-channel">当前渠道</label>
-        <p v-if="routing.conflict" class="error-text small">配置已变更</p>
-        <p v-else-if="routing.restart" class="muted small">待重启 Codex</p>
-        <p v-else-if="!canChoose" class="muted small">未接入</p>
-        <template v-else>
-          <p v-if="channelOptions.length === 1 && !channelUnavailable" id="chat-channel">{{ channelOptions[0].name }}</p>
-          <SettingsSelect v-else-if="desktop" id="chat-channel" v-model="channel" :options="channelOptions" :disabled="channelDisabled" />
-          <select v-else id="chat-channel" v-model="channel" :disabled="channelDisabled">
-            <option v-for="item in channelOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
-          </select>
-          <p v-if="!desktop && channelOptions.length > 1 && chosenName.length > 18" class="small">{{ chosenName }}</p>
-          <p v-if="channelLocked" class="muted small">{{ lockReason }}</p>
-          <p v-else-if="channelChanged" class="muted small">后续请求可能包含本对话的历史内容。</p>
-          <p v-else-if="legacyDraft" class="small">此草稿将按渠道设置自动分配密钥，请确认渠道。</p>
-          <p v-else-if="previous && current && previous.id === current.id" class="small">渠道绑定已更新，请确认后继续。</p>
-          <p v-else-if="previous && current" class="small">渠道已变更 · {{ previous.name }} → {{ current.name }}
-            <button v-if="findChannel(previous.id)" type="button" class="text-button" @click="channel = previous.id">{{ newThread ? '仍用' : '改回' }}{{ previous.name }}</button>
-          </p>
-        </template>
-      </div>
-      <p v-if="loaded && !routing?.conflict && (channelUnavailable || (previous && !current))" class="error-text small">原渠道不可用
-        <button v-if="newThread" type="button" class="text-button" @click="channel = canChoose ? routing?.defaultId || '' : ''; error = ''">取消指定渠道</button>
-      </p>
       <div v-if="!desktop" class="model-settings-field">
-        <label for="chat-model">模型</label>
-        <select id="chat-model" v-model="modelChoice" :disabled="fieldsDisabled">
-          <option v-for="item in modelOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
-        </select>
+        <label for="chat-model" :class="{ 'sr-only': loaded && modelIds.length >= 11 }">模型</label>
+        <template v-if="loaded && modelIds.length >= 11">
+          <div class="model-search">
+            <Search aria-hidden="true" />
+            <input id="chat-model" ref="modelSearch" :autofocus="focusSearch" v-model="filter" type="search" autocomplete="off" placeholder="搜索模型名称或 ID" :disabled="fieldsDisabled" @keydown.enter="!$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" />
+          </div>
+          <div ref="modelList" class="model-list" role="group" aria-label="可用模型">
+            <button v-for="item in filteredModels" :key="item.id" type="button" :aria-pressed="modelChoice === item.id" :disabled="fieldsDisabled" @click="modelChoice = item.id; filter = ''">
+              <span v-if="!item.id">{{ inheritLabel }}<small v-if="currentModel">{{ newThread ? '最近使用 ' : '' }}{{ modelName(currentModel) }}</small></span>
+              <span v-else>{{ item.id === '__custom__' ? item.name : modelName(item.id) }}<small v-if="item.id === currentModel">本轮指定</small></span>
+              <Check v-if="modelChoice === item.id" aria-hidden="true" />
+            </button>
+            <p v-if="!filteredModels.length" class="muted small">没有匹配的模型，清空搜索后可手填 ID。</p>
+          </div>
+        </template>
+        <div v-else class="model-select">
+          <select id="chat-model" v-model="modelChoice" :disabled="fieldsDisabled">
+            <option v-for="item in modelOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
+          </select>
+          <ArrowDown aria-hidden="true" />
+        </div>
       </div>
       <div v-if="customModel" class="model-settings-field">
         <label for="custom-chat-model">模型 ID</label><input id="custom-chat-model" v-model="model" :disabled="fieldsDisabled" required maxlength="150" autocomplete="off" autocapitalize="none" spellcheck="false" />
       </div>
       <div v-if="!desktop" class="model-settings-field">
         <label for="chat-effort">思考强度</label>
-        <select id="chat-effort" v-model="effort" :disabled="fieldsDisabled">
-          <option v-for="item in effortOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
-        </select>
+        <div class="model-select">
+          <select id="chat-effort" v-model="effort" :disabled="fieldsDisabled">
+            <option v-for="item in effortOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
+          </select>
+          <ArrowDown aria-hidden="true" />
+        </div>
       </div>
+      <p v-if="loaded" class="model-source">{{ model || effort ? '本轮指定' : newThread ? currentModel ? '最近使用 · 发送时沿用桌面默认' : '沿用桌面默认' : '沿用当前对话' }}<span v-if="efforts.length"> · 最高可用 {{ effortName(efforts.at(-1)!) }}</span></p>
       <p v-if="loaded && effort && !efforts.includes(effort)" class="error-text small">当前模型不支持所选强度，请重新选择或恢复默认。</p>
       <p v-if="error" class="error-text" role="alert">{{ error }}</p>
       <p v-if="!connected" class="muted small" role="status">连接恢复后可选择模型。</p>
       <button v-if="!loaded && error" type="button" class="primary-button" :disabled="!connected" @click="readOptions()">重新读取选项</button>
-      <div v-else-if="!desktop || confirmChannel || modelChanged" class="model-form-actions" :class="{ 'quick-apply': desktop && !confirmChannel }">
-        <button v-if="desktop && confirmChannel" class="secondary-button" type="button" @click="open = false">取消</button>
-        <button class="primary-button" :disabled="fieldsDisabled || !!routing?.conflict || (channelChanged && channelDisabled)" aria-live="polite">{{ desktop && !confirmChannel ? '完成' : submitLabel }}</button>
+      <div v-else-if="!desktop || modelChanged" class="model-form-actions" :class="{ 'quick-apply': desktop }">
+        <button class="primary-button" :disabled="fieldsDisabled" aria-live="polite">{{ desktop ? '完成' : loading ? '正在读取选项…' : '用于下次发送' }}</button>
       </div>
     </form>
   </component>
 </template>
 
 <style scoped>
-.channel-name { min-width: 0; max-width: 52%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.channel-field { min-width: 0; overflow-wrap: anywhere; }
-.channel-field :deep(.settings-select > span), .channel-field :deep(.settings-options [role="option"] > span:first-child) { white-space: normal; overflow-wrap: anywhere; }
-.channel-field select { min-width: 0; max-width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
-.channel-field:has(select) { overflow-x: clip; }
-.channel-field select:focus-visible { outline-offset: -2px; }
+.model-source { margin: 5px 0 0; color: var(--muted); font-size: 12px; text-align: center; }
+.model-search { display: flex; align-items: center; gap: 8px; padding-inline: 12px; color: var(--muted); background: var(--panel); border-radius: 13px; }
+.model-search input[type=search] { border: 0; min-height: 44px; min-width: 0; padding: 0; background: transparent; outline-offset: 0; }
+.model-list { position: relative; max-height: min(30dvh, 248px); overflow: auto; overscroll-behavior: contain; margin-top: 10px; background: var(--page); border-radius: 16px; padding: 4px 14px; }
+.model-list button { width: 100%; min-height: 48px; background: transparent; border: 0; padding: 8px 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; text-align: left; font-size: 16px; color: var(--text); overflow-wrap: anywhere; }
+.model-list button + button { border-top: 1px solid var(--border); }
+.model-list button[aria-pressed=true] { font-weight: 550; }
+.model-list small { margin-left: 8px; color: var(--muted); font-size: 13px; font-weight: 400; }
+.model-list svg { flex: none; width: 18px; height: 18px; color: var(--sd-link, #3478e5); stroke-width: 2.5; }
+.model-select { position: relative; }
+.model-select select { appearance: none; background: var(--page); border: 0; padding-inline: 14px 44px; border-radius: 14px; text-overflow: ellipsis; }
+.model-select svg { position: absolute; top: 50%; right: 16px; transform: translateY(-50%); width: 15px; color: var(--muted); pointer-events: none; }
 .model-settings-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
 .model-settings-field label { margin: 0 0 6px; font-weight: 600; }
 .model-settings-field p { margin: 6px 0 0; }

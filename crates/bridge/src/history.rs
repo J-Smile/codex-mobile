@@ -275,56 +275,6 @@ impl History {
             .filter(|path| !path.is_empty())
             .map(PathBuf::from))
     }
-    pub(crate) fn has_queued_messages(&self, ids: Option<&[String]>) -> Result<Option<bool>> {
-        // 未加载的聊天也能有官方排队消息。只检查是否存在，不读取输入内容。
-        let path = self.codex_home.join("queue_1.sqlite");
-        if !path.try_exists()? {
-            return Ok(None);
-        }
-        let queued = read_only(&path)?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM queued_items
-             WHERE ?1 IS NULL OR thread_id IN (SELECT value FROM json_each(?1)))",
-            [ids.map(|values| json!(values).to_string())],
-            |row| row.get(0),
-        )?;
-        Ok(Some(queued))
-    }
-
-    pub(crate) fn channel_threads(&self, ids: &[String]) -> Result<Vec<Value>> {
-        if ids.is_empty() {
-            return Ok(vec![]);
-        }
-        let state = self.project_state()?;
-        let db = self.state()?;
-        let mut query = db.prepare(
-            "SELECT id,COALESCE(NULLIF(name,''),title,''),cwd,project_id,COALESCE(archived,0)
-             FROM threads WHERE id IN (SELECT value FROM json_each(?)) AND source IN ('vscode','cli')
-             AND (thread_source IN ('user','agent_created_thread') OR thread_source IS NULL)
-             ORDER BY archived,recency_at_ms DESC,id DESC",
-        )?;
-        let rows = query.query_map([json!(ids).to_string()], |row| {
-            let id: String = row.get(0)?;
-            let cwd: String = row.get(2)?;
-            let mut item = json!({"id":id,"projectId":row.get::<_,Option<String>>(3)?});
-            assign_project(&state, &mut item);
-            let project = item["projectId"]
-                .as_str()
-                .and_then(|id| state.projects.get(id))
-                .and_then(|entry| entry["label"].as_str())
-                .unwrap_or_else(|| {
-                    cwd.trim_end_matches(['/', '\\'])
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or("")
-                });
-            Ok(
-                json!({"id":id,"title":row.get::<_,String>(1)?,"project":project,
-                "archived":row.get::<_,bool>(4)?}),
-            )
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     pub fn metadata(&self, id: &str, include_mode: bool) -> Result<Value> {
         #[cfg(test)]
         self.metadata_reads

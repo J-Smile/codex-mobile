@@ -34,15 +34,6 @@ await context.addInitScript(() => {
     updateSettings: { version: '0.3.28', mode: 'automatic' }, release: null,
   };
   const fixture = window.updateFixture = { status, calls: [], requests: [], resolve: null, reject: null, failure: new URL(location.href).searchParams.has('status-failure') ? 'status' : '', startup: false, clipboard: '' };
-  const catalog = {
-    enabled: false, defaultId: 'first', received: false, conflict: false,
-    channels: [
-      { id: 'first', name: '开发', base: 'https://one.example.com/v1', bound: 2, keys: [{ id: 'k1', name: 'Key 1', bound: 2 }], defaultKeyId: 'k1', roundRobin: false },
-      { id: 'second', name: '评审', base: 'https://two.example.com/v1', bound: 0, keys: [{ id: 'k2', name: 'Key 1', bound: 0 }], defaultKeyId: 'k2', roundRobin: false },
-      { id: 'legacy-first', name: '合成备用', base: 'https://backup.example/v1', needsKey: true, bound: 0, keys: [], defaultKeyId: '', roundRobin: false },
-      { id: 'legacy-second', name: '工作台', base: 'https://backup.example/v1', needsKey: true, bound: 0, keys: [], defaultKeyId: '', roundRobin: false },
-    ],
-  };
   Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { fixture.clipboard = text; } } });
   window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
     fixture.calls.push(command);
@@ -52,43 +43,6 @@ await context.addInitScript(() => {
     if (command === 'plugin:window|minimize' || command === 'plugin:window|close') return;
     if (fixture.failure === command) { fixture.failure = ''; throw new Error('合成保存失败，请重试。'); }
     if (command === 'status') return structuredClone(status);
-    if (command === 'channels') {
-      if (args.change.action === 'ccSwitch') {
-        if (!args.change.selected) return [
-          { id: 'backup', name: '合成备用', base: 'https://backup.example/v1', reason: null },
-          { id: 'work', name: '工作台', base: 'https://backup.example/v1', reason: null },
-          { id: 'unsupported', name: '开发', base: '', reason: '协议或认证方式不兼容' },
-        ];
-        const plan = [{ targetId: 'legacy-first', name: '合成备用', base: 'https://backup.example/v1', entries: args.change.selected,
-          merge: [{ id: 'legacy-second', name: '工作台' }], retain: [] }];
-        if (!args.change.confirmation) return plan;
-        if (JSON.stringify(args.change.confirmation) !== JSON.stringify(plan)) throw new Error('确认内容不符');
-        const destination = catalog.channels.find(row => row.id === 'legacy-first');
-        destination.needsKey = false;
-        destination.defaultKeyId = 'backup-key';
-        destination.keys = [{ id: 'backup-key', name: '合成备用', bound: 0 }, { id: 'work-key', name: '工作台', bound: 0, pending: true }];
-        catalog.channels = catalog.channels.filter(row => row.id !== 'legacy-second');
-      }
-      if (args.change.action === 'threads') return [
-        { id: 'sample-thread', title: '更新界面', project: '工作台', active: fixture.activityUnavailable ? null : true },
-        { id: 'archived-thread', title: '旧聊天', project: '工作台', archived: true },
-      ];
-      if (args.change.action === 'default') catalog.defaultId = args.change.id;
-      if (args.change.action === 'save' && args.change.id) {
-        const channel = catalog.channels.find(item => item.id === args.change.id);
-        channel.keys = args.change.keys.filter(item => !item.remove).map((item, index) => {
-          const id = item.id || 'added-' + index;
-          if (item.default) channel.defaultKeyId = id;
-          return { id, name: item.name, bound: channel.keys.find(key => key.id === id)?.bound || 0 };
-        });
-        channel.roundRobin = args.change.roundRobin;
-      }
-      if (args.change.action === 'enable' || args.change.action === 'disable') {
-        if (fixture.channelBlock) throw new Error(fixture.channelBlock);
-        catalog.enabled = args.change.action === 'enable';
-      }
-      return structuredClone(catalog);
-    }
     if (command === 'open_workspace' && fixture.holdWorkspace) return new Promise(resolve => { fixture.finishWorkspace = resolve; });
     if (command === 'open_workspace' || command === 'set_workspace_panel' || command === 'set_workspace_theme') return null;
     if (command === 'get_autostart') return fixture.startup;
@@ -133,7 +87,7 @@ try {
   assert.deepEqual(await lastTheme(page), { theme: 'system', caption: lightCaption }, '首次进入聊天就同步标题栏颜色');
   await page.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
   await page.locator('#connection-page').waitFor();
-  assert.deepEqual(await page.locator('[data-setting]').allTextContents(), ['手机连接', '本机用量', '远程访问', '渠道', '通用', '外观', '软件更新']);
+  assert.deepEqual(await page.locator('[data-setting]').allTextContents(), ['手机连接', '本机用量', '远程访问', '通用', '外观', '软件更新']);
   assert.equal(await page.locator('#open-home').getAttribute('aria-current'), 'page');
   assert.equal(await page.locator('#settings-computers, #workspace-local, #workspace-remote').count(), 0);
   results.push({ id: 'HOST-019', scenario: 'gear-opens-settings-with-all-client-destinations', status: 'passed' });
@@ -142,153 +96,12 @@ try {
   const categories = page.getByRole('toolbar', { name: '设置分类' });
   await categories.locator('[data-setting="remote"]').focus();
   await page.keyboard.press('ArrowDown');
-  await page.waitForFunction(() => document.activeElement?.dataset.setting === 'channels');
+  await page.waitForFunction(() => document.activeElement?.dataset.setting === 'general');
   await page.keyboard.press('Enter');
-  const forwarding = page.getByRole('switch', { name: '启用转发' });
-  await forwarding.click();
-  await page.locator('.channel-confirm').getByText('取消').click();
-  assert.equal(await forwarding.isChecked(), false);
-  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(x => x.command === 'channels').map(x => x.args.change.action)), ['list']);
-  assert.equal(await page.locator('#default-channel').count(), 0);
-  const openImport = page.getByRole('button', { name: '从 CC Switch 导入' });
-  await openImport.click();
-  await page.getByText('协议或认证方式不兼容').waitFor();
-  assert.equal(await page.getByRole('checkbox', { name: /开发/ }).isDisabled(), true);
-  const selectAll = page.getByRole('checkbox', { name: '全选可导入渠道' });
-  await selectAll.check();
-  const reviewImport = page.getByRole('button', { name: '核对导入（2）' });
-  await reviewImport.waitFor();
-  await page.keyboard.press('Escape');
-  await page.waitForFunction(() => document.activeElement?.textContent.includes('从 CC Switch 导入'));
-  await openImport.click();
-  await page.getByRole('checkbox', { name: /合成备用/ }).check();
-  await page.getByRole('checkbox', { name: /工作台/ }).check();
-  await reviewImport.click();
-  await page.getByText('合并后移除空渠道 · 工作台').waitFor();
-  assert.equal(await page.evaluate(() => window.updateFixture.requests.some(row => row.args?.change?.confirmation)), false);
-  await page.getByRole('button', { name: '返回选择' }).click();
-  assert.equal(await page.getByRole('checkbox', { name: /工作台/ }).isChecked(), true);
-  await reviewImport.click();
-  await page.evaluate(() => { window.dispatchEvent(new Event('focus')); window.updateFixture.failure = 'channels'; });
-  const commit = page.getByRole('button', { name: '确认导入' });
-  await commit.waitFor();
-  await commit.click();
-  await page.locator('#settings-channels [role=alert]').filter({ hasText: '合成保存失败' }).waitFor();
-  await commit.click();
-  await page.getByText('部分 Key 待填写').waitFor();
-  const imported = await page.evaluate(() => window.updateFixture.requests.at(-1).args.change);
-  assert.deepEqual(imported.selected, [
-    { id: 'backup', name: '合成备用', base: 'https://backup.example/v1' },
-    { id: 'work', name: '工作台', base: 'https://backup.example/v1' },
-  ]);
-  assert.deepEqual(imported.confirmation[0].merge, [{ id: 'legacy-second', name: '工作台' }]);
-  assert.equal(await forwarding.isChecked(), false);
-  assert.equal(await page.getByRole('button', { name: '编辑 工作台' }).count(), 0);
-  await page.getByRole('button', { name: '编辑 合成备用' }).click();
-  assert.equal(await page.locator('#channel-base').inputValue(), 'https://backup.example/v1');
-  assert.deepEqual(await page.locator('.key-name').evaluateAll(rows => rows.map(row => row.value)), ['合成备用', '工作台']);
-  assert.deepEqual(await page.locator('.key-value').evaluateAll(rows => rows.map(row => row.value)), ['', '']);
-  assert.equal(await page.getByRole('button', { name: '设为默认 工作台' }).count(), 0);
-  assert.equal(await page.getByRole('button', { name: '保存', exact: true }).isDisabled(), false);
-  await page.keyboard.press('Escape');
-  results.push({ id: 'CONTROL-032', scenario: 'local-channel-import-confirms-legacy-merge-and-keeps-pending-key', status: 'passed' });
-  await page.getByRole('button', { name: '2 个对话', exact: true }).click();
-  await page.getByText('已归档', { exact: true }).waitFor();
-  await page.getByText('更新界面', { exact: true }).waitFor();
-  await page.getByRole('button', { name: /更新界面.*进行中/ }).waitFor();
-  await page.keyboard.press('Escape');
-  await page.getByRole('button', { name: '添加渠道', exact: true }).click();
-  await page.locator('#channel-base').fill('https://test.example.com/v1');
-  assert.equal(await page.locator('#channel-name').inputValue(), 'test.example.com');
-  await page.locator('#channel-name').fill('开发');
-  await page.getByText('名称已使用').waitFor();
-  await page.locator('#channel-base').fill('https://test.example.com/v1/responses');
-  await page.getByText('请填写基础地址').waitFor();
-  assert.equal(await page.locator('#channel-name').inputValue(), '开发');
-  await page.locator('#channel-name').fill('合成渠道');
-  await page.locator('#channel-base').fill('https://mock.example.com/v1');
-  await page.locator('#channel-key').fill('synthetic-only');
-  await page.evaluate(() => { window.updateFixture.failure = 'channels'; });
-  await page.getByRole('button', { name: '保存', exact: true }).click();
-  await page.locator('#settings-channels [role=alert]').filter({ hasText: '合成保存失败' }).waitFor();
-  assert.equal(await page.locator('#channel-key').inputValue(), 'synthetic-only');
-  await page.keyboard.press('Escape');
-  await page.getByRole('button', { name: '编辑 开发' }).click();
-  assert.equal(await page.locator('#channel-key').inputValue(), '');
-  assert.equal(await page.locator('#channel-base').isEditable(), false);
-  const addKey = page.getByRole('button', { name: '添加 Key', exact: true });
-  const saveKeys = page.getByRole('button', { name: '保存', exact: true });
-  await addKey.click();
-  assert.equal(await saveKeys.isDisabled(), true);
-  await page.locator('#channel-key-1').fill('duplicate-fixture');
-  await addKey.click();
-  await page.locator('#channel-key-2').fill('duplicate-fixture');
-  await page.getByRole('radio', { name: '按顺序轮换' }).check();
-  await page.getByRole('button', { name: '设为默认 Key 2', exact: true }).click();
-  assert.equal(await page.getByRole('button', { name: '移除 Key 1' }).count(), 0);
-  await page.locator('#settings-channels').screenshot({ path: path.join(output, 'channel-keys-desktop.png') });
-  await saveKeys.click();
-  await page.getByText('3 把 Key · 轮换').waitFor();
-  const changed = await page.evaluate(() => window.updateFixture.requests.findLast(row => row.args?.change?.action === 'save').args.change);
-  assert.equal(changed.base, 'https://one.example.com/v1');
-  assert.deepEqual(changed.keys.map(item => [item.key, item.default]), [['', false], ['duplicate-fixture', true], ['duplicate-fixture', false]]);
-  await page.getByRole('button', { name: '编辑 开发' }).click();
-  assert.deepEqual(await page.locator('.key-value').evaluateAll(rows => rows.map(row => row.value)), ['', '', '']);
-  await page.getByRole('button', { name: '移除 Key 2' }).click();
-  await page.getByRole('button', { name: '撤销移除' }).click();
-  assert.equal(await page.locator('.key-value').count(), 3);
-  await page.getByRole('radio', { name: '使用默认 Key' }).check();
-  await page.getByRole('button', { name: '移除 Key 3' }).click();
-  await saveKeys.click();
-  await page.getByText('2 把 Key · 固定默认').waitFor();
-  results.push({ id: 'CONTROL-033', scenario: 'channel-keys-edit-duplicates-undo-and-routing-mode', status: 'passed' });
-  await page.getByRole('button', { name: '编辑 开发' }).click();
-  await page.keyboard.press('Escape');
-  const defaults = page.getByRole('button', { name: '评审的更多操作' });
-  await defaults.click();
-  await page.getByRole('menuitem', { name: '设为默认' }).waitFor();
-  await page.keyboard.press('Escape');
-  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '评审的更多操作');
-  assert.equal(await page.locator('#settings-channels').isVisible(), true);
-  await defaults.click();
-  await page.getByRole('menuitem', { name: '设为默认' }).click();
-  await page.getByRole('button', { name: '编辑 评审' }).getByText('默认', { exact: true }).waitFor();
-  for (const [action, message] of [['启用转发', '有任务正在运行'], ['关闭转发', 'Codex 还有排队消息']]) {
-    const enabled = action === '关闭转发';
-    await page.evaluate(reason => { window.updateFixture.channelBlock = reason; }, message);
-    await forwarding.click();
-    await page.getByRole('button', { name: action, exact: true }).click();
-    await page.locator('.startup-row + [role=alert]').filter({ hasText: message }).waitFor();
-    assert.equal(await forwarding.isChecked(), enabled);
-    assert.equal(await page.locator('.channel-confirm').count(), 0);
-    assert.equal(await forwarding.isEnabled(), true);
-    assert.equal(await page.evaluate(() => document.activeElement?.id), 'channel-switch');
-    assert.equal(await defaults.isEnabled(), true);
-    if (enabled) {
-      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-      await page.locator('#channel-notice').waitFor({ state: 'hidden' });
-      assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(r => r.command === 'channels')
-        .slice(-2).map(r => r.args.change.action)), ['disable', 'list']);
-    }
-    await page.getByRole('button', { name: '编辑 评审' }).click();
-    await page.locator('#channel-name').waitFor();
-    await page.keyboard.press('Escape');
-    await page.evaluate(() => { window.updateFixture.channelBlock = ''; });
-    await forwarding.click();
-    await page.getByRole('button', { name: action, exact: true }).click();
-    await page.locator(`#channel-switch[aria-checked="${!enabled}"]`).waitFor();
-    assert.equal(await page.locator('#settings-channels [role=alert]').count(), 0);
-  }
-  results.push({ id: 'CONTROL-031', scenario: 'channel-switch-failure-unlocks-list-and-allows-explicit-retry', status: 'passed' });
-  await page.evaluate(() => { window.updateFixture.activityUnavailable = true; });
-  await page.getByRole('button', { name: '2 个对话', exact: true }).click();
-  await page.getByRole('button', { name: /更新界面.*状态待核对/ }).click();
-  await page.locator('#management').waitFor({ state: 'hidden' });
-  assert.deepEqual(await page.evaluate(() => window.updateFixture.requests.filter(r => r.command === 'open_workspace').at(-1).args),
-    {target: 'local', theme: 'system', threadId: 'sample-thread'});
-  await page.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
-  await page.getByRole('button', { name: /更新界面/ }).waitFor();
-  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#settings-channels, [data-setting="channels"]').count(), 0);
+  results.push({ id: 'CONTROL-031', scenario: 'no-forwarding-controls', status: 'passed' });
+  assert.equal(await page.getByRole('button', {name:'从 CC Switch 导入'}).count(), 0);
+  results.push({ id: 'CONTROL-032', scenario: 'no-provider-import', status: 'passed' });
   await page.locator('#open-home').click();
   await page.locator('#link-phone').click();
   assert.equal(await page.locator('#relay-url').evaluate(input => input === document.activeElement), true);
@@ -514,7 +327,7 @@ try {
   for (const viewport of [{ width: 1440, height: 900 }, { width: 1000, height: 840 }, { width: 720, height: 580 }, { width: 390, height: 844 }, { width: 402, height: 874 }, { width: 844, height: 390 }]) {
     await page.setViewportSize(viewport);
     assert.deepEqual(await page.locator('#management').boundingBox(), { x: 0, y: 0, ...viewport }, '设置应占满当前窗口，不能作为右侧分栏显示');
-    for (const section of ['home', 'remote', 'channels', 'general', 'appearance', 'updates']) {
+    for (const section of ['home', 'remote', 'general', 'appearance', 'updates']) {
       await page.locator('[data-setting="' + section + '"]').click();
       assert.equal(await page.locator('.settings-panel:visible').count(), 1);
       assert.equal(await page.locator(section === 'home' ? '#connection-page' : '#settings-' + section).isVisible(), true);
@@ -551,7 +364,7 @@ try {
   await page.keyboard.press('Enter');
   await page.locator('#settings-appearance').waitFor();
   await currentVisible();
-  results.push({ id: 'UI-037', scenario: 'settings-keyboard-direction-channel-select-and-cancel', status: 'passed' });
+  results.push({ id: 'UI-037', scenario: 'settings-keyboard-direction-and-cancel', status: 'passed' });
   await page.locator('#open-home').evaluate(button => button.click());
   await currentVisible();
   await page.setViewportSize({ width: 1000, height: 840 });

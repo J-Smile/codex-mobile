@@ -1,9 +1,8 @@
 import QRCode from 'qrcode';
 import { createApp, h, nextTick, ref, render as renderIcon } from 'vue';
 import { ToolbarButton, ToolbarRoot } from 'reka-ui';
-import { ChartNoAxesColumn, ChevronLeft, Globe, Monitor, Network, RefreshCw, SlidersHorizontal, Smartphone, SunMoon } from '@lucide/vue';
+import { ChartNoAxesColumn, ChevronLeft, Globe, Monitor, RefreshCw, SlidersHorizontal, Smartphone, SunMoon } from '@lucide/vue';
 import UsagePanel from '../../mobile/src/features/usage/UsagePanel.vue';
-import ChannelSettings from './ChannelSettings.vue';
 import type { RequestOptions } from '../../mobile/src/api';
 import { request, type Status, type RelayPairing } from './api';
 import './style.css';
@@ -63,7 +62,6 @@ document.querySelector('#app')!.innerHTML = `
             <button id="save-relay" class="primary-button" type="submit" disabled>保存连接</button>
           </form>
         </section>
-        <section id="settings-channels" class="settings-panel" aria-labelledby="channels-title" hidden></section>
         <section id="settings-general" class="settings-panel" aria-labelledby="general-title" hidden>
           <header class="settings-heading"><h2 id="general-title">通用</h2></header>
           <div class="settings-group" data-feedback><label class="startup-row" for="launch-on-login"><span><strong id="startup-title">登录时启动</strong><span id="startup-hint" class="hint" hidden></span></span><span class="startup-switch"><input id="launch-on-login" type="checkbox" role="switch" aria-labelledby="startup-title" aria-describedby="startup-hint" disabled><span class="startup-track" aria-hidden="true"></span></span></label></div>
@@ -346,11 +344,10 @@ function renderPage(page: 'chat' | 'home' | 'usage' | 'settings') {
   element('management').hidden = page === 'chat';
   element('settings-page').hidden = page === 'chat';
   if (page === 'chat') {
-    channelsVisible.value = false;
     usageVisible.value = false;
     return;
   }
-  selectSettings(page === 'settings' ? returnToChannel.value ? 'channels' : 'home' : page);
+  selectSettings(page === 'settings' ? 'home' : page);
   element('settings-title').focus();
 }
 async function showPage(page: 'chat' | 'home' | 'usage' | 'settings') {
@@ -373,21 +370,10 @@ async function showPage(page: 'chat' | 'home' | 'usage' | 'settings') {
     renderWorkspace();
   }
 }
-const channelsVisible = ref(false);
-const returnToChannel = ref('');
-createApp({ render: () => channelsVisible.value ? h(ChannelSettings, {
-  computer: state?.relay.name, returnTo: returnToChannel.value,
-  onOpenThread(thread: string, channel: string) {
-    returnToChannel.value = channel;
-    void openWorkspace({ target: 'local', threadId: thread });
-  },
-  onBack() { returnToChannel.value = ''; },
-}) : null }).mount(element('settings-channels'));
 const sections = [
   { key: 'home', name: '手机连接', icon: Smartphone, id: 'open-home', panel: 'connection-page' },
   { key: 'usage', name: '本机用量', icon: ChartNoAxesColumn, id: 'open-usage', panel: 'usage-page' },
   { key: 'remote', name: '远程访问', icon: Globe, id: 'open-settings' },
-  { key: 'channels', name: '渠道', icon: Network },
   { key: 'general', name: '通用', icon: SlidersHorizontal },
   { key: 'appearance', name: '外观', icon: SunMoon },
   { key: 'updates', name: '软件更新', icon: RefreshCw },
@@ -416,10 +402,8 @@ new ResizeObserver(([entry]) => {
   revealCurrentSetting();
 }).observe(element('settings-tools').firstElementChild!);
 function selectSettings(section: string) {
-  if (section !== 'channels') returnToChannel.value = '';
   currentSection.value = section;
   for (const item of sections) element(item.panel).hidden = item.key !== section;
-  channelsVisible.value = section === 'channels';
   usageVisible.value = section === 'usage';
   if (usageVisible.value && !usageMounted) {
     createApp({ render: () => h(UsagePanel, { visible: usageVisible.value, embedded: true, request: readUsage }) }).mount(element('usage-page'));
@@ -543,7 +527,6 @@ window.addEventListener('codex-desktop-navigation', event => {
 window.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229
     || element('management').hidden || reminder.open) return;
-  if (channelsVisible.value && element('settings-channels').querySelector('[role="menu"]')) return;
   if (event.target instanceof HTMLInputElement && event.target.type === 'search' && event.target.value) return;
   event.preventDefault();
   void showPage('chat');

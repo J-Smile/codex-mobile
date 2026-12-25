@@ -330,3 +330,18 @@ test('图片草稿存储失败不能确认可重载，恢复存储后同一序�
   assert.deepEqual(reopened.readyImages(), [image('b')]);
   assert.deepEqual(reopened.readyImages('chat-a'), [image('a')]);
 });
+
+test('图片标注按原图百分比保留，切换聊天不串图，移除图片一并移除标注', async t => {
+  const { attachments, key, open } = fixture(t, async () => Response.json(image()));
+  await attachments.add([photo()]);
+  const notes = [{x: 12.3, y: 99, text: '请检查右边距'}];
+  attachments.images.value[0].notes = notes;
+  assert.deepEqual(attachments.readyImages()[0].notes, notes);
+  key.value = 'another';
+  assert.equal(attachments.images.value.length, 0);
+  key.value = 'chat-a';
+  const restored = open().attachments;
+  assert.deepEqual(restored.readyImages()[0].notes, notes);
+  restored.remove(image().id);
+  assert.deepEqual(open().attachments.readyImages(), []);
+});

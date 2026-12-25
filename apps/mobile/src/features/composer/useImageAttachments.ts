@@ -2,10 +2,13 @@ import { computed, onScopeDispose, reactive, ref, watch } from 'vue';
 import { ApiError, request } from '../../api.ts';
 import { desktopStorageKey } from '../../transport.ts';
 
+export interface ImageNote { x: number; y: number; text: string }
+
 export interface UploadedImage {
   id: string;
   name: string;
   url: string;
+  notes?: ImageNote[];
   size: number;
   type: string;
 }
@@ -33,7 +36,9 @@ function readDrafts(): Record<string, DraftImage[]> {
       return images.length ? [[key, images.map(image => {
         const { id, name, url, size, type } = image;
         const unavailable = (image as DraftImage).unavailable === true;
-        return { id, name, url, size, type, unavailable, status: unavailable ? 'error' as const : 'ready' as const };
+        const notes = Array.isArray(image.notes) ? image.notes.filter(note => note && typeof note.text === 'string'
+          && Number.isFinite(note.x) && note.x >= 0 && note.x <= 100 && Number.isFinite(note.y) && note.y >= 0 && note.y <= 100) : [];
+        return { id, name, url, size, type, ...(notes.length ? { notes } : {}), unavailable, status: unavailable ? 'error' as const : 'ready' as const };
       })]] : [];
     }));
   } catch { return {}; }
@@ -56,7 +61,7 @@ export function useImageAttachments(options: { draftKey: () => string }) {
   function saveDrafts() {
     const saved = Object.fromEntries(Object.entries(drafts).flatMap(([key, values]) => {
       const ready = values.filter(image => image.status === 'ready' || image.unavailable)
-        .map(({ id, name, url, size, type, unavailable }) => ({ id, name, url, size, type, ...(unavailable ? { unavailable } : {}) }));
+        .map(({ id, name, url, size, type, notes, unavailable }) => ({ id, name, url, size, type, ...(notes?.length ? { notes } : {}), ...(unavailable ? { unavailable } : {}) }));
       return ready.length ? [[key, ready]] : [];
     }));
     try { localStorage.setItem(scopedStorageKey, JSON.stringify(saved)); return true; }
@@ -153,7 +158,7 @@ export function useImageAttachments(options: { draftKey: () => string }) {
 
   function readyImages(key = options.draftKey()): UploadedImage[] {
     return (drafts[key] || []).filter(image => image.status === 'ready')
-      .map(({ id, name, url, size, type }) => ({ id, name, url, size, type }));
+      .map(({ id, name, url, size, type, notes }) => ({ id, name, url, size, type, ...(notes?.length ? { notes } : {}) }));
   }
 
   onScopeDispose(() => {

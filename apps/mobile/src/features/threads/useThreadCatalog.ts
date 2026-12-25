@@ -6,10 +6,15 @@ import type { DesktopThread, Project } from '../../types';
 export function threadActive(thread: DesktopThread) {
   return typeof thread.status === 'object' ? thread.status?.type === 'active' : thread.status === 'active';
 }
-function waitingForUser({ status }: DesktopThread) {
-  return typeof status === 'object' && status?.type === 'active' && Array.isArray(status.activeFlags)
-    && status.activeFlags.some(flag => flag === 'waitingOnApproval' || flag === 'waitingOnUserInput');
+export function catalogStatus(thread: DesktopThread) {
+  if (!threadActive(thread)) return;
+  const flags = typeof thread.status === 'object' ? thread.status?.activeFlags : undefined;
+  if (!Array.isArray(flags)) return '执行中';
+  if (flags.includes('waitingOnApproval')) return '待审批';
+  if (flags.includes('waitingOnUserInput')) return '待回答';
+  return '执行中';
 }
+type CatalogStatuses = ReadonlyMap<string, NonNullable<ReturnType<typeof catalogStatus>>>;
 export function timestampMs(value = 0) { return value > 1e12 ? value : value * 1000; }
 export function relativeTime(value?: number) {
   if (!value) return '';
@@ -42,7 +47,8 @@ export function useThreadCatalog(options: {
   const loading = ref(false);
   const error = ref('');
   const stale = ref(false);
-  const attentionIds = shallowRef<ReadonlySet<string>>();
+  const statuses = shallowRef<CatalogStatuses>();
+  const attentionIds = computed(() => statuses.value && new Set([...statuses.value].filter(([, state]) => state !== '执行中').map(([id]) => id)));
   const pending = shallowRef<ThreadPage>();
   const resetVersion = ref(0);
   const position = ref(options.initial?.position || 0);
@@ -57,7 +63,7 @@ export function useThreadCatalog(options: {
   let disconnectNotice: ReturnType<typeof setTimeout> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let debounce: ReturnType<typeof setTimeout> | undefined;
-  let baseline: { epoch: string; revision: number; attention?: ReadonlySet<string> } | undefined;
+  let baseline: { epoch: string; revision: number; statuses?: CatalogStatuses } | undefined;
   let limit = options.initial?.limit || 50;
   let initialized = !!options.initial;
   let browsing = position.value > 4;
@@ -72,7 +78,7 @@ export function useThreadCatalog(options: {
     check?.abort(); check = undefined;
   }
   function stop() {
-    attentionIds.value = undefined;
+    statuses.value = undefined;
     stream?.close(); stream = undefined;
     controller?.abort(); controller = undefined;
     clearDisconnect();
@@ -93,8 +99,11 @@ export function useThreadCatalog(options: {
     const values = new Map(page.threads.map(thread => [thread.id, thread]));
     const incoming = [...values.values()];
     // 只使用本次确认的目录行。为保持位置而保留的旧行、其他 GET 页和导航书签不能证明仍在等待。
-    attentionIds.value = !scope.value.archived && page.capabilities?.readLive !== false && live !== false
-      ? new Set(incoming.filter(waitingForUser).map(thread => thread.id)) : undefined;
+    statuses.value = !scope.value.archived && page.capabilities?.readLive !== false && live !== false
+      ? new Map(incoming.flatMap(thread => {
+        const state = catalogStatus(thread);
+        return state ? [[thread.id, state] as const] : [];
+      })) : undefined;
     // 兼容 GET 目录只刷新首页；已翻过的历史继续保留，不在轮询时缩回第一页。
     if (!options.events() && !append && initialized && !stale.value && page.nextCursor) {
       incoming.push(...previous.filter(thread => !values.has(thread.id)));
@@ -133,7 +142,7 @@ export function useThreadCatalog(options: {
     position.value = 0; resetVersion.value++;
   }
   function fail(failure: unknown) {
-    attentionIds.value = undefined;
+    statuses.value = undefined;
     if (failure instanceof ApiError && failure.status === 401) options.expired();
     else error.value = (failure as Error).message;
     loading.value = false;
@@ -153,9 +162,9 @@ export function useThreadCatalog(options: {
       if (value.scope !== 'catalog') return;
       if (value.mode === 'snapshot') {
         accept(value.data, append); append = false; expanding = false;
-        baseline = { epoch: value.epoch, revision: value.revision, attention: attentionIds.value };
+        baseline = { epoch: value.epoch, revision: value.revision, statuses: statuses.value };
       } else if (value.mode === 'ready' && baseline && baseline.epoch === value.epoch && baseline.revision === value.revision) {
-        attentionIds.value = baseline.attention;
+        statuses.value = baseline.statuses;
       } else {
         baseline = undefined; stop(); subscribe(); return;
       }
@@ -165,14 +174,14 @@ export function useThreadCatalog(options: {
     current.addEventListener('scope-error', event => {
       if (stream !== current) return;
       clearDisconnect();
-      attentionIds.value = undefined;
+      statuses.value = undefined;
       error.value = JSON.parse((event as MessageEvent).data).message;
       loading.value = false;
       retryFromStart.value = !expanding;
     });
     current.onerror = () => {
       if (stream !== current) return;
-      attentionIds.value = undefined;
+      statuses.value = undefined;
       loading.value = false;
       retryFromStart.value = !expanding;
       if (offline) {
@@ -296,7 +305,7 @@ export function useThreadCatalog(options: {
     window.removeEventListener('online', visibility);
     window.removeEventListener('pageshow', visibility);
   });
-  return { threads, nextCursor, loading, error, stale, attentionIds, pending, position, resetVersion, retryFromStart,
+  return { threads, nextCursor, loading, error, stale, attentionIds, statuses, pending, position, resetVersion, retryFromStart,
     get retrying() { return stream && 'retrying' in stream && stream.retrying; },
     refresh, load, applyPending, updateCatalogThread, removeCatalogThread, markThreadRead,
     bookmark(): CatalogBookmark { return { threads: threads.value, nextCursor: nextCursor.value, position: position.value, limit }; },

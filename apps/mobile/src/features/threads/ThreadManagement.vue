@@ -5,7 +5,7 @@ import { request, threadUrl } from '../../api';
 import type { DesktopThread } from '../../types';
 import NativeSheet from '../../components/NativeSheet.vue';
 
-const props = defineProps<{ open: boolean; thread: DesktopThread | null; capabilities: Record<string, boolean>; connected: boolean }>();
+const props = defineProps<{ open: boolean; pending?: string; thread: DesktopThread | null; capabilities: Record<string, boolean>; connected: boolean }>();
 const emit = defineEmits<{ close: []; 'after-close': []; changed: [value: { threadId: string; title?: string; pinned?: boolean; read?: boolean; archived?: boolean; deleted?: boolean }] }>();
 const titleId = useId();
 const title = ref('');
@@ -54,6 +54,7 @@ async function apply(action: 'rename' | 'pin' | 'read' | 'archive' | 'delete') {
           <input :id="titleId + '-title'" v-model="title" maxlength="200" :disabled="!!busy" autocomplete="off" />
           <button type="submit" class="text-button" :disabled="!canRename"><Loading v-if="busy === 'rename'" class="is-spin" />保存名称</button>
         </form>
+        <p v-if="pending && !thread.archived" class="muted small" role="status">归档或删除前请核对，{{ pending }}。</p>
         <div class="thread-actions">
           <button v-if="capabilities.threadReadState" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('read')"><span><ChatDotRound />标为未读并返回列表</span><Loading v-if="busy === 'read'" class="is-spin" /></button>
           <button v-if="capabilities.threadPin" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('pin')"><span><Top />{{ thread.pinnedIndex ? '取消置顶' : '置顶聊天' }}</span><Loading v-if="busy === 'pin'" class="is-spin" /></button>

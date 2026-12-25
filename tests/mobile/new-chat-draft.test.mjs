@@ -141,12 +141,11 @@ test('改选来源后按路径区分同名项目，关闭或迟到的查询不�
 test('新建只绑定明确来源和官方项目，正式 ID 与首轮确认分开且保留草稿', async t => {
   const app = fixture(t, async()=>({threadId:'created-chat',firstTurnAccepted:false}));
   app.capabilities.value.create=true; app.creationSource.value='chosen-source';
-  app.modelSelection.value = { channelId: 'chosen-channel' };
   await app.createChat();
   assert.equal(app.requests.length,1);
   assert.equal(app.requests[0].body.sourceThreadId,'chosen-source');
   assert.equal(app.requests[0].body.projectId,'project-a');
-  assert.equal(app.requests[0].body.channelId,'chosen-channel');
+  assert.equal(app.requests[0].body.channelId,undefined);
   assert.equal(app.requests[0].body.model,undefined);
   assert.equal(app.selectedId.value,'created-chat');
   assert.equal(app.firstTurnPending.value,true);
@@ -286,4 +285,16 @@ test('首轮字段缺失或无法核对时不清草稿图片和创建身份', as
   assert.equal(app.drafts['new:project-a'], '检查手机布局');
   assert.deepEqual(app.cleared, []);
   assert.ok(app.createdDrafts.has('created-chat'));
+});
+
+test('首轮附上图片序号和原图百分比，未确认时不改草稿正文、不产生第二次投递', async t => {
+  const app = fixture(t, async () => ({ threadId: 'created-chat', firstTurnAccepted: false }));
+  app.capabilities.value.create = true;
+  app.creationSource.value = 'chosen-source';
+  app.images.value[0].notes = [{ x: 20, y: 72.3, text: '这里对齐' }];
+  await app.createChat();
+  assert.equal(app.requests.length, 1);
+  assert.equal(app.requests[0].body.prompt, '检查手机布局\n\n图片 1 标注 1（距左 20%，距顶 72.3%）这里对齐');
+  assert.deepEqual(app.requests[0].body.images, [app.images.value[0].id]);
+  assert.equal(app.drafts['new:project-a'], '检查手机布局');
 });

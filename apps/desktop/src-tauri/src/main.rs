@@ -24,21 +24,6 @@ async fn status(state: State<'_, AppState>) -> Result<Value> {
     state.host.status().await
 }
 #[tauri::command]
-async fn channels(state: State<'_, AppState>, change: Value) -> Result<Value> {
-    let app = state
-        .host
-        .app()
-        .await
-        .ok_or_else(|| BridgeError::unavailable("请先启动本机服务。"))?;
-    if change["action"] == "enable" && !matches!(app.config.bind.as_str(), "127.0.0.1" | "0.0.0.0")
-    {
-        return Err(BridgeError::invalid(
-            "当前服务未监听 127.0.0.1，无法启用本机转发。",
-        ));
-    }
-    app.manage_channels(change).await
-}
-#[tauri::command]
 #[allow(clippy::too_many_arguments)] // 保持现有 Tauri 命令参数，日期筛选为可选扩展。
 async fn read_usage(
     state: State<'_, AppState>,
@@ -233,7 +218,6 @@ fn main() {
     }
     let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         status,
-        channels,
         read_usage,
         get_autostart,
         set_autostart,

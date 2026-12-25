@@ -46,7 +46,7 @@ button:disabled { cursor: default; opacity: .4; }
 input, textarea { caret-color: var(--text); }
 svg { display: inline-block; width: 18px; height: 18px; flex-shrink: 0; }
 button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible, [contenteditable]:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
-:root[data-pointer-focus] :is(.settings-trigger, .composer-toolbar button, .native-sheet-layer, .native-sheet-layer :is(button, input, select)):focus-visible,
+:root[data-pointer-focus] :is(.settings-trigger, .composer-toolbar button, .native-sheet-layer, .native-sheet-layer :is(button, input, select), .image-preview button):focus-visible,
 :root[data-pointer-focus] .permission-choice:has(input:focus-visible) { outline: none; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .hidden-input { display: none; }
@@ -114,6 +114,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .connection-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
 .connection-dot.online { background: var(--online); }
 /* 正文承担留白，让 WebKit 的粘性代码标题贴齐滚动视口顶部。 */
+.reading-area { display: flex; flex: 1; min-height: 0; min-width: 0; position: relative; }
+.reading-area .conversation-scroll { min-width: 0; }
+.reading-hit { border-radius: 8px; box-shadow: -3px 0 var(--signal); background: color-mix(in srgb, var(--signal) 5%, transparent); }
 .conversation-scroll { --conversation-inset-start: 12px; --conversation-inset-end: 16px; flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior-y: contain; margin-top: var(--chat-top, 80px); scroll-padding-block: var(--conversation-inset-start) var(--conversation-inset-end); }
 .conversation { width: 100%; max-width: 820px; margin: 0 auto; isolation: isolate; padding: calc(16px + var(--conversation-inset-start)) var(--workspace-gutter) calc(12px + var(--conversation-inset-end)); }
 .turn + .turn { margin-top: 32px; }
@@ -210,7 +213,18 @@ pre, code { font-family: ui-monospace, SFMono-Regular, "Cascadia Code", Consolas
 .image-preview-scale { min-width: 52px; text-align: center; font-size: 13px; font-variant-numeric: tabular-nums; }
 .image-preview-close { margin-left: auto; }
 .image-preview-stage { position: relative; flex: 1; min-height: 0; display: grid; place-items: center; overflow: hidden; touch-action: none; user-select: none; }
-.image-preview-stage > img { position: absolute; inset: 0; margin: auto; max-width: calc(100% - 32px); max-height: calc(100% - 32px); object-fit: contain; -webkit-user-drag: none; }
+.image-marker {
+  --pin: #343434; position: absolute; transform: translate(-50%, -50%); pointer-events: none;
+  width: 8px; height: 8px; background: var(--pin); border-radius: 50%; border: 1.5px solid white;
+  box-shadow: 0 1px 4px #0004;
+}
+.image-marker::after {
+  content: attr(data-number); position: absolute; top: 50%; left: calc(50% + 6px); transform: translateY(-50%);
+  min-width: 20px; line-height: 20px; font-size: 12px; font-weight: 600; color: white; text-align: center;
+  border: 2px solid white; border-radius: 50%; background: var(--pin); box-shadow: 0 1px 4px #0004;
+}
+.image-marker.reverse::after { left: auto; right: calc(50% + 6px); }
+.image-marker.current { --pin: #175cd3; z-index: 1; }
 .image-preview-zoomed { cursor: grab; }
 .image-preview-zoomed:active { cursor: grabbing; }
 .image-preview-status { position: absolute; display: flex; align-items: center; gap: 8px; margin: 16px; color: var(--muted); font-size: 13px; }
@@ -273,6 +287,10 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .composer-content > * { flex-shrink: 0; }
 .composer .composer-input:focus-visible { outline: none; }
 .composer:is(.expanded, :focus-within, :has(.model-button[aria-expanded="true"], .permission-control[aria-expanded="true"])) { padding-top: 10px; border-radius: 22px; }
+.review-file { padding: 0 18px 20px; min-width: 0; overflow-y: auto; overflow-wrap: anywhere; }
+.review-file > p { margin: 4px 0 12px; color: var(--muted); font-size: 13px; }
+.quote-source { color: var(--link, var(--signal)); background: var(--page); border: 1px solid var(--border); border-radius: 9px; font-size: 12px; padding: 6px 10px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (pointer: coarse) { .quote-source { min-height: 44px; } }
 .composer-contexts { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 4px 8px; max-height: 110px; overflow-y: auto; }
 .composer-context { display: inline-flex; align-items: center; max-width: 100%; min-height: 36px; padding-left: 10px; border-radius: 10px; background: var(--page); font-size: 12px; }
 .composer-context > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -349,8 +367,11 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .attachment-leave-active { position: absolute; transition: transform var(--motion-exit) var(--motion-ease), opacity var(--motion-fast) ease; }
 .attachment-enter-from { opacity: 0; transform: translateY(8px) scale(.92); }
 .attachment-leave-to { opacity: 0; transform: scale(.9); }
-.draft-image { position: relative; width: 84px; height: 84px; flex: none; border-radius: 16px; background: var(--selected); }
+.draft-image { position: relative; width: 104px; height: 76px; flex: none; border-radius: 16px; background: var(--selected); }
 .draft-image > img { width: 100%; height: 100%; border-radius: inherit; object-fit: cover; cursor: zoom-in; }
+.note-image { position: absolute; bottom: -6px; left: -6px; display: flex; gap: 2px; align-items: center; justify-content: center; min-width: 44px; height: 44px; background: transparent; border: 0; color: var(--text); font-size: 12px; isolation: isolate; }
+.note-image::before { content: ''; position: absolute; inset: 8px 5px; border-radius: 14px; background: var(--glass); box-shadow: 0 2px 8px rgb(0 0 0 / .16); z-index: -1; }
+.note-image svg { width: 14px; height: 14px; }
 .remove-image { position: absolute; top: -10px; right: -10px; display: grid; place-items: center; width: 44px; height: 44px; border: 0; border-radius: 50%; background: transparent; color: var(--text); }
 .remove-image::before { content: ''; position: absolute; inset: 8px; border-radius: 50%; background: var(--glass); box-shadow: 0 2px 8px rgb(0 0 0 / .16); }
 .remove-image svg { position: relative; width: 16px; height: 16px; }
@@ -557,7 +578,7 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
   .composer:is(.expanded, :focus-within, :has(.model-button[aria-expanded="true"], .permission-control[aria-expanded="true"])) { padding-top: 6px; }
   .composer-contexts { max-height: 44px; }
   .composer-attachments { padding-bottom: 6px; }
-  .draft-image { width: 56px; height: 56px; }
+  .draft-image { width: 80px; height: 56px; }
 }
 @media (min-width: 520px) and (max-height: 500px) {
   .goal-summary > span { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }

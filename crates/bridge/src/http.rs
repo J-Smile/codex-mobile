@@ -1,6 +1,5 @@
 use crate::{
     auth::{check_origin, header, Auth, RelayPhone},
-    channels::Destination,
     config::{valid_model, ServiceConfig, EFFORTS},
     delivery::Delivery,
     desktop::{Desktop, LiveView, QueueChange},
@@ -60,7 +59,6 @@ enum TextAppends {
 }
 
 pub struct Bridge {
-    pub channels: Arc<crate::channels::Channels>,
     pub paths: Paths,
     pub config: ServiceConfig,
     pub desktop: Arc<Desktop>,
@@ -93,15 +91,6 @@ pub struct Server {
 struct ServiceListener {
     listener: tokio::net::TcpListener,
     cancel: CancellationToken,
-}
-#[derive(Clone)]
-struct LocalPeer(bool);
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, ServiceListener>>
-    for LocalPeer
-{
-    fn connect_info(stream: axum::serve::IncomingStream<'_, ServiceListener>) -> Self {
-        Self(stream.remote_addr().ip().is_loopback())
-    }
 }
 struct ServiceSocket {
     socket: tokio::net::TcpStream,
@@ -168,36 +157,6 @@ impl AsyncWrite for ServiceSocket {
 }
 
 impl Bridge {
-    pub async fn manage_channels(&self, change: Value) -> Result<Value> {
-        let action = change["action"].as_str().unwrap_or_default();
-        let id = change["id"].as_str().unwrap_or_default().trim();
-        if action == "threads" {
-            let ids = self.channels.associated(id)?;
-            let mut threads = self.history.channel_threads(&ids)?;
-            let activity = self.desktop.channel_activity(Some(&ids)).await.ok();
-            for thread in &mut threads {
-                let id = thread["id"].as_str().unwrap();
-                thread["active"] = json!(activity
-                    .as_ref()
-                    .map(|state| { state.running.contains(id) || state.waiting.contains(id) }));
-            }
-            return Ok(Value::Array(threads));
-        }
-        let ids = if action == "delete" {
-            Some(self.channels.associated(id)?)
-        } else {
-            self.channels.affected(id, &change)?
-        };
-        if matches!(action, "enable" | "disable") || ids.is_some() {
-            self.desktop.check_channel_activity(ids.as_deref()).await?;
-            self.delivery
-                .operations
-                .check_channel_change(ids.as_deref(), true)?;
-        }
-        self.channels
-            .manage_local(change, self.session.runtime_id())
-    }
-
     pub fn open(paths: Paths, config: ServiceConfig, packaged: bool) -> Result<Arc<Self>> {
         let relay = Arc::new(RemoteAccess::open(paths.data_home.clone())?);
         Self::open_with_host(paths, config, packaged, Weak::new(), relay)
@@ -209,6 +168,7 @@ impl Bridge {
         host: Weak<Host>,
         relay: Arc<RemoteAccess>,
     ) -> Result<Arc<Self>> {
+        crate::legacy_provider::restore(&paths, config.port)?;
         let history = Arc::new(History::new(paths.codex_home.clone()));
         let session = Session::new(paths.clone());
         let desktop = Desktop::with_session(paths.clone(), history.clone(), session.clone());
@@ -229,16 +189,13 @@ impl Bridge {
             work.clone(),
             abort_work.clone(),
         );
-        let channels = Arc::new(crate::channels::Channels::new(paths.clone(), config.port));
         let submissions = Submissions::new(
             delivery.clone(),
             session.clone(),
             desktop.clone(),
-            channels.clone(),
             images.clone(),
         );
         Ok(Arc::new(Self {
-            channels,
             paths,
             config,
             desktop,
@@ -295,18 +252,13 @@ impl Bridge {
         let router = Router::new()
             .fallback(handle)
             .layer(CompressionLayer::new().gzip(true))
-            .route("/codex-forward/v1", axum::routing::any(forward))
-            .route("/codex-forward/v1/{*path}", axum::routing::any(forward))
             .with_state(self.clone());
         let shutdown = CancellationToken::new();
         let token = shutdown.clone();
         let task = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<LocalPeer>(),
-            )
-            .with_graceful_shutdown(token.cancelled_owned())
-            .await?;
+            axum::serve(listener, router.into_make_service())
+                .with_graceful_shutdown(token.cancelled_owned())
+                .await?;
             Ok(())
         });
         let this = self.clone();
@@ -492,8 +444,7 @@ impl Bridge {
             }
             return Ok(json_response(
                 200,
-                json!({"defaultThreadId":self.history.default_thread_id()?,"capabilities":self.session.capabilities(),
-                    "channelRouting":self.channels.enabled()}),
+                json!({"defaultThreadId":self.history.default_thread_id()?,"capabilities":self.session.capabilities()}),
             ));
         }
         if method != Method::GET
@@ -743,36 +694,18 @@ impl Bridge {
         if route == "model-options" && method == Method::GET {
             self.session.require("modelSelection")?;
             let thread = query.get("threadId").map(String::as_str);
-            let preview = query.get("routing").is_some_and(|value| value == "1");
-            if preview && thread.is_some() && !self.channels.enabled() {
-                return Ok(json_response(200, json!({"routing":null})));
-            }
-            let mut routing = self.channels.choices(thread, self.session.runtime_id())?;
-            if routing.is_null() {
-                if let Some(id) = thread {
-                    self.desktop.authorize(id).await?;
-                }
-            } else {
-                let restart = routing["restart"] == true;
-                routing["canBindFirst"] =
-                    json!(!restart && self.session.capabilities()["channelBinding"] == true);
-                if let Some(id) = thread {
-                    let can_bind = self
-                        .desktop
-                        .can_bind_channel(id, routing["received"] == true)
-                        .await?;
-                    routing["canBind"] = json!(!restart && can_bind);
-                }
+            let preview = query.get("preview").is_some_and(|value| value == "1");
+            if let Some(id) = thread {
+                self.desktop.authorize(id).await?;
             }
             let mut options = if thread.is_none() {
                 self.history.composer_preview().unwrap_or_else(|| json!({}))
             } else {
                 json!({})
             };
-            options["routing"] = routing;
             if !preview {
                 let efforts = self.session.model_efforts().unwrap_or_default();
-                // 目录不可用时仍允许选历史型号和手填 ID，不影响后台渠道核对。
+                // 目录不可用时仍允许选历史型号和手填 ID。
                 let catalog = tokio::time::timeout(
                     Duration::from_secs(3),
                     self.session.model_catalog(&efforts),
@@ -930,9 +863,6 @@ impl Bridge {
                 .submissions
                 .delete_thread(operation_owner, id, body(request).await?)
                 .await?;
-            if receipt["deleted"] == true && self.channels.forget(id).is_err() {
-                tracing::warn!("已删除聊天的渠道绑定未能清理");
-            }
             return Ok(json_response(200, receipt));
         }
         if operation == "messages" && method == Method::POST {
@@ -942,29 +872,6 @@ impl Bridge {
                 200,
                 self.submissions.send(operation_owner, id, input).await?,
             ));
-        }
-        if operation == "channel" {
-            if method != Method::POST || parts.len() != 4 {
-                return Err(not_allowed());
-            }
-            self.session.require("send")?;
-            self.submissions.require_first_turn(id)?;
-            let input = body(request).await?;
-            let channel = Destination::selected(&input)?
-                .ok_or_else(|| BridgeError::invalid("请选择渠道。"))?;
-            let expected = Destination::expected(&input)?
-                .ok_or_else(|| BridgeError::invalid("请重新打开渠道选择。"))?;
-            // 在改选入口核对当前实例和本机归属，避免通用授权步骤先恢复未加载的聊天。
-            self.desktop
-                .change_channel(
-                    id,
-                    &channel,
-                    &expected,
-                    &self.channels,
-                    &self.delivery.operations,
-                )
-                .await?;
-            return Ok(json_response(200, json!({"channelId":channel.channel_id})));
         }
         let metadata = self.desktop.metadata(id).await?;
         if method != Method::GET && method != Method::HEAD {
@@ -1167,15 +1074,14 @@ impl Bridge {
             }
             ("resume", Method::POST) => {
                 let input = body(request).await?;
+                crate::submissions::check_legacy_destination(&input)?;
                 let turn = input["turnId"]
                     .as_str()
                     .filter(|id| !id.is_empty() && id.len() <= 100)
                     .ok_or_else(|| BridgeError::invalid("需要明确要继续的轮次。"))?;
                 Ok(json_response(
                     200,
-                    self.submissions
-                        .resume(operation_owner, id, turn, Destination::expected(&input)?)
-                        .await?,
+                    self.submissions.resume(operation_owner, id, turn).await?,
                 ))
             }
             ("open", Method::POST) => {
@@ -1918,16 +1824,6 @@ impl Server {
         served.map_err(|e| BridgeError::unavailable(e.to_string()))??;
         Ok(())
     }
-}
-async fn forward(
-    State(app): State<Arc<Bridge>>,
-    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<LocalPeer>,
-    request: Request<Body>,
-) -> Result<Response<Body>> {
-    if !peer.0 {
-        return Err(BridgeError::new(403, "仅接受本机 Codex 请求。"));
-    }
-    app.channels.forward(request).await
 }
 async fn handle(State(app): State<Arc<Bridge>>, request: Request<Body>) -> Response<Body> {
     app.serve_request(request, None).await

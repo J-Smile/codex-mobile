@@ -45,6 +45,7 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
     }
   } catch { /* 无法读取时仍从服务端核对未决操作。 */ }
   const pendingSends = reactive(new Set<string>());
+  const notDispatched = reactive(new Set<string>());
   const messageReceipts = reactive(new Map<string, { requestId: string; queued: boolean; visible: boolean }>());
   const unresolvedOperations = ref<PendingOperation[]>([]);
   const recoveredCreations = ref<PendingOperation[]>([]);
@@ -95,6 +96,7 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
             recovered.push(result);
           } else {
             forget(target, id);
+            if (result.phase === 'not-dispatched') notDispatched.add(target);
             if (result.phase === 'accepted' && result.kind === 'message') {
               const queued = result.receipt?.status === 'queued';
               messageReceipts.set(target, { requestId: id, queued, visible: !queued });
@@ -156,6 +158,7 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
     try { persist(); }
     catch { identities.delete(target); throw new Error('浏览器无法保存操作编号，尚未发送；请检查存储空间。'); }
     ++revision;
+    notDispatched.delete(target);
     pendingSends.add(target);
     const signal = lifetime.signal;
     try {
@@ -175,7 +178,10 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
     } catch (failure) {
       if (!disposed && !signal.aborted) {
         ++revision;
-        if (failure instanceof ApiError && failure.outcome === 'not-dispatched') forget(target, requestId);
+        if (failure instanceof ApiError && failure.outcome === 'not-dispatched') {
+          forget(target, requestId);
+          notDispatched.add(target);
+        }
         pendingSends.delete(target);
         await loadOperations();
       }
@@ -224,11 +230,12 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
     lifetime = new AbortController();
     pendingSends.clear();
     messageReceipts.clear();
+    notDispatched.clear();
     unresolvedOperations.value = [];
     recoveredCreations.value = [];
     operationsReady.value = false;
     operationsError.value = '';
   }
   onScopeDispose(() => { disposed = true; invalidate(); });
-  return { pendingSends, messageReceipts, unresolvedOperations, recoveredCreations, operationsReady, operationsError, loadOperations, closeOperation, readiness, createChat, sendMessage, acknowledgeCreation, invalidate };
+  return { pendingSends, notDispatched, messageReceipts, unresolvedOperations, recoveredCreations, operationsReady, operationsError, loadOperations, closeOperation, readiness, createChat, sendMessage, acknowledgeCreation, invalidate };
 }

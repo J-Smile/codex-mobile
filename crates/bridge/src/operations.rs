@@ -174,22 +174,6 @@ impl Operations {
         }
         Ok(())
     }
-    pub(crate) fn check_channel_change(
-        &self,
-        ids: Option<&[String]>,
-        include_creations: bool,
-    ) -> Result<()> {
-        let pending: bool = self.connection.lock().unwrap().query_row(
-            "SELECT EXISTS(SELECT 1 FROM operations WHERE closed=0 AND phase IN ('dispatching','unknown')
-             AND (?1 IS NULL OR (?2 AND kind='create') OR target IN (SELECT value FROM json_each(?1))
-               OR EXISTS(SELECT 1 FROM json_each(?1) WHERE instr(target, ':' || value || ':')>0)))",
-            params![ids.map(|values| json!(values).to_string()), include_creations], |row| row.get(0))?;
-        if pending {
-            return Err(BridgeError::new(409, "正在核对投递结果，请稍后再试。"));
-        }
-        Ok(())
-    }
-
     pub fn pending(&self, owner: &str) -> Result<Vec<Value>> {
         let connection = self.connection.lock().unwrap();
         let mut statement = connection.prepare("SELECT id,kind,target,phase,updated FROM operations WHERE owner=? AND phase IN ('dispatching','unknown') AND closed=0 ORDER BY updated")?;

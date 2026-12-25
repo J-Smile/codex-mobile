@@ -57,6 +57,7 @@ test('同一页面升级后端后用原ID恢复accepted未投递及已结案终�
 
   upgraded = true;
   await f.loadOperations();
+  assert.deepEqual([...f.notDispatched], ['chat-1']);
   assert.equal(f.calls.length, 2);
   assert.ok(f.calls.every(call => call.method === 'GET'));
   assert.deepEqual(stored(f), []);

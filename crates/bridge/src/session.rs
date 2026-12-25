@@ -261,8 +261,6 @@ impl Session {
         // 全局桌面目录没有无上下文入口，不借任意聊天或临时控制线程代替。
         json!({"readLive":connected,"send":connected,"queue":connected,"bridgeQueue":connected && !controls,"catalog":false,
             "catalogEvents":connected && self.catalog_events_supported(),
-            "channelBinding":controls && self.current.read().unwrap().as_ref()
-                .is_some_and(|connection| connection.initialized["codexMobileChannelBinding"] == true),
             "native":native,"create":native,"images":controls && self.current.read().unwrap().as_ref()
                 .is_some_and(|connection| connection.initialized["codexMobileNativeImages"] == true),
             "imageReferences":false,

@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, reactive, ref, useId, watch } from 'vue';
 import { ArrowDown, DocumentAdd } from '@element-plus/icons-vue';
 import ItemView from './ItemView.vue';
-import { turnFileChanges } from './itemPresentation';
+import { changePathLabel, turnFileChanges } from './itemPresentation';
 import { useConversationDisclosure } from './useConversationHistory';
 import type { ThreadItem } from '../../types';
 
@@ -21,11 +21,6 @@ const counts = computed(() => {
   if (files.value.some(file => file.additions == null || file.deletions == null)) return;
   return files.value.reduce((total, file) => ({ additions: total.additions + file.additions!, deletions: total.deletions + file.deletions! }), { additions: 0, deletions: 0 });
 });
-function label(path: string) {
-  const normalized = path.replaceAll('\\', '/');
-  const directory = props.cwd?.replaceAll('\\', '/').replace(/\/$/, '');
-  return directory && normalized.startsWith(directory + '/') ? normalized.slice(directory.length + 1) : normalized.split('/').slice(-2).join('/');
-}
 function positionSummary() {
   if (!trigger.value) return;
   const rect = trigger.value.getBoundingClientRect();
@@ -70,7 +65,7 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeSummary); wind
     </header>
     <details v-for="file in (compact ? files : visibleFiles)" :key="file.path" class="file-summary-entry" @toggle="($event.target as HTMLDetailsElement).open ? expandedFiles.add(file.path) : expandedFiles.delete(file.path)">
       <summary :title="file.path">
-        <span class="file-summary-path">{{ label(file.path) }}</span>
+        <span class="file-summary-path">{{ changePathLabel(file.path, cwd) }}</span>
         <span v-if="file.additions != null && file.deletions != null" class="file-counts"><span class="lines-added">+{{ file.additions }}</span><span class="lines-removed">−{{ file.deletions }}</span></span>
         <ArrowDown class="file-summary-chevron" aria-hidden="true" />
       </summary>

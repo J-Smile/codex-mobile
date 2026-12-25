@@ -24,7 +24,6 @@ function fixture(t, request) {
     interactionReplies: ref(new InteractionReplyState()), interactions: ref([{ id: 'question' }]), interactionState: ref({ expanded: true, pending: true }),
     delegationOpen: ref(false), projectPickerOpen: ref(true), threads: ref([{ id: 'fixture-chat' }]),
     pendingMessages: ref([]), drafts: { 'fixture-chat': '保留的草稿' }, modelDrafts: { 'fixture-chat': {model:'selected-model'} },
-    recipients: { 'fixture-chat': { id: 'one', name: '工作' } },
   };
   const cleared = [];
   let entries = 0;
@@ -77,7 +76,6 @@ test('断开失败在设置内保留错误与草稿，重试成功后才清理�
   assert.equal(f.settingsOpen.value, true);
   assert.equal(f.authenticated.value, true);
   assert.equal(f.drafts['fixture-chat'], '保留的草稿');
-  assert.equal(f.recipients['fixture-chat'].id, 'one');
   assert.deepEqual(f.interactionState.value, { expanded: true, pending: true });
   assert.deepEqual(f.cleared, ['voice']);
   assert.equal(f.submissions.operationsReady.value, true);
@@ -89,7 +87,6 @@ test('断开失败在设置内保留错误与草稿，重试成功后才清理�
   assert.equal(f.changedFileCount.value, undefined);
   assert.deepEqual(f.interactionState.value, { expanded: false, pending: false });
   assert.deepEqual(f.drafts, {});
-  assert.deepEqual(f.recipients, {});
   assert.deepEqual(f.cleared, ['voice', 'voice', 'history', 'attachments']);
   assert.equal(f.submissions.operationsReady.value, false);
 });

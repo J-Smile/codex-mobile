@@ -152,12 +152,16 @@
 .desktop-workspace .chat-panel-threads a { min-height: 38px; padding: 6px 8px; gap: 10px; border-radius: 6px; color: var(--text); font-size: 14px; }
 .desktop-workspace .chat-menu svg { flex: none; width: 16px; height: 16px; color: var(--muted); }
 .desktop-workspace .chat-panel-threads { margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--border); }
+.desktop-workspace .chat-panel-more,
 .desktop-workspace .chat-panel-threads h2 { margin: 2px 8px 4px; color: var(--muted); font-size: 12px; font-weight: 500; }
 .desktop-workspace .chat-panel-threads a { text-decoration: none; }
 .desktop-workspace .chat-panel-threads a:hover { background: var(--hover); }
 .desktop-workspace .chat-panel-threads small { flex: none; margin: 0 0 0 auto; }
 .desktop-workspace .chat-panel-divider { margin-block: 4px; border-top: 1px solid var(--border); }
 .desktop-workspace .conversation { max-width: var(--desktop-content-width); }
+@media (pointer: fine) {
+  .desktop-workspace .reading-area:has(.prompt-rail) .conversation { padding-inline-end: max(30px, var(--workspace-gutter)); }
+}
 .desktop-workspace .turn-duration:not([role="status"]) { display: flex; align-items: center; gap: 10px; font-size: 12px; }
 .desktop-workspace .turn-duration:not([role="status"])::after { content: ''; flex: 1; border-top: 1px solid var(--border); }
 .desktop-workspace .md-editor-preview { font-size: 15px !important; line-height: 1.65 !important; }
@@ -272,7 +276,17 @@
   .desktop-workspace .chat-host { max-width: 150px; padding-inline: 6px; }
 }
 @container composer-toolbar (max-width: 510px) {
-  .desktop-workspace .composer .permission-control > span, .desktop-workspace .model-button:has(.channel-name) .model-effort { display: none; }
+  .desktop-workspace .composer .permission-control > span { display: none; }
+}
+@container composer-toolbar (max-width: 420px) {
+  .desktop-workspace .mode-chip span { display: none; }
+  .desktop-workspace .mode-chip { padding-inline: 6px; min-width: 36px; justify-content: center; }
+  .desktop-workspace .composer .composer-toolbar .model-button { max-width: calc(100% - 88px); padding-inline: 6px; }
+}
+@container composer-toolbar (max-width: 360px) {
+  .desktop-workspace .composer-toolbar .model-effort { display: none; }
+  .desktop-workspace .composer .composer-toolbar .composer-actions:not(:has(.voice-button)) .model-button { max-width: calc(100% - 44px); }
+  .desktop-workspace .mode-chip svg:last-child:not(:first-child) { display: none; }
 }
 
 .search-modal { height: min(560px, calc(var(--app-height, 100dvh) - 100px)); padding: 0; overflow: hidden; display: flex; flex-direction: column; }

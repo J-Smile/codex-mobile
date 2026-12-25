@@ -196,6 +196,12 @@ export function turnDuration(turn: Turn) {
   return '用时 ' + [hours && `${hours} 小时`, minutes && `${minutes} 分钟`, remaining && `${remaining} 秒`].filter(Boolean).join(' ');
 }
 
+export function changePathLabel(path: string, cwd?: string) {
+  const normalized = path.replaceAll('\\', '/');
+  const directory = cwd?.replaceAll('\\', '/').replace(/\/$/, '');
+  return directory && normalized.startsWith(directory + '/') ? normalized.slice(directory.length + 1) : normalized.split('/').slice(-2).join('/');
+}
+
 export function turnFileChanges(items: ThreadItem[]) {
   const files = new Map<string, { path: string; additions: number | undefined; deletions: number | undefined; items: ThreadItem[] }>();
   for (const item of items) {
@@ -252,4 +258,22 @@ export function itemLabel(item: ThreadItem): string {
     agentMessage: '正在整理回复', plan: '任务计划', error: '执行出错',
   };
   return labels[item.type] || item.tool || item.name || item.type;
+}
+
+export function presentedItem(item: ThreadItem, detail?: ThreadItem, version?: string) {
+  if (!item.detailsAvailable || !detail || ((item.deferredText || item.deferredBody) && version !== item.detailVersion)) return item;
+  return item.deferredText ? { ...item, text: detail.text + item.deferredText.tail } : { ...item, ...detail };
+}
+
+export function navigationMessages(turns: Turn[], includeReplies: boolean, resolve?: (item: ThreadItem) => ThreadItem) {
+  return turns.flatMap(turn => turn.items.flatMap(item => {
+    const own = item.type === 'userMessage';
+    if (!own && !includeReplies) return [];
+    if (resolve && (item.deferredText || item.deferredBody)) item = resolve(item);
+    const text = own ? userMessageText(item).map(questionReplyText).join('\n').trim() || (item.content?.some((part: { type: string }) => ['image', 'localImage'].includes(part.type)) ? '附件消息' : '')
+      : item.type === 'agentMessage' || item.type === 'plan' ? assistantMessageText(item.text || '').trim()
+      : chatCreationRequestText(item);
+    if (!text) return [];
+    return [{ turnId: turn.id, rowId: item.id, text, own }];
+  }));
 }

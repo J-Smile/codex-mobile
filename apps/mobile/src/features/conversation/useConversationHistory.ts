@@ -1,5 +1,6 @@
 import { computed, getCurrentInstance, inject, onScopeDispose, provide, ref, shallowReactive, type InjectionKey } from 'vue';
 import type { DesktopThread, ThreadItem, Turn } from '../../types';
+import { presentedItem } from './itemPresentation.ts';
 import { relayDesktop } from '../../transport.ts';
 import { conversationParams, readConversationLink, relayLinkAccountError, setConversationAddress } from './links.ts';
 
@@ -116,6 +117,7 @@ interface NavigationEntry {
 }
 
 const stateKey = 'codexMobileConversation';
+export const quoteKey: InjectionKey<(threadId: string, itemId: string, label: string, text: string, comment?: string) => boolean> = Symbol('conversation-quote');
 const disclosureKey: InjectionKey<Map<string, boolean>> = Symbol('conversation-disclosures');
 type ItemDetail = { item: ThreadItem; version: string | undefined };
 const itemDetailKey: InjectionKey<Map<string, ItemDetail>> = Symbol('conversation-item-details');
@@ -303,6 +305,11 @@ export function useConversationHistory(options: {
   return {
     canGoBack: computed(() => parents.value.length > 0),
     parentTitle: computed(() => frames.get(parents.value.at(-1) || '')?.thread?.title || '上级对话'),
+    recentTurns: (threadId: string) => recentFrames.get(threadId)?.turns,
+    loadedItem(threadId: string, item: ThreadItem) {
+      const detail = details.get(JSON.stringify([threadId, item.id]));
+      return presentedItem(item, detail?.item, detail?.version);
+    },
     openChild, openLink, back, reset, clear,
   };
 }

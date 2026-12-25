@@ -1,26 +1,38 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, useId, watch } from 'vue';
+import { computed, inject, onUnmounted, ref, useId, watch } from 'vue';
 import MdPreview from './preview/MarkdownPreview.vue';
 import type { ThreadItem } from '../../types';
 import { copyText } from './clipboard';
 import { requestItem, threadUrl } from '../../api';
 import { mediaUrl } from '../../relayMedia';
 import { previewFile } from './preview/filePreview';
-import { activityIconKind, activityPrefix as itemActivityPrefix, assistantMessageText, browserCompletionTitle, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning, questionReplyParts, questionReplyText, userMessageText } from './itemPresentation';
+import { activityIconKind, activityPrefix as itemActivityPrefix, assistantMessageText, browserCompletionTitle, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning, presentedItem, questionReplyParts, questionReplyText, userMessageText } from './itemPresentation';
 import { isSubagentItem } from './subagentPresentation';
 import SubagentActivity from './SubagentActivity.vue';
 import FileDiff from './FileDiff.vue';
 import ActivityIcon from './ActivityIcon.vue';
 import CollapseMotion from '../../components/CollapseMotion.vue';
-import { useConversationDisclosure, useConversationItemDetail } from './useConversationHistory';
+import { quoteKey, useConversationDisclosure, useConversationItemDetail } from './useConversationHistory';
+import { TextQuote } from '@lucide/vue';
 import { ArrowDown, CopyDocument, Warning } from '@element-plus/icons-vue';
 
-const props = withDefaults(defineProps<{ item: ThreadItem; changePath?: string; threadId: string; theme: 'dark' | 'light'; streaming?: boolean; live?: boolean; arrive?: boolean; initiallyExpanded?: boolean; active?: boolean }>(), { live: true });
+const props = withDefaults(defineProps<{ item: ThreadItem; changePath?: string; sourceLine?: { number: number; text: string }; threadId: string; theme: 'dark' | 'light'; streaming?: boolean; live?: boolean; arrive?: boolean; initiallyExpanded?: boolean; active?: boolean }>(), { live: true });
 const emit = defineEmits<{ rendered: [] }>();
+const quote = inject(quoteKey, undefined);
+function quoteMessage(event: MouseEvent, fallback: string) {
+  const selection = window.getSelection();
+  const article = (event.currentTarget as HTMLElement).closest('article');
+  const selected = selection && !selection.isCollapsed && article?.contains(selection.anchorNode)
+    && article.contains(selection.focusNode) ? selection.toString().trim() : '';
+  quote?.(props.threadId, props.item.id, props.item.type === 'agentMessage' ? '回复' : '消息', selected || fallback);
+}
+function quoteLine(path: string, number: number, line: string, removed: boolean, comment: string) {
+  return !!quote?.(props.threadId, props.item.id, path + (removed ? ' · 原第 ' : ' · 第 ') + number + ' 行', line, comment);
+}
 const displayText = computed(() => assistantMessageText(item.value.text || ''));
 const copied = ref(false);
 const copyError = ref('');
-const expandedByUser = useConversationDisclosure(() => JSON.stringify([props.threadId, props.initiallyExpanded ? 'file-summary' : 'item', props.item.id, props.changePath]));
+const expandedByUser = props.sourceLine ? ref(true) : useConversationDisclosure(() => JSON.stringify([props.threadId, props.initiallyExpanded ? 'file-summary' : 'item', props.item.id, props.changePath]));
 const open = computed({ get: () => expandedByUser.value ?? props.initiallyExpanded, set: (value: boolean | undefined) => { expandedByUser.value = value; } });
 const contentId = useId();
 const summary = ref<HTMLElement>();
@@ -38,11 +50,7 @@ const detailError = ref('');
 const loading = ref(false);
 const retry = ref(0);
 const deferred = computed(() => !!props.item.deferredText || !!props.item.deferredBody);
-const item = computed(() => {
-  if (!props.item.detailsAvailable || !detail.value || (deferred.value && savedDetail.version.value !== props.item.detailVersion)) return props.item;
-  if (props.item.deferredText) return { ...props.item, text: detail.value.text + props.item.deferredText.tail };
-  return { ...props.item, ...detail.value };
-});
+const item = computed(() => presentedItem(props.item, detail.value, savedDetail.version.value));
 const creationRequest = computed(() => chatCreationRequestText(item.value));
 const change = computed(() => props.item.changes?.find((entry: { path: string }) => entry.path === props.changePath));
 const changes = computed(() => (item.value.changes || [])
@@ -195,14 +203,14 @@ async function copy(value: string) {
       </div>
       <button v-if="detailError && deferred" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
       <Transition name="pending-label" mode="out-in"><span v-if="item.pending" :key="item.pendingLabel || '正在发送…'" class="message-pending">{{ item.pendingLabel || '正在发送…' }}</span></Transition>
-      <div v-if="userCopy && !item.pending" class="message-actions"><button type="button" :aria-label="copied ? '已复制消息' : '复制消息'" @click="copy(userCopy)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
+      <div v-if="userCopy && !item.pending" class="message-actions"><button type="button" :aria-label="copied ? '已复制消息' : '复制消息'" @click="copy(userCopy)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><button v-if="quote" type="button" aria-label="引用到草稿" title="引用选中文字或整条消息" @mousedown.prevent @click="quoteMessage($event, userCopy)"><TextQuote /></button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
     </div>
   </article>
   <article v-else-if="item.type === 'agentMessage' || item.type === 'plan'" :class="['agent-row', { 'agent-progress': item.phase === 'commentary', 'agent-plan': item.type === 'plan' }]">
     <p v-if="completionTitle !== undefined" class="completion-status" role="status">{{ completionTitle }}</p>
     <MdPreview v-else :id="'md-' + item.id" :model-value="markdown(displayText)" :theme="theme" assistant :streaming="streaming" :live="live" :arrive="arrive" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
     <button v-if="detailError && deferred" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
-    <div v-if="displayText && !streaming" class="message-actions"><button type="button" :aria-label="copied ? '已复制回复' : '复制回复'" @click="copy(displayText)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
+    <div v-if="displayText && !streaming" class="message-actions"><button type="button" :aria-label="copied ? '已复制回复' : '复制回复'" @click="copy(displayText)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><button v-if="quote" type="button" aria-label="引用到草稿" title="引用选中文字或整条消息" @mousedown.prevent @click="quoteMessage($event, displayText)"><TextQuote /></button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
   </article>
   <article v-else-if="item.type === 'imageView'" class="agent-row">
     <img :src="mediaUrl(assetUrl(item.path))" class="result-image" alt="Codex 输出图片" loading="lazy" role="button" tabindex="0" aria-label="查看 Codex 输出图片" aria-haspopup="dialog" />
@@ -237,7 +245,7 @@ async function copy(value: string) {
               <button type="button" class="text-button copy-button" aria-label="复制文件改动" @click="copy((typeof entry.diff === 'string' ? entry.diff : entry.diff?.text) || pretty(entry.kind))"><CopyDocument /><span v-if="copied">已复制</span></button>
             </div>
             <p v-if="copyError" class="error-text" role="alert">{{ copyError }}</p>
-            <FileDiff :text="(typeof entry.diff === 'string' ? entry.diff : entry.diff?.text) || pretty(entry.kind)" />
+            <FileDiff :source-line="sourceLine" :add-quote="quote && item.status === 'completed' ? (number, line, removed, comment) => quoteLine(entry.path, number, line, removed, comment) : undefined" :text="(typeof entry.diff === 'string' ? entry.diff : entry.diff?.text) || pretty(entry.kind)" />
           </section>
         </template>
         <SubagentActivity v-else-if="isSubagentItem(item)" :item="item" />
@@ -275,5 +283,9 @@ async function copy(value: string) {
 .message-actions svg { width: 16px; height: 16px; }
 .user-bubble .message-actions { justify-content: end; }
 .completion-status { color: var(--muted); font-size: 13px; }
-@media (pointer: coarse) { .message-actions button { min-width: 44px; min-height: 44px; } }
+@media (pointer: coarse) {
+  .message-actions { gap: 0; margin: 0 -12px -10px; }
+  .message-actions button { min-width: 44px; min-height: 44px; }
+  .user-bubble .message-actions { margin-bottom: -12px; }
+}
 </style>

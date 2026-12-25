@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activityIconKind, activityPrefix, runningActivityLabel, activitySummary, conversationBlocks, fileChangeLabel, itemLabel, webCitationText, assistantMessageText, turnDuration, turnFileChanges, diffRows } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { activityIconKind, activityPrefix, runningActivityLabel, activitySummary, conversationBlocks, fileChangeLabel, itemLabel, webCitationText, assistantMessageText, turnDuration, turnFileChanges, diffRows, navigationMessages, presentedItem } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 
 test('文件差异按段头恢复行号，不把文件头当增删行，原文可完整复制', () => {
   const text = '--- a/test.ts\n+++ b/test.ts\n@@ -12,2 +14,2 @@\n context\n-old\n+new\n@@ -30 +32 @@\n-last\n+next';
@@ -161,4 +161,28 @@ test('运行摘要与图标跟随最新实际操作，旧命令不遮盖后续�
   assert.equal(activityIconKind(current), 'read');
   assert.equal(runningActivityLabel([first, { id: 'wait', type: 'collabAgentToolCall', tool: 'wait', status: 'inProgress' }]), '正在等待子智能体');
   assert.equal(activityIconKind({ type: 'collabAgentToolCall' }), 'connection');
+});
+
+test('提问刻度和正文查找保留轮次、消息来源且不搜索未展开的命令输出', () => {
+  const turns = [{ id: 'turn-one', items: [
+    { type: 'userMessage', id: 'question', content: [{ type: 'text', text: '怎么处理？' }] },
+    { type: 'commandExecution', id: 'tool', aggregatedOutput: '内部输出' },
+    { type: 'agentMessage', id: 'answer', text: '处理完毕' },
+  ] }, { id: 'turn-two', items: [
+    { type: 'userMessage', id: 'image', content: [{type: 'image'}] },
+    { type: 'plan', id: 'plan', text: '下一步' },
+  ] }];
+  assert.deepEqual(navigationMessages(turns,false),[
+    {turnId:'turn-one',rowId:'question',own:true,text:'怎么处理？'},
+    {turnId:'turn-two',rowId:'image',own:true,text:'附件消息'},
+  ]);
+  assert.deepEqual(navigationMessages(turns,true).map(row=>row.rowId), ['question','answer','image','plan']);
+});
+
+test('已加载的长正文按详情版本搜索，流式尾部只拼一次，过期内容不命中', () => {
+  const item = { id: 'reply', type: 'agentMessage', detailsAvailable: true, detailVersion: 'new', deferredText: {tail:'补充'} };
+  const turns = [{id:'turn',items:[item]}];
+  const rows = version => navigationMessages(turns, true, row => presentedItem(row, {text:'之前的答复'}, version));
+  assert.equal(rows('new')[0].text, '之前的答复补充');
+  assert.deepEqual(rows('old'), []);
 });

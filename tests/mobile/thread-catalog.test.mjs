@@ -223,13 +223,16 @@ test('GET浏览中收到排序更新后继续翻页，应用更新保留全部�
 test('目录只标记官方活动状态中的审批或等待输入，浏览中原位撤回，保留未读和执行状态', async t => {
   const f = fixture(t); await f.catalog.refresh(); await settle();
   const statuses = [
-    { type: 'active', activeFlags: ['waitingOnApproval'] }, { type: 'active', activeFlags: ['waitingOnUserInput'] },
+    { type: 'active', activeFlags: ['waitingOnUserInput', 'waitingOnApproval'] }, { type: 'active', activeFlags: ['waitingOnUserInput'] },
     'active', { type: 'active', activeFlags: [] }, { type: 'active', activeFlags: ['futureFlag'] },
     { type: 'idle', activeFlags: ['waitingOnApproval'] }, { type: 'active', activeFlags: 'waitingOnApproval' }, null,
   ];
   const page = rows(0, statuses.length).map((row, index) => ({ ...row, status: statuses[index], isUnread: true }));
   f.send(page); await settle();
   assert.deepEqual([...f.catalog.attentionIds.value], ['chat-0', 'chat-1']);
+  assert.equal(f.catalog.statuses.value.get('chat-0'), '待审批');
+  assert.equal(f.catalog.statuses.value.get('chat-1'), '待回答');
+  assert.equal(f.catalog.statuses.value.get('chat-2'), '执行中');
   f.catalog.setBrowsing(true);
   f.send([{ ...page[0], status: { type: 'active', activeFlags: [] } }, ...page.slice(2)], 2); await settle();
   assert.equal(f.catalog.attentionIds.value.size, 0);

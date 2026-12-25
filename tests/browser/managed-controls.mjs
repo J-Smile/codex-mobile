@@ -36,6 +36,22 @@ async function checkEditingRequest(page, context, desktop, viewport) {
   await page.getByText('已完成检查，请选择接下来要处理的内容。', { exact: true }).waitFor();
   await page.getByLabel('选择发送的图片', { exact: true }).setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: image });
   await page.waitForFunction(() => document.querySelectorAll('.draft-image').length === 1 && !document.querySelector('.draft-image .image-state'));
+  if (viewport === phone) {
+    await activate(page.getByRole('button', { name: '标注图片：synthetic.png' }));
+    const edit = page.getByRole('dialog', { name: '标注图片' });
+    await edit.getByRole('button', { name: '在图片上添加标注' }).press('Enter');
+    await edit.getByRole('textbox', { name: '标注 1 短评' }).fill('保留原始截图');
+    await activate(edit.getByRole('button', { name: '保存到草稿' }));
+    await edit.waitFor({ state: 'hidden' });
+    await activate(page.getByRole('button', { name: '查看待发送图片：synthetic.png' }));
+    const preview = page.getByRole('dialog', { name: '图片预览' });
+    await preview.getByText('保留原始截图').waitFor();
+    await activate(preview.getByRole('button', { name: '放大图片' }));
+    assert.equal(await preview.locator('.image-marker').count(), 1);
+    assert.equal(await preview.locator('.image-preview-scale').innerText(), '150%');
+    await activate(preview.getByRole('button', { name: '关闭图片预览' }));
+    await preview.waitFor({ state: 'hidden' });
+  }
   await composer.fill('第一行草稿');
   for (const line of ['第二行', '第三行', '第四行']) {
     await composer.press('End');
@@ -968,6 +984,8 @@ try {
       await editor.fill('目标消失也保留可复制文字');
       state.queue.messages.shift(); state.queue.revision = 'details-3'; publish();
       await page.getByText('消息已执行或移除', { exact: true }).waitFor();
+      await page.getByRole('button', {name: '复制修改', exact:true}).click();
+      await page.getByText(/已复制修改|请手动复制选中的文字/).waitFor();
       assert.equal(await editor.inputValue(), '目标消失也保留可复制文字');
       assert.equal(await page.getByRole('button', { name: '保存', exact: true }).isEnabled(), false);
       await page.getByRole('button', { name: '取消', exact: true }).click();
