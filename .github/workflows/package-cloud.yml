@@ -1,0 +1,38 @@
+name: Package cloud v0.11.0
+on:
+  push:
+    branches: ['codex/cloud-package-v0.11.0-20261225']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4e05188a5d207efae10e6e83abd820e23db97988
+          persist-credentials: false
+      - name: Build the production relay and mobile site
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          test "$sha" = 4e05188a5d207efae10e6e83abd820e23db97988
+          for service in web relay; do
+            docker build --file deploy/relay/Dockerfile --target "$service" --label org.opencontainers.image.revision="$sha" --label org.opencontainers.image.version=0.11.0 --tag "codex-mobile-$service:v0.11.0" .
+          done
+          mkdir -p "$RUNNER_TEMP/cloud-v0110"
+          cd "$RUNNER_TEMP/cloud-v0110"
+          docker run --rm --network none --entrypoint cat codex-mobile-web:v0.11.0 /srv/codex-mobile/index.html | grep -q 'name="codex-mobile-relay"'
+          docker run --rm --network none --entrypoint sh codex-mobile-relay:v0.11.0 -c 'test -x /usr/local/bin/codex-mobile-relay && test -w /data'
+          docker image inspect --format '{{.RepoTags}} {{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' codex-mobile-web:v0.11.0 codex-mobile-relay:v0.11.0 > image-ids.txt
+          docker save codex-mobile-web:v0.11.0 codex-mobile-relay:v0.11.0 | gzip -1 > cloud-images.tar.gz
+          sha256sum cloud-images.tar.gz > cloud-images.tar.gz.sha256
+      - uses: actions/upload-artifact@cf430cae030dd5b0abf93d22962f4752f3646cd9
+        with:
+          name: cloud-v0.11.0
+          path: ${{ runner.temp }}/cloud-v0110/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
