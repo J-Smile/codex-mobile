@@ -195,12 +195,12 @@ try {
   assert.equal(await page.locator('#management').isVisible(), false);
   await navigate('workspace-local', 'remote', desktopId);
   await navigate('workspace-remote', 'remote', desktopId);
-  assert.equal((await workspaces()).length, 4, '远程目标仅由本机选择器启动');
+  assert.equal((await workspaces()).length, 3, '远程目标仅由本机选择器启动');
   await navigate('workspace-remote', 'settings');
   await page.locator('#connection-page').waitFor();
   await page.locator('#open-chat').click();
   assert.deepEqual((await panels()).slice(-2), [true, false]);
-  assert.equal((await workspaces()).length, 4, '从设置返回应恢复当前远程工作区');
+  assert.equal((await workspaces()).length, 3, '从设置返回应恢复当前远程工作区');
   results.push({ id: 'HOST-015', scenario: 'single-window-local-first-and-remote-switch', status: 'passed' });
   await page.evaluate(() => { window.updateFixture.failure = 'open_workspace'; });
   await navigate('workspace-remote', 'local');

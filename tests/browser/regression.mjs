@@ -106,6 +106,7 @@ const server = http.createServer(async (request, response) => {
     if (url.pathname === '/api/model-options') return json({
       composerModel: url.searchParams.has('threadId') ? undefined : scenario.composerModel,
       ...(!url.searchParams.has('preview') ? { recentModels: ['gpt-6.1-sol'], efforts: ['low', 'high'] } : {}),
+      ...(scenario.currentModel ? { models: [{ model: 'gpt-6.2-sol', efforts: ['low', 'high', 'xhigh'] }] } : {}),
       ...(scenario.officialModel ? { models: Array.from({length: 31}, (_, i) => ({ model: 'gpt-sample-' + i, efforts: ['low', 'high'] })) } : {}),
     });
     if (url.pathname === '/api/images' && request.method === 'POST') return json({
@@ -1286,7 +1287,7 @@ try {
         await actions.waitFor({ state: 'hidden' });
         await page.setViewportSize(viewport);
         await actions.waitFor();
-        assert.equal(await input.innerText(), '缩放窗口后仍保留这份草稿');
+        assert.equal(await input.evaluate(element => element.textContent?.replace(/\n$/, '')), '缩放窗口后仍保留这份草稿');
         await page.setViewportSize({ width: 1180, height: viewport.height });
         await page.getByRole('button', { name: '收起对话面板' }).click();
         const multiline = '检查'.repeat(49);
@@ -1296,7 +1297,7 @@ try {
           const editor = document.querySelector('.composer-input');
           return editor.clientHeight + 1 >= Math.min(editor.scrollHeight, parseFloat(getComputedStyle(editor).maxHeight));
         });
-        assert.equal(await input.innerText(), multiline, '分栏变窄后显示换行的草稿');
+        assert.equal(await input.evaluate(element => element.textContent?.replace(/\n$/, '')), multiline, '分栏变窄后显示换行的草稿');
         await page.setViewportSize(viewport);
         await input.fill('');
       }

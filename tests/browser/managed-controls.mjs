@@ -1048,8 +1048,11 @@ try {
       } else {
         await menuTrigger.press('Enter');
       }
+      const actionMenu = page.getByRole('menu', { name: '对话操作', exact: true });
+      const actionItems = actionMenu.locator('button:not(:disabled)');
+      await actionItems.first().focus();
       await page.keyboard.press('End');
-      assert.equal(await page.locator('.chat-menu button:not(:disabled)').last().evaluate(element => element === document.activeElement), true);
+      assert.equal(await actionItems.last().evaluate(element => element === document.activeElement), true);
       await page.keyboard.press('Escape');
       assert.equal(await menuTrigger.evaluate(element => element === document.activeElement), true);
       await menuTrigger.press('Enter');
