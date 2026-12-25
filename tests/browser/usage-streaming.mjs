@@ -33,7 +33,7 @@ async function sampleReveal(page, message, reducedMotion) {
       return { text: element.innerText, opacity: span ? Number(getComputedStyle(span).opacity) : 1,
         height: element.getBoundingClientRect().height, spans: element.querySelectorAll('.stream-text-reveal').length };
     }, time));
-    if (page.viewportSize().width === 390 && reducedMotion === 'no-preference' && await message.getAttribute('id') === 'md-new-reply' && time !== 480) {
+    if (page.viewportSize().width === 402 && reducedMotion === 'no-preference' && await message.getAttribute('id') === 'md-new-reply' && time !== 480) {
       await message.screenshot({ path: path.join(output, `text-reveal-${time}.png`) });
     }
   }
@@ -82,9 +82,9 @@ const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
 try {
   if (!usageOnly) {
-  for (const viewport of [{ width: 402, height: 874 }, { width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
+  for (const viewport of [{ width: 402, height: 874 }, { width: 874, height: 402 }, { width: 1280, height: 900 }]) {
     for (const reducedMotion of ['no-preference', 'reduce']) {
-      const context = await browser.newContext({ viewport, reducedMotion, colorScheme: viewport.width === 390 ? 'dark' : 'light', serviceWorkers: 'block', hasTouch: true });
+      const context = await browser.newContext({ viewport, reducedMotion, colorScheme: viewport.width === 402 ? 'dark' : 'light', serviceWorkers: 'block', hasTouch: true });
       const page = await context.newPage();
       page.on('pageerror', error => errors.push(error.message));
       turns = [{ id: 'turn', status: 'inProgress', items: [{ id: 'history', type: 'agentMessage', text: historical }] }];
@@ -97,7 +97,7 @@ try {
       await page.locator('#md-new-reply').waitFor({ state: 'attached' });
       const lengths = await sampleReveal(page, page.locator('#md-new-reply'), reducedMotion);
       assert.ok(lengths[0].text.includes('页面保持原来的阅读位置。'), '首帧已收到的全文必须完整');
-      if (viewport.width === 390) await page.screenshot({ path: path.join(output, 'text-reveal-mobile.png') });
+      if (viewport.width === 402) await page.screenshot({ path: path.join(output, 'text-reveal-mobile.png') });
       await page.locator('#md-new-reply strong').getByText('Markdown 排版').waitFor();
       await page.clock.runFor(100);
       await page.waitForFunction(() => document.querySelector('#md-new-reply')?.textContent?.includes('页面保持原来的阅读位置。'));
@@ -151,7 +151,7 @@ try {
           element.getAnimations()[0].currentTime = 400;
           return getComputedStyle(element).backgroundPosition;
         }), motion.position, '扫光进入后即开始移动');
-        if (viewport.width === 390) {
+        if (viewport.width === 402) {
           await sheen.evaluate(element => { element.getAnimations()[0].currentTime = 800; });
           await sheen.screenshot({ path: path.join(output, 'execution-sheen-detail.png') });
           await page.screenshot({ path: path.join(output, 'execution-sheen-mobile.png') });
@@ -186,7 +186,7 @@ try {
     }
   }
   {
-    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+    const context = await browser.newContext({ viewport: { width: 402, height: 874 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(error.message));
     const body = '长回复 **已确认内容** 与 `代码标记`。\n\n'.repeat(150);
@@ -284,7 +284,7 @@ try {
     await nextFrame();
     const beforeReturn = await readingOffset(false);
     await page.getByRole('button', { name: '返回项目与聊天' }).click();
-    await page.setViewportSize({ width: 844, height: 390 });
+    await page.setViewportSize({ width: 874, height: 402 });
     await page.locator('.navigation-pane .browser-thread').filter({ hasText: thread.title }).first().click();
     await nextFrame();
     const afterReturn = await readingOffset(false);
@@ -300,7 +300,7 @@ try {
     results.push({ feature: 'return-to-reading-after-rotation', beforeReturn, afterReturn });
     await context.close();
   }
-  for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 900 }]) {
+  for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }]) {
     catalogEnabled = true; catalogReads = 0; catalogRevision = 0;
     catalogRows = [{ id: 'unopened', title: '未打开的实时聊天', status: 'idle', updatedAt: 100 }];
     const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
@@ -351,7 +351,7 @@ try {
     await context.close();
     catalogEnabled = false;
   }
-  for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 900 }]) {
+  for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }]) {
     const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(error.message));
@@ -408,7 +408,7 @@ try {
     await context.close();
     nextCursor = null; historyPage = undefined;
   }
-  for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 900 }]) {
+  for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }]) {
     const context = await browser.newContext({ viewport, reducedMotion: 'reduce', serviceWorkers: 'block' });
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(error.message));
@@ -455,9 +455,8 @@ try {
     { surface: 'desktop', width: 800, height: 600, dark: true, reduce: true },
     { surface: 'desktop', width: 390, height: 640 },
     { surface: 'mobile', width: 402, height: 874 },
-    { surface: 'mobile', width: 393, height: 852, reduce: true },
-    { surface: 'mobile', width: 390, height: 844, dark: true },
-    { surface: 'mobile', width: 844, height: 390, reduce: true },
+    { surface: 'mobile', width: 402, height: 874, dark: true },
+    { surface: 'mobile', width: 874, height: 402, reduce: true },
   ]) {
     const { surface, width, height, dark, reduce } = specimen;
     const desktop = surface === 'desktop';

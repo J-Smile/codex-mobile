@@ -61,11 +61,11 @@ const server = http.createServer((request, response) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
-const context = await browser.newContext({ serviceWorkers: 'allow', viewport: { width: 390, height: 844 } });
+const context = await browser.newContext({ serviceWorkers: 'allow', viewport: { width: 402, height: 874 } });
 const report = { passed: [], errors: [] };
 
 async function verifyLegacyMigration() {
-  const legacyContext = await browser.newContext({ serviceWorkers: 'allow', viewport: { width: 390, height: 844 } });
+  const legacyContext = await browser.newContext({ serviceWorkers: 'allow', viewport: { width: 402, height: 874 } });
   const evidence = { source: legacyProvenance, stages: [] };
   const legacyCache = shellCache('legacy-v0.3.28');
   const currentCache = shellCache('current-migration');

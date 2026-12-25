@@ -96,7 +96,7 @@ const browser = await chromium.launch({ headless: true });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 try {
-  for (const viewport of [{ width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
+  for (const viewport of [{ width: 402, height: 874 }, { width: 874, height: 402 }, { width: 1280, height: 900 }]) {
    for (const scenario of ['reply-layout-draft-and-short-viewport', 'reply-layout-new-chat-clears-view']) {
     const shortened = { width: viewport.width, height: Math.min(420, viewport.height - 140) };
     const newChat = scenario === 'reply-layout-new-chat-clears-view';

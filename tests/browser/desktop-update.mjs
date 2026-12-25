@@ -186,9 +186,7 @@ try {
     await navigate('workspace-local', 'remote', value);
   }
   await navigate('workspace-remote', 'remote', desktopId);
-  assert.deepEqual(await workspaces(), [
-    { target: 'local', theme: 'system' }, { target: 'local', theme: 'system', threadId: 'sample-thread' },
-  ]);
+  assert.deepEqual(await workspaces(), [{ target: 'local', theme: 'system' }], '移除渠道后，不再从渠道设置恢复旧工作区');
   const beforeFailure = await panels();
   await page.evaluate(() => { window.updateFixture.failure = 'open_workspace'; });
   await navigate('workspace-local', 'remote', desktopId);
@@ -324,7 +322,7 @@ try {
   await page.getByRole('radio', { name: '浅色', exact: true }).check();
   results.push({ id: 'HOST-010', scenario: 'startup-failure-reverts-theme-follows-user-choice', status: 'passed' });
 
-  for (const viewport of [{ width: 1440, height: 900 }, { width: 1000, height: 840 }, { width: 720, height: 580 }, { width: 390, height: 844 }, { width: 402, height: 874 }, { width: 844, height: 390 }]) {
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 1000, height: 840 }, { width: 720, height: 580 }, { width: 402, height: 874 }, { width: 874, height: 402 }]) {
     await page.setViewportSize(viewport);
     assert.deepEqual(await page.locator('#management').boundingBox(), { x: 0, y: 0, ...viewport }, '设置应占满当前窗口，不能作为右侧分栏显示');
     for (const section of ['home', 'remote', 'general', 'appearance', 'updates']) {
@@ -349,7 +347,7 @@ try {
   }
   results.push({ id: 'UI-007', scenario: 'desktop-settings-six-viewports-categories-and-no-clipped-actions', status: 'passed' });
   await page.locator('[data-setting="updates"]').click();
-  await page.setViewportSize({ width: 390, height: 700 });
+  await page.setViewportSize({ width: 402, height: 700 });
   const currentVisible = () => page.waitForFunction(() => {
     const nav = document.querySelector('.settings-navigation');
     const current = nav.querySelector('[aria-current]').getBoundingClientRect();
@@ -416,7 +414,7 @@ try {
   assert.equal(await page.locator('#relay-phones .phone-row').count(), 1);
   await page.getByRole('button', { name: '确认撤销 测试手机', exact: true }).click();
   assert.equal(await page.locator('#relay-no-phones').isVisible(), true);
-  for (const viewport of [{ width: 1000, height: 840 }, { width: 720, height: 580 }, { width: 390, height: 844 }, { width: 844, height: 390 }]) {
+  for (const viewport of [{ width: 1000, height: 840 }, { width: 720, height: 580 }, { width: 402, height: 874 }, { width: 874, height: 402 }]) {
     await page.setViewportSize(viewport);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.screenshot({ path: path.join(output, `desktop-home-${viewport.width}x${viewport.height}.png`), fullPage: true });

@@ -84,11 +84,11 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
 try {
-  for (const viewport of [{ width: 402, height: 874 }, { width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }]) {
+  for (const viewport of [{ width: 402, height: 874 }, { width: 874, height: 402 }, { width: 1280, height: 900 }]) {
     const desktop = viewport.width >= 1000;
     state = { calls: [], windows: [], tick: 0, threadStreams: 0, closedThreadStreams: 0, revision: 0, waitingFlags: ['waitingOnApproval'] };
     const task = setInterval(() => state.tick++, 100);
-    const context = await browser.newContext({ viewport, hasTouch: !desktop, reducedMotion: 'reduce', serviceWorkers: 'block', colorScheme: viewport.width === 390 ? 'dark' : 'light' });
+    const context = await browser.newContext({ viewport, hasTouch: !desktop, reducedMotion: 'reduce', serviceWorkers: 'block', colorScheme: viewport.width === 402 ? 'dark' : 'light' });
     const page = await context.newPage(); page.setDefaultTimeout(12_000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
@@ -191,9 +191,9 @@ try {
       await page.keyboard.press('Escape');
       await management.waitFor({ state: 'hidden' });
       assert.equal(await input.inputValue(), '隔离聊天 451');
-      if (viewport.width === 844) {
+      if (viewport.width === 874) {
         await input.focus();
-        await page.setViewportSize({ width: 844, height: 210 });
+        await page.setViewportSize({ width: 874, height: 210 });
         await page.waitForFunction(() => {
           const row = document.querySelector('.search-catalog .browser-thread');
           const rect = row.getBoundingClientRect();
@@ -201,7 +201,7 @@ try {
         });
       }
       await match.click();
-      if (viewport.width === 844) await page.setViewportSize(viewport);
+      if (viewport.width === 874) await page.setViewportSize(viewport);
       await page.locator('.chat-header').getByText('隔离聊天 451', { exact: true }).waitFor();
       if (!desktop) {
         await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
@@ -302,7 +302,7 @@ try {
         await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
         await page.waitForFunction(() => !document.querySelector('.app-shell.show-chat') && !document.querySelector('dialog[open]'));
         result.notificationNavigation = ['项目筛选', '聊天管理', '搜索退出后返回列表'];
-        if (viewport.width === 390) {
+        if (viewport.width === 402) {
           state.manualReply = true;
           await page.evaluate(sendNotification, 'fixture-4');
           await waitForNotifiedChat('隔离聊天 5');

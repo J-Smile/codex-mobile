@@ -80,7 +80,7 @@ async function apply() {
     v-bind="desktop ? {} : { panelClass: 'settings-modal', style: '--sheet-width: 420px' }"
     @open="open = true" @close="open = false" @after-close="presented = null">
     <template #trigger>
-      <button type="button" class="permission-control permission-indicator" :class="{ 'full-access': fullAccess }" :disabled="(!newThread && !thread) || !connected" :aria-label="'访问权限：' + label" :title="'访问权限：' + label" aria-haspopup="dialog"><Warning v-if="fullAccess" /><Lock v-else /><span>{{ label }}</span></button>
+      <button type="button" class="permission-control permission-indicator" :class="{ 'full-access': fullAccess }" :disabled="(!newThread && !thread) || !connected" :aria-label="'访问权限：' + label" :title="'访问权限：' + label" aria-haspopup="dialog" :aria-expanded="open" @click="open = true"><Warning v-if="fullAccess" /><Lock v-else /><span>{{ label }}</span></button>
     </template>
       <section>
         <header class="modal-heading"><h2 :id="titleId">访问权限</h2><button class="icon-button" type="button" aria-label="关闭访问权限" :disabled="saving" @click="open = false"><Close /></button></header>

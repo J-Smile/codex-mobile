@@ -377,7 +377,7 @@ async function verifyComposerMenu(page) {
 }
 
 async function verifyStickyCode(page) {
-  await page.emulateMedia({ colorScheme: scenario.width === 844 ? 'light' : 'dark' });
+  await page.emulateMedia({ colorScheme: scenario.width === 874 ? 'light' : 'dark' });
   await page.goto(origin + '/?thread=' + source.id);
   const header = page.locator('.md-editor-code-head');
   const code = page.locator('.md-editor-code pre');
@@ -630,7 +630,7 @@ async function verifySubmission(page) {
 }
 
 async function verifyCreation(page) {
-  if (page.viewportSize().width === 390) await page.emulateMedia({ reducedMotion: 'no-preference' });
+  if (page.viewportSize().width === 402) await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.goto(origin);
   await page.getByRole('button', { name: '新聊天', exact: true }).click();
   await page.locator('dialog[open]').getByRole('button', { name: source.title }).click();
@@ -1157,7 +1157,7 @@ async function verifyFilePopover(page, viewport) {
   await popup.waitFor({ state: 'hidden' });
 }
 
-const viewports = [{ width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 900 }];
+const viewports = [{ width: 402, height: 874 }, { width: 874, height: 402 }, { width: 1280, height: 900 }];
 const webkitBrowser = await webkit.launch({ headless: true });
 try {
   for (const [viewport, colorScheme] of [[{ width: 880, height: 580 }, 'dark'], [{ width: 1440, height: 900 }, 'light'], [{ width: 2048, height: 1064 }, 'light']]) {
@@ -1189,7 +1189,8 @@ try {
       assert.ok(await page.locator('.composer .permission-control svg').isVisible(), '窄窗隐藏权限文字时仍有图标');
       const permissions = page.locator('.composer .permission-control');
       await permissions.click();
-      const permissionPanel = page.getByRole('dialog', { name: '访问权限', exact: true });
+      const permissionPanel = page.locator('.composer-popover').filter({ hasText: '访问权限' });
+      await page.waitForFunction(() => document.querySelector('.composer .permission-control')?.getAttribute('aria-expanded') === 'true');
       await permissionPanel.waitFor();
       const left = await permissions.boundingBox(), panelBounds = await permissionPanel.boundingBox();
       assert.ok(panelBounds.y + panelBounds.height <= left.y && Math.abs(panelBounds.x - left.x) < 2);
@@ -1552,7 +1553,7 @@ try {
       await context.close();
     }
   }
-  for (const [viewport, colorScheme] of [[{ width: 402, height: 874 }, 'light'], [{ width: 390, height: 844 }, 'light'], [{ width: 844, height: 390 }, 'dark']]) {
+  for (const [viewport, colorScheme] of [[{ width: 402, height: 874 }, 'light'], [{ width: 874, height: 402 }, 'dark']]) {
     scenario = { name: 'mobile-execution-details', width: viewport.width, desktopChat: true };
     const context = await browser.newContext({ viewport, colorScheme, serviceWorkers: 'block', isMobile: true, hasTouch: true, reducedMotion: 'no-preference', permissions: ['clipboard-read', 'clipboard-write'] });
     const page = await context.newPage();

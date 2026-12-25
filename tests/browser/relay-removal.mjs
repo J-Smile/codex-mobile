@@ -115,7 +115,7 @@ async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false)
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
 try {
-  for(const viewport of [{width:390,height:844},{width:844,height:390},{width:1280,height:900}]){
+  for(const viewport of [{width:402,height:874},{width:874,height:402},{width:1280,height:900}]){
     desktops=[{id:'a'.repeat(64),name:'待配对电脑',online:false},{id:'b'.repeat(64),name:'另一台电脑',online:true}];fail=true;removes=0;
     const context=await browser.newContext({viewport}),page=await context.newPage();page.on('pageerror',e=>errors.push(String(e)));
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
@@ -180,7 +180,7 @@ try {
     await desktopContext.close();
     sourceDesktopId = undefined;
   }
-  for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 900 }]) {
+  for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }]) {
     accountEvents = true; accountReads = 0;
     desktops = [{ id: 'a'.repeat(64), name: '实时电脑', online: true }];
     const context = await browser.newContext({ viewport });
