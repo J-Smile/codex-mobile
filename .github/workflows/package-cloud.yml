@@ -29,7 +29,7 @@ jobs:
           docker image inspect --format '{{.RepoTags}} {{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' codex-mobile-web:v0.11.0 codex-mobile-relay:v0.11.0 > image-ids.txt
           docker save codex-mobile-web:v0.11.0 codex-mobile-relay:v0.11.0 | gzip -1 > cloud-images.tar.gz
           sha256sum cloud-images.tar.gz > cloud-images.tar.gz.sha256
-      - uses: actions/upload-artifact@cf430cae030dd5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: cloud-v0.11.0
           path: ${{ runner.temp }}/cloud-v0110/
