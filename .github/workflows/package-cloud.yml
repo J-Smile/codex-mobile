@@ -1,7 +1,7 @@
-name: Package cloud v0.11.0
+name: Package cloud v0.11.1
 on:
   push:
-    branches: ['codex/cloud-package-v0.11.0-20261225']
+    branches: ['codex/cloud-package-v0.11.1-20261225']
 permissions:
   contents: read
 jobs:
@@ -11,28 +11,28 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 4e05188a5d207efae10e6e83abd820e23db97988
+          ref: 95b7c922e41796d46a6e6a83962697c04b511a98
           persist-credentials: false
       - name: Build the production relay and mobile site
         shell: bash
         run: |
           set -euo pipefail
           sha=$(git rev-parse HEAD)
-          test "$sha" = 4e05188a5d207efae10e6e83abd820e23db97988
+          test "$sha" = 95b7c922e41796d46a6e6a83962697c04b511a98
           for service in web relay; do
-            docker build --file deploy/relay/Dockerfile --target "$service" --label org.opencontainers.image.revision="$sha" --label org.opencontainers.image.version=0.11.0 --tag "codex-mobile-$service:v0.11.0" .
+            docker build --file deploy/relay/Dockerfile --target "$service" --label org.opencontainers.image.revision="$sha" --label org.opencontainers.image.version=0.11.1 --tag "codex-mobile-$service:v0.11.1" .
           done
-          mkdir -p "$RUNNER_TEMP/cloud-v0110"
-          cd "$RUNNER_TEMP/cloud-v0110"
-          docker run --rm --network none --entrypoint cat codex-mobile-web:v0.11.0 /srv/codex-mobile/index.html | grep -q 'name="codex-mobile-relay"'
-          docker run --rm --network none --entrypoint sh codex-mobile-relay:v0.11.0 -c 'test -x /usr/local/bin/codex-mobile-relay && test -w /data'
-          docker image inspect --format '{{.RepoTags}} {{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' codex-mobile-web:v0.11.0 codex-mobile-relay:v0.11.0 > image-ids.txt
-          docker save codex-mobile-web:v0.11.0 codex-mobile-relay:v0.11.0 | gzip -1 > cloud-images.tar.gz
+          mkdir -p "$RUNNER_TEMP/cloud-v0111"
+          cd "$RUNNER_TEMP/cloud-v0111"
+          docker run --rm --network none --entrypoint cat codex-mobile-web:v0.11.1 /srv/codex-mobile/index.html | grep -q 'name="codex-mobile-relay"'
+          docker run --rm --network none --entrypoint sh codex-mobile-relay:v0.11.1 -c 'test -x /usr/local/bin/codex-mobile-relay && test -w /data'
+          docker image inspect --format '{{.RepoTags}} {{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' codex-mobile-web:v0.11.1 codex-mobile-relay:v0.11.1 > image-ids.txt
+          docker save codex-mobile-web:v0.11.1 codex-mobile-relay:v0.11.1 | gzip -1 > cloud-images.tar.gz
           sha256sum cloud-images.tar.gz > cloud-images.tar.gz.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: cloud-v0.11.0
-          path: ${{ runner.temp }}/cloud-v0110/
+          name: cloud-v0.11.1
+          path: ${{ runner.temp }}/cloud-v0111/
           compression-level: 0
           retention-days: 3
           if-no-files-found: error
