@@ -1,7 +1,7 @@
 name: Package cloud v0.11.1
 on:
   push:
-    branches: ['codex/cloud-package-v0.11.1-20261225']
+    branches: ['codex/cloud-package-v0.11.0-20261225']
 permissions:
   contents: read
 jobs:
