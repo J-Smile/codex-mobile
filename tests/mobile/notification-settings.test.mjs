@@ -11,7 +11,7 @@ function fixture(t, desktop = '', account = '', options = {}) {
   const authenticated = ref(true), calls = [];
   const listeners = new Map(), opened = [], document = Object.assign(new EventTarget(), { hidden: options.hidden ?? false });
   const registrationScopes = [], statusWaiters = [], statusAborts = [];
-  let subscription = options.subscription || null, permissions = 0, removed = 0;
+  let subscription = options.subscription || null, permissions = 0, removed = 0, unsubscribeAttempts = 0;
   const registered = { active: true, scope: desktop ? `https://mobile.example/relay-push/${account}/${desktop}/` : 'https://mobile.example/', pushManager: {
     getSubscription: async () => subscription,
     subscribe: async () => subscription = { endpoint: 'https://web.push.apple.com/test', toJSON: () => ({ endpoint: 'https://web.push.apple.com/test', keys: {} }), unsubscribe: async () => { removed++; subscription = null; } },
@@ -32,7 +32,13 @@ function fixture(t, desktop = '', account = '', options = {}) {
         });
       }
       if (url.endsWith('/test') && options.testFailure) throw options.testFailure;
-      return url.endsWith('/key') ? { publicKey: 'AA' } : (options.statusResult || { enabled: false, error: '' });
+      if (url.endsWith('/unsubscribe')) {
+        unsubscribeAttempts++;
+        options.onUnsubscribe?.(unsubscribeAttempts);
+        if (options.unsubscribeFailure && unsubscribeAttempts <= (options.unsubscribeFailureCount ?? 1)) throw options.unsubscribeFailure;
+      }
+      const statusResult = typeof options.statusResult === 'function' ? options.statusResult() : options.statusResult;
+      return url.endsWith('/key') ? { publicKey: 'AA' } : (statusResult || { enabled: false, error: '' });
     },
   };
   const useNotifications = new Function(...Object.keys(bindings), compiled + '\nreturn exports.useNotifications;')(...Object.values(bindings));
@@ -232,4 +238,61 @@ test('权限被撤回时前后台恢复不自动请求授权，手动开启只�
   assert.equal(f.permissions(), 1);
   assert.match(f.error.value, /通知未获允许/);
   assert.equal(f.calls.some(([url]) => url.endsWith('/subscribe')), false);
+});
+
+test('关闭失败后服务端仍开启时核对状态并允许手动重试', async t => {
+  let serverEnabled = true;
+  let unsubscribed = false;
+  const f = fixture(t, '', '', {
+    subscription: { endpoint: 'https://web.push.apple.com/existing', toJSON: () => ({ endpoint: 'https://web.push.apple.com/existing', keys: {} }), unsubscribe: async () => { unsubscribed = true; } },
+    unsubscribeFailure: new Error('关闭请求网络中断。'),
+    onUnsubscribe: attempt => { if (attempt === 2) serverEnabled = false; },
+    deferStatus: true,
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  f.statusWaiters[0].resolve({ enabled: true, error: '' });
+  await new Promise(resolve => setImmediate(resolve));
+  await f.toggle();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.enabled.value, true);
+  assert.equal(f.error.value, '关闭请求网络中断。');
+  assert.equal(f.calls.filter(([url]) => url.endsWith('/status')).length, 2);
+  await f.toggle();
+  assert.equal(f.enabled.value, false);
+  assert.equal(unsubscribed, true);
+  assert.equal(f.calls.filter(([url]) => url.endsWith('/unsubscribe')).length, 2);
+  assert.equal(f.statusAborts.length, 1);
+  f.statusWaiters[1].resolve({ enabled: true, error: '旧核对迟到' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.enabled.value, false);
+});
+
+test('关闭请求已生效但回执丢失时前后台恢复按服务端状态关闭开关', async t => {
+  let serverEnabled = true;
+  const f = fixture(t, '', '', {
+    subscription: { endpoint: 'https://web.push.apple.com/existing', toJSON: () => ({ endpoint: 'https://web.push.apple.com/existing', keys: {} }) },
+    unsubscribeFailure: new Error('关闭回执丢失。'),
+    onUnsubscribe: () => { serverEnabled = false; },
+    deferStatus: true,
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  f.statusWaiters[0].resolve({ enabled: true, error: '' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.enabled.value, true);
+  await f.toggle();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.calls.filter(([url]) => url.endsWith('/status')).length, 2);
+  assert.equal(f.error.value, '关闭回执丢失。');
+  f.document.hidden = true;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(f.statusAborts.length, 1);
+  f.document.hidden = false;
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.calls.filter(([url]) => url.endsWith('/status')).length, 3);
+  f.statusWaiters.at(-1).resolve({ enabled: serverEnabled, error: '' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.enabled.value, false);
+  assert.equal(f.error.value, '');
+  assert.equal(f.removed(), 0);
 });

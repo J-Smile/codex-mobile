@@ -107,6 +107,14 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
     return pending;
   }
 
+  function reconcileFailure(message: string) {
+    const epoch = statusEpoch;
+    const status = refreshStatus();
+    if (status) void status.then(() => {
+      if (!disposed && authenticated() && epoch === statusEpoch && !error.value) error.value = message;
+    });
+  }
+
   watch(authenticated, () => {
     cancelStatus();
     refreshStatus(true);
@@ -128,6 +136,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
 
   async function toggle() {
     if (!supported || busy.value || !authenticated()) return;
+    const closing = enabled.value;
     cancelStatus();
     busy.value = true;
     error.value = '';
@@ -157,7 +166,13 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
         await request('/api/notifications/subscribe', { method: 'POST', body: JSON.stringify({ subscription: subscription.toJSON() }) });
         if (authenticated()) enabled.value = true;
       }
-    } catch (failure) { if (!disposed && authenticated()) error.value = (failure as Error).message; }
+    } catch (failure) {
+      if (!disposed && authenticated()) {
+        const message = (failure as Error).message;
+        error.value = message;
+        if (closing) reconcileFailure(message);
+      }
+    }
     finally { if (!disposed) busy.value = false; }
   }
 
@@ -179,11 +194,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
       if (!disposed && authenticated()) {
         const message = (failure as Error).message;
         error.value = message;
-        const epoch = statusEpoch;
-        const status = refreshStatus();
-        if (status) void status.then(() => {
-          if (!disposed && authenticated() && epoch === statusEpoch && !error.value) error.value = message;
-        });
+        reconcileFailure(message);
       }
     }
     finally { if (!disposed) busy.value = false; }
