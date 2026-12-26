@@ -45,7 +45,7 @@ function fixture(t, { reduced = false, touch = true, keyboard = false, deferFram
     return vue.markRaw({
       style: { transform: 'none', opacity: '1' }, heightReads: 0, animation: null,
       get offsetHeight() { this.heightReads++; return 500; },
-      querySelector() { return null; }, contains() { return false; },
+      querySelector() { return null; }, closest() { return null; }, contains() { return false; },
     });
   }
   // 模拟 Motion 的公开边界：停止保留当前位置，也可以单独送达旧动画的完成通知。
@@ -161,20 +161,35 @@ test('normal and reduced-motion exits restore the opener only after native close
   }
 });
 
+async function openParentSheet(t) {
+  const first = fixture(t), second = first.mount();
+  const { document } = first;
+  const opener = {
+    isConnected: true, getClientRects: () => [{}], closest: () => null,
+    focus() { document.activeElement = this; },
+  };
+  const child = {
+    ...opener,
+    closest(selector) {
+      if (selector === '.native-sheet-panel') return first.panel;
+      return this.disabled && selector.includes(':disabled') ? this : null;
+    },
+  };
+  opener.focus();
+  await first.open();
+  await first.finish();
+  first.panel.isConnected = true;
+  child.focus();
+  return { first, second, document, opener, child };
+}
+
 test('嵌套面板返回上层按钮，设置切换到在线升级后返回最初的入口', async t => {
   for (const switching of [false, true]) {
-    const first = fixture(t), second = first.mount();
-    const { document } = first;
-    const opener = {
-      isConnected: true, getClientRects: () => [{}], closest: () => null,
-      focus() { document.activeElement = this; },
-    };
-    const child = { ...opener, closest: selector => switching && selector.includes('[inert]') ? first.panel : null };
-    opener.focus();
-    await first.open();
-    await first.finish();
-    child.focus();
-    if (switching) first.props.open = false;
+    const { first, second, document, opener, child } = await openParentSheet(t);
+    if (switching) {
+      first.props.open = false;
+      first.panel.inert = true;
+    }
     await second.open();
     await second.finish();
     const field = { isConnected: true };
@@ -190,6 +205,78 @@ test('嵌套面板返回上层按钮，设置切换到在线升级后返回最�
     await second.finish();
     assert.equal(document.activeElement, switching ? opener : child);
     assert.equal(first.dialog.open, !switching);
+    assert.deepEqual(second.events, ['after-close']);
+  }
+});
+
+test('内层离场中入口禁用或移除，等遮罩退出再回到上层抓手，最后返回原入口', async t => {
+  for (const disabled of [true, false]) {
+    const { first, second, document, opener, child } = await openParentSheet(t);
+    const handle = { ...opener };
+    const hiddenField = { focus() {} };
+    first.panel.querySelector = selector => selector.startsWith('[autofocus]') ? hiddenField : handle;
+    await second.open();
+    await second.finish();
+    second.props.open = false;
+    await settled();
+    if (disabled) child.disabled = true;
+    else child.isConnected = false;
+    child.focus = () => assert.fail('不应聚焦失效的入口');
+    document.activeElement = document.body;
+
+    second.panel.animation.complete();
+    await settled();
+    assert.equal(second.dialog.open, true);
+    assert.equal(document.activeElement, document.body);
+    await second.finish();
+    assert.equal(second.dialog.open, false);
+    assert.equal(second.app.present.value, false);
+    assert.deepEqual(second.events, ['after-close']);
+    assert.equal(first.dialog.open, true);
+    assert.equal(document.activeElement, handle);
+
+    first.props.open = false;
+    await settled();
+    document.activeElement = document.body;
+    await first.finish();
+    assert.equal(first.dialog.open, false);
+    assert.equal(document.activeElement, opener);
+  }
+});
+
+test('内层离场超时只恢复一次焦点，保留已选控件并跳过正在退出的上层', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const mode of ['autofocus', 'busy', 'selected', 'leaving', 'unmounted']) {
+    const { first, second, document, opener, child } = await openParentSheet(t);
+    await second.open();
+    await second.finish();
+    second.props.open = false;
+    await settled();
+    const exiting = second.animations;
+    child.isConnected = false;
+    const field = { ...opener };
+    if (mode === 'autofocus') first.panel.querySelector = selector => selector.startsWith('[autofocus]') ? field : null;
+    first.panel.closest = () => first.dialog;
+    first.dialog.focus = () => { document.activeElement = first.dialog; };
+    if (mode === 'leaving') {
+      first.props.open = false;
+      first.panel.inert = true;
+      await settled();
+      await first.finish();
+    } else if (mode === 'unmounted') {
+      first.unmount();
+      first.panel.isConnected = false;
+    }
+    document.activeElement = mode === 'selected' ? field : document.body;
+    t.mock.timers.tick(320);
+    assert.equal(second.dialog.open, false);
+    assert.equal(second.app.present.value, false);
+    const expected = { autofocus: field, busy: first.dialog, selected: field, leaving: opener, unmounted: opener };
+    assert.equal(document.activeElement, expected[mode]);
+    field.focus();
+    exiting.forEach(animation => animation.complete());
+    await settled();
+    assert.equal(document.activeElement, field);
     assert.deepEqual(second.events, ['after-close']);
   }
 });
@@ -217,18 +304,20 @@ test('原生关闭清除准备或入场动画，不抢走用户的新焦点，�
   }
 });
 
-test('closing does not restore an opener removed or hidden while the sheet was open', async t => {
-  for (const hidden of [false, true]) {
+test('最外层入口被禁用、移除或隐藏时，关闭后不再聚焦失效的入口', async t => {
+  for (const change of ['disabled', 'removed', 'hidden']) {
     const sheet = fixture(t);
     let restored = false;
     const opener = { isConnected: true, closest: () => null, getClientRects: () => [{}], focus() { restored = true; } };
     sheet.document.activeElement = opener;
     await sheet.open();
     await sheet.finish();
-    if (hidden) opener.getClientRects = () => [];
-    else opener.isConnected = false;
     sheet.props.open = false;
     await settled();
+    if (change === 'disabled') opener.closest = selector => selector.includes(':disabled') ? opener : null;
+    if (change === 'removed') opener.isConnected = false;
+    if (change === 'hidden') opener.getClientRects = () => [];
+    sheet.document.activeElement = sheet.document.body;
     await sheet.finish();
     assert.equal(restored, false);
     assert.deepEqual(sheet.events, ['after-close']);

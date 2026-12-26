@@ -24,7 +24,7 @@ function rememberViewport() {
   keyboardOrientation = restingHeight - height > keyboardThreshold ? orientation : undefined;
 }
 
-const panelOpeners = new WeakMap<HTMLElement, HTMLElement>();
+const panelOpeners = new WeakMap<HTMLElement, { trigger: HTMLElement; parent: HTMLElement | null }>();
 </script>
 
 <script setup lang="ts">
@@ -63,17 +63,41 @@ function clearAnimations(action: 'stop' | 'cancel') {
   animations = [];
 }
 
+function focusPanel(surface: HTMLElement) {
+  const focused = document.activeElement;
+  // 控件可能仍在折叠或隐藏的内容中，以实际焦点变化为准。
+  for (const selector of ['[autofocus]:not(:disabled)', '.native-sheet-handle:not(:disabled)']) {
+    surface.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
+    if (document.activeElement !== focused) return;
+  }
+  surface.closest<HTMLDialogElement>('dialog[open]')?.focus({ preventScroll: true });
+}
+
+function restoreFocus() {
+  // WebKit 可能把焦点留在 body，原生关闭已恢复焦点或用户另选控件时不再干预。
+  const focused = document.activeElement;
+  if (focused?.isConnected && focused !== document.body && focused !== dialog.value) return;
+
+  let origin = panel.value && panelOpeners.get(panel.value);
+  // 上层也在退出时沿用它的入口，按钮单独失效时仍留在上层面板。
+  while (origin?.parent && (origin.parent.inert || !origin.parent.isConnected)) {
+    origin = panelOpeners.get(origin.parent);
+  }
+  if (!origin) return;
+  const { trigger, parent } = origin;
+  if (trigger.isConnected && !trigger.closest(':disabled, [inert]') && trigger.getClientRects().length) {
+    trigger.focus({ preventScroll: true });
+  }
+  if (parent && document.activeElement === focused) focusPanel(parent);
+}
+
 function finishClose() {
   if (props.open || !present.value) return;
   clearAnimations('cancel');
   dialog.value?.close();
   present.value = false;
   ready.value = false;
-  // WebKit 可能把焦点留在 body，原生关闭已恢复焦点或用户另选控件时不再干预。
-  const previousFocus = panel.value && panelOpeners.get(panel.value);
-  const focused = document.activeElement;
-  if ((!focused?.isConnected || focused === document.body || focused === dialog.value)
-    && previousFocus?.isConnected && previousFocus.getClientRects().length) previousFocus.focus({ preventScroll: true });
+  restoreFocus();
   emit('after-close');
 }
 
@@ -106,9 +130,7 @@ async function animateSheet(open: boolean, openingShade?: AnimationPlaybackContr
     if (!props.open || !dialog.value?.open) return;
     const focused = document.activeElement;
     if (focused && focused !== dialog.value && focused !== document.body) return;
-    const target = surface.querySelector<HTMLElement>('[autofocus]:not(:disabled)')
-      || surface.querySelector<HTMLElement>('.native-sheet-handle:not(:disabled)');
-    target?.focus({ preventScroll: true });
+    focusPanel(surface);
   };
   // 原生动画被取消后 Motion 可能不再通知完成，避免面板停在拖动位置或遮罩拦截操作。
   animationTimer = setTimeout(() => {
@@ -185,9 +207,7 @@ watch(() => props.open, async (open, _, cleanup) => {
       cancelPreparation = layout.cancel;
       const focused = document.activeElement as HTMLElement | null;
       if (focused) {
-        // 从即将卸载的面板切到另一面板时沿用原入口，普通嵌套仍返回上层控件。
-        const leaving = focused.closest<HTMLElement>('.native-sheet-panel[inert]');
-        panelOpeners.set(panel.value, (leaving && panelOpeners.get(leaving)) || focused);
+        panelOpeners.set(panel.value, { trigger: focused, parent: focused.closest<HTMLElement>('.native-sheet-panel') });
       }
       dialog.value.showModal();
       openingShade = animateMini(shade.value!, { opacity: [0, 1] }, { duration: reduced.matches ? .1 : .15, ease: 'easeOut' });
