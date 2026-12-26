@@ -1,16 +1,25 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { Close } from '@element-plus/icons-vue';
 import NativeSheet from '../../components/NativeSheet.vue';
 import { request } from '../../api';
-import type { DesktopUpdateSettings } from './useDesktopUpgrade';
+import type { DesktopUpdateSettings, DesktopUpgradeFinished } from './useDesktopUpgrade';
 
-const props = defineProps<{ open: boolean; upgrading: boolean; progress?: DesktopUpdateSettings['update']; startUpgrade: (version: string) => Promise<void> }>();
+const props = defineProps<{
+  open: boolean;
+  upgrading: boolean;
+  progress?: DesktopUpdateSettings['update'];
+  startUpgrade: (version: string, onFinished: DesktopUpgradeFinished) => Promise<void>;
+}>();
 const emit = defineEmits<{ close: []; closed: [] }>();
 const status = ref<DesktopUpdateSettings>();
 const loading = ref(false);
 const busy = ref<'starting' | ''>('');
 const error = ref('');
+const notice = ref('');
+const closeButton = ref<HTMLButtonElement>();
+const upgradeButton = ref<HTMLButtonElement>();
+const failureText = ref<HTMLElement>();
 const canUpgrade = computed(() => !!status.value?.update && status.value.mode !== 'source');
 let controller: AbortController | undefined;
 
@@ -18,35 +27,57 @@ async function load() {
   controller?.abort();
   const pending = new AbortController();
   controller = pending;
-  loading.value = true; error.value = ''; status.value = undefined;
+  loading.value = true;
+  error.value = '';
+  notice.value = '';
+  status.value = undefined;
   try {
     const loaded = await request<DesktopUpdateSettings>('/api/update-settings', { signal: pending.signal });
-    if (!pending.signal.aborted) status.value = loaded;
+    if (pending.signal.aborted) return;
+    status.value = loaded;
+    if (loaded.update?.phase === 'error') error.value = loaded.update.message;
   } catch (failure) {
     if (!pending.signal.aborted) error.value = (failure as Error).message;
   } finally {
-    if (controller === pending) loading.value = false;
+    if (!pending.signal.aborted) loading.value = false;
   }
 }
+
+function showUpgradeError(message: string) {
+  error.value = message;
+  void nextTick(() => {
+    if (!props.open) return;
+    if (upgradeButton.value && document.activeElement === document.body) upgradeButton.value.focus({ preventScroll: true });
+    failureText.value?.scrollIntoView({ block: 'nearest' });
+  });
+}
+
 async function upgrade() {
   if (!status.value || !canUpgrade.value || busy.value || props.upgrading) return;
-  busy.value = 'starting'; error.value = '';
+  busy.value = 'starting';
+  error.value = '';
+  notice.value = '';
   try {
-    await props.startUpgrade(status.value.version);
+    await props.startUpgrade(status.value.version, (result, settings) => {
+      if (!props.open) return;
+      if (settings) status.value = settings;
+      if (result.failed) showUpgradeError(result.message);
+      else notice.value = result.message;
+    });
     emit('close');
-  } catch (failure) { error.value = (failure as Error).message; }
+  } catch (failure) { showUpgradeError((failure as Error).message); }
   finally { busy.value = ''; }
 }
 watch(() => props.open, open => {
-  if (open) void load();
-  else controller?.abort();
-});
+  if (!open) controller?.abort();
+  else if (!props.upgrading || !status.value) void load();
+}, { immediate: true });
 onBeforeUnmount(() => controller?.abort());
 </script>
 
 <template>
   <NativeSheet :open="open" labelledby="update-settings-title" panel-class="settings-modal update-settings" :dismissible="!busy" @close="emit('close')" @after-close="error = ''; emit('closed')">
-    <div class="modal-heading"><h2 id="update-settings-title">在线升级</h2><button class="icon-button" aria-label="关闭在线升级" :disabled="!!busy" @click="emit('close')"><Close /></button></div>
+    <div class="modal-heading"><h2 id="update-settings-title">在线升级</h2><button ref="closeButton" type="button" class="icon-button" aria-label="关闭在线升级" :disabled="!!busy" @click="emit('close')"><Close /></button></div>
     <p v-if="loading" class="muted" role="status">正在读取版本…</p>
     <template v-else-if="status">
       <dl class="update-versions">
@@ -59,12 +90,14 @@ onBeforeUnmount(() => controller?.abort());
       </dl>
       <p v-if="status.mode === 'source'" class="update-mode muted">电脑正在从源码运行。安装版支持在线升级。</p>
       <p v-else-if="!status.update" class="update-mode muted">请先在电脑上更新 Codex Mobile，即可从手机发起升级。</p>
+      <p v-else-if="status.mode === 'paused'" class="update-mode muted">自动升级已暂停，仍可手动升级。</p>
       <p v-else class="update-mode muted">自动获取正式版本。</p>
-      <button v-if="canUpgrade" type="button" class="primary-button" :disabled="!!busy || upgrading" :aria-busy="upgrading" @click="upgrade">{{ upgrading ? '正在后台升级…' : '立即升级' }}</button>
+      <button v-if="canUpgrade" ref="upgradeButton" type="button" class="primary-button" :disabled="!!busy || upgrading" :aria-busy="upgrading" @click="upgrade">{{ upgrading ? '正在后台升级…' : '立即升级' }}</button>
       <p v-if="upgrading && progress?.message" class="update-mode muted" role="status">{{ progress.message }}</p>
+      <p v-else-if="notice" class="update-mode muted" role="status">{{ notice }}</p>
     </template>
-    <p v-if="error" class="error-text" role="alert">{{ error }}</p>
-    <button v-if="!loading && !status" class="secondary-button" @click="load">重新读取</button>
+    <p v-if="error" ref="failureText" class="error-text" role="alert">{{ error }}</p>
+    <button v-if="!loading && !status" type="button" class="secondary-button" @click="closeButton?.focus(); load()">重新读取</button>
   </NativeSheet>
 </template>
 
@@ -75,4 +108,9 @@ onBeforeUnmount(() => controller?.abort());
 .update-status dt { flex-shrink: 0; font-weight: 600; }
 .update-status dd { min-width: 0; margin: 0; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .update-mode { margin: 8px 0 16px; font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+/* 定位长错误时留出升级按钮，常规高度下还要避开固定标题。 */
+.error-text { scroll-margin-block: 120px calc(12px + var(--safe-bottom-visible)); }
+@media (max-height: 450px) {
+  .error-text { scroll-margin-block-start: 60px; }
+}
 </style>

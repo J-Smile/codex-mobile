@@ -41,9 +41,15 @@ await context.addInitScript(() => {
     if (command === 'plugin:window|is_maximized') return !!fixture.maximized;
     if (command === 'plugin:window|toggle_maximize') { fixture.maximized = !fixture.maximized; window.dispatchEvent(new Event('resize')); return; }
     if (command === 'plugin:window|minimize' || command === 'plugin:window|close') return;
-    if (fixture.failure === command) { fixture.failure = ''; throw new Error('合成保存失败，请重试。'); }
+    if (fixture.hold === command) {
+      fixture.hold = '';
+      await new Promise(resolve => { fixture.finish = resolve; });
+    }
+    if (fixture.failure === command) {
+      fixture.failure = '';
+      throw new Error(command === 'status' ? '合成状态读取失败' : '合成保存失败，请重试。');
+    }
     if (command === 'status') return structuredClone(status);
-    if (command === 'open_workspace' && fixture.holdWorkspace) return new Promise(resolve => { fixture.finishWorkspace = resolve; });
     if (command === 'open_workspace' || command === 'set_workspace_panel' || command === 'set_workspace_theme') return null;
     if (command === 'get_autostart') return fixture.startup;
     if (command === 'set_autostart') return fixture.startup = args.enabled;
@@ -166,14 +172,44 @@ try {
   assert.equal(await page.locator('#relay-url').isVisible(), false);
   await page.locator('[data-setting="remote"]').click();
   assert.equal(await page.locator('#relay-name').inputValue(), '  测试电脑  ', '轮询和分类切换不覆盖配置草稿');
-  await page.evaluate(() => { window.updateFixture.failure = 'configure_relay'; });
+  const holdFailure = command => page.evaluate(command => {
+    window.updateFixture.hold = command;
+    window.updateFixture.failure = command;
+  }, command);
+  await holdFailure('configure_relay');
   await page.locator('#save-relay').click();
-  assert.match(await page.locator('#notice').innerText(), /合成保存失败/);
+  assert.equal(await page.locator('#relay-url').isDisabled(), true);
+  assert.equal(await page.locator('#relay-name').isDisabled(), true);
+  assert.equal(await page.locator('#open-chat').isDisabled(), true);
+  await page.locator('[data-setting="appearance"]').click();
+  await page.keyboard.press('Escape');
+  await page.clock.runFor(5000);
+  assert.equal(await page.locator('#settings-appearance').isVisible(), true);
+  await page.evaluate(() => window.updateFixture.finish());
+  assert.equal(await page.locator('#open-chat').isEnabled(), true);
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.setting), 'appearance');
+  await page.locator('#open-settings').click();
+  await page.evaluate(() => { window.updateFixture.failure = 'status'; });
+  await page.clock.runFor(2500);
+  assert.equal(await page.locator('#connect-description').textContent(), '合成状态读取失败');
+  await page.clock.runFor(2500);
+  assert.equal(await page.locator('#connection-summary').textContent(), '本机已连接');
+  assert.match(await page.locator('#relay-form #notice').innerText(), /合成保存失败/);
+  assert.equal(await page.locator('#relay-name').inputValue(), '  测试电脑  ');
   assert.equal(await page.locator('#relay-url').inputValue(), 'https://mobile.example.com/');
   assert.equal(await page.locator('#save-relay').isEnabled(), true);
   await page.locator('#save-relay').click();
   assert.equal(await page.locator('#relay-url').inputValue(), 'https://mobile.example.com');
-  await page.locator('#open-chat').click();
+  assert.equal(await page.evaluate(() => window.updateFixture.calls.filter(value => value === 'configure_relay').length), 2);
+  results.push({ id: 'HOST-010', scenario: 'pending-save-category-switch-and-poll-recovery-keep-draft-and-failure', status: 'passed' });
+  await holdFailure('set_workspace_panel');
+  await page.locator('#open-chat').focus();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => window.updateFixture.finish());
+  await page.locator('#workspace-feedback').waitFor();
+  assert.equal(await page.evaluate(() => ['open-chat', 'workspace-feedback'].includes(document.activeElement.id)), true);
+  await page.keyboard.press('Escape');
   assert.equal(await page.locator('#management').isVisible(), false);
   const navigate = (source, action, desktopId) => page.evaluate(detail => {
     window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail }));
@@ -212,13 +248,18 @@ try {
   await page.locator('#open-settings').click();
   await page.locator('#relay-url').fill('https://changed.example.com');
   await page.locator('#save-relay').click();
-  await page.evaluate(() => { window.updateFixture.holdWorkspace = true; });
+  await holdFailure('open_workspace');
   await page.locator('#open-chat').click();
   assert.equal(await page.locator('#open-settings').isDisabled(), true);
   assert.equal(await page.locator('#open-chat').isDisabled(), true);
   assert.deepEqual((await workspaces()).at(-1), { target: 'local', theme: 'system' }, '变更云地址后关闭的远程工作区不能再恢复');
-  await page.evaluate(() => { window.updateFixture.holdWorkspace = false; window.updateFixture.finishWorkspace(null); });
+  await page.evaluate(() => window.updateFixture.finish());
+  await page.locator('#workspace-feedback.error-text').waitFor();
+  assert.equal(await page.locator('#settings-remote').isVisible(), true);
+  assert.equal(await page.locator('#relay-url').inputValue(), 'https://changed.example.com');
+  await page.keyboard.press('Escape');
   await page.locator('#management').waitFor({ state: 'hidden' });
+  assert.deepEqual((await workspaces()).at(-1), { target: 'local', theme: 'system' });
   assert.equal(await page.locator('#workspace-feedback').textContent(), '');
   await navigate('workspace-local', 'settings');
   await page.locator('#connection-page').waitFor();
@@ -248,12 +289,19 @@ try {
   await page.locator('#launch-on-login').check();
   assert.equal(await page.locator('#launch-on-login').isChecked(), true);
   assert.equal(await page.evaluate(() => window.updateFixture.status.config.autoStart), false, '系统自启不修改服务自启');
+  await page.evaluate(() => { window.updateFixture.hold = 'set_workspace_panel'; });
+  await page.keyboard.press('Escape');
   await page.evaluate(() => { window.updateFixture.status.sync = { state: 'error', message: '合成需要重开状态', restartRequired: true }; });
   await page.clock.runFor(2500);
-  assert.equal(await page.locator('#restart-reminder').isVisible(), true);
+  assert.equal(await page.locator('#restart-reminder').isVisible(), false, '切回工作区时不在即将隐藏的页面上打开提醒');
+  await page.evaluate(() => window.updateFixture.finish());
+  await page.locator('#management').waitFor({ state: 'hidden' });
+  await page.clock.runFor(2500);
+  await page.locator('#restart-reminder').waitFor();
   assert.match(await page.locator('#reminder-copy').innerText(), /任务结束后/);
   await page.screenshot({ path: path.join(output, 'desktop-first-reminder.png') });
   await page.getByRole('button', { name: '知道了', exact: true }).click();
+  assert.equal(await page.evaluate(() => ['settings-title', 'open-chat'].includes(document.activeElement.id)), true);
   await page.clock.runFor(5000);
   assert.equal(await page.locator('#restart-reminder').isVisible(), false);
   const reopened = await context.newPage();
@@ -379,9 +427,13 @@ try {
   await page.locator('#relay-url').fill('https://mobile.example.com');
   await page.locator('#save-relay').click();
   assert.equal(await page.evaluate(() => Object.hasOwn(window.updateFixture.requests.filter(r => r.command === 'configure_relay').at(-1).args, 'token')), false);
+  await page.locator('#relay-url').fill('https://draft.example.com/');
+  await page.locator('#relay-name').fill('  未保存名称  ');
   await page.locator('#open-home').click();
   await page.locator('#link-phone').click();
   assert.equal(await page.locator('#relay-invite').isVisible(), true);
+  assert.equal(await page.locator('#relay-url').inputValue(), 'https://draft.example.com/');
+  assert.equal(await page.locator('#relay-name').inputValue(), '  未保存名称  ');
   assert.equal(await page.locator('#relay-qr').evaluate(el => el.width), 240);
   await page.locator('#copy-relay').click();
   assert.equal(await page.evaluate(() => window.updateFixture.clipboard), 'https://mobile.example.com/?invite=synthetic-cloud-pairing');
@@ -453,11 +505,25 @@ try {
   await page.screenshot({ path: path.join(output, 'desktop-update-extracting.png') });
   results.push({ id: 'UPDATE-002', scenario: 'manual-check-polls-while-busy', status: 'passed' });
 
+  const panelsBeforeReminder = await panels();
+  await page.locator('[data-setting="updates"]').focus();
+  await page.evaluate(() => {
+    localStorage.removeItem('codex-mobile-desktop-restart-notice');
+    window.updateFixture.status.sync = { state: 'error', message: '合成重开提示', restartRequired: true };
+  });
+  await page.clock.runFor(2500);
+  assert.equal(await page.locator('#restart-reminder').isVisible(), false, '检查期间等待操作完成');
   await page.evaluate(() => {
     const fixture = window.updateFixture;
     fixture.status.update = { phase: 'ready', version: '0.3.29', message: '更新已下载并通过校验。' };
     fixture.resolve(structuredClone(fixture.status));
   });
+  await page.locator('#restart-reminder').waitFor();
+  await page.keyboard.press('Escape');
+  await page.locator('#restart-reminder').waitFor({ state: 'hidden' });
+  assert.deepEqual(await panels(), panelsBeforeReminder, '首次提醒不能重开设置或退出工作区');
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.setting), 'updates');
+  assert.equal(await page.locator('#update-status').innerText(), '更新已下载并通过校验。');
   await page.locator('#apply-update').waitFor({ state: 'visible' });
   assert.equal(await check.isEnabled(), true);
   assert.equal(await page.locator('#apply-update').innerText(), '安装 v0.3.29 并重启');
@@ -469,8 +535,10 @@ try {
     fixture.status.update = { phase: 'error', message: '合成安装包校验失败' };
     fixture.reject({ message: '合成安装包校验失败' });
   });
+  assert.equal(await page.locator('#update-status').innerText(), '合成安装包校验失败', '检查失败立即撤下旧安装入口，无需等下一轮刷新');
+  assert.equal(await page.locator('#apply-update').isVisible(), false);
   await page.clock.runFor(2500);
-  await page.waitForFunction(() => document.querySelector('#update-status').textContent === '合成安装包校验失败');
+  assert.equal(await page.locator('#restart-reminder').isVisible(), false);
   assert.equal(await check.isEnabled(), true);
   assert.equal(await page.locator('#apply-update').isVisible(), false);
   await check.click();
@@ -488,6 +556,7 @@ try {
   await page.waitForFunction(() => document.querySelector('#update-status').textContent === '自动升级已暂停，可手动检查更新。');
   assert.equal(await check.isEnabled(), true);
   assert.equal(await page.locator('#update-status').innerText(), '自动升级已暂停，可手动检查更新。');
+  assert.equal(await page.locator('#settings-updates #notice').isVisible(), false, '状态已变化时不保留旧检查结果');
   await page.evaluate(() => { window.updateFixture.status.updateSettings.mode = 'source'; });
   await page.clock.runFor(2500);
   await page.waitForFunction(() => document.querySelector('#check-update').disabled === true);
@@ -499,9 +568,18 @@ try {
   await failedStartup.clock.install();
   await failedStartup.goto(origin + '/?status-failure');
   await failedStartup.locator('#connection-page').waitFor();
-  assert.match(await failedStartup.locator('#notice').innerText(), /合成保存失败/);
+  assert.match(await failedStartup.locator('#notice').innerText(), /合成状态读取失败/);
   assert.equal(await failedStartup.locator('#open-chat').isEnabled(), true);
+  await failedStartup.locator('#open-settings').click();
+  await failedStartup.locator('#relay-name').fill('先填的草稿');
+  assert.equal(await failedStartup.locator('#save-relay').isDisabled(), true);
+  await failedStartup.evaluate(() => {
+    Object.assign(window.updateFixture.status.relay, { url: 'https://stored.example.com', name: '已存名称', state: 'unlinked' });
+  });
   await failedStartup.clock.runFor(2500);
+  assert.equal(await failedStartup.locator('#relay-name').inputValue(), '先填的草稿');
+  assert.equal(await failedStartup.locator('#relay-url').inputValue(), 'https://stored.example.com');
+  assert.equal(await failedStartup.locator('#save-relay').isEnabled(), true);
   await failedStartup.locator('#open-chat').click();
   await failedStartup.locator('#management').waitFor({ state: 'hidden' });
   assert.equal(await failedStartup.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'open_workspace').at(-1).args.target), 'local');

@@ -8,7 +8,7 @@ const settle = async () => { await new Promise(resolve => setImmediate(resolve))
 function fixture(t, respond) {
   const original = new Map(['document', 'fetch'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   const calls = [], finished = [];
-  globalThis.document = { hidden: false, querySelector: () => null };
+  globalThis.document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => null });
   globalThis.fetch = async (url, options) => {
     const call = { url, method: options.method || 'GET', signal: options.signal };
     calls.push(call);
@@ -31,7 +31,8 @@ test('UPDATE-002 下载校验解压共用checking，ready不误报中断，版�
   let update = { phase: 'checking', stage: 'checking', message: '正在检查正式版本' };
   let version = '0.3.28';
   const f = fixture(t, call => Response.json(call.method === 'POST' ? { accepted: true } : { version, update }));
-  await f.upgrade.start(version);
+  const panel = [];
+  await f.upgrade.start(version, (result, settings) => panel.push({ result, settings }));
   await settle();
   await f.upgrade.start(version);
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
@@ -49,8 +50,10 @@ test('UPDATE-002 下载校验解压共用checking，ready不误报中断，版�
   update = { phase: 'applying', message: '正在切换版本' };
   await f.poll();
   assert.equal(f.upgrade.reconnecting.value, true);
+  assert.deepEqual(panel, []);
   version = '0.3.29';
   await f.poll();
+  assert.deepEqual(panel, [{ result: f.finished[0], settings: { version, update } }]);
   assert.deepEqual(f.finished, [{ message: '已更新到 v0.3.29。', failed: false, updated: true }]);
   assert.equal(f.upgrade.upgrading.value, false);
   assert.equal(f.upgrade.progress.value, undefined);
@@ -59,18 +62,21 @@ test('UPDATE-002 下载校验解压共用checking，ready不误报中断，版�
 test('UPDATE-003 旧桌面checking仍可等待，失败释放状态后允许用户重试', async t => {
   let update = { phase: 'checking', message: '旧桌面正在准备' };
   const f = fixture(t, call => Response.json(call.method === 'POST' ? { accepted: true } : { version: '0.3.28', update }));
-  await f.upgrade.start('0.3.28');
+  const panel = [];
+  await f.upgrade.start('0.3.28', (result, settings) => panel.push({ result, settings }));
   await settle();
   assert.equal(f.upgrade.progress.value.stage, undefined);
   assert.equal(f.upgrade.upgrading.value, true);
   update = { phase: 'error', message: '安装包校验失败' };
   await f.poll();
   assert.deepEqual(f.finished, [{ message: '安装包校验失败', failed: true, updated: false }]);
+  assert.deepEqual(panel, [{ result: f.finished[0], settings: { version: '0.3.28', update } }]);
   update = { phase: 'current', message: '当前已是最新正式版本。' };
   await f.upgrade.start('0.3.28');
   await settle();
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 2);
   assert.equal(f.finished.at(-1).failed, false);
+  assert.equal(panel.length, 1);
   assert.equal(f.upgrade.upgrading.value, false);
 });
 
@@ -103,4 +109,53 @@ test('UPDATE-006 重新配对要求结束升级等待，不把认证失败当作
   assert.deepEqual(f.finished, [{ message: '连接已过期，请重新配对。', failed: true, updated: false }]);
   assert.equal(f.upgrade.upgrading.value, false);
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
+});
+
+test('升级进度读取中断时提示重连，恢复后沿用本次升级并显示实际进度', async t => {
+  let offline = false;
+  let update = { phase: 'checking', stage: 'verifying', message: '校验中' };
+  const f = fixture(t, call => {
+    if (call.method === 'POST') return Response.json({ accepted: true });
+    if (offline) return Response.json({ message: '服务暂不可用' }, { status: 503 });
+    return Response.json({ version: '0.3.28', update });
+  });
+  await f.upgrade.start('0.3.28');
+  await settle();
+  offline = true;
+  await f.poll();
+  assert.equal(f.upgrade.reconnecting.value, true);
+  assert.match(f.upgrade.progress.value.message, /重新连接/);
+  assert.equal(f.upgrade.progress.value.stage, 'verifying');
+  offline = false;
+  update = { phase: 'ready', message: '校验完成' };
+  await f.poll();
+  assert.equal(f.upgrade.reconnecting.value, false);
+  assert.deepEqual(f.upgrade.progress.value, update);
+  assert.deepEqual(f.calls.map(call => call.method), ['POST', 'GET', 'GET', 'GET']);
+  assert.deepEqual(f.finished, []);
+});
+
+test('升级轮询在后台等待，回到前台只读一次，停止后不再唤醒', async t => {
+  const f = fixture(t, call => Response.json(call.method === 'POST'
+    ? { accepted: true } : { version: '0.3.28', update: { phase: 'checking', message: '校验中' } }));
+  document.hidden = true;
+  await f.upgrade.start('0.3.28');
+  await f.poll();
+  assert.deepEqual(f.calls.map(call => call.method), ['POST']);
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  document.dispatchEvent(new Event('visibilitychange'));
+  await settle();
+  assert.deepEqual(f.calls.map(call => call.method), ['POST', 'GET']);
+  await f.poll();
+  assert.equal(f.calls.length, 3);
+
+  document.hidden = true;
+  await f.poll();
+  f.upgrade.stop();
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  await f.poll();
+  assert.equal(f.calls.length, 3);
+  assert.deepEqual(f.finished, []);
 });

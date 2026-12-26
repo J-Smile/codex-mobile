@@ -134,3 +134,48 @@ test('手机免 token 升级只提交一次，失败保留面板，接受请求�
   f.app.status.value.mode = 'source';
   assert.equal(f.app.canUpgrade.value, false);
 });
+
+test('升级时反复重开复用同一轮进度，版本回读后再升级使用新版本', async t => {
+  const versions = [];
+  let finish;
+  const f = fixture(t, 'settings/UpdateSettings.vue', {
+    open: true, upgrading: false,
+    async startUpgrade(version, onFinished) { versions.push(version); finish = onFinished; },
+  }, async () => ({ version: '0.3.28', mode: 'paused', update: { phase: 'idle' } }));
+  await vue.nextTick();
+  await f.app.upgrade();
+  f.props.upgrading = true;
+  for (let i = 0; i < 2; i++) {
+    f.props.open = false;
+    await vue.nextTick();
+    f.props.open = true;
+    await vue.nextTick();
+    assert.equal(f.app.loading.value, false);
+    await f.app.upgrade();
+  }
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(versions, ['0.3.28']);
+  f.props.upgrading = false;
+  finish({ message: '已更新到 v0.3.29。', updated: true }, { version: '0.3.29', mode: 'paused', update: { phase: 'idle' } });
+  assert.equal(f.app.notice.value, '已更新到 v0.3.29。');
+  await f.app.upgrade();
+  assert.deepEqual(versions, ['0.3.28', '0.3.29']);
+  assert.equal(f.app.notice.value, '');
+  finish({ message: '暂未重新连上电脑。', failed: true });
+  assert.equal(f.app.error.value, '暂未重新连上电脑。');
+  assert.equal(f.app.status.value.version, '0.3.29');
+  assert.equal(f.calls.length, 1);
+});
+
+test('重新进入面板能读到上次升级错误，手动重试时清除', async t => {
+  const f = fixture(t, 'settings/UpdateSettings.vue', {
+    open: false, upgrading: false, startUpgrade: async () => {},
+  }, async () => ({ version: '0.3.29', mode: 'automatic', update: { phase: 'error', message: '校验失败' } }));
+  f.props.open = true;
+  await vue.nextTick();
+  await vue.nextTick();
+  assert.equal(f.app.error.value, '校验失败');
+  await f.app.upgrade();
+  assert.equal(f.app.error.value, '');
+  assert.deepEqual(f.events, [['close']]);
+});

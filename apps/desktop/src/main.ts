@@ -10,9 +10,9 @@ import '../../../shared/dopamine.css';
 
 const savedTheme = localStorage.getItem('codex-mobile-desktop-theme');
 const systemTheme = matchMedia('(prefers-color-scheme: dark)');
-document.querySelector('#app')!.innerHTML = `
+document.querySelector('#app')!.insertAdjacentHTML('beforeend', `
   <section id="management" class="management" hidden>
-  <p id="workspace-feedback" class="workspace-feedback" role="status" aria-live="polite"></p>
+  <p id="workspace-feedback" class="workspace-feedback" tabindex="0" role="status" aria-live="polite"></p>
   <main class="workspace">
     <section id="settings-page" class="settings-page" aria-labelledby="settings-title" hidden>
       <aside class="settings-sidebar">
@@ -40,7 +40,7 @@ document.querySelector('#app')!.innerHTML = `
       </section>
       <section class="phones-section" aria-labelledby="phones-title" data-feedback>
         <div class="section-heading"><h2 id="phones-title">已配对手机</h2><span id="phone-count" class="phone-count"></span></div>
-        <div id="relay-no-phones" class="phones-empty"><span class="phone-symbol" aria-hidden="true"></span><p><strong>暂无已配对手机</strong></p></div>
+        <div id="relay-no-phones" class="phones-empty" hidden><span class="phone-symbol" aria-hidden="true"></span><p><strong>暂无已配对手机</strong></p></div>
         <div id="relay-phones"></div>
       </section>
       <section id="connection-issues" class="connection-issues" aria-label="连接提示" hidden>
@@ -91,7 +91,7 @@ document.querySelector('#app')!.innerHTML = `
     </section>
   </main>
   </section>
-  <dialog id="restart-reminder" aria-labelledby="reminder-title" aria-describedby="reminder-copy"><span class="monitor-symbol" aria-hidden="true"></span><h2 id="reminder-title">重开一次 Codex</h2><p id="reminder-copy">请在当前任务结束后，正常重开一次 Codex。以后 Codex 和 Mobile 可按任意顺序打开。</p><form method="dialog"><button class="primary-button" autofocus>知道了</button></form></dialog>`;
+  <dialog id="restart-reminder" aria-labelledby="reminder-title" aria-describedby="reminder-copy"><span class="monitor-symbol" aria-hidden="true"></span><h2 id="reminder-title">重开一次 Codex</h2><p id="reminder-copy">请在当前任务结束后，正常重开一次 Codex。以后 Codex 和 Mobile 可按任意顺序打开。</p><form method="dialog"><button class="primary-button" autofocus>知道了</button></form></dialog>`);
 
 const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const button = (id: string) => element<HTMLButtonElement>(id);
@@ -113,15 +113,17 @@ let startupEnabled: boolean | undefined;
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 function feedback(text: string, error = false) {
-  const changed = element('notice').textContent !== text;
-  element('notice').textContent = text;
-  element('notice').hidden = !text;
-  element('notice').classList.toggle('error-text', error);
-  if (text && changed) {
-    element('notice').getAnimations().forEach(animation => animation.cancel());
-    element('notice').animate([{ opacity: .35, transform: reducedMotion.matches ? 'none' : 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { duration: reducedMotion.matches ? 100 : 200, easing: 'cubic-bezier(.16,1,.3,1)' });
+  const notice = element('notice');
+  notice.removeAttribute('data-status-error');
+  if (notice.textContent === text && notice.classList.contains('error-text') === error) return;
+  notice.textContent = text;
+  notice.hidden = !text;
+  notice.classList.toggle('error-text', error);
+  if (text) {
+    notice.getAnimations().forEach(animation => animation.cancel());
+    notice.animate([{ opacity: .35, transform: reducedMotion.matches ? 'none' : 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { duration: reducedMotion.matches ? 100 : 200, easing: 'cubic-bezier(.16,1,.3,1)' });
   }
-  if (error) element('notice').scrollIntoView({ block: 'nearest', behavior: 'instant' });
+  if (error) notice.scrollIntoView({ block: 'nearest', behavior: 'instant' });
 }
 function errorMessage(error: unknown) {
   if (typeof error === 'object' && error && 'message' in error) return String(error.message);
@@ -130,6 +132,12 @@ function errorMessage(error: unknown) {
 function statusText(id: string, text: string) {
   const output = element(id);
   if (output.textContent !== text) output.textContent = text;
+}
+async function showRestartReminder() {
+  if (element('management').hidden) await showPage('home');
+  // 先让设置页或操作按钮恢复焦点，关闭提醒时才能回到原位。
+  await nextTick();
+  if (!reminder.open) reminder.showModal();
 }
 function render() {
   if (!state) return;
@@ -145,12 +153,12 @@ function render() {
   element('sync-issue').hidden = !running || synced;
   element('background-hint').hidden = !running;
   statusText('sync-state', state.sync.state === 'history-only' || partial ? state.sync.message : syncError ? '未连接' : syncLabel);
-  button('retry-sync').textContent = restartRequired ? '查看提醒' : '重新连接';
+  statusText('retry-sync', restartRequired ? '查看提醒' : '重新连接');
   element('sync-error').hidden = !syncError;
   statusText('sync-error', syncError);
   element('service-error').hidden = !state.service.error;
-  element('service-error').textContent = state.service.error || '';
-  element('version').textContent = `v${state.version}`;
+  statusText('service-error', state.service.error || '');
+  statusText('version', `v${state.version}`);
   const settings = state.updateSettings;
   const mode = settings.mode === 'source' ? '当前为源码运行。发布安装包后可使用自动升级。' : settings.mode === 'paused' ? '自动升级已暂停，可手动检查更新。' : '自动检查正式版本。';
   statusText('update-status', state.update.message || mode);
@@ -158,12 +166,12 @@ function render() {
   element('update-status').classList.toggle('error-text', state.update.phase === 'error');
   element('release-preview').hidden = !state.release;
   if (state.release) {
-    element('release-title').textContent = 'v' + state.release.version + ' 更新内容';
-    element('release-notes').textContent = state.release.notes || '该版本未提供更新说明。';
-    element('release-date').textContent = state.release.publishedAt ? '发布于 ' + new Date(state.release.publishedAt).toLocaleDateString() : '';
+    statusText('release-title', 'v' + state.release.version + ' 更新内容');
+    statusText('release-notes', state.release.notes || '该版本未提供更新说明。');
+    statusText('release-date', state.release.publishedAt ? '发布于 ' + new Date(state.release.publishedAt).toLocaleDateString() : '');
     element('release-date').hidden = !state.release.publishedAt;
   }
-  button('apply-update').textContent = state.update.version ? '安装 v' + state.update.version + ' 并重启' : '安装并重启';
+  statusText('apply-update', state.update.version ? '安装 v' + state.update.version + ' 并重启' : '安装并重启');
   button('toggle-service').disabled = busy || launching;
   element('sync-actions').hidden = !running || synced || launching;
   button('retry-sync').disabled = busy || launching;
@@ -172,8 +180,8 @@ function render() {
   button('apply-update').disabled = busy;
   field('launch-on-login').disabled = busy || startupEnabled === undefined;
   if (!busy) field('launch-on-login').checked = startupEnabled === true;
-  if (restartRequired && !busy && !reminder.open && !localStorage.getItem(reminderKey)) {
-    void showPage('home').then(() => { if (!reminder.open) reminder.showModal(); });
+  if (restartRequired && !busy && !openingWorkspace.value && !reminder.open && !localStorage.getItem(reminderKey)) {
+    void showRestartReminder();
   }
   const relay = state.relay;
   statusText('relay-state', ({
@@ -191,7 +199,7 @@ function render() {
   for (const id of ['relay-url', 'relay-name']) field(id).disabled = button('save-relay').getAttribute('aria-busy') === 'true';
   const invitation = !!relayPairing && relay.linkExpiresAt === relayPairing.expiresAt && relayPairing.expiresAt > Date.now();
   const restorePairingFocus = inviteVisible && !invitation && document.activeElement === button('copy-relay');
-  button('link-phone').textContent = !relay.url ? '设置网页地址' : invitation ? '刷新二维码' : '生成二维码';
+  statusText('link-phone', !relay.url ? '设置网页地址' : invitation ? '刷新二维码' : '生成二维码');
   button('link-phone').disabled = busy;
   element('pair-art').hidden = invitation;
   element('invite-hint').hidden = !invitation;
@@ -208,7 +216,7 @@ function render() {
   }
   inviteVisible = invitation;
   element('relay-no-phones').hidden = relay.phones.length > 0;
-  element('phone-count').textContent = `${relay.phones.length} 台`;
+  statusText('phone-count', `${relay.phones.length} 台`);
   const key = JSON.stringify([relay.phones, confirmPhone, busy]);
   if (phoneRows !== key) {
     phoneRows = key;
@@ -269,13 +277,56 @@ function render() {
     }));
   }
 }
-async function refresh(initial = false) {
-  state = await request<Status>('status');
-  if (initial) {
-    field('relay-url').value = state.relay.url;
-    field('relay-name').value = state.relay.name;
+let statusTimer: number | undefined;
+let statusVersion = 0;
+async function refresh(version?: number) {
+  const next = await request<Status>('status');
+  if (version !== undefined && version !== statusVersion) return;
+  if (!state) {
+    // 首次读取失败后仍可先填草稿，恢复时只为未编辑的输入框补上配置。
+    field('relay-url').defaultValue = next.relay.url;
+    field('relay-name').defaultValue = next.relay.name;
   }
+  if (element('notice').hasAttribute('data-status-error')) feedback('');
+  state = next;
   render();
+}
+function statusFailed(error: unknown) {
+  const notice = element('notice');
+  if (!state) {
+    statusText('connection-summary', '无法读取桌面状态');
+    statusText('connect-description', '将自动重试读取连接配置。');
+  } else if (notice.classList.contains('error-text') && !notice.hasAttribute('data-status-error')) {
+    // 轮询失败和恢复都不能覆盖用户操作的错误。
+    element('connection-dot').classList.remove('connected');
+    statusText('connection-summary', '无法读取桌面状态');
+    statusText('connect-description', errorMessage(error));
+    return;
+  }
+  feedback(errorMessage(error), true);
+  notice.setAttribute('data-status-error', '');
+}
+function scheduleStatus(resume = false) {
+  window.clearTimeout(statusTimer);
+  const version = ++statusVersion;
+  if (document.hidden || (busy && !button('check-update').hasAttribute('aria-busy'))) return;
+  const panelOpen = !element('management').hidden;
+  if (!panelOpen) {
+    // 启动或从托盘唤起时，宿主会异步接入。首次提醒未确认时核对一次，仅接入中继续等待。
+    const sync = state?.sync.state;
+    if (sync === 'connected' || localStorage.getItem(reminderKey)) return;
+    if (!resume && sync !== 'connecting') return;
+  }
+  async function poll() {
+    try { await refresh(version); }
+    catch (error) {
+      if (version !== statusVersion || element('management').hidden) return;
+      statusFailed(error);
+    }
+    if (version === statusVersion) scheduleStatus();
+  }
+  if (resume && panelOpen) void poll();
+  else statusTimer = window.setTimeout(poll, 2500);
 }
 
 const openingWorkspace = ref(false);
@@ -283,6 +334,13 @@ let activeWorkspace: 'local' | 'remote' | undefined;
 function renderWorkspace() {
   button('open-chat').disabled = openingWorkspace.value || button('save-relay').getAttribute('aria-busy') === 'true';
   element('workspace-feedback').title = element('workspace-feedback').textContent || '';
+}
+
+function workspaceFailed(error: unknown) {
+  const feedback = element('workspace-feedback');
+  feedback.classList.add('error-text');
+  feedback.textContent = errorMessage(error);
+  if (document.activeElement === document.body) feedback.focus();
 }
 
 async function openWorkspace(destination: { target: 'local'; threadId?: string } | { target: 'remote'; desktopId: string }) {
@@ -300,10 +358,9 @@ async function openWorkspace(destination: { target: 'local'; threadId?: string }
   } catch (error) {
     // 远程失败由宿主通知发起切换的聊天页，保留当前工作区。
     if (destination.target === 'remote') return;
-    feedback.classList.add('error-text');
-    feedback.textContent = errorMessage(error);
+    workspaceFailed(error);
     await request('set_workspace_panel', { open: true });
-    renderPage('settings');
+    if (element('management').hidden) renderPage('settings');
   } finally {
     openingWorkspace.value = false;
     renderWorkspace();
@@ -316,12 +373,15 @@ async function run(id: string, message: string, action: () => Promise<void>) {
   busy = true;
   trigger.setAttribute('aria-busy', 'true');
   trigger.closest('[data-feedback]')?.append(element('notice'));
-  feedback(message);render();
+  feedback(message);
+  render();
+  scheduleStatus();
   try { await action(); } catch (error) { feedback(errorMessage(error), true); }
   finally {
     busy = false;
     trigger.removeAttribute('aria-busy');
     render();
+    scheduleStatus();
     if (hadFocus && document.activeElement === document.body && trigger.getClientRects().length) trigger.focus();
   }
 }
@@ -341,14 +401,23 @@ async function readUsage<T>(url: string, options: RequestOptions = {}): Promise<
 }
 let usageMounted = false;
 function renderPage(page: 'chat' | 'home' | 'usage' | 'settings') {
+  const boot = document.querySelector('.boot');
+  boot?.remove();
+  const opening = element('management').hidden && page !== 'chat';
   element('management').hidden = page === 'chat';
   element('settings-page').hidden = page === 'chat';
   if (page === 'chat') {
     usageVisible.value = false;
+    // 返回请求进行时收到的首次重开提醒，待工作区切换完成后再核对。
+    scheduleStatus(!!boot || state?.sync.restartRequired);
     return;
   }
+  scheduleStatus(!boot && opening);
   selectSettings(page === 'settings' ? 'home' : page);
-  element('settings-title').focus();
+  if (opening) void nextTick(() => {
+    const title = element('settings-title');
+    (title.getClientRects().length ? title : button('open-chat')).focus();
+  });
 }
 async function showPage(page: 'chat' | 'home' | 'usage' | 'settings') {
   if (openingWorkspace.value) return;
@@ -363,8 +432,7 @@ async function showPage(page: 'chat' | 'home' | 'usage' | 'settings') {
     renderPage(page);
     element('workspace-feedback').textContent = '';
   } catch (error) {
-    element('workspace-feedback').classList.add('error-text');
-    element('workspace-feedback').textContent = errorMessage(error);
+    workspaceFailed(error);
   } finally {
     openingWorkspace.value = false;
     renderWorkspace();
@@ -394,13 +462,18 @@ createApp({
     }, () => [h(item.icon, { 'aria-hidden': true }), h('span', item.name)]),
   ])),
 }).mount(element('settings-tools'));
-function revealCurrentSetting() {
-  element('settings-tools').querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+const navigation = element('settings-tools').firstElementChild!;
+function revealSetting(target = navigation.querySelector('[aria-current]')) {
+  target?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
-new ResizeObserver(([entry]) => {
-  orientation.value = getComputedStyle(entry.target).display === 'flex' ? 'horizontal' : 'vertical';
-  revealCurrentSetting();
-}).observe(element('settings-tools').firstElementChild!);
+function revealFocusedSetting() {
+  revealSetting(navigation.querySelector('button:focus') ?? undefined);
+}
+navigation.addEventListener('focusin', revealFocusedSetting);
+new ResizeObserver(() => {
+  orientation.value = getComputedStyle(navigation).display === 'flex' ? 'horizontal' : 'vertical';
+  revealFocusedSetting();
+}).observe(navigation);
 function selectSettings(section: string) {
   currentSection.value = section;
   for (const item of sections) element(item.panel).hidden = item.key !== section;
@@ -410,7 +483,7 @@ function selectSettings(section: string) {
     usageMounted = true;
   }
   element('settings-page').querySelector('.settings-content')!.scrollTop = 0;
-  void nextTick(revealCurrentSetting);
+  void nextTick(revealSetting);
 }
 button('open-chat').addEventListener('click', () => { void showPage('chat'); });
 for (const event of ['submit', 'cancel']) {
@@ -445,8 +518,6 @@ on('link-phone', '正在打开二维码…', async () => {
   invitedPhoneCount = state?.relay.phones.length || 0;
   statusText('mobile-address', new URL(invite.link).host);
   await refresh();
-  field('relay-url').value = state!.relay.url;
-  field('relay-name').value = state!.relay.name;
   feedback('');
 });
 on('copy-relay', '', async () => {
@@ -459,7 +530,7 @@ on('toggle-service', '正在启动连接服务…', async () => {
   feedback(state.service.running ? '' : '连接服务未启动，请重试。');
 });
 button('retry-sync').addEventListener('click', () => {
-  if (state?.sync.restartRequired) reminder.showModal();
+  if (state?.sync.restartRequired) void showRestartReminder();
   else void run('retry-sync', '正在重新连接 Codex…', async () => { state = await request<Status>('retry_sync'); feedback(''); });
 });
 const themeInputs = document.querySelectorAll<HTMLInputElement>('input[name="theme"]');
@@ -511,7 +582,15 @@ field('launch-on-login').addEventListener('change', () => {
     feedback('');
   });
 });
-on('check-update','正在检查并准备更新…', async () => { state=await request<Status>('check_update');feedback(state.update.message); });
+on('check-update', '正在检查并准备更新…', async () => {
+  try {
+    state = await request<Status>('check_update');
+  } catch (error) {
+    if (!state) throw error;
+    state.update = { phase: 'error', message: errorMessage(error) };
+  }
+  feedback('');
+});
 on('apply-update','正在完成当前请求并切换版本…', async () => { await request('apply_update'); });
 on('release-page','', async () => { await request('open_external',{destination:'releases'}); });
 
@@ -532,13 +611,12 @@ window.addEventListener('keydown', event => {
   void showPage('chat');
 });
 
-try { await refresh(true); }
+try { await refresh(); }
 catch (error) {
   await showPage('home');
-  feedback(errorMessage(error), true);
-  statusText('connection-summary', '无法读取桌面状态');
+  statusFailed(error);
 }
 try { startupEnabled = await request<boolean>('get_autostart');render(); }
 catch (error) { element('startup-hint').textContent=errorMessage(error);element('startup-hint').hidden=false;element('startup-hint').classList.add('error-text'); }
-if (state && !reminder.open) await openWorkspace({ target: 'local' });
-setInterval(() => { if ((!busy || button('check-update').getAttribute('aria-busy') === 'true') && !document.hidden) void refresh(!state).catch(error => feedback(errorMessage(error), true)); }, 2500);
+if (state && !reminder.open && element('management').hidden) await openWorkspace({ target: 'local' });
+document.addEventListener('visibilitychange', () => scheduleStatus(true));
