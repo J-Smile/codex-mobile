@@ -23,6 +23,25 @@ const mode = ref<'now' | 'queue'>('now');
 const target = computed(() => targetId.value ? props.targets.find(agent => agent.id === targetId.value) : undefined);
 const canSubmit = computed(() => !props.busy && !props.unavailable && !!task.value.trim() && (!targetId.value || !!target.value));
 
+const targetPathsByName = computed(() => {
+  const groups = new Map<string, Map<string, number>>();
+  for (const { name, path } of props.targets) {
+    const paths = groups.get(name) ?? new Map<string, number>();
+    paths.set(path, (paths.get(path) ?? 0) + 1);
+    groups.set(name, paths);
+  }
+  return groups;
+});
+
+function targetLabel({ name, path, id }: SubagentTarget, view: 'option' | 'detail') {
+  const paths = targetPathsByName.value.get(name)!;
+  const sharedPath = paths.get(path)! > 1;
+  const label = view === 'option' ? name : path || name;
+  if (paths.size === 1 && !sharedPath) return label;
+  if (!path || sharedPath) return label + ' · ' + id;
+  return view === 'option' ? name + ' · ' + path : path;
+}
+
 function revealTask() {
   if (taskField.value?.matches(':focus')) taskField.value.scrollIntoView({ block: 'nearest' });
 }
@@ -74,7 +93,7 @@ watch(() => props.queueSupported, supported => { if (supported === false) mode.v
                 <option value="">新建子智能体</option>
                 <option v-if="targetId && !target" :value="targetId" disabled>请重新选择执行者</option>
                 <optgroup v-if="targets.length" label="已有子智能体">
-                  <option v-for="agent in targets" :key="agent.id" :value="agent.id">{{ agent.name }} · {{ agent.status }}</option>
+                  <option v-for="agent in targets" :key="agent.id" :value="agent.id">{{ targetLabel(agent, 'option') }} · {{ agent.status }}</option>
                 </optgroup>
               </select><ArrowDown aria-hidden="true" />
             </div>
@@ -86,7 +105,7 @@ watch(() => props.queueSupported, supported => { if (supported === false) mode.v
               </select><ArrowDown aria-hidden="true" />
             </div>
           </div>
-          <p v-if="target" id="delegation-detail" class="muted small delegation-detail">{{ target.path || target.name }} · {{ target.status }}</p>
+          <p v-if="target" id="delegation-detail" class="muted small delegation-detail">{{ targetLabel(target, 'detail') }} · {{ target.status }}</p>
           <p id="delegation-hint" class="muted small delegation-hint" role="status">{{ unavailable || '结果会汇总到当前对话。' }}</p>
           <p v-if="error" class="error-text" role="alert">{{ error }}</p>
           <button type="submit" class="primary-button" :disabled="!canSubmit">
