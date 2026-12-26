@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, shallowRef, watch, type ComponentPublicInstance } from 'vue';
+import { nextTick, onScopeDispose, ref, shallowRef, watch, type ComponentPublicInstance } from 'vue';
 import DOMPurify from 'dompurify';
 import { webCitationText } from '../itemPresentation';
 import { previewFile } from './filePreview';
@@ -7,12 +7,20 @@ import { desktopApiPath, relayDesktop } from '../../../transport';
 import { mediaUrl } from '../../../relayMedia';
 import { conversationLink } from '../links';
 import { markdownPreview, markdownPreviewFailed, preloadMarkdownPreview } from './markdownPreview';
+import { createMarkdownRenderScheduler } from './markdownRenderThrottle';
 import { useTextReveal } from '../useTextReveal';
 
 defineOptions({ inheritAttrs: false });
-const props = defineProps<{ modelValue: string; assistant?: boolean; documentPreview?: boolean; streaming?: boolean; live?: boolean; arrive?: boolean }>();
+const props = defineProps<{ modelValue: string; assistant?: boolean; documentPreview?: boolean; streaming?: boolean; live?: boolean; arrive?: boolean; deferred?: boolean }>();
 const emit = defineEmits<{ rendered: [] }>();
 const preview = shallowRef<ComponentPublicInstance>();
+// 详情已读后仍可能连续收到尾部追加。只合并排版输入，原条目和复制数据仍由父层保留。
+const renderedValue = ref(props.modelValue);
+const renderScheduler = createMarkdownRenderScheduler(props.modelValue, value => { renderedValue.value = value; });
+watch([() => props.modelValue, () => props.streaming, () => props.live], ([value, streaming]) => {
+  renderScheduler.update(value, !!props.assistant && !!props.deferred && !!streaming && props.live !== false);
+}, { flush: 'sync' });
+onScopeDispose(renderScheduler.dispose);
 const reveal = props.assistant ? useTextReveal(() => !!props.streaming, () => props.live !== false, () => {
   preview.value?.$el?.querySelectorAll('.stream-text-reveal').forEach((element: HTMLElement) => {
     element.classList.remove('stream-text-reveal');
@@ -22,8 +30,6 @@ const reveal = props.assistant ? useTextReveal(() => !!props.streaming, () => pr
 if (!markdownPreview.value && !markdownPreviewFailed.value) void preloadMarkdownPreview().catch(() => {});
 function reopen() { window.dispatchEvent(new Event('codex-reload-requested')); }
 function rendered() { void nextTick(() => emit('rendered')); }
-watch(markdownPreview, value => { if (value) void nextTick(() => emit('rendered')); }, { immediate: true, flush: 'post' });
-watch(() => props.modelValue, () => { if (!markdownPreview.value) rendered(); }, { flush: 'post' });
 
 function sanitize(html: string) {
   const content = DOMPurify.sanitize(html, { RETURN_DOM: true, ...(props.documentPreview && {
@@ -60,7 +66,7 @@ function sanitize(html: string) {
       link.replaceWith(button);
     }
   }
-  for (const image of content.querySelectorAll('img')) {
+  for (const image of content.getElementsByTagName('img')) {
     if (relayDesktop()) {
       image.removeAttribute('srcset');
       const src = image.getAttribute('src');
@@ -72,30 +78,34 @@ function sanitize(html: string) {
     image.setAttribute('aria-label', image.alt ? '查看大图：' + image.alt : '查看大图');
   }
   if (reveal) {
-    const ranges = reveal(content.textContent || '');
+    const text = content.textContent || '';
+    const ranges = reveal(text);
     if (ranges.length) {
       const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
-      const nodes: Text[] = [];
-      for (let node = walker.nextNode(); node; node = walker.nextNode()) nodes.push(node as Text);
-      let offset = 0;
-      for (const node of nodes) {
-        const end = offset + node.length;
-        let remainder = node;
-        let cursor = offset;
-        for (const range of ranges) {
-          const start = Math.max(offset, range.start), stop = Math.min(end, range.end);
-          if (start >= stop) continue;
-          if (start > cursor) remainder = remainder.splitText(start - cursor);
-          const tail = remainder.splitText(stop - start);
-          const span = document.createElement('span');
-          span.className = 'stream-text-reveal';
-          span.style.animationDelay = `-${range.elapsed}ms`;
-          remainder.replaceWith(span);
-          span.append(remainder);
-          remainder = tail;
-          cursor = stop;
+      // 新片段按时间和位置递增，从尾部同步回退范围与文本节点。
+      let offset = text.length;
+      let index = ranges.length - 1;
+      let node = walker.lastChild() as Text | null;
+      while (node) {
+        offset -= node.length;
+        while (index >= 0) {
+          const range = ranges[index]!;
+          const start = Math.max(0, range.start - offset);
+          const end = Math.min(node.length, range.end - offset);
+          if (start < end) {
+            if (end < node.length) node.splitText(end);
+            const part = start ? node.splitText(start) : node;
+            const span = document.createElement('span');
+            span.className = 'stream-text-reveal';
+            span.style.animationDelay = '-' + range.elapsed + 'ms';
+            part.replaceWith(span);
+            span.append(part);
+          }
+          if (range.start < offset) break;
+          index--;
         }
-        offset = end;
+        if (index < 0) break;
+        node = walker.previousNode() as Text | null;
       }
     }
   }
@@ -104,9 +114,9 @@ function sanitize(html: string) {
 </script>
 
 <template>
-  <component :is="markdownPreview" v-if="markdownPreview" ref="preview" v-bind="$attrs" :model-value="modelValue" :sanitize="sanitize" @on-html-changed="rendered" />
+  <component :is="markdownPreview" v-if="markdownPreview" ref="preview" v-bind="$attrs" :model-value="renderedValue" :sanitize="sanitize" @on-html-changed="rendered" />
   <template v-else>
-    <div class="markdown-fallback">{{ assistant ? webCitationText(modelValue) : modelValue }}</div>
+    <div class="markdown-fallback" @vue:updated="rendered">{{ assistant ? webCitationText(renderedValue) : renderedValue }}</div>
     <p v-if="markdownPreviewFailed" class="markdown-retry" role="alert"><span>消息排版未能加载</span><button type="button" @click="reopen">重新打开页面</button></p>
   </template>
 </template>

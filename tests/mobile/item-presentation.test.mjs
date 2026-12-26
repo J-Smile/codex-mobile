@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activityIconKind, activityPrefix, runningActivityLabel, activitySummary, conversationBlocks, fileChangeLabel, itemLabel, webCitationText, assistantMessageText, turnDuration, turnFileChanges, diffRows, navigationMessages, presentedItem } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { activityIconKind, activityPrefix, runningActivityLabel, activitySummary, conversationBlocks, fileChangeLabel, itemDeclined, itemFailed, itemLabel, webCitationText, assistantMessageText, turnDuration, turnFileChanges, diffRows, navigationMessages, presentedItem } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 
 test('文件差异按段头恢复行号，不把文件头当增删行，原文可完整复制', () => {
   const text = '--- a/test.ts\n+++ b/test.ts\n@@ -12,2 +14,2 @@\n context\n-old\n+new\n@@ -30 +32 @@\n-last\n+next';
@@ -62,6 +62,39 @@ test('执行分组保留消息顺序，新的正文分隔操作，实时追加�
   assert.equal(blocks.at(-1).items.length, 1);
   assert.equal(activitySummary(blocks[1].items), '使用了电脑操作 · 运行了命令');
   assert.equal(fileChangeLabel(items[5].changes[0]), '已创建');
+});
+
+test('混合活动保留摘要顺序、去重路径和集成，每条命令只判断一次动作', () => {
+  let reads = 0;
+  const command = type => ({ type: 'commandExecution', commandActions: [{ type }], command: 'fixture' });
+  const reading = command('read');
+  const every = reading.commandActions.every.bind(reading.commandActions);
+  reading.commandActions.every = predicate => { reads++; return every(predicate); };
+  const items = [
+    reading, command('search'), command('listFiles'), command('unknown'), command('unknown'),
+    { type: 'fileChange', changes: [{ path: '/a' }, { path: '/b' }, { path: '/a' }] },
+    { type: 'mcpToolCall', server: 'browser' }, { type: 'webSearch' }, { type: 'mcpToolCall', server: 'browser' },
+    { type: 'imageView' }, { type: 'collabAgentToolCall', receiverThreadIds: ['a'] },
+  ];
+  assert.equal(activitySummary(items), '使用了浏览器 · 已搜索网页 · 编辑了 2 个文件 · 已读取文件 · 已搜索文件 · 已查看文件列表 · 运行了 2 个命令 · 已查看 1 张图像 · 调用了 1 个子智能体');
+  assert.equal(reads, 1);
+});
+
+test('分组仅替换变化的尾部，前插或重排仍按标识复用原分组', () => {
+  const user = { id: 'u', type: 'userMessage' };
+  const tool = { id: 't', type: 'commandExecution' };
+  const reply = { id: 'a', type: 'agentMessage', text: '正文' };
+  const original = conversationBlocks([tool, reply], [], 'thread');
+  const appended = conversationBlocks([tool, { ...reply, text: '正文续写' }], original, 'thread');
+  assert.equal(appended[0], original[0]);
+  assert.notEqual(appended[1], original[1]);
+  const inserted = conversationBlocks([user, tool, reply], original, 'thread');
+  assert.equal(inserted[1], original[0]);
+  assert.equal(inserted[2], original[1]);
+  const reordered = conversationBlocks([reply, tool, user], inserted, 'thread');
+  assert.equal(reordered[0], original[1]);
+  assert.equal(reordered[2], inserted[0]);
+  assert.equal(conversationBlocks([reply, tool, user, { id: 'r', type: 'reasoning' }], reordered, 'thread'), reordered);
 });
 
 test('执行组按子线程计数，启动和完成事件不重复计算', () => {
@@ -152,6 +185,19 @@ test('单个命令摘要保留命令，同类文件动作才用读取摘要，�
   assert.equal(activityIconKind(mixed), 'command');
   assert.equal(activitySummary([reading, command]), '已读取文件 · 运行了命令');
   assert.equal(activitySummary([{ ...command, status: 'failed', exitCode: 1 }]), "未成功 python3 - <<'PY' print(\"fixture\") PY");
+});
+
+test('拒绝状态不冒充失败或成功，文件拒绝和不支持预览仍保持可区分', () => {
+  const declined = { id: 'declined', type: 'commandExecution', status: 'declined', exitCode: 1, command: 'npm test' };
+  assert.equal(itemDeclined(declined), true);
+  assert.equal(itemFailed(declined), false);
+  assert.equal(activityPrefix(declined), '已拒绝');
+  const rejectedFile = { id: 'file', type: 'fileChange', status: 'declined', changes: [{ path: '/fixture/report.pdf', kind: 'delete' }] };
+  assert.equal(activityPrefix(rejectedFile), '已拒绝');
+  assert.deepEqual(turnFileChanges([rejectedFile]), []);
+  const unsupported = { id: 'unsupported', type: 'fileChange', status: 'completed', changes: [{ path: '/fixture/report.pdf', kind: 'update' }] };
+  assert.equal(itemFailed(unsupported), false);
+  assert.equal(activityPrefix(unsupported), '已编辑');
 });
 
 test('运行摘要与图标跟随最新实际操作，旧命令不遮盖后续读取或协作', () => {

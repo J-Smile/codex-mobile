@@ -4,18 +4,18 @@ import { ArrowDown } from '@element-plus/icons-vue';
 import ActivityIcon from './ActivityIcon.vue';
 import ItemView from './ItemView.vue';
 import CollapseMotion from '../../components/CollapseMotion.vue';
-import { activityIconKind, activitySummary, itemFailed, itemRunning, runningActivityLabel } from './itemPresentation';
+import { activityIconKind, activitySummary, itemFailed, lastRunningItem, runningActivityLabel } from './itemPresentation';
 import type { ThreadItem } from '../../types';
 import { useConversationDisclosure } from './useConversationHistory';
 
-const props = defineProps<{ items: ThreadItem[]; running: boolean; threadId: string; theme: 'dark' | 'light'; live: boolean; completed?: boolean; summaryHidden?: boolean; summary?: string; activeItemId?: string; shownReplies?: ReadonlySet<string> }>();
+const props = defineProps<{ items: ThreadItem[]; running: boolean; threadId: string; theme: 'dark' | 'light'; live: boolean; completed?: boolean; summaryHidden?: boolean; summary?: string; activeItemId?: string }>();
 const emit = defineEmits<{ rendered: [itemId?: string] }>();
 const contentId = useId();
 const toggle = ref<HTMLButtonElement>();
 const expandedByUser = useConversationDisclosure(() => JSON.stringify([props.threadId, 'activity', props.items[0]?.id]));
-const failureCount = computed(() => props.items.filter(itemFailed).length);
+const failureCount = computed(() => props.items.reduce((count, item) => itemFailed(item) ? count + 1 : count, 0));
 const failed = computed(() => failureCount.value > 0);
-const latestRunning = computed(() => [...props.items].reverse().find(itemRunning));
+const latestRunning = computed(() => lastRunningItem(props.items));
 const expanded = computed(() => props.summaryHidden || (expandedByUser.value ?? (props.running || (failed.value && !props.completed))));
 const label = computed(() => {
   if (props.running) {
@@ -27,7 +27,8 @@ const label = computed(() => {
 const rows = computed(() => props.items.flatMap((item) => item.type === 'fileChange' && item.changes?.length
   ? item.changes.map((change: { path: string }) => ({ item, changePath: change.path, key: item.id + ':' + change.path }))
   : [{ item, changePath: undefined, key: item.id }]));
-const singleItem = computed(() => rows.value.length === 1);
+// 多条记录折叠时不展开文件路径，也不为每条工具输出创建行对象。
+const singleItem = computed(() => props.items.length === 1 && !(props.items[0]!.type === 'fileChange' && props.items[0]!.changes?.length > 1));
 const icon = computed(() => {
   if (props.running && !props.live) return 'connection';
   const item = props.running ? latestRunning.value : props.items.find(item => item.type !== 'agentMessage');

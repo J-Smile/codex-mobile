@@ -12,7 +12,7 @@ const turn = computed(() => props.turns.find(t => t.id === pinned.value) || prop
 const index = computed(() => props.turns.findIndex(t => t.id === turn.value?.id));
 const files = computed(() => turnFileChanges(turn.value?.items || []));
 const steps = computed(() => turn.value?.plan?.steps || []);
-const commands = computed(() => turn.value?.items.filter(item => item.type === 'commandExecution') || []);
+const commands = computed(() => turn.value?.items.filter(item => item.type === 'commandExecution').map(commandStatus) || []);
 const status = computed(() => {
   if (!turn.value) return '';
   switch (turn.value.status) {
@@ -24,9 +24,16 @@ const status = computed(() => {
   }
 });
 function commandStatus(command: ThreadItem) {
-  if (itemRunning(command)) return props.live && turn.value?.status === 'inProgress' ? '运行中' : '待同步';
-  if (typeof command.exitCode === 'number') return '退出码 ' + command.exitCode;
-  return itemFailed(command) ? '失败' : '未记录退出码';
+  if (command.status === 'declined') return { command, label: '已拒绝' };
+  if (itemRunning(command)) {
+    return { command, label: props.live && turn.value?.status === 'inProgress' ? '运行中' : '待同步' };
+  }
+  const code = typeof command.exitCode === 'number' ? '退出码 ' + command.exitCode : '';
+  if (command.status === 'failed' || itemFailed(command)) {
+    return { command, label: code ? '失败 · ' + code : '失败', failed: true };
+  }
+  const result = code || '未记录退出码';
+  return { command, label: command.status === 'completed' ? '已完成 · ' + result : result };
 }
 function move(offset: number) {
   const target = props.turns[index.value + offset];
@@ -52,7 +59,7 @@ function move(offset: number) {
       <p v-if="turn.itemsPartial">本轮记录尚未载全</p>
       <h2>本轮编辑记录 · {{ files.length }}</h2>
       <button v-for="entry in files" :key="entry.path" type="button" class="review-row" :title="entry.path" aria-haspopup="dialog" @click="emit('file', turn.id, entry.path)">
-        <FileCode /><span class="review-path">{{ changePathLabel(entry.path, cwd) }}</span>
+        <FileCode /><span class="review-path" dir="rtl"><bdi dir="ltr">{{ changePathLabel(entry.path, cwd) }}</bdi></span>
         <small v-if="entry.additions != null && entry.deletions != null" class="file-counts" title="已完成编辑的累计行数"><span class="lines-added">+{{ entry.additions }}</span><span class="lines-removed">−{{ entry.deletions }}</span></small>
         <small v-else>行数未知</small>
       </button>
@@ -68,8 +75,8 @@ function move(offset: number) {
       </details>
       <details v-if="commands.length" :key="turn.id + ':commands'">
         <summary>命令与验证 · {{ commands.length }} <ChevronDown /></summary>
-        <p v-for="command in commands" :key="command.id" class="command">
-          <span :class="{ failed: itemFailed(command) }">{{ commandStatus(command) }}</span>
+        <p v-for="{ command, label, failed } in commands" :key="command.id" class="command">
+          <span :class="{ failed }">{{ label }}</span>
           <code :title="command.command">{{ command.command || itemLabel(command) }}</code>
         </p>
       </details>

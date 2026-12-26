@@ -20,11 +20,14 @@ const current = computed(() => {
   const selected = prompts.value.find(row => row.turnId === props.readingTurn && row.rowId === selectedPrompt.value);
   return selected || prompts.value.find(row => row.turnId === props.readingTurn) || prompts.value.at(-1);
 });
-const results = computed(() => {
+// 输入关键词时只筛选已提取的正文，轮次或已读详情变化时再重新取值。
+const searchRows = computed(() => {
   if (!open.value) return [];
+  return !all.value && props.desktop ? prompts.value : navigationMessages(props.turns, all.value, props.resolve);
+});
+const results = computed(() => {
   const keyword = query.value.trim().toLowerCase();
-  const source = (all.value || !props.desktop) ? navigationMessages(props.turns, all.value, props.resolve) : prompts.value;
-  return source.flatMap(row => {
+  return searchRows.value.flatMap(row => {
     const hit = keyword ? row.text.toLowerCase().indexOf(keyword) : 0;
     if (hit < 0) return [];
     const start = Math.max(0, hit - 18);

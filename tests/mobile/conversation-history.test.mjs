@@ -2,7 +2,30 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRenderer, effectScope, h, isReactive, nextTick, ref } from 'vue';
 import { bindRelayDesktop } from '../../apps/mobile/src/transport.ts';
-import { useConversationDisclosure, useConversationHistory, useConversationItemDetail } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
+import { captureReadingPlace, useConversationDisclosure, useConversationHistory, useConversationItemDetail } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
+
+test('长历史靠近底部按轮次边界定位，保留消息和仅有计划的轮次锚点', () => {
+  let reads = 0;
+  const turns = Array.from({ length: 60 }, (_, index) => {
+    const top = 80 + (index - 58) * 150;
+    return {
+      dataset: { historyTurn: 'turn-' + index },
+      getBoundingClientRect() { reads++; return { top, bottom: top + 150, height: 150 }; },
+      querySelectorAll: () => [{ dataset: { historyRow: 'row-' + index }, getBoundingClientRect: () => ({ top: top + 4, bottom: top + 60, height: 56 }) }],
+    };
+  });
+  const viewport = { top: 80, bottom: 680 };
+  const element = { clientWidth: 402, getBoundingClientRect: () => viewport, querySelectorAll: () => turns };
+  assert.deepEqual(captureReadingPlace(element), { turnId: 'turn-58', turnOffset: 0, rowId: 'row-58', rowOffset: 4, width: 402, text: undefined });
+  assert.ok(reads <= 7, '60 轮靠近末尾不应从头测量');
+  turns[58].querySelectorAll = () => [];
+  viewport.bottom = 210;
+  assert.deepEqual(captureReadingPlace(element), { turnId: 'turn-58', turnOffset: 0, rowOffset: 0, width: 402 });
+  viewport.bottom = 680;
+  assert.equal(captureReadingPlace(element).rowId, 'row-59');
+  viewport.top = 380;
+  assert.equal(captureReadingPlace(element), undefined);
+});
 
 function fixture(t, url = 'https://example.test/?thread=parent&project=work') {
   const originalWindow = globalThis.window;

@@ -18,7 +18,8 @@ let catalogReads = 0;
 let itemResponder;
 const pushCatalog = () => catalogStream.write('event: scope\ndata: ' + JSON.stringify({ scope: 'catalog', epoch: 'fixture', revision: ++catalogRevision, mode: 'snapshot',
   data: { threads: catalogRows, nextCursor: null, projects: [], capabilities: { ...capabilities, catalogEvents: true } } }) + '\n\n');
-const publish = () => stream.write('event: snapshot\ndata: ' + JSON.stringify({ thread, turns, nextCursor, connection: 'live', capabilities, interactions: [] }) + '\n\n');
+const publishSnapshot = (connection = 'live') => stream.write('event: snapshot\ndata: ' + JSON.stringify({ thread, turns, nextCursor, connection, capabilities, interactions: [] }) + '\n\n');
+const publish = () => publishSnapshot();
 const errors = [], results = [];
 async function sampleReveal(page, message, reducedMotion) {
   await message.locator('p').first().waitFor();
@@ -409,7 +410,7 @@ try {
     nextCursor = null; historyPage = undefined;
   }
   for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }]) {
-    const context = await browser.newContext({ viewport, reducedMotion: 'reduce', serviceWorkers: 'block' });
+    const context = await browser.newContext({ viewport, reducedMotion: 'reduce', serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] });
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(error.message));
     const full = '# 大正文\n\n' + '完整正文。'.repeat(70000) + '\n\n全文边界🙂';
@@ -432,6 +433,17 @@ try {
     assert.equal(await page.locator('#md-large-reply').evaluate(element => element.querySelectorAll('p')[0].textContent.length), '完整正文。'.length * 70000);
     const input = page.getByRole('textbox', { name: '消息内容', exact: true });
     await input.fill('长正文期间保留草稿');
+    const finalTail = '\n\n详情返回后很快完成的最终正文🙂';
+    deferred.deferredText.tail += finalTail;
+    deferred.status = 'completed';
+    turns[0].status = 'completed';
+    publishSnapshot('history');
+    await page.locator('#md-large-reply').getByText('详情返回后很快完成的最终正文🙂', { exact: true }).waitFor();
+    const copyReply = page.getByRole('button', { name: '复制回复', exact: true });
+    await copyReply.click();
+    await page.getByRole('button', { name: '已复制回复', exact: true }).waitFor();
+    const copied = await page.evaluate(() => navigator.clipboard.readText());
+    assert.ok(copied.includes('全文边界🙂') && copied.includes('详情返回后很快完成的最终正文🙂'), '完成或断线收尾后复制必须包含已展示详情和追加尾部');
     const corrected = { connection: 'live', thread, turns: [{ id: 'large-turn', status: 'completed', itemOrder: ['large-reply'] }],
       updates: [{ turnId: 'large-turn', item: { id: 'large-reply', type: 'agentMessage', text: '更正后的短正文🙂' } }] };
     const data = JSON.stringify(corrected), split = Math.floor(data.length / 2);
@@ -469,7 +481,8 @@ try {
     function readUsage(args) {
       fixture.calls.push(args);
       if (fixture.fail) { fixture.fail = false; throw Error('合成读取失败，请重试。'); }
-      const active = fixture.empty ? { totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0 } : metrics;
+      const zero = { totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0 };
+      const active = fixture.empty ? zero : metrics;
       const item = { threadId: args.cursor ? 'second' : 'sample', title: args.search || '用量示例对话', metrics: active };
       const coverage = { discoveredSources: 2, processedSources: fixture.status === 'indexing' ? 1 : 2, missingSources: fixture.status === 'partial' ? 1 : 0, unreadableSources: 0, unassignedEvents: 0 };
       const base = { status: fixture.status, generatedAt: `2026-12-05T00:00:0${fixture.revision}Z`, refreshing: false,
@@ -478,7 +491,10 @@ try {
       return { ...base, dataState: fixture.empty ? 'empty' : 'available',
         scope: args.threadId ? { kind: 'thread', threadId: args.threadId, title: '用量示例对话' } : { kind: 'local' },
         lifetime: active, today: active, selected: active,
-        daily: fixture.empty ? [] : [{ date: '2026-12-04', metrics: active }],
+        daily: fixture.empty ? [] : Array.from({ length: args.period === '30d' ? 30 : 7 }, (_, i) => {
+          const date = new Date(Date.UTC(2026, 11, 5 - i)).toISOString().slice(0, 10);
+          return { date, metrics: date === '2026-12-04' ? active : zero };
+        }),
         models: fixture.empty ? [] : [{ model: '示例模型', metrics: active }], topThreads: fixture.empty ? [] : [item] };
     }
     if (desktop) {
@@ -530,6 +546,36 @@ try {
     await pane.locator('.usage-exact').getByText('未记录', { exact: true }).waitFor();
     await pane.getByText('查看精确数值', { exact: true }).click();
     await pane.getByLabel('用量时间范围').selectOption('30d');
+    const bars = pane.getByRole('toolbar', { name: '按日期筛选用量' }).getByRole('button');
+    await bars.nth(29).waitFor();
+    assert.equal(await bars.evaluateAll(items => items.filter(item => item.tabIndex === 0).length), 1);
+    const beforeKeys = fixture.calls.length;
+    const chart = pane.locator('.usage-chart-scroll');
+    await pane.getByRole('button', { name: '对话明细', exact: true }).focus();
+    await chart.evaluate(el => { el.scrollLeft = 20; });
+    await page.keyboard.press('Tab');
+    assert.ok(await bars.first().evaluate(el => el === document.activeElement));
+    assert.ok(await chart.evaluate(el => el.scrollLeft <= 1));
+    await page.keyboard.press('ArrowRight');
+    assert.ok(await bars.nth(1).evaluate(el => el === document.activeElement));
+    await page.keyboard.press('Home');
+    assert.ok(await bars.first().evaluate(el => el === document.activeElement));
+    await page.keyboard.press('End');
+    assert.ok(await bars.last().evaluate(el => {
+      const chart = el.closest('.usage-chart-scroll').getBoundingClientRect();
+      const bar = el.getBoundingClientRect();
+      return el === document.activeElement && bar.left >= chart.left - 1 && bar.right <= chart.right + 1;
+    }));
+    await page.keyboard.press('ArrowLeft');
+    assert.equal(fixture.calls.length, beforeKeys, '方向键只移动焦点');
+    await page.keyboard.press('Enter');
+    await pane.getByText('12/4 已选中', { exact: true }).waitFor();
+    assert.ok(await bars.nth(28).evaluate(el => el === document.activeElement && el.getAttribute('aria-pressed') === 'true'));
+    await page.keyboard.press('Tab');
+    assert.ok(await pane.getByRole('button', { name: '查看整段时间' }).evaluate(el => el === document.activeElement));
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.press('Space');
+    await pane.getByText('点选日期，查看当天的模型与对话', { exact: true }).waitFor();
     await pane.getByRole('button', { name: /2026-12-04，/ }).click();
     await pane.getByText('12/4 已选中', { exact: true }).waitFor();
     await pane.getByRole('button', { name: '对话明细', exact: true }).click();
@@ -553,9 +599,32 @@ try {
     assert.ok(fixture.calls.slice(beforeReopen).every(args => args.threads && !args.cursor), '重开不串行重放已看页');
     await pane.getByRole('button', { name: '刷新列表', exact: true }).click();
     await page.waitForFunction(() => document.querySelectorAll('.usage-thread-list li').length === 1);
-    await pane.getByLabel('搜索用量对话').fill('匹配标题');
+    const search = pane.getByLabel('搜索用量对话');
+    const scroll = pane.locator('.usage-scroll');
+    await search.focus();
+    await scroll.evaluate(el => { el.scrollTop = 0; el.style.maxHeight = '120px'; });
+    const searchVisible = () => {
+      const field = document.querySelector('.usage-search input');
+      const rect = field.getBoundingClientRect();
+      const viewport = field.closest('.usage-scroll').getBoundingClientRect();
+      const style = getComputedStyle(field);
+      const ring = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+      return document.activeElement === field && rect.top - ring >= viewport.top - 1 && rect.bottom + ring <= viewport.bottom + 1;
+    };
+    await page.waitForFunction(searchVisible);
+    fixture.fail = true;
+    await search.fill('失败标题');
+    await pane.getByRole('alert').getByText(/合成读取失败/).waitFor();
+    assert.ok(await page.evaluate(searchVisible), '短容器内的搜索错误不能挤走正在输入的标题');
+    await scroll.evaluate(el => el.style.removeProperty('max-height'));
+    await search.fill('匹配标题');
     await pane.getByRole('button', { name: /匹配标题/ }).waitFor();
     assert.equal(await pane.getByLabel('用量时间范围').inputValue(), '30d');
+    // 同一对话的缩写仍是 1.23M，精确值必须更新。
+    metrics.inputTokens++;
+    metrics.totalTokens++;
+    await pane.getByRole('button', { name: '刷新用量', exact: true }).click();
+    await pane.locator('.usage-thread-value[title="1,234,568"]').waitFor();
     fixture.fail = true;
     await pane.getByRole('button', { name: '刷新用量', exact: true }).click();
     await pane.getByRole('alert').getByText(/合成读取失败/).waitFor();

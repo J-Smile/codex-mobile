@@ -1,10 +1,11 @@
 import test from 'node:test';
+import { getEventListeners } from 'node:events';
 import assert from 'node:assert/strict';
 import { effectScope, nextTick, ref } from 'vue';
 import { useTextReveal } from '../../apps/mobile/src/features/conversation/useTextReveal.ts';
 
 function fixture(t, arrive = false, reduce = false) {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
   const reduced = Object.assign(new EventTarget(), { matches: reduce });
   const document = Object.assign(new EventTarget(), { hidden: false });
   const before = { matchMedia: globalThis.matchMedia, document: globalThis.document };
@@ -27,6 +28,50 @@ test('历史直接完整显示，追加只淡入新范围，不改写已收到�
   assert.deepEqual(f.reveal('已读历史新回复后续'), [{ start: 7, end: 9, elapsed: 360 }]);
   t.mock.timers.setTime(2_080);
   assert.deepEqual(f.reveal('已读历史新回复后续'), []);
+});
+
+test('历史回复按需接入全局监听，连续追加只绑定一次，卸载移除', t => {
+  const f = fixture(t);
+  const counts = () => [getEventListeners(f.document, 'visibilitychange').length, getEventListeners(f.reduced, 'change').length];
+  f.reveal('已读正文');
+  assert.deepEqual(counts(), [0, 0]);
+  f.reveal('已读正文追加');
+  f.reveal('已读正文追加片段');
+  assert.deepEqual(counts(), [1, 1]);
+  f.scope.stop();
+  assert.deepEqual(counts(), [0, 0]);
+});
+
+test('60 轮静态历史不创建分词器、媒体查询或全局监听，多个续写共用分词器', async t => {
+  const f = fixture(t);
+  const media = t.mock.method(globalThis, 'matchMedia');
+  const segmenter = t.mock.method(Intl, 'Segmenter');
+  const { useTextReveal } = await import('../../apps/mobile/src/features/conversation/useTextReveal.ts?history');
+  f.active.value = false;
+  const replies = f.scope.run(() => Array.from({ length: 60 }, () => useTextReveal(() => f.active.value, () => f.live.value, () => {})));
+  for (const reveal of replies) assert.deepEqual(reveal('历史正文'), []);
+  assert.equal(media.mock.callCount(), 0);
+  assert.equal(segmenter.mock.callCount(), 0);
+  assert.equal(getEventListeners(f.document, 'visibilitychange').length, 0);
+  f.active.value = true;
+  for (const reveal of replies.slice(-2)) assert.deepEqual(reveal('历史正文续写'), [{ start: 4, end: 6, elapsed: 0 }]);
+  assert.equal(segmenter.mock.callCount(), 1);
+});
+
+test('后续片段在自己的淡入窗口结束后释放监听，原地继续时不重播旧片段', t => {
+  const f = fixture(t, true);
+  const listeners = () => getEventListeners(f.document, 'visibilitychange').length;
+  f.reveal('甲');
+  t.mock.timers.tick(500);
+  f.reveal('甲乙');
+  t.mock.timers.tick(220);
+  assert.equal(listeners(), 1);
+  assert.deepEqual(f.reveal('甲乙'), [{ start: 1, end: 2, elapsed: 220 }]);
+  t.mock.timers.tick(500);
+  assert.equal(listeners(), 0);
+  assert.equal(getEventListeners(f.reduced, 'change').length, 0);
+  assert.deepEqual(f.reveal('甲乙丙'), [{ start: 2, end: 3, elapsed: 0 }]);
+  assert.equal(listeners(), 1);
 });
 
 test('新回复首片完整进入排版，重渲染接续原来的淡入时刻', t => {

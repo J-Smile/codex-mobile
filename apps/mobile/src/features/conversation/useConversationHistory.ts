@@ -60,7 +60,16 @@ function visibleCharacter(row: HTMLElement, bounds: DOMRect, viewport: DOMRect):
 export function captureReadingPlace(element: HTMLElement): ConversationReadingPlace | undefined {
   const viewport = element.getBoundingClientRect();
   let visibleTurn: ConversationReadingPlace | undefined;
-  for (const turn of element.querySelectorAll<HTMLElement>('[data-history-turn]')) {
+  const turns = element.querySelectorAll<HTMLElement>('[data-history-turn]');
+  // 轮次按文档流纵向排列，跳过视口上方的整段历史，再按原顺序找可读行。
+  let first = 0, end = turns.length;
+  while (first < end) {
+    const middle = Math.floor((first + end) / 2);
+    if (turns[middle]!.getBoundingClientRect().bottom <= viewport.top) first = middle + 1;
+    else end = middle;
+  }
+  for (let index = first; index < turns.length; index++) {
+    const turn = turns[index]!;
     const bounds = turn.getBoundingClientRect();
     if (bounds.top >= viewport.bottom) break;
     if (bounds.bottom <= viewport.top || !bounds.height) continue;
@@ -124,12 +133,11 @@ const itemDetailKey: InjectionKey<Map<string, ItemDetail>> = Symbol('conversatio
 
 export function useConversationDisclosure(key: () => string) {
   const disclosures = inject(disclosureKey, undefined);
-  const local = ref<boolean>();
+  if (!disclosures) return ref<boolean>();
   return computed({
-    get: () => disclosures ? disclosures.get(key()) : local.value,
+    get: () => disclosures.get(key()),
     set: (value: boolean | undefined) => {
-      if (!disclosures) local.value = value;
-      else if (value === undefined) disclosures.delete(key());
+      if (value === undefined) disclosures.delete(key());
       else disclosures.set(key(), value);
     },
   });

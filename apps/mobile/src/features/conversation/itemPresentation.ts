@@ -73,8 +73,13 @@ export function itemRunning(item: ThreadItem) {
   return item.status === 'inProgress' || item.status === 'running';
 }
 
+export function itemDeclined(item: ThreadItem) {
+  return item.status === 'declined';
+}
+
 export function itemFailed(item: ThreadItem) {
   // 仅把明确的单条 rg/grep 搜索且没有错误输出的退出码 1 识别为无匹配。
+  if (itemDeclined(item)) return false;
   const noMatch = item.type === 'commandExecution' && item.exitCode === 1
     && commandActionType(item) === 'search' && /^\s*(?:rg|grep)\s+[^;&|`\n]*$/.test(item.command || '')
     && !(item.aggregatedOutput || item.output || item.error);
@@ -106,6 +111,7 @@ export function activityIconKind(item: ThreadItem) {
 
 export function activityPrefix(item: ThreadItem) {
   if (item.type === 'error' || isSubagentItem(item)) return '';
+  if (itemDeclined(item)) return '已拒绝';
   if (itemFailed(item)) return '未成功';
   const running = itemRunning(item);
   if (item.type === 'commandExecution') {
@@ -120,8 +126,14 @@ export function activityPrefix(item: ThreadItem) {
   return running ? '正在使用' : item.status === 'completed' ? '已使用' : '';
 }
 
+export function lastRunningItem(items: ThreadItem[]) {
+  for (let index = items.length - 1; index >= 0; index--) {
+    if (itemRunning(items[index]!)) return items[index];
+  }
+}
+
 export function runningActivityLabel(items: ThreadItem[]) {
-  const running = [...items].reverse().find(itemRunning);
+  const running = lastRunningItem(items);
   if (running) return [activityPrefix(running), itemLabel(running)].filter(Boolean).join(' ');
   return items.at(-1)?.type === 'agentMessage' ? '正在回复' : '正在思考';
 }
@@ -143,14 +155,19 @@ export function conversationBlocks(items: ThreadItem[], previousBlocks: Conversa
     else blocks.push({ id: item.id, type, items: [item] });
   }
   // 只追加正文时复用未变化的分组，避免重新渲染其摘要和已展开的工具列表。
-  const previousById = new Map(previousBlocks.map(block => [block.id, block]));
-  const result = blocks.map(block => {
-    const previous = previousById.get(block.id);
-    return previous?.type === block.type && previous.items.length === block.items.length
-      && block.items.every((item, index) => item === previous.items[index]) ? previous : block;
-  });
-  return result.length === previousBlocks.length && result.every((block, index) => block === previousBlocks[index])
-    ? previousBlocks : result;
+  if (!previousBlocks.length) return blocks.length ? blocks : previousBlocks;
+  let previousById: Map<string, ConversationBlock> | undefined;
+  for (let index = 0; index < blocks.length; index++) {
+    const block = blocks[index]!;
+    const aligned = previousBlocks[index];
+    // 正文追加通常只替换最后一项，插入或重排时才按标识查找。
+    if (aligned && aligned.id !== block.id) previousById ??= new Map(previousBlocks.map(entry => [entry.id, entry]));
+    const previous = previousById ? previousById.get(block.id) : aligned;
+    if (previous?.type === block.type && previous.items.length === block.items.length
+      && block.items.every((item, position) => item === previous.items[position])) blocks[index] = previous;
+  }
+  return blocks.length === previousBlocks.length && blocks.every((block, index) => block === previousBlocks[index])
+    ? previousBlocks : blocks;
 }
 
 export function activitySummary(items: ThreadItem[]) {
@@ -158,25 +175,36 @@ export function activitySummary(items: ThreadItem[]) {
     return [activityPrefix(items[0]!), itemLabel(items[0]!)].join(' ');
   }
   const parts: string[] = [];
-  const integrations = new Set(items.filter(item => !isSubagentItem(item) && !['commandExecution', 'fileChange', 'webSearch', 'imageView'].includes(item.type)).map(item => item.server || item.namespace).filter(Boolean));
+  const integrations = new Set<string>(), files = new Set<string>(), agents = new Set<string>();
+  const actions = new Set<string>();
+  let executions = 0, images = 0;
+  for (const item of items) {
+    if (item.type === 'commandExecution') {
+      const action = commandActionType(item);
+      if (action === 'read' || action === 'search' || action === 'listFiles') actions.add(action);
+      else executions++;
+    } else if (item.type === 'fileChange') {
+      for (const change of item.changes || []) files.add(change.path);
+    } else if (item.type === 'imageView') images++;
+    else if (item.type === 'webSearch') actions.add(item.type);
+    else if (isSubagentItem(item)) {
+      for (const agent of subagents(item)) agents.add(agent.id);
+    } else {
+      if (item.type === 'agentMessage') actions.add(item.type);
+      const source = item.server || item.namespace;
+      if (source) integrations.add(source);
+    }
+  }
   for (const source of integrations) parts.push(source === 'cua_repl' ? '使用了电脑操作' : source === 'browser' ? '使用了浏览器' : '已使用 ' + source + ' 集成');
-  if (items.some(item => item.type === 'webSearch')) parts.push('已搜索网页');
-  const files = new Set(items.filter(item => item.type === 'fileChange').flatMap(item => (item.changes || []).map((change: { path: string }) => change.path)));
+  if (actions.has('webSearch')) parts.push('已搜索网页');
   if (files.size) parts.push('编辑了 ' + files.size + ' 个文件');
-  const commands = items.filter(item => item.type === 'commandExecution');
-  const reads = commands.filter(item => commandActionType(item) === 'read').length;
-  const searches = commands.filter(item => commandActionType(item) === 'search').length;
-  const lists = commands.filter(item => commandActionType(item) === 'listFiles').length;
-  if (reads) parts.push('已读取文件');
-  if (searches) parts.push('已搜索文件');
-  if (lists) parts.push('已查看文件列表');
-  const executions = commands.length - reads - searches - lists;
+  if (actions.has('read')) parts.push('已读取文件');
+  if (actions.has('search')) parts.push('已搜索文件');
+  if (actions.has('listFiles')) parts.push('已查看文件列表');
   if (executions) parts.push(executions === 1 ? '运行了命令' : '运行了 ' + executions + ' 个命令');
-  const images = items.filter(item => item.type === 'imageView').length;
   if (images) parts.push('已查看 ' + images + ' 张图像');
-  const agents = new Set(items.flatMap(item => subagents(item).map(agent => agent.id)));
   if (agents.size) parts.push('调用了 ' + agents.size + ' 个子智能体');
-  if (!parts.length && items.some(item => item.type === 'agentMessage')) return '查看执行过程';
+  if (!parts.length && actions.has('agentMessage')) return '查看执行过程';
   return parts.join(' · ') || (items.length === 1 ? itemLabel(items[0]!) : '执行了 ' + items.length + ' 项操作');
 }
 
@@ -266,14 +294,15 @@ export function presentedItem(item: ThreadItem, detail?: ThreadItem, version?: s
 }
 
 export function navigationMessages(turns: Turn[], includeReplies: boolean, resolve?: (item: ThreadItem) => ThreadItem) {
-  return turns.flatMap(turn => turn.items.flatMap(item => {
+  const rows: { turnId: string; rowId: string; text: string; own: boolean }[] = [];
+  for (const turn of turns) for (let item of turn.items) {
     const own = item.type === 'userMessage';
-    if (!own && !includeReplies) return [];
+    if (!own && !includeReplies) continue;
     if (resolve && (item.deferredText || item.deferredBody)) item = resolve(item);
     const text = own ? userMessageText(item).map(questionReplyText).join('\n').trim() || (item.content?.some((part: { type: string }) => ['image', 'localImage'].includes(part.type)) ? '附件消息' : '')
       : item.type === 'agentMessage' || item.type === 'plan' ? assistantMessageText(item.text || '').trim()
       : chatCreationRequestText(item);
-    if (!text) return [];
-    return [{ turnId: turn.id, rowId: item.id, text, own }];
-  }));
+    if (text) rows.push({ turnId: turn.id, rowId: item.id, text, own });
+  }
+  return rows;
 }

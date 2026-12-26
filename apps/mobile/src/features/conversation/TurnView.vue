@@ -1,3 +1,8 @@
+<script lang="ts">
+// 只在历史轮次首次排版或宽度变化时测量，用同一个观察器批量接收尺寸。
+let historyMeasure: ResizeObserver | undefined;
+</script>
+
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue';
 import ActivityGroup from './ActivityGroup.vue';
@@ -8,7 +13,7 @@ import ActivityIcon from './ActivityIcon.vue';
 import { ArrowDown, Check, Warning } from '@element-plus/icons-vue';
 import CollapseMotion from '../../components/CollapseMotion.vue';
 import { useConversationDisclosure } from './useConversationHistory';
-import { assistantMessageText, conversationBlocks, itemRunning, turnDuration, type ConversationBlock } from './itemPresentation';
+import { conversationBlocks, itemRunning, turnDuration, type ConversationBlock } from './itemPresentation';
 import type { Turn } from '../../types';
 
 const props = defineProps<{ turn: Turn; threadId: string; theme: 'dark' | 'light'; live: boolean; cwd?: string; arrive?: boolean; deferLayout?: boolean; layoutWidth?: number }>();
@@ -18,15 +23,18 @@ watch([section, () => props.deferLayout && props.turn.status === 'completed', ()
   if (!element || !defer || !('contentVisibility' in element.style)) return;
   // 用相同的块格式化上下文测量占位，离屏时仍保留可查找和选择的正文。
   element.classList.add('deferred-turn');
-  const measure = new ResizeObserver(([entry]) => {
-    if (!entry?.contentRect.height) return;
-    element.style.containIntrinsicBlockSize = 'auto ' + entry.contentRect.height + 'px';
-    element.style.contentVisibility = 'auto';
-    measure.disconnect();
+  historyMeasure ??= new ResizeObserver((entries, observer) => {
+    for (const { target, contentRect } of entries) {
+      if (!contentRect.height) continue;
+      const { style } = target as HTMLElement;
+      style.containIntrinsicBlockSize = 'auto ' + contentRect.height + 'px';
+      style.contentVisibility = 'auto';
+      observer.unobserve(target);
+    }
   });
-  measure.observe(element);
+  historyMeasure.observe(element);
   cleanup(() => {
-    measure.disconnect();
+    historyMeasure?.unobserve(element);
     element.classList.remove('deferred-turn');
     element.style.removeProperty('content-visibility');
     element.style.removeProperty('contain-intrinsic-block-size');
@@ -42,12 +50,20 @@ const stepStatus = computed(() => ({ pending: '待开始', completed: '已完成
   inProgress: props.turn.status !== 'inProgress' ? '未完成' : props.live ? '进行中' : '等待同步' }));
 const rerouteReason = computed(() => props.turn.modelReroute?.reason === 'highRiskCyberActivity'
   ? '服务端检测到高风险网络安全活动，因此为本轮切换了模型。' : props.turn.modelReroute?.reason);
-watch([() => props.turn.plan, () => props.turn.modelReroute, planExpanded], () => emit('rendered'), { flush: 'post' });
+watch([() => props.turn.plan, () => props.turn.modelReroute, () => props.turn.plan && planExpanded.value], () => emit('rendered'), { flush: 'post' });
 const blocks = computed<ConversationBlock[]>(previous => conversationBlocks(props.turn.items, previous, 'thread'));
+const runningBlock = computed(() => {
+  const last = blocks.value.at(-1);
+  return props.turn.status === 'inProgress' && last?.items.some(itemRunning) ? last : undefined;
+});
+const hasFileChanges = computed(() => props.turn.items.some(item => item.type === 'fileChange'));
 const duration = computed(() => turnDuration(props.turn));
 const summaryIndex = computed(() => {
-  const activity = blocks.value.map(block => block.type).lastIndexOf('activity');
-  return activity >= 0 ? activity : blocks.value.findIndex(block => block.items[0]?.type === 'agentMessage');
+  const list = blocks.value;
+  for (let index = list.length - 1; index >= 0; index--) {
+    if (list[index]!.type === 'activity') return index;
+  }
+  return list.findIndex(block => block.items[0]?.type === 'agentMessage');
 });
 const failed = computed(() => props.turn.status === 'failed' || (props.turn.status === 'interrupted' && !!props.turn.error));
 const failureMessage = computed(() => {
@@ -60,7 +76,10 @@ const failureMessage = computed(() => {
   return message || '任务因异常中断。';
 });
 // 已存在的回复属于历史，只给打开后新到的正文播放进入效果。
-const shownReplies = new Set(props.arrive ? [] : props.turn.items.filter(item => item.type === 'agentMessage' && assistantMessageText(item.text || '').trim()).map(item => item.id));
+const shownReplies = new Set<string>();
+if (!props.arrive) {
+  for (const block of blocks.value) if (block.items[0]!.type === 'agentMessage') shownReplies.add(block.id);
+}
 function rendered(itemId?: string) {
   if (itemId) shownReplies.add(itemId);
   emit('rendered');
@@ -71,7 +90,7 @@ function rendered(itemId?: string) {
   <section v-if="blocks.length || planSteps.length || turn.modelReroute || turn.status === 'inProgress' || failed || turn.status === 'interrupted'" ref="section" class="turn" :data-history-turn="turn.id">
     <template v-for="(block, index) in blocks" :key="block.id">
       <div v-if="duration && index === summaryIndex" class="turn-duration">{{ duration }}</div>
-      <ActivityGroup v-if="block.type === 'activity'" :items="block.items" :shown-replies="shownReplies" :running="turn.status === 'inProgress' && index === blocks.length - 1 && block.items.some(itemRunning)" :completed="turn.status === 'completed'" :summary-hidden="turn.status === 'inProgress' && index === blocks.length - 1 && block.items.some(itemRunning)" :thread-id="threadId" :theme="theme" :live="live" @rendered="rendered" />
+      <ActivityGroup v-if="block.type === 'activity'" :items="block.items" :running="block === runningBlock" :completed="turn.status === 'completed'" :summary-hidden="block === runningBlock" :thread-id="threadId" :theme="theme" :live="live" @rendered="rendered" />
       <ImageGroup v-else-if="block.type === 'images'" :items="block.items" :thread-id="threadId" :theme="theme" />
       <ItemView v-else :data-history-row="block.id" :item="block.items[0]!" :thread-id="threadId" :theme="theme" :streaming="turn.status === 'inProgress'" :live="live" :arrive="live && !shownReplies.has(block.id)" @rendered="rendered(block.id)" />
     </template>
@@ -97,7 +116,7 @@ function rendered(itemId?: string) {
       </CollapseMotion>
     </div>
     <Transition name="working-indicator">
-      <div v-if="turn.status === 'inProgress' && !blocks.at(-1)?.items.some(itemRunning)" class="working-indicator" role="status"><ActivityIcon kind="tool" /><span :class="{ 'execution-sheen': live }">{{ live ? '处理中' : '等待连接同步…' }}</span></div>
+      <div v-if="turn.status === 'inProgress' && !runningBlock" class="working-indicator" role="status"><ActivityIcon kind="tool" /><span :class="{ 'execution-sheen': live }">{{ live ? '处理中' : '等待连接同步…' }}</span></div>
     </Transition>
     <p v-if="turn.status === 'inProgress' && turn.retrying" class="turn-duration" role="status">正在重试…</p>
     <div v-if="failed" class="turn-failure" role="alert">
@@ -105,7 +124,7 @@ function rendered(itemId?: string) {
       <p>{{ failureMessage }}</p>
     </div>
     <p v-if="turn.status === 'interrupted' && !failed" class="turn-duration" role="status">已停止</p>
-    <FileChangeSummary v-if="turn.status !== 'inProgress'" :items="turn.items" :turn-id="turn.id" :thread-id="threadId" :theme="theme" :cwd="cwd" />
+    <FileChangeSummary v-if="turn.status !== 'inProgress' && hasFileChanges" :items="turn.items" :turn-id="turn.id" :thread-id="threadId" :theme="theme" :cwd="cwd" />
   </section>
 </template>
 

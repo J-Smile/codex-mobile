@@ -6,7 +6,7 @@ import { copyText } from './clipboard';
 import { requestItem, threadUrl } from '../../api';
 import { mediaUrl } from '../../relayMedia';
 import { previewFile } from './preview/filePreview';
-import { activityIconKind, activityPrefix as itemActivityPrefix, assistantMessageText, browserCompletionTitle, chatCreationRequestText, fileChangeLabel, itemFailed, itemLabel, itemRunning, presentedItem, questionReplyParts, questionReplyText, userMessageText } from './itemPresentation';
+import { activityIconKind, activityPrefix as itemActivityPrefix, assistantMessageText, browserCompletionTitle, chatCreationRequestText, fileChangeLabel, itemDeclined, itemFailed, itemLabel, itemRunning, presentedItem, questionReplyParts, questionReplyText, userMessageText } from './itemPresentation';
 import { isSubagentItem } from './subagentPresentation';
 import SubagentActivity from './SubagentActivity.vue';
 import FileDiff from './FileDiff.vue';
@@ -36,8 +36,7 @@ const expandedByUser = props.sourceLine ? ref(true) : useConversationDisclosure(
 const open = computed({ get: () => expandedByUser.value ?? props.initiallyExpanded, set: (value: boolean | undefined) => { expandedByUser.value = value; } });
 const contentId = useId();
 const summary = ref<HTMLElement>();
-const detailsOpen = ref(!!open.value);
-watch(open, (value) => { if (value) detailsOpen.value = true; });
+const detailsOpen = ref(false);
 function syncDetails(event: Event) {
   const visible = (event.target as HTMLDetailsElement).open;
   if (visible === detailsOpen.value) return;
@@ -50,7 +49,8 @@ const detailError = ref('');
 const loading = ref(false);
 const retry = ref(0);
 const deferred = computed(() => !!props.item.deferredText || !!props.item.deferredBody);
-const item = computed(() => presentedItem(props.item, detail.value, savedDetail.version.value));
+const item = computed(() => props.item.detailsAvailable
+  ? presentedItem(props.item, detail.value, savedDetail.version.value) : props.item);
 const creationRequest = computed(() => chatCreationRequestText(item.value));
 const change = computed(() => props.item.changes?.find((entry: { path: string }) => entry.path === props.changePath));
 const changes = computed(() => (item.value.changes || [])
@@ -65,7 +65,7 @@ let disposed = false;
 // 流式更新合并到同一个读取流程，执行结束时立即补取最终输出。
 function scheduleDetails() {
   clearTimeout(detailTimer);
-  if (disposed || (!open.value && !deferred.value) || !props.item.detailsAvailable || loading.value || savedDetail.version.value === props.item.detailVersion) return;
+  if (disposed || !props.item.detailsAvailable || (!deferred.value && !open.value) || loading.value || savedDetail.version.value === props.item.detailVersion) return;
   const delay = itemRunning(props.item) ? Math.max(0, 250 - (Date.now() - lastRequestAt)) : 0;
   detailTimer = setTimeout(loadDetails, delay);
 }
@@ -74,23 +74,25 @@ async function loadDetails() {
   const threadId = props.threadId;
   const itemId = props.item.id;
   const version = props.item.detailVersion;
+  const current = () => !disposed && threadId === props.threadId && itemId === props.item.id && version === props.item.detailVersion;
   lastRequestAt = Date.now();
   loading.value = true;
   detailError.value = '';
   try {
     const result = await requestItem(threadId, itemId, version);
-    if (!disposed && threadId === props.threadId && itemId === props.item.id && version === props.item.detailVersion) {
-      savedDetail.save(result, version);
-    }
+    if (current()) savedDetail.save(result, version);
   } catch (failure) {
-    if (!disposed && threadId === props.threadId && itemId === props.item.id && version === props.item.detailVersion) detailError.value = (failure as Error).message;
+    if (current()) detailError.value = (failure as Error).message;
   } finally {
     loading.value = false;
     if (!detailError.value) scheduleDetails();
   }
 }
 
-watch(() => [open.value, props.threadId, props.item.id, props.item.detailVersion, retry.value], scheduleDetails, { immediate: true });
+watch(() => [open.value, props.threadId, props.item.id, props.item.detailVersion, retry.value], () => {
+  if (open.value) detailsOpen.value = true;
+  scheduleDetails();
+}, { immediate: true });
 onUnmounted(() => {
   disposed = true;
   clearTimeout(detailTimer);
@@ -102,7 +104,7 @@ function assetUrl(file: string) {
 
 function markdown(text: string) {
   const assistant = props.item.type === 'agentMessage';
-  const links = text.replace(/(!?\[[^\]]*\])\((?:<([^>]+)>|([^)\s]+))(?:\s+"[^"]*")?\)/g, (full, label, angle, plain) => {
+  const links = !text.includes('](') ? text : text.replace(/(!?\[[^\]]*\])\((?:<([^>]+)>|([^)\s]+))(?:\s+"[^"]*")?\)/g, (full, label, angle, plain) => {
     const file = angle || plain;
     if (file.startsWith('plugin://')) return label.slice(1, -1).replace(/^@/, '') + '（集成）';
     const thread = /^codex:\/\/threads\/([a-zA-Z0-9-]+)(?:[?#].*)?$/.exec(file);
@@ -150,7 +152,7 @@ const resultImages = computed(() => {
   return [...new Set<string>(images)];
 });
 const awaitingSync = computed(() => !props.live && itemRunning(props.item));
-const toolStatus = computed(() => itemFailed(props.item) ? '失败' : awaitingSync.value ? '等待同步' : itemRunning(props.item) ? '进行中' : props.item.status === 'completed' ? '完成' : '');
+const toolStatus = computed(() => itemDeclined(props.item) ? '已拒绝' : itemFailed(props.item) ? '失败' : awaitingSync.value ? '等待同步' : itemRunning(props.item) ? '进行中' : props.item.status === 'completed' ? '完成' : '');
 const activityPrefix = computed(() => {
   if (awaitingSync.value) return '等待同步';
   if (change.value && !itemRunning(props.item) && !itemFailed(props.item)) return fileChangeLabel(change.value);
@@ -208,7 +210,7 @@ async function copy(value: string) {
   </article>
   <article v-else-if="item.type === 'agentMessage' || item.type === 'plan'" :class="['agent-row', { 'agent-progress': item.phase === 'commentary', 'agent-plan': item.type === 'plan' }]">
     <p v-if="completionTitle !== undefined" class="completion-status" role="status">{{ completionTitle }}</p>
-    <MdPreview v-else :id="'md-' + item.id" :model-value="markdown(displayText)" :theme="theme" assistant :streaming="streaming" :live="live" :arrive="arrive" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
+    <MdPreview v-else :id="'md-' + item.id" :model-value="markdown(displayText)" :theme="theme" assistant :streaming="streaming" :live="live" :arrive="arrive" :deferred="deferred" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
     <button v-if="detailError && deferred" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
     <div v-if="displayText && !streaming" class="message-actions"><button type="button" :aria-label="copied ? '已复制回复' : '复制回复'" @click="copy(displayText)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><button v-if="quote" type="button" aria-label="引用到草稿" title="引用选中文字或整条消息" @mousedown.prevent @click="quoteMessage($event, displayText)"><TextQuote /></button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
   </article>
