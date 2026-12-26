@@ -15,11 +15,26 @@ const props = withDefaults(defineProps<{
   queueSupported?: boolean;
 }>(), { initialTask: '', busy: false, error: '', unavailable: '', queueSupported: true });
 const emit = defineEmits<{ submit: [request: DelegationRequest]; close: []; 'after-close': [] }>();
+const title = '交给子智能体';
 const task = ref(props.initialTask);
+const taskField = ref<HTMLTextAreaElement>();
 const targetId = ref('');
 const mode = ref<'now' | 'queue'>('now');
-const target = computed(() => props.targets.find((agent) => agent.id === targetId.value));
+const target = computed(() => targetId.value ? props.targets.find(agent => agent.id === targetId.value) : undefined);
 const canSubmit = computed(() => !props.busy && !props.unavailable && !!task.value.trim() && (!targetId.value || !!target.value));
+
+function revealTask() {
+  if (taskField.value?.matches(':focus')) taskField.value.scrollIntoView({ block: 'nearest' });
+}
+
+// 键盘升起会在聚焦后继续压缩面板。
+watch(taskField, (field, _, cleanup) => {
+  const panel = field?.closest('.settings-modal');
+  if (!panel) return;
+  const observer = new ResizeObserver(revealTask);
+  observer.observe(panel);
+  cleanup(() => observer.disconnect());
+}, { flush: 'post' });
 
 function close() {
   if (!props.busy) emit('close');
@@ -40,33 +55,38 @@ watch(() => props.queueSupported, supported => { if (supported === false) mode.v
 </script>
 
 <template>
-  <component :is="anchor ? DesktopComposerPopover : NativeSheet" :anchor="anchor" :open="open" labelledby="delegation-title" :dismissible="!busy" panel-class="settings-modal" @close="close" @after-close="emit('after-close')">
-      <section class="delegation-sheet">
+  <component :is="anchor ? DesktopComposerPopover : NativeSheet" :anchor="anchor" :open="open" labelledby="delegation-title"
+    :label="anchor ? title : undefined" :dismissible="!busy" :panel-class="anchor ? undefined : 'settings-modal'"
+    @close="close" @after-close="emit('after-close')">
+      <section class="delegation-sheet" :class="{ 'settings-modal': anchor }">
         <div class="modal-heading">
-          <h2 id="delegation-title">交给子智能体</h2>
+          <h2 id="delegation-title">{{ title }}</h2>
           <button type="button" class="icon-button" aria-label="关闭子智能体指派" :disabled="busy" @click="close"><Close /></button>
         </div>
         <form :aria-busy="busy" @submit.prevent="submit">
           <label for="delegation-task">任务内容</label>
-          <textarea id="delegation-task" v-model="task" class="delegation-task" :disabled="busy" rows="4" required autofocus aria-describedby="delegation-hint" placeholder="交给它什么任务？"></textarea>
+          <textarea id="delegation-task" ref="taskField" v-model="task" class="delegation-task" :disabled="busy" rows="4" required autofocus
+            aria-describedby="delegation-hint" placeholder="交给它什么任务？" @focus="revealTask"></textarea>
           <div class="delegation-options">
-            <div class="delegation-field-row">
+            <div v-memo="[targets, targetId, busy]" class="delegation-field-row">
               <label for="delegation-target">执行者</label>
-              <select id="delegation-target" v-model="targetId" :disabled="busy">
+              <select id="delegation-target" v-model="targetId" :disabled="busy" :aria-describedby="target ? 'delegation-detail' : undefined">
                 <option value="">新建子智能体</option>
+                <option v-if="targetId && !target" :value="targetId" disabled>请重新选择执行者</option>
                 <optgroup v-if="targets.length" label="已有子智能体">
                   <option v-for="agent in targets" :key="agent.id" :value="agent.id">{{ agent.name }} · {{ agent.status }}</option>
                 </optgroup>
-              </select><ArrowDown />
+              </select><ArrowDown aria-hidden="true" />
             </div>
             <div class="delegation-field-row">
               <label for="delegation-mode">处理时间</label>
               <select id="delegation-mode" v-model="mode" :disabled="busy">
                 <option value="now">现在</option>
                 <option v-if="queueSupported" value="queue">当前任务之后</option>
-              </select><ArrowDown />
+              </select><ArrowDown aria-hidden="true" />
             </div>
           </div>
+          <p v-if="target" id="delegation-detail" class="muted small delegation-detail">{{ target.path || target.name }} · {{ target.status }}</p>
           <p id="delegation-hint" class="muted small delegation-hint" role="status">{{ unavailable || '结果会汇总到当前对话。' }}</p>
           <p v-if="error" class="error-text" role="alert">{{ error }}</p>
           <button type="submit" class="primary-button" :disabled="!canSubmit">
@@ -79,20 +99,39 @@ watch(() => props.queueSupported, supported => { if (supported === false) mode.v
 
 <style scoped>
 .delegation-options { margin: 16px 0; padding-inline: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--page); }
-.delegation-field-row { display: flex; align-items: center; gap: 12px; min-height: 52px; }
+.delegation-field-row { position: relative; display: flex; align-items: center; gap: 12px; min-height: 52px; }
 .delegation-field-row + .delegation-field-row { border-top: 1px solid var(--border); }
 .delegation-field-row label { flex: none; margin: 0; font-size: 14px; color: var(--muted); }
-.delegation-field-row select { flex: 1; min-width: 0; min-height: 44px; width: auto; padding: 8px 0; border: 0; border-radius: 0; background: transparent; text-align: right; text-align-last: right; font-size: 16px; appearance: none; }
-.delegation-field-row > svg { width: 12px; height: 12px; color: var(--muted); pointer-events: none; }
-.delegation-task { display: block; width: 100%; min-height: 112px; max-height: 32dvh; padding: 12px; border: 1px solid var(--border); border-radius: 12px; color: var(--text); background: var(--panel); font: inherit; font-size: 16px; line-height: 1.6; resize: none; overflow-wrap: anywhere; }
+.delegation-field-row select { flex: 1; min-width: 0; min-height: 44px; width: auto; padding: 8px 24px 8px 0; border: 0; border-radius: 0; background: transparent; text-align: right; text-align-last: right; text-overflow: ellipsis; font-size: 16px; appearance: none; }
+.delegation-field-row > svg { position: absolute; right: 0; width: 12px; height: 12px; color: var(--muted); pointer-events: none; }
+.delegation-sheet form :is(textarea, select, button) { scroll-margin-block: var(--delegation-scroll-start, 6px) 6px; }
+@media (min-height: 451px) {
+  .native-sheet-content .delegation-sheet { --delegation-scroll-start: 60px; }
+}
+.delegation-task {
+  --task-room: max(52px, calc(var(--app-height, 100dvh) - var(--safe-top-visible) - 64px - var(--delegation-scroll-start, 6px)));
+  display: block; width: 100%; min-height: min(112px, var(--task-room)); max-height: min(32dvh, var(--task-room));
+  padding: 12px; border: 1px solid var(--border); border-radius: 12px; color: var(--text); background: var(--panel);
+  font: inherit; font-size: 16px; line-height: 1.6; resize: none; overflow-wrap: anywhere;
+}
 .delegation-task::placeholder { color: var(--muted); }
 .delegation-task:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.delegation-detail { overflow-wrap: anywhere; }
 .delegation-hint { margin: 12px 0 20px; }
 .delegation-sheet form > label { margin-block: 12px 8px; font-weight: 600; }
+/* Reka 的定位层不承载表单样式，滚动和尺寸限定在委派面板内。 */
+.composer-popover > .delegation-sheet {
+  width: min(480px, var(--reka-popover-trigger-width), 100vw - 24px);
+  max-height: var(--reka-popover-content-available-height);
+  overflow: auto; overscroll-behavior: contain;
+  padding: 12px 18px 16px; border: 1px solid var(--border); border-radius: 16px;
+  background: var(--page); box-shadow: var(--sheet-shadow);
+}
 .composer-popover .delegation-options { margin: 10px 0; }
 .composer-popover .delegation-field-row { min-height: 44px; }
 .composer-popover .delegation-field-row select { font-size: 14px; }
 .composer-popover .delegation-task { min-height: 84px; padding: 8px 10px; font-size: 14px; }
 .composer-popover .delegation-sheet .primary-button { min-height: 40px; margin-top: 10px; padding: 8px; font-size: 14px; }
-@media (max-height: 450px) { .delegation-task { min-height: 84px; } }
+@media (pointer: coarse) { .composer-popover .delegation-sheet .primary-button { min-height: 44px; } }
+@media (max-height: 450px) { .delegation-task { min-height: min(84px, var(--task-room)); } }
 </style>

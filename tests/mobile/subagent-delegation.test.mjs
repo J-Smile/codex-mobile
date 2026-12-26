@@ -15,6 +15,23 @@ test('委派目标从原生事件去重，保留名称并采用最新生命周�
   assert.deepEqual(subagentTargets([{ id: 'other', type: 'agentMessage', text: '回复' }]), []);
 });
 
+test('同名子对话按 ID 区分，重复和空接收者不增加选项，状态更新保留各自完整路径', () => {
+  const name = 'very-long-name-'.repeat(10);
+  const first = { id: 'a', type: 'subAgentActivity', kind: 'started', agentThreadId: 'one', agentPath: '/root/a/' + name };
+  const second = { ...first, id: 'b', agentThreadId: 'two', agentPath: '/root/b/' + name };
+  const update = { id: 'wait', type: 'collabAgentToolCall', receiverThreadIds: ['two', '', 'two'],
+    agentsStates: { one: { status: 'completed' }, two: { status: 'running' } } };
+  const targets = subagentTargets([first, second, { id: 'missing', type: 'subAgentActivity' }, update]);
+  assert.deepEqual(targets, [
+    { id: 'one', name, path: first.agentPath, status: '已完成' },
+    { id: 'two', name, path: second.agentPath, status: '执行中' },
+  ]);
+  const prompt = delegationPrompt('继续检查', targets[1]);
+  assert.ok(prompt.includes(second.agentPath));
+  assert.match(prompt, /子对话 ID：two/);
+  assert.ok(!prompt.includes(first.agentPath));
+});
+
 test('新建与指派使用明确的原生委派请求，完整保留用户任务', () => {
   const task = '检查移动端问题。\n只读取现有实现，不改数据库。\n' + '长内容'.repeat(2000);
   const create = delegationPrompt(task);

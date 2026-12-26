@@ -4,9 +4,11 @@ import { readFileSync } from 'node:fs';
 import { compileScript, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
+import { renderToString } from 'vue/server-renderer';
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/threads/ThreadManagement.vue', import.meta.url), 'utf8');
-const compiled = ts.transpileModule(compileScript(parse(source).descriptor, { id: 'management' }).content,
+const { descriptor } = parse(source);
+const compiled = ts.transpileModule(compileScript(descriptor, { id: 'management' }).content,
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 function fixture(t, respond) {
   const props = vue.reactive({ open: true, connected: true, thread: { id: 'chat', title: '原名' },
@@ -19,20 +21,98 @@ function fixture(t, respond) {
   const scope = vue.effectScope();
   const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit: (...event) => events.push(event) }));
   t.after(() => { cleanup.forEach(callback => callback()); scope.stop(); });
-  return { props, calls, events, app };
+  const icon = () => vue.h('svg');
+  const sheet = (_, { attrs, slots }) => vue.h('dialog', { closedby: attrs.closedby }, slots.default());
+  const view = { ...module.exports.default, template: descriptor.template.content, setup: () => ({ ...app }),
+    components: { NativeSheet: sheet, ChatDotRound: icon, Close: icon, Delete: icon,
+      FolderOpened: icon, Loading: icon, Top: icon } };
+  return { props, calls, events, app, render: () => renderToString(vue.createSSRApp(view, props)) };
 }
 
-test('管理聊天保留目标、明确删除确认，并等待官方回执', async t => {
-  const f = fixture(t, async call => ({ threadId: 'chat', ...call.input, deleted: call.url.endsWith('delete') }));
-  f.app.title.value = '新名称';
+test('未编辑时跟随同一聊天改名，已有输入不被推送覆盖，提交前去掉首尾空白', async t => {
+  const f = fixture(t, call => ({ threadId: 'chat', ...call.input }));
+  assert.equal(f.app.title.value, '原名');
+  f.props.thread = { id: 'chat', title: '桌面名称' };
+  await vue.nextTick();
+  assert.equal(f.app.title.value, '桌面名称');
+  assert.equal(f.app.canRename.value, false);
+  f.app.title.value = '  新名称  ';
+  f.props.thread.title = '桌面再次改名';
+  await vue.nextTick();
+  assert.equal(f.app.title.value, '  新名称  ');
   await f.app.apply('rename');
   assert.deepEqual(f.calls[0], { url: '/api/threads/chat/manage?action=rename', input: { title: '新名称' } });
+});
+
+test('置顶序号从零开始也能取消，按钮与提交方向一致', async t => {
+  const f = fixture(t, call => ({ threadId: 'chat', ...call.input }));
+  for (const pinnedIndex of [0, 1, null, undefined]) {
+    f.props.thread.pinnedIndex = pinnedIndex;
+    const pinned = pinnedIndex === 0 || pinnedIndex === 1;
+    assert.match(await f.render(), pinned ? /取消置顶/ : /置顶聊天/);
+    await f.app.apply('pin');
+    assert.deepEqual(f.calls.at(-1), { url: '/api/threads/chat/manage?action=pin', input: { pinned: !pinned } });
+  }
+});
+
+test('编辑时跟随同一聊天的置顶和归档变化，恢复推送先于回执也保留草稿和提交状态', async t => {
+  const pending = Promise.withResolvers();
+  const f = fixture(t, () => pending.promise);
+  f.props.thread = { id: 'listed', title: '列表名称', archived: false };
+  f.props.pending = '有待处理请求';
+  await vue.nextTick();
+  f.app.title.value = '正在编辑';
+  assert.match(await f.render(), /有待处理请求/);
+
+  f.props.thread = { id: 'listed', title: '桌面改名', pinnedIndex: 0, archived: true };
+  await vue.nextTick();
+  const updated = await f.render();
+  assert.match(updated, /桌面改名/);
+  assert.match(updated, /取消置顶/);
+  assert.match(updated, /恢复聊天/);
+  assert.doesNotMatch(updated, /有待处理请求|归档聊天/);
+  assert.equal(f.app.title.value, '正在编辑');
+  const restoring = f.app.apply('archive');
+  f.props.thread = { id: 'listed', title: '桌面改名', archived: false };
+  await vue.nextTick();
+  assert.match(await f.render(), /归档聊天/);
+  assert.equal(f.app.title.value, '正在编辑');
+  assert.equal(f.app.busy.value, 'archive');
+  assert.deepEqual(f.events, []);
+  pending.resolve({ threadId: 'listed', archived: false });
+  await restoring;
+  assert.deepEqual(f.calls, [{ url: '/api/threads/listed/manage?action=archive', input: { archived: false } }]);
+  assert.deepEqual(f.events, [['close'], ['changed', { threadId: 'listed', archived: false }]]);
+});
+
+test('删除先聚焦取消，取消后返回入口，撤权再恢复也须重新确认', async t => {
+  const pending = Promise.withResolvers();
+  const f = fixture(t, () => pending.promise);
+  const focus = [];
+  f.app.cancelButton.value = { focus: () => focus.push('取消') };
+  f.app.deleteButton.value = { focus: () => focus.push('删除聊天') };
+  await f.app.setDeleteConfirmation(true);
+  assert.match(await f.render(), /永久删除“原名”.*无法恢复/);
+  await f.app.setDeleteConfirmation(false);
+  assert.deepEqual(focus, ['取消', '删除聊天']);
   await f.app.apply('delete');
-  assert.equal(f.calls.length, 1);
-  f.app.confirmingDelete.value = true;
+  await f.app.setDeleteConfirmation(true);
+  f.props.capabilities.threadDelete = false;
+  await vue.nextTick();
+  assert.doesNotMatch(await f.render(), /确认删除|删除聊天/);
+  f.props.capabilities.threadDelete = true;
   await f.app.apply('delete');
-  assert.equal(f.calls[1].input.confirm, 'delete-thread');
-  assert.equal(f.events.at(-1)[1].deleted, true);
+  assert.deepEqual(f.calls, []);
+  await f.app.setDeleteConfirmation(true);
+  const deleting = f.app.apply('delete');
+  const waiting = await f.render();
+  assert.match(waiting, /closedby="none"/);
+  assert.match(waiting, /等待官方删除结果/);
+  assert.deepEqual(f.calls, [{ url: '/api/threads/chat/manage?action=delete', input: { confirm: 'delete-thread' } }]);
+  assert.deepEqual(f.events, []);
+  pending.resolve({ threadId: 'chat', deleted: true });
+  await deleting;
+  assert.deepEqual(f.events, [['close'], ['changed', { threadId: 'chat', deleted: true }]]);
 });
 
 test('标未读复用官方读状态操作，失败不关闭面板也不伪造成功', async t => {
@@ -50,18 +130,103 @@ test('标未读复用官方读状态操作，失败不关闭面板也不伪造�
   assert.deepEqual(f.events.at(-1), ['changed', { threadId: 'chat', read: false }]);
 });
 
-test('管理操作重复点击只提交一次，切聊天后的回执不关闭新面板', async t => {
-  let resolve;
-  const f = fixture(t, () => new Promise(done => { resolve = done; }));
+test('离场保持原聊天和提示但不再允许提交，快速重开与关闭完成均清理确认', async t => {
+  const f = fixture(t, () => ({ threadId: 'chat', deleted: true }));
+  f.props.pending = '任务执行中';
+  f.app.title.value = '未保存的名称';
+  await f.app.setDeleteConfirmation(true);
+  f.props.open = false;
+  f.props.thread = { id: 'other', title: '当前正文' };
+  f.props.pending = '另一聊天的提示';
+  await vue.nextTick();
+  const leaving = await f.render();
+  assert.match(leaving, /任务执行中/);
+  assert.match(leaving, /永久删除“原名”/);
+  assert.doesNotMatch(leaving, /当前正文|另一聊天的提示/);
+  await f.app.apply('delete');
+  assert.deepEqual(f.calls, []);
+
+  f.props.open = true;
+  await vue.nextTick();
+  assert.equal(f.app.title.value, '当前正文');
+  assert.doesNotMatch(await f.render(), /永久删除|任务执行中/);
+  await f.app.setDeleteConfirmation(true);
+  f.props.open = false;
+  await vue.nextTick();
+  f.app.afterClose();
+  assert.equal(f.app.confirmingDelete.value, false);
+  assert.equal(f.app.title.value, '');
+  assert.deepEqual(f.events, [['after-close']]);
+});
+
+test('切聊天可单独归档，迟到的置顶成功不关闭或解锁另一聊天', async t => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const f = fixture(t, call => call.url.endsWith('pin') ? first.promise : second.promise);
   const pending = f.app.apply('pin');
   await f.app.apply('pin');
   assert.equal(f.calls.length, 1);
   f.props.thread = { id: 'other', title: '另一聊天' };
   await vue.nextTick();
-  resolve({ threadId: 'chat', pinned: true });
+  assert.match(await f.render(), /归档聊天/);
+  const archive = f.app.apply('archive');
+  assert.deepEqual(f.calls[1], { url: '/api/threads/other/manage?action=archive', input: { archived: true } });
+  first.resolve({ threadId: 'chat', pinned: true });
   await pending;
   assert.deepEqual(f.events, [['changed', { threadId: 'chat', pinned: true }]]);
   assert.equal(f.app.title.value, '另一聊天');
+  assert.equal(f.app.busy.value, 'archive');
+  second.resolve({ threadId: 'other', archived: true });
+  await archive;
+  assert.deepEqual(f.events.slice(1), [['close'], ['changed', { threadId: 'other', archived: true }]]);
+});
+
+test('通知打断后重开同一聊天，旧回执只更新原操作，不关闭重开的面板', async t => {
+  const pending = Promise.withResolvers();
+  const f = fixture(t, () => pending.promise);
+  f.app.title.value = '未保存的输入';
+  const pinning = f.app.apply('pin');
+  f.props.open = false;
+  f.props.thread = { id: 'other', title: '通知打开的聊天' };
+  await vue.nextTick();
+  f.app.afterClose();
+
+  f.props.thread = { id: 'chat', title: '最新名称', pinnedIndex: 0 };
+  f.props.open = true;
+  await vue.nextTick();
+  assert.equal(f.app.title.value, '最新名称');
+  assert.equal(f.app.busy.value, 'pin');
+  await f.app.apply('archive');
+  assert.deepEqual(f.calls, [{ url: '/api/threads/chat/manage?action=pin', input: { pinned: true } }]);
+
+  pending.resolve({ threadId: 'chat', pinned: true });
+  await pinning;
+  assert.deepEqual(f.events, [['after-close'], ['changed', { threadId: 'chat', pinned: true }]]);
+  assert.ok(!f.app.busy.value);
+  assert.match(await f.render(), /取消置顶/);
+});
+
+test('切走又返回仍防重复提交，迟到失败不恢复删除确认或覆盖新草稿', async t => {
+  const pending = Promise.withResolvers();
+  const f = fixture(t, () => pending.promise);
+  await f.app.setDeleteConfirmation(true);
+  const removing = f.app.apply('delete');
+  f.props.thread = { id: 'other', title: '另一聊天' };
+  await vue.nextTick();
+  assert.equal(f.app.confirmingDelete.value, false);
+  f.props.thread = { id: 'chat', title: '原名' };
+  await vue.nextTick();
+  assert.equal(f.app.busy.value, 'delete');
+  assert.match(await f.render(), /等待官方删除结果/);
+  await f.app.apply('archive');
+  assert.equal(f.calls.length, 1);
+  f.props.thread = { id: 'other', title: '另一聊天' };
+  await vue.nextTick();
+  f.app.title.value = '新草稿';
+  pending.reject(new Error('先前删除失败'));
+  await removing;
+  assert.equal(f.app.title.value, '新草稿');
+  assert.equal(f.app.error.value, '');
+  assert.deepEqual(f.events, []);
 });
 
 test('失败保留名称，断开禁止写入，恢复后可提交恢复归档', async t => {
@@ -71,11 +236,13 @@ test('失败保留名称，断开禁止写入，恢复后可提交恢复归档',
   await f.app.apply('rename');
   assert.equal(f.app.title.value, '保留的名称');
   assert.match(f.app.error.value, /官方暂时/);
+  assert.doesNotMatch(await f.render(), /closedby="none"/);
   f.props.connected = false;
   await f.app.apply('archive');
   assert.equal(f.calls.length, 1);
   f.props.connected = true;
   f.props.thread.archived = true;
+  assert.match(await f.render(), /恢复聊天/);
   fail = false;
   await f.app.apply('archive');
   assert.deepEqual(f.calls.at(-1).input, { archived: false });
