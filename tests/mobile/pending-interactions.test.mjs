@@ -256,6 +256,88 @@ test('请求到达保留编辑，主动展开后收起或电脑解决会恢复�
   assert.equal(focused, 3);
 });
 
+async function openQuestionFromEditor(t, entries) {
+  const { app, props } = fixture(t, []);
+  const editor = {}, answer = {};
+  const document = { body: {}, activeElement: editor };
+  const restoreEditor = t.mock.fn(() => { document.activeElement = editor; });
+  props.composer = {
+    isEditing: () => document.activeElement === editor,
+    captureFocus: () => document.activeElement === editor ? restoreEditor : undefined,
+  };
+  app.panel.value = vue.markRaw({
+    ownerDocument: document,
+    contains: node => node === answer,
+    focus() { document.activeElement = answer; },
+  });
+  props.interactions = entries;
+  await settled();
+  await app.expand();
+  assert.equal(document.activeElement, answer);
+  return { app, props, document, editor, restoreEditor };
+}
+
+test('收起或电脑解决后，已进入队列编辑的焦点不被旧回调抢走', async t => {
+  const entry = question();
+  const { app, props, document, editor } = await openQuestionFromEditor(t, [entry]);
+  const queueEditor = {};
+  app.draft.value.text.choice = '收起前的作答';
+  app.minimize();
+  document.activeElement = queueEditor;
+  await settled();
+  assert.equal(document.activeElement, queueEditor);
+  assert.equal(app.draft.value.text.choice, '收起前的作答');
+
+  document.activeElement = editor;
+  await app.expand();
+  props.interactions = [];
+  // 清理请求的监听器已排入回焦，下一次微任务才执行。
+  await vue.nextTick();
+  document.activeElement = queueEditor;
+  await settled();
+  app.afterClose();
+  assert.equal(document.activeElement, queueEditor);
+  assert.equal(app.replies.drafts[entry.id], undefined);
+  assert.equal(app.entry.value, undefined);
+});
+
+test('收起后在回焦前切换聊天，返回原聊天仍保留未提交答案', async t => {
+  const entry = question();
+  const { app, props, document } = await openQuestionFromEditor(t, [entry]);
+  app.draft.value.text.choice = '原聊天的答案';
+  app.minimize();
+  document.activeElement = document.body;
+  props.threadId = 'other';
+  props.interactions = [];
+  await settled();
+  assert.equal(document.activeElement, document.body);
+  props.threadId = 'isolated-chat';
+  props.interactions = [entry];
+  await settled();
+  assert.equal(app.draft.value.text.choice, '原聊天的答案');
+});
+
+test('切换到可答或只读请求后，新卡片的选择器保留焦点，原问题保留答案', async t => {
+  for (const replySupported of [true, false]) {
+    const entry = question(), next = question({ id: 'next', replySupported });
+    const { app, document, restoreEditor } = await openQuestionFromEditor(t, [entry, next]);
+    app.draft.value.text.choice = '未提交的作答';
+    const picker = { focus() { document.activeElement = picker; } };
+    // 按 requestKey 换卡，渲染完成后两个模板引用都指向新卡片。
+    vue.watch(app.active, () => {
+      app.panel.value = vue.markRaw({ ownerDocument: document, contains: node => node === picker });
+      app.requestPicker.value = picker;
+    }, { flush: 'post', once: true });
+    if (replySupported) app.minimize();
+    await app.selectRequest({ target: { value: next.id } });
+    await settled();
+    assert.equal(app.active.value.id, next.id);
+    assert.equal(restoreEditor.mock.callCount(), 0, '换卡期间也不能短暂抢回焦点');
+    assert.equal(document.activeElement, picker);
+    assert.equal(app.replies.drafts[entry.id].text.choice, '未提交的作答');
+  }
+});
+
 test('连接恢复时正在编辑，保留原请求答案并等待主动展开', async t => {
   const f = fixture(t, [question()]);
   f.app.draft.value.text.details = '保留答案';

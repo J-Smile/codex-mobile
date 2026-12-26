@@ -106,7 +106,7 @@ function returnFocus(toOpener = false) {
     if (thread !== props.threadId || (active.value?.replySupported && !inactive.value && !minimized.value)) return;
     const document = section?.ownerDocument;
     const focused = document?.activeElement;
-    if (focused && focused !== document?.body && !section?.contains(focused) && !panel.value?.contains(focused)) return;
+    if (focused && focused !== document?.body && !section?.contains(focused)) return;
     if (restore) restore();
     else if (toOpener) reopen.value?.focus({ preventScroll: true });
   });
