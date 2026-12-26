@@ -16,10 +16,12 @@ function response(url, overrides = {}) {
   const parsed = new URL(url, 'http://fixture');
   const base = { status: 'ready', generatedAt: '2026-12-05T00:00:00Z', periodEnd: '2026-12-05', refreshing: false,
     period: parsed.searchParams.get('period'), date: parsed.searchParams.get('date'), coverage };
-  const item = { threadId: 'T1', title: '测试对话', metrics };
-  return { ...base, ...(parsed.pathname === '/api/usage/threads'
-    ? { items: [item], nextCursor: 'next' }
-    : { scope: { kind: 'local' }, dataState: 'available', lifetime: metrics, today: metrics, selected: metrics, daily: [], models: [], topThreads: [item] }), ...overrides };
+  const nextPage = parsed.searchParams.has('cursor');
+  const item = { threadId: nextPage ? 'T2' : 'T1', title: '测试对话', metrics };
+  if (parsed.pathname === '/api/usage/threads') return { ...base, items: [item], nextCursor: nextPage ? null : 'next', ...overrides };
+  const scope = parsed.pathname.startsWith('/api/threads/')
+    ? { kind: 'thread', threadId: parsed.pathname.split('/')[3], title: item.title } : { kind: 'local' };
+  return { ...base, scope, dataState: 'available', lifetime: metrics, today: metrics, selected: metrics, daily: [], models: [], topThreads: [item], ...overrides };
 }
 class ApiError extends Error {}
 function fixture(t, respond) {
@@ -39,7 +41,7 @@ function fixture(t, respond) {
   };
   const scope = effectScope();
   const view = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { tab, period, selectedDate, search, scroller, chartScroller, days, hasUnknownDays, entries, nextCursor, threadId, backLabel, listError, appendError, failure, listLoading, listLoaded, data, listData, stale, error, listHasUpdates, compact, integer, selectDate, selectTab, openThread, back, changePeriod, changeSearch, loadThreads, load, visibilityChanged };')(...Object.values(bindings)));
+    + '\nreturn { tab, period, selectedDate, search, scroller, chartScroller, days, hasUnknownDays, entries, nextCursor, threadId, backLabel, listError, appendError, failure, pending, listLoading, listLoaded, data, listData, stale, error, listHasUpdates, compact, integer, selectDate, selectTab, openThread, back, changePeriod, changeSearch, loadThreads, load, visibilityChanged };')(...Object.values(bindings)));
   view.scroller.value = { scrollTop: 0 };
   view.chartScroller.value = { scrollLeft: 0 };
   const unmount = () => { cleanup.splice(0).forEach(fn => fn()); scope.stop(); };
@@ -321,11 +323,7 @@ test('日期筛选贯通概览、列表和单对话，返回时恢复父视图',
 test('多页返回只读一次首页，新快照不混入旧页，手动刷新才替换', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let revision = 0, refreshing = true;
-  const f = fixture(t, url => {
-    const cursor = new URL(url, 'http://fixture').searchParams.get('cursor');
-    return response(url, { generatedAt: `2026-12-05T00:00:0${revision}Z`, refreshing,
-      ...(url.startsWith('/api/usage/threads?') ? { items: [{ threadId: cursor ? 'T2' : 'T1', title: '测试对话', metrics }], nextCursor: cursor ? null : 'next' } : {}) });
-  });
+  const f = fixture(t, url => response(url, { generatedAt: `2026-12-05T00:00:0${revision}Z`, refreshing }));
   f.props.visible = true; await settle(); f.selectTab('threads'); await settle();
   await f.loadThreads(true); await settle();
   assert.deepEqual(f.entries.value.map(row => row.threadId), ['T1', 'T2']);
@@ -400,28 +398,91 @@ test('在概览切换范围后，返回同一快照的对话明细不沿用旧�
   assert.equal(f.appendError.value, '');
 });
 
+test('概览刷新失败后从排行进入单对话，返回只恢复并重试原概览', async t => {
+  let failure = '';
+  const f = fixture(t, url => {
+    if (failure) throw new Error(failure);
+    return response(url);
+  });
+  f.props.visible = true; await settle();
+  f.period.value = '30d'; f.changePeriod(); await settle();
+  const overview = f.data.value;
+  const overviewUrl = f.calls.at(-1).url;
+  failure = '概览刷新失败';
+  await f.load(true);
+  assert.equal(f.failure.value, '概览刷新失败');
+  assert.equal(f.data.value, overview);
+
+  failure = '';
+  f.openThread(f.data.value.topThreads[0]); await settle();
+  assert.equal(f.data.value.scope.threadId, 'T1');
+  assert.equal(f.failure.value, '');
+  failure = '单对话刷新失败';
+  f.period.value = 'today'; f.changePeriod(); await settle();
+  assert.equal(f.failure.value, '单对话刷新失败');
+
+  const before = f.calls.length;
+  assert.equal(f.back(), true); await settle();
+  assert.equal(f.calls.length, before);
+  assert.equal(f.data.value, overview);
+  assert.equal(f.failure.value, '概览刷新失败');
+  assert.equal(f.pending.value, false);
+  failure = '';
+  await f.load(true);
+  assert.deepEqual(f.calls.slice(before).map(call => call.url), [overviewUrl]);
+  assert.equal(f.failure.value, '');
+});
+
+test('单对话读到新快照，返回自动重查概览并用本次错误替换原提示', async t => {
+  let failure = '';
+  const f = fixture(t, url => {
+    if (url.startsWith('/api/threads/')) return response(url, { generatedAt: '2026-12-05T00:00:01Z' });
+    if (failure) throw new Error(failure);
+    return response(url);
+  });
+  f.props.visible = true; await settle();
+  const overview = f.data.value;
+  failure = '上次刷新失败';
+  await f.load(true);
+  assert.equal(f.failure.value, '上次刷新失败');
+  f.openThread(overview.topThreads[0]); await settle();
+  const before = f.calls.length;
+  failure = '重新读取失败';
+  assert.equal(f.back(), true);
+  assert.equal(f.pending.value, true);
+  assert.equal(f.failure.value, '');
+  await settle();
+  assert.deepEqual(f.calls.slice(before).map(call => call.url), [f.calls[0].url]);
+  assert.equal(f.data.value, overview);
+  assert.equal(f.failure.value, '重新读取失败');
+  assert.equal(f.pending.value, false);
+});
+
 test('首屏刷新失败后切入单对话，返回恢复父列表错误和重试入口', async t => {
   let fail = false;
   const f = fixture(t, url => {
     const parsed = new URL(url, 'http://fixture');
     if (fail && parsed.pathname === '/api/usage/threads' && !parsed.searchParams.has('cursor')) throw new Error('首页刷新失败');
-    if (parsed.pathname.startsWith('/api/threads/')) return response(url, { scope: { kind: 'thread', threadId: 'T1', title: '测试对话' } });
-    return response(url, { items: [{ threadId: parsed.searchParams.has('cursor') ? 'T2' : 'T1', title: '测试对话', metrics }], nextCursor: parsed.searchParams.has('cursor') ? null : 'next' });
+    return response(url);
   });
   f.props.visible = true; await settle();
   f.selectTab('threads'); await settle();
+  const listUrl = f.calls.at(-1).url;
   fail = true;
   await f.load(true); await settle();
   assert.equal(f.listError.value, '首页刷新失败');
   assert.equal(f.failure.value, '首页刷新失败');
   f.openThread(f.entries.value[0]); await settle();
-  assert.equal(f.error.value, '');
+  assert.equal(f.failure.value, '');
+  const before = f.calls.length;
   assert.equal(f.back(), true); await settle();
   assert.equal(f.listError.value, '首页刷新失败');
   assert.equal(f.failure.value, '首页刷新失败');
+  assert.equal(f.pending.value, false);
   assert.equal(f.entries.value[0].threadId, 'T1');
   fail = false;
   await f.load(true); await settle();
+  assert.deepEqual(f.calls.slice(before).map(call => call.url), [listUrl]);
   assert.equal(f.listError.value, '');
   assert.equal(f.failure.value, '');
   assert.equal(f.entries.value[0].threadId, 'T1');
@@ -435,8 +496,7 @@ test('更新请求被单对话打断，旧页失败晚到不污染明细或父�
     if (refreshPending && parsed.pathname === '/api/usage/threads' && !parsed.searchParams.has('cursor')) {
       return new Promise((_, reject) => { rejectRefresh = () => reject(new Error('旧页刷新失败')); });
     }
-    if (parsed.pathname.startsWith('/api/threads/')) return response(url, { scope: { kind: 'thread', threadId: 'T1', title: '测试对话' } });
-    return response(url, { items: [{ threadId: parsed.searchParams.has('cursor') ? 'T2' : 'T1', title: '测试对话', metrics }], nextCursor: parsed.searchParams.has('cursor') ? null : 'next' });
+    return response(url);
   });
   f.props.visible = true; await settle();
   f.selectTab('threads'); await settle();
@@ -456,25 +516,32 @@ test('更新请求被单对话打断，旧页失败晚到不污染明细或父�
   assert.equal(f.nextCursor.value, 'next');
 });
 
-test('关闭面板时中止更新并把焦点留在外部入口，迟到失败不抢回焦点', async t => {
+test('关闭面板中止刷新并回到用量入口，迟到失败不抢走随后移开的焦点', async t => {
   let rejectRefresh;
-  const target = { focused: false, closest: () => null, focus() { this.focused = true; } };
+  let refreshing = false;
   const f = fixture(t, url => {
-    const parsed = new URL(url, 'http://fixture');
-    if (parsed.pathname === '/api/usage/threads' && !parsed.searchParams.has('cursor')) {
+    if (refreshing && url.startsWith('/api/usage/threads?')) {
       return new Promise((_, reject) => { rejectRefresh = () => reject(new Error('关闭后旧页失败')); });
     }
     return response(url);
   });
-  f.document.querySelector = () => target;
+  const opener = { closest: () => null, focus() { f.document.activeElement = this; } };
+  f.document.querySelector = selector => selector === '.usage-navigation-button' ? opener : null;
   f.props.visible = true; await settle();
   f.selectTab('threads'); await settle();
+  refreshing = true;
   const pending = f.load(true); await settle();
   assert.equal(f.listLoading.value, true);
   f.props.visible = false; await settle();
+  assert.equal(f.calls.at(-1).signal.aborted, true);
+  assert.equal(f.pending.value, false);
+  assert.equal(f.document.activeElement, opener);
+
+  const otherButton = {};
+  f.document.activeElement = otherButton;
   rejectRefresh();
   await pending; await settle();
-  assert.equal(target.focused, true);
+  assert.equal(f.document.activeElement, otherButton);
   assert.equal(f.listError.value, '');
   assert.equal(f.appendError.value, '');
 });
@@ -497,20 +564,7 @@ test('跨日翻页不拼接旧时间范围，搜索失败保留原列表', async
 
 test('单对话期间快照跨日，返回先检查首页但保留已读旧页', async t => {
   let revision = 0;
-  const f = fixture(t, url => {
-    const parsed = new URL(url, 'http://fixture');
-    const generatedAt = '2026-12-05T00:00:00Z';
-    const periodEnd = revision ? '2026-12-06' : '2026-12-05';
-    if (parsed.pathname.startsWith('/api/threads/')) {
-      return response(url, { generatedAt, periodEnd, scope: { kind: 'thread', threadId: 'T1', title: '测试对话' } });
-    }
-    return response(url, {
-      generatedAt,
-      periodEnd,
-      items: [{ threadId: parsed.searchParams.has('cursor') ? 'T2' : 'T1', title: '测试对话', metrics }],
-      nextCursor: parsed.searchParams.has('cursor') ? null : 'next',
-    });
-  });
+  const f = fixture(t, url => response(url, { periodEnd: revision ? '2026-12-06' : '2026-12-05' }));
   f.props.visible = true; await settle();
   f.selectTab('threads'); await settle();
   await f.loadThreads(true); await settle();
