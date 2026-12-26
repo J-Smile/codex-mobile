@@ -47,7 +47,9 @@ function readDrafts(): Record<string, DraftImage[]> {
 export function useImageAttachments(options: { draftKey: () => string }) {
   const scopedStorageKey = desktopStorageKey(storageKey);
   const drafts = reactive(readDrafts());
-  const error = ref('');
+  const selectionErrors = reactive(new Map<string, string>());
+  const storageError = ref('');
+  const error = computed(() => storageError.value || selectionErrors.get(options.draftKey()) || '');
   const controllers = new Map<string, AbortController>();
   const files = new Map<string, File>();
   let disposed = false;
@@ -68,8 +70,14 @@ export function useImageAttachments(options: { draftKey: () => string }) {
     return JSON.stringify(saved);
   });
   function saveDrafts() {
-    try { localStorage.setItem(scopedStorageKey, serializedDrafts.value); return true; }
-    catch { error.value = '图片已上传，但浏览器未能保存图片草稿。'; return false; }
+    try {
+      localStorage.setItem(scopedStorageKey, serializedDrafts.value);
+      storageError.value = '';
+      return true;
+    } catch {
+      storageError.value = '图片已上传，但浏览器未能保存图片草稿。';
+      return false;
+    }
   }
   watch(serializedDrafts, saveDrafts, { flush: 'sync' });
 
@@ -100,14 +108,14 @@ export function useImageAttachments(options: { draftKey: () => string }) {
   async function add(selected: Iterable<File>) {
     const key = options.draftKey();
     if (disposed || !key) return;
-    error.value = '';
+    selectionErrors.delete(key);
     const additions: { entry: DraftImage; file: File }[] = [];
     for (const file of selected) {
+      if (drafts[key]?.length >= 20) { selectionErrors.set(key, '每条消息最多添加 20 张图片。'); break; }
+      if (file.size > maxImageBytes) { selectionErrors.set(key, '每张图片不能超过 20 MB。'); continue; }
+      if (file.type && !supportedTypes.has(file.type)) { selectionErrors.set(key, '请选择 PNG、JPEG、WebP 或 GIF 图片。'); continue; }
       drafts[key] ||= [];
       const current = drafts[key]!;
-      if (current.length >= 20) { error.value = '每条消息最多添加 20 张图片。'; break; }
-      if (file.size > maxImageBytes) { error.value = '每张图片不能超过 20 MB。'; continue; }
-      if (file.type && !supportedTypes.has(file.type)) { error.value = '请选择 PNG、JPEG、WebP 或 GIF 图片。'; continue; }
       current.push({ id: 'upload-' + crypto.randomUUID(), name: file.name, size: file.size, type: file.type,
         url: '', previewUrl: URL.createObjectURL(file), status: 'uploading' });
       additions.push({ entry: current[current.length - 1]!, file });
@@ -117,6 +125,7 @@ export function useImageAttachments(options: { draftKey: () => string }) {
   }
 
   function clear(key = options.draftKey(), ids?: string[]) {
+    if (!ids) selectionErrors.delete(key);
     const current = drafts[key];
     if (!current) return;
     const remaining: DraftImage[] = [];
@@ -140,7 +149,8 @@ export function useImageAttachments(options: { draftKey: () => string }) {
 
   function clearAll() {
     for (const key of Object.keys(drafts)) clear(key);
-    error.value = '';
+    selectionErrors.clear();
+    storageError.value = '';
   }
 
   async function retry(id: string) {
