@@ -90,7 +90,7 @@ if (props.compact) {
     window.addEventListener('resize', closeSummary, { signal: controller.signal });
     window.addEventListener('scroll', onScroll, { capture: true, signal: controller.signal });
     const composer = trigger.value?.closest<HTMLElement>('.composer-region');
-    const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => positionSummary()) : undefined;
+    const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => { if (summaryOpen.value) positionSummary(); }) : undefined;
     if (trigger.value) resizeObserver?.observe(trigger.value);
     if (composer) resizeObserver?.observe(composer);
     cleanup(() => {

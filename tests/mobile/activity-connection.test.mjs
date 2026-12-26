@@ -95,7 +95,7 @@ test('文件摘要同轮清空先复位浮层、展开和焦点，恢复路径�
   let hidden = 0, focused = 0;
   const panel = { nodeType: 1, hidePopover() { hidden++; }, contains(node) { return node === panel; }, focus() {} };
   f.app.content.value = panel;
-  f.app.trigger.value = { focus() { focused++; }, getBoundingClientRect() { return { left: 100, top: 500, right: 140, bottom: 540, width: 40, height: 40 }; } };
+  f.app.trigger.value = { focus() { focused++; }, getBoundingClientRect() { return { left: 100, top: 500, right: 140, bottom: 540, width: 40, height: 40 }; }, closest() { return null; } };
   globalThis.document.activeElement = panel;
   f.app.expandedFiles.add('b.ts');
   f.app.summaryOpen.value = true;
@@ -131,19 +131,22 @@ test('文件浮层只为真实祖先滚动定位，跳过浮层内部和无关�
   });
   const f = fixture(t, 'FileChangeSummary', { items: [{ id: 'file', type: 'fileChange', status: 'completed', changes: [{ path: 'a.ts' }] }], compact: true });
   let reads = 0;
-  const trigger = { getBoundingClientRect() { reads++; return { left: 100, top: 500, right: 140, bottom: 540, width: 40, height: 40 }; } };
+  const trigger = { getBoundingClientRect() { reads++; return { left: 100, top: 500, right: 140, bottom: 540, width: 40, height: 40 }; }, closest() { return null; } };
   const internal = { nodeType: 1 };
   const panel = { contains(node) { return node === internal; } };
   const unrelated = { nodeType: 1, contains() { return false; } };
-  const ancestor = { nodeType: 1, contains(node) { return node === trigger; } };
   f.app.trigger.value = trigger;
   f.app.content.value = panel;
+  const ancestor = { nodeType: 1, contains(node) { return node === f.app.trigger.value; } };
   f.app.summaryOpen.value = true;
-  f.app.onScroll({ target: internal });
-  f.app.onScroll({ target: unrelated });
-  assert.equal(reads, 0, '浮层内部和无关滚动不应读取入口位置');
-  f.app.onScroll({ target: ancestor });
-  assert.equal(reads, 1, '真实祖先滚动仍需读取入口位置');
+  return vue.nextTick().then(() => {
+    const onScroll = getEventListeners(window, 'scroll')[0];
+    onScroll({ target: internal });
+    onScroll({ target: unrelated });
+    assert.equal(reads, 0, '浮层内部和无关滚动不应读取入口位置');
+    onScroll({ target: ancestor });
+    assert.equal(reads, 1, '真实祖先滚动仍需读取入口位置');
+  });
 });
 
 test('断线的执行摘要等待同步，保持缓存状态和展开选择，恢复后重新显示执行状态', t => {
