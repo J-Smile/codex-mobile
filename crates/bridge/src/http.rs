@@ -12,7 +12,7 @@ use crate::{
     paths::Paths,
     relay::RemoteAccess,
     session::Session,
-    state::{summarize_snapshot, text_append},
+    state::{summarize_snapshot, text_append, ItemWindow},
     submissions::Submissions,
     updates::Updates,
     usage::{Usage, UsageQuery},
@@ -1110,13 +1110,18 @@ impl Bridge {
             )),
             ("item", Method::GET) => {
                 let item_id = query.get("itemId").map(String::as_str).unwrap_or("");
-                let item = match self.desktop.live_item(id, item_id).await {
-                    Some(item) => Some(item),
-                    None => self.history.item(id, item_id)?,
-                }
-                .ok_or_else(|| BridgeError::new(404, "该输出还未保存，请稍后重试。"))?;
-                let item =
-                    crate::state::item_at_version(item, query.get("version").map(String::as_str))?;
+                let version = query.get("version").map(String::as_str);
+                let item = if let Some(item) = self.desktop.live_item(id, item_id).await {
+                    item
+                } else if let Some(item) = self.history.item(id, item_id)? {
+                    item
+                } else {
+                    self.desktop
+                        .poll_body(id, item_id)
+                        .await
+                        .ok_or_else(|| BridgeError::new(404, "该输出还未保存，请稍后重试。"))?
+                };
+                let item = crate::state::item_at_version(item, version)?;
                 Ok(json_response(200, json!({"item":item})))
             }
             ("attachment", Method::GET | Method::HEAD) => {
@@ -1213,9 +1218,9 @@ impl Bridge {
                     break;
                 } else if let Some(data) = view.data {
                     let same = baseline.as_ref().is_some_and(|(epoch, revision)| *epoch == view.epoch && *revision == view.revision);
-                    let mut payload = json!({"scope":"catalog","epoch":view.epoch,"revision":view.revision,"mode":if same {"ready"} else {"snapshot"}});
-                    if !same { payload["data"] = data.as_ref().clone(); }
-                    if sender.send(Ok(event("scope", &payload))).await.is_err() { break; }
+                    let update = ViewEvent::catalog(&view.epoch, view.revision, (!same).then_some(data.as_ref()));
+                    drop(data);
+                    if sender.send(Ok(update)).await.is_err() { break; }
                     baseline = Some((view.epoch, view.revision));
                 }
                 loop {
@@ -1300,46 +1305,66 @@ impl Bridge {
         cursor: Option<&str>,
         item_window: bool,
     ) -> Result<Value> {
-        if item_window {
-            if let Some(cursor) = cursor {
-                let cursor = crate::history::decode_cursor(cursor)?;
-                if let Some(mut page) = self.desktop.live_page_before(id, &cursor).await {
-                    if page["turns"]
-                        .as_array()
-                        .is_some_and(|turns| !turns.is_empty())
-                    {
-                        if page["nextCursor"].is_null() {
-                            page["nextCursor"] =
-                                json!(self.history.window_history_cursor(&page)?);
-                        }
-                        return Ok(page);
-                    }
+        let page = if item_window {
+            let position = cursor.map(crate::history::decode_cursor).transpose()?;
+            if let Some(position) = &position {
+                if let Some(page) = self.desktop.live_page_before(id, position).await? {
+                    return Ok(page);
                 }
             }
-        }
-        let page = if item_window {
-            self.history.item_page(id, cursor)
+            self.history.item_page_before(id, position.as_ref(), None)
         } else {
             self.history.page(id, cursor, 5)
         };
         match page {
             Ok(page) => Ok(page),
-            Err(error) if error.status == 404 && item_window && cursor.is_some() => self
-                .desktop
-                .live_page_before(id, &crate::history::decode_cursor(cursor.unwrap())?)
-                .await
-                .ok_or(error),
             Err(error) if error.status == 404 && cursor.is_none() => {
                 let mut snapshot = self.desktop.snapshot(id).await?;
                 snapshot["nextCursor"] = Value::Null;
                 Ok(if item_window {
-                    crate::state::window_snapshot(snapshot, None)
+                    ItemWindow::default().snapshot(snapshot, None)
                 } else {
                     snapshot
                 })
             }
             Err(error) => Err(error),
         }
+    }
+    fn stream_window(
+        &self,
+        window: &mut ItemWindow,
+        snapshot: Value,
+        previous: Option<&Value>,
+    ) -> Value {
+        fn boundary(turn: &Value) -> (&Value, &Value, &Value, usize) {
+            (
+                &turn["id"],
+                &turn["status"],
+                &turn["items"][0]["id"],
+                turn["items"].as_array().unwrap().len(),
+            )
+        }
+        let mut snapshot = window.snapshot(snapshot, previous);
+        // 纯正文增量不读库。新条目或轮次状态变化时，检查首屏之后才落库的摘要。
+        let current = snapshot["turns"].as_array().into_iter().flatten();
+        let old = previous
+            .into_iter()
+            .flat_map(|view| view["turns"].as_array().into_iter().flatten());
+        if previous.is_some_and(|view| view["connection"] == snapshot["connection"])
+            && current.map(boundary).eq(old.map(boundary))
+        {
+            return snapshot;
+        }
+        let Ok(prefixes) = self
+            .history
+            .window_history_cursor(&mut snapshot, crate::history::WindowSource::Stream(window))
+        else {
+            return snapshot;
+        };
+        if prefixes.is_empty() {
+            return snapshot;
+        }
+        window.prepend_saved(snapshot, prefixes, previous)
     }
     async fn events(
         self: &Arc<Self>,
@@ -1369,15 +1394,7 @@ impl Bridge {
                     .is_some_and(|checkpoint| checkpoint.starts_with(&version))
                 {
                     // 同版本只核对授权、队列及元数据，不克隆、摘要或读取正文历史。
-                    let mut metadata = Value::Object(
-                        snapshot
-                            .as_object()
-                            .unwrap()
-                            .iter()
-                            .filter(|(key, _)| key.as_str() != "turns")
-                            .map(|(key, value)| (key.clone(), value.clone()))
-                            .collect(),
-                    );
+                    let mut metadata = snapshot_metadata(snapshot);
                     if item_window {
                         metadata["itemWindow"] = json!(true);
                     }
@@ -1390,7 +1407,7 @@ impl Bridge {
             }
         }
         let needs_baseline = resumed.is_some();
-        let mut history = if native || needs_baseline {
+        let history = if native || needs_baseline {
             Value::Null
         } else {
             let mut page = self.thread_page(id, None, item_window).await?;
@@ -1458,37 +1475,38 @@ impl Bridge {
         } else {
             live.borrow_and_update().clone()
         };
-        if native && !needs_baseline {
-            history = match &view.snapshot {
-                Some(snapshot) => snapshot.as_ref().clone(),
-                None => {
-                    let mut page = self.thread_page(id, None, item_window).await?;
-                    page["connection"] = json!("history");
-                    page
-                }
-            };
-        }
-        let mut initial = resumed.unwrap_or_else(|| history.clone());
-        if let Some(snapshot) = view
-            .snapshot
-            .as_ref()
-            .filter(|_| !native && !needs_baseline)
-        {
-            let mut turns = IndexMap::<String, Value>::new();
-            for turn in history["turns"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .chain(snapshot["turns"].as_array().into_iter().flatten())
-            {
-                if let Some(id) = turn["id"].as_str() {
-                    turns.insert(id.into(), turn.clone());
-                }
+        // 原生首帧已由同一订阅校验归属，保留共享快照作为降级来源。
+        let history = match &view.snapshot {
+            Some(snapshot) if native && !needs_baseline => Arc::clone(snapshot),
+            None if native && !needs_baseline => {
+                let mut page = self.thread_page(id, None, item_window).await?;
+                page["connection"] = json!("history");
+                Arc::new(page)
             }
-            initial = snapshot.as_ref().clone();
-            initial["turns"] = json!(turns.into_values().collect::<Vec<_>>());
-            initial["nextCursor"] = history["nextCursor"].clone();
-        }
+            _ => Arc::new(history),
+        };
+        let mut initial = match (resumed, &view.snapshot) {
+            (Some(metadata), _) => metadata,
+            (None, Some(snapshot)) if !native => {
+                // 先按 ID 合并引用，实时轮覆盖同 ID 历史轮，最后只复制一次入选内容。
+                let mut turns = IndexMap::new();
+                for turn in history["turns"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(snapshot["turns"].as_array().into_iter().flatten())
+                {
+                    if let Some(id) = turn["id"].as_str() {
+                        turns.insert(id, turn);
+                    }
+                }
+                let mut merged = snapshot_metadata(snapshot);
+                merged["turns"] = Value::Array(turns.into_values().cloned().collect());
+                merged["nextCursor"] = history["nextCursor"].clone();
+                merged
+            }
+            _ => history.as_ref().clone(),
+        };
         if !needs_baseline {
             initial = self.enrich(id, initial, &view).await;
         }
@@ -1506,12 +1524,9 @@ impl Bridge {
             }
             initial["changedFileCount"] = json!(files.len());
         }
+        let mut window = ItemWindow::default();
         if item_window && !needs_baseline {
-            initial = crate::state::window_snapshot(initial, None);
-            if initial["nextCursor"].is_null() {
-                initial["nextCursor"] =
-                    json!(self.history.window_history_cursor(&initial).ok().flatten());
-            }
+            initial = self.stream_window(&mut window, initial, None);
         }
         if parts {
             crate::state::defer_snapshot(&mut initial, None);
@@ -1561,6 +1576,7 @@ impl Bridge {
             let mut needs_baseline = needs_baseline;
             let mut checkpoint_context = context;
             let epoch = view.epoch.clone();
+            let mut previous_owner = view.owner;
             let mut previous=Arc::new(initial);let mut previous_revision=view.revision;let mut text_positions=text_positions_for_snapshot(&previous);let mut previous_error=view.error.clone();let mut previous_queue=view.queue;let mut previous_queue_error=view.queue_error;let mut heartbeat=tokio::time::interval(Duration::from_secs(15));heartbeat.tick().await;
             let mut notification: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = None;
             let mut pending_notification: Option<Arc<Value>> = None;
@@ -1622,17 +1638,20 @@ impl Bridge {
                     }
                     continue;
                 }
+                let source = view.snapshot.as_deref().unwrap_or(&history);
+                let mut snapshot = this.enrich(&thread, source.clone(), &view).await;
+                // 换连接后从当前来源重新定位，不把上一连接补入的条目带进新窗口。
+                let window_baseline = (view.owner == previous_owner).then_some(previous.as_ref());
+                if window_baseline.is_none() { previous_owner = view.owner.clone(); }
                 if view.error.is_some(){
-                    let mut snapshot=this.enrich(&thread,view.snapshot.as_deref().cloned().unwrap_or_else(||history.clone()),&view).await;
                     snapshot["connection"]=json!("history");snapshot["capabilities"]["send"]=json!(false);
-                    if item_window { snapshot = crate::state::window_snapshot(snapshot, Some(&previous)); }
+                    if item_window { snapshot = this.stream_window(&mut window, snapshot, window_baseline); }
                     if parts { crate::state::defer_snapshot(&mut snapshot, Some(&previous)); }
                     checkpoint_context = self::checkpoint_context(&snapshot);
                     if resumable { snapshot["checkpoint"] = json!(format!("{epoch}:{}:{checkpoint_context}", view.revision)); }
                     if sender.send(Ok(event("snapshot",&snapshot))).await.is_err(){break;}
                     needs_baseline=false;previous_revision=view.revision;text_positions=text_positions_for_snapshot(&snapshot);previous=Arc::new(snapshot);continue;
                 }
-                let mut snapshot=this.enrich(&thread,view.snapshot.as_deref().cloned().unwrap_or_else(||history.clone()),&view).await;
                 let notification_snapshot = item_window.then(|| Arc::new(snapshot.clone()));
                 if item_window {
                     if let Some(files) = &mut changed_files {
@@ -1641,7 +1660,7 @@ impl Bridge {
                         }
                         snapshot["changedFileCount"] = json!(files.len());
                     }
-                    snapshot = crate::state::window_snapshot(snapshot, Some(&previous));
+                    snapshot = this.stream_window(&mut window, snapshot, window_baseline);
                 }
                 if parts { crate::state::defer_snapshot(&mut snapshot, Some(&previous)); }
                 checkpoint_context = self::checkpoint_context(&snapshot);
@@ -1898,6 +1917,31 @@ fn event(name: &str, value: &Value) -> ViewEvent {
     }
 }
 impl ViewEvent {
+    fn catalog(epoch: &str, revision: u64, data: Option<&Value>) -> Self {
+        // 直接序列化借用的目录，慢客户端排队时不占用共享快照。
+        #[derive(serde::Serialize)]
+        struct Payload<'a> {
+            scope: &'static str,
+            epoch: &'a str,
+            revision: u64,
+            mode: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            data: Option<&'a Value>,
+        }
+        let payload = Payload {
+            scope: "catalog",
+            epoch,
+            revision,
+            mode: if data.is_some() { "snapshot" } else { "ready" },
+            data,
+        };
+        Self {
+            name: "scope".into(),
+            data: serde_json::to_string(&payload).unwrap(),
+            checkpoint: None,
+        }
+    }
+
     fn parts(self, enabled: bool) -> impl Iterator<Item = Event> {
         let split = enabled && self.data.len() > 15 * 1024;
         let mut offset = 0;
@@ -1964,6 +2008,18 @@ fn record_file_change(files: &mut HashSet<String>, item: &Value) {
 }
 
 type TextPositions = HashMap<(String, String), (usize, usize)>;
+
+fn snapshot_metadata(snapshot: &Value) -> Value {
+    Value::Object(
+        snapshot
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.as_str() != "turns")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
 
 fn checkpoint_context(snapshot: &Value) -> String {
     crate::digest(
@@ -2164,6 +2220,22 @@ fn stream_update(
             return Some(compact);
         }
     }
+    // 手机增量保留未传字段。补齐任一轮后，显式清除旧的缺页标记。
+    for old in previous["turns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|turn| turn["itemsPartial"] == true)
+    {
+        if let Some(turn) = result["turns"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|turn| turn["id"] == old["id"] && turn["itemsPartial"].is_null())
+        {
+            turn["itemsPartial"] = json!(false);
+        }
+    }
     result["updates"] = json!(updates);
     if let Some(count) = changed_files.map(|files| files.len()) {
         if Some(count) != previous_file_count {
@@ -2179,6 +2251,22 @@ fn stream_update(
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[test]
+    fn catalog_stream_sends_data_only_for_a_new_snapshot() {
+        let data = json!({"threads":[{"id":"chat","title":"标题\\\"🙂"}],"projects":[]});
+        let snapshot = ViewEvent::catalog("epoch", 7, Some(&data));
+        assert_eq!(snapshot.name, "scope");
+        assert_eq!(
+            serde_json::from_str::<Value>(&snapshot.data).unwrap(),
+            json!({"scope":"catalog","epoch":"epoch","revision":7,"mode":"snapshot","data":data})
+        );
+        let ready = ViewEvent::catalog("epoch", 7, None);
+        assert_eq!(
+            serde_json::from_str::<Value>(&ready.data).unwrap(),
+            json!({"scope":"catalog","epoch":"epoch","revision":7,"mode":"ready"})
+        );
+    }
 
     #[tokio::test]
     async fn large_events_are_bounded_and_only_final_part_advances_checkpoint() {
@@ -2215,6 +2303,316 @@ mod stream_tests {
         assert_eq!(serde_json::from_str::<Value>(&joined).unwrap(), original);
         assert_eq!(event("snapshot", &original).parts(false).count(), 1);
         assert_eq!(event("heartbeat", &json!({})).parts(true).count(), 1);
+    }
+
+    #[test]
+    fn stream_window_distinguishes_saved_prefixes_from_clipped_items_and_older_turns() {
+        let f = crate::test_support::Fixture::new();
+        let app = Bridge::open(f.paths.clone(), ServiceConfig::default(), false).unwrap();
+        let db =
+            rusqlite::Connection::open(f.paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+        db.execute_batch(r#"INSERT INTO thread_turns VALUES
+              ('other','old',1,'completed',NULL,1,2),
+              ('other','t',2,'inProgress',NULL,2,NULL);
+            INSERT INTO thread_items VALUES
+              ('other','t','s',1,'{"id":"s","type":"reasoning","summary":[]}', 'reasoning',1),
+              ('other','t','v',2,'{"id":"v","type":"agentMessage","text":"正文"}', 'agentMessage',2);"#).unwrap();
+        let source = json!({"thread":{"id":"other"},"turns":[{"id":"t","items":[
+            {"id":"v","type":"agentMessage","text":"正文"}
+        ]}]});
+        let older_only = app.stream_window(&mut ItemWindow::default(), source.clone(), None);
+        assert!(older_only["nextCursor"].is_string());
+        assert_ne!(older_only["turns"][0]["itemsPartial"], true);
+
+        db.execute(
+            "UPDATE thread_items SET item_json=json_set(item_json,'$.summary',json_array('摘要'))
+                    WHERE thread_id='other' AND item_id='s'",
+            [],
+        )
+        .unwrap();
+        let mut window = ItemWindow::default();
+        let initial = app.stream_window(&mut window, source.clone(), None);
+        assert_eq!(initial["turns"][0]["itemsPartial"], true);
+        let cursor = initial["nextCursor"].as_str().unwrap();
+        let prefix = app.history.item_page("other", Some(cursor)).unwrap();
+        assert_eq!(prefix["turns"][1]["items"][0]["summary"], json!(["摘要"]));
+        let reads = app.history.body_reads.load(Ordering::Relaxed);
+        let same = app.stream_window(&mut window, source.clone(), Some(&initial));
+        assert_eq!(same, initial);
+        assert_eq!(app.history.body_reads.load(Ordering::Relaxed), reads);
+
+        let multiple = json!({"thread":{"id":"other"},"turns":[
+            {"id":"live","items":[{"id":"old-message"}]},source["turns"][0],
+            {"id":"recent","items":[{"id":"latest"}]}
+        ]});
+        let mut multi_window = ItemWindow::default();
+        let recent = app.stream_window(&mut multi_window, multiple.clone(), None);
+        assert_eq!(recent["turns"][0], multiple["turns"][0]);
+        assert_eq!(recent["turns"][1]["items"][0]["summary"], json!(["摘要"]));
+        assert_eq!(recent["turns"][1]["items"][1]["id"], "v");
+        assert_eq!(recent["turns"][2]["id"], "recent");
+        let reads = app.history.body_reads.load(Ordering::Relaxed);
+        assert_eq!(
+            app.stream_window(&mut multi_window, multiple, Some(&recent)),
+            recent
+        );
+        assert_eq!(app.history.body_reads.load(Ordering::Relaxed), reads);
+
+        let mut reordered = json!({"thread":{"id":"other"},"turns":[
+            {"id":"first","items":[{"id":"a"}]},
+            {"id":"t","items":[{"id":"v"},{"id":"pending"}]}
+        ]});
+        let mut reordered_window = ItemWindow::default();
+        let before = app.stream_window(&mut reordered_window, reordered.clone(), None);
+        reordered["turns"][1]["items"][1] = json!({"id":"s","type":"reasoning","summary":["实时"]});
+        let after = app.stream_window(&mut reordered_window, reordered, Some(&before));
+        assert_eq!(after["turns"][1]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(after["turns"][1]["items"][0]["id"], "v");
+        assert_eq!(after["turns"][1]["items"][1]["summary"], json!(["实时"]));
+
+        // 实时源先补了另一条尚未入库的摘要，不能把已加载的 s 当作已被替代。
+        let mut lagging = source.clone();
+        lagging["turns"][0]["items"].as_array_mut().unwrap().insert(
+            0,
+            json!({"id":"late","type":"reasoning","summary":["新摘要"]}),
+        );
+        let mut lagging_window = ItemWindow::default();
+        let next = app.stream_window(&mut lagging_window, lagging.clone(), Some(&initial));
+        let delta = stream_update(&initial, &next, TextAppends::Compact, None).unwrap();
+        assert_eq!(delta["turns"][0]["itemOrder"], json!(["late", "v"]));
+        assert_eq!(delta["turns"][0]["itemsPartial"], true);
+        let position = crate::history::decode_cursor(next["nextCursor"].as_str().unwrap()).unwrap();
+        assert_eq!(position["itemId"], "late");
+        let saved = app
+            .history
+            .item_window("other", Some(&position), 1, Some(&lagging["turns"][0]))
+            .unwrap();
+        assert_eq!(saved["turns"], json!([prefix["turns"][1]]));
+        assert_eq!(
+            app.history
+                .item_page("other", next["nextCursor"].as_str())
+                .unwrap_err()
+                .status,
+            404
+        );
+        let reads = app.history.body_reads.load(Ordering::Relaxed);
+        assert_eq!(
+            app.stream_window(&mut lagging_window, lagging, Some(&next)),
+            next
+        );
+        assert_eq!(app.history.body_reads.load(Ordering::Relaxed), reads);
+
+        let mut latest = source;
+        latest["turns"][0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"id":"s","type":"reasoning","summary":["摘要"]}));
+        let next = app.stream_window(&mut window, latest.clone(), Some(&same));
+        let delta = stream_update(&same, &next, TextAppends::Compact, None).unwrap();
+        assert_eq!(delta["turns"][0]["itemOrder"], json!(["s", "v"]));
+        assert_eq!(delta["turns"][0]["itemsPartial"], false);
+        assert_eq!(delta["updates"][0]["item"]["summary"], json!(["摘要"]));
+        assert!(next["nextCursor"].is_string());
+        assert_eq!(
+            app.history.item_page("other", Some(cursor)).unwrap(),
+            prefix
+        );
+
+        let mut window = ItemWindow::default();
+        latest["turns"][0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .extend((1..40).map(|n| json!({"id":format!("tail-{n}")})));
+        let clipped = app.stream_window(&mut window, latest.clone(), None);
+        assert_eq!(clipped["turns"][0]["items"][0]["id"], "v");
+        // 真实裁切点之前新增的摘要留给原游标读取，不移动正在追加的窗口。
+        latest["turns"][0]["items"].as_array_mut().unwrap().insert(
+            1,
+            json!({"id":"late","type":"reasoning","summary":["新摘要"]}),
+        );
+        latest["turns"][0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"new"}));
+        let next = app.stream_window(&mut window, latest, Some(&clipped));
+        assert_eq!(next["turns"][0]["items"][0]["id"], "v");
+        assert_eq!(next["turns"][0]["items"].as_array().unwrap().len(), 41);
+        assert_eq!(next["nextCursor"], clipped["nextCursor"]);
+
+        // 刚好裁在两轮之间时，原游标来自内存。本轮的摘要补齐后仍可回到未落库的上一轮。
+        db.execute(
+            "DELETE FROM thread_turns WHERE thread_id='other' AND turn_id='old'",
+            [],
+        )
+        .unwrap();
+        let mut source = clipped;
+        source.as_object_mut().unwrap().shift_remove("nextCursor");
+        source["turns"][0]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("itemsPartial");
+        source["turns"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"id":"live","items":[]}));
+        let mut window = ItemWindow::default();
+        let initial = app.stream_window(&mut window, source.clone(), None);
+        assert_eq!(initial["turns"][0]["itemsPartial"], true);
+        source["turns"][1]["items"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"id":"s","type":"reasoning","summary":["摘要"]}));
+        let next = app.stream_window(&mut window, source, Some(&initial));
+        assert_eq!(next["turns"][0]["items"][0]["id"], "s");
+        assert_ne!(next["turns"][0]["itemsPartial"], true);
+        let cursor = crate::history::decode_cursor(next["nextCursor"].as_str().unwrap()).unwrap();
+        assert_eq!(cursor["itemId"], "s");
+    }
+
+    #[test]
+    fn saved_middle_summary_survives_a_clipped_start_updates_and_reopening() {
+        let f = crate::test_support::Fixture::new();
+        let app = Bridge::open(f.paths.clone(), ServiceConfig::default(), false).unwrap();
+        let db =
+            rusqlite::Connection::open(f.paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+        db.execute_batch(r#"INSERT INTO thread_turns VALUES
+              ('other','t1',1,'completed',NULL,1,2),
+              ('other','t2',2,'completed',NULL,2,3);
+            WITH RECURSIVE ids(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM ids WHERE n<49)
+            INSERT INTO thread_items SELECT 'other','t1','o'||n,n,
+              json_object('id','o'||n,'type','agentMessage','text','正文'||n),'agentMessage',n FROM ids;
+            INSERT INTO thread_items VALUES
+              ('other','t2','b',2,'{"id":"b","type":"agentMessage","text":"回复"}','agentMessage',2);"#).unwrap();
+        let older: Vec<_> = (0..50)
+            .map(|n| json!({"id":format!("o{n}"),"type":"agentMessage","text":format!("正文{n}")}))
+            .collect();
+        let mut source = json!({"thread":{"id":"other"},"connection":"live","turns":[
+            {"id":"t1","items":older},
+            {"id":"t2","items":[{"id":"b","type":"agentMessage","text":"回复"}]},
+            {"id":"t3","status":"inProgress","items":[{"id":"c"}]}
+        ]});
+        let mut window = ItemWindow::default();
+        let initial = app.stream_window(&mut window, source.clone(), None);
+        assert_eq!(initial["turns"][0]["items"][0]["id"], "o12");
+        assert_eq!(initial["turns"][0]["itemsPartial"], true);
+        let mut reconnect = ItemWindow::default();
+        let mut restored = app.stream_window(&mut reconnect, source.clone(), None);
+        restored["connection"] = json!("history");
+        let mut shifted = ItemWindow::default();
+        let displayed = app.stream_window(&mut shifted, source.clone(), None);
+        let cursor = initial["nextCursor"].as_str().unwrap();
+        let in_flight = app.history.item_page("other", Some(cursor)).unwrap();
+        assert_eq!(in_flight["turns"][0]["items"], json!(&older[..12]));
+
+        // 首屏之后才落库。旧游标只会返回 o0..o11，不能用它补 t2 的缺口。
+        db.execute_batch(r#"INSERT INTO thread_items VALUES
+            ('other','t2','s',1,'{"id":"s","type":"reasoning","summary":["已保存"],"content":["隐藏正文"]}','reasoning',1);"#).unwrap();
+        let reads = app.history.body_reads.load(Ordering::Relaxed);
+        assert_eq!(
+            app.stream_window(&mut window, source.clone(), Some(&initial)),
+            initial
+        );
+        assert_eq!(app.history.body_reads.load(Ordering::Relaxed), reads);
+        let recovered = app.stream_window(&mut reconnect, source.clone(), Some(&restored));
+        assert_eq!(recovered["turns"][1]["items"][0]["id"], "s");
+
+        source["turns"][2]["status"] = json!("completed");
+        let updated = app.stream_window(&mut window, source.clone(), Some(&initial));
+        let delta = stream_update(&initial, &updated, TextAppends::Compact, None).unwrap();
+        assert_eq!(updated["turns"][0], initial["turns"][0]);
+        assert_eq!(updated["nextCursor"], cursor);
+        assert_eq!(delta["turns"][1]["itemOrder"], json!(["s", "b"]));
+        assert_eq!(delta["updates"][0]["item"]["summary"], json!(["已保存"]));
+        assert!(!delta.to_string().contains("隐藏正文"));
+        assert_eq!(
+            app.history.item_page("other", Some(cursor)).unwrap(),
+            in_flight
+        );
+        let reads = app.history.body_reads.load(Ordering::Relaxed);
+        assert_eq!(
+            app.stream_window(&mut window, source.clone(), Some(&updated)),
+            updated
+        );
+        assert_eq!(app.history.body_reads.load(Ordering::Relaxed), reads);
+
+        // 实时源短暂补齐后又省略了摘要，不能因此删掉仍然可见的已保存条目。
+        let mut with_summary = source.clone();
+        with_summary["turns"][1] = updated["turns"][1].clone();
+        let live = app.stream_window(&mut window, with_summary, Some(&updated));
+        assert_eq!(live, updated);
+        assert_eq!(
+            app.stream_window(&mut window, source.clone(), Some(&live)),
+            updated
+        );
+
+        // 重新打开按 40 条重新裁切，已缓存 o12 的手机仍能按重叠项合并。
+        let reopened = app.stream_window(&mut ItemWindow::default(), source.clone(), None);
+        assert_eq!(reopened["turns"][0]["items"], json!(&older[13..]));
+        assert_eq!(reopened["turns"][0]["itemsPartial"], true);
+        assert_eq!(reopened["turns"][1], updated["turns"][1]);
+        let page = app
+            .history
+            .item_page("other", reopened["nextCursor"].as_str())
+            .unwrap();
+        assert_eq!(page["turns"][0]["items"], json!(&older[..13]));
+
+        // 新帧的原起点不可用，同时追加 t1。补 t2 不能从这一帧移除 t1。
+        let items = source["turns"][0]["items"].as_array_mut().unwrap();
+        items.remove(12);
+        items.push(json!({"id":"o50","type":"agentMessage","text":"继续"}));
+        let next = app.stream_window(&mut shifted, source, Some(&displayed));
+        let delta = stream_update(&displayed, &next, TextAppends::Compact, None).unwrap();
+        assert_eq!(delta["turns"][0]["id"], "t1");
+        assert_eq!(delta["turns"][0]["itemsPartial"], true);
+        assert_eq!(delta["updates"][0]["item"]["id"], "o50");
+        assert_eq!(delta["updates"][1]["item"]["id"], "s");
+        assert_eq!(next["turns"][1], updated["turns"][1]);
+    }
+
+    #[test]
+    fn middle_prefix_uses_the_live_anchor_and_keeps_already_paged_items() {
+        let f = crate::test_support::Fixture::new();
+        let app = Bridge::open(f.paths.clone(), ServiceConfig::default(), false).unwrap();
+        let db =
+            rusqlite::Connection::open(f.paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+        db.execute_batch(r#"INSERT INTO thread_turns VALUES ('other','second',1,'completed',NULL,1,2);
+            INSERT INTO thread_items VALUES
+              ('other','second','s1',1,'{"id":"s1","type":"reasoning","summary":["首条"]}','reasoning',1),
+              ('other','second','b',42,'{"id":"b","type":"agentMessage","text":"正文"}','agentMessage',42);"#).unwrap();
+        let mut source = json!({"thread":{"id":"other"},"turns":[
+            {"id":"first","items":[{"id":"a"}]},
+            {"id":"second","items":[{"id":"b","type":"agentMessage","text":"正文"}]}
+        ]});
+        let mut window = ItemWindow::default();
+        let initial = app.stream_window(&mut window, source.clone(), None);
+        assert_eq!(initial["turns"][1]["items"][0]["id"], "s1");
+        db.execute_batch(r#"WITH RECURSIVE ids(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM ids WHERE n<41)
+            INSERT INTO thread_items SELECT 'other','second','s'||n,n,
+              json_object('id','s'||n,'type','reasoning','summary',json_array(n||'条')),'reasoning',n FROM ids;"#).unwrap();
+        source["turns"][1]["status"] = json!("completed");
+        let latest = app.stream_window(&mut window, source.clone(), Some(&initial));
+        let delta = stream_update(&initial, &latest, TextAppends::Compact, None).unwrap();
+        assert_eq!(latest["turns"][0], initial["turns"][0]);
+        assert_eq!(delta["turns"][1]["itemsPartial"], true);
+        assert_eq!(delta["turns"][1]["itemOrder"][0], "s2");
+        assert_eq!(delta["turns"][1]["itemOrder"][39], "s41");
+        assert_eq!(delta["turns"][1]["itemOrder"][40], "b");
+        assert_eq!(
+            app.stream_window(&mut window, source.clone(), Some(&latest)),
+            latest
+        );
+
+        // 首屏从页内裁切，游标指向库里的真实条目。下一帧不能再漂移或重复补入。
+        let mut reopened = ItemWindow::default();
+        let cold = app.stream_window(&mut reopened, source.clone(), None);
+        assert_eq!(cold["turns"][0]["items"][0]["id"], "s3");
+        let page = app
+            .history
+            .item_page("other", cold["nextCursor"].as_str())
+            .unwrap();
+        assert_eq!(page["turns"][0]["items"][0]["id"], "s1");
+        assert_eq!(page["turns"][0]["items"][1]["id"], "s2");
+        assert_eq!(app.stream_window(&mut reopened, source, Some(&cold)), cold);
     }
 
     #[test]

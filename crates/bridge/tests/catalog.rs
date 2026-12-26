@@ -90,6 +90,33 @@ fn composer_preview_uses_only_the_latest_selection_of_an_unambiguous_owner() {
 }
 
 #[test]
+fn recent_status_uses_the_last_ordinal_and_skips_threads_without_turns() {
+    let f = Fixture::new();
+    let history = codex_mobile_bridge::history::History::new(f.paths.codex_home.clone());
+    let db = Connection::open(f.paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+    db.execute_batch(
+        "INSERT INTO thread_turns VALUES ('chat','latest',40,'inProgress',NULL,4,NULL);
+         INSERT INTO thread_turns VALUES ('chat','older',5,'completed',NULL,0,0);",
+    )
+    .unwrap();
+    let page = history.thread_list(None).unwrap();
+    let rows = page["threads"].as_array().unwrap();
+    assert_eq!(rows[0]["id"], "other");
+    assert!(rows[0].get("status").is_none());
+    assert_eq!(rows[1]["id"], "chat");
+    assert_eq!(rows[1]["status"], "active");
+    db.execute(
+        "UPDATE thread_turns SET status='completed' WHERE turn_id='latest'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        history.thread_list(None).unwrap()["threads"][1]["status"],
+        "idle"
+    );
+}
+
+#[test]
 fn official_read_receipts_flow_through_catalog_pins_and_metadata() {
     let f = Fixture::new();
     let history = codex_mobile_bridge::history::History::new(f.paths.codex_home.clone());

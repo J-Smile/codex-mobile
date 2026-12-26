@@ -74,6 +74,12 @@ fn text_prefix<'a>(text: &'a str, version: &str) -> Option<&'a str> {
 }
 
 pub(crate) fn item_at_version(mut item: Value, version: Option<&str>) -> Result<Value> {
+    if !visible_item(&item) {
+        return Err(BridgeError::new(404, "该输出还未保存，请稍后重试。"));
+    }
+    if item["type"] == "reasoning" {
+        item = summarize_item(&item);
+    }
     if let Some(version) = version {
         if version.starts_with("text:") {
             let text = item["text"]
@@ -91,31 +97,137 @@ pub(crate) fn item_at_version(mut item: Value, version: Option<&str>) -> Result<
     Ok(item)
 }
 
-// 订阅期间固定窗口起点；新增内容向后增长，不能在每次状态变化时裁掉用户正在读的条目。
-pub(crate) fn window_snapshot(mut snapshot: Value, previous: Option<&Value>) -> Value {
-    let Some(turns) = snapshot["turns"].as_array() else {
-        return snapshot;
-    };
-    let retained = previous.and_then(|previous| {
-        let first = previous["turns"].as_array()?.first()?;
-        let turn = turns.iter().position(|turn| turn["id"] == first["id"])?;
-        let item = match first["items"].as_array()?.first() {
-            Some(item) => turns[turn]["items"]
-                .as_array()?
-                .iter()
-                .position(|entry| entry["id"] == item["id"])?,
-            None => 0,
+pub(crate) struct SavedPrefix {
+    pub index: usize,
+    pub items: Vec<Value>,
+    pub partial: bool,
+}
+
+// 只有实际裁过的轮内起点需要固定。历史库探测到的同轮前缀也会标记
+// itemsPartial，但此时实时源补回的前置摘要仍应进入窗口。
+#[derive(Default)]
+pub(crate) struct ItemWindow {
+    clipped_turn: Option<String>,
+    // 只记录补入历史的轮次与实时起点，正文复用上一帧。
+    saved_starts: std::collections::HashMap<String, String>,
+}
+
+impl ItemWindow {
+    pub(crate) fn live_start<'a>(&'a self, turn: &'a Value) -> Option<&'a str> {
+        self.saved_starts
+            .get(turn["id"].as_str()?)
+            .map(String::as_str)
+            .or_else(|| turn["items"][0]["id"].as_str())
+    }
+
+    pub(crate) fn snapshot(&mut self, mut snapshot: Value, previous: Option<&Value>) -> Value {
+        let Some(turns) = snapshot.get_mut("turns").and_then(Value::as_array_mut) else {
+            return snapshot;
         };
-        Some((
-            turn,
-            item,
-            previous["nextCursor"].clone(),
-            first["itemsPartial"] == true,
-        ))
-    });
-    let (start_turn, start_item, cursor, partial) = if let Some(start) = retained {
-        start
-    } else {
+        let old = previous.and_then(|view| view["turns"].as_array());
+        self.saved_starts.retain(|id, anchor| {
+            let Some(turn) = turns.iter_mut().find(|turn| turn["id"] == id.as_str()) else {
+                return false;
+            };
+            if turn["items"][0]["id"] != anchor.as_str() {
+                return false;
+            }
+            let Some(old) =
+                old.and_then(|turns| turns.iter().find(|turn| turn["id"] == id.as_str()))
+            else {
+                return false;
+            };
+            let saved = old["items"].as_array().unwrap();
+            let Some(end) = saved.iter().position(|item| item["id"] == anchor.as_str()) else {
+                return false;
+            };
+            let items = turn["items"].as_array_mut().unwrap();
+            // 实时源可能把摘要追加到正文后，首项和条目数都没变。此时重新按实时顺序合并。
+            let prefix: std::collections::HashSet<_> =
+                saved[..end].iter().map(|item| &item["id"]).collect();
+            if items.iter().any(|item| prefix.contains(&item["id"])) {
+                return false;
+            }
+            items.splice(..0, saved[..end].iter().cloned());
+            if old["itemsPartial"] == true {
+                turn["itemsPartial"] = json!(true);
+            }
+            end > 0
+        });
+        let retained = previous.and_then(|previous| {
+            let first = previous["turns"].as_array()?.first()?;
+            let turn = turns.iter().position(|turn| turn["id"] == first["id"])?;
+            let item = if self.clipped_turn.as_deref() == first["id"].as_str() {
+                let anchor = first["items"].as_array()?.first()?;
+                turns[turn]["items"]
+                    .as_array()?
+                    .iter()
+                    .position(|entry| entry["id"] == anchor["id"])?
+            } else {
+                0
+            };
+            if first["items"][0]["id"] != turns[turn]["items"][item]["id"] {
+                return Some((turn, item, Value::Null, false));
+            }
+            Some((
+                turn,
+                item,
+                previous["nextCursor"].clone(),
+                first["itemsPartial"] == true,
+            ))
+        });
+        if let Some((turn, item, cursor, partial)) = retained {
+            return Self::slice(snapshot, turn, item, cursor, partial);
+        }
+        self.clipped_turn = turns
+            .first()
+            .filter(|turn| turn["itemsPartial"] == true)
+            .and_then(|turn| turn["id"].as_str())
+            .map(str::to_owned);
+        if snapshot.get("nextCursor").is_none() {
+            snapshot["nextCursor"] = Value::Null;
+        }
+        self.latest(snapshot)
+    }
+
+    pub(crate) fn prepend_saved(
+        &mut self,
+        mut snapshot: Value,
+        prefixes: Vec<SavedPrefix>,
+        previous: Option<&Value>,
+    ) -> Value {
+        for mut prefix in prefixes {
+            let turn = &mut snapshot["turns"][prefix.index];
+            let anchor = self
+                .saved_starts
+                .entry(turn["id"].as_str().unwrap().to_owned())
+                .or_insert_with(|| turn["items"][0]["id"].as_str().unwrap().to_owned());
+            let items = turn["items"].as_array_mut().unwrap();
+            let start = items
+                .iter()
+                .position(|item| item["id"] == anchor.as_str())
+                .unwrap();
+            // 实时内容优先，同一摘要后来出现在实时列表中也只展示一次。
+            prefix
+                .items
+                .retain(|saved| !items[start..].iter().any(|live| live["id"] == saved["id"]));
+            items.splice(..start, prefix.items);
+            if prefix.partial {
+                turn["itemsPartial"] = json!(true);
+            } else {
+                turn.as_object_mut().unwrap().shift_remove("itemsPartial");
+            }
+        }
+        // 首帧计入补回的条目，持续输出时沿用已显示的起点。
+        if previous.is_some_and(|view| view["turns"][0]["id"] == snapshot["turns"][0]["id"]) {
+            snapshot
+        } else {
+            self.latest(snapshot)
+        }
+    }
+
+    fn latest(&mut self, mut snapshot: Value) -> Value {
+        let turns = snapshot["turns"].as_array().unwrap();
         let mut count = 0;
         let mut bytes = 0;
         let mut start = (0, 0);
@@ -139,28 +251,49 @@ pub(crate) fn window_snapshot(mut snapshot: Value, previous: Option<&Value>) -> 
                 start = (turn_index, item_index);
             }
         }
-        let cursor = if start != (0, 0) {
-            json!(crate::history::encode_cursor(
-                &json!({"window":1,"threadId":snapshot["thread"]["id"],
-                "turnId":turns[start.0]["id"],"itemId":turns[start.0]["items"][start.1]["id"]})
-            ))
+        snapshot["itemWindow"] = json!(true);
+        if start == (0, 0) {
+            return snapshot;
+        }
+        let partial = start.1 > 0 || snapshot["turns"][start.0]["itemsPartial"] == true;
+        self.clipped_turn = partial.then(|| {
+            snapshot["turns"][start.0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        });
+        Self::slice(snapshot, start.0, start.1, Value::Null, partial)
+    }
+
+    fn slice(
+        mut snapshot: Value,
+        start_turn: usize,
+        start_item: usize,
+        cursor: Value,
+        partial: bool,
+    ) -> Value {
+        let turns = snapshot["turns"].as_array().unwrap();
+        let cursor = if cursor.is_null() && (start_turn, start_item) != (0, 0) {
+            json!(crate::history::encode_cursor(&json!({
+                "window":1, "threadId":snapshot["thread"]["id"],
+                "turnId":turns[start_turn]["id"], "itemId":turns[start_turn]["items"][start_item]["id"]
+            })))
         } else {
-            snapshot["nextCursor"].clone()
+            cursor
         };
-        (start.0, start.1, cursor, start.1 > 0)
-    };
-    if let Some(turns) = snapshot["turns"].as_array_mut() {
-        turns.drain(..start_turn);
-        if let Some(first) = turns.first_mut() {
-            first["items"].as_array_mut().unwrap().drain(..start_item);
-            if partial {
-                first["itemsPartial"] = json!(true);
+        if let Some(turns) = snapshot["turns"].as_array_mut() {
+            turns.drain(..start_turn);
+            if let Some(first) = turns.first_mut() {
+                first["items"].as_array_mut().unwrap().drain(..start_item);
+                if partial {
+                    first["itemsPartial"] = json!(true);
+                }
             }
         }
+        snapshot["nextCursor"] = cursor;
+        snapshot["itemWindow"] = json!(true);
+        snapshot
     }
-    snapshot["nextCursor"] = cursor;
-    snapshot["itemWindow"] = json!(true);
-    snapshot
 }
 
 pub fn select(value: &Value, keys: &[&str]) -> Value {
@@ -262,7 +395,15 @@ pub fn chat_creation_input(item: &Value) -> Option<std::borrow::Cow<'_, str>> {
     })
 }
 
+pub(crate) fn visible_item(item: &Value) -> bool {
+    item["type"] != "reasoning" || item["summary"].as_array().is_some_and(|s| !s.is_empty())
+}
+
 pub fn summarize_item(item: &Value) -> Value {
+    // 推理只公开摘要，详情标记也不能绕过过滤。
+    if item["type"] == "reasoning" {
+        return json!({"id":item["id"],"type":"reasoning","summary":item.get("summary").cloned().unwrap_or(json!([]))});
+    }
     // 官方原生创建和追加使用 delegation 条目承载输入，保留原文供消息渲染。
     if item["detailsAvailable"] == true || chat_creation_input(item).is_some() {
         return item.clone();
@@ -282,9 +423,6 @@ pub fn summarize_item(item: &Value) -> Value {
                 "contentSource",
             ],
         ),
-        "reasoning" => {
-            json!({"id":item["id"],"type":"reasoning","summary":item.get("summary").cloned().unwrap_or(json!([]))})
-        }
         _ => {
             let mut result = select(
                 item,
@@ -392,10 +530,7 @@ pub fn summarize_snapshot(mut snapshot: Value) -> Value {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|i| {
-                        i["type"] != "reasoning"
-                            || i["summary"].as_array().is_some_and(|s| !s.is_empty())
-                    })
+                    .filter(|item| visible_item(item))
                     .map(summarize_item)
                     .collect(),
             );
@@ -494,7 +629,8 @@ mod window_tests {
             )
             .collect();
         let mut source = json!({"thread":{"id":"chat"},"turns":[{"id":"turn","status":"inProgress","items":items}],"nextCursor":"older-turns"});
-        let initial = window_snapshot(source.clone(), None);
+        let mut window = ItemWindow::default();
+        let initial = window.snapshot(source.clone(), None);
         assert_eq!(initial["turns"][0]["items"].as_array().unwrap().len(), 40);
         assert_eq!(initial["turns"][0]["items"][0]["id"], "item-6960");
         assert_eq!(initial["turns"][0]["itemsPartial"], true);
@@ -506,7 +642,7 @@ mod window_tests {
             .unwrap()
             .push(json!({"id":"latest","type":"agentMessage","text":"继续"}));
         source["turns"][0]["status"] = json!("completed");
-        let next = window_snapshot(source, Some(&initial));
+        let next = window.snapshot(source, Some(&initial));
         assert_eq!(next["turns"][0]["items"].as_array().unwrap().len(), 41);
         assert_eq!(next["turns"][0]["items"][0]["id"], "item-6960");
         assert_eq!(next["turns"][0]["status"], "completed");
@@ -521,7 +657,7 @@ mod window_tests {
             {"id":"large","items":[{"id":"large","type":"agentMessage","text":body}]},
             {"id":"new","status":"inProgress","items":[]}
         ]});
-        let page = window_snapshot(source, None);
+        let page = ItemWindow::default().snapshot(source, None);
         assert_eq!(page["turns"][0]["items"][0]["text"], body);
         assert_eq!(page["turns"][1]["id"], "new");
         assert_eq!(page["turns"].as_array().unwrap().len(), 2);

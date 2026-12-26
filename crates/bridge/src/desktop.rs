@@ -12,7 +12,7 @@ use futures_util::{future::BoxFuture, future::Shared, FutureExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Weak,
@@ -210,19 +210,25 @@ impl Desktop {
         result
     }
     pub(crate) async fn apply_catalog_status(&self, page: &mut Value) -> Result<()> {
-        if self.session.capabilities()["readLive"] != true {
-            return Ok(());
+        let rows = page["threads"].as_array_mut().unwrap();
+        let ids: Vec<_> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        let mut statuses = self.catalog_status(&ids).await?;
+        for row in rows {
+            if let Some(status) = row["id"].as_str().and_then(|id| statuses.remove(id)) {
+                row["status"] = status;
+            }
         }
-        let rows = page["threads"].as_array().unwrap();
-        if rows.is_empty() {
-            return Ok(());
+        Ok(())
+    }
+    pub(crate) async fn catalog_status(&self, ids: &[&str]) -> Result<HashMap<String, Value>> {
+        let mut statuses = HashMap::new();
+        if ids.is_empty() || self.session.capabilities()["readLive"] != true {
+            return Ok(statuses);
         }
         let connection = self.session.connect().await?;
         if connection.is_native() {
-            return Ok(());
+            return Ok(statuses);
         }
-        let ids: Vec<_> = rows.iter().map(|row| row["id"].clone()).collect();
-        let mut statuses = HashMap::new();
         // 目录身份与分页沿用历史来源；当前运行状态一次批量读取，不依赖是否打开聊天。
         for batch in ids.chunks(100) {
             let response = connection
@@ -239,7 +245,7 @@ impl Desktop {
                 let Some(id) = entry["id"].as_str() else {
                     return Err(BridgeError::unavailable("官方聊天状态缺少编号。"));
                 };
-                if !batch.iter().any(|value| value == id) {
+                if !batch.contains(&id) {
                     continue;
                 }
                 let status = &entry["status"];
@@ -249,12 +255,7 @@ impl Desktop {
                 statuses.insert(id.to_owned(), status.clone());
             }
         }
-        for row in page["threads"].as_array_mut().unwrap() {
-            if let Some(status) = row["id"].as_str().and_then(|id| statuses.remove(id)) {
-                row["status"] = status;
-            }
-        }
-        Ok(())
+        Ok(statuses)
     }
     pub async fn tools_call(
         &self,
@@ -862,6 +863,14 @@ impl Desktop {
     async fn publish(follow: &Follow) {
         let mut state = follow.state.write().await;
         follow.updates.send_modify(|view| {
+            // 连接归属和正文同时切换，避免重连时短暂用新连接读取旧快照。
+            if view.owner.as_ref() != Some(&state.generation) {
+                if !view.has_queued_text() {
+                    view.queue = None;
+                    view.queue_error = None;
+                }
+                view.owner = Some(state.generation.clone());
+            }
             view.text_update = view
                 .snapshot
                 .as_mut()
@@ -919,18 +928,6 @@ impl Desktop {
                     }
                 }
                 *follow.connection.write().await = Some(connection.clone());
-                follow.updates.send_if_modified(|view| {
-                    if view.owner.as_deref() == Some(&connection.id) && view.error.is_none() {
-                        return false;
-                    }
-                    if view.owner.as_deref() != Some(&connection.id) && !view.has_queued_text() {
-                        view.queue = None;
-                        view.queue_error = None;
-                    }
-                    view.owner = Some(connection.id.clone());
-                    view.error = None;
-                    true
-                });
                 Self::publish(&follow).await;
                 // 队列读取与正文通知并行，慢回执不能挡住任务完成或流式正文。
                 let mut queue_read = Some(Self::refresh_queue(&connection, &id, &follow).boxed());
@@ -1148,83 +1145,162 @@ impl Desktop {
             true
         });
     }
-    pub async fn live_item(&self, id: &str, item_id: &str) -> Option<Value> {
+    async fn live_snapshot(&self, id: &str) -> Option<Arc<Value>> {
         let follow = self.follows.lock().unwrap().get(id).cloned()?;
-        let state = follow.state.read().await;
-        state
-            .turns
+        let current = follow.connection.read().await;
+        let connection = current.as_ref()?;
+        let snapshot = {
+            let view = follow.updates.borrow();
+            if view.owner.as_ref() != Some(&connection.id) || view.error.is_some() {
+                return None;
+            }
+            Arc::clone(view.snapshot.as_ref()?)
+        };
+        if snapshot["connection"] != "live"
+            || snapshot["thread"]["id"] != id
+            || !connection.is_alive()
+        {
+            return None;
+        }
+        // 共享记录退役时，套接字可能还未收到下一次心跳。沿用当前会话的实例校验。
+        let valid = if snapshot["syncMode"] == "desktop-poll" {
+            connection.owner_valid()
+        } else {
+            self.session.status()["connected"] == true
+        };
+        valid.then_some(snapshot)
+    }
+    fn snapshot_item<'a>(snapshot: &'a Value, item_id: &str) -> Option<&'a Value> {
+        snapshot["turns"]
+            .as_array()?
             .iter()
             .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
             .find(|item| item["id"] == item_id)
-            .cloned()
     }
-    pub(crate) async fn live_page_before(&self, id: &str, cursor: &Value) -> Option<Value> {
-        if cursor["threadId"] != id || cursor["window"] != 1 {
+    pub async fn live_item(&self, id: &str, item_id: &str) -> Option<Value> {
+        let snapshot = self.live_snapshot(id).await?;
+        if snapshot["syncMode"] == "desktop-poll" {
             return None;
         }
-        let follow = self.follows.lock().unwrap().get(id).cloned()?;
-        let state = follow.state.read().await;
-        let turn_index = state
-            .turns
+        Self::snapshot_item(&snapshot, item_id).cloned()
+    }
+    // 轮询仅补充尚未保存的消息正文，不能作为工具详情或附件授权依据。
+    pub(crate) async fn poll_body(&self, id: &str, item_id: &str) -> Option<Value> {
+        let snapshot = self.live_snapshot(id).await?;
+        if snapshot["syncMode"] != "desktop-poll" {
+            return None;
+        }
+        let item = Self::snapshot_item(&snapshot, item_id)?;
+        (item["contentSource"] == "desktop-summary"
+            && matches!(
+                item["type"].as_str(),
+                Some("agentMessage" | "plan" | "userMessage")
+            ))
+        .then(|| crate::state::summarize_item(item))
+    }
+    pub(crate) async fn live_page_before(&self, id: &str, cursor: &Value) -> Result<Option<Value>> {
+        if cursor["threadId"] != id || cursor["window"] != 1 {
+            return Ok(None);
+        }
+        let Some(snapshot) = self.live_snapshot(id).await else {
+            return Ok(None);
+        };
+        let source_turns = snapshot["turns"].as_array().unwrap();
+        let Some(turn_index) = source_turns
             .iter()
-            .position(|turn| turn["id"] == cursor["turnId"])?;
-        let item_index = if cursor["itemId"].is_null() {
-            0
-        } else {
-            state.turns[turn_index]["items"]
-                .as_array()?
-                .iter()
-                .position(|item| item["id"] == cursor["itemId"])?
+            .position(|turn| turn["id"] == cursor["turnId"])
+        else {
+            return Ok(None);
         };
         let mut turns = vec![];
         let mut remaining = crate::state::WINDOW_ITEMS + 1;
-        for (index, source) in state.turns[..turn_index + usize::from(item_index > 0)]
-            .iter()
-            .enumerate()
-            .rev()
-        {
-            let source_items = source["items"].as_array()?;
-            let end = if index == turn_index {
-                item_index
-            } else {
-                source_items.len()
+        let mut next = Value::Null;
+        for (index, source) in source_turns[..=turn_index].iter().enumerate().rev() {
+            let Some(source_items) = source["items"].as_array() else {
+                return Ok(None);
             };
-            let visible: Vec<_> = source_items[..end]
+            let end = if index == turn_index {
+                let item_id = &cursor["itemId"];
+                if item_id.is_null() {
+                    continue;
+                }
+                source_items.iter().position(|item| &item["id"] == item_id)
+            } else {
+                Some(source_items.len())
+            };
+            let mut visible: Vec<_> = source_items[..end.unwrap_or(0)]
                 .iter()
                 .rev()
-                .filter(|item| {
-                    item["type"] != "reasoning"
-                        || item["summary"]
-                            .as_array()
-                            .is_some_and(|summary| !summary.is_empty())
-                })
+                .filter(|item| crate::state::visible_item(item))
                 .take(remaining)
+                .map(crate::state::summarize_item)
                 .collect();
+            if end.is_none() && index == 0 {
+                return Ok(None);
+            }
+            if index == turn_index && index > 0 && visible.len() < remaining {
+                // 跨到上一实时轮前，先补本轮最早可见条目之前的落库摘要。
+                // 即使本页已经取到实时正文，也不能越过它前面的摘要。
+                let mut boundary = cursor.clone();
+                if let Some(first) = visible.last() {
+                    boundary["itemId"] = first["id"].clone();
+                }
+                match self
+                    .history
+                    .item_window(id, Some(&boundary), 1, Some(source))
+                {
+                    Ok(mut prefix) => {
+                        if let Some(mut turn) = prefix["turns"].as_array_mut().unwrap().pop() {
+                            let items = turn["items"].as_array_mut().unwrap();
+                            visible.extend(items.drain(..).rev().take(remaining - visible.len()));
+                        }
+                        next = prefix["nextCursor"].take();
+                    }
+                    Err(error) if error.status == 404 && end.is_some() => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if index == turn_index && visible.is_empty() {
+                continue;
+            }
             remaining -= visible.len().max(1);
             let mut turn = Value::Object(
                 source
-                    .as_object()?
+                    .as_object()
+                    .unwrap()
                     .iter()
                     .filter(|(key, _)| key.as_str() != "items")
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect(),
             );
-            turn["items"] = json!(visible
-                .into_iter()
-                .rev()
-                .map(crate::state::summarize_item)
-                .collect::<Vec<_>>());
+            visible.reverse();
+            turn["items"] = Value::Array(visible);
             if index == turn_index {
                 turn["itemsPartial"] = json!(true);
             }
             turns.push(turn);
-            if remaining == 0 {
+            if remaining == 0 || !next.is_null() {
                 break;
             }
         }
+        let cursor_turn = &source_turns[turn_index];
+        if turns.is_empty() {
+            match self
+                .history
+                .item_page_before(id, Some(cursor), Some(cursor_turn))
+            {
+                Ok(page) => return Ok(Some(page)),
+                Err(error) if error.status == 404 => {}
+                Err(error) => return Err(error),
+            }
+        }
         turns.reverse();
-        let page = json!({"thread":state.thread,"turns":turns});
-        Some(crate::state::window_snapshot(page, None))
+        let mut page = json!({"thread":snapshot["thread"],"nextCursor":next});
+        page["turns"] = Value::Array(turns);
+        let mut page = crate::state::ItemWindow::default().snapshot(page, None);
+        self.history
+            .window_history_cursor(&mut page, crate::history::WindowSource::Page(cursor_turn))?;
+        Ok(Some(page))
     }
     pub async fn settings(self: &Arc<Self>, id: &str) -> Result<Value> {
         let (follow, _) = self.connected_follow(id).await?;
@@ -1989,26 +2065,33 @@ impl Desktop {
     }
 }
 
-fn merge_native_snapshot(mut history: Value, payload: Value) -> Value {
-    if let Some(metadata) = payload["thread"].as_object() {
+fn merge_native_snapshot(mut history: Value, mut payload: Value) -> Value {
+    let first_turn = first_observed_turn(&payload);
+    if let Value::Object(metadata) = payload["thread"].take() {
         for (key, value) in metadata {
-            history["thread"][key] = value.clone();
+            history["thread"][key] = value;
         }
     }
     let mut turns = match history["turns"].take() {
         Value::Array(turns) => turns,
         _ => Vec::new(),
     };
-    for native in payload["turns"].as_array().into_iter().flatten().rev() {
-        let mut native = native.clone();
+    for native in payload["turns"].as_array_mut().into_iter().flatten().rev() {
         if let Some(saved) = turns.iter_mut().find(|saved| saved["id"] == native["id"]) {
             for field in ["status", "error", "completedAt", "durationMs"] {
-                saved[field] = native[field].clone();
+                saved[field] = native[field].take();
             }
-            // 工具读取是摘要；同 ID 的完整落库条目始终优先，不用摘要覆盖正文或用户输入。
+            // 只给官方摘要建索引，同 ID 的落库正文始终优先。
             let items = saved["items"].as_array_mut().unwrap();
-            for item in native["items"].as_array().into_iter().flatten() {
-                if !items.iter().any(|saved| saved["id"] == item["id"]) {
+            let Some(summary) = native["items"].as_array() else {
+                continue;
+            };
+            let mut missing: HashSet<_> = summary.iter().map(|item| &item["id"]).collect();
+            for item in items.iter() {
+                missing.remove(&item["id"]);
+            }
+            for item in summary {
+                if missing.remove(&item["id"]) {
                     let mut item = item.clone();
                     item["contentSource"] = json!("desktop-summary");
                     items.push(item);
@@ -2018,7 +2101,7 @@ fn merge_native_snapshot(mut history: Value, payload: Value) -> Value {
             for item in native["items"].as_array_mut().into_iter().flatten() {
                 item["contentSource"] = json!("desktop-summary");
             }
-            turns.push(native);
+            turns.push(native.take());
         }
     }
     turns.sort_by_key(|turn| turn["startedAt"].as_i64().unwrap_or(0));
@@ -2031,7 +2114,7 @@ fn merge_native_snapshot(mut history: Value, payload: Value) -> Value {
     history["connection"] = json!("live");
     // 沿用旧客户端识别原生桌面快照及首轮回执的协议值。
     history["syncMode"] = json!("desktop-poll");
-    history["firstTurnObserved"] = first_observed_turn(&payload);
+    history["firstTurnObserved"] = first_turn;
     history
 }
 
@@ -2081,6 +2164,10 @@ mod native_tests {
     async fn control_follow_waits_for_shared_snapshot_after_native_polling() {
         let (fixture, desktop, peer, native) = read_fixture().await;
         desktop.session.enable_shared_fixture();
+        peer.reads.lock().await.get_mut(CHAT).unwrap()["turns"] = json!([{
+            "id":"poll","status":"completed","startedAt":1,
+            "items":[{"id":"plan","type":"plan","text":"轮询计划"},{"id":"last","type":"agentMessage","text":"完成"}]
+        }]);
         let mut live = desktop.subscribe(CHAT);
         tokio::time::timeout(
             Duration::from_secs(3),
@@ -2093,6 +2180,16 @@ mod native_tests {
         .await
         .unwrap()
         .unwrap();
+        let cursor = json!({"threadId":CHAT,"window":1,"turnId":"poll","itemId":"last"});
+        assert_eq!(
+            desktop.poll_body(CHAT, "plan").await.unwrap()["text"],
+            "轮询计划"
+        );
+        assert!(desktop
+            .live_page_before(CHAT, &cursor)
+            .await
+            .unwrap()
+            .is_some());
         peer.wait_calls("read_thread", 2).await;
         let mock = crate::test_support::MockDesktop::start_control_fixture(&fixture).await;
         mock.set_thread(CHAT, crate::test_support::official_thread(CHAT, false))
@@ -2113,6 +2210,12 @@ mod native_tests {
                 .unwrap();
         assert_eq!(connection.id, control.id);
         assert_eq!(follow.state.read().await.generation, control.id);
+        assert!(desktop.poll_body(CHAT, "plan").await.is_none());
+        assert!(desktop
+            .live_page_before(CHAT, &cursor)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(mock.count("thread/resume").await, 1);
         drop(live);
         desktop.close().await;
@@ -2393,11 +2496,25 @@ mod native_tests {
     #[test]
     fn native_summary_updates_status_but_never_replaces_full_saved_content() {
         let history = json!({"thread":{"id":"chat","model":"saved-model"},"nextCursor":"older","turns":[{"id":"turn","startedAt":10,"status":"inProgress","items":[{"id":"user","type":"userMessage","text":"真实输入"},{"id":"reply","type":"agentMessage","text":"完整正文"}]}]});
-        let native = json!({"thread":{"id":"chat","status":{"type":"idle"}},"turns":[{"id":"turn","startedAt":10,"status":"completed","items":[{"id":"reply","type":"agentMessage","text":"截断的摘要"}]}]});
+        let native = json!({"thread":{"id":"chat","status":{"type":"idle"}},"turns":[
+            {"id":"new","startedAt":20,"status":"inProgress","items":[{"id":"latest","type":"agentMessage","text":"新一轮"}]},
+            {"id":"turn","startedAt":10,"status":"completed","items":[
+                {"id":"reply","type":"agentMessage","text":"截断的摘要"},
+                {"id":"append","type":"agentMessage","text":"未落库的追加"},
+                {"id":"append","type":"agentMessage","text":"重复摘要"}
+            ]}
+        ]});
         let merged = merge_native_snapshot(history, native);
         assert_eq!(merged["turns"][0]["items"][1]["text"], "完整正文");
         assert_eq!(merged["turns"][0]["items"][0]["text"], "真实输入");
         assert_eq!(merged["turns"][0]["status"], "completed");
+        assert_eq!(merged["turns"][0]["items"].as_array().unwrap().len(), 3);
+        assert_eq!(merged["turns"][0]["items"][2]["text"], "未落库的追加");
+        assert_eq!(merged["turns"][1]["id"], "new");
+        assert_eq!(
+            merged["turns"][1]["items"][0]["contentSource"],
+            "desktop-summary"
+        );
         assert_eq!(merged["nextCursor"], "older");
         assert_eq!(merged["thread"]["model"], "saved-model");
         assert_eq!(merged["firstTurnObserved"], "turn");

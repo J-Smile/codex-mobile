@@ -136,30 +136,182 @@ async fn native_thread_management_checks_receipts_and_deletes_once() {
     server.stop().await.unwrap();
 }
 
-async fn next_snapshot<S>(stream: &mut S, buffer: &mut String) -> Value
+async fn next_snapshot<S>(stream: &mut S, buffer: &mut Vec<u8>) -> Value
 where
     S: Stream<Item = std::result::Result<bytes::Bytes, reqwest::Error>> + Unpin,
 {
     tokio::time::timeout(Duration::from_secs(8), async {
+        let mut parts = Vec::new();
         loop {
-            while let Some(end) = buffer.find("\n\n") {
-                let event = buffer[..end].to_owned();
-                buffer.drain(..end + 2);
-                if event.lines().any(|line| line == "event: snapshot") {
-                    let data = event
-                        .lines()
-                        .filter_map(|line| line.strip_prefix("data: "))
-                        .collect::<Vec<_>>()
-                        .join("\n");
+            // HTTP 分块可能落在中文字符中间，先收齐一个 SSE 事件再解码。
+            while let Some(end) = buffer.windows(2).position(|pair| pair == b"\n\n") {
+                let event = String::from_utf8(buffer.drain(..end + 2).collect()).unwrap();
+                let name = event.lines().find_map(|line| line.strip_prefix("event: "));
+                if !matches!(name, Some("snapshot" | "event-part")) {
+                    continue;
+                }
+                let data = event
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if name == Some("snapshot") {
+                    assert!(parts.is_empty());
                     return serde_json::from_str(&data).unwrap();
+                }
+                let part: Value = serde_json::from_str(&data).unwrap();
+                if part["event"] == "snapshot" {
+                    assert_eq!(part["index"], parts.len());
+                    parts.push(part["data"].as_str().unwrap().to_owned());
+                    if part["last"] == true {
+                        return serde_json::from_str(&parts.concat()).unwrap();
+                    }
                 }
             }
             let bytes = stream.next().await.expect("SSE意外结束").unwrap();
-            buffer.push_str(std::str::from_utf8(&bytes).unwrap());
+            buffer.extend_from_slice(&bytes);
         }
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn desktop_poll_pages_and_versioned_bodies_use_the_current_subscription_only() {
+    let f = Fixture::new();
+    rusqlite::Connection::open(f.paths.codex_home.join("state_5.sqlite"))
+        .unwrap()
+        .execute("UPDATE threads SET id=? WHERE id='other'", [CHAT])
+        .unwrap();
+    let (server, peer, connection, client, cookie) = start(&f).await;
+    let text = "字".repeat(6000);
+    let path = f.temp.path().join("private.png");
+    let mut items = vec![
+        json!({"id":"v1","type":"userMessage","content":[{"type":"text","text":text},{"type":"localImage","path":path}]}),
+        json!({"id":"hidden","type":"reasoning","summary":[],"content":["隐藏正文"]}),
+        json!({"id":"v2","type":"commandExecution","status":"completed","aggregatedOutput":"轮询摘要"}),
+    ];
+    items.extend(
+        (3..=39).map(|n| json!({"id":format!("v{n}"),"type":"agentMessage","text":"消息"})),
+    );
+    items.push(json!({"id":"v40","type":"plan","text":text}));
+    items.push(json!({"id":"v41","type":"agentMessage","text":text}));
+    peer.reads.lock().await.get_mut(CHAT).unwrap()["turns"] =
+        json!([{"id":"t","status":"inProgress","startedAt":1,"items":items}]);
+
+    let base = format!("http://{}/api/threads", server.address);
+    let get = |route: &str| {
+        client
+            .get(format!("{base}/{route}"))
+            .header("cookie", &cookie)
+    };
+    let mut stream = get(&format!("{CHAT}/events?items=1&parts=1"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes_stream();
+    let first = next_snapshot(&mut stream, &mut Vec::new()).await;
+    assert!(first.to_string().len() > 15 * 1024);
+    assert_eq!(first["syncMode"], "desktop-poll");
+    let latest = first["turns"][0]["items"].as_array().unwrap();
+    assert_eq!(latest.len(), 40);
+    assert_eq!(latest[0]["id"], "v2");
+    assert_eq!(latest[38]["text"], "字".repeat(2048));
+    assert_eq!(latest[39]["id"], "v41");
+    assert_eq!(latest[39]["text"], "字".repeat(2048));
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let (status, page) = result(get(&format!(
+        "{CHAT}/history?items=1&parts=1&cursor={cursor}"
+    )))
+    .await;
+    assert_eq!(status, 200);
+    assert!(page["nextCursor"].is_null());
+    assert_eq!(page["turns"][0]["itemsPartial"], true);
+    assert_eq!(page["turns"][0]["items"].as_array().unwrap().len(), 1);
+    let oldest = &page["turns"][0]["items"][0];
+    assert_eq!(oldest["id"], "v1");
+    assert_eq!(oldest["deferredBody"], true);
+    assert!(!page.to_string().contains("隐藏正文"));
+
+    let version = latest[39]["detailVersion"].as_str().unwrap();
+    let detail = format!("{CHAT}/item?itemId=v41&version={version}");
+    let (status, body) = result(get(&detail)).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["item"]["text"], text);
+    assert_eq!(result(get(&format!("{detail}bad"))).await.0, 409);
+    let plan_version = latest[38]["detailVersion"].as_str().unwrap();
+    let plan = format!("{CHAT}/item?itemId=v40&version={plan_version}");
+    let (status, body) = result(get(&plan)).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["item"]["type"], "plan");
+    assert_eq!(body["item"]["text"], text);
+    let user_version = oldest["detailVersion"].as_str().unwrap();
+    let (status, body) = result(get(&format!(
+        "{CHAT}/item?itemId=v1&version={user_version}"
+    )))
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["item"]["content"][0]["text"], text);
+    let attachment = get(&format!("{CHAT}/attachment?itemId=v1")).query(&[("path", &path)]);
+    assert_eq!(attachment.send().await.unwrap().status(), 403);
+    assert_eq!(
+        result(get(&format!("chat/item?itemId=v41&version={version}")))
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        result(get(&format!("chat/history?items=1&cursor={cursor}")))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        result(get(&format!("{CHAT}/item?itemId=hidden"))).await.0,
+        404
+    );
+
+    let tool = format!("{CHAT}/item?itemId=v2");
+    assert_eq!(result(get(&tool)).await.0, 404);
+    let db =
+        rusqlite::Connection::open(f.paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO thread_turns VALUES (?,'t',1,'inProgress',NULL,1,NULL)",
+        [CHAT],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO thread_items VALUES (?,'t','saved',1,?,'reasoning',1)",
+        rusqlite::params![CHAT, json!({"id":"saved","type":"reasoning","summary":["公开摘要"],"content":["隐藏正文"],"detailsAvailable":true}).to_string()],
+    ).unwrap();
+    let (status, visible) = result(get(&format!("{CHAT}/item?itemId=saved"))).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        visible["item"],
+        json!({"id":"saved","type":"reasoning","summary":["公开摘要"]})
+    );
+    db.execute(
+        "INSERT INTO thread_items VALUES (?,'t','v2',2,?,'commandExecution',2)",
+        rusqlite::params![
+            CHAT,
+            json!({"id":"v2","type":"commandExecution","aggregatedOutput":"完整输出"}).to_string()
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        result(get(&tool)).await.1["item"]["aggregatedOutput"],
+        "完整输出"
+    );
+    connection.close();
+    assert_eq!(result(get(&detail)).await.0, 404);
+    assert_eq!(
+        result(get(&tool)).await.1["item"]["aggregatedOutput"],
+        "完整输出"
+    );
+    drop(stream);
+    server.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -195,16 +347,16 @@ async fn http_history_stream_reconnects_when_desktop_becomes_available() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     let initial = next_snapshot(&mut stream, &mut buffer).await;
     assert_eq!(initial["connection"], "history");
     assert_eq!(initial["syncError"], Value::Null);
     assert_eq!(initial["turns"].as_array().unwrap().len(), 3);
     // 离线历史仍保持订阅，只有实时连接恢复后才由 EOF 触发现有重连。
     tokio::time::timeout(Duration::from_secs(8), async {
-        while !buffer.contains("event: heartbeat") {
+        while !String::from_utf8_lossy(&buffer).contains("event: heartbeat") {
             let bytes = stream.next().await.expect("历史订阅提前结束").unwrap();
-            buffer.push_str(std::str::from_utf8(&bytes).unwrap());
+            buffer.extend_from_slice(&bytes);
         }
     })
     .await
@@ -226,7 +378,7 @@ async fn http_history_stream_reconnects_when_desktop_becomes_available() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let mut stream = response.bytes_stream();
-    let snapshot = next_snapshot(&mut stream, &mut String::new()).await;
+    let snapshot = next_snapshot(&mut stream, &mut Vec::new()).await;
     assert_eq!(snapshot["connection"], "live");
     assert_eq!(snapshot["syncError"], Value::Null);
     assert_eq!(snapshot["capabilities"]["send"], true);
@@ -253,7 +405,7 @@ async fn http_failed_follow_keeps_error_and_existing_phone_recovers_with_new_sub
         .unwrap();
     assert_eq!(response.status(), 200);
     let mut first = response.bytes_stream();
-    let mut first_buffer = String::new();
+    let mut first_buffer = Vec::new();
     let initial = next_snapshot(&mut first, &mut first_buffer).await;
     assert_eq!(initial["connection"], "live");
     assert_eq!(initial["syncError"], Value::Null);
@@ -286,7 +438,7 @@ async fn http_failed_follow_keeps_error_and_existing_phone_recovers_with_new_sub
         .unwrap();
     assert_eq!(response.status(), 200);
     let mut second = response.bytes_stream();
-    let mut second_buffer = String::new();
+    let mut second_buffer = Vec::new();
     for (stream, buffer) in [
         (&mut first, &mut first_buffer),
         (&mut second, &mut second_buffer),
@@ -375,7 +527,7 @@ async fn historical_answer_without_operation_recovers_after_restart_and_cannot_b
             .unwrap();
         assert_eq!(response.status(), 200);
         let mut stream = response.bytes_stream();
-        let snapshot = next_snapshot(&mut stream, &mut String::new()).await;
+        let snapshot = next_snapshot(&mut stream, &mut Vec::new()).await;
         assert_eq!(
             snapshot["interactions"]
                 .as_array()
@@ -982,7 +1134,7 @@ async fn first_turn_confirmation(shared: bool) {
         .unwrap();
     assert_eq!(response.status(), 200);
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     let first = next_snapshot(&mut stream, &mut buffer).await;
     assert_eq!(first["firstTurnPending"], true);
     assert_eq!(first["capabilities"]["send"], false);

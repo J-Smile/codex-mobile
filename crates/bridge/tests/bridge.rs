@@ -635,6 +635,348 @@ fn item_history_pages_walk_one_long_turn_without_duplicates_or_missing_items() {
     assert_eq!(legacy_next["turns"][0]["id"], "turn-1");
 }
 
+#[test]
+fn item_history_counts_empty_turns_and_skips_hidden_reasoning_at_the_cursor() {
+    let f = Fixture::new();
+    let history = History::new(f.paths.codex_home.clone());
+    let db =
+        rusqlite::Connection::open(f.paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+    db.execute_batch(
+        r#"WITH RECURSIVE turns(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM turns WHERE n<42)
+           INSERT INTO thread_turns SELECT 'other','t'||n,n,'completed',NULL,n,n FROM turns;
+           INSERT INTO thread_items VALUES
+             ('other','t3','hidden',1,'{"id":"hidden","type":"reasoning","summary":[]}', 'reasoning',1),
+             ('other','t3','blank',2,'{"id":"blank","type":"reasoning","summary":""}', 'reasoning',2),
+             ('other','t3','string',3,'{"id":"string","type":"reasoning","summary":"[1]"}', 'reasoning',3);"#,
+    )
+    .unwrap();
+    let first = history.item_page("other", None).unwrap();
+    assert_eq!(first["turns"].as_array().unwrap().len(), 40);
+    assert_eq!(first["turns"][0]["id"], "t3");
+    assert_eq!(first["turns"][0]["items"], json!([]));
+    let second = history
+        .item_page("other", first["nextCursor"].as_str())
+        .unwrap();
+    assert_eq!(second["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(second["turns"][1]["id"], "t2");
+    assert!(second["nextCursor"].is_null());
+
+    db.execute_batch(
+        r#"INSERT INTO thread_items VALUES ('other','t3','visible',4,'{"id":"visible","type":"reasoning","summary":["有摘要"]}', 'reasoning',4);"#,
+    )
+    .unwrap();
+    let first = history.item_page("other", None).unwrap();
+    assert_eq!(first["turns"][0]["items"][0]["summary"], json!(["有摘要"]));
+    assert_eq!(
+        history
+            .item_page("other", first["nextCursor"].as_str())
+            .unwrap(),
+        second
+    );
+}
+
+#[tokio::test]
+async fn live_history_skips_a_hidden_prefix_and_reads_a_saved_summary_at_the_boundary() {
+    let f = Fixture::new();
+    let id = "11111111-1111-4111-8111-111111111111";
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    let hidden = json!({"id":"hidden","type":"reasoning","summary":[],"content":["隐藏正文"],"detailsAvailable":true});
+    let first = json!({"id":"first","type":"agentMessage","text":"最早可见"});
+    let mut source = support::official_thread(id, false);
+    source["thread"]["turns"][0]["id"] = json!("t");
+    source["thread"]["turns"][0]["items"] =
+        json!([hidden, first, {"id":"new","type":"agentMessage","text":"未落库"}]);
+    mock.set_thread(id, source.clone()).await;
+    rusqlite::Connection::open(f.paths.codex_home.join("state_5.sqlite"))
+        .unwrap()
+        .execute("UPDATE threads SET id=? WHERE id='other'", [id])
+        .unwrap();
+    let db =
+        rusqlite::Connection::open(f.paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO thread_turns VALUES (?,'t',1,'completed',NULL,1,2)",
+        [id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO thread_items VALUES (?1,'t','hidden',1,?2,'reasoning',1),
+                                         (?1,'t','first',2,?3,'agentMessage',2)",
+        rusqlite::params![id, hidden.to_string(), first.to_string()],
+    )
+    .unwrap();
+
+    let server = server(&f).await;
+    let mut live = server.app.desktop.subscribe(id);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        live.wait_for(|view| view.snapshot.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let client = reqwest::Client::new();
+    let cookie = login(&server, &client).await;
+    let url = format!("http://{}/api/threads/{id}/history?items=1", server.address);
+    let detail = client
+        .get(format!(
+            "http://{}/api/threads/{id}/item?itemId=hidden",
+            server.address
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detail.status(), 404);
+    let read = async |cursor: &str| {
+        client
+            .get(&url)
+            .header("cookie", &cookie)
+            .query(&[("cursor", cursor)])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let cursor = codex_mobile_bridge::history::encode_cursor(
+        &json!({"window":1,"threadId":id,"turnId":"t","itemId":"new"}),
+    );
+    let page = read(&cursor).await;
+    assert_eq!(page["turns"][0]["items"], json!([first]));
+    assert_eq!(page["turns"][0]["itemsPartial"], true);
+    assert!(page["nextCursor"].is_null());
+
+    // 实时窗口还只有隐藏正文，历史库已经补齐可见摘要。
+    db.execute(
+        "UPDATE thread_items SET item_json=json_set(item_json,'$.summary',json_array('已保存'))
+         WHERE thread_id=? AND item_id='hidden'",
+        [id],
+    )
+    .unwrap();
+    let page = read(&cursor).await;
+    let older = read(page["nextCursor"].as_str().unwrap()).await;
+    assert_eq!(
+        older["turns"][0]["items"],
+        json!([{"id":"hidden","type":"reasoning","summary":["已保存"]}])
+    );
+    assert_eq!(older["turns"][0]["itemsPartial"], true);
+    assert!(!older.to_string().contains("隐藏正文"));
+    assert!(older["nextCursor"].is_null());
+
+    // 历史库只索引到轮次时，仍能翻到上一轮的失败状态。
+    db.execute("DELETE FROM thread_items WHERE thread_id=?", [id])
+        .unwrap();
+    db.execute(
+        "INSERT INTO thread_turns VALUES (?,'previous',0,'failed',NULL,0,1)",
+        [id],
+    )
+    .unwrap();
+    let page = read(&cursor).await;
+    let previous = read(page["nextCursor"].as_str().unwrap()).await;
+    assert_eq!(previous["turns"][0]["id"], "previous");
+    assert_eq!(previous["turns"][0]["status"], "failed");
+    assert!(previous["nextCursor"].is_null());
+
+    // 上一轮依次只在库中、两处都有、只在实时窗口中。每次都应先补回本轮摘要。
+    db.execute(
+        "INSERT INTO thread_items VALUES (?1,'t','hidden',1,?2,'reasoning',1),
+                                         (?1,'t','first',2,?3,'agentMessage',2)",
+        rusqlite::params![
+            id,
+            json!({"id":"hidden","type":"reasoning","summary":["已保存"],"content":["隐藏正文"]})
+                .to_string(),
+            first.to_string()
+        ],
+    )
+    .unwrap();
+    let before_first = codex_mobile_bridge::history::encode_cursor(
+        &json!({"window":1,"threadId":id,"turnId":"t","itemId":"first"}),
+    );
+    let saved = read(&before_first).await;
+    assert_eq!(saved["turns"][0]["status"], "failed");
+    assert_eq!(saved["turns"][1], older["turns"][0]);
+    let previous_live = json!({"id":"previous","status":"completed","items":[
+        {"id":"only-live","type":"agentMessage","text":"实时上一轮"}
+    ]});
+    source["thread"]["turns"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, previous_live);
+    source["thread"]["turns"].as_array_mut().unwrap().push(json!({
+        "id":"latest","status":"completed","items":[{"id":"end","type":"agentMessage","text":"最新轮"}]
+    }));
+    let mut resync = async |source: &Value, first_turn: &str| {
+        mock.set_thread(id, source.clone()).await;
+        mock.broadcasts
+            .send(json!({"method":"codexMobile/resync","params":{}}))
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            live.wait_for(|view| {
+                view.snapshot
+                    .as_ref()
+                    .is_some_and(|s| s["turns"][0]["id"] == first_turn)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    };
+    resync(&source, "previous").await;
+    // 空轮的合法游标用 null。错误类型不能被当成空轮，直接跳过本轮。
+    let malformed = codex_mobile_bridge::history::encode_cursor(
+        &json!({"window":1,"threadId":id,"turnId":"t","itemId":7}),
+    );
+    let response = client
+        .get(&url)
+        .header("cookie", &cookie)
+        .query(&[("cursor", malformed)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    for saved_previous in [true, false] {
+        if !saved_previous {
+            db.execute(
+                "DELETE FROM thread_turns WHERE thread_id=? AND turn_id='previous'",
+                [id],
+            )
+            .unwrap();
+        }
+        let page = read(&before_first).await;
+        assert_eq!(page["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(page["turns"][0]["items"][0]["id"], "only-live");
+        assert_eq!(page["turns"][1]["items"], older["turns"][0]["items"]);
+        assert_eq!(page["turns"][1]["itemsPartial"], true);
+        assert!(!page.to_string().contains("隐藏正文"));
+        assert!(page["nextCursor"].is_null());
+
+        let from_new = read(&cursor).await;
+        assert_eq!(from_new["turns"][0], page["turns"][0]);
+        assert_eq!(
+            from_new["turns"][1]["items"],
+            json!([older["turns"][0]["items"][0], first])
+        );
+        assert!(from_new["nextCursor"].is_null());
+
+        let before_end = codex_mobile_bridge::history::encode_cursor(
+            &json!({"window":1,"threadId":id,"turnId":"latest","itemId":"end"}),
+        );
+        let middle = read(&before_end).await;
+        assert_eq!(middle["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(middle["turns"][0]["items"][0]["id"], "first");
+        assert_eq!(middle["turns"][0]["itemsPartial"], true);
+        assert_eq!(middle["nextCursor"], before_first);
+        assert_eq!(
+            read(middle["nextCursor"].as_str().unwrap()).await["turns"],
+            page["turns"]
+        );
+    }
+    // 新增的 late 还未入库。旧游标 first 和新游标 late 都要能取回更早的已保存摘要。
+    source["thread"]["turns"].as_array_mut().unwrap().remove(0);
+    source["thread"]["turns"][0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .insert(
+            1,
+            json!({"id":"late","type":"reasoning","summary":["新摘要"],"content":["隐藏正文"]}),
+        );
+    resync(&source, "t").await;
+    let late = read(&before_first).await;
+    assert_eq!(
+        late["turns"][0]["items"],
+        json!([{"id":"late","type":"reasoning","summary":["新摘要"]}])
+    );
+    let before_late = late["nextCursor"].as_str().unwrap();
+    assert_eq!(
+        codex_mobile_bridge::history::decode_cursor(before_late).unwrap()["itemId"],
+        "late"
+    );
+    assert_eq!(read(before_late).await["turns"], older["turns"]);
+    let expired = codex_mobile_bridge::history::encode_cursor(
+        &json!({"window":1,"threadId":id,"turnId":"t","itemId":"removed"}),
+    );
+    let response = client
+        .get(&url)
+        .header("cookie", &cookie)
+        .query(&[("cursor", expired)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert!(server.app.desktop.live_item(id, "new").await.is_some());
+    f.unpublish_runtime();
+    assert!(server.app.desktop.live_item(id, "new").await.is_none());
+    let retired = client
+        .get(&url)
+        .header("cookie", &cookie)
+        .query(&[("cursor", &cursor)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retired.status(), 404);
+    assert_eq!(read(&before_first).await["turns"], older["turns"]);
+    drop(live);
+    server.stop().await.unwrap();
+}
+
+#[test]
+fn item_history_keeps_a_single_oversized_message_intact_and_resumes_on_both_sides() {
+    let f = Fixture::new();
+    let history = History::new(f.paths.codex_home.clone());
+    let db =
+        rusqlite::Connection::open(f.paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO thread_turns VALUES ('other','wide',0,'completed',NULL,1,2)",
+        [],
+    )
+    .unwrap();
+    let long = "文字🙂".repeat(30_000);
+    for (ordinal, text) in [(0, "较早"), (1, long.as_str()), (2, "最新")] {
+        let item = json!({"id":ordinal.to_string(),"type":"agentMessage","text":text});
+        db.execute(
+            "INSERT INTO thread_items VALUES ('other','wide',?,?,?,'agentMessage',?)",
+            rusqlite::params![ordinal.to_string(), ordinal, item.to_string(), ordinal],
+        )
+        .unwrap();
+    }
+    let first = history.item_page("other", None).unwrap();
+    let second = history
+        .item_page("other", first["nextCursor"].as_str())
+        .unwrap();
+    let third = history
+        .item_page("other", second["nextCursor"].as_str())
+        .unwrap();
+    assert_eq!(first["turns"][0]["itemsPartial"], true);
+    assert_eq!(first["turns"][0]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["turns"][0]["items"][0]["text"], "最新");
+    assert_eq!(second["turns"][0]["itemsPartial"], true);
+    assert_eq!(second["turns"][0]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        second["turns"][0]["items"][0]["text"].as_str(),
+        Some(long.as_str())
+    );
+    assert_eq!(third["turns"][0]["itemsPartial"], true);
+    assert_eq!(third["turns"][0]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(third["turns"][0]["items"][0]["text"], "较早");
+    assert!(third["nextCursor"].is_null());
+    db.execute(
+        "DELETE FROM thread_items WHERE thread_id='other' AND item_id='1'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        history
+            .item_page("other", second["nextCursor"].as_str())
+            .unwrap_err()
+            .status,
+        404
+    );
+}
+
 #[tokio::test]
 async fn session_ping_requires_authentication_but_does_not_read_codex_state() {
     let f = Fixture::new();
