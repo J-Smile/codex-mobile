@@ -212,6 +212,166 @@ test('只接受明确未投递的失败恢复重试；HTTP错误码不推断结�
   assert.equal(f.unresolvedOperations.value.some(value => value.target === 'other'), false);
 });
 
+for (const [mode, label] of [['now', '普通发送'], ['queue', '加入队列'], ['create', '创建聊天']]) {
+  const creating = mode === 'create';
+  const target = creating ? 'new:project' : 'chat';
+  const receipt = creating ? { threadId: 'created', firstTurnAccepted: false }
+    : { status: mode === 'queue' ? 'queued' : 'accepted' };
+  const submit = (f, prompt) => creating ? f.createChat('source', 'project', { prompt, images: [] })
+    : f.sendMessage(target, { prompt, images: [], mode });
+
+  test(`${label}手动重试仍在发送时，旧核对不能解锁目标或提前采纳新回执`, async t => {
+    const checking = Promise.withResolvers();
+    const oldQuery = Promise.withResolvers();
+    const retryPost = Promise.withResolvers();
+    t.after(() => retryPost.resolve({}));
+    let accepted;
+    const f = submissionFixture(t, call => {
+      if (call.method === 'GET') {
+        if (accepted) return { operations: [], results: [accepted] };
+        checking.resolve();
+        return oldQuery.promise;
+      }
+      if (call.body.prompt === '首次') throw new ApiError('明确未送达', 400, 'not-dispatched');
+      accepted = { id: call.body.requestId, target, kind: creating ? 'create' : 'message', phase: 'accepted', receipt };
+      return retryPost.promise;
+    });
+    f.operationsReady.value = true;
+    const first = assert.rejects(submit(f, '首次'), { name: 'AbortError' });
+    await checking.promise;
+    assert.ok(f.notDispatched.has(target));
+    assert.equal(f.readiness(target, true, 0), '');
+    const retry = submit(f, '手动重试');
+    assert.notEqual(accepted.id, f.calls[0].body.requestId);
+    oldQuery.resolve({ operations: [{ id: accepted.id, target, kind: accepted.kind, phase: 'dispatching' }] });
+    await first;
+    assert.deepEqual(f.calls.map(call => call.method), ['POST', 'GET', 'POST']);
+    assert.ok(f.pendingSends.has(target));
+    assert.equal(f.notDispatched.has(target), false);
+
+    await f.loadOperations();
+    assert.deepEqual(stored(f), [[target, { requestId: accepted.id }]]);
+    assert.equal(f.messageReceipts.has(target), false);
+    assert.deepEqual(f.recoveredCreations.value, []);
+    assert.equal(f.readiness(target, true, 0), '正在发送');
+    await assert.rejects(submit(f, '重复点击'), /正在发送/);
+    retryPost.resolve(creating ? receipt : { queued: mode === 'queue' });
+    const result = await retry;
+    assert.equal(f.pendingSends.size, 0);
+    if (creating) {
+      assert.deepEqual(f.recoveredCreations.value, [accepted]);
+      f.acknowledgeCreation(result);
+    } else assert.equal(result.queued, mode === 'queue');
+    assert.deepEqual(stored(f), []);
+    assert.equal(f.readiness(target, true, 0), '');
+    assert.equal(f.calls.filter(call => call.method === 'POST').length, 2);
+  });
+
+  test(`${label}重试先成功，旧核对失败不覆盖回执或再次发起核对`, async t => {
+    const checking = Promise.withResolvers();
+    const oldQuery = Promise.withResolvers();
+    const f = submissionFixture(t, call => {
+      if (call.method === 'POST') {
+        if (call.body.prompt === '首次') throw new ApiError('首次未送达', 400, 'not-dispatched');
+        return creating ? receipt : { queued: mode === 'queue' };
+      }
+      checking.resolve();
+      return oldQuery.promise;
+    });
+    f.operationsReady.value = true;
+    const first = assert.rejects(submit(f, '首次'), { name: 'AbortError' });
+    await checking.promise;
+    const result = await submit(f, '手动重试');
+    oldQuery.reject(new Error('旧核对失败'));
+    await first;
+    assert.equal(f.operationsError.value, '');
+    assert.deepEqual(f.calls.map(call => call.method), ['POST', 'GET', 'POST']);
+    if (creating) {
+      assert.deepEqual(result.receipt, receipt);
+      assert.deepEqual(f.recoveredCreations.value, [result]);
+      assert.deepEqual(stored(f), [[target, { requestId: result.id }]]);
+      f.acknowledgeCreation(result);
+    } else {
+      assert.equal(result.queued, mode === 'queue');
+    }
+    assert.equal(f.readiness(target, true, 0), '');
+    assert.deepEqual(stored(f), []);
+  });
+}
+
+test('普通发送改为排队重试成功，旧核对仍须恢复另一聊天的操作', async t => {
+  const other = { id: id(1), target: 'other', kind: 'message', phase: 'unknown' };
+  const checking = Promise.withResolvers();
+  const oldQuery = Promise.withResolvers();
+  let reads = 0;
+  const f = submissionFixture(t, call => {
+    if (call.method === 'POST') {
+      if (call.body.mode === 'now') throw new ApiError('首次未送达', 400, 'not-dispatched');
+      return { queued: true };
+    }
+    if (++reads === 1) return { operations: [other], results: [other] };
+    if (reads === 2) {
+      checking.resolve();
+      return oldQuery.promise;
+    }
+    return { operations: [], results: [{ ...other, phase: 'accepted' }] };
+  }, [saved('other')]);
+  await f.loadOperations();
+  const first = assert.rejects(send(f), { name: 'AbortError' });
+  await checking.promise;
+  const retry = await f.sendMessage('chat', { prompt: '手动重试', images: [], mode: 'queue' });
+  oldQuery.resolve({ operations: [other], results: [other] });
+  await first;
+  assert.equal(retry.queued, true);
+  assert.equal(f.messageReceipts.get('other').requestId, other.id);
+  assert.deepEqual(f.unresolvedOperations.value, []);
+  assert.deepEqual(stored(f), []);
+  assert.equal(f.readiness('chat', true, 0), '');
+  assert.equal(f.readiness('other', true, 0), '');
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 2);
+});
+
+for (const retryFirst of [false, true]) {
+  test(`本地无记录，重试${retryFirst ? '已成功' : '仍在途'}时旧核对首次发现另一聊天未决，按当前状态重新核对`, async t => {
+    const other = { id: id(2), target: 'other', kind: 'message', phase: 'unknown' };
+    const checking = Promise.withResolvers();
+    const oldQuery = Promise.withResolvers();
+    const retryPost = Promise.withResolvers();
+    let reads = 0;
+    const f = submissionFixture(t, call => {
+      if (call.method === 'POST') {
+        if (call.body.prompt === '首次') throw new ApiError('首次未送达', 400, 'not-dispatched');
+        return retryPost.promise;
+      }
+      if (++reads === 1) {
+        checking.resolve();
+        return oldQuery.promise;
+      }
+      return { ...emptyOperations(call.url), operations: [other] };
+    });
+    f.operationsReady.value = true;
+    const first = assert.rejects(send(f, 'chat', { prompt: '首次', images: [] }), { name: 'AbortError' });
+    await checking.promise;
+    assert.deepEqual(stored(f), []);
+    assert.deepEqual(f.unresolvedOperations.value, []);
+    const retry = send(f);
+    async function finishRetry() {
+      retryPost.resolve({ accepted: true });
+      await retry;
+    }
+    if (retryFirst) await finishRetry();
+    oldQuery.resolve({ operations: [other] });
+    await first;
+    assert.equal(f.pendingSends.has('chat'), !retryFirst);
+    if (!retryFirst) await finishRetry();
+    assert.equal(reads, 2);
+    assert.deepEqual(f.unresolvedOperations.value, [other]);
+    await assert.rejects(send(f, 'other'), /尚未确认/);
+    assert.equal(f.readiness('chat', true, 0), '');
+    assert.equal(f.calls.filter(call => call.method === 'POST').length, 2);
+  });
+}
+
 test('旧查询迟到不能恢复已接受消息的等待', async t => {
   let resolveQuery;
   const f = submissionFixture(t, call => {

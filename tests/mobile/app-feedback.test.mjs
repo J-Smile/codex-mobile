@@ -3,15 +3,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { nextTick, ref } from 'vue';
+import { stripTypeScriptTypes } from 'node:module';
+import { computed, nextTick, ref } from 'vue';
 import { ApiError, threadUrl } from '../../apps/mobile/src/api.ts';
 import { submissionFixture, emptyOperations } from '../fixtures/submission.mjs';
 
 const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
 const methods = new Set(['login', 'disconnectBrowser', 'clearConversation', 'stopTurn', 'openDesktop']);
-const compiled = ts.transpileModule(ast.statements.filter(node => ts.isFunctionDeclaration(node) && methods.has(node.name?.text))
-  .map(node => node.getText(ast)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
+const script = stripTypeScriptTypes(ast.statements.filter(node =>
+  ts.isFunctionDeclaration(node) ? methods.has(node.name?.text)
+    : ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => entry.name.getText(ast) === 'runningTurn'))
+  .map(node => node.getText(ast)).join('\n'));
 
 function fixture(t, request) {
   const state = {
@@ -29,10 +32,10 @@ function fixture(t, request) {
   let entries = 0;
   const submissions = submissionFixture(t, call => emptyOperations(call.url));
   submissions.operationsReady.value = true;
-  const bindings = { ...state, InteractionReplyState, submissions, request, ApiError, threadUrl, nextTick, enterApp: async () => { entries++; },
+  const bindings = { ...state, computed, InteractionReplyState, submissions, request, ApiError, threadUrl, nextTick, enterApp: async () => { entries++; },
     voice: { clear: () => cleared.push('voice') }, conversationHistory: { clear: () => cleared.push('history') },
     goalDrafts: { clear() {} }, createdDrafts: new Map(), draftEdits: new Map(), attachments: { clearAll: () => cleared.push('attachments') } };
-  const actions = new Function(...Object.keys(bindings), compiled + '\nreturn { login, disconnectBrowser, stopTurn, openDesktop };')(...Object.values(bindings));
+  const actions = new Function(...Object.keys(bindings), script + '\nreturn { login, disconnectBrowser, stopTurn, openDesktop };')(...Object.values(bindings));
   return { ...state, ...actions, submissions, cleared, get entries() { return entries; } };
 }
 
@@ -108,6 +111,7 @@ test('Mobile 停止绑定原聊天与活动轮次，重复点击和迟到失败�
   const calls = []; let reject;
   const f = fixture(t, (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return new Promise((_, fail) => { reject = fail; }); });
   f.capabilities.value = { interrupt: true, managed: true };
+  f.turns.value = [{ id: 'older', status: 'inProgress' }, ...f.turns.value, { id: 'newer', status: 'completed' }];
   const stopping = f.stopTurn();
   await f.stopTurn();
   assert.deepEqual(calls, [{ url: '/api/threads/fixture-chat/interrupt', body: { turnId: 'turn' } }]);

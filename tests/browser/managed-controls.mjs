@@ -16,7 +16,7 @@ const sharedCapabilities = { native: false, readLive: true, send: true,
   settings: true, goals: true, delegation: true, contextPlugins: true, contextBrowser: true,
   threadRename: true, threadPin: true, threadReadState: true, threadArchive: true, threadDelete: true,
   interrupt: true, resume: true, resumeInterrupted: true, queue: true, queueEdit: true, queueReorder: true, queueStart: true };
-const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf8kAAAAASUVORK5CYII=', 'base64');
+const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
 const imageId = 'c'.repeat(32) + '.png';
 let state;
 let capabilities;
@@ -34,8 +34,59 @@ async function checkEditingRequest(page, context, desktop, viewport) {
   const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
   const activate = button => desktop ? button.click() : button.tap();
   await page.getByText('已完成检查，请选择接下来要处理的内容。', { exact: true }).waitFor();
-  await page.getByLabel('选择发送的图片', { exact: true }).setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: image });
-  await page.waitForFunction(() => document.querySelectorAll('.draft-image').length === 1 && !document.querySelector('.draft-image .image-state'));
+  const upload = origin + '/api/images';
+  const picker = page.getByLabel('选择发送的图片', { exact: true });
+  const pickImage = async () => {
+    await picker.setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: image });
+    assert.equal(await picker.inputValue(), '', '选图后清空文件输入，允许再次选择同一文件');
+  };
+  const thumbnail = page.getByRole('button', { name: '查看待发送图片：synthetic.png', exact: true });
+  const preview = page.locator('dialog.image-preview');
+  const retry = page.getByRole('button', { name: '重试上传：synthetic.png', exact: true });
+  for (const scenario of ['preview', 'retry', 'move']) {
+    if (scenario !== 'preview') {
+      await page.route(upload, route => route.fulfill({ status: 503, json: { message: '合成图片上传失败' } }), { times: 1 });
+      await pickImage();
+      await retry.waitFor();
+    }
+    const pending = Promise.withResolvers();
+    await page.route(upload, async route => { await pending.promise; await route.continue(); }, { times: 1 });
+    let original;
+    try {
+      await Promise.all([page.waitForRequest(upload), scenario === 'preview' ? pickImage() : retry.press('Enter')]);
+      await page.locator('.draft-image .image-state').waitFor();
+      original = await thumbnail.elementHandle();
+      assert.match(await original.getAttribute('data-image-id'), /^upload-/);
+      if (scenario === 'preview') {
+        await thumbnail.press('Enter');
+        await preview.locator('img').waitFor();
+        await page.keyboard.press('Escape');
+        await preview.waitFor({ state: 'detached' });
+      }
+      assert.ok(await original.evaluate(img => document.activeElement === img), '关闭预览或键盘重试后，上传完成前已回到缩略图');
+      if (scenario === 'move') {
+        await composer.focus();
+        assert.ok(await composer.evaluate(field => document.activeElement === field), '重试仍在等待响应时已转到输入框');
+      }
+    } finally { pending.resolve(); }
+    await page.locator(`.draft-image img[data-image-id="${imageId}"]`).waitFor();
+    assert.ok(await thumbnail.evaluate((img, before) => img === before, original), '上传完成保留原缩略图节点');
+    await original.dispose();
+    if (scenario === 'move') {
+      assert.ok(await composer.evaluate(field => document.activeElement === field), '重试成功不抢回用户已移到输入框的焦点');
+    } else {
+      // 使用当前焦点发送按键，避免 locator.press 自动聚焦掩盖入口失焦。
+      assert.ok(await thumbnail.evaluate(img => document.activeElement === img),
+        scenario === 'preview' ? '先关闭预览再上传成功，焦点仍在原入口' : '键盘重试成功后焦点仍在原入口');
+      await page.keyboard.press('Enter');
+      await preview.locator('img').waitFor();
+      await page.keyboard.press('Escape');
+      await preview.waitFor({ state: 'detached' });
+      await page.getByRole('button', { name: '移除图片：synthetic.png', exact: true }).press('Enter');
+      await page.locator('.draft-image').waitFor({ state: 'detached' });
+    }
+  }
+  assert.equal(await page.locator('.draft-image').count(), 1);
   if (viewport === phone) {
     await activate(page.getByRole('button', { name: '标注图片：synthetic.png' }));
     const edit = page.getByRole('dialog', { name: '标注图片' });
@@ -43,14 +94,13 @@ async function checkEditingRequest(page, context, desktop, viewport) {
     await edit.getByRole('textbox', { name: '标注 1 短评' }).fill('保留原始截图');
     await activate(edit.getByRole('button', { name: '保存到草稿' }));
     await edit.waitFor({ state: 'hidden' });
-    await activate(page.getByRole('button', { name: '查看待发送图片：synthetic.png' }));
-    const preview = page.getByRole('dialog', { name: '图片预览' });
+    await activate(thumbnail);
     await preview.getByText('保留原始截图').waitFor();
     await activate(preview.getByRole('button', { name: '放大图片' }));
     assert.equal(await preview.locator('.image-marker').count(), 1);
     assert.equal(await preview.locator('.image-preview-scale').innerText(), '150%');
     await activate(preview.getByRole('button', { name: '关闭图片预览' }));
-    await preview.waitFor({ state: 'hidden' });
+    await preview.waitFor({ state: 'detached' });
   }
   await composer.fill('第一行草稿');
   for (const line of ['第二行', '第三行', '第四行']) {

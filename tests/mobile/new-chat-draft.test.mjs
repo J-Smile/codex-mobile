@@ -14,6 +14,7 @@ const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
 const declarations = new Set(['retryMessages', 'pendingSends', 'sending', 'activeProject', 'draftKey', 'draft', 'draftEdits', 'modelSelection', 'creationSource', 'createdThread', 'createdDrafts', 'firstTurnPending', 'sendDisabledReason']);
 declarations.add('shouldQueue');
+declarations.add('arrivingTurns');
 declarations.add('newChatProject');
 for (const name of ['pickerSource', 'creationProjects', 'creationLoading', 'creationError', 'projectPickerOpen', 'projectQuery', 'filterProjects', 'requestedCreationProject', 'creationRequest']) declarations.add(name);
 const selected = ast.statements.filter((node) => {
@@ -25,7 +26,7 @@ const selected = ast.statements.filter((node) => {
 const compiled = ts.transpileModule(selected, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 
 function fixture(t, respond = async () => ({ threadId: 'created-chat' })) {
-  const requests = [], cleared = [], opened = [];
+  const requests = [], cleared = [], opened = [], readChecks = [];
   const state = {
     authenticated: ref(true), view: ref('chat'), normalProjectId: ref(''), archivedCatalog: ref(false), returnToSearch: ref(false), search: ref(''), resumableTurn: ref(), resuming: ref(false),
     projects: ref([{ projectId: 'project-a', label: '项目 A', path: '/project-a' }]),
@@ -46,6 +47,7 @@ function fixture(t, respond = async () => ({ threadId: 'created-chat' })) {
     voice: { busy: ref(false) }, nextTick: async()=>{}, resizeComposer() {}, scrollBottom() {}, reconcilePending() {},
     location: { origin: 'http://localhost' }, threadUrl: (id, route) => '/api/threads/' + id + '/' + route,
     messageQueue: { acceptSnapshot() {} }, mergeTurns: (previous, next) => next, updateThread() {}, historyGap: null, historyRequest: null,
+    readVisibleThread: async thread => { readChecks.push(thread.id); },
     attachments: { readyImages: () => [...images.value], clear: (key, ids) => { cleared.push({ key, ids }); } },
     request: async (url, options) => {
       const call = { url, options, body: options.body && JSON.parse(options.body) };
@@ -61,10 +63,10 @@ function fixture(t, respond = async () => ({ threadId: 'created-chat' })) {
   Object.assign(bindings, { submissions, recoveredCreations: submissions.recoveredCreations, operationsReady: submissions.operationsReady, unresolvedOperations: submissions.unresolvedOperations });
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { submissionContext, createChat, restoreCreation, recoveredCreations, send, applySnapshot, draft, draftKey, modelSelection, sending, creationSource, createdDrafts, firstTurnPending, chooseCreationSource, projectPickerOpen, filterProjects, projectQuery };')(...Object.values(bindings)));
+    + '\nreturn { submissionContext, createChat, restoreCreation, recoveredCreations, send, applySnapshot, arrivingTurns, draft, draftKey, modelSelection, sending, creationSource, createdDrafts, firstTurnPending, chooseCreationSource, projectPickerOpen, filterProjects, projectQuery };')(...Object.values(bindings)));
   readContext = app.submissionContext;
   t.after(() => scope.stop());
-  return { ...state, ...app, requests, cleared, opened, images, unresolvedOperations: submissions.unresolvedOperations };
+  return { ...state, ...app, requests, cleared, opened, images, readChecks, unresolvedOperations: submissions.unresolvedOperations };
 }
 
 test('恢复创建只按首轮确认处理，不再依据旧执行标记迁移草稿或结束创建身份', async t => {
@@ -162,6 +164,10 @@ test('创建结果未知时改写文本也不重复创建，投递前失败才�
   assert.equal(app.draft.value,'新的文字');
 });
 
+function liveCreationSnapshot() {
+  return { thread: { id: 'created-chat', title: '新聊天' }, connection: 'live', turns: [], nextCursor: null, interactions: [] };
+}
+
 test('纯图新建携带图片和明确选择，首轮确认只清理本次提交内容', async t => {
   const app = fixture(t, async()=>({threadId:'created-chat',firstTurnAccepted:false}));
   app.capabilities.value.create = true; app.creationSource.value = 'chosen-source';
@@ -175,10 +181,14 @@ test('纯图新建携带图片和明确选择，首轮确认只清理本次提�
   assert.deepEqual(app.cleared, []);
   app.drafts['new:project-a'] = '之后补充的内容';
   app.modelDrafts['new:project-a'] = { model: 'next-model' };
-  const snapshot = { thread: {id:'created-chat'}, turns:[], syncMode:'desktop-poll', firstTurnPending:true };
-  app.applySnapshot(snapshot);
+  const snapshot = { ...liveCreationSnapshot(), syncMode: 'desktop-poll', firstTurnPending: true };
+  app.applySnapshot(snapshot, true);
   assert.deepEqual(app.cleared, []);
-  app.applySnapshot({...snapshot, firstTurnPending:false});
+  assert.equal(app.firstTurnPending.value, true);
+  const first = { id: 'first', status: 'inProgress', items: [] };
+  app.applySnapshot({ ...snapshot, turns: [first], firstTurnPending: false });
+  assert.deepEqual([...app.arrivingTurns], ['first']);
+  assert.deepEqual(app.readChecks, ['created-chat', 'created-chat']);
   assert.deepEqual(app.cleared, [{key:'new:project-a',ids:['a'.repeat(32) + '.png']}]);
   assert.equal(app.drafts['new:project-a'], '之后补充的内容');
   assert.deepEqual(app.modelDrafts['new:project-a'], {model:'next-model'});
@@ -190,7 +200,9 @@ test('共享控制首轮确认同样结束创建恢复并清理原草稿', async
   app.capabilities.value.create = true; app.creationSource.value = 'chosen-source';
   await app.createChat();
   assert.equal(app.firstTurnPending.value, true);
-  app.applySnapshot({thread:{id:'created-chat'},turns:[],firstTurnPending:false});
+  app.applySnapshot({ ...liveCreationSnapshot(), turns: [{ id: 'existing', status: 'completed', items: [] }], firstTurnPending: false }, true);
+  assert.deepEqual(app.readChecks, ['created-chat']);
+  assert.equal(app.arrivingTurns.size, 0);
   assert.equal(app.firstTurnPending.value, false);
   assert.equal(app.recoveredCreations.value.length, 0);
   assert.equal(app.createdDrafts.size, 0);
@@ -270,7 +282,7 @@ test('查看已创建聊天后首轮未确认，返回同项目也不能再次�
   assert.equal(app.requests.length, 1);
   assert.equal(app.draft.value, '后来编辑的草稿');
   app.restoreCreation(app.recoveredCreations.value[0]);
-  app.applySnapshot({ thread: { id: 'created-chat' }, turns: [], syncMode: 'desktop-poll', firstTurnPending: false });
+  app.applySnapshot({ ...liveCreationSnapshot(), syncMode: 'desktop-poll', firstTurnPending: false }, true);
   assert.equal(app.recoveredCreations.value.length, 0);
   assert.equal(app.drafts['new:project-a'], '后来编辑的草稿');
 });
@@ -279,7 +291,7 @@ test('首轮字段缺失或无法核对时不清草稿图片和创建身份', as
   const app = fixture(t, async () => ({ threadId: 'created-chat', firstTurnAccepted: false }));
   app.capabilities.value.create = true; app.creationSource.value = 'chosen-source';
   await app.createChat();
-  app.applySnapshot({ thread: { id: 'created-chat' }, turns: [], syncMode: 'desktop-poll', capabilities: { send: false }, syncError: '账本暂时不可读' });
+  app.applySnapshot({ ...liveCreationSnapshot(), syncMode: 'desktop-poll', capabilities: { send: false }, syncError: '账本暂时不可读' }, true);
   assert.equal(app.firstTurnPending.value, true);
   assert.equal(app.recoveredCreations.value.length, 1);
   assert.equal(app.drafts['new:project-a'], '检查手机布局');

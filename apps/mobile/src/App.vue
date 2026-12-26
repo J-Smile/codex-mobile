@@ -36,7 +36,7 @@ import { useBrowserTheme } from './browserChrome';
 import { useAppViewport } from './useAppViewport';
 import type { DesktopThread, HistoryPage, MessageMode, MessageModel, Project, StreamSnapshot, StreamUpdate, ThreadItem, Turn } from './types';
 import { InteractionReplyState, type PendingInteraction } from './features/conversation/interactions';
-import { subagentTargets, type DelegationRequest } from './features/composer/subagentDelegation';
+import { subagentTargets, type DelegationRequest, type SubagentTarget } from './features/composer/subagentDelegation';
 import { useComposerShortcuts } from './features/composer/useComposerShortcuts';
 import { useMessageQueue } from './features/composer/useMessageQueue';
 import { useVoiceInput } from './features/composer/useVoiceInput';
@@ -46,7 +46,7 @@ import { useImageAttachments, type UploadedImage } from './features/composer/use
 import { captureReadingPlace, quoteKey, restoreReadingPlace, useConversationHistory, type ConversationFrame, type ConversationReadingPlace } from './features/conversation/useConversationHistory';
 import { useNotifications } from './features/settings/useNotifications';
 import { mergeStreamUpdate, useThreadStream } from './core/useThreadStream';
-import { threadActive, useThreadCatalog } from './features/threads/useThreadCatalog';
+import { threadActive, useThreadCatalog, type ThreadCatalog } from './features/threads/useThreadCatalog';
 import { useAppUpdate } from './useAppUpdate';
 import { navigateDesktopHost } from './desktopHost';
 import DesktopPicker from './features/relay/DesktopPicker.vue';
@@ -98,7 +98,7 @@ const unresolvedOperations = submissions.unresolvedOperations;
 const recoveredCreations = submissions.recoveredCreations;
 const operationsReady = submissions.operationsReady;
 const operationsError = submissions.operationsError;
-const loadOperations = submissions.loadOperations;
+let operationCheck: Promise<void> | undefined;
 const closeOperation = submissions.closeOperation;
 const booting = ref(true);
 const loginKey = ref('');
@@ -181,7 +181,12 @@ const searchCatalog = useThreadCatalog({ ...catalogOptions, active: () => search
   scope: () => ({ query: search.value, archived: searchArchived.value }) });
 const currentCatalog = computed(() => archivedCatalog.value ? archiveCatalog : normalCatalog);
 const threads = normalCatalog.threads;
-const knownThreads = computed(() => [...new Map([...normalCatalog.threads.value, ...archiveCatalog.threads.value, ...searchCatalog.threads.value].map(thread => [thread.id, thread])).values()]);
+function knownThread(id: string) {
+  for (const catalog of [searchCatalog, archiveCatalog, normalCatalog]) {
+    const thread = catalog.threads.value.find(entry => entry.id === id);
+    if (thread) return thread;
+  }
+}
 const catalogError = computed(() => currentCatalog.value.error.value);
 function updateCatalogThread(thread: Pick<DesktopThread, 'id'> & Partial<DesktopThread>) {
   for (const catalog of [normalCatalog, archiveCatalog, searchCatalog]) catalog.updateCatalogThread(thread);
@@ -195,8 +200,15 @@ watch(authenticated, value => {
 const markThreadRead = normalCatalog.markThreadRead;
 function refreshCatalog(reorder = false) { return currentCatalog.value.refresh(reorder); }
 function chooseFilter(id: string) { filterProjectId.value = id; filterOpen.value = false; }
-function openArchive() { archivedProjectId.value = normalProjectId.value; archivedCatalog.value = true; }
-function closeCatalog() { archivedCatalog.value = false; }
+const archiveToggle = ref<HTMLButtonElement>();
+async function switchCatalog(archived: boolean) {
+  const focused = document.activeElement === archiveToggle.value;
+  if (archived) archivedProjectId.value = normalProjectId.value;
+  archivedCatalog.value = archived;
+  if (!focused) return;
+  await nextTick();
+  if (document.activeElement === document.body) archiveToggle.value?.focus({ preventScroll: true });
+}
 function toggleSearch(event?: MouseEvent) {
   if (searchOpen.value) { closeSearch(); return; }
   if (event) searchToggle.value?.focus({ preventScroll: true });
@@ -221,24 +233,41 @@ function finishSearchClose() {
   afterSearchClosed = undefined;
   navigate?.();
 }
-const managementTarget = ref<DesktopThread | null>(null);
+const managementTarget = shallowRef<DesktopThread | null>(null);
+const managementCatalog = shallowRef<ThreadCatalog>();
+const managementThread = computed(() => managementTarget.value ?? selectedThread.value);
+watch(() => managementCatalog.value?.threads.value, threads => {
+  const id = managementTarget.value?.id;
+  if (!id || !threads) return;
+  // 同一次更新可能先改名再移出搜索结果，保留来源目录最后一次给出的整行。
+  const latest = threads.find(thread => thread.id === id);
+  if (latest) managementTarget.value = latest;
+}, { flush: 'sync' });
 let restoreManagementFocus: (() => void | Promise<void>) | undefined;
 function manageFromList(thread: DesktopThread, restoreRow: () => Promise<boolean>) {
   managementTarget.value = thread;
+  managementCatalog.value = searchOpen.value ? searchCatalog : currentCatalog.value;
   restoreManagementFocus = async () => {
     const restored = await restoreRow();
-    if (!restored && managementFocusLost()) searchToggle.value?.focus({ preventScroll: true });
+    if (!restored && canRestorePanelFocus()) searchToggle.value?.focus({ preventScroll: true });
   };
   managementOpen.value = true;
 }
-function managementFocusLost() {
+function canRestorePanelFocus(opener?: Element) {
   const focused = document.activeElement;
-  return focused === document.body || !!focused?.closest('dialog:not([open])');
+  return !managementOpen.value && !goalOpen.value
+    && (focused === document.body || focused === opener || !!focused?.closest('dialog:not([open])'));
+}
+function closeManagement() {
+  managementOpen.value = false;
+  managementTarget.value = null;
+  managementCatalog.value = undefined;
 }
 function finishManagementClose() {
+  if (managementOpen.value) return;
   const restore = restoreManagementFocus;
   restoreManagementFocus = undefined;
-  if (managementFocusLost()) void restore?.();
+  if (canRestorePanelFocus()) void restore?.();
 }
 function searchShortcut(event: KeyboardEvent) {
   if (props.desktopWorkspace && selectedId.value && view.value === 'chat' && !usagePresented.value && !event.defaultPrevented
@@ -277,13 +306,19 @@ const selectedThread = ref<DesktopThread | null>(null);
 const turns = shallowRef<Turn[]>([]);
 // 仅记录本次打开后新到的轮次，首次快照与历史翻页不重播正文。
 const arrivingTurns = new Set<string>();
-const runningTurn = computed(() => [...turns.value].reverse().find(turn => turn.status === 'inProgress'));
+const runningTurn = computed(() => {
+  const history = turns.value;
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i]!.status === 'inProgress') return history[i];
+  }
+});
 const historyCursor = ref<string | null>(null);
 const changedFileCount = ref<number>();
 const loadingHistory = ref(false);
 const historyError = ref('');
 let historyRequest: AbortController | undefined;
-let historyGap: { olderId: string; olderItemId?: string; newerId: string; newerItemId?: string; cursor: string } | undefined;
+type HistoryGap = { olderId: string; olderItemId?: string; newerId: string; prefixEndId?: string; cursor: string };
+let historyGap: HistoryGap | undefined;
 let restoringFrame: ConversationFrame | undefined;
 const pendingSends = submissions.pendingSends;
 const stopping = ref(false);
@@ -409,7 +444,8 @@ const { preference: themePreference, colorScheme: theme } = useBrowserTheme(() =
 const notifications = useNotifications(() => authenticated.value, openNotifiedThread);
 const activeProject = computed(() => newChat.value && newChatProject.value?.projectId === selectedProjectId.value
   ? newChatProject.value : projects.value.find(project => project.projectId === selectedProjectId.value));
-const workspaceDirectory = computed(() => selectedThread.value?.cwd || activeProject.value?.path);
+const threadCwd = computed(() => selectedThread.value?.cwd);
+const workspaceDirectory = computed(() => threadCwd.value || activeProject.value?.path);
 const projectTitle = computed(() => activeProject.value?.label || (selectedProjectId.value === 'other' ? '其他对话' : '项目'));
 const draftKey = computed(() => newChat.value ? 'new:' + selectedProjectId.value : selectedId.value);
 const sending = computed(() => pendingSends.has(draftKey.value) || resuming.value);
@@ -424,10 +460,7 @@ const { images: draftImages, uploading: imagesUploading, hasErrors: imageErrors 
 const conversationHistory = useConversationHistory({
   capture: () => selectedId.value ? {
     threadId: selectedId.value, projectId: selectedProjectId.value, thread: selectedThread.value,
-    // 未补齐的尾部不写入阅读缓存，返回后仍从连续的已读范围继续同步。
-    turns: historyGap ? turns.value.slice(0, turns.value.findIndex(turn => turn.id === historyGap?.olderId) + 1).map(turn =>
-      historyGap?.olderItemId && turn.id === historyGap.olderId
-        ? { ...turn, items: turn.items.slice(0, turn.items.findIndex(item => item.id === historyGap?.olderItemId) + 1) } : turn) : turns.value,
+    turns: historyGap ? historyBeforeGap(historyGap) : turns.value,
     historyCursor: historyCursor.value, changedFileCount: changedFileCount.value, scrollTop: scroller.value?.scrollTop || 0, readingPlace: currentReadingPlace(),
     stickToBottom: stickToBottom.value, newOutput: newOutput.value,
   } : undefined,
@@ -478,12 +511,12 @@ function recentQuestion(threadId: string) {
 const managementPending = computed(() => {
   const id = managementTarget.value?.id || selectedId.value;
   const items: string[] = [];
-  if (id === selectedId.value) {
+  if (id === selectedId.value && view.value === 'chat') {
     if (active.value) items.push('任务执行中');
     if (interactionReplies.value.threadId === id && interactionReplies.value.pending.length) items.push('有待处理请求');
     if (queueState.value?.messages.length) items.push('队列中还有消息');
   } else {
-    const status = normalCatalog.statuses.value?.get(id) || searchCatalog.statuses.value?.get(id);
+    const status = managementCatalog.value?.statuses.value?.get(id);
     if (status) items.push(status);
   }
   if (pendingSends.has(id) || unresolvedOperations.value.some(operation => operation.target === id)) items.push('投递待确认');
@@ -578,6 +611,14 @@ const visibleNotice = computed(() => notice.value || (desktopUpgrade.reconnectin
 const visibleConnectionError = computed(() => selectedId.value && showDisconnect.value && !desktopUpgrade.reconnecting.value ? connectionError.value : '');
 const connectingLabel = computed(() => streamStatus.value === 'checking' ? '正在核对对话' : turns.value.length ? '正在同步对话' : '正在读取对话');
 const livePresentation = computed(() => streamStatus.value === 'connected' || streamStatus.value === 'checking');
+const turnPresentation = computed(() => ({
+  threadId: selectedId.value, theme: theme.value, cwd: threadCwd.value,
+  live: view.value === 'chat' && !usagePresented.value && livePresentation.value,
+  layoutWidth: historyLayoutWidth.value,
+} as const));
+// 等正文排版方式确定后再测离屏高度，避免上翻时逐轮修正纯文字占位。
+const deferredTurnCount = computed(() => !props.desktopWorkspace && (markdownPreview.value || markdownPreviewFailed.value)
+  ? Math.max(0, turns.value.length - 12) : 0);
 const navigationConnectionLabel = computed(() => {
   if (catalogError.value) return '连接待恢复';
   if (view.value !== 'chat' || !selectedId.value) return '当前电脑';
@@ -624,7 +665,20 @@ watch(() => interactionState.value.expanded, (expanded) => {
   else void nextTick(resizeComposer);
 });
 
-function openGoal() { if (capabilities.value.goals) { composerMenu.value = false; goalOpen.value = true; } }
+let goalOpener: Element | null = null;
+function openGoal() {
+  if (!capabilities.value.goals) return;
+  goalOpener = document.activeElement;
+  composerMenu.value = false;
+  goalOpen.value = true;
+}
+function finishGoalClose() {
+  if (goalOpen.value) return;
+  const opener = goalOpener;
+  goalOpener = null;
+  // 原生面板可能先恢复入口。用户已改到别处时，保留新的焦点。
+  if (opener && canRestorePanelFocus(opener)) restoreComposerFocus();
+}
 function applyGoal(value: GoalState & { threadId: string }) {
   if (value.goal || value.completedGoal) goalDrafts.finish(value.threadId);
   if (selectedThread.value?.id === value.threadId) updateThread({ ...selectedThread.value,
@@ -663,12 +717,19 @@ async function createGoal(input: GoalInput, onCreated: (threadId: string) => voi
 }
 
 function managedThread(result: { threadId: string; title?: string; pinned?: boolean; read?: boolean; archived?: boolean; deleted?: boolean }) {
+  const target = managementOpen.value ? managementThread.value : null;
+  const changes: Partial<DesktopThread> = {};
+  if (result.archived !== undefined) changes.archived = result.archived;
   if (result.deleted || result.archived !== undefined) removeCatalogThread(result.threadId);
   if (result.title !== undefined) {
+    changes.title = result.title;
     updateCatalogThread({ id: result.threadId, title: result.title });
     if (search.value.trim() && !result.title.toLowerCase().includes(search.value.trim().toLowerCase())) searchCatalog.removeCatalogThread(result.threadId);
   }
-  if (result.pinned !== undefined) updateCatalogThread({ id: result.threadId, pinnedIndex: result.pinned ? 1 : undefined });
+  if (result.pinned !== undefined) {
+    changes.pinnedIndex = result.pinned ? 1 : undefined;
+    updateCatalogThread({ id: result.threadId, pinnedIndex: changes.pinnedIndex });
+  }
   if (result.read !== undefined) updateCatalogThread({ id: result.threadId, isUnread: !result.read });
   const current = selectedThread.value;
   if (current?.id === result.threadId) {
@@ -677,9 +738,15 @@ function managedThread(result: { threadId: string; title?: string; pinned?: bool
       selectedId.value = '';
       selectedThread.value = null;
       updateAddress('');
-    } else updateThread({ ...current, ...(result.title !== undefined ? { title: result.title } : {}),
-      ...(result.pinned !== undefined ? { pinnedIndex: result.pinned ? 1 : undefined } : {}),
-      ...(result.archived !== undefined ? { archived: result.archived } : {}) });
+    } else updateThread({ ...current, ...changes });
+  }
+  // 通知打断后可能已重开同一聊天。返回列表时为新面板保留目标，已确认删除的聊天除外。
+  if (target?.id === result.threadId) {
+    if (result.deleted) closeManagement();
+    else if (managementTarget.value || !selectedThread.value) {
+      if (result.read !== undefined) changes.isUnread = !result.read;
+      managementTarget.value = { ...target, ...changes };
+    }
   }
   for (const catalog of [normalCatalog, archiveCatalog, searchCatalog]) void catalog.refresh(true);
   if (result.archived === false) notice.value = '已恢复';
@@ -732,9 +799,20 @@ function toggleVoice() {
   }
 }
 
+// 启动和手动核对可以接管旧请求，同一次回前台的自动事件共用在途核对。
+function loadOperations() {
+  const check = submissions.loadOperations();
+  operationCheck = check;
+  return check.finally(() => {
+    if (operationCheck === check) operationCheck = undefined;
+  });
+}
+
 function onPageVisibility() {
-  if (document.hidden) voice.clear();
-  else {
+  if (document.hidden) {
+    voice.clear();
+    operationCheck = undefined;
+  } else {
     retryDesktopConnection();
     previewRefresh.value++;
   }
@@ -752,7 +830,7 @@ watch(() => props.desktopStatus, status => {
 });
 
 function retryDesktopConnection() {
-  if (!document.hidden && authenticated.value && (!operationsReady.value || unresolvedOperations.value.length)) void loadOperations();
+  if (!document.hidden && authenticated.value && !operationCheck && (!operationsReady.value || unresolvedOperations.value.length)) void loadOperations();
   if (!document.hidden && props.desktopName && props.desktopStatus !== 'offline' && !authenticated.value && !booting.value
     && loginFailureStatus.value !== 401) void initializeConnection();
 }
@@ -806,7 +884,7 @@ watch(modelDrafts, saveModelDrafts, { deep: true, flush: 'sync' });
 function threadProjectId(thread: DesktopThread) {
   return projects.value.find((project) => project.projectId === thread.projectId)?.projectId || 'other';
 }
-const active = computed(() => turns.value.some((turn) => turn.status === 'inProgress'));
+const active = computed(() => !!runningTurn.value);
 const shouldQueue = computed(() => !newChat.value && (active.value
   || !!selectedThread.value && threadActive(selectedThread.value) || !!queueState.value?.messages.length));
 const resumableTurn = computed(() => {
@@ -838,7 +916,11 @@ const composerAction = computed(() => active.value && !hasMessage.value
   ? { kind: 'stop', busy: stopping.value, disabled: !capabilities.value.interrupt || stopping.value || streamStatus.value !== 'connected', label: capabilities.value.interrupt ? '停止任务' : '请在桌面停止' }
   : { kind: 'send', busy: sending.value, disabled: !!sendDisabledReason.value,
     label: sending.value ? '发送中' : !hasMessage.value && resumableTurn.value ? '继续任务' : newChat.value ? '创建对话并发送' : shouldQueue.value ? '加入队列' : '发送消息' });
-const delegationTargets = computed(() => subagentTargets(turns.value.flatMap((turn) => turn.items)));
+const delegationTargets = computed<SubagentTarget[]>(previous => {
+  // 收起动画沿用最后一帧，关闭期间不订阅正文变化。桌面常驻面板仍需实时更新。
+  if (!delegationOpen.value && !(props.desktopWorkspace && (dockedChatPanel.value || chatMenu.value))) return previous ?? [];
+  return subagentTargets(turns.value.flatMap(turn => turn.items));
+});
 const visiblePending = computed(() => pendingMessages.value.filter((message) => message.threadId === selectedId.value));
 const pendingBubbles = computed(() => visiblePending.value.filter(message => !message.receiptOnly));
 const sendingNativeText = computed(() => visiblePending.value.some(message => message.receiptOnly));
@@ -1066,7 +1148,7 @@ function onBackSwipeEnd(event: TouchEvent) {
   if (!touch || touch.clientX - swipe.x < Math.min(84, swipe.shell.clientWidth * .22)) return;
   if (swipe.view === 'chat') backToPrevious();
   else if (swipe.view === 'usage') closeUsage();
-  else closeCatalog();
+  else void switchCatalog(false);
 }
 
 function onNavigationTouchEnd(event: TouchEvent) {
@@ -1153,14 +1235,14 @@ function openNotifiedThread(threadId: string) {
   returnToSearch.value = false;
   filterOpen.value = false;
   restoreManagementFocus = undefined;
-  managementOpen.value = false;
-  managementTarget.value = null;
+  closeManagement();
   settingsOpen.value = false;
   updateSettingsOpen.value = false;
+  goalOpener = null;
   goalOpen.value = false;
   projectPickerOpen.value = false;
   scanOpen.value = false;
-  openThread(knownThreads.value.find(thread => thread.id === threadId) || { id: threadId, title: '' });
+  openThread(knownThread(threadId) || { id: threadId, title: '' });
 }
 
 let requestedCreationProject = '';
@@ -1415,42 +1497,114 @@ async function readVisibleThread(thread: DesktopThread) {
 }
 
 function mergeTurns(earlier: Turn[], later: Turn[]) {
-  const values = new Map(earlier.map(turn => [turn.id, turn]));
-  const order = [...values.keys()];
-  let position = order.length;
-  // 补页可能跨过缓存边界，沿相邻轮次插入，不能把缺口直接追加到末尾。
-  for (const turn of [...later].reverse()) {
-    const existing = order.indexOf(turn.id);
-    if (existing >= 0) position = existing;
-    else order.splice(position, 0, turn.id);
-    const current = values.get(turn.id);
-    if (turn.itemsPartial && current) {
+  // 补页可能跨过多个已知轮次。按后邻插入，避免每插一轮都查找并搬移整段历史。
+  type Entry = { turn: Turn; previous?: Entry };
+  const entries = new Map<string, Entry>();
+  const end: { previous?: Entry } = {};
+  function insert(turn: Turn, next = end) {
+    const entry = { turn, previous: next.previous };
+    entries.set(turn.id, entry);
+    next.previous = entry;
+    return entry;
+  }
+  for (const turn of earlier) {
+    const entry = entries.get(turn.id);
+    if (entry) entry.turn = turn;
+    else insert(turn);
+  }
+  let next = end;
+  for (let i = later.length - 1; i >= 0; i--) {
+    const turn = later[i]!;
+    const entry = entries.get(turn.id);
+    if (!entry) {
+      next = insert(turn, next);
+      continue;
+    }
+    next = entry;
+    const current = entry.turn;
+    if (turn.itemsPartial) {
       const incoming = new Set(turn.items.map(item => item.id));
       const overlap = current.items.findIndex(item => incoming.has(item.id));
-      values.set(turn.id, { ...current, ...turn, itemsPartial: !!current.itemsPartial,
-        items: [...(overlap < 0 ? current.items : current.items.slice(0, overlap)), ...turn.items] });
-    } else if ((current?.plan && turn.plan === undefined) || (current?.modelReroute && turn.modelReroute === undefined)) {
-      values.set(turn.id, { ...turn, plan: turn.plan ?? current?.plan, modelReroute: turn.modelReroute ?? current?.modelReroute });
-    } else values.set(turn.id, turn);
+      entry.turn = { ...current, ...turn, itemsPartial: !!current.itemsPartial,
+        items: [...(overlap < 0 ? current.items : current.items.slice(0, overlap)), ...turn.items] };
+    } else if ((current.plan && turn.plan === undefined) || (current.modelReroute && turn.modelReroute === undefined)) {
+      entry.turn = { ...turn, plan: turn.plan ?? current.plan, modelReroute: turn.modelReroute ?? current.modelReroute };
+    } else entry.turn = turn;
   }
-  return order.map(id => values.get(id)!);
+  const result: Turn[] = [];
+  for (let entry = end.previous; entry; entry = entry.previous) result.push(entry.turn);
+  return result.reverse();
 }
 
-function cancelHistory() {
+function cancelHistoryLoad() {
   historyRequest?.abort();
   historyRequest = undefined;
   historyGap = undefined;
-  followedScroll = undefined;
-  readingScroll = undefined;
-  releaseHistoryAnchor();
   loadingHistory.value = false;
   historyError.value = '';
 }
 
-function reconcilePending(source: Turn[] | StreamUpdate = turns.value) {
+function cancelHistory() {
+  cancelHistoryLoad();
+  followedScroll = undefined;
+  readingScroll = undefined;
+  releaseHistoryAnchor();
+}
+
+// 阅读缓存和补页从同一段连续历史出发，缺口两端可能在同一轮。
+function historyBeforeGap(gap: HistoryGap) {
+  const end = turns.value.findIndex(turn => turn.id === gap.olderId);
+  const history = turns.value.slice(0, end + 1);
+  const last = history[end];
+  if (last && gap.olderItemId) {
+    const count = last.items.findIndex(item => item.id === gap.olderItemId) + 1;
+    if (count < last.items.length) history[end] = { ...last, items: last.items.slice(0, count) };
+  }
+  return history;
+}
+
+function historyBoundary(page: Turn[], gap: HistoryGap) {
+  return page.findIndex(turn => turn.id === gap.olderId && (!gap.olderItemId || turn.items.some(item => item.id === gap.olderItemId)));
+}
+
+function syncHistoryGap(snapshot: StreamSnapshot, overlap: Map<string, Turn>) {
+  const gap = historyGap;
+  const coversNewer = gap && snapshot.turns.some(turn => turn.id === gap.newerId);
+  // 新窗口已经覆盖缺口两端，迟到的旧补页不能再覆盖刚收到的正文。
+  if (coversNewer && historyBoundary(snapshot.turns, gap) >= 0) {
+    cancelHistoryLoad();
+    return;
+  }
+  if (!snapshot.nextCursor) return;
+  const first = snapshot.turns[0]!;
+  const cached = overlap.get(first.id);
+  if (cached) {
+    if (!first.itemsPartial || !cached.items.length) return;
+    const cachedIds = new Set(cached.items.map(item => item.id));
+    if (first.items.some(item => cachedIds.has(item.id))) return;
+  } else if (!coversNewer && overlap.size) return;
+
+  // 连续重连只移动新窗口，已读轮次和条目必须来自同一边界，空轮也保留。
+  const older = cached ?? turns.value.at(-1)!;
+  cancelHistoryLoad();
+  historyGap = { olderId: gap?.olderId ?? older.id, olderItemId: gap ? gap.olderItemId : older.items.at(-1)?.id,
+    newerId: first.id, prefixEndId: cached?.items.at(-1)?.id, cursor: snapshot.nextCursor };
+}
+
+function reconcilePending(source: Turn[] | StreamUpdate | HistoryPage = turns.value) {
   const threadId = selectedId.value;
   const receipt = submissions.messageReceipts.get(threadId);
   if (!receipt?.visible && !pendingMessages.value.some(message => message.threadId === threadId)) return;
+  if ('nextCursor' in source) {
+    // 重叠页中的旧条目可能已被实时正文替换，只检查这页涉及且合并后仍可见的轮次。
+    const remaining = new Set(source.turns.map(turn => turn.id));
+    const loaded: Turn[] = [];
+    for (const turn of turns.value) {
+      if (!remaining.size) break;
+      if (remaining.delete(turn.id)) loaded.push(turn);
+    }
+    source = loaded;
+  }
   const items = Array.isArray(source) ? source.flatMap(turn => turn.items) : source.updates?.map(update => update.item) || [];
   const acknowledged = new Set<string>();
   for (const item of items) {
@@ -1465,32 +1619,26 @@ function reconcilePending(source: Turn[] | StreamUpdate = turns.value) {
 }
 
 function applySnapshot(snapshot: StreamSnapshot, initial = false) {
-  if (snapshot.nextCursor !== undefined) {
-    if (!turns.value.length) historyCursor.value = snapshot.nextCursor;
-    else if (snapshot.nextCursor && snapshot.turns.length
-      && !snapshot.turns.some(turn => turns.value.some(entry => entry.id === turn.id))) {
-      historyRequest?.abort();
-      historyRequest = undefined;
-      historyGap = { olderId: historyGap?.olderId || turns.value.at(-1)!.id,
-        olderItemId: historyGap?.olderItemId || turns.value.at(-1)!.items.at(-1)?.id,
-        newerId: snapshot.turns[0]!.id, newerItemId: snapshot.turns[0]!.items[0]?.id, cursor: snapshot.nextCursor };
-    } else if (snapshot.nextCursor && snapshot.turns[0]?.itemsPartial) {
-      const first = snapshot.turns[0];
-      const cached = turns.value.find(turn => turn.id === first.id);
-      const cachedIds = new Set(cached?.items.map(item => item.id));
-      if (cached?.items.length && !first.items.some(item => cachedIds.has(item.id))) {
-        historyRequest?.abort();
-        historyRequest = undefined;
-        historyGap = { olderId: first.id, olderItemId: historyGap?.olderItemId || cached.items.at(-1)!.id,
-          newerId: first.id, newerItemId: first.items[0]?.id, cursor: snapshot.nextCursor };
-      }
+  if (!turns.value.length && snapshot.nextCursor !== undefined) historyCursor.value = snapshot.nextCursor;
+  const merged = mergeTurns(turns.value, snapshot.turns);
+  const added = merged.length - turns.value.length;
+  const markArrivals = !initial && snapshot.connection === 'live' && added > 0;
+  const checkGap = turns.value.length > 0 && !!(snapshot.nextCursor || historyGap);
+  if (snapshot.turns.length && (checkGap || markArrivals)) {
+    // 合并按 ID 去重，剩余数量等于新增轮数时，已经找齐新窗口与缓存的交集。
+    const missing = new Set(snapshot.turns.map(turn => turn.id));
+    const overlap = new Map<string, Turn>();
+    for (let i = turns.value.length - 1; i >= 0 && missing.size > added; i--) {
+      const turn = turns.value[i]!;
+      const id = turn.id;
+      if (missing.delete(id)) overlap.set(id, turn);
+    }
+    if (checkGap) syncHistoryGap(snapshot, overlap);
+    if (markArrivals) {
+      for (const id of missing) arrivingTurns.add(id);
     }
   }
-  if (!initial && snapshot.connection === 'live') {
-    const existing = new Set(turns.value.map(turn => turn.id));
-    for (const turn of snapshot.turns) if (!existing.has(turn.id)) arrivingTurns.add(turn.id);
-  }
-  turns.value = mergeTurns(turns.value, snapshot.turns);
+  turns.value = merged;
   updateThread(snapshot.thread);
   if (snapshot.changedFileCount !== undefined) changedFileCount.value = snapshot.changedFileCount;
   interactions.value = snapshot.interactions || [];
@@ -1512,11 +1660,10 @@ function applySnapshot(snapshot: StreamSnapshot, initial = false) {
 }
 
 function applyUpdate(update: StreamUpdate) {
-  if (update.turns) {
-    const existing = new Set(turns.value.map(turn => turn.id));
-    for (const turn of update.turns) if (!existing.has(turn.id)) arrivingTurns.add(turn.id);
-  }
-  turns.value = mergeStreamUpdate(turns.value, update);
+  // 增量合并保留原有轮次位置，只在末尾追加新轮次。校验失败时不留下入场标记。
+  const merged = mergeStreamUpdate(turns.value, update);
+  for (let i = turns.value.length; i < merged.length; i++) arrivingTurns.add(merged[i]!.id);
+  turns.value = merged;
   if (update.updates?.length) reconcilePending(update);
   if (!update.turns) {
     void scrollBottom();
@@ -1546,7 +1693,7 @@ watch(selectedId, (threadId) => {
   newOutput.value = restoringFrame?.newOutput ?? false;
   if (!threadId) return;
   composerMenu.value = false;
-  selectedThread.value = restoringFrame?.thread || knownThreads.value.find(thread => thread.id === threadId) || null;
+  selectedThread.value = restoringFrame?.thread || knownThread(threadId) || null;
   turns.value = restoringFrame?.turns || [];
   error.value = '';
   connectionError.value = '';
@@ -1571,24 +1718,28 @@ async function loadOlder() {
       // 请求等待期间还可能继续上翻，在实际插入前记录当前可见行。
       captureHistoryAnchor();
       if (gap) {
-        const boundary = page.turns.findIndex(turn => turn.id === gap.olderId && (!gap.olderItemId || turn.items.some(item => item.id === gap.olderItemId)));
+        const boundary = historyBoundary(page.turns, gap);
         const additions = boundary >= 0 ? page.turns.slice(boundary) : page.turns;
         const position = turns.value.findIndex(turn => turn.id === gap.newerId);
-        if (gap.olderItemId) {
-          const older = turns.value.findIndex(turn => turn.id === gap.olderId);
-          const beforeGap = turns.value.slice(0, older + 1).map(turn => turn.id === gap.olderId
-            ? { ...turn, items: turn.items.slice(0, turn.items.findIndex(item => item.id === gap.olderItemId) + 1) } : turn);
-          const afterGap = turns.value.slice(position).map(turn => turn.id === gap.newerId && gap.newerItemId
-            ? { ...turn, itemsPartial: true, items: turn.items.slice(turn.items.findIndex(item => item.id === gap.newerItemId)) } : turn);
-          turns.value = mergeTurns(mergeTurns(beforeGap, additions), afterGap);
-        } else turns.value = mergeTurns(mergeTurns(turns.value.slice(0, position), additions), turns.value.slice(position));
+        const afterGap = turns.value.slice(position);
+        if (gap.prefixEndId) {
+          const first = afterGap[0]!;
+          // 只截去合并时保留的旧前缀。实时窗口的首条消息可能被替换，前面也可能新增消息。
+          const start = first.items.findIndex(item => item.id === gap.prefixEndId) + 1;
+          if (start > 0) afterGap[0] = { ...first, itemsPartial: true, items: first.items.slice(start) };
+        }
+        turns.value = mergeTurns(mergeTurns(historyBeforeGap(gap), additions), afterGap);
         if (boundary >= 0 || !page.nextCursor) historyGap = undefined;
-        else { gap.cursor = page.nextCursor; gap.newerId = page.turns[0]!.id; gap.newerItemId = page.turns[0]!.items[0]?.id; }
+        else {
+          gap.cursor = page.nextCursor;
+          gap.newerId = page.turns[0]!.id;
+          gap.prefixEndId = gap.newerId === gap.olderId ? gap.olderItemId : undefined;
+        }
       } else {
         turns.value = mergeTurns(page.turns, turns.value);
         historyCursor.value = page.nextCursor;
       }
-      reconcilePending();
+      reconcilePending(page);
       // 最后一页连同加载按钮一起排版，避免下一帧移除按钮又改变读到的位置。
       if (!gap || historyGap !== gap) loadingHistory.value = false;
       await nextTick();
@@ -1668,6 +1819,17 @@ function addImages(event: Event) {
   input.value = '';
 }
 
+function retryImage(event: MouseEvent, id: string) {
+  const button = event.currentTarget as HTMLButtonElement;
+  if (button === document.activeElement) button.parentElement?.querySelector('img')?.focus({ preventScroll: true });
+  void attachments.retry(id);
+}
+
+function removeImage(event: MouseEvent, id: string) {
+  if (event.currentTarget === document.activeElement) composerPlus.value?.focus({ preventScroll: true });
+  attachments.remove(id);
+}
+
 function pasteImages(event: ClipboardEvent) {
   const files = Array.from(event.clipboardData?.files || []).filter(file => file.type.startsWith('image/'));
   if (!files.length) return;
@@ -1733,6 +1895,13 @@ async function sendMessage(prompt: string, mode: MessageMode, images: UploadedIm
     pendingMessages.value = pendingMessages.value.filter(message => message.requestId !== requestId);
     const recovered = submissions.messageReceipts.get(threadId);
     if (recovered?.requestId === requestId) return recovered.queued || mode === 'queue';
+    if (requestId && selectedId.value === threadId && (failure as Error).name !== 'AbortError' && !submissions.notDispatched.has(threadId)) {
+      // 首次核对也可能断网。只接受本次发送的迟到回执，切聊天或再次发送就停止等待。
+      const message = (failure as Error).message;
+      watch([selectedId, () => pendingSends.has(threadId), () => submissions.messageReceipts.get(threadId)], ([current, busy, receipt]) => {
+        if (current === threadId && !busy && receipt?.requestId === requestId && error.value === message) error.value = '';
+      }, { once: true });
+    }
     throw failure;
   }
 }
@@ -1747,6 +1916,13 @@ function openDelegation() {
 
 const canSwitchMode = computed(() => !!capabilities.value.settings && !!selectedId.value && !sending.value && !modeBusy.value && streamStatus.value === 'connected');
 const canDelegate = computed(() => !!selectedId.value && !!capabilities.value.delegation && !!capabilities.value.send && !sending.value && !imagesUploading.value && !imageErrors.value && streamStatus.value === 'connected');
+const delegationUnavailable = computed(() => {
+  if (streamStatus.value !== 'connected') return '连接恢复后可委派任务';
+  if (imagesUploading.value) return '图片上传完成后可委派任务';
+  if (imageErrors.value) return '请先重试或移除上传失败的图片';
+  // 任务正文由委派面板校验，待确认的投递仍沿用普通发送的限制。
+  return sending.value ? '' : submissions.readiness(draftKey.value, true, draftImages.value.length);
+});
 const canOpenGoal = computed(() => !!capabilities.value.goals && !sending.value && !modeBusy.value);
 const canReference = computed(() => !!(capabilities.value.contextReferences || capabilities.value.catalog));
 const composerConnected = computed(() => newChat.value ? authenticated.value : streamStatus.value === 'connected');
@@ -1832,6 +2008,7 @@ async function delegate(request: DelegationRequest) {
     const queued = await sendMessage(composeDraftContext(splitDraftContext(source).contexts, request.prompt) + sent.annotations, request.mode, images, sent.selection, request.mode === 'now');
     clearSubmittedDraft(sent);
     if (selectedId.value === threadId) {
+      if (subagentInputRejected.value) error.value = '';
       if (!queued) notice.value = '已发送委派请求';
       closeDelegation();
       await nextTick();
@@ -1840,9 +2017,9 @@ async function delegate(request: DelegationRequest) {
   } catch (failure) {
     if ((failure as Error).name === 'AbortError' || selectedId.value !== threadId) return;
     const message = (failure as Error).message;
-    if (message.includes(directSubagentInputError)) {
+    if (message.includes(directSubagentInputError) && submissions.notDispatched.has(threadId)) {
       error.value = message;
-      closeDelegation();
+      delegationError.value = '子对话不接受直接输入。请复制任务内容，关闭面板后在发起任务的对话继续。';
     } else delegationError.value = message;
   }
 }
@@ -1923,8 +2100,8 @@ async function resumeTurn(turnId: string) {
 
 async function stopTurn() {
   if (!capabilities.value.interrupt) { error.value = '手机停止操作尚未开放，请在官方 Codex 停止任务。'; return; }
-  const turn = [...turns.value].reverse().find(turn => turn.status === 'inProgress');
-  if (!turn || !capabilities.value.interrupt || stopping.value || streamStatus.value !== 'connected') return;
+  const turn = runningTurn.value;
+  if (!turn || stopping.value || streamStatus.value !== 'connected') return;
   const thread = selectedId.value;
   stopping.value = true;
   error.value = '';
@@ -2142,7 +2319,7 @@ onUnmounted(() => {
       <header class="navigation-header">
         <div class="navigation-toolbar">
           <h1 v-if="!desktopWorkspace || archivedCatalog">{{ archivedCatalog ? '已归档聊天' : '聊天' }}</h1>
-          <button v-if="archivedCatalog" type="button" class="icon-button" aria-label="返回聊天" :title="desktopWorkspace ? '返回聊天' : undefined" @click="closeCatalog"><component :is="desktopWorkspace ? DesktopArrowLeft : ArrowLeft" aria-hidden="true" /></button>
+          <button v-if="archivedCatalog" ref="archiveToggle" type="button" class="icon-button" aria-label="返回聊天" :title="desktopWorkspace ? '返回聊天' : undefined" @click="switchCatalog(false)"><component :is="desktopWorkspace ? DesktopArrowLeft : ArrowLeft" aria-hidden="true" /></button>
           <button v-else :disabled="!capabilities.create" title="新建聊天" type="button" class="navigation-create" @click="startNewChat()"><SquarePen v-if="desktopWorkspace" aria-hidden="true" /><Plus v-else aria-hidden="true" /><span>新聊天</span></button>
         </div>
         <button v-if="desktopName && !desktopWorkspace" type="button" class="desktop-switch" :title="desktopName" :aria-expanded="!!devicePickerOpen" @click="emit('chooseDesktop')" aria-haspopup="dialog" aria-label="切换电脑">
@@ -2152,14 +2329,14 @@ onUnmounted(() => {
         </button>
         <button ref="searchToggle" type="button" class="navigation-search-launch" :aria-label="archivedCatalog ? '搜索归档聊天' : '搜索聊天'" :title="(archivedCatalog ? '搜索归档聊天' : '搜索聊天') + (desktopWorkspace ? ' (' + searchShortcutLabel + ')' : '')" :aria-expanded="searchOpen" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog" @click="toggleSearch"><component :is="desktopWorkspace ? DesktopSearch : Search" aria-hidden="true" /><span v-if="!desktopWorkspace">{{ archivedCatalog ? '搜索归档聊天' : '搜索聊天' }}</span></button>
         <button v-if="desktopWorkspace && view === 'chat'" ref="desktopSidebarCollapse" type="button" class="icon-button desktop-sidebar-toggle" aria-label="收起对话列表" title="收起对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
-        <div class="navigation-range"><button type="button" class="project-filter" aria-haspopup="dialog" :aria-expanded="filterOpen" @click="projectQuery = ''; filterOpen = true"><span>{{ filterProject?.label || (filterProjectId === '__unassigned__' ? '未分配项目' : filterProjectId ? '项目已不可用' : '全部项目') }}</span><component :is="desktopWorkspace ? ChevronDown : ArrowDown" aria-hidden="true" /></button><button v-if="!archivedCatalog" type="button" class="text-button" @click="openArchive">已归档</button></div>
+        <div class="navigation-range"><button type="button" class="project-filter" aria-haspopup="dialog" :aria-expanded="filterOpen" @click="projectQuery = ''; filterOpen = true"><span>{{ filterProject?.label || (filterProjectId === '__unassigned__' ? '未分配项目' : filterProjectId ? '项目已不可用' : '全部项目') }}</span><component :is="desktopWorkspace ? ChevronDown : ArrowDown" aria-hidden="true" /></button><button v-if="!archivedCatalog" ref="archiveToggle" type="button" class="text-button" @click="switchCatalog(true)">已归档</button></div>
       </header>
       <section v-if="recoveredCreations.length" class="navigation-notice" aria-label="已创建的聊天">
         <div v-for="operation in recoveredCreations" :key="operation.id"><span>聊天已创建，草稿已保留。</span> <button type="button" class="text-button" @click="restoreCreation(operation)">查看原聊天</button></div>
       </section>
       <section v-if="unresolvedOperations.length" class="error-banner" aria-label="待确认的操作">
         <div v-for="operation in unresolvedOperations" :key="operation.id">
-          <p role="status">{{ operation.target.startsWith('new:') ? '新建聊天' : knownThreads.find(thread => thread.id === operation.target)?.title || '聊天' }}：此前操作的结果待确认，请先核对。</p>
+          <p role="status">{{ operation.target.startsWith('new:') ? '新建聊天' : knownThread(operation.target)?.title || '聊天' }}：此前操作的结果待确认，请先核对。</p>
           <button type="button" class="text-button" :disabled="operation.phase !== 'unknown'" @click="closeOperation(operation)">{{ operation.phase === 'unknown' ? '已核对，结束等待' : '正在确认结果…' }}</button>
         </div>
       </section>
@@ -2230,7 +2407,7 @@ onUnmounted(() => {
               <div v-if="workspaceDirectory"><FolderOpen aria-hidden="true" /><span :title="workspaceDirectory">{{ workspaceDirectory }}</span></div>
             </div>
             <KeepAlive v-if="desktopWorkspace && selectedId" :key="selectedId">
-              <WorkspaceReview v-if="dockedChatPanel || chatMenu" :turns="turns" :cwd="selectedThread?.cwd"
+              <WorkspaceReview v-if="dockedChatPanel || chatMenu" :turns="turns" :cwd="threadCwd"
                 :live="livePresentation" :pending="interactionReplies.threadId === selectedId ? interactionReplies.visible.filter(entry => interactionReplies.confirmed(entry)) : []"
                 @request="chatMenu = false; pendingPanel?.showRequest($event)" @locate="locateMessage" @file="(turnId, path) => reviewTarget = { turnId, path }" />
             </KeepAlive>
@@ -2278,8 +2455,10 @@ onUnmounted(() => {
               <h2>还没有消息</h2>
               <p>{{ capabilities.send ? '在下方输入第一条消息。' : '尚无已保存的消息，请在官方 Codex 查看。' }}</p>
             </section>
-            <!-- 等正文排版方式确定后再测离屏高度，避免上翻时逐轮修正纯文字占位。 -->
-            <TurnView v-for="(turn, index) in turns" :key="turn.id" :turn="turn" :defer-layout="!desktopWorkspace && index < turns.length - 12 && (!!markdownPreview || markdownPreviewFailed)" :layout-width="historyLayoutWidth" :arrive="arrivingTurns.has(turn.id)" :thread-id="selectedId" :theme="theme" :live="view === 'chat' && !usagePresented && livePresentation" :cwd="selectedThread?.cwd" @rendered="scrollBottom()" />
+            <TurnView v-for="(turn, index) in turns" :key="turn.id"
+              v-memo="[turn, turnPresentation, index < deferredTurnCount, arrivingTurns.has(turn.id)]"
+              v-bind="turnPresentation" :turn="turn" :defer-layout="index < deferredTurnCount"
+              :arrive="arrivingTurns.has(turn.id)" @rendered="scrollBottom()" />
             <ItemView v-for="message in pendingBubbles" :key="message.requestId" class="message-arrival" :thread-id="selectedId" :theme="theme" :item="{ id: message.requestId, type: 'userMessage', content: [...(message.prompt ? [{ type: 'text', text: message.prompt }] : []), ...message.images.map(image => ({ type: 'image', url: image.url }))], pending: true, pendingLabel: message.accepted ? '已发送，等待同步…' : '正在发送…' }" />
           </template>
         </ImagePreview>
@@ -2289,7 +2468,7 @@ onUnmounted(() => {
       <div v-if="selectedId || newChat" ref="composerRegion" class="composer-region" :class="{ 'short-keyboard': shortKeyboardViewport, 'keyboard-open': keyboardOpen, 'question-mode': interactionState.expanded && !desktopWorkspace }">
         <Transition v-if="selectedId" name="latest-output"><button v-if="newOutput && !latestInHeader" type="button" class="new-output-button" aria-label="回到最新消息" @mousedown.prevent @pointerup="jumpToLatest" @click="jumpToLatest"><ArrowDown /></button></Transition>
         <div class="composer-support">
-        <FileChangeSummary v-if="desktopWorkspace && runningTurn && selectedId" :items="runningTurn.items" :turn-id="runningTurn.id" :thread-id="selectedId" :theme="theme" :cwd="selectedThread?.cwd" compact @open-link="openConversationLink" />
+        <FileChangeSummary v-if="desktopWorkspace && runningTurn && selectedId" :items="runningTurn.items" :turn-id="runningTurn.id" :thread-id="selectedId" :theme="theme" :cwd="threadCwd" compact @open-link="openConversationLink" />
         <button v-if="goalSummary" v-show="!interactionState.expanded && !editingQueue" type="button" class="goal-summary" :disabled="!capabilities.goals" :aria-label="'查看目标：' + goalSummary.objective" @click="openGoal"><Aim /><span><strong>{{ goalSummary.objective }}</strong><small>{{ goalStatusLabels[goalSummary.status] }} · {{ goalSummary.tokensUsed.toLocaleString('zh-CN') }} Token<template v-if="goalSummary.tokenBudget !== null"> / {{ goalSummary.tokenBudget.toLocaleString('zh-CN') }}</template></small></span><ArrowRight /></button>
         <p v-if="firstTurnPending" class="muted small" role="status">聊天已创建，等待官方首轮确认；不会重复创建。</p>
         <p v-else-if="selectedId && !capabilities.send && (streamStatus === 'connected' || streamStatus === 'history')" class="muted small" role="status">当前仅供阅读，草稿会保留。</p>
@@ -2334,14 +2513,15 @@ onUnmounted(() => {
             @save="annotatedImage.notes = $event; markDraftEdited()" @closed="annotatedId = ''" />
           <div class="composer-content" @input="($event as InputEvent).isComposing && resizeComposer()">
             <ImagePreview v-if="draftImages.length" :key="draftKey" :images="draftImages" class="composer-attachments" aria-label="待发送的图片">
-              <TransitionGroup name="attachment" appear>
-              <div v-for="image in draftImages" :key="image.id" class="draft-image" :class="{ 'image-failed': image.status === 'error' }">
+              <TransitionGroup name="attachment" appear @before-leave="(el: Element) => { (el as HTMLElement).inert = true }">
+              <!-- 上传完成会换 ID，保留缩略图和标注按钮的位置，避免移除按钮随之失焦。 -->
+              <div v-for="image in draftImages" :key="image.previewUrl || image.id" class="draft-image" :class="{ 'image-failed': image.status === 'error' }">
                 <img :data-image-id="image.id" :src="image.previewUrl || mediaUrl(image.url)" :alt="image.name" role="button" tabindex="0" :aria-label="'查看待发送图片：' + image.name" aria-haspopup="dialog" @error="attachments.checkPreview(image.id, draftKey)" />
-                <button v-if="image.status === 'ready'" type="button" class="note-image" :disabled="sending" :aria-label="'标注图片：' + image.name" aria-haspopup="dialog" @click="annotatedId = image.id"><SquarePen />{{ image.notes?.length || '' }}</button>
-                <button type="button" class="remove-image" :aria-label="'移除图片：' + image.name" @click="attachments.remove(image.id)"><Close /></button>
+                <button v-show="image.status === 'ready'" type="button" class="note-image" :disabled="sending || image.status !== 'ready'" :aria-label="'标注图片：' + image.name" aria-haspopup="dialog" @click="annotatedId = image.id"><SquarePen />{{ image.notes?.length || '' }}</button>
+                <button type="button" class="remove-image" :aria-label="'移除图片：' + image.name" @click="removeImage($event, image.id)"><Close /></button>
                 <span v-if="image.status === 'uploading'" class="image-state" role="status"><Loading class="is-spin" />上传中</span>
                 <span v-else-if="image.unavailable" class="image-state" role="status" :title="image.error || '请移除后重新选择图片'">已失效</span>
-                <button v-else-if="image.status === 'error'" type="button" class="image-retry" :aria-label="'重试上传：' + image.name" :title="image.error" @click="attachments.retry(image.id)"><Refresh />重试</button>
+                <button v-else-if="image.status === 'error'" type="button" class="image-retry" :aria-label="'重试上传：' + image.name" :title="image.error" @click="retryImage($event, image.id)"><Refresh />重试</button>
               </div>
               </TransitionGroup>
             </ImagePreview>
@@ -2394,7 +2574,7 @@ onUnmounted(() => {
         </div></div>
       </div>
     </section>
-    <AgentDelegation :anchor="desktopAnchor" v-if="selectedId && capabilities.send && capabilities.delegation" :open="delegationOpen" :targets="delegationTargets" :queue-supported="!!capabilities.queue" :initial-task="splitDraftContext(delegationSource).text" :busy="sending" :error="delegationError" :unavailable="streamStatus !== 'connected' ? '连接恢复后可委派任务' : imagesUploading ? '图片上传完成后可委派任务' : imageErrors ? '请先重试或移除上传失败的图片' : ''" @submit="delegate" @close="closeDelegation" @after-close="restoreComposerFocus" />
+    <AgentDelegation :anchor="desktopAnchor" v-if="selectedId && capabilities.send && capabilities.delegation" :open="delegationOpen" :targets="delegationTargets" :queue-supported="!!capabilities.queue" :initial-task="splitDraftContext(delegationSource).text" :busy="sending" :error="delegationError" :unavailable="delegationUnavailable" @submit="delegate" @close="closeDelegation" @after-close="restoreComposerFocus" />
     <NativeSheet :open="!!reviewedFile" labelledby="review-file-heading" style="--sheet-width: 860px" @close="reviewTarget = undefined" @after-close="reviewClosed">
       <section v-if="reviewedFile" class="review-file" @click="openConversationLink">
         <header class="modal-heading"><h2 id="review-file-heading">本轮编辑记录</h2><button class="icon-button" aria-label="返回审阅摘要" type="button" @click="reviewTarget = undefined"><Close /></button></header>
@@ -2417,8 +2597,8 @@ onUnmounted(() => {
         <p v-if="projectQuery && !filterProjects.length" class="muted small">没有匹配的项目</p>
       </div>
     </NativeSheet>
-    <ThreadManagement :open="managementOpen" :pending="managementPending" :thread="managementTarget || selectedThread" :capabilities="capabilities" :connected="authenticated && !!capabilities.native" @close="managementOpen = false; managementTarget = null" @changed="managedThread" @after-close="finishManagementClose" />
-    <GoalPanel :anchor="desktopAnchor" :open="goalOpen" :thread-id="selectedId" :goal="selectedThread?.goal" :completed-goal="selectedThread?.completedGoal" :initial-objective="draftParts.text" :pending-goal="goalDrafts.entries[draftKey]?.input" :waiting-for-turn="!!selectedId && firstTurnPending" :create-goal="createGoal" @close="goalOpen = false" @changed="applyGoal" @after-close="restoreComposerFocus" />
+    <ThreadManagement :open="managementOpen" :pending="managementPending" :thread="managementThread" :capabilities="capabilities" :connected="authenticated && !!capabilities.native" @close="closeManagement" @changed="managedThread" @after-close="finishManagementClose" />
+    <GoalPanel :anchor="desktopAnchor" :open="goalOpen" :thread-id="selectedId" :goal="selectedThread?.goal" :completed-goal="selectedThread?.completedGoal" :initial-objective="draftParts.text" :pending-goal="goalDrafts.entries[draftKey]?.input" :waiting-for-turn="!!selectedId && firstTurnPending" :create-goal="createGoal" @close="goalOpen = false" @changed="applyGoal" @after-close="finishGoalClose" />
     <NativeSheet :open="projectPickerOpen" labelledby="project-picker-title" panel-class="settings-modal workspace-sheet" @close="projectPickerOpen = false" @after-close="newChat && restoreComposerFocus()">
       <div class="modal-heading"><h2 id="project-picker-title">{{ pickerSource ? '选择项目' : '选择来源聊天' }}</h2><button type="button" class="icon-button" aria-label="关闭新建选择" @click="projectPickerOpen = false"><Close aria-hidden="true" /></button></div>
       <div v-if="!pickerSource" class="settings-cluster">

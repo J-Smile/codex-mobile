@@ -44,6 +44,8 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
       }
     }
   } catch { /* 无法读取时仍从服务端核对未决操作。 */ }
+  // 明确未投递后可立即重试，旧提交可能仍在核对。请求归属保留到核对结束。
+  const activeSubmissions = new Map<string, string>();
   const pendingSends = reactive(new Set<string>());
   const notDispatched = reactive(new Set<string>());
   const messageReceipts = reactive(new Map<string, { requestId: string; queued: boolean; visible: boolean }>());
@@ -64,11 +66,14 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
     catch (failure) { identities.set(target, { requestId: id }); throw failure; }
   }
 
-  async function loadOperations(): Promise<void> {
+  async function loadOperations(submission?: { target: string; requestId: string }): Promise<void> {
     const version = revision;
     const query = ++querySequence;
     const signal = lifetime.signal;
     const saved = [...identities];
+    const stale = () => disposed || signal.aborted || query !== querySequence;
+    const superseded = () => submission && !saved.length && !unresolvedOperations.value.length
+      && activeSubmissions.get(submission.target) !== submission.requestId;
     operationsError.value = '';
     try {
       const responses: OperationResponse[] = [];
@@ -77,9 +82,13 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
         const ids = saved.slice(offset, offset + 100).map(([, identity]) => identity.requestId).join(',');
         responses.push(await request<OperationResponse>('/api/operations?ids=' + encodeURIComponent(ids), { signal }));
       }
-      if (disposed || signal.aborted || query !== querySequence) return;
-      // 并发提交改变身份时重新核对；只有新查询或会话结束可以替代本次核对。
-      if (version !== revision) return loadOperations();
+      if (stale()) return;
+      if (superseded()) {
+        // 旧响应仍可能首次带回其他目标的未决操作，按当前编号重新核对。
+        if (responses.some(response => response.operations.some(operation => operation.target !== submission?.target))) return loadOperations();
+        return;
+      }
+      if (version !== revision) return loadOperations(submission);
       const pending = new Map(responses.flatMap(value => value.operations).map(value => [value.id, value]));
       const results = new Map(responses.flatMap(value => value.results || []).map(value => [value.id, value]));
       const recovered: PendingOperation[] = [];
@@ -112,8 +121,8 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
       operationsReady.value = !oldServer;
       operationsError.value = oldServer ? '电脑版本不支持查询已完成的操作，请更新电脑端后重新核对；草稿已保留。' : '';
     } catch (failure) {
-      if (disposed || signal.aborted || query !== querySequence) return;
-      if (version !== revision) return loadOperations();
+      if (stale() || superseded()) return;
+      if (version !== revision) return loadOperations(submission);
       operationsReady.value = false;
       operationsError.value = '操作状态暂时无法核对；阅读和草稿仍可使用。' + (failure instanceof Error && !(failure instanceof ApiError) ? failure.message : '');
     }
@@ -158,6 +167,8 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
     try { persist(); }
     catch { identities.delete(target); throw new Error('浏览器无法保存操作编号，尚未发送；请检查存储空间。'); }
     ++revision;
+    activeSubmissions.set(target, requestId);
+    const ownsTarget = () => activeSubmissions.get(target) === requestId;
     notDispatched.delete(target);
     pendingSends.add(target);
     const signal = lifetime.signal;
@@ -183,10 +194,16 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
           notDispatched.add(target);
         }
         pendingSends.delete(target);
-        await loadOperations();
+        await loadOperations({ target, requestId });
+        if (!ownsTarget()) throw new DOMException('本次提交已失效。', 'AbortError');
       }
       throw failure;
-    } finally { if (!signal.aborted) pendingSends.delete(target); }
+    } finally {
+      if (ownsTarget()) {
+        activeSubmissions.delete(target);
+        pendingSends.delete(target);
+      }
+    }
   }
 
   async function createChat(sourceThreadId: string, projectId: string, input: MessageInput, started?: (id: string) => void) {
@@ -228,6 +245,7 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
     ++revision;
     lifetime.abort();
     lifetime = new AbortController();
+    activeSubmissions.clear();
     pendingSends.clear();
     messageReceipts.clear();
     notDispatched.clear();
