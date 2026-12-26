@@ -649,6 +649,77 @@ test('open then close before rendering never leaves a modal in the top layer', a
   assert.equal(sheet.app.present.value, false);
 });
 
+test('轻点抓手不测量高度或启动回弹，点击后只关闭一次并恢复入口', async t => {
+  for (const reduced of [false, true]) {
+    const sheet = fixture(t, { reduced });
+    const opener = { isConnected: true, closest: () => null, getClientRects: () => [1],
+      focus() { sheet.document.activeElement = this; } };
+    sheet.document.activeElement = opener;
+    await sheet.open();
+    await sheet.finish();
+    sheet.document.activeElement = sheet.document.body;
+    sheet.app.beginDrag(sheet.pointer(100, 0));
+    sheet.app.moveDrag(sheet.pointer(104, 40, 103));
+    sheet.app.endDrag(sheet.pointer(104, 60, 103));
+    assert.equal(sheet.handle.captured, false);
+    assert.equal(sheet.panel.heightReads, 0);
+    assert.equal(sheet.animations.length, 0);
+    assert.deepEqual(sheet.events, []);
+    sheet.app.handleClick({ detail: 1 });
+    await settled();
+    assert.deepEqual(sheet.events, ['close']);
+    assert.equal(sheet.dialog.open, true);
+    await sheet.finish();
+    assert.equal(sheet.dialog.closed, 1);
+    assert.equal(sheet.document.activeElement, opener);
+    assert.deepEqual(sheet.events, ['close', 'after-close']);
+  }
+});
+
+test('入场时按下抓手后丢失捕获，保留入场动画并忽略随后到达的点击', async t => {
+  const sheet = fixture(t);
+  await sheet.open();
+  const entry = sheet.animations;
+  sheet.app.beginDrag(sheet.pointer(100, 0));
+  sheet.app.endDrag(sheet.pointer(100, 30), true);
+  sheet.app.handleClick({ detail: 1 });
+  assert.equal(sheet.handle.captured, false);
+  assert.equal(sheet.panel.heightReads, 0);
+  assert.ok(entry.every(animation => !animation.stopped && !animation.cancelled));
+  await sheet.finish();
+  assert.deepEqual(sheet.events, []);
+  assert.equal(sheet.dialog.open, true);
+  sheet.app.beginDrag(sheet.pointer(100, 300));
+  sheet.app.endDrag(sheet.pointer(100, 320));
+  sheet.app.handleClick({ detail: 1 });
+  await settled();
+  await sheet.finish();
+  assert.deepEqual(sheet.events, ['close', 'after-close']);
+});
+
+test('松手与最后一次移动不同，反向或横移回弹，越过下拉阈值只关闭一次', async t => {
+  for (const [lastY, releaseY, releaseX, dismiss] of [
+    [250, 110, 100, false],
+    [250, 250, 300, false],
+    [130, 240, 100, true],
+  ]) {
+    const sheet = fixture(t);
+    await sheet.open();
+    await sheet.finish();
+    sheet.app.beginDrag(sheet.pointer(100, 0));
+    sheet.app.moveDrag(sheet.pointer(lastY, 200));
+    sheet.app.endDrag(sheet.pointer(releaseY, 250, releaseX));
+    sheet.app.handleClick({ detail: 1 });
+    await settled();
+    assert.equal(sheet.panel.heightReads, 1);
+    assert.equal(sheet.handle.captured, false);
+    await sheet.finish();
+    assert.equal(sheet.dialog.open, !dismiss);
+    assert.deepEqual(sheet.events, dismiss ? ['close', 'after-close'] : []);
+    if (!dismiss) assert.equal(sheet.panel.style.transform, 'none');
+  }
+});
+
 test('a short drag returns home and its synthesized click does not dismiss', async t => {
   const sheet = fixture(t);
   await sheet.open();
@@ -671,12 +742,13 @@ test('a short drag returns home and its synthesized click does not dismiss', asy
   assert.deepEqual(sheet.events, ['close']);
 });
 
-test('接手正在入场的面板时，位移和遮罩都从手指按下的位置继续', async t => {
+test('按下抓手不打断入场，开始拖动时沿用当时的面板位置和遮罩透明度', async t => {
   const sheet = fixture(t);
   await sheet.open();
+  sheet.app.beginDrag(sheet.pointer(100, 0));
+  assert.equal(sheet.panel.heightReads, 0);
   sheet.panel.animation.current.transform = 'translate3d(0, 90px, 0)';
   sheet.shade.animation.current.opacity = .5;
-  sheet.app.beginDrag(sheet.pointer(100, 0));
   sheet.app.moveDrag(sheet.pointer(130, 200));
   assert.equal(sheet.panel.style.transform, 'translate3d(0, 120px, 0)');
   assert.equal(sheet.shade.style.opacity, '0.44');
@@ -717,7 +789,8 @@ test('回弹时已选其他控件或面板开始退出，迟到的回弹不能�
     sheet.panel.querySelector = () => ({ focus() { assert.fail('不应重新聚焦'); } });
     await sheet.open();
     sheet.app.beginDrag(sheet.pointer(100, 0));
-    sheet.app.endDrag(sheet.pointer(100, 10), true);
+    sheet.app.moveDrag(sheet.pointer(118, 8));
+    sheet.app.endDrag(sheet.pointer(118, 10), true);
     const rebound = sheet.animations;
     if (closing) sheet.props.open = false;
     else sheet.document.activeElement = { isConnected: true };

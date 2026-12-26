@@ -53,7 +53,7 @@ let suppressHandleClick = false;
 let pressedBackdrop = false;
 let drag: {
   id: number; target: HTMLElement; startX: number; startY: number; offset: number; height: number; shadeOpacity: number;
-  lastY: number; lastTime: number; velocity: number; distance: number; horizontalDistance: number;
+  lastY: number; lastTime: number; velocity: number;
 } | undefined;
 
 function clearAnimations(action: 'stop' | 'cancel') {
@@ -235,25 +235,28 @@ function nativeClosed() {
 function beginDrag(event: PointerEvent) {
   if (!props.open || !props.dismissible || !event.isPrimary || event.button !== 0 || !panel.value || !shade.value) return;
   suppressHandleClick = false;
-  clearAnimations('stop');
-  const matrix = new DOMMatrixReadOnly(getComputedStyle(panel.value).transform);
   const target = event.currentTarget as HTMLElement;
-  drag = { id: event.pointerId, target, startX: event.clientX, startY: event.clientY, offset: Math.max(0, matrix.m42),
-    height: Math.max(1, panel.value.offsetHeight), shadeOpacity: Number(shade.value.style.opacity || 1),
-    lastY: event.clientY, lastTime: event.timeStamp, velocity: 0, distance: 0, horizontalDistance: 0 };
+  drag = { id: event.pointerId, target, startX: event.clientX, startY: event.clientY, offset: 0, height: 0, shadeOpacity: 1,
+    lastY: event.clientY, lastTime: event.timeStamp, velocity: 0 };
   target.setPointerCapture(event.pointerId);
-  dragging.value = true;
 }
 
 function moveDrag(event: PointerEvent) {
   if (!drag || drag.id !== event.pointerId || !panel.value || !shade.value) return;
+  if (!dragging.value) {
+    // 轻点抓手交给 click，真正拖动时才接管动画并测量一次面板。
+    if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) <= 5) return;
+    suppressHandleClick = true;
+    clearAnimations('stop');
+    drag.offset = Math.max(0, new DOMMatrixReadOnly(getComputedStyle(panel.value).transform).m42);
+    drag.height = Math.max(1, panel.value.offsetHeight);
+    drag.shadeOpacity = Number(shade.value.style.opacity || 1);
+    dragging.value = true;
+  }
   const elapsed = event.timeStamp - drag.lastTime;
   if (elapsed > 0) drag.velocity = (event.clientY - drag.lastY) / elapsed;
   drag.lastY = event.clientY;
   drag.lastTime = event.timeStamp;
-  drag.distance = Math.max(0, event.clientY - drag.startY);
-  drag.horizontalDistance = Math.abs(event.clientX - drag.startX);
-  if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) > 5) suppressHandleClick = true;
   const distance = Math.max(0, drag.offset + event.clientY - drag.startY);
   panel.value.style.transform = `translate3d(0, ${distance}px, 0)`;
   shade.value.style.opacity = String(Math.max(0, Math.min(1, drag.shadeOpacity - (distance - drag.offset) / drag.height)));
@@ -261,11 +264,18 @@ function moveDrag(event: PointerEvent) {
 
 function endDrag(event: PointerEvent, cancelled = false) {
   if (!drag || drag.id !== event.pointerId) return;
-  const { distance, horizontalDistance, velocity, lastTime } = drag;
-  const threshold = Math.min(160, Math.max(64, drag.height * .22));
+  // 松手位置可能晚于最后一次移动。原地松手时保留末段速度和停顿时间。
+  if (cancelled) suppressHandleClick = true;
+  else if (!dragging.value || event.clientY !== drag.lastY) moveDrag(event);
+  const { startX, startY, height, velocity, lastTime } = drag;
+  const moved = dragging.value;
+  releasePointer();
+  if (!moved) return;
+  const distance = event.clientY - startY;
+  const horizontalDistance = Math.abs(event.clientX - startX);
+  const threshold = Math.min(160, Math.max(64, height * .22));
   const flick = event.timeStamp - lastTime < 100 && distance > 28 && velocity > .65;
   const dismiss = !cancelled && props.dismissible && distance > horizontalDistance && (distance >= threshold || flick);
-  releasePointer();
   if (dismiss) requestClose();
   else if (props.open) void animateSheet(true);
 }
