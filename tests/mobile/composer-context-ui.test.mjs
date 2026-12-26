@@ -259,6 +259,96 @@ test('大目录空页按需继续，补页失败从原游标重试并排除自�
   assert.equal(calls.length, 1, '补页和重试不应重新读取上下文');
 });
 
+for (const [target, keys, index] of [
+  ['首条新增聊天', [], 32],
+  ['原末项聊天', ['ArrowUp'], 31],
+  ['第二个文件', ['ArrowDown', 'ArrowDown'], 1],
+]) {
+  test(`混合目录在底部补页重试后，高亮、键盘定位与回车引用都指向${target}`, async t => {
+    const files = [{ ...otherFile, description: otherFile.label }, file];
+    const rows = Array.from({ length: 30 }, (_, i) => ({ id: 'chat-' + i, title: 'vue ' + i, cwd: '/fixture/' + i }));
+    const initial = [...files, ...rows.map(threadContext)];
+    const pending = [];
+    const { app, props, calls, chatCalls, events, mountPanel } = fixture(t, { threadId: 'self' },
+      async () => ({ ...references, files }), () => new Promise((resolve, reject) => pending.push({ resolve, reject })));
+    app.query.value = 'vue'; props.open = true;
+    await vue.nextTick(); t.mock.timers.tick(150); await settled();
+    pending[0].resolve({ threads: rows, nextCursor: 'duplicates' }); await settled();
+    const panel = mountPanel();
+    const press = async key => {
+      panel.search.onKeydown({ key, preventDefault() {} });
+      await vue.nextTick();
+    };
+    function highlightedButton() {
+      const matches = [...panel.buttons.values()].filter(button => button.class?.includes('highlighted'));
+      assert.equal(matches.length, 1);
+      assert.equal(panel.search['aria-activedescendant'], matches[0].id);
+      return matches[0];
+    }
+
+    // 用行号模拟四行视窗，只按模板中实际高亮的按钮定位。
+    const visibleRows = 4;
+    let scrolledTo;
+    const results = vue.markRaw({
+      scrollTop: 0,
+      querySelector(selector) {
+        assert.equal(selector, '.highlighted');
+        const button = highlightedButton();
+        const row = [...panel.buttons.values()].filter(item => item.id).indexOf(button);
+        return { scrollIntoView({ block }) {
+          assert.equal(block, 'nearest');
+          scrolledTo = button.id;
+          if (row < results.scrollTop) results.scrollTop = row;
+          else if (row >= results.scrollTop + visibleRows) results.scrollTop = row + 1 - visibleRows;
+        } };
+      },
+    });
+    app.results.value = results;
+    await press('ArrowUp');
+    assert.equal(highlightedButton(), panel.buttons.get('继续搜索聊天'));
+    const bottom = initial.length + 1 - visibleRows;
+    assert.equal(results.scrollTop, bottom);
+    await press('Enter');
+    const self = { id: 'self', title: '当前聊天' };
+    pending[1].resolve({ threads: [rows[0], self, rows.at(-1)], nextCursor: 'page-3+/=' }); await settled();
+    assert.deepEqual(app.entries.value, initial);
+    assert.equal(highlightedButton(), panel.buttons.get('继续搜索聊天'));
+    assert.equal(results.scrollTop, bottom);
+    assert.equal(chatCalls.length, 2);
+
+    await press('Enter');
+    assert.equal(new URL(chatCalls[2].url, 'http://local').searchParams.get('cursor'), 'page-3+/=');
+    pending[2].reject(new Error('补页失败')); await settled();
+    assert.equal(highlightedButton(), panel.buttons.get('重试聊天搜索'));
+    await press('Enter');
+    assert.equal(chatCalls[3].url, chatCalls[2].url);
+    assert.equal(highlightedButton(), panel.buttons.get('正在查找…'));
+    for (const key of keys) await press(key);
+    const active = highlightedButton();
+    assert.equal(active.id, 'context-test-option-' + index);
+    assert.equal(scrolledTo, active.id);
+    const position = results.scrollTop;
+    if (keys.length) assert.equal(position, index === 1 ? 0 : bottom);
+
+    const added = { id: 'added', title: '新聊天 vue', cwd: '/fixture/added' };
+    const later = { id: 'later', title: '另一条 vue 聊天' };
+    pending[3].resolve({ threads: [rows[0], self, added, added, later], nextCursor: null }); await settled();
+    const merged = [...initial, threadContext(added), threadContext(later)];
+    assert.deepEqual(app.entries.value, merged);
+    assert.equal(app.chatAction.value, '');
+    const current = highlightedButton();
+    assert.equal(current.id, active.id);
+    assert.equal(current.title, merged[index].description);
+    assert.ok(index >= results.scrollTop && index < results.scrollTop + visibleRows, '高亮项应在模拟视窗内');
+    if (keys.length) assert.equal(results.scrollTop, position);
+    assert.deepEqual(events, []);
+    await press('Enter');
+    assert.deepEqual(events, [['select', merged[index].mention]]);
+    assert.equal(calls.length, 1);
+    assert.equal(chatCalls.length, 4);
+  });
+}
+
 test('换词时取消在途补页，旧页不能写回、清除新请求状态或复用旧游标', async t => {
   const pending = [];
   const { app, props, calls, chatCalls } = fixture(t, { open: true, inlineQuery: 'first' }, async () => references,
