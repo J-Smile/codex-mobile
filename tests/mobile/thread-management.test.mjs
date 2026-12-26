@@ -44,6 +44,36 @@ test('未编辑时跟随同一聊天改名，已有输入不被推送覆盖，�
   assert.deepEqual(f.calls[0], { url: '/api/threads/chat/manage?action=rename', input: { title: '新名称' } });
 });
 
+test('改名失败保留原输入，重试同一聊天时防止重复提交，成功只关闭一次', async t => {
+  let pending = Promise.withResolvers();
+  const f = fixture(t, () => pending.promise);
+  f.props.thread = { id: 'listed', title: '原名' };
+  await vue.nextTick();
+  const title = '聊天标题'.repeat(49);
+  const draft = `  ${title}  `;
+  const request = { url: '/api/threads/listed/manage?action=rename', input: { title } };
+  f.app.title.value = draft;
+
+  const saving = Promise.all([f.app.apply('rename'), f.app.apply('rename')]);
+  assert.equal(f.app.canRename.value, false);
+  assert.deepEqual(f.calls, [request]);
+  pending.reject(new Error('改名失败'));
+  await saving;
+  assert.equal(f.app.title.value, draft);
+  assert.equal(f.app.error.value, '改名失败');
+  assert.equal(f.app.canRename.value, true);
+  assert.deepEqual(f.events, []);
+
+  pending = Promise.withResolvers();
+  const retrying = Promise.all([f.app.apply('rename'), f.app.apply('rename')]);
+  assert.equal(f.app.error.value, '');
+  assert.deepEqual(f.calls, [request, request]);
+  assert.deepEqual(f.events, []);
+  pending.resolve({ threadId: 'listed', title });
+  await retrying;
+  assert.deepEqual(f.events, [['close'], ['changed', { threadId: 'listed', title }]]);
+});
+
 test('置顶序号从零开始也能取消，按钮与提交方向一致', async t => {
   const f = fixture(t, call => ({ threadId: 'chat', ...call.input }));
   for (const pinnedIndex of [0, 1, null, undefined]) {
