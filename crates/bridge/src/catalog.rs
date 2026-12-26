@@ -894,8 +894,12 @@ mod tests {
                 [],
             )
             .unwrap();
-        mock.broadcasts.send(json!({"method":"codexMobile/catalog/changed","params":{"threadId":"chat","title":"新标题"}})).unwrap();
-        tokio::time::timeout(
+        let title_change = json!({
+            "method":"codexMobile/catalog/changed",
+            "params":{"threadId":"chat","title":"新标题"}
+        });
+        mock.broadcasts.send(title_change.clone()).unwrap();
+        let title_revision = tokio::time::timeout(
             Duration::from_secs(2),
             first.wait_for(|view| {
                 let row = &view.data.as_ref().unwrap()["threads"][1];
@@ -904,7 +908,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .revision;
         assert_eq!(mock.count("thread/list").await, 3);
         let waiting = json!({"type":"active","activeFlags":["waitingOnUserInput"]});
         let other_has_status = |view: &CatalogView, status: &Value| {
@@ -916,14 +921,18 @@ mod tests {
                     .any(|row| row["id"] == "other" && &row["status"] == status)
             })
         };
+        // 同一通道按序处理，后续状态生效时，重复标题也已处理完毕。
+        mock.broadcasts.send(title_change).unwrap();
         mock.broadcasts.send(json!({"method":"codexMobile/catalog/changed","params":{"threadId":"other","status":waiting}})).unwrap();
-        tokio::time::timeout(
+        let waiting_revision = tokio::time::timeout(
             Duration::from_secs(2),
             first.wait_for(|view| other_has_status(view, &waiting)),
         )
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .revision;
+        assert_eq!(waiting_revision, title_revision + 1);
         mock.reject_thread_list.store(true, Ordering::Release);
         mock.broadcasts
             .send(json!({"method":"codexMobile/catalog/changed","params":{"threadId":"chat"}}))
@@ -955,11 +964,42 @@ mod tests {
         );
         assert_eq!(mock.count("thread/resume").await, 0);
         assert_eq!(mock.count("turn/start").await, 0);
+        // 此夹具只有共享目录任务订阅连接变化，接收器释放时旧窗口已移除。
+        assert_eq!(desktop.session.connections.receiver_count(), 1);
         drop(first);
         drop(others);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let next = desktop.subscribe_catalog(CatalogWindow::default()).unwrap();
-        assert_ne!(next.borrow().epoch, epoch);
+        tokio::time::timeout(Duration::from_secs(2), desktop.session.connections.closed())
+            .await
+            .expect("旧目录订阅未退出");
+
+        database
+            .execute("UPDATE threads SET title='订阅间更新' WHERE id='chat'", [])
+            .unwrap();
+        let reads_before_resubscribe = mock.count("thread/list").await;
+        let mut next = desktop.subscribe_catalog(CatalogWindow::default()).unwrap();
+        let view = tokio::time::timeout(
+            Duration::from_secs(3),
+            next.wait_for(|view| view.data.is_some() || view.error.is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert!(view.error.is_none(), "{:?}", view.error);
+        assert_ne!(view.epoch, epoch);
+        assert_eq!(view.revision, 1);
+        assert!(other_has_status(&view, &idle));
+        assert!(view.data.as_ref().unwrap()["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "chat"
+                && row["title"] == "订阅间更新"
+                && row["status"] == "active"));
+        assert_eq!(
+            mock.count("thread/list").await,
+            reads_before_resubscribe + 1
+        );
         drop(next);
         desktop.close().await;
     }

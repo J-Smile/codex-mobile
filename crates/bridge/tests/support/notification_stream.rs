@@ -394,6 +394,97 @@ async fn item_window_stream_and_live_history_preserve_unpersisted_items_and_comp
 }
 
 #[tokio::test]
+async fn catalog_reconnect_requires_matching_epoch_and_revision_for_ready() {
+    let f = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&f).await;
+    mock.catalog_events
+        .store(true, std::sync::atomic::Ordering::Release);
+    let app = Bridge::open(
+        f.paths.clone(),
+        ServiceConfig {
+            port: 0,
+            bind: "127.0.0.1".into(),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    app.session.enable_shared_fixture();
+    app.session.connect().await.unwrap();
+    let server = app.start().await.unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", server.address);
+    let login = client
+        .post(format!("{base}/api/login"))
+        .json(&json!({"accessKey":app.auth.lock().await.key()}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let url = format!("{base}/api/events?scope=catalog");
+    let subscribe = |url: &str| client.get(url).header("cookie", cookie).send();
+    let mut original = subscribe(&url).await.unwrap();
+    assert_eq!(original.status(), StatusCode::OK);
+    let mut pending = String::new();
+    let (kind, initial) = next_event(&mut original, &mut pending).await;
+    assert_eq!(kind, "scope");
+    assert_eq!(initial["scope"], "catalog");
+    assert_eq!(initial["mode"], "snapshot");
+    let epoch = initial["epoch"].as_str().unwrap();
+    let revision = initial["revision"].as_u64().unwrap();
+    let resume_url = format!("{url}&epoch={epoch}&revision={revision}");
+    let reconnect = || async {
+        let mut response = subscribe(&resume_url).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let (kind, payload) = next_event(&mut response, &mut String::new()).await;
+        assert_eq!(kind, "scope");
+        assert_eq!(payload["scope"], "catalog");
+        payload
+    };
+    assert_eq!(
+        reconnect().await,
+        json!({"scope":"catalog","epoch":epoch,"revision":revision,"mode":"ready"})
+    );
+
+    // 原流收到新标题后，再携旧版本重连，确保比较的是同一窗口的最新快照。
+    mock.broadcasts
+        .send(json!({
+            "method":"codexMobile/catalog/changed",
+            "params":{"threadId":"other","title":"目录更新"}
+        }))
+        .unwrap();
+    let (kind, changed) = next_event(&mut original, &mut pending).await;
+    assert_eq!(kind, "scope");
+    assert_eq!(changed["mode"], "snapshot");
+    assert_eq!(changed["epoch"], epoch);
+    assert!(changed["revision"].as_u64().unwrap() > revision);
+    assert!(changed["data"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == "other" && row["title"] == "目录更新"));
+    assert_eq!(reconnect().await, changed);
+
+    // 此夹具只订阅目录，旧流全部退出后用相同的首版号单独验证 epoch。
+    assert_eq!(app.session.connections.receiver_count(), 1);
+    drop(original);
+    tokio::time::timeout(Duration::from_secs(3), app.session.connections.closed())
+        .await
+        .expect("旧目录流未退出");
+    let fresh = reconnect().await;
+    assert_ne!(fresh["epoch"].as_str().unwrap(), epoch);
+    assert_eq!(fresh["revision"], revision);
+    assert_eq!(fresh["mode"], "snapshot");
+    assert!(!fresh["data"]["threads"].as_array().unwrap().is_empty());
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn reconnect_checkpoint_skips_unchanged_body_and_changed_text_requires_snapshot() {
     let f = Fixture::new();
     let mock = MockDesktop::start_control_fixture(&f).await;
