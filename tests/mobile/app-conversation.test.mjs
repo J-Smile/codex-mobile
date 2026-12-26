@@ -1226,6 +1226,61 @@ test('返回父对话补齐多页间隔，保留阅读位置、原游标和补�
   assert.deepEqual(ids(app.capture().turns), ids(turns(3, 21)));
 });
 
+test('首轮从 o12 开始时旧页等待不覆盖中间摘要和末轮更新', async t => {
+  const item = (id, text = id) => ({ id, type: 'agentMessage', text });
+  const older = Array.from({ length: 50 }, (_, index) => item('o' + index, '正文' + index));
+  const pending = deferred();
+  const requests = [];
+  const app = fixture(t, async (url, options) => {
+    requests.push({ url, signal: options.signal });
+    return pending.promise;
+  });
+  app.selectedId.value = 'other';
+  app.applySnapshot({
+    thread: { id: 'other', title: '父对话' }, connection: 'live', nextCursor: 'before-o12',
+    turns: [
+      { id: 't1', status: 'completed', itemsPartial: true, items: older.slice(12) },
+      { id: 't2', status: 'completed', items: [item('b', '回复')] },
+      { id: 't3', status: 'inProgress', items: [item('c', '进行中')] },
+    ],
+  }, true);
+  const loading = app.loadOlder();
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].url, /cursor=before-o12$/);
+  assert.equal(app.turns.value[0].items[0].id, 'o12');
+  assert.equal(requests[0].signal.aborted, false);
+
+  app.applyUpdate({
+    connection: 'live', thread: { id: 'other', title: '父对话' },
+    turns: [{ id: 't2', status: 'completed', itemsPartial: true, itemOrder: ['s', 'b'] }],
+    updates: [{ turnId: 't2', item: { id: 's', type: 'reasoning', summary: ['已保存'] } }],
+  });
+  assert.deepEqual(app.turns.value.find(turn => turn.id === 't2').items.map(entry => entry.id), ['s', 'b']);
+  assert.deepEqual(app.turns.value.find(turn => turn.id === 't2').items[0].summary, ['已保存']);
+
+  app.applyUpdate({
+    connection: 'live', thread: { id: 'other', title: '父对话' },
+    turns: [{ id: 't3', status: 'completed', itemOrder: ['c'] }],
+  });
+  assert.deepEqual(app.turns.value.find(turn => turn.id === 't3').items.map(entry => entry.id), ['c']);
+
+  pending.resolve({
+    thread: { id: 'other', title: '父对话' }, nextCursor: null,
+    turns: [{ id: 't1', status: 'completed', itemsPartial: true, items: older.slice(0, 12) }],
+  });
+  await loading;
+  assert.equal(app.historyCursor.value, null);
+  const first = app.turns.value.find(turn => turn.id === 't1');
+  assert.deepEqual(first.items.map(entry => entry.id), older.map(entry => entry.id));
+  assert.equal(new Set(first.items.map(entry => entry.id)).size, 50);
+  const middle = app.turns.value.find(turn => turn.id === 't2');
+  assert.deepEqual(middle.items.map(entry => entry.id), ['s', 'b']);
+  assert.deepEqual(middle.items[0].summary, ['已保存']);
+  const last = app.turns.value.find(turn => turn.id === 't3');
+  assert.equal(last.status, 'completed');
+  assert.deepEqual(last.items.map(entry => entry.id), ['c']);
+});
+
 test('重叠快照不额外补页，普通加载更早消息仍保持位置并使用原分页游标', async t => {
   const requests = [];
   const app = fixture(t, async url => { requests.push(url); return page(1, 2, null); });
