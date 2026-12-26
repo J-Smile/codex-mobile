@@ -21,9 +21,13 @@ const server = http.createServer((request, response) => {
 const browser = await chromium.launch({ headless: true });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
-const context = await browser.newContext({ viewport: { width: 1120, height: 820 }, reducedMotion: 'reduce', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/141.0.0.0 Safari/537.36' });
-await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-await context.addInitScript(() => {
+async function desktopContext() {
+  const context = await browser.newContext({ viewport: { width: 1120, height: 820 }, reducedMotion: 'reduce', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/141.0.0.0 Safari/537.36' });
+  await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+  await context.addInitScript(installDesktopFixture);
+  return context;
+}
+function installDesktopFixture() {
   const status = {
     version: '0.3.28', service: { running: true, error: null },
     sync: { state: 'connected', message: '模拟已连接' }, runtime: { ready: true, message: '隔离测试' },
@@ -34,10 +38,13 @@ await context.addInitScript(() => {
     updateSettings: { version: '0.3.28', mode: 'automatic' }, release: null,
   };
   const params = new URLSearchParams(location.search);
+  const initialFailures = new Set();
+  if (params.has('autostart-failure')) initialFailures.add('get_autostart');
+  if (params.has('status-failure')) initialFailures.add('status');
   const fixture = window.updateFixture = {
     status, calls: [], requests: [], resolve: null, reject: null, startup: false, clipboard: '',
     hold: params.has('hold-autostart') ? 'get_autostart' : '',
-    failure: params.has('status-failure') ? 'status' : '',
+    failure: '',
   };
   Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { fixture.clipboard = text; } } });
   window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
@@ -46,15 +53,27 @@ await context.addInitScript(() => {
     if (command === 'plugin:window|is_maximized') return !!fixture.maximized;
     if (command === 'plugin:window|toggle_maximize') { fixture.maximized = !fixture.maximized; window.dispatchEvent(new Event('resize')); return; }
     if (command === 'plugin:window|minimize' || command === 'plugin:window|close') return;
+    // 在发起时固定返回值和失败归属，让重开后的新请求可以先完成。
+    const statusSnapshot = command === 'status' ? structuredClone(status) : undefined;
+    let failure;
+    if (initialFailures.delete(command) || fixture.failure === command) {
+      fixture.failure = '';
+      if (command === 'status') failure = fixture.statusError ?? '合成状态读取失败';
+      else if (command === 'get_autostart') failure = '合成自启状态读取失败';
+      else if (command === 'set_workspace_theme') failure = '合成外观同步失败';
+      else failure = '合成保存失败，请重试。';
+    }
     if (fixture.hold === command) {
       fixture.hold = '';
       await new Promise(resolve => { fixture.finish = resolve; });
     }
-    if (fixture.failure === command) {
-      fixture.failure = '';
-      throw new Error(command === 'status' ? '合成状态读取失败' : '合成保存失败，请重试。');
-    }
-    if (command === 'status') return structuredClone(status);
+    if (failure) throw new Error(failure);
+    if (command === 'status') return statusSnapshot;
+    if (command === 'read_usage') return {
+      status: 'ready', dataState: 'empty', generatedAt: new Date().toISOString(), timeZone: args.timeZone,
+      period: args.period, scope: { kind: 'local' }, lifetime: null, today: null, selected: null, daily: [], models: [],
+      coverage: { discoveredSources: 0, processedSources: 0, missingSources: 0, unreadableSources: 0, unassignedEvents: 0, firstRecordedAt: null, lastRecordedAt: null },
+    };
     if (command === 'open_workspace' || command === 'set_workspace_panel' || command === 'set_workspace_theme') return null;
     if (command === 'get_autostart') return fixture.startup;
     if (command === 'set_autostart') return fixture.startup = args.enabled;
@@ -81,7 +100,8 @@ await context.addInitScript(() => {
     }
     throw new Error('未预期的桌面命令：' + command);
   } };
-});
+}
+const context = await desktopContext();
 const page = await context.newPage();
 page.setDefaultTimeout(10_000);
 page.on('pageerror', error => errors.push(error.message));
@@ -575,12 +595,69 @@ try {
   assert.equal(await check.isDisabled(), true);
   results.push({ id: 'UPDATE-003', scenario: 'paused-check-remains-available-source-check-disabled', status: 'passed' });
 
+  const failedAutostart = await context.newPage();
+  failedAutostart.on('pageerror', error => errors.push(error.message));
+  await failedAutostart.clock.install();
+  await failedAutostart.goto(origin + '/?autostart-failure');
+  await failedAutostart.waitForFunction(() => window.updateFixture.requests.some(item => item.command === 'open_workspace') && window.updateFixture.calls.filter(value => value === 'get_autostart').length === 1);
+  assert.equal(await failedAutostart.evaluate(() => window.updateFixture.calls.filter(value => value === 'get_autostart').length), 1);
+  assert.equal(await failedAutostart.evaluate(() => window.updateFixture.calls.filter(value => value === 'open_workspace').length), 1, '首次自启读取失败不能阻塞本机工作区');
+  await failedAutostart.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
+  await failedAutostart.locator('#connection-page').waitFor();
+  await failedAutostart.locator('[data-setting="general"]').click();
+  await failedAutostart.locator('#retry-autostart').waitFor();
+  assert.match(await failedAutostart.locator('#startup-hint').innerText(), /合成自启状态读取失败/);
+  assert.equal(await failedAutostart.locator('#launch-on-login').isDisabled(), true, '未确认自启状态前开关保持禁用');
+  assert.equal(await failedAutostart.evaluate(() => window.updateFixture.calls.filter(value => value === 'set_autostart').length), 0, '首次读取失败前不能写入自启配置');
+  await failedAutostart.evaluate(() => { window.updateFixture.hold = 'get_autostart'; });
+  await failedAutostart.locator('#retry-autostart').click();
+  await failedAutostart.waitForFunction(() => document.querySelector('#retry-autostart').disabled && window.updateFixture.calls.filter(value => value === 'get_autostart').length === 2);
+  assert.equal(await failedAutostart.locator('#retry-autostart').isVisible(), true, '读取期间保留重试入口并仅禁用当前请求');
+  assert.equal(await failedAutostart.evaluate(() => window.updateFixture.calls.filter(value => value === 'get_autostart').length), 2, '重试期间不重复发起自启读取');
+  await failedAutostart.evaluate(() => window.updateFixture.finish());
+  await failedAutostart.locator('#launch-on-login:enabled').waitFor();
+  assert.equal(await failedAutostart.evaluate(() => document.activeElement?.id), 'launch-on-login', '读取成功后焦点回到自启开关');
+  assert.equal(await failedAutostart.locator('#startup-hint').isVisible(), false);
+  assert.equal(await failedAutostart.locator('#retry-autostart').isVisible(), false);
+  assert.equal(await failedAutostart.evaluate(() => window.updateFixture.calls.filter(value => value === 'open_workspace').length), 1);
+  await failedAutostart.locator('#launch-on-login').check();
+  assert.equal(await failedAutostart.evaluate(() => window.updateFixture.calls.filter(value => value === 'set_autostart').length), 1);
+  await failedAutostart.close();
+  results.push({ id: 'HOST-021', scenario: 'autostart-read-failure-explicit-retry-keeps-workspace-unblocked', status: 'passed' });
+
+  const retryAutostart = await context.newPage();
+  retryAutostart.on('pageerror', error => errors.push(error.message));
+  await retryAutostart.clock.install();
+  await retryAutostart.goto(origin + '/?autostart-failure');
+  await retryAutostart.waitForFunction(() => window.updateFixture.requests.some(item => item.command === 'open_workspace') && window.updateFixture.calls.filter(value => value === 'get_autostart').length === 1);
+  await retryAutostart.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
+  await retryAutostart.locator('#connection-page').waitFor();
+  await retryAutostart.locator('[data-setting="general"]').click();
+  await retryAutostart.locator('#retry-autostart').waitFor();
+  await retryAutostart.evaluate(() => { window.updateFixture.failure = 'get_autostart'; });
+  await retryAutostart.locator('#retry-autostart').focus();
+  await retryAutostart.keyboard.press('Enter');
+  await retryAutostart.waitForFunction(() => window.updateFixture.calls.filter(value => value === 'get_autostart').length === 2 && !document.querySelector('#retry-autostart').disabled);
+  assert.match(await retryAutostart.locator('#startup-hint').innerText(), /合成自启状态读取失败/);
+  assert.equal(await retryAutostart.locator('#retry-autostart').isVisible(), true, '再次读取失败后原重试入口仍可操作');
+  assert.equal(await retryAutostart.evaluate(() => document.activeElement?.id), 'retry-autostart', '再次失败且用户未移焦时回到重试入口');
+  await retryAutostart.evaluate(() => { window.updateFixture.hold = 'get_autostart'; });
+  await retryAutostart.keyboard.press('Enter');
+  await retryAutostart.waitForFunction(() => document.querySelector('#retry-autostart').disabled && window.updateFixture.calls.filter(value => value === 'get_autostart').length === 3);
+  await retryAutostart.locator('[data-setting="appearance"]').click();
+  assert.equal(await retryAutostart.evaluate(() => document.activeElement?.dataset.setting), 'appearance', '切换分类后焦点归属新分类');
+  await retryAutostart.evaluate(() => window.updateFixture.finish());
+  await retryAutostart.waitForFunction(() => document.querySelector('#startup-hint').hidden && !document.querySelector('#launch-on-login').disabled);
+  assert.equal(await retryAutostart.evaluate(() => document.activeElement?.dataset.setting), 'appearance', '迟到的自启结果不能抢走新分类焦点');
+  await retryAutostart.close();
+  results.push({ id: 'HOST-022', scenario: 'autostart-keyboard-retry-failure-and-category-focus-isolated', status: 'passed' });
+
   const failedStartup = await context.newPage();
   failedStartup.on('pageerror', error => errors.push(error.message));
   await failedStartup.clock.install();
   await failedStartup.goto(origin + '/?status-failure');
   await failedStartup.locator('#connection-page').waitFor();
-  assert.match(await failedStartup.locator('#notice').innerText(), /合成状态读取失败/);
+  assert.match(await failedStartup.locator('#connect-description').innerText(), /合成状态读取失败/);
   assert.equal(await failedStartup.evaluate(() => window.updateFixture.calls.includes('open_workspace')), false);
   assert.equal(await failedStartup.locator('#open-chat').isEnabled(), true);
   await failedStartup.locator('#open-settings').click();
@@ -598,6 +675,432 @@ try {
   assert.equal(await failedStartup.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'open_workspace').at(-1).args.target), 'local');
   await failedStartup.close();
   results.push({ id: 'HOST-020', scenario: 'initial-status-failure-shows-settings-and-allows-recovery', status: 'passed' });
+
+  // 冻结时钟会影响同一上下文内的全部页面，单独隔离设置的计时断言。
+  const settingsContext = await desktopContext();
+  const settings = await settingsContext.newPage();
+  settings.on('pageerror', error => errors.push(error.message));
+  await settings.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+  await settings.goto(origin);
+  await settings.waitForFunction(() => window.updateFixture.calls.includes('open_workspace'));
+  await settings.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  const statusCount = () => settings.evaluate(() => window.updateFixture.calls.filter(command => command === 'status').length);
+  const openSettings = async () => {
+    await settings.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
+    await settings.locator('#connection-page').waitFor();
+  };
+  await openSettings();
+  assert.equal(await statusCount(), 2, '启动和首次打开设置各读取一次');
+  await settings.locator('#open-settings').click();
+  await settings.locator('#relay-url').fill('https://mobile.example.com');
+  await settings.locator('#save-relay').click();
+  await settings.locator('#relay-name').fill('尚未保存的名称');
+  for (const lateFailure of [false, true]) {
+    const before = await statusCount();
+    await settings.evaluate(lateFailure => {
+      const fixture = window.updateFixture;
+      fixture.hold = 'status';
+      fixture.status.sync = { state: 'error', message: '旧的重开提醒', restartRequired: true };
+      if (lateFailure) fixture.failure = 'status';
+    }, lateFailure);
+    await settings.clock.runFor(5000);
+    assert.equal(await statusCount(), before + 1, '状态读取在途时不再轮询');
+    await settings.keyboard.press('Escape');
+    await settings.locator('#management').waitFor({ state: 'hidden' });
+    await settings.clock.runFor(5000);
+    assert.equal(await statusCount(), before + 1, '已连接时返回聊天停止设置轮询');
+    await settings.evaluate(lateFailure => {
+      window.updateFixture.status.sync = { state: 'connected', message: '模拟已连接' };
+      if (!lateFailure) window.updateFixture.failure = 'status';
+    }, lateFailure);
+    await openSettings();
+    assert.equal(await statusCount(), before + 2, '重开立即核对一次，不等旧请求');
+    const summary = settings.locator('#connection-summary');
+    const expected = lateFailure ? '本机已连接' : '无法读取桌面状态';
+    assert.equal(await summary.innerText(), expected);
+    assert.equal(await settings.locator('#connection-dot.connected').count(), lateFailure ? 1 : 0);
+    if (!lateFailure) assert.match(await settings.locator('#connect-description').innerText(), /合成状态读取失败/);
+    await settings.locator('[data-setting="appearance"]').click();
+    await settings.clock.runFor(1000);
+    await settings.evaluate(() => window.updateFixture.finish());
+    assert.equal(await summary.textContent(), expected, '旧状态和旧错误都不能覆盖重开结果');
+    assert.equal(await settings.locator('#restart-reminder').isVisible(), false, '旧状态不能在重开后弹出提醒');
+    assert.equal(await settings.locator('[data-setting="appearance"]:focus[aria-current="page"]').count(), 1);
+    await settings.clock.runFor(1499);
+    assert.equal(await statusCount(), before + 2);
+    await settings.clock.runFor(1);
+    assert.equal(await statusCount(), before + 3, '从新请求结束计时，旧响应不得重排下一轮');
+    assert.equal(await summary.textContent(), '本机已连接');
+    assert.equal(await settings.locator('#connection-dot.connected').count(), 1);
+    assert.equal(await settings.locator('[data-setting="appearance"]:focus[aria-current="page"]').count(), 1, '轮询恢复不抢分类焦点');
+    await settings.clock.runFor(2500);
+    assert.equal(await statusCount(), before + 4, '重开后只有一条轮询链');
+    await settings.locator('#open-settings').click();
+    assert.equal(await settings.locator('#relay-name').inputValue(), '尚未保存的名称');
+    assert.equal(await settings.locator('#relay-form #notice').innerText(), '云连接已保存。');
+  }
+  results.push({ id: 'HOST-023', scenario: 'settings-reopen-ignores-late-status-and-keeps-one-poll', status: 'passed' });
+
+  const usageCount = () => settings.evaluate(() => window.updateFixture.calls.filter(command => command === 'read_usage').length);
+  await settings.setViewportSize({ width: 320, height: 640 });
+  await settings.locator('.settings-navigation[data-orientation="horizontal"]').waitFor();
+  await settings.locator('#open-usage').click();
+  await settings.locator('#usage-page [aria-label="用量概览"]').waitFor();
+  assert.equal(await usageCount(), 1);
+  const beforeResize = await statusCount();
+  const checkUsageFocus = async key => {
+    const focused = settings.locator(`.settings-navigation [data-setting="${key}"]:focus`);
+    await focused.waitFor();
+    assert.equal(await focused.evaluate(button => {
+      const bounds = button.closest('.settings-navigation').getBoundingClientRect();
+      const rect = button.getBoundingClientRect();
+      return rect.left >= bounds.left && rect.right <= bounds.right && rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+    }), true, '缩放后键盘焦点所在分类必须完整可见');
+    assert.equal(await settings.locator('#open-usage').getAttribute('aria-current'), 'page');
+    assert.equal(await settings.locator('#usage-page').isVisible(), true);
+    assert.equal(await usageCount(), 1, '移动焦点或缩放不重新加载本机用量');
+    assert.equal(await statusCount(), beforeResize, '缩放不触发额外的宿主状态读取');
+  };
+  for (const key of ['remote', 'general', 'appearance']) {
+    await settings.keyboard.press('ArrowRight');
+    await checkUsageFocus(key);
+  }
+  await settings.setViewportSize({ width: 874, height: 288 });
+  await settings.locator('.settings-navigation[data-orientation="vertical"]').waitFor();
+  await checkUsageFocus('appearance');
+  await settings.keyboard.press('ArrowUp');
+  await checkUsageFocus('general');
+  await settings.setViewportSize({ width: 320, height: 640 });
+  await settings.locator('.settings-navigation[data-orientation="horizontal"]').waitFor();
+  await checkUsageFocus('general');
+  await settings.keyboard.press('ArrowRight');
+  await checkUsageFocus('appearance');
+  await settings.keyboard.press('Enter');
+  await settings.locator('#settings-appearance').waitFor();
+  assert.equal(await settings.locator('#usage-page').isVisible(), false);
+  await settings.clock.runFor(10_000);
+  assert.equal(await usageCount(), 1, '离开本机用量后停止该分类的轮询');
+  results.push({ id: 'HOST-024', scenario: 'settings-resize-keeps-usage-active-and-keyboard-position', status: 'passed' });
+
+  await settings.locator('#open-home').click();
+  await settings.locator('#link-phone').click();
+  await settings.locator('#copy-relay:enabled').waitFor();
+  await settings.locator('#copy-relay').focus();
+  const beforeBackground = await statusCount();
+  const setSettingsHidden = hidden => settings.evaluate(hidden => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: hidden ? 'hidden' : 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
+  await setSettingsHidden(true);
+  await settings.clock.runFor(65_000);
+  assert.equal(await statusCount(), beforeBackground, '设置退到后台时停止轮询');
+  await settings.evaluate(() => {
+    window.updateFixture.hold = 'status';
+    window.updateFixture.failure = 'status';
+  });
+  await setSettingsHidden(false);
+  assert.equal(await statusCount(), beforeBackground + 1);
+  assert.equal(await settings.locator('#relay-invite').isVisible(), false, '恢复读取尚未结束也应撤下过期二维码');
+  assert.equal(await settings.locator('#copy-relay').isVisible(), false);
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'link-phone');
+  assert.match(await settings.locator('#notice').innerText(), /二维码已过期/);
+  await settings.clock.runFor(5000);
+  assert.equal(await statusCount(), beforeBackground + 1, '恢复读取在途时不重入');
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await settings.locator('#connection-summary').innerText(), '无法读取桌面状态');
+  assert.equal(await settings.locator('#relay-invite').isVisible(), false);
+  assert.equal(await settings.evaluate(() => window.updateFixture.clipboard), '');
+  await settings.clock.runFor(2500);
+  assert.equal(await statusCount(), beforeBackground + 2);
+  assert.equal(await settings.locator('#connection-summary').innerText(), '本机已连接');
+  assert.equal(await settings.locator('#copy-relay').isVisible(), false);
+  assert.equal(await settings.evaluate(() => window.updateFixture.calls.filter(command => command === 'link_relay_desktop').length), 1);
+  results.push({ id: 'HOST-025', scenario: 'settings-resume-expired-invite-before-failed-status', status: 'passed' });
+
+  const beforeErrors = await statusCount();
+  const longStatusError = '合成状态读取失败：' + 'x'.repeat(1024);
+  await settings.locator('#open-home').focus();
+  await settings.evaluate(message => {
+    window.updateFixture.statusError = message;
+    window.updateFixture.failure = 'status';
+  }, longStatusError);
+  await settings.clock.runFor(2500);
+  assert.equal(await settings.locator('#connect-description').textContent(), longStatusError);
+  const content = settings.locator('.settings-content');
+  assert.equal(await content.evaluate(panel => panel.scrollWidth <= panel.clientWidth), true, '连续错误文本在窄屏换行');
+  await content.evaluate(panel => { panel.scrollTop = 80; });
+  await settings.evaluate(() => { window.updateFixture.failure = 'status'; });
+  await settings.clock.runFor(2500);
+  assert.equal(await statusCount(), beforeErrors + 2);
+  assert.equal(await content.evaluate(panel => panel.scrollTop), 80, '相同错误不重置阅读位置');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'open-home');
+  await settings.keyboard.press('Escape');
+  await settings.locator('#management').waitFor({ state: 'hidden' });
+  await settings.clock.runFor(5000);
+  assert.equal(await statusCount(), beforeErrors + 2, '读取失败后也能返回聊天并停表');
+  await openSettings();
+  assert.equal(await statusCount(), beforeErrors + 3);
+  assert.equal(await settings.locator('#connection-summary').innerText(), '本机已连接');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'open-chat', '窄屏重开聚焦返回聊天');
+  results.push({ id: 'HOST-026', scenario: 'settings-narrow-repeated-status-errors-preserve-scroll-and-return', status: 'passed' });
+
+  const startupSwitch = settings.locator('#launch-on-login');
+  const startupHint = settings.locator('#startup-hint');
+  const general = settings.locator('[data-setting="general"]');
+  const startupCalls = () => settings.evaluate(() => window.updateFixture.requests
+    .filter(item => item.command === 'get_autostart' || item.command === 'set_autostart')
+    .map(item => item.command === 'get_autostart' ? 'read' : item.args.enabled));
+  const startFailedWrite = async () => {
+    await settings.evaluate(() => {
+      window.updateFixture.hold = 'set_autostart';
+      window.updateFixture.failure = 'set_autostart';
+    });
+    await startupSwitch.focus();
+    await settings.keyboard.press('Space');
+    assert.equal(await startupSwitch.isDisabled(), true);
+    assert.equal(await startupSwitch.getAttribute('aria-busy'), 'true');
+    assert.equal(await startupHint.getAttribute('role'), null);
+  };
+  await general.click();
+  const beforeWrite = await statusCount();
+  await startFailedWrite();
+  await settings.keyboard.press('Space');
+  await settings.clock.runFor(2500);
+  assert.equal(await statusCount(), beforeWrite + 1, '自启写入不暂停宿主状态轮询');
+  assert.equal(await startupSwitch.isChecked(), true, '轮询不能回滚正在写入的开关');
+  assert.deepEqual(await startupCalls(), ['read', true]);
+  await settings.locator('[data-setting="appearance"]').click();
+  await settings.evaluate(() => { window.updateFixture.failure = 'set_workspace_theme'; });
+  const darkTheme = settings.locator('input[name="theme"][value="dark"]');
+  await darkTheme.focus();
+  await settings.keyboard.press('Space');
+  const themeError = settings.locator('#theme-preferences #notice');
+  await themeError.waitFor();
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await darkTheme.evaluate(input => input === document.activeElement), true);
+  assert.equal(await themeError.innerText(), '合成外观同步失败');
+  await general.click();
+  assert.equal(await startupSwitch.isChecked(), false);
+  assert.equal(await startupSwitch.isEnabled(), true);
+  assert.equal(await startupSwitch.getAttribute('aria-busy'), null);
+  assert.equal(await startupHint.getAttribute('role'), 'alert');
+  assert.match(await startupHint.innerText(), /合成保存失败.*当前已关闭/);
+  assert.deepEqual(await startupCalls(), ['read', true, 'read']);
+  results.push({ id: 'HOST-027', scenario: 'autostart-pending-write-keeps-poll-and-theme-error-separate', status: 'passed' });
+
+  await startFailedWrite();
+  await settings.keyboard.press('Escape');
+  await settings.locator('#management').waitFor({ state: 'hidden' });
+  await openSettings();
+  // 模拟系统写入已成功，宿主命令最后一次查询却失败。
+  await settings.evaluate(() => {
+    window.updateFixture.startup = true;
+    window.updateFixture.finish();
+  });
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'open-chat');
+  assert.equal(await settings.locator('#open-home').getAttribute('aria-current'), 'page');
+  await general.click();
+  assert.equal(await startupSwitch.isChecked(), true, '写入报错后以单独读回的系统值为准');
+  assert.match(await startupHint.innerText(), /合成保存失败.*当前已开启/);
+  assert.deepEqual(await startupCalls(), ['read', true, 'read', true, 'read']);
+  results.push({ id: 'HOST-028', scenario: 'autostart-reopen-reconciles-write-without-moving-focus', status: 'passed' });
+
+  await startFailedWrite();
+  await settings.evaluate(() => {
+    window.updateFixture.failure = 'get_autostart';
+    window.updateFixture.finish();
+  });
+  assert.equal(await startupSwitch.isChecked(), true);
+  assert.equal(await startupSwitch.isDisabled(), true);
+  assert.match(await startupHint.innerText(), /合成保存失败.*合成自启状态读取失败/);
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'retry-autostart');
+  await settings.keyboard.press('Enter');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'launch-on-login');
+  assert.equal(await startupSwitch.isChecked(), true);
+  assert.equal(await startupHint.isVisible(), false);
+  const afterReadRetry = await startupCalls();
+  assert.deepEqual(afterReadRetry, ['read', true, 'read', true, 'read', false, 'read', 'read'], '重试只读，不补发写入');
+  await settings.evaluate(() => {
+    window.updateFixture.failure = 'set_autostart';
+    window.updateFixture.hold = 'get_autostart';
+  });
+  await settings.keyboard.press('Space');
+  assert.match(await startupHint.innerText(), /正在核对/);
+  assert.equal(await startupSwitch.isDisabled(), true);
+  assert.equal(await startupSwitch.isChecked(), true, '核对期间保留上一次确认值');
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'launch-on-login');
+  assert.match(await startupHint.innerText(), /合成保存失败.*当前已开启/);
+  await settings.keyboard.press('Space');
+  assert.equal(await startupSwitch.isChecked(), false);
+  assert.equal(await startupSwitch.isEnabled(), true);
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'launch-on-login');
+  assert.equal(await startupHint.isVisible(), false);
+  assert.deepEqual(await startupCalls(), [...afterReadRetry, false, 'read', false], '核对完成后按空格才再次写入');
+  await settings.locator('[data-setting="appearance"]').click();
+  assert.equal(await themeError.innerText(), '合成外观同步失败');
+  results.push({ id: 'HOST-029', scenario: 'autostart-failed-confirmation-keyboard-read-then-write', status: 'passed' });
+
+  const beforeSuccess = await startupCalls();
+  const beforePollFailure = await statusCount();
+  await general.click();
+  await settings.evaluate(() => {
+    window.updateFixture.hold = 'set_autostart';
+    window.updateFixture.statusError = '合成轮询失败';
+    window.updateFixture.failure = 'status';
+  });
+  await startupSwitch.focus();
+  await settings.keyboard.press('Space');
+  await settings.locator('#open-home').click();
+  await settings.clock.runFor(2500);
+  assert.equal(await settings.locator('#connect-description').innerText(), '合成轮询失败');
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await settings.locator('#connect-description').innerText(), '合成轮询失败', '自启写入成功不能清除宿主轮询错误');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'open-home');
+  await settings.clock.runFor(2500);
+  assert.equal(await statusCount(), beforePollFailure + 2);
+  assert.equal(await settings.locator('#connection-summary').innerText(), '本机已连接');
+  await general.click();
+  assert.equal(await startupSwitch.isChecked(), true);
+  assert.equal(await startupSwitch.isEnabled(), true);
+  assert.equal(await startupHint.isVisible(), false);
+  assert.deepEqual(await startupCalls(), [...beforeSuccess, true], '成功写入不额外读取或重写');
+  results.push({ id: 'HOST-030', scenario: 'autostart-success-preserves-host-error-until-recovery', status: 'passed' });
+
+  const retryStartup = settings.locator('#retry-autostart');
+  const connectionError = settings.locator('#connect-description.error-text');
+  const startWithReadFailures = async () => {
+    await settings.goto(origin + '/?status-failure&autostart-failure');
+    await connectionError.waitFor();
+    assert.equal(await connectionError.innerText(), '合成状态读取失败');
+    assert.match(await settings.locator('#connection-summary').innerText(), /自动重试/);
+    assert.equal(await statusCount(), 1);
+    assert.deepEqual(await startupCalls(), ['read']);
+    assert.equal(await settings.locator('#save-relay').isDisabled(), true);
+    assert.equal(await settings.locator('#open-chat').isEnabled(), true);
+    await general.click();
+    assert.match(await startupHint.innerText(), /合成自启状态读取失败/);
+    assert.equal(await startupSwitch.isDisabled(), true);
+    await settings.evaluate(() => { window.updateFixture.startup = true; });
+    await retryStartup.focus();
+  };
+  await settings.setViewportSize({ width: 1120, height: 820 });
+  await startWithReadFailures();
+  await settings.clock.runFor(2500);
+  assert.equal(await statusCount(), 2);
+  assert.equal(await connectionError.count(), 0);
+  assert.equal(await settings.locator('#save-relay').isEnabled(), true);
+  assert.equal(await startupSwitch.isDisabled(), true, '宿主恢复不能代替自启读取');
+  assert.match(await startupHint.innerText(), /合成自启状态读取失败/);
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'retry-autostart');
+  await settings.evaluate(() => { window.updateFixture.hold = 'get_autostart'; });
+  await settings.keyboard.press('Enter');
+  assert.equal(await retryStartup.isDisabled(), true);
+  await settings.locator('#open-settings').click();
+  await settings.locator('#relay-name').fill('保留草稿');
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'relay-name');
+  assert.equal(await settings.locator('#relay-name').inputValue(), '保留草稿');
+  await general.click();
+  assert.equal(await startupSwitch.isChecked(), true);
+  assert.equal(await startupSwitch.isEnabled(), true);
+  assert.equal(await startupHint.isVisible(), false);
+  assert.deepEqual(await startupCalls(), ['read', 'read']);
+  results.push({ id: 'HOST-031', scenario: 'initial-read-failures-status-recovers-before-autostart', status: 'passed' });
+
+  await settings.setViewportSize({ width: 320, height: 640 });
+  await startWithReadFailures();
+  await settings.keyboard.press('Enter');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'launch-on-login');
+  assert.equal(await startupSwitch.isChecked(), true);
+  assert.equal(await startupSwitch.isEnabled(), true);
+  assert.equal(await settings.locator('#save-relay').isDisabled(), true);
+  assert.equal(await connectionError.textContent(), '合成状态读取失败');
+  await settings.locator('[data-setting="appearance"]').click();
+  await settings.evaluate(() => { window.updateFixture.failure = 'set_workspace_theme'; });
+  const lightTheme = settings.locator('input[name="theme"][value="light"]');
+  await lightTheme.focus();
+  await settings.keyboard.press('Space');
+  await themeError.waitFor();
+  await settings.evaluate(() => {
+    window.updateFixture.statusError = '再次读取桌面状态失败';
+    window.updateFixture.failure = 'status';
+  });
+  await settings.clock.runFor(2500);
+  assert.equal(await connectionError.textContent(), '再次读取桌面状态失败');
+  assert.equal(await themeError.innerText(), '合成外观同步失败', '首次读取仍未恢复时不得挪用外观提示');
+  assert.equal(await lightTheme.evaluate(input => document.activeElement === input), true);
+  await settings.clock.runFor(2500);
+  assert.equal(await statusCount(), 3);
+  assert.equal(await settings.locator('#connection-summary').textContent(), '本机已连接');
+  assert.equal(await themeError.innerText(), '合成外观同步失败', '宿主恢复只清除连接错误');
+  assert.equal(await lightTheme.evaluate(input => document.activeElement === input), true);
+  await general.click();
+  assert.equal(await startupSwitch.isChecked(), true);
+  assert.equal(await startupSwitch.isEnabled(), true);
+  assert.deepEqual(await startupCalls(), ['read', 'read'], '两项分别恢复不重复读取或写入自启');
+  results.push({ id: 'HOST-032', scenario: 'initial-read-failures-autostart-recovers-before-status-with-theme-error', status: 'passed' });
+
+  await settings.locator('#open-home').click();
+  const phoneIds = ['a'.repeat(64), 'b'.repeat(64)];
+  const revokeCalls = () => settings.evaluate(() => window.updateFixture.requests
+    .filter(item => item.command === 'revoke_relay_phone').map(item => item.args.phone));
+  await settings.evaluate(ids => {
+    Object.assign(window.updateFixture.status.relay, {
+      url: 'https://mobile.example.com', state: 'online',
+      phones: ids.map(id => ({ id, name: '同名手机', pairedAt: Date.now() })),
+    });
+  }, phoneIds);
+  await settings.clock.runFor(2500);
+  const pairedPhones = settings.locator('#relay-phones');
+  const secondPhone = pairedPhones.getByRole('button', { name: '撤销 同名手机 · bbbbbbbb', exact: true });
+  const confirmSecond = pairedPhones.getByRole('button', { name: '确认撤销 同名手机 · bbbbbbbb', exact: true });
+  const cancelRevoke = pairedPhones.getByRole('button', { name: '取消', exact: true });
+  assert.deepEqual(await pairedPhones.locator('strong').allTextContents(), ['同名手机 · aaaaaaaa', '同名手机 · bbbbbbbb']);
+  await secondPhone.focus();
+  await settings.evaluate(() => {
+    window.updateFixture.statusError = '配对列表状态读取失败';
+    window.updateFixture.failure = 'status';
+  });
+  await settings.clock.runFor(2500);
+  const beforeRevoke = await statusCount();
+  await settings.keyboard.press('Enter');
+  assert.equal(await confirmSecond.evaluate(button => button === document.activeElement), true);
+  assert.equal(await settings.locator('#connection-dot.connected').count(), 0, '本地确认不能恢复过期的连接标识');
+  await settings.keyboard.press('Tab');
+  assert.equal(await cancelRevoke.evaluate(button => button === document.activeElement), true);
+  await settings.keyboard.press('Enter');
+  assert.equal(await secondPhone.evaluate(button => button === document.activeElement), true);
+  assert.equal(await connectionError.innerText(), '配对列表状态读取失败');
+  assert.deepEqual(await revokeCalls(), [], '进入确认并取消不发出撤销命令');
+  results.push({ id: 'HOST-033', scenario: 'same-name-phone-confirm-cancel-preserves-status-error-and-focus', status: 'passed' });
+
+  await settings.keyboard.press('Enter');
+  await settings.evaluate(() => {
+    window.updateFixture.hold = 'revoke_relay_phone';
+    window.updateFixture.failure = 'revoke_relay_phone';
+  });
+  await settings.keyboard.press('Enter');
+  assert.equal(await confirmSecond.isDisabled(), true);
+  assert.equal(await cancelRevoke.isDisabled(), true, '提交后不能误以为还可取消已发出的撤销');
+  await settings.keyboard.press('Enter');
+  assert.deepEqual(await revokeCalls(), [phoneIds[1]]);
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await confirmSecond.evaluate(button => button === document.activeElement), true);
+  assert.equal(await cancelRevoke.isEnabled(), true);
+  assert.match(await settings.locator('.phones-section #notice').innerText(), /合成保存失败/);
+  assert.equal(await connectionError.innerText(), '配对列表状态读取失败', '撤销失败没有返回新的桌面状态');
+  await settings.keyboard.press('Enter');
+  assert.deepEqual(await revokeCalls(), [phoneIds[1], phoneIds[1]]);
+  assert.deepEqual(await settings.evaluate(() => window.updateFixture.status.relay.phones.map(phone => phone.id)), [phoneIds[0]]);
+  assert.deepEqual(await pairedPhones.locator('strong').allTextContents(), ['同名手机']);
+  assert.equal(await pairedPhones.getByRole('button', { name: '撤销 同名手机', exact: true }).evaluate(button => button === document.activeElement), true);
+  assert.equal(await statusCount(), beforeRevoke);
+  assert.equal(await settings.locator('#connection-summary').innerText(), '本机已连接', '成功撤销返回的新宿主状态可恢复连接摘要');
+  assert.equal(await connectionError.count(), 0);
+  results.push({ id: 'HOST-034', scenario: 'same-name-phone-revoke-retry-uses-full-id-and-fresh-host-state', status: 'passed' });
+  await settingsContext.close();
 
   assert.deepEqual(errors, [], '桌面更新页面不能产生未处理异常');
 } catch (error) {
