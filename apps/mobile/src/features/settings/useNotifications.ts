@@ -17,6 +17,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
   const notice = ref('');
   const requestedThread = ref('');
   let disposed = false;
+  let loginEpoch = 0;
   let statusEpoch = 0;
   let statusController: AbortController | undefined;
   let statusRequest: Promise<void> | undefined;
@@ -39,9 +40,15 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
   }, { flush: 'post' });
   const hint = supported ? '本机主对话的任务完成或失败时发送系统通知，自动包含新对话；子智能体任务不单独通知。' : '请在 Safari 中添加到主屏幕，再从网页 App 开启通知（iOS 16.4 或更新版本）。';
 
+  function isCurrentLogin(epoch: number) {
+    return !disposed && epoch === loginEpoch;
+  }
+
   async function registration(create = false) {
+    const login = loginEpoch;
     const scope = desktop ? '/relay-push/' + account + '/' + desktop + '/' : undefined;
     let value = await navigator.serviceWorker.getRegistration(scope);
+    if (!isCurrentLogin(login)) return;
     if (scope && value?.scope !== new URL(scope, location.origin).href) {
       if (!create) return;
       value = await navigator.serviceWorker.register('/sw.js', { scope });
@@ -115,15 +122,19 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
     });
   }
 
+  // 同一页面重新登录时立即作废旧操作，切后台只取消状态查询。
   watch(authenticated, () => {
+    loginEpoch++;
+    busy.value = false;
     cancelStatus();
     refreshStatus(true);
-  }, { immediate: true });
+  }, { immediate: true, flush: 'sync' });
 
   if (typeof document !== 'undefined') {
     const onVisibility = () => {
+      // 手动操作会自行处理结果及失败核对，回到前台时避免读到操作前的状态。
       if (document.hidden) cancelStatus();
-      else refreshStatus();
+      else if (!busy.value) refreshStatus();
     };
     document.addEventListener('visibilitychange', onVisibility);
     onScopeDispose(() => document.removeEventListener('visibilitychange', onVisibility));
@@ -131,73 +142,86 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
 
   onScopeDispose(() => {
     disposed = true;
+    busy.value = false;
     cancelStatus();
   });
 
-  async function toggle() {
-    if (!supported || busy.value || !authenticated()) return;
-    const closing = enabled.value;
+  function beginAction() {
+    if (disposed || !supported || busy.value || !authenticated()) return;
     cancelStatus();
     busy.value = true;
     error.value = '';
     notice.value = '';
+    return loginEpoch;
+  }
+
+  async function toggle() {
+    const closing = enabled.value;
+    const login = beginAction();
+    if (login === undefined) return;
     try {
       // iOS 要求通知授权直接由用户点击触发，不能放到网络请求之后。
-      if (!enabled.value && await Notification.requestPermission() !== 'granted') {
-        throw new Error('通知未获允许。可在 iPhone 设置中为这个网页 App 开启通知。');
+      if (!closing) {
+        if (await Notification.requestPermission() !== 'granted') {
+          throw new Error('通知未获允许。可在 iPhone 设置中为这个网页 App 开启通知。');
+        }
+        if (!isCurrentLogin(login)) return;
       }
       const worker = await registration(true);
       if (!worker) throw new Error('网页 App 正在准备通知，请稍后重试。');
       let subscription = await worker.pushManager.getSubscription();
-      if (disposed) return;
-      if (enabled.value) {
+      if (!isCurrentLogin(login)) return;
+      if (closing) {
         if (subscription) {
           await request('/api/notifications/unsubscribe', {
             method: 'POST', body: JSON.stringify({ endpoint: subscription.endpoint }),
           });
+          if (!isCurrentLogin(login)) return;
           await subscription.unsubscribe();
         }
-        if (authenticated()) enabled.value = false;
       } else {
         if (!subscription) {
           const { publicKey } = await request<{ publicKey: string }>('/api/notifications/key');
+          if (!isCurrentLogin(login)) return;
           subscription = await worker.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: applicationKey(publicKey) });
+          if (!isCurrentLogin(login)) return;
         }
         await request('/api/notifications/subscribe', { method: 'POST', body: JSON.stringify({ subscription: subscription.toJSON() }) });
-        if (authenticated()) enabled.value = true;
       }
+      if (isCurrentLogin(login)) enabled.value = !closing;
     } catch (failure) {
-      if (!disposed && authenticated()) {
+      if (isCurrentLogin(login)) {
         const message = (failure as Error).message;
         error.value = message;
         if (closing) reconcileFailure(message);
       }
+    } finally {
+      if (isCurrentLogin(login)) busy.value = false;
     }
-    finally { if (!disposed) busy.value = false; }
   }
 
   async function sendTest() {
-    if (busy.value || !enabled.value) return;
-    cancelStatus();
-    busy.value = true;
-    error.value = '';
-    notice.value = '';
+    if (!enabled.value) return;
+    const login = beginAction();
+    if (login === undefined) return;
     try {
       const subscription = await (await registration())?.pushManager.getSubscription();
+      if (!isCurrentLogin(login)) return;
       if (!subscription) {
         enabled.value = false;
         throw new Error('订阅已失效，请重新开启通知。');
       }
       await request('/api/notifications/test', { method: 'POST', body: JSON.stringify({ endpoint: subscription.endpoint }) });
-      if (authenticated()) notice.value = '测试通知已发送。';
+      if (isCurrentLogin(login)) notice.value = '测试通知已发送。';
     } catch (failure) {
-      if (!disposed && authenticated()) {
+      if (isCurrentLogin(login)) {
         const message = (failure as Error).message;
         error.value = message;
         reconcileFailure(message);
       }
+    } finally {
+      if (isCurrentLogin(login)) busy.value = false;
     }
-    finally { if (!disposed) busy.value = false; }
   }
 
   return { supported, enabled, busy, error, notice, hint, toggle, sendTest };
