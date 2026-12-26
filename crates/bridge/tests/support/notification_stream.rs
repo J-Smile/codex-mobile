@@ -426,8 +426,10 @@ async fn catalog_reconnect_requires_matching_epoch_and_revision_for_ready() {
         .split(';')
         .next()
         .unwrap();
-    let url = format!("{base}/api/events?scope=catalog");
+    let catalog_url = format!("{base}/api/events?scope=catalog&parts=1");
+    let url = format!("{catalog_url}&window=recent&limit=50");
     let subscribe = |url: &str| client.get(url).header("cookie", cookie).send();
+    let status_reads = mock.count("thread/list").await;
     let mut original = subscribe(&url).await.unwrap();
     assert_eq!(original.status(), StatusCode::OK);
     let mut pending = String::new();
@@ -437,7 +439,14 @@ async fn catalog_reconnect_requires_matching_epoch_and_revision_for_ready() {
     assert_eq!(initial["mode"], "snapshot");
     let epoch = initial["epoch"].as_str().unwrap();
     let revision = initial["revision"].as_u64().unwrap();
-    let resume_url = format!("{url}&epoch={epoch}&revision={revision}");
+    // 同一窗口共用目录，但每条无基线的流都应收到完整首帧。
+    let mut peer = subscribe(&url).await.unwrap();
+    let mut peer_pending = String::new();
+    let (kind, peer_initial) = next_event(&mut peer, &mut peer_pending).await;
+    assert_eq!(kind, "scope");
+    assert_eq!(peer_initial, initial);
+    let baseline = format!("epoch={epoch}&revision={revision}");
+    let resume_url = format!("{url}&{baseline}");
     let reconnect = || async {
         let mut response = subscribe(&resume_url).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -450,8 +459,30 @@ async fn catalog_reconnect_requires_matching_epoch_and_revision_for_ready() {
         reconnect().await,
         json!({"scope":"catalog","epoch":epoch,"revision":revision,"mode":"ready"})
     );
+    assert_eq!(app.session.connections.receiver_count(), 1);
+    // 两条流和一次重连共用首帧的状态查询，索引读取决策由 catalog.rs 单独验证。
+    assert_eq!(mock.count("thread/list").await, status_reads + 1);
 
-    // 原流收到新标题后，再携旧版本重连，确保比较的是同一窗口的最新快照。
+    // 夹具只有两行，扩窗后内容和版本相同，仍须拒绝旧窗口的基线。
+    let expanded_url = format!("{catalog_url}&window=recent&limit=100&{baseline}");
+    let mut expanded = subscribe(&expanded_url).await.unwrap();
+    let mut expanded_pending = String::new();
+    let (kind, larger) = next_event(&mut expanded, &mut expanded_pending).await;
+    assert_eq!(kind, "scope");
+    assert_eq!(larger["mode"], "snapshot");
+    assert_ne!(larger["epoch"].as_str().unwrap(), epoch);
+    assert_eq!(larger["revision"], revision);
+    assert_eq!(larger["data"], initial["data"]);
+
+    // 两行都重复旧标题，先让 other 的显式改名标记前面事件已处理。
+    for row in initial["data"]["threads"].as_array().unwrap() {
+        mock.broadcasts
+            .send(json!({
+                "method":"codexMobile/catalog/changed",
+                "params":{"threadId":row["id"],"title":row["title"]}
+            }))
+            .unwrap();
+    }
     mock.broadcasts
         .send(json!({
             "method":"codexMobile/catalog/changed",
@@ -462,17 +493,60 @@ async fn catalog_reconnect_requires_matching_epoch_and_revision_for_ready() {
     assert_eq!(kind, "scope");
     assert_eq!(changed["mode"], "snapshot");
     assert_eq!(changed["epoch"], epoch);
-    assert!(changed["revision"].as_u64().unwrap() > revision);
+    assert_eq!(changed["revision"], revision + 1);
     assert!(changed["data"]["threads"]
         .as_array()
         .unwrap()
         .iter()
         .any(|row| row["id"] == "other" && row["title"] == "目录更新"));
+    let (kind, peer_changed) = next_event(&mut peer, &mut peer_pending).await;
+    assert_eq!(kind, "scope");
+    assert_eq!(peer_changed, changed);
+    let (kind, larger_changed) = next_event(&mut expanded, &mut expanded_pending).await;
+    assert_eq!(kind, "scope");
+    assert_eq!(larger_changed["epoch"], larger["epoch"]);
+    assert_eq!(larger_changed["revision"], revision + 1);
+    assert_eq!(larger_changed["data"], changed["data"]);
     assert_eq!(reconnect().await, changed);
 
-    // 此夹具只订阅目录，旧流全部退出后用相同的首版号单独验证 epoch。
-    assert_eq!(app.session.connections.receiver_count(), 1);
+    // chat 只更新夹具索引。重复标题不能遮住它，另一行的事件标题仍应保留。
+    rusqlite::Connection::open(f.paths.codex_home.join("state_5.sqlite"))
+        .unwrap()
+        .execute("UPDATE threads SET title='索引改名' WHERE id='chat'", [])
+        .unwrap();
+    let (kind, indexed) = next_event(&mut original, &mut pending).await;
+    assert_eq!(kind, "scope");
+    let mut expected = changed;
+    expected["revision"] = json!(revision + 2);
+    expected["data"]["threads"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["id"] == "chat")
+        .unwrap()["title"] = json!("索引改名");
+    assert_eq!(indexed, expected);
+    let (kind, peer_indexed) = next_event(&mut peer, &mut peer_pending).await;
+    assert_eq!(kind, "scope");
+    assert_eq!(peer_indexed, indexed);
+    // 两个窗口各查一次首帧状态，改名不需要再次批查。
+    assert_eq!(mock.count("thread/list").await, status_reads + 2);
     drop(original);
+    assert_eq!(reconnect().await, indexed);
+
+    // 归档窗口即使首版号一致，也不能沿用普通窗口的基线或内容。
+    let archived_url = format!("{catalog_url}&window=1&limit=50&archived=true&{baseline}");
+    let mut archived = subscribe(&archived_url).await.unwrap();
+    let (kind, archive) = next_event(&mut archived, &mut String::new()).await;
+    assert_eq!(kind, "scope");
+    assert_eq!(archive["mode"], "snapshot");
+    assert_ne!(archive["epoch"].as_str().unwrap(), epoch);
+    assert_eq!(archive["revision"], revision);
+    assert_eq!(archive["data"]["threads"], json!([]));
+
+    // 此夹具只订阅目录，旧流全部退出后用相同的首版号单独验证 epoch。
+    drop(archived);
+    drop(expanded);
+    drop(peer);
     tokio::time::timeout(Duration::from_secs(3), app.session.connections.closed())
         .await
         .expect("旧目录流未退出");

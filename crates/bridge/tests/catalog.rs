@@ -1,5 +1,6 @@
 mod support;
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use codex_mobile_bridge::{
     config::ServiceConfig,
     http::{Bridge, Server},
@@ -427,6 +428,37 @@ fn shared_history_lists_cli_and_desktop_once_without_guessing_execution_owner() 
         .unwrap();
     assert_ne!(first["threads"][0]["id"], next["threads"][0]["id"]);
     assert!(next["nextCursor"].is_null());
+}
+
+#[test]
+fn sqlite_cursor_keeps_equal_recency_id_order_and_rejects_native_cursor() {
+    use codex_mobile_bridge::history::History;
+    let fixture = Fixture::new();
+    let database = Connection::open(fixture.paths.codex_home.join("state_5.sqlite")).unwrap();
+    database
+        .execute("UPDATE threads SET recency_at_ms=1000", [])
+        .unwrap();
+    let history = History::new(fixture.paths.codex_home.clone());
+    let first = history.catalog(None, "", None, 1).unwrap();
+    let second = history
+        .catalog(None, "", first["nextCursor"].as_str(), 1)
+        .unwrap();
+    assert_eq!(first["threads"][0]["id"], "other");
+    assert_eq!(second["threads"][0]["id"], "chat");
+    assert!(second["nextCursor"].is_null());
+
+    let native_cursor = URL_SAFE_NO_PAD.encode(
+        json!({
+            "version": 1,
+            "scope": {"projectId": null, "query": ""},
+            "nativeCursor": "native:50"
+        })
+        .to_string(),
+    );
+    let error = history
+        .navigation_catalog(None, "", Some(&native_cursor), 1, false)
+        .unwrap_err();
+    assert_eq!(error.status, 400);
 }
 
 #[tokio::test]

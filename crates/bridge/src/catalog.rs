@@ -106,9 +106,9 @@ impl CatalogFollow {
         });
     }
 
-    fn patch(&self, change: &CatalogRow) {
+    fn patch(&self, change: &CatalogRow) -> bool {
         let Some(index) = change.index else {
-            return;
+            return false;
         };
         self.updates.send_if_modified(|view| {
             let Some(data) = view.data.as_mut() else {
@@ -126,7 +126,46 @@ impl CatalogFollow {
                 view.revision += 1;
             }
             changed
-        });
+        })
+    }
+
+    fn visible_title_matches(&self, index: Option<usize>, title: &Value) -> bool {
+        let Some(index) = index else {
+            return false;
+        };
+        self.updates
+            .borrow()
+            .data
+            .as_ref()
+            .and_then(|data| data["threads"].get(index))
+            .and_then(|thread| thread.get("title"))
+            .is_some_and(|current| current == title)
+    }
+
+    // 返回值直接表示是否需要启动下一次 catalog_window 读取。
+    fn apply_change(&self, row: &mut CatalogRow, change: &Value) -> bool {
+        if let Some(title) = change.get("title") {
+            // 只有当前行尚未显示该标题，或已有待落库事件标题不同，才保留事件值。
+            // 这样索引已经追上 A 后再次收到 A 不会留下 A 覆盖未来索引 B。
+            if !self.visible_title_matches(row.index, title)
+                || row.title.as_ref().is_some_and(|pending| pending != title)
+            {
+                row.title = Some(title.clone());
+            }
+        }
+        if let Some(status) = change.get("status").filter(|s| !s.is_null()) {
+            row.status = Some(status.clone());
+            row.refresh_status = false;
+        } else if change.get("title").is_none() || change.get("status").is_some() {
+            row.refresh_status = true;
+        }
+        let has_value = change.get("title").is_some()
+            || change
+                .get("status")
+                .is_some_and(|status| !status.is_null());
+        let invalidates_status = change.get("status").is_some_and(Value::is_null);
+        let visible_changed = self.patch(row);
+        visible_changed || row.index.is_none() || !has_value || invalidates_status
     }
 
     pub async fn run(
@@ -217,18 +256,11 @@ impl CatalogFollow {
                             let change = &message["params"];
                             if let Some(id) = change["threadId"].as_str() {
                                 let row = metadata.entry(id.to_owned()).or_default();
-                                if let Some(title) = change.get("title") {
-                                    row.title = Some(title.clone());
+                                // 当前行已显示且显式元数据没有变化时复用这一版本，避免重复索引读取。
+                                // 无字段、未知行和 status:null 仍需沿官方索引补齐排序、未读和状态。
+                                if self.apply_change(row, change) {
+                                    dirty = true;
                                 }
-                                if let Some(status) = change.get("status").filter(|s| !s.is_null()) {
-                                    row.status = Some(status.clone());
-                                    row.refresh_status = false;
-                                } else if change.get("title").is_none() || change.get("status").is_some() {
-                                    row.refresh_status = true;
-                                }
-                                self.patch(row);
-                                // 元数据事件还可能改变排序、未读或最近窗口；沿官方索引补齐。
-                                dirty = true;
                             }
                         }
                     },
@@ -649,22 +681,232 @@ mod tests {
         );
     }
 
+    #[test]
+    fn visible_status_change_requests_a_refresh_but_duplicates_do_not() {
+        let (follow, receiver) = CatalogFollow::new(CatalogWindow::default());
+        let mut metadata = HashMap::new();
+        let active = json!({"type":"active","activeFlags":[]});
+        follow.publish(
+            json!({"threads":[{"id":"chat","status":"idle"}]}),
+            HashMap::from([("chat".to_owned(), active.clone())]),
+            &mut metadata,
+        );
+        let revision = receiver.borrow().revision;
+        let row = metadata.get_mut("chat").unwrap();
+        assert!(!follow.apply_change(row, &json!({"threadId":"chat","status":active})));
+        assert_eq!(receiver.borrow().revision, revision);
+
+        let waiting = json!({"type":"active","activeFlags":["waitingOnUserInput"]});
+        let change = json!({"threadId":"chat","status":waiting});
+        assert!(follow.apply_change(row, &change));
+        assert_eq!(
+            receiver.borrow().data.as_ref().unwrap()["threads"][0]["status"],
+            waiting
+        );
+        assert_eq!(receiver.borrow().revision, revision + 1);
+        assert!(!follow.apply_change(row, &change));
+        assert_eq!(receiver.borrow().revision, revision + 1);
+    }
+
+    #[test]
+    fn status_invalidations_request_a_read_without_clearing_visible_status() {
+        let (follow, receiver) = CatalogFollow::new(CatalogWindow::default());
+        let mut metadata = HashMap::new();
+        let page = json!({"threads":[{"id":"chat","title":"A","status":"idle"}]});
+        follow.publish(page.clone(), HashMap::new(), &mut metadata);
+        let revision = receiver.borrow().revision;
+        for change in [
+            json!({"threadId":"chat","status":null}),
+            json!({"threadId":"chat"}),
+            json!({"threadId":"chat","title":"A","status":null}),
+        ] {
+            let row = metadata.get_mut("chat").unwrap();
+            assert!(follow.apply_change(row, &change), "{change}");
+            assert!(row.refresh_status);
+            assert_eq!(receiver.borrow().data.as_deref(), Some(&page));
+            assert_eq!(receiver.borrow().revision, revision);
+
+            // 先前启动的读取完成后，失效标记仍要留给下一次读取。
+            follow.publish(page.clone(), HashMap::new(), &mut metadata);
+            let row = metadata.get_mut("chat").unwrap();
+            assert!(row.refresh_status);
+
+            // 显式同值事件可解除状态失效，无需再追加读取。
+            assert!(!follow.apply_change(row, &json!({"threadId":"chat","status":"idle"})));
+            assert!(!row.refresh_status);
+            assert_eq!(receiver.borrow().revision, revision);
+        }
+    }
+
+    #[test]
+    fn status_outside_window_requests_a_read_and_wins_over_in_flight_result() {
+        let (follow, receiver) = CatalogFollow::new(CatalogWindow::default());
+        let mut metadata = HashMap::new();
+        let page = json!({"threads":[{"id":"chat","status":"idle"}]});
+        follow.publish(page.clone(), HashMap::new(), &mut metadata);
+        let revision = receiver.borrow().revision;
+
+        // 索引读取尚未返回，事件对应的聊天还不在当前窗口。
+        let row = metadata.entry("other".to_owned()).or_default();
+        let status = json!({"type":"active","activeFlags":["waitingOnApproval"]});
+        assert!(follow.apply_change(row, &json!({"threadId":"other","status":status})));
+        assert_eq!(receiver.borrow().data.as_deref(), Some(&page));
+        assert_eq!(receiver.borrow().revision, revision);
+
+        follow.publish(
+            json!({"threads":[{"id":"other"},{"id":"chat","status":"active"}]}),
+            HashMap::from([("other".to_owned(), json!("idle"))]),
+            &mut metadata,
+        );
+        let view = receiver.borrow();
+        assert_eq!(view.revision, revision + 1);
+        // 新行保留事件状态，原行的历史回退值随索引更新。
+        assert_eq!(
+            view.data.as_ref().unwrap()["threads"],
+            json!([{"id":"other","status":status},{"id":"chat","status":"active"}])
+        );
+        assert!(metadata["chat"].status.is_none());
+    }
+
+    #[test]
+    fn duplicate_title_does_not_keep_override_or_request_catalog_refresh() {
+        let (follow, receiver) = CatalogFollow::new(CatalogWindow::default());
+        let mut metadata = HashMap::new();
+        follow.publish(
+            json!({"threads":[{"id":"chat","title":"A"}]}),
+            HashMap::new(),
+            &mut metadata,
+        );
+        let row = metadata.get_mut("chat").unwrap();
+        assert!(!follow.apply_change(row, &json!({"threadId":"chat","title":"A"})));
+        assert!(row.title.is_none());
+
+        let revision = receiver.borrow().revision;
+        follow.publish(
+            json!({"threads":[{"id":"chat","title":"B"}]}),
+            HashMap::new(),
+            &mut metadata,
+        );
+        assert_eq!(
+            receiver.borrow().data.as_ref().unwrap()["threads"][0]["title"],
+            "B"
+        );
+        assert_eq!(receiver.borrow().revision, revision + 1);
+    }
+
+    #[test]
+    fn title_event_precedes_lagging_index_and_new_title_replaces_it() {
+        let (follow, receiver) = CatalogFollow::new(CatalogWindow::default());
+        let mut metadata = HashMap::new();
+        let row = metadata.entry("chat".to_owned()).or_default();
+        assert!(follow.apply_change(row, &json!({"threadId":"chat","title":"A"})));
+        assert_eq!(row.title, Some(json!("A")));
+
+        follow.publish(
+            json!({"threads":[{"id":"chat","title":"old index"}]}),
+            HashMap::new(),
+            &mut metadata,
+        );
+        assert_eq!(
+            receiver.borrow().data.as_ref().unwrap()["threads"][0]["title"],
+            "A"
+        );
+        assert_eq!(metadata["chat"].title, Some(json!("A")));
+
+        let row = metadata.get_mut("chat").unwrap();
+        assert!(follow.apply_change(row, &json!({"threadId":"chat","title":"C"})));
+        assert_eq!(
+            receiver.borrow().data.as_ref().unwrap()["threads"][0]["title"],
+            "C"
+        );
+        assert_eq!(metadata["chat"].title, Some(json!("C")));
+
+        follow.publish(
+            json!({"threads":[{"id":"chat","title":"C"}]}),
+            HashMap::new(),
+            &mut metadata,
+        );
+        assert!(metadata["chat"].title.is_none());
+    }
+
+    #[test]
+    fn duplicate_pending_title_survives_a_stale_read_but_not_window_exit() {
+        let (follow, receiver) = CatalogFollow::new(CatalogWindow::default());
+        let mut metadata = HashMap::new();
+        let page = json!({"threads":[{"id":"chat","title":"旧标题"}]});
+        follow.publish(page.clone(), HashMap::new(), &mut metadata);
+
+        let row = metadata.get_mut("chat").unwrap();
+        let rename = json!({"threadId":"chat","title":"事件标题"});
+        assert!(follow.apply_change(row, &rename));
+        let revision = receiver.borrow().revision;
+        assert!(!follow.apply_change(row, &rename));
+        follow.publish(page, HashMap::new(), &mut metadata);
+        assert_eq!(receiver.borrow().revision, revision);
+        assert_eq!(
+            receiver.borrow().data.as_ref().unwrap()["threads"][0]["title"],
+            "事件标题"
+        );
+
+        follow.publish(json!({"threads":[]}), HashMap::new(), &mut metadata);
+        assert!(!metadata.contains_key("chat"));
+        let returned = json!({"threads":[{"id":"chat","title":"重新进入后的标题"}]});
+        follow.publish(returned.clone(), HashMap::new(), &mut metadata);
+        assert_eq!(receiver.borrow().data.as_deref(), Some(&returned));
+    }
+
     #[tokio::test]
     async fn filtered_archived_and_loaded_catalog_windows_follow_source_changes() {
         use crate::{
             history::History,
-            test_support::{Fixture, MockDesktop},
+            test_support::{official_thread, Fixture, MockDesktop},
         };
         use std::{sync::atomic::Ordering, time::Duration};
+
+        async fn wait_for_rows(
+            receiver: &mut tokio::sync::watch::Receiver<CatalogView>,
+            ready: impl Fn(&[Value]) -> bool,
+        ) -> CatalogView {
+            let pending = receiver.wait_for(|view| {
+                view.error.is_some()
+                    || view.data.as_ref().is_some_and(|data| {
+                        ready(data["threads"].as_array().unwrap())
+                    })
+            });
+            let view = tokio::time::timeout(Duration::from_secs(3), pending)
+                .await
+                .expect("等待目录窗口变化超时")
+                .expect("目录订阅提前关闭")
+                .clone();
+            assert!(view.error.is_none(), "{:?}", view.error);
+            view
+        }
+
         let fixture = Fixture::new();
         let database =
             rusqlite::Connection::open(fixture.paths.codex_home.join("state_5.sqlite")).unwrap();
         database.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
         for index in 0..65 {
-            database.execute("INSERT INTO threads (id,title,cwd,source,thread_source,archived,recency_at_ms) VALUES (?,?,'/fixture','cli','user',0,?)", rusqlite::params![format!("window-{index}"),format!("筛选 {index}"),1000 + index]).unwrap();
+            // 让改名前后的两个分页边界都落在同一时间戳内，必须靠 ID 继续翻页。
+            let recency = if (3..=5).contains(&index) {
+                1004
+            } else {
+                1000 + index
+            };
+            database
+                .execute(
+                    "INSERT INTO threads (id,title,cwd,source,thread_source,archived,recency_at_ms)
+                     VALUES (?,?,'/fixture','cli','user',0,?)",
+                    rusqlite::params![format!("window-{index}"), format!("筛选 {index}"), recency],
+                )
+                .unwrap();
         }
         let mock = MockDesktop::start_control_fixture(&fixture).await;
         mock.catalog_events.store(true, Ordering::Release);
+        mock.set_thread("window-11", official_thread("window-11", true))
+            .await;
+        mock.set_thread("window-4", official_thread("window-4", false))
+            .await;
         let desktop = Desktop::new(
             fixture.paths.clone(),
             Arc::new(History::new(fixture.paths.codex_home.clone())),
@@ -677,7 +919,7 @@ mod tests {
             ..Default::default()
         };
         let mut current = desktop.subscribe_catalog(window.clone()).unwrap();
-        let shared = desktop.subscribe_catalog(window).unwrap();
+        let mut shared = desktop.subscribe_catalog(window.clone()).unwrap();
         let mut archived = desktop
             .subscribe_catalog(CatalogWindow {
                 query: "筛选".into(),
@@ -686,81 +928,127 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            current.wait_for(|view| view.data.is_some()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            archived.wait_for(|view| view.data.is_some()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(current.borrow().epoch, shared.borrow().epoch);
-        assert_eq!(
-            current.borrow().data.as_ref().unwrap()["threads"]
-                .as_array()
-                .unwrap()
-                .len(),
-            60
-        );
-        assert!(archived.borrow().data.as_ref().unwrap()["threads"]
+        let initial = wait_for_rows(&mut current, |_| true).await;
+        let initial_archived = wait_for_rows(&mut archived, |_| true).await;
+        assert_eq!(initial.epoch, shared.borrow_and_update().epoch);
+        let rows = initial.data.as_ref().unwrap()["threads"].as_array().unwrap();
+        assert_eq!(rows.len(), 60);
+        assert_eq!(rows[53]["id"], "window-11");
+        assert_eq!(rows[53]["status"]["type"], "active");
+        assert_eq!(rows[59]["id"], "window-5");
+        assert!(initial_archived.data.as_ref().unwrap()["threads"]
             .as_array()
             .unwrap()
             .is_empty());
+
+        // 首窗从 64 排到 5。改名移出后第 61 条补位，移回时重新读取该聊天的状态。
+        let mut revision = initial.revision;
+        let before_rename = mock.calls.lock().await.len();
+        for (name, matches) in [("其他聊天", false), ("重新筛选 11", true)] {
+            database
+                .execute("UPDATE threads SET name=? WHERE id='window-11'", [name])
+                .unwrap();
+            let view = wait_for_rows(&mut current, |rows| {
+                rows.iter().any(|row| row["id"] == "window-11") == matches
+            })
+            .await;
+            assert!(view.revision > revision);
+            revision = view.revision;
+            assert!(shared.has_changed().unwrap());
+            let mirror = shared.borrow_and_update().clone();
+            assert_eq!(mirror.epoch, view.epoch);
+            assert_eq!(mirror.revision, view.revision);
+            assert_eq!(mirror.data, view.data);
+
+            let page = view.data.as_ref().unwrap();
+            let rows = page["threads"].as_array().unwrap();
+            assert_eq!(rows.len(), window.limit);
+            let next = desktop
+                .history
+                .catalog_window(&CatalogWindow {
+                    cursor: Some(page["nextCursor"].as_str().unwrap().to_owned()),
+                    ..window.clone()
+                })
+                .unwrap();
+            let remaining = next["threads"].as_array().unwrap();
+            assert_eq!(remaining.len(), if matches { 5 } else { 4 });
+            assert!(next["nextCursor"].is_null());
+            let order = (0..65).rev().filter(|&index| matches || index != 11);
+            for (row, index) in rows.iter().chain(remaining).zip(order) {
+                assert_eq!(row["id"], format!("window-{index}"));
+            }
+            if matches {
+                assert_eq!(rows[53]["title"], name);
+                assert_eq!(rows[53]["status"]["type"], "idle");
+                assert!(rows[59].get("status").is_none());
+            } else {
+                assert!(rows[53].get("status").is_none());
+                assert_eq!(rows[59]["id"], "window-4");
+                assert_eq!(rows[59]["status"]["type"], "idle");
+                mock.set_thread("window-11", official_thread("window-11", false))
+                    .await;
+            }
+        }
+
+        // 两次改名各自只需补查新进入首窗的聊天，两个订阅共享这批状态。
+        let status_queries: Vec<_> = mock.calls.lock().await[before_rename..]
+            .iter()
+            .filter(|call| call["method"] == "thread/list")
+            .map(|call| call["params"]["includedThreadIds"].clone())
+            .collect();
+        assert_eq!(status_queries, [json!(["window-4"]), json!(["window-11"])]);
+
+        // window-4 已回到第二页。归档后它再次补位，应读取离开首窗后的新状态。
+        mock.set_thread("window-4", official_thread("window-4", true))
+            .await;
         database
             .execute("UPDATE threads SET archived=1 WHERE id='window-10'", [])
             .unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            archived.wait_for(|view| {
-                view.data.as_ref().is_some_and(|data| {
-                    data["threads"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|row| row["id"] == "window-10")
-                })
-            }),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            current.wait_for(|view| {
-                view.data.as_ref().is_some_and(|data| {
-                    !data["threads"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|row| row["id"] == "window-10")
-                })
-            }),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        mock.broadcasts.send(json!({"method":"codexMobile/catalog/changed","params":{"threadId":"window-11","status":"active"}})).unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            current.wait_for(|view| {
-                view.data.as_ref().is_some_and(|data| {
-                    data["threads"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|row| row["id"] == "window-11" && row["status"] == "active")
-                })
-            }),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        wait_for_rows(&mut archived, |rows| {
+            rows.iter().any(|row| row["id"] == "window-10")
+        })
+        .await;
+        let after_archive = wait_for_rows(&mut current, |rows| {
+            !rows.iter().any(|row| row["id"] == "window-10")
+        })
+        .await;
+        let tail = &after_archive.data.as_ref().unwrap()["threads"][59];
+        assert_eq!(tail["id"], "window-4");
+        assert_eq!(tail["status"]["type"], "active");
+        mock.broadcasts
+            .send(json!({
+                "method":"codexMobile/catalog/changed",
+                "params":{"threadId":"window-11","status":"active"}
+            }))
+            .unwrap();
+        let active = wait_for_rows(&mut current, |rows| {
+            rows.iter()
+                .any(|row| row["id"] == "window-11" && row["status"] == "active")
+        })
+        .await;
+
+        // 搜索页没有历史状态回退，官方补读缺行时只应移除该聊天的状态。
+        assert_eq!(shared.borrow_and_update().data, active.data);
+        let mut expected = active.data.as_deref().unwrap().clone();
+        let row = &mut expected["threads"][53];
+        assert_eq!(row["id"], "window-11");
+        let previous_status = row.as_object_mut().unwrap().remove("status");
+        assert_eq!(previous_status, Some(json!("active")));
+        mock.threads.lock().await.remove("window-11");
+        mock.broadcasts
+            .send(json!({
+                "method":"codexMobile/catalog/changed",
+                "params":{"threadId":"window-11","status":null}
+            }))
+            .unwrap();
+        let refreshed = wait_for_rows(&mut shared, |rows| {
+            rows.iter()
+                .any(|row| row["id"] == "window-11" && row.get("status").is_none())
+        })
+        .await;
+        assert_eq!(refreshed.revision, active.revision + 1);
+        assert_eq!(refreshed.data.as_deref(), Some(&expected));
+        assert_eq!(current.borrow().data, refreshed.data);
         assert_eq!(mock.count("thread/resume").await, 0);
         assert_eq!(mock.count("turn/start").await, 0);
         drop(current);
@@ -1207,6 +1495,18 @@ mod tests {
         let merged = merge_recent(pins, &[recent.clone(), older.clone()]);
         assert_eq!(merged, vec![first_pin, second_pin, recent, older]);
         assert!(merged[0]["projectId"].is_null());
+    }
+
+    #[test]
+    fn native_catalog_rejects_sqlite_history_cursor() {
+        let scope = Scope::new(None, "").unwrap();
+        let history_cursor = crate::history::encode_cursor(&json!({
+            "scope": "[\"\",\"\",\"\"]",
+            "time": 10,
+            "id": "chat"
+        }));
+        let error = cursor_position(Some(&history_cursor), &scope).unwrap_err();
+        assert_eq!(error.status, 400);
     }
 
     #[tokio::test]

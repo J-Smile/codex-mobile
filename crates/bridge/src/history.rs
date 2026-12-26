@@ -646,9 +646,9 @@ impl History {
             {
                 return Err(BridgeError::invalid("聊天分页位置无效，请返回第一页。"));
             }
-            clauses.push("(recency_at_ms < ? OR (recency_at_ms = ? AND id < ?))");
+            // 与排序保持同一组行值比较，避免重复绑定时间列并便于复合索引定位。
+            clauses.push("(recency_at_ms, id) < (?, ?)");
             params.extend([
-                page["time"].as_i64().unwrap().into(),
                 page["time"].as_i64().unwrap().into(),
                 page["id"].as_str().unwrap().to_string().into(),
             ]);

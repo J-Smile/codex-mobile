@@ -950,13 +950,23 @@ mod tests {
         let mut router = Router::new("instance".into());
         let (peer, mut replies) = client();
         router.clients.insert("phone".into(), peer);
-        let status = json!({"method":"thread/status/changed","params":{"threadId":"unopened","status":{"type":"active"},"private":"hidden"}});
-        assert_eq!(router.incoming(status.clone()), Some(status));
-        assert_eq!(
-            replies.try_recv().unwrap(),
-            json!({"method":"codexMobile/catalog/changed","params":{"threadId":"unopened","status":{"type":"active"}}})
-        );
-        assert!(replies.try_recv().is_err());
+        for (event, metadata) in [
+            (
+                json!({"method":"thread/status/changed","params":{"threadId":"unopened","status":{"type":"active"},"private":"hidden"}}),
+                json!({"threadId":"unopened","status":{"type":"active"}}),
+            ),
+            (
+                json!({"method":"thread/name/updated","params":{"threadId":"unopened","threadName":"目录改名","private":"hidden"}}),
+                json!({"threadId":"unopened","title":"目录改名"}),
+            ),
+        ] {
+            assert_eq!(router.incoming(event.clone()), Some(event));
+            assert_eq!(
+                replies.try_recv().unwrap(),
+                json!({"method":"codexMobile/catalog/changed","params":metadata})
+            );
+            assert!(replies.try_recv().is_err());
+        }
         for event in [
             json!({"method":"thread/started","params":{"thread":{"id":"unopened","turns":[{"private":"body"}]}}}),
             json!({"method":"turn/completed","params":{"threadId":"unopened","turn":{"id":"turn","items":[{"text":"private"}]}}}),
