@@ -45,6 +45,74 @@ test('unavailable delegation keeps the task and target editable, then submits af
   assert.deepEqual(f.events[0][1], { prompt: delegationPrompt('继续检查手机页面', target), mode: 'queue', target });
 });
 
+test('委派失败后离线或只剩同名子对话时不能重试，原目标重排恢复后仍按原任务排队', async t => {
+  const target = { id: 'one', name: '检查', path: '/root/a/检查', status: '已完成' };
+  const namesake = { ...target, id: 'two', path: '/root/b/检查' };
+  const f = fixture(t, 'composer/AgentDelegation.vue', {
+    open: true, targets: [target, namesake], initialTask: '初始任务', busy: false, error: '', unavailable: '', queueSupported: true,
+  });
+  const task = '继续检查手机页面\n保留原始记录';
+  const request = { prompt: delegationPrompt(task, target), mode: 'queue', target };
+  f.app.task.value = task;
+  f.app.targetId.value = target.id;
+  f.app.mode.value = 'queue';
+  f.app.submit();
+  assert.deepEqual(f.events, [['submit', request]]);
+
+  f.props.busy = true;
+  await vue.nextTick();
+  f.props.busy = false;
+  f.props.error = '提交失败，请重试';
+  await vue.nextTick();
+  assert.equal(f.app.canSubmit.value, true);
+
+  for (const state of [
+    { unavailable: '连接恢复后可委派任务', targets: [target, namesake] },
+    { unavailable: '', targets: [] },
+    { unavailable: '', targets: [namesake] },
+  ]) {
+    Object.assign(f.props, state);
+    await vue.nextTick();
+    assert.equal(f.app.targetId.value, target.id);
+    assert.equal(f.app.task.value, task);
+    assert.equal(f.app.mode.value, 'queue');
+    assert.equal(f.app.canSubmit.value, false);
+    f.app.submit();
+    assert.equal(f.events.length, 1);
+  }
+
+  f.props.targets = [namesake, target];
+  await vue.nextTick();
+  assert.equal(f.app.canSubmit.value, true);
+  assert.equal(f.events.length, 1);
+  f.app.submit();
+  assert.deepEqual(f.events, [['submit', request], ['submit', request]]);
+  assert.equal(vue.toRaw(f.events[1][1].target), target);
+});
+
+test('重名执行者按完整路径区分，同路径或无路径时选项和详情显示完整 ID', t => {
+  const first = { id: 'thread-01', name: '检查', path: '/root/red/team/检查', status: '已启动' };
+  const second = { ...first, id: 'thread-02', path: '/root/blue/team/检查' };
+  const f = fixture(t, 'composer/AgentDelegation.vue', { open: true, targets: [first, second], initialTask: '' });
+  f.app.targetId.value = first.id;
+  const options = () => f.props.targets.map(agent => f.app.targetLabel(agent, 'option'));
+  const detail = () => f.app.targetLabel(f.app.target.value, 'detail');
+  assert.deepEqual(options(), ['检查 · /root/red/team/检查', '检查 · /root/blue/team/检查']);
+  assert.equal(detail(), first.path);
+
+  f.props.targets = [first, { ...second, path: first.path }];
+  assert.deepEqual(options(), ['检查 · thread-01', '检查 · thread-02']);
+  assert.equal(detail(), '/root/red/team/检查 · thread-01');
+
+  f.props.targets = [{ ...first, path: '' }, second];
+  assert.deepEqual(options(), ['检查 · thread-01', '检查 · /root/blue/team/检查']);
+  assert.equal(detail(), '检查 · thread-01');
+
+  f.props.targets = [first];
+  assert.deepEqual(options(), ['检查']);
+  assert.equal(detail(), first.path);
+});
+
 test('官方委派未支持队列时只提交即时请求，队列能力消失保留任务', async t => {
   const f = fixture(t, 'composer/AgentDelegation.vue', { open: true, targets: [], initialTask: '检查页面', busy: false, unavailable: '', queueSupported: true });
   f.app.mode.value = 'queue';
