@@ -811,7 +811,6 @@ function loadOperations() {
 function onPageVisibility() {
   if (document.hidden) {
     voice.clear();
-    operationCheck = undefined;
   } else {
     retryDesktopConnection();
     previewRefresh.value++;
@@ -895,7 +894,7 @@ const resumableTurn = computed(() => {
 function submissionContext(target: string) {
   return {
     resuming: resuming.value,
-    capable: target === draftKey.value && !!(newChat.value ? capabilities.value.create : capabilities.value.send),
+    capable: target === draftKey.value ? (newChat.value ? capabilities.value.create : capabilities.value.send) : false,
     connected: authenticated.value && (newChat.value || streamStatus.value === 'connected'),
     uploading: imagesUploading.value, imageErrors: imageErrors.value,
     imageSupported: !!capabilities.value.images, voiceBusy: voice.busy.value,
@@ -912,6 +911,12 @@ const sendDisabledReason = computed(() => {
   if (hasMessage.value && shouldQueue.value && !capabilities.value.queue) return '当前连接不支持排队';
   return '';
 });
+// 仅供输入区模板使用。能力未决或聊天切换中沿用中性占位，明确拒绝后才显示只读提示。
+const composerCapability = computed(() => newChat.value ? capabilities.value.create : capabilities.value.send);
+const composerReadOnly = computed(() => composerCapability.value === false
+  && (newChat.value || !firstTurnPending.value && (streamStatus.value === 'connected' || streamStatus.value === 'history')));
+const composerPlaceholder = computed(() => composerReadOnly.value ? '记录草稿（当前仅供阅读）'
+  : props.desktopWorkspace ? '和 Codex 一起工作，@ 引用上下文，/ 使用命令' : newChat.value ? '描述任务…' : '发送消息');
 const composerAction = computed(() => active.value && !hasMessage.value
   ? { kind: 'stop', busy: stopping.value, disabled: !capabilities.value.interrupt || stopping.value || streamStatus.value !== 'connected', label: capabilities.value.interrupt ? '停止任务' : '请在桌面停止' }
   : { kind: 'send', busy: sending.value, disabled: !!sendDisabledReason.value,
@@ -1841,7 +1846,11 @@ function pasteImages(event: ClipboardEvent) {
 async function send(immediate = false) {
   if (immediate && (!shouldQueue.value || !hasMessage.value || !capabilities.value.queueStart || queueBusy.value || stopping.value)) return;
   if (!newChat.value && streamStatus.value === 'checking') return;
-  if (sendDisabledReason.value) { if (hasMessage.value) error.value = sendDisabledReason.value; return; }
+  if (sendDisabledReason.value) {
+    const stableConnection = newChat.value || (streamStatus.value === 'connected' || streamStatus.value === 'history') && !firstTurnPending.value;
+    if (hasMessage.value && stableConnection && (newChat.value ? capabilities.value.create : capabilities.value.send) !== undefined) error.value = sendDisabledReason.value;
+    return;
+  }
   if (!hasMessage.value) {
     if (resumableTurn.value) await resumeTurn(resumableTurn.value.id);
     return;
@@ -2453,7 +2462,7 @@ onUnmounted(() => {
             <section v-else-if="(streamStatus === 'connected' || streamStatus === 'history') && !turns.length && !visiblePending.length && !currentMessageReceipt && !visibleError" class="conversation-empty">
               <span class="workspace-symbol" aria-hidden="true"><ChatLineRound /></span>
               <h2>还没有消息</h2>
-              <p>{{ capabilities.send ? '在下方输入第一条消息。' : '尚无已保存的消息，请在官方 Codex 查看。' }}</p>
+              <p>{{ composerReadOnly ? '尚无已保存的消息，请在官方 Codex 查看。' : '在下方输入第一条消息。' }}</p>
             </section>
             <TurnView v-for="(turn, index) in turns" :key="turn.id"
               v-memo="[turn, turnPresentation, index < deferredTurnCount, arrivingTurns.has(turn.id)]"
@@ -2471,9 +2480,9 @@ onUnmounted(() => {
         <FileChangeSummary v-if="desktopWorkspace && runningTurn && selectedId" :items="runningTurn.items" :turn-id="runningTurn.id" :thread-id="selectedId" :theme="theme" :cwd="threadCwd" compact @open-link="openConversationLink" />
         <button v-if="goalSummary" v-show="!interactionState.expanded && !editingQueue" type="button" class="goal-summary" :disabled="!capabilities.goals" :aria-label="'查看目标：' + goalSummary.objective" @click="openGoal"><Aim /><span><strong>{{ goalSummary.objective }}</strong><small>{{ goalStatusLabels[goalSummary.status] }} · {{ goalSummary.tokensUsed.toLocaleString('zh-CN') }} Token<template v-if="goalSummary.tokenBudget !== null"> / {{ goalSummary.tokenBudget.toLocaleString('zh-CN') }}</template></small></span><ArrowRight /></button>
         <p v-if="firstTurnPending" class="muted small" role="status">聊天已创建，等待官方首轮确认；不会重复创建。</p>
-        <p v-else-if="selectedId && !capabilities.send && (streamStatus === 'connected' || streamStatus === 'history')" class="muted small" role="status">当前仅供阅读，草稿会保留。</p>
-        <div v-if="currentOperation || operationsError || ((newChat || (streamStatus === 'connected' && capabilities.send)) && (hasMessage || resumableTurn) && sendDisabledReason)" class="composer-status muted small" role="status">
-          <span>{{ operationsError || sendDisabledReason || '本聊天有一笔操作等待确认，草稿已保留。' }}</span>
+        <p v-else-if="composerReadOnly" class="muted small" role="status">当前仅供阅读，草稿会保留。</p>
+        <div v-if="currentOperation || operationsError || ((newChat || streamStatus === 'connected') && (hasMessage || resumableTurn) && sendDisabledReason && composerCapability === true)" class="composer-status muted small" role="status">
+          <span>{{ operationsError || (currentOperation ? '本聊天有一笔操作等待确认，草稿已保留。' : sendDisabledReason) }}</span>
           <div v-if="currentOperation || operationsError" class="composer-status-actions">
           <button type="button" class="text-button" @click="loadOperations">重新核对</button>
           <button v-if="currentOperation?.phase === 'unknown'" type="button" class="text-button" @click="closeOperation(currentOperation)">已核对，结束等待</button>
@@ -2529,7 +2538,7 @@ onUnmounted(() => {
             <div v-if="quoteSources.length" class="composer-contexts" aria-label="引用来源">
               <button v-for="(source, i) in quoteSources" :key="i" class="quote-source" type="button" :title="source.label" @click="showSource(source)">查看来源 · {{ source.label }}</button>
             </div>
-            <PlainTextInput :key="draftKey" ref="composer" v-model="draftText" class="composer-input" multiline :placeholder="!(newChat ? capabilities.create : capabilities.send) ? '记录草稿（当前仅供阅读）' : desktopWorkspace ? '和 Codex 一起工作，@ 引用上下文，/ 使用命令' : newChat ? '描述任务…' : '发送消息'" aria-label="消息内容"
+            <PlainTextInput :key="draftKey" ref="composer" v-model="draftText" class="composer-input" multiline :placeholder="composerPlaceholder" aria-label="消息内容"
               :aria-controls="inline && contextPicker ? contextPicker.titleId + '-results' : undefined"
               :aria-activedescendant="inline ? contextPicker?.activeOption : undefined" :aria-autocomplete="desktopWorkspace ? 'list' : undefined"
               @blur="shortcuts.dismiss" @click="shortcuts.dismiss(); voice.clear(); composer?.focus()" @focus="voice.clear" @beforeinput="voice.clear" @compositionstart="voice.clear(); markDraftEdited()" @paste="pasteImages" @input="onComposerInput" @keydown="onKeydown" />

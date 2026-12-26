@@ -1598,7 +1598,7 @@ for (const laterError of ['', '停止操作未完成']) {
   });
 }
 
-test('自动核对不抢占启动和手动核对，旧请求结束也不解开新请求的等待', async t => {
+test('自动核对不抢占启动和手动核对，隐藏恢复共用在途，旧结果不解开新等待且失败可重试', async t => {
   const queries = [];
   const app = fixture(t, assert.fail, undefined, () => {
     const query = deferred();
@@ -1609,12 +1609,25 @@ test('自动核对不抢占启动和手动核对，旧请求结束也不解开�
   const startup = app.loadOperations();
   app.retryDesktopConnection();
   assert.equal(queries.length, 1);
+
+  app.document.hidden = true;
+  app.onPageVisibility();
+  app.retryDesktopConnection(); // pageshow
+  app.retryDesktopConnection(); // online
+  assert.equal(queries.length, 1);
+  app.document.hidden = false;
+  app.onPageVisibility(); // visibilitychange
+  app.retryDesktopConnection(); // pageshow
+  app.retryDesktopConnection(); // online
+  assert.equal(queries.length, 1);
+
   const manual = app.loadOperations();
   assert.equal(queries.length, 2);
   queries[0].resolve({ operations: [] });
   await startup;
-  app.onPageVisibility();
-  assert.equal(queries.length, 2);
+  app.retryDesktopConnection();
+  assert.equal(queries.length, 2, '旧启动核对结束不能解开手动接管的在途请求');
+  assert.equal(app.submissions.operationsReady.value, false);
   queries[1].reject(new Error('核对失败'));
   await manual;
   assert.equal(app.composerAction.value.disabled, true);
@@ -1656,13 +1669,51 @@ test('发送回执只清理未再编辑的草稿，改回同文、切聊天或�
 test('只读能力阻止发送与续接但保留阅读和草稿', async t => {
   let calls = 0;
   const app = fixture(t, async () => { calls++; });
-  app.capabilities.value = {};
+  app.capabilities.value = { send: false };
   await app.send();
   await assert.rejects(app.sendMessage('内容', 'now'), /草稿会保留/);
   await app.resumeTurn('failed');
   assert.equal(calls, 0);
   assert.equal(app.draft.value, '未发送的草稿');
   assert.equal(app.composerAction.value.disabled, true);
+});
+
+test('提交能力只透传当前草稿目标的三态值，错目标仍阻断并保留对应提示', async t => {
+  const app = fixture(t, assert.fail);
+  assert.equal(app.submissionContext('child').capable, true);
+  assert.equal(app.submissionContext('other').capable, false);
+
+  app.capabilities.value.send = undefined;
+  assert.equal(app.submissionContext('child').capable, undefined);
+  assert.equal(app.submissionReason(), '正在核对当前连接能力，请稍候，草稿会保留。');
+  app.error.value = '已有真实错误';
+  await app.send();
+  assert.equal(app.error.value, '已有真实错误', '未决能力不应把等待原因写入错误栏');
+
+  app.capabilities.value.send = false;
+  assert.equal(app.submissionContext('child').capable, false);
+  assert.equal(app.submissionReason(), '当前连接暂不支持此操作，草稿会保留。');
+  app.submissions.recoveredCreations.value = [{ receipt: { threadId: 'child', firstTurnAccepted: false } }];
+  assert.equal(app.submissionReason(), '正在核对新聊天首轮，请稍候。');
+  app.error.value = '已有首轮错误';
+  await app.send();
+  assert.equal(app.error.value, '已有首轮错误', '首轮暂置不可发送时不应写入只读错误');
+  app.submissions.recoveredCreations.value = [];
+  app.streamStatus.value = 'connecting';
+  app.error.value = '已有连接错误';
+  await app.send();
+  assert.equal(app.error.value, '已有连接错误', '连接中沿用旧能力时不应写入只读错误');
+  app.streamStatus.value = 'connected';
+
+  app.newChat.value = true;
+  app.selectedProjectId.value = 'project';
+  app.capabilities.value.create = false;
+  assert.equal(app.submissionContext('new:project').capable, false);
+  app.capabilities.value.create = undefined;
+  assert.equal(app.submissionContext('new:project').capable, undefined);
+  app.capabilities.value.create = true;
+  assert.equal(app.submissionContext('new:project').capable, true);
+  assert.equal(app.submissionContext('child').capable, false);
 });
 
 test('原生带图通过控制协议投递，气泡保留到正式 ID 出现，接受后可切机', async t => {
