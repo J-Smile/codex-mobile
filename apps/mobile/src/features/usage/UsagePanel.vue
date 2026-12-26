@@ -43,7 +43,7 @@ type ViewState = {
   scrollTop: number; chartLeft: number;
   data: UsageOverview | null; entries: UsageThread[]; listData: UsageThreads | null;
   nextCursor: string | null; listLoaded: boolean; hasMorePages: boolean;
-  listFilter: string; listHasUpdates: boolean; appendError: string;
+  listFilter: string; listHasUpdates: boolean; appendError: string; error: string; listError: string;
 };
 const savedGlobal = shallowRef<ViewState>();
 const sessions = new Map<string, ViewState & { threadId: string; threadTitle: string; parent?: ViewState }>();
@@ -59,6 +59,7 @@ function captureView(): ViewState {
     data: data.value, entries: entries.value, listData: listData.value,
     nextCursor: nextCursor.value, listLoaded: listLoaded.value, hasMorePages: hasMorePages.value,
     listFilter: listFilter.value, listHasUpdates: listHasUpdates.value, appendError: appendError.value,
+    error: error.value, listError: listError.value,
   };
 }
 function restoreScroll(saved?: ViewState) {
@@ -79,6 +80,8 @@ function restoreView(saved: ViewState) {
   listFilter.value = saved.listFilter;
   listHasUpdates.value = saved.listHasUpdates;
   appendError.value = saved.appendError;
+  error.value = saved.error;
+  listError.value = saved.listError;
 }
 function rememberSession() {
   if (entryScope !== undefined) sessions.set(entryScope, { ...captureView(), threadId: threadId.value, threadTitle: threadTitle.value, parent: savedGlobal.value });

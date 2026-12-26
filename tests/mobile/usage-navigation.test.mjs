@@ -39,7 +39,7 @@ function fixture(t, respond) {
   };
   const scope = effectScope();
   const view = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { tab, period, selectedDate, search, scroller, chartScroller, days, hasUnknownDays, entries, nextCursor, threadId, backLabel, listError, appendError, listLoading, listLoaded, data, listData, stale, error, listHasUpdates, compact, integer, selectDate, selectTab, openThread, back, changePeriod, changeSearch, loadThreads, load, visibilityChanged };')(...Object.values(bindings)));
+    + '\nreturn { tab, period, selectedDate, search, scroller, chartScroller, days, hasUnknownDays, entries, nextCursor, threadId, backLabel, listError, appendError, failure, listLoading, listLoaded, data, listData, stale, error, listHasUpdates, compact, integer, selectDate, selectTab, openThread, back, changePeriod, changeSearch, loadThreads, load, visibilityChanged };')(...Object.values(bindings)));
   view.scroller.value = { scrollTop: 0 };
   view.chartScroller.value = { scrollLeft: 0 };
   const unmount = () => { cleanup.splice(0).forEach(fn => fn()); scope.stop(); };
@@ -397,6 +397,85 @@ test('在概览切换范围后，返回同一快照的对话明细不沿用旧�
   f.period.value = '30d'; f.changePeriod(); await settle();
   f.selectTab('threads'); await settle();
   assert.equal(f.listData.value.period, '30d');
+  assert.equal(f.appendError.value, '');
+});
+
+test('首屏刷新失败后切入单对话，返回恢复父列表错误和重试入口', async t => {
+  let fail = false;
+  const f = fixture(t, url => {
+    const parsed = new URL(url, 'http://fixture');
+    if (fail && parsed.pathname === '/api/usage/threads' && !parsed.searchParams.has('cursor')) throw new Error('首页刷新失败');
+    if (parsed.pathname.startsWith('/api/threads/')) return response(url, { scope: { kind: 'thread', threadId: 'T1', title: '测试对话' } });
+    return response(url, { items: [{ threadId: parsed.searchParams.has('cursor') ? 'T2' : 'T1', title: '测试对话', metrics }], nextCursor: parsed.searchParams.has('cursor') ? null : 'next' });
+  });
+  f.props.visible = true; await settle();
+  f.selectTab('threads'); await settle();
+  fail = true;
+  await f.load(true); await settle();
+  assert.equal(f.listError.value, '首页刷新失败');
+  assert.equal(f.failure.value, '首页刷新失败');
+  f.openThread(f.entries.value[0]); await settle();
+  assert.equal(f.error.value, '');
+  assert.equal(f.back(), true); await settle();
+  assert.equal(f.listError.value, '首页刷新失败');
+  assert.equal(f.failure.value, '首页刷新失败');
+  assert.equal(f.entries.value[0].threadId, 'T1');
+  fail = false;
+  await f.load(true); await settle();
+  assert.equal(f.listError.value, '');
+  assert.equal(f.failure.value, '');
+  assert.equal(f.entries.value[0].threadId, 'T1');
+});
+
+test('更新请求被单对话打断，旧页失败晚到不污染明细或父列表', async t => {
+  let rejectRefresh;
+  let refreshPending = false;
+  const f = fixture(t, url => {
+    const parsed = new URL(url, 'http://fixture');
+    if (refreshPending && parsed.pathname === '/api/usage/threads' && !parsed.searchParams.has('cursor')) {
+      return new Promise((_, reject) => { rejectRefresh = () => reject(new Error('旧页刷新失败')); });
+    }
+    if (parsed.pathname.startsWith('/api/threads/')) return response(url, { scope: { kind: 'thread', threadId: 'T1', title: '测试对话' } });
+    return response(url, { items: [{ threadId: parsed.searchParams.has('cursor') ? 'T2' : 'T1', title: '测试对话', metrics }], nextCursor: parsed.searchParams.has('cursor') ? null : 'next' });
+  });
+  f.props.visible = true; await settle();
+  f.selectTab('threads'); await settle();
+  refreshPending = true;
+  const pending = f.load(true);
+  await settle();
+  assert.equal(f.listLoading.value, true);
+  f.openThread(f.entries.value[0]); await settle();
+  assert.equal(f.error.value, '');
+  rejectRefresh();
+  await pending; await settle();
+  assert.equal(f.error.value, '');
+  assert.equal(f.listError.value, '');
+  assert.equal(f.back(), true); await settle();
+  assert.equal(f.listError.value, '');
+  assert.equal(f.entries.value[0].threadId, 'T1');
+  assert.equal(f.nextCursor.value, 'next');
+});
+
+test('关闭面板时中止更新并把焦点留在外部入口，迟到失败不抢回焦点', async t => {
+  let rejectRefresh;
+  const target = { focused: false, closest: () => null, focus() { this.focused = true; } };
+  const f = fixture(t, url => {
+    const parsed = new URL(url, 'http://fixture');
+    if (parsed.pathname === '/api/usage/threads' && !parsed.searchParams.has('cursor')) {
+      return new Promise((_, reject) => { rejectRefresh = () => reject(new Error('关闭后旧页失败')); });
+    }
+    return response(url);
+  });
+  f.document.querySelector = () => target;
+  f.props.visible = true; await settle();
+  f.selectTab('threads'); await settle();
+  const pending = f.load(true); await settle();
+  assert.equal(f.listLoading.value, true);
+  f.props.visible = false; await settle();
+  rejectRefresh();
+  await pending; await settle();
+  assert.equal(target.focused, true);
+  assert.equal(f.listError.value, '');
   assert.equal(f.appendError.value, '');
 });
 
