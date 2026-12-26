@@ -39,7 +39,7 @@ async function openImage(event: MouseEvent | KeyboardEvent) {
 }
 
 function updateImageStatus(event: Event) {
-  if (event.currentTarget !== image.value) return;
+  if (!selected.value || event.currentTarget !== image.value) return;
   status.value = event.type === 'load' ? 'ready' : 'error';
 }
 
@@ -48,13 +48,14 @@ function onImageKey(event: KeyboardEvent) {
 }
 
 function release() {
+  if (!selected.value) return;
+  selected.value = null;
   dialog.value?.close();
   cancelAnimationFrame(resizeFrame);
   observer?.disconnect();
   observer = undefined;
   pointers.clear();
   image.value?.removeAttribute('src');
-  selected.value = null;
 }
 
 function close() {

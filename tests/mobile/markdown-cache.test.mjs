@@ -52,16 +52,43 @@ test('重复段落只占一次额度，更正引用后同帧复用新结果且�
   assert.deepEqual(calls, [paragraph, tail, paragraph, tail]);
 });
 
-test('不同段落占满 128 KiB 后仍复用已有条目，超额段落每次重新解析', () => {
+function inlineCallsAcrossTwoRenders(source) {
   const md = new MarkdownIt(), reference = new MarkdownIt();
   const calls = [];
   const parse = md.inline.parse.bind(md.inline);
-  md.inline.parse = (source, ...args) => { calls.push(source[0]); return parse(source, ...args); };
+  md.inline.parse = (text, ...args) => { calls.push(text[0]); return parse(text, ...args); };
   cacheMarkdownInlines(md);
+  for (let i = 0; i < 2; i++) assert.equal(md.render(source), reference.render(source));
+  return calls;
+}
+
+test('不同段落占满 128 KiB 后仍复用已有条目，超额段落每次重新解析', () => {
   const first = '甲'.repeat(32768), second = '乙'.repeat(32768);
   const source = [first, second, first, '丙'.repeat(128)].join('\n\n');
-  for (let i = 0; i < 2; i++) assert.equal(md.render(source), reference.render(source));
-  assert.deepEqual(calls, ['甲', '乙', '丙', '丙']);
+  assert.deepEqual(inlineCallsAcrossTwoRenders(source), ['甲', '乙', '丙', '丙']);
+});
+
+test('外层图片段落用完剩余额度时，嵌套说明不会额外占用行内缓存', () => {
+  const description = '图'.repeat(256);
+  const image = '![' + description + '](photo.png)';
+  const prefix = '甲'.repeat(65536 - image.length);
+  const source = [prefix, image, description].join('\n\n');
+  assert.deepEqual(inlineCallsAcrossTwoRenders(source), ['甲', '!', '图', '图', '图']);
+});
+
+test('插件改写环境后释放未缓存段落的额度，后续段落仍可复用', () => {
+  const md = new MarkdownIt();
+  const calls = [];
+  const parse = md.inline.parse.bind(md.inline);
+  md.inline.parse = (source, parser, environment, tokens) => {
+    calls.push(source[0]);
+    if (source.startsWith('甲')) environment.changed = true;
+    parse(source, parser, environment, tokens);
+  };
+  cacheMarkdownInlines(md);
+  const source = '甲'.repeat(65536) + '\n\n' + '乙'.repeat(128);
+  for (let i = 0; i < 2; i++) md.render(source, {});
+  assert.deepEqual(calls, ['甲', '乙', '甲']);
 });
 
 test('插件环境副作用和下游 token 修改不会从缓存丢失或串到下一帧', () => {

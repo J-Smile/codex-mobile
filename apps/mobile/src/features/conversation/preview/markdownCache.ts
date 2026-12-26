@@ -38,7 +38,10 @@ export function cacheMarkdownInlines(md: MarkdownIt) {
     const size = source.length * 2;
     if (source.length < 128 || size > maxInlineBytes) return inline(source, parser, environment, tokens);
     const existing = current.get(source);
-    if (!existing && bytes + size > maxInlineBytes) return inline(source, parser, environment, tokens);
+    // 图片说明会递归进入行内解析，先为外层段落预留额度。
+    const additionalBytes = existing ? 0 : size;
+    if (bytes + additionalBytes > maxInlineBytes) return inline(source, parser, environment, tokens);
+    bytes += additionalBytes;
     const signature = context(environment);
     const cached = existing ?? previous.get(source);
     if (cached?.environment === signature) {
@@ -48,9 +51,11 @@ export function cacheMarkdownInlines(md: MarkdownIt) {
     } else {
       inline(source, parser, environment, tokens);
       // 脚注等会写入解析环境，必须重新执行这些规则，不能只复用输出。
-      if (context(environment) !== signature) return;
+      if (context(environment) !== signature) {
+        bytes -= additionalBytes;
+        return;
+      }
       current.set(source, { environment: signature, tokens: copy(tokens) });
     }
-    if (!existing) bytes += size;
   };
 }

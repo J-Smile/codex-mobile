@@ -10,6 +10,7 @@ const MarkdownPreview = defineAsyncComponent(() => import('./MarkdownPreview.vue
 const headingId = useId();
 const dialog = ref<HTMLDialogElement>();
 const closeButton = ref<HTMLButtonElement>();
+const htmlFrame = ref<HTMLIFrameElement>();
 const media = ref<HTMLMediaElement | HTMLImageElement>();
 type DisplayKind = Exclude<PreviewKind, 'disabled'>;
 const selected = ref<{ url: string; title: string; name: string; kind: DisplayKind; line?: number; column?: number }>();
@@ -28,13 +29,24 @@ let focusFrame = 0;
 
 function loadHtml(event: Event) {
   const frame = event.target as HTMLIFrameElement;
-  if (content.value?.kind === 'html') {
-    frame.contentWindow?.postMessage({ type: 'codex-html-preview', html: content.value.text }, '*');
+  if (frame !== htmlFrame.value || content.value?.kind !== 'html') return;
+  if (!selected.value || !sourceAvailable(selected.value)) {
+    close();
+    return;
   }
+  frame.contentWindow?.postMessage({ type: 'codex-html-preview', html: content.value.text }, '*');
+}
+
+function sourceAvailable(file: { url: string }) {
+  return !!opener?.isConnected && opener.dataset.filePreview === file.url;
 }
 
 function mediaFailed(event: Event, message: string) {
   if (event.currentTarget !== media.value) return;
+  if (!selected.value || !sourceAvailable(selected.value)) {
+    close();
+    return;
+  }
   if (document.activeElement === media.value) closeButton.value?.focus({ preventScroll: true });
   releaseMedia();
   error.value = message;
@@ -43,25 +55,44 @@ function mediaFailed(event: Event, message: string) {
 async function load() {
   const file = selected.value;
   if (!file || controller) return;
+  if (!sourceAvailable(file)) {
+    close();
+    return;
+  }
   const pending = new AbortController();
   controller = pending;
   if (error.value) closeButton.value?.focus({ preventScroll: true });
   error.value = '';
   try {
     if (file.kind === 'audio' || file.kind === 'video' || file.kind === 'image') {
+      if (!sourceAvailable(file)) {
+        close();
+        return;
+      }
       content.value = { kind: file.kind, url: mediaUrl(file.url) };
       return;
     }
     const text = await request(file.url, { signal: pending.signal }, response => response.text());
-    if (!pending.signal.aborted) {
+    if (!pending.signal.aborted && selected.value === file && controller === pending && sourceAvailable(file)) {
       content.value = { kind: file.line ? 'text' : file.kind, text };
       if (file.line) {
         await nextTick();
+        if (pending.signal.aborted || selected.value !== file || controller !== pending || !sourceAvailable(file)) {
+          if (!pending.signal.aborted && selected.value === file && !sourceAvailable(file)) close();
+          return;
+        }
         dialog.value?.querySelector('[data-target-line]')?.scrollIntoView({ block: 'center' });
       }
+    } else if (!pending.signal.aborted && selected.value === file && !sourceAvailable(file)) {
+      close();
     }
   } catch (failure) {
-    if (!pending.signal.aborted) error.value = failure instanceof SyntaxError ? '无法读取预览，请稍后重试。' : (failure as Error).message;
+    if (pending.signal.aborted || selected.value !== file || controller !== pending) return;
+    if (!sourceAvailable(file)) {
+      close();
+      return;
+    }
+    error.value = failure instanceof SyntaxError ? '无法读取预览，请稍后重试。' : (failure as Error).message;
   } finally {
     if (controller === pending) controller = undefined;
   }
@@ -81,15 +112,19 @@ async function open(url: string, file: { name: string; kind: DisplayKind; line?:
 
 // 错误提示也会替换媒体节点，须在模板清空引用前释放资源。
 function releaseMedia() {
-  media.value?.removeAttribute('src');
-  if (media.value instanceof HTMLMediaElement) media.value.load();
+  const current = media.value;
+  media.value = undefined;
+  current?.removeAttribute('src');
+  if (current instanceof HTMLMediaElement) current.load();
 }
 
 function close() {
+  if (!selected.value) return;
   const target = opener;
   const url = selected.value?.url;
+  const previewDialog = dialog.value;
   opener = undefined;
-  dialog.value?.close();
+  previewDialog?.close();
   controller?.abort();
   controller = undefined;
   releaseMedia();
@@ -101,7 +136,7 @@ function close() {
     focusFrame = 0;
     if (!target.isConnected || target.dataset.filePreview !== url) return;
     // WebKit 有时要等到下一帧才从 iframe 释放焦点。
-    if (document.activeElement === document.body) target.focus({ preventScroll: true });
+    if (document.activeElement === document.body || previewDialog?.contains(document.activeElement)) target.focus({ preventScroll: true });
     // 较早的差异可能在预览期间加载完成，把已回焦的文件行挤出审阅面板。
     if (document.activeElement === target) {
       target.closest('dialog[open] .file-diff-heading')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -133,7 +168,7 @@ defineExpose({ open });
         </div>
         <button ref="closeButton" type="button" class="icon-button image-preview-close" aria-label="关闭预览" title="关闭预览" autofocus @click="close"><Close /></button>
       </header>
-      <iframe v-if="!error && content?.kind === 'html'" class="file-preview-body" title="HTML 预览" sandbox="allow-scripts" referrerpolicy="no-referrer" src="/preview-sandbox.html" @load="loadHtml" />
+      <iframe v-if="!error && content?.kind === 'html'" ref="htmlFrame" class="file-preview-body" title="HTML 预览" sandbox="allow-scripts" referrerpolicy="no-referrer" src="/preview-sandbox.html" @load="loadHtml" />
       <div v-else-if="!error && content?.kind === 'markdown'" class="file-preview-body file-preview-text"><MarkdownPreview :model-value="content.text" :theme="theme" document-preview preview-theme="github" no-img-zoom-in /></div>
       <pre v-else-if="!error && content?.kind === 'text'" class="file-preview-body file-preview-text"><template v-if="selected.line"><span v-for="(line, index) in content.text.split('\n')" :key="index" class="source-line" :data-target-line="index + 1 === selected.line || undefined"><span class="source-number" aria-hidden="true">{{ index + 1 }}</span>{{ line || ' ' }}</span></template><template v-else>{{ content.text }}</template></pre>
       <div v-else-if="!error && content && 'url' in content" class="file-preview-body file-preview-media">
