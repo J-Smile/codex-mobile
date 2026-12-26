@@ -13,6 +13,10 @@ const script = compileScript(descriptor, { id: 'hook-review-test' }).content;
 const compiled = ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 const configuration = { mode: 'read-only', pendingReview: null, sources: [], issues: [] };
 
+function sourceDetails(html) {
+  return html.match(/<details\b.*?<\/details>/gs) ?? [];
+}
+
 function fixture(t, request, desktopSupported = true) {
   const cleanup = [], calls = [], emitted = [];
   const module = { exports: {} };
@@ -52,6 +56,7 @@ test('长命令按来源首次展开才格式化，折叠和导航复用详情�
   const collapsed = await render();
   assert.match(collapsed, /SessionStart/);
   assert.match(collapsed, /Stop/);
+  assert.ok(!collapsed.match(/<summary\b.*?<\/summary>/s)[0].includes(path));
   assert.doesNotMatch(collapsed, /<pre\b|hook-empty/);
   assert.equal(reads, 0);
 
@@ -59,11 +64,16 @@ test('长命令按来源首次展开才格式化，折叠和导航复用详情�
   toggle(true);
   const expanded = await render();
   assert.ok(expanded.includes(path) && expanded.includes(command));
+  assert.match(expanded, /<p [^>]*id="hooks-test-path-0"[^>]*>/);
+  assert.match(expanded, /<pre [^>]*tabindex="0"[^>]*aria-label="项目的钩子配置"[^>]*aria-describedby="hooks-test-path-0"/);
   assert.doesNotMatch(expanded, /plugin-only/);
   toggle(false);
+  assert.ok((await render()).includes(command));
   await app.openDesktop();
   toggle(true);
-  assert.ok((await render()).includes(command));
+  const reopened = await render();
+  assert.ok(reopened.includes(command));
+  assert.match(reopened, /<pre [^>]*tabindex="0"[^>]*aria-describedby="hooks-test-path-0"/);
   assert.equal(reads, 1);
   assert.equal(summaryReads, 1);
 
@@ -105,35 +115,93 @@ test('在电脑审阅等待时阻止重复请求，失败后保留重试位置�
   assert.equal(calls.filter(url => url.endsWith('/open')).length, 2);
 });
 
-test('打开电脑失败清除旧成功提示，重试打开不会重新读取钩子', async t => {
+test('导航先返回时，迟到配置只滚动仍聚焦的审阅按钮', async t => {
+  for (const moved of [false, true]) {
+    const reading = Promise.withResolvers();
+    const sources = Array.from({ length: 3 }, (_, index) => ({
+      label: `来源 ${index + 1}`, path: `/fixture/${'long-directory-'.repeat(18)}${index}/hooks.json`,
+      config: { hooks: { Start: [{ command: `command-${index}` }] } },
+    }));
+    const { app, show, render, calls } = fixture(t, url => url.endsWith('/hooks') ? reading.promise : { ok: true });
+    let focused = true;
+    const scrollIntoView = t.mock.fn();
+    app.desktopButton.value = { matches: selector => focused && selector === ':focus', scrollIntoView };
+    show();
+    await vue.nextTick();
+    await app.openDesktop();
+    assert.equal(scrollIntoView.mock.callCount(), 1);
+    if (moved) focused = false;
+
+    reading.resolve({ ...configuration, sources });
+    await setImmediate();
+    const html = await render();
+    assert.match(html, /long-directory-/);
+    assert.equal(app.loading.value, false);
+    assert.equal(scrollIntoView.mock.callCount(), moved ? 1 : 2);
+    assert.deepEqual(calls, ['/api/threads/isolated-chat/hooks', '/api/threads/isolated-chat/open']);
+  }
+});
+
+test('同名来源按路径区分，切换详情和导航失败重试都保留各自命令', async t => {
+  const sources = ['first', 'second'].map(name => ({
+    label: '合成插件', path: `/fixture/${'long-directory/'.repeat(16)}${name}/hooks.json`,
+    config: { hooks: { Start: [{ command: `example ${'x'.repeat(4096)} ${name}` }] } },
+  }));
+  const result = { ...configuration, sources };
   let attempts = 0;
-  const { app, show, calls } = fixture(t, async url => {
-    if (url.endsWith('/hooks')) return configuration;
+  const { app, show, render, calls } = fixture(t, async url => {
+    if (url.endsWith('/hooks')) return result;
     if (++attempts === 2) throw new Error('电脑暂时无法打开对话');
     return { ok: true };
   });
   show();
   await setImmediate();
+  const collapsed = sourceDetails(await render());
+  assert.equal(collapsed.length, 2);
+  for (const [index, source] of sources.entries()) {
+    const summary = collapsed[index].match(/<summary\b.*?<\/summary>/s)[0];
+    assert.ok(summary.includes(`id="hooks-test-path-${index}"`) && summary.includes(source.path));
+    assert.doesNotMatch(collapsed[index], /<pre\b/);
+  }
+  const toggle = (index, open) => app.showConfig(sources[index], { currentTarget: { open } });
+  toggle(1, true);
+  const secondOnly = sourceDetails(await render());
+  assert.equal(secondOnly[0], collapsed[0]);
+  assert.ok(secondOnly[1].includes(sources[1].config.hooks.Start[0].command));
+  toggle(1, false);
+  toggle(0, true);
+  const expanded = sourceDetails(await render());
+  for (const [index, source] of sources.entries()) {
+    const row = expanded[index];
+    assert.equal(row.split(source.path).length, 2);
+    assert.match(row, /<\/summary>.*<pre [^>]*tabindex="0"/s);
+    assert.ok(row.includes(`aria-describedby="hooks-test-path-${index}"`));
+    assert.ok(row.includes(source.config.hooks.Start[0].command));
+  }
+
   await app.openDesktop();
   assert.equal(app.openedDesktop.value, true);
   await app.openDesktop();
   assert.equal(app.openedDesktop.value, false);
   assert.equal(app.desktopError.value, '电脑暂时无法打开对话');
   assert.equal(app.error.value, '');
-  assert.deepEqual(app.data.value, configuration);
+  assert.deepEqual(app.data.value, result);
+  assert.deepEqual(sourceDetails(await render()), expanded);
+  toggle(1, true);
   await app.openDesktop();
   assert.equal(app.openedDesktop.value, true);
   assert.equal(app.desktopError.value, '');
-  assert.equal(calls.filter(url => url.endsWith('/hooks')).length, 1);
-  assert.equal(calls.filter(url => url.endsWith('/open')).length, 3);
+  assert.deepEqual(sourceDetails(await render()), expanded);
+  assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open', 'open', 'open']);
 });
 
 test('读取钩子和打开电脑各自保留错误，重新读取只恢复配置', async t => {
+  const reading = Promise.withResolvers();
   let reads = 0;
   const { app, show, render, calls } = fixture(t, async url => {
     if (url.endsWith('/open')) throw new Error('无法打开电脑上的对话');
     if (++reads === 1) throw new Error('配置暂时无法读取');
-    return configuration;
+    return reading.promise;
   });
   show();
   await setImmediate();
@@ -142,7 +210,14 @@ test('读取钩子和打开电脑各自保留错误，重新读取只恢复配�
   assert.equal(app.desktopError.value, '无法打开电脑上的对话');
   const focus = t.mock.fn();
   app.closeButton.value = { focus };
-  await app.load();
+  const retry = app.load();
+  assert.equal(focus.mock.callCount(), 1);
+  const pending = await render();
+  assert.match(pending, /正在读取 Hooks 配置/);
+  assert.match(pending, /重试打开电脑上的对话/);
+  assert.doesNotMatch(pending, /重新读取配置/);
+  reading.resolve(configuration);
+  await retry;
   assert.equal(focus.mock.callCount(), 1);
   assert.equal(app.error.value, '');
   assert.equal(app.desktopError.value, '无法打开电脑上的对话');
@@ -204,16 +279,22 @@ test('没有来源但有解析问题时保留问题和路径，不显示空态',
   assert.doesNotMatch(html, /hook-empty|重新读取配置/);
 });
 
-test('缺少桌面导航能力仍可读取钩子，不发送打开请求', async t => {
+test('缺少桌面导航时仍能分别查看指向同一文件的用户和项目配置，不发送打开请求', async t => {
   const result = { ...configuration,
-    sources: [{ label: '用户 Hooks', path: '/fixture/hooks.json', config: { hooks: {} } }],
+    sources: ['用户 Hooks', '项目 Hooks'].map(label => ({
+      label, path: '/fixture/.codex/hooks.json', config: { hooks: { Start: [{ command: 'shared-command' }] } },
+    })),
     issues: [{ path: '/fixture/invalid.json', message: '配置无法解析' }] };
   const { app, show, calls, render } = fixture(t, async () => result, false);
   show();
   await setImmediate();
   assert.deepEqual(app.data.value, result);
+  app.showConfig(result.sources[1], { currentTarget: { open: true } });
   const html = await render();
-  assert.match(html, /用户 Hooks/);
+  const [user, project] = sourceDetails(html);
+  assert.match(user, /用户 Hooks.*id="hooks-test-path-0"/s);
+  assert.doesNotMatch(user, /<pre\b|shared-command/);
+  assert.match(project, /项目 Hooks.*id="hooks-test-path-1".*aria-describedby="hooks-test-path-1".*shared-command/s);
   assert.match(html, /配置无法解析.*invalid\.json/s);
   assert.match(html, /信任状态和审批请在电脑上确认/);
   assert.doesNotMatch(html, /hook-desktop/);
@@ -247,35 +328,141 @@ for (const finish of ['close', 'switch', 'dispose']) {
     assert.equal(app.desktopError.value, '');
     if (finish !== 'dispose') {
       app.afterClose();
+      assert.equal(app.loading.value, false);
+      assert.equal(app.openingDesktop.value, false);
       assert.deepEqual(emitted, finish === 'switch' ? ['open'] : ['open', 'after-close']);
     }
   });
 }
 
-test('关闭重开后旧导航失败不能覆盖新导航状态', async t => {
-  const pending = [];
-  const { app, show } = fixture(t, async url => url.endsWith('/hooks') ? configuration : new Promise((resolve, reject) => pending.push({ resolve, reject })));
+test('读取失败后关闭重开不沿用重试焦点，旧导航成功不覆盖新错误', async t => {
+  const navigation = Promise.withResolvers();
+  let reopened = false;
+  const { app, show, calls, render } = fixture(t, url => {
+    if (url.endsWith('/hooks')) {
+      if (!reopened) throw new Error('上次读取失败');
+      return configuration;
+    }
+    if (!reopened) return navigation.promise;
+    throw new Error('本次导航失败');
+  });
+  const focus = t.mock.fn();
+  const scrollIntoView = t.mock.fn();
+  app.closeButton.value = { focus };
+  app.desktopButton.value = { matches: () => true, scrollIntoView };
   show();
   await setImmediate();
   const previous = app.openDesktop();
   app.open.value = false;
-  await setImmediate();
+  await vue.nextTick();
+  assert.match(await render(), /上次读取失败/);
+  app.afterClose();
+  assert.equal(app.error.value, '');
+  reopened = true;
   show();
   await setImmediate();
-  const current = app.openDesktop();
-  pending[0].reject(new Error('旧导航失败'));
+  assert.equal(focus.mock.callCount(), 0);
+  await app.openDesktop();
+  navigation.resolve({ ok: true });
   await previous;
-  assert.equal(app.openingDesktop.value, true);
-  assert.equal(app.desktopError.value, '');
-  pending[1].resolve({ ok: true });
-  await current;
-  assert.equal(app.openedDesktop.value, true);
-  assert.equal(app.openingDesktop.value, false);
+  const html = await render();
+  assert.match(html, /本次导航失败/);
+  assert.doesNotMatch(html, /上次读取失败|已打开电脑上的对话/);
+  assert.equal(scrollIntoView.mock.callCount(), 1);
+  assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open', 'hooks', 'open']);
 });
 
-test('撤回电脑导航时仅中止导航，保留已展开的配置，恢复能力后不重放旧结果', async t => {
+test('切换聊天后旧读取失败不干扰新聊天已展开的配置', async t => {
+  const previous = Promise.withResolvers();
+  const source = { label: '项目', path: '/fixture/hooks.json', config: { command: 'second-only' } };
+  const { app, show, props, calls, render, emitted } = fixture(t, url => url.includes('/isolated-chat/')
+    ? previous.promise : { ...configuration, sources: [source] });
+  show();
+  await vue.nextTick();
+  props.threadId = 'second';
+  await vue.nextTick();
+  app.afterClose();
+  show();
+  await setImmediate();
+  app.showConfig(source, { currentTarget: { open: true } });
+  previous.reject(new Error('旧聊天读取失败'));
+  await setImmediate();
+  const html = await render();
+  assert.match(html, /second-only/);
+  assert.doesNotMatch(html, /旧聊天读取失败|重新读取配置/);
+  assert.deepEqual(emitted, ['open', 'open']);
+  assert.deepEqual(calls, ['/api/threads/isolated-chat/hooks', '/api/threads/second/hooks']);
+});
+
+test('同一聊天关闭重开后，旧读取成功、旧导航失败均不结束新等待', async t => {
+  const reads = [], navigations = [];
+  const { app, show, calls, render } = fixture(t, url => {
+    const pending = Promise.withResolvers();
+    if (url.endsWith('/hooks')) reads.push(pending);
+    else navigations.push(pending);
+    return pending.promise;
+  });
+  show();
+  await vue.nextTick();
+  const previous = app.openDesktop();
+  app.open.value = false;
+  await vue.nextTick();
+  show();
+  await vue.nextTick();
+  const current = app.openDesktop();
+  reads[0].resolve({ ...configuration, issues: [{ path: '/fixture/old.json', message: '旧配置问题' }] });
+  navigations[0].reject(new Error('旧导航失败'));
+  await previous;
+  await setImmediate();
+  const pending = await render();
+  assert.match(pending, /正在读取 Hooks 配置/);
+  assert.match(pending, /正在打开…/);
+  assert.doesNotMatch(pending, /旧配置问题|旧导航失败/);
+  reads[1].resolve(configuration);
+  navigations[1].resolve({ ok: true });
+  await current;
+  await setImmediate();
+  assert.deepEqual(app.data.value, configuration);
+  assert.equal(app.loading.value, false);
+  assert.equal(app.openedDesktop.value, true);
+  assert.equal(app.openingDesktop.value, false);
+  assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open', 'hooks', 'open']);
+});
+
+test('读取在途时撤回导航不抢焦点，恢复后只接收原读取结果', async t => {
+  const reading = Promise.withResolvers();
+  const navigation = Promise.withResolvers();
+  const { app, show, props, calls, render } = fixture(t, url => url.endsWith('/hooks') ? reading.promise : navigation.promise);
+  const focus = t.mock.fn();
+  app.closeButton.value = { focus };
+  app.desktopButton.value = { matches: () => false };
+  show();
+  await vue.nextTick();
+  const opening = app.openDesktop();
+  props.desktopSupported = false;
+  await vue.nextTick();
+  const pending = await render();
+  assert.match(pending, /正在读取 Hooks 配置/);
+  assert.doesNotMatch(pending, /hook-desktop/);
+  assert.equal(focus.mock.callCount(), 0);
+  props.desktopSupported = true;
+  await vue.nextTick();
+  navigation.resolve({ ok: true });
+  await opening;
+  reading.resolve({ ...configuration, issues: [{ path: '/fixture/hooks.json', message: '文件无法解析' }] });
+  await setImmediate();
+  const html = await render();
+  assert.match(html, /文件无法解析/);
+  assert.match(html, /在电脑审阅/);
+  assert.doesNotMatch(html, /已打开电脑上的对话|正在读取 Hooks 配置/);
+  assert.deepEqual(calls, ['/api/threads/isolated-chat/hooks', '/api/threads/isolated-chat/open']);
+});
+
+test('撤回电脑导航时仅中止导航，保留同名来源各自展开的配置，恢复能力后不重放旧结果', async t => {
   const pending = Promise.withResolvers();
-  const source = { label: '项目', path: '/fixture/hooks.json', config: { hooks: { Start: [{ command: 'synthetic-only' }] } } };
+  const sources = ['first', 'second'].map(name => ({
+    label: '合成插件', path: `/fixture/${name}/hooks.json`, config: { hooks: { Start: [{ command: `${name}-only` }] } },
+  }));
   let navigation, reading;
   const { app, show, props, calls, render } = fixture(t, (url, { signal }) => {
     if (url.endsWith('/open')) {
@@ -284,14 +471,14 @@ test('撤回电脑导航时仅中止导航，保留已展开的配置，恢复�
       return pending.promise;
     }
     reading = signal;
-    return { ...configuration, sources: [source] };
+    return { ...configuration, sources };
   });
   const focus = t.mock.fn();
   app.closeButton.value = { focus };
   app.desktopButton.value = { matches: () => true };
   show();
   await setImmediate();
-  app.showConfig(source, { currentTarget: { open: true } });
+  for (const source of sources) app.showConfig(source, { currentTarget: { open: true } });
   const opening = app.openDesktop();
   props.desktopSupported = false;
   await vue.nextTick();
@@ -299,7 +486,13 @@ test('撤回电脑导航时仅中止导航，保留已展开的配置，恢复�
   assert.equal(reading.aborted, false);
   assert.equal(focus.mock.callCount(), 1);
   const html = await render();
-  assert.match(html, /synthetic-only/);
+  const details = sourceDetails(html);
+  assert.equal(details.length, 2);
+  for (const [index, source] of sources.entries()) {
+    const row = details[index];
+    assert.ok(row.includes(`id="hooks-test-path-${index}"`) && row.includes(source.path));
+    assert.ok(row.includes(`aria-describedby="hooks-test-path-${index}"`) && row.includes(source.config.hooks.Start[0].command));
+  }
   assert.doesNotMatch(html, /hook-desktop/);
   await app.openDesktop();
   props.desktopSupported = true;

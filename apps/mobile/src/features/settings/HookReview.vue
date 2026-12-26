@@ -21,16 +21,31 @@ const openedDesktop = ref(false);
 const error = ref('');
 const desktopError = ref('');
 const data = shallowRef<HookReviewData | null>(null);
-const eventNames = computed(() => (data.value?.sources ?? []).map(source => {
-  const hooks = source.config.hooks;
-  return hooks && typeof hooks === 'object' ? Object.keys(hooks).join(' · ') : '';
-}));
+const sourceRows = computed(() => {
+  const sources = data.value?.sources ?? [];
+  const labelCounts = new Map<string, number>();
+  for (const { label } of sources) labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+  return sources.map((source, index) => {
+    const hooks = source.config.hooks;
+    return {
+      source,
+      pathId: `${titleId}-path-${index}`,
+      sameName: (labelCounts.get(source.label) ?? 0) > 1,
+      eventNames: hooks && typeof hooks === 'object' ? Object.keys(hooks).join(' · ') : '',
+    };
+  });
+});
 const formatted = reactive(new Map<HookSource, string>());
 const closeButton = ref<HTMLButtonElement>();
 const desktopButton = ref<HTMLButtonElement>();
 let opener: HTMLButtonElement | undefined;
 let controller: AbortController | undefined;
 let desktopController: AbortController | undefined;
+let desktopNavigationComplete = false;
+
+function revealDesktopButton() {
+  if (desktopNavigationComplete && open.value && desktopButton.value?.matches(':focus')) desktopButton.value.scrollIntoView({ block: 'nearest' });
+}
 
 async function load() {
   if (!props.threadId || !open.value) return;
@@ -45,27 +60,34 @@ async function load() {
     const result = await request<HookReviewData>(threadUrl(props.threadId, 'hooks'), { signal: pending.signal });
     if (!pending.signal.aborted) data.value = result;
   } catch (failure) { if (!pending.signal.aborted) error.value = (failure as Error).message; }
-  finally { if (!pending.signal.aborted) loading.value = false; }
+  finally {
+    if (controller !== pending || pending.signal.aborted) return;
+    loading.value = false;
+    await nextTick();
+    if (controller === pending && !pending.signal.aborted) revealDesktopButton();
+  }
 }
 watch(() => props.threadId, () => {
   opener = undefined;
   open.value = false;
 });
+function clearDesktopFeedback() {
+  openingDesktop.value = false;
+  openedDesktop.value = false;
+  desktopError.value = '';
+  desktopNavigationComplete = false;
+}
 watch(() => props.desktopSupported, supported => {
   if (supported || !open.value) return;
   desktopController?.abort();
-  openingDesktop.value = false;
-  openedDesktop.value = false;
-  desktopError.value = '';
+  clearDesktopFeedback();
   if (desktopButton.value?.matches(':focus')) closeButton.value?.focus();
 });
-watch(open, async (visible, _, cleanup) => {
-  cleanup(() => { controller?.abort(); desktopController?.abort(); });
-  openingDesktop.value = false;
+watch(open, (visible, _, cleanup) => {
   if (!visible) return;
-  openedDesktop.value = false;
-  desktopError.value = '';
-  await load();
+  cleanup(() => { controller?.abort(); desktopController?.abort(); });
+  clearDesktopFeedback();
+  void load();
 });
 onBeforeUnmount(() => { controller?.abort(); desktopController?.abort(); });
 
@@ -76,6 +98,9 @@ function show(event: MouseEvent) {
   emit('open');
 }
 function afterClose() {
+  loading.value = false;
+  error.value = '';
+  clearDesktopFeedback();
   data.value = null;
   formatted.clear();
   // 父组件会聚焦当前聊天输入框，换聊天或已有新焦点时保留用户的位置。
@@ -97,6 +122,7 @@ async function openDesktop() {
   openingDesktop.value = true;
   openedDesktop.value = false;
   desktopError.value = '';
+  desktopNavigationComplete = false;
   try {
     const result = await request<{ ok: boolean }>(threadUrl(threadId, 'open'), { method: 'POST', signal: pending.signal });
     if (!result.ok) throw new Error('无法打开电脑上的对话，请稍后重试。');
@@ -105,8 +131,9 @@ async function openDesktop() {
   finally {
     if (!pending.signal.aborted) {
       openingDesktop.value = false;
+      desktopNavigationComplete = true;
       await nextTick();
-      if (open.value && desktopButton.value?.matches(':focus')) desktopButton.value.scrollIntoView({ block: 'nearest' });
+      revealDesktopButton();
     }
   }
 }
@@ -122,13 +149,21 @@ async function openDesktop() {
         <template v-else-if="data">
           <p v-if="!data.sources.length && !data.issues.length" class="hook-description hook-empty" role="status">本次读取未返回 Hooks 配置。</p>
           <div v-if="data.sources.length" class="hook-sources">
-            <details v-for="(source, index) in data.sources" :key="source.path" class="hook-source" @toggle="showConfig(source, $event)">
-              <summary><span><strong>{{ source.label }}</strong><small v-if="eventNames[index]">{{ eventNames[index] }}</small></span><ArrowRight /></summary>
-              <p class="hook-path">{{ source.path }}</p>
-              <pre v-if="formatted.has(source)">{{ formatted.get(source) }}</pre>
+            <details v-for="{ source, pathId, sameName, eventNames } in sourceRows" :key="pathId" class="hook-source" @toggle="showConfig(source, $event)">
+              <summary>
+                <span>
+                  <strong>{{ source.label }}</strong>
+                  <small v-if="eventNames">{{ eventNames }}</small>
+                  <small v-if="sameName" :id="pathId">{{ source.path }}</small>
+                </span>
+                <ArrowRight aria-hidden="true" />
+              </summary>
+              <p v-if="!sameName" :id="pathId" class="hook-path">{{ source.path }}</p>
+              <pre v-if="formatted.has(source)" tabindex="0" role="group" :aria-label="source.label + '的钩子配置'"
+                :aria-describedby="pathId">{{ formatted.get(source) }}</pre>
             </details>
           </div>
-          <p v-for="issue in data.issues" :key="issue.path" class="hook-error"><span>{{ issue.message }}</span><small>{{ issue.path }}</small></p>
+          <p v-for="(issue, index) in data.issues" :key="index" class="hook-error"><span>{{ issue.message }}</span><small>{{ issue.path }}</small></p>
         </template>
         <div v-if="error" class="hook-error">
           <p :id="titleId + '-read-error'" role="alert"><strong>读取钩子配置</strong> {{ error }}</p>
@@ -173,7 +208,7 @@ footer { display: flex; justify-content: flex-end; padding-top: 16px; }
 .hook-desktop { margin-top: 0; scroll-margin-block-end: max(24px, var(--safe-bottom-visible)); }
 .hook-desktop svg { width: 16px; height: 16px; }
 button:disabled, .hook-desktop[aria-disabled="true"] { opacity: .5; cursor: default; }
-button:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+button:focus-visible, summary:focus-visible, .hook-source pre:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 @media (max-height: 450px) {
   .hook-source summary, .hook-source pre, .hook-retry { scroll-margin-block-start: 8px; }
 }

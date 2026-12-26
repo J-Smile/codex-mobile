@@ -76,6 +76,106 @@ test('目标读取失败禁止写入，重试成功后才允许创建', async t 
   assert.equal(f.events.at(-1)[0], 'close');
 });
 
+for (const anchor of [undefined, {}]) {
+  const container = anchor ? '桌面浮层' : '手机和普通网页面板';
+  test(container + '首次读取失败后重试，重开或换聊天时忽略原读取结果和错误', async t => {
+    for (const reopen of [true, false]) for (const failed of [false, true]) {
+      const retry = deferred();
+      const threadId = reopen ? 'chat' : 'other';
+      const current = goal('paused', { threadId, objective: '新面板目标' });
+      const f = fixture(t, async (_url, _options, count) => {
+        if (count === 1) throw new Error('首次读取失败');
+        if (count === 2) return retry.promise;
+        return { goal: current };
+      }, { anchor });
+      await settled();
+      assert.equal(f.app.loadError.value, '首次读取失败');
+      const focus = [];
+      f.app.closeButton.value = { focus() { focus.push('关闭目标'); } };
+      const reading = f.app.load(true);
+      assert.deepEqual(focus, ['关闭目标']);
+      assert.equal(f.app.loading.value, true);
+      if (reopen) {
+        f.props.open = false;
+        await settled();
+        f.props.open = true;
+      } else f.props.threadId = threadId;
+      await settled();
+      assert.equal(f.calls[1].signal.aborted, true);
+      if (failed) retry.reject(new Error('旧重试失败'));
+      else retry.resolve({ goal: goal() });
+      await reading;
+      assert.deepEqual(f.app.shownGoal.value, current);
+      assert.equal(f.app.loadError.value, '');
+      assert.equal(f.app.loading.value, false);
+      assert.equal(f.app.ready.value, true);
+      assert.deepEqual(focus, ['关闭目标']);
+      assert.deepEqual(f.calls.map(call => call.url), [
+        '/api/threads/chat/goal', '/api/threads/chat/goal', '/api/threads/' + threadId + '/goal',
+      ]);
+      assert.deepEqual(f.events, []);
+    }
+  });
+}
+
+for (const anchor of [undefined, {}]) {
+  const container = anchor ? '桌面浮层' : '手机和普通网页面板';
+  test(container + '重试再次失败时聚焦新的读取错误', async t => {
+    const retry = deferred();
+    const f = fixture(t, async (_url, _options, count) => {
+      if (count === 1) throw new Error('首次读取失败');
+      if (count === 2) return retry.promise;
+      return { goal: goal() };
+    }, { anchor });
+    await settled();
+    const focus = [];
+    const reading = f.app.load(true);
+    await settled();
+    f.app.feedback.value = { focus() { focus.push('读取错误'); } };
+    await settled();
+    focus.length = 0;
+    retry.reject(new Error('再次读取失败'));
+    await reading;
+    assert.equal(f.app.loadError.value, '再次读取失败');
+    assert.equal(f.app.ready.value, false);
+    assert.equal(f.app.loading.value, false);
+    assert.deepEqual(focus, ['读取错误']);
+    assert.equal(f.calls.length, 2);
+  });
+}
+
+for (const anchor of [undefined, {}]) {
+  const container = anchor ? '桌面浮层' : '手机和普通网页面板';
+  test(container + '目标被明确清空后暂停或结束失败仍显示错误', async t => {
+    for (const operation of ['pause', 'end']) {
+      const pending = deferred();
+      const message = operation === 'pause' ? '暂停失败' : '结束失败';
+      const f = fixture(t, async (_url, options) => options.method
+        ? pending.promise
+        : { goal: goal('active'), completedGoal: null }, { anchor, goal: goal('active') });
+      await settled();
+      const focus = [];
+      const action = operation === 'pause' ? f.app.setStatus('paused') : f.app.endGoal();
+      await settled();
+      f.app.feedback.value = { focus() { focus.push('操作错误'); } };
+      await settled();
+      focus.length = 0;
+      f.props.goal = null;
+      f.props.completedGoal = null;
+      await settled();
+      pending.reject(new Error(message));
+      await action;
+      assert.equal(f.app.shownGoal.value, null);
+      assert.equal(f.app.actionError.value, message);
+      assert.equal(f.app.ready.value, true);
+      assert.equal(f.app.busy.value, '');
+      assert.deepEqual(focus, ['操作错误']);
+      assert.equal(f.calls.length, 2);
+      assert.deepEqual(f.events, []);
+    }
+  });
+}
+
 test('新对话只检查目标服务并调用创建回调，线程编号变化不重置草稿或重复提交', async t => {
   const pending = deferred(), submitted = [];
   const f = fixture(t, async () => ({ ready: true }), { threadId: '', createGoal: async (input, onCreated) => { submitted.push(input); onCreated('created-chat'); await pending.promise; } });
@@ -353,6 +453,130 @@ test('关闭时不遍历目标进度，重开后继续跟随实时状态', async
   assert.equal(f.app.formOpen.value, false);
 });
 
+test('仅改聊天标题带来的同值目标推送，在读取期间和之后均不覆盖新的完成记录', async t => {
+  for (const anchor of [undefined, {}]) {
+    const read = deferred();
+    const previous = goal('complete', { objective: '上次完成的目标' });
+    const completed = goal('complete', { updatedAt: 300 });
+    const f = fixture(t, () => read.promise, { anchor, goal: goal(), completedGoal: previous });
+    f.props.goal = goal();
+    f.props.completedGoal = { ...previous };
+    await settled();
+    read.resolve({ goal: null, completedGoal: completed });
+    await settled();
+    assert.deepEqual(f.app.shownGoal.value, completed);
+    f.props.goal = goal();
+    f.props.completedGoal = { ...previous };
+    await settled();
+    assert.deepEqual(f.app.shownGoal.value, completed);
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.events, []);
+  }
+});
+
+test('仅更新使用时间或 Token 也同步进度，更新完成记录不回退当前目标', async t => {
+  const f = fixture(t, async () => ({ goal: goal('paused') }), { goal: goal() });
+  await settled();
+  f.props.completedGoal = goal('complete');
+  await settled();
+  assert.equal(f.app.shownGoal.value.status, 'paused');
+  f.props.goal = goal('active', { timeUsedSeconds: 90 });
+  await settled();
+  assert.equal(f.app.shownGoal.value.timeUsedSeconds, 90);
+  f.props.goal.tokensUsed = 1500;
+  await settled();
+  assert.equal(f.app.shownGoal.value.tokensUsed, 1500);
+  f.props.goal = null;
+  await settled();
+  assert.equal(f.app.shownGoal.value.status, 'complete');
+  assert.equal(f.app.canResume.value, false);
+  assert.equal(f.calls.length, 1);
+});
+
+test('目标在其他端被清空且没有完成记录时可手动开始新目标，正在编辑的表单不被重置', async t => {
+  for (const anchor of [undefined, {}]) {
+    const f = fixture(t, async () => ({ goal: goal() }), { anchor, goal: goal(), initialObjective: '当前草稿' });
+    await settled();
+    assert.equal(f.app.showStartGoal.value, false);
+    f.props.goal = null;
+    await settled();
+    assert.equal(f.app.shownGoal.value, null);
+    assert.equal(f.app.showStartGoal.value, true);
+    await f.app.edit(true);
+    assert.equal(f.app.objective.value, '当前草稿');
+    assert.equal(f.app.tokenBudget.value, '');
+    f.app.objective.value = '继续编辑';
+    f.props.goal = goal('paused');
+    await settled();
+    f.props.goal = null;
+    await settled();
+    assert.equal(f.app.showStartGoal.value, false);
+    assert.equal(f.app.objective.value, '继续编辑');
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.events, []);
+  }
+});
+
+for (const anchor of [undefined, {}]) {
+  const container = anchor ? '桌面浮层' : '手机和普通网页面板';
+  test(container + '目标入口被替换时只从面板内焦点恢复', async t => {
+    for (const transition of ['clear', 'complete']) for (const moved of [false, true]) {
+      const f = fixture(t, async () => ({ goal: goal(), completedGoal: null }), { anchor, goal: goal() });
+      await settled();
+      const previousDocument = globalThis.document;
+      const inside = {};
+      const outside = {};
+      const focus = [];
+      const start = { focus() { focus.push('开始新目标'); } };
+      globalThis.document = { activeElement: moved ? outside : inside, body: {} };
+      try {
+        f.app.goalContent.value = { contains(value) { return value === inside; } };
+        f.app.editButton.value = start;
+        f.app.formOpen.value = transition === 'complete';
+        if (transition === 'complete') f.app.objective.value = '未保存编辑';
+        f.props.goal = transition === 'clear' ? null : goal('complete');
+        await settled();
+        assert.equal(f.app.showStartGoal.value, true);
+        assert.deepEqual(focus, moved ? [] : ['开始新目标']);
+        if (transition === 'complete') assert.equal(f.app.objective.value, '未保存编辑');
+      } finally {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+      }
+    }
+  });
+}
+
+for (const anchor of [undefined, {}]) {
+  const container = anchor ? '桌面浮层' : '手机和普通网页面板';
+  test(container + '编辑取消后快速重开恢复当前目标且不抢外部焦点', async t => {
+    const f = fixture(t, async () => ({ goal: goal(), completedGoal: null }), { anchor, goal: goal() });
+    await settled();
+    await f.app.edit();
+    f.app.objective.value = '未提交的编辑';
+    f.app.actionError.value = '旧错误';
+    const previousDocument = globalThis.document;
+    const outside = {};
+    const focus = [];
+    globalThis.document = { activeElement: outside, body: {} };
+    try {
+      f.app.editButton.value = { focus() { focus.push('编辑入口'); } };
+      f.props.open = false;
+      await settled();
+      f.props.open = true;
+      await settled();
+      assert.equal(f.app.formOpen.value, false);
+      assert.equal(f.app.objective.value, '完成手机目标');
+      assert.equal(f.app.actionError.value, '');
+      assert.deepEqual(focus, []);
+      assert.equal(f.calls.length, 2);
+    } finally {
+      if (previousDocument === undefined) delete globalThis.document;
+      else globalThis.document = previousDocument;
+    }
+  });
+}
+
 test('读取中的桌面新状态不会被较早的接口结果覆盖', async t => {
   const pending = deferred();
   const f = fixture(t, () => pending.promise, { goal: goal() });
@@ -388,31 +612,33 @@ test('编辑预算空白明确清空，保存失败保留表单且成功后同�
 });
 
 test('编辑失败后取消清除本次错误，返回原目标入口且不再次写入', async t => {
-  const current = goal('paused', { objective: '长目标'.repeat(300) });
-  const f = fixture(t, async (_url, options) => {
-    if (options.method) throw new Error('保存目标失败');
-    return { goal: current };
-  });
-  await settled();
-  await f.app.edit();
-  f.app.objective.value = '未保存的修改';
-  f.app.tokenBudget.value = 8000;
-  await f.app.save();
-  assert.equal(f.app.actionError.value, '保存目标失败');
-  assert.equal(f.app.canSave.value, true);
-  let focused = false;
-  const cancelling = f.app.cancelEdit();
-  f.app.editButton.value = { focus() { focused = true; } };
-  await cancelling;
-  assert.equal(focused, true);
-  assert.equal(f.app.formOpen.value, false);
-  assert.equal(f.app.actionError.value, '');
-  assert.deepEqual(f.app.shownGoal.value, current);
-  await f.app.edit();
-  assert.equal(f.app.objective.value, current.objective);
-  assert.equal(f.app.tokenBudget.value, '5000');
-  assert.equal(f.calls.length, 2);
-  assert.deepEqual(f.events, []);
+  for (const anchor of [undefined, {}]) {
+    const current = goal('paused', { objective: '长目标'.repeat(300) });
+    const f = fixture(t, async (_url, options) => {
+      if (options.method) throw new Error('保存目标失败');
+      return { goal: current };
+    }, { anchor });
+    await settled();
+    await f.app.edit();
+    f.app.objective.value = '未保存的修改';
+    f.app.tokenBudget.value = 8000;
+    await f.app.save();
+    assert.equal(f.app.actionError.value, '保存目标失败');
+    assert.equal(f.app.canSave.value, true);
+    let focused = false;
+    const cancelling = f.app.cancelEdit();
+    f.app.editButton.value = { focus() { focused = true; } };
+    await cancelling;
+    assert.equal(focused, true);
+    assert.equal(f.app.formOpen.value, false);
+    assert.equal(f.app.actionError.value, '');
+    assert.deepEqual(f.app.shownGoal.value, current);
+    await f.app.edit();
+    assert.equal(f.app.objective.value, current.objective);
+    assert.equal(f.app.tokenBudget.value, '5000');
+    assert.equal(f.calls.length, 2);
+    assert.deepEqual(f.events, []);
+  }
 });
 
 test('取消首次设置直接关闭，取消已完成目标上的新建只返回详情', async t => {

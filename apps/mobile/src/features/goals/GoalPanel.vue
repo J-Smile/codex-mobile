@@ -33,10 +33,13 @@ const formOpen = ref(false);
 const objective = ref('');
 const tokenBudget = ref<string | number>('');
 const objectiveInput = ref<HTMLTextAreaElement>();
+const goalContent = ref<HTMLElement>();
+const closeButton = ref<HTMLButtonElement>();
 const editButton = ref<HTMLButtonElement>();
 const feedback = ref<HTMLElement>();
 const shownGoal = computed(() => goal.value || completedGoal.value);
 const editingExisting = computed(() => !!goal.value && goal.value.status !== 'complete');
+const showStartGoal = computed(() => !formOpen.value && !editingExisting.value);
 const canResume = computed(() => !!goal.value && (['paused', 'blocked', 'usageLimited'].includes(goal.value.status)
   || (goal.value.status === 'budgetLimited' && (goal.value.tokenBudget === null || goal.value.tokenBudget > goal.value.tokensUsed))));
 const budgetNumber = computed(() => tokenBudget.value === '' ? null : Number(tokenBudget.value));
@@ -47,20 +50,57 @@ let reader: AbortController | undefined;
 let creatingThread = false;
 let creatingThreadId = '';
 
+// 聊天改名也会重新下发整个目标。同值推送复用上次快照，避免盖过面板刚读到的结果。
+function goalSnapshot(field: 'goal' | 'completedGoal') {
+  return computed<ThreadGoal | null | undefined>(previous => {
+    const value = props.open ? props[field] : undefined;
+    if (!value) return value;
+    if (previous && matchesGoal(value, previous.threadId, previous) && value.status === previous.status
+      && value.tokensUsed === previous.tokensUsed && value.timeUsedSeconds === previous.timeUsedSeconds
+      && value.createdAt === previous.createdAt && value.updatedAt === previous.updatedAt) return previous;
+    return { ...value };
+  });
+}
+const liveGoal = goalSnapshot('goal');
+const liveCompleted = goalSnapshot('completedGoal');
+
 function formInput(): GoalInput {
   const input: GoalInput = { objective: objective.value.trim() };
   if (budgetNumber.value !== null || editingExisting.value) input.tokenBudget = budgetNumber.value;
   return input;
 }
 
+async function focusFeedback(lifetime?: AbortController) {
+  await nextTick();
+  if (props.open && (!lifetime || (reader === lifetime && !lifetime.signal.aborted))) feedback.value?.focus({ preventScroll: true });
+}
+
+function focusedGoalElement() {
+  if (typeof document === 'undefined') return;
+  const active = document.activeElement;
+  return active && active !== document.body && active !== document.documentElement && goalContent.value?.contains(active)
+    ? active as HTMLElement : undefined;
+}
+
+function restoreEntryFocus(previous?: HTMLElement) {
+  if (!previous) return;
+  void nextTick(() => {
+    if (!props.open || !editButton.value || typeof document === 'undefined') return;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== previous) return;
+    editButton.value.focus({ preventScroll: true });
+  });
+}
+
 async function load(preserveDraft = false, submitted?: GoalInput) {
   if (!props.open) return;
+  if (preserveDraft && loadError.value) closeButton.value?.focus();
   reader?.abort();
   const controller = new AbortController();
   reader = controller;
   const threadId = props.threadId;
-  const parentGoal = props.goal;
-  const parentCompleted = props.completedGoal;
+  const parentGoal = liveGoal.value;
+  const parentCompleted = liveCompleted.value;
   // 手动重读时表单仍保留本次提交值，创建聊天时的草稿可能已经过时。
   if (preserveDraft && formOpen.value && !submitted) submitted = formInput();
   loading.value = true;
@@ -75,9 +115,9 @@ async function load(preserveDraft = false, submitted?: GoalInput) {
       if (!service.ready) throw new Error('目标服务尚未就绪，请重试。');
     }
     if (controller.signal.aborted) return;
-    goal.value = threadId && props.goal !== parentGoal && props.goal !== undefined ? props.goal : state.goal;
-    completedGoal.value = threadId && props.completedGoal !== parentCompleted && props.completedGoal !== undefined
-      ? props.completedGoal : state.completedGoal ?? null;
+    goal.value = threadId && liveGoal.value !== parentGoal && liveGoal.value !== undefined ? liveGoal.value : state.goal;
+    completedGoal.value = threadId && liveCompleted.value !== parentCompleted && liveCompleted.value !== undefined
+      ? liveCompleted.value : state.completedGoal ?? null;
     const intended = submitted ?? props.pendingGoal;
     if (intended && matchesGoal(shownGoal.value, threadId, intended)) {
       formOpen.value = false;
@@ -93,7 +133,10 @@ async function load(preserveDraft = false, submitted?: GoalInput) {
   } catch (failure) {
     if (!controller.signal.aborted) loadError.value = (failure as Error).message;
   } finally {
-    if (!controller.signal.aborted) loading.value = false;
+    if (!controller.signal.aborted) {
+      loading.value = false;
+      if (loadError.value) await focusFeedback(controller);
+    }
   }
 }
 
@@ -103,18 +146,23 @@ watch([() => props.open, () => props.threadId], ([open, threadId]) => {
   creatingThread = false;
   busy.value = '';
   if (!open) return;
-  goal.value = props.goal ?? null;
-  completedGoal.value = props.completedGoal ?? null;
+  goal.value = liveGoal.value ?? null;
+  completedGoal.value = liveCompleted.value ?? null;
   formOpen.value = false;
   void load();
 }, { immediate: true });
-watch(() => props.open ? [props.goal, props.completedGoal] : null, state => {
-  if (!state) return;
-  const [value, completed] = state;
-  if (value !== undefined) goal.value = value;
-  if (completed !== undefined) completedGoal.value = completed;
-  if (value?.status === 'complete' && ready.value && busy.value !== 'saving') formOpen.value = false;
-}, { deep: true });
+watch(liveGoal, value => {
+  if (value === undefined) return;
+  const previousFocus = focusedGoalElement();
+  goal.value = value;
+  if (value?.status === 'complete' && ready.value && busy.value !== 'saving') {
+    formOpen.value = false;
+    restoreEntryFocus(previousFocus);
+  } else if (value === null && !formOpen.value) restoreEntryFocus(previousFocus);
+});
+watch(liveCompleted, value => {
+  if (value !== undefined) completedGoal.value = value;
+});
 watch(objectiveInput, (field, _, cleanup) => {
   if (!props.open || !field) return;
   if (props.anchor && !actionError.value) field.focus({ preventScroll: true });
@@ -180,7 +228,7 @@ async function save() {
       creatingThread = false;
       busy.value = '';
       await load(true, input);
-    }
+    } else await focusFeedback(lifetime);
   } finally {
     if (reader === lifetime) { creatingThread = false; busy.value = ''; }
   }
@@ -199,7 +247,12 @@ async function setStatus(status: 'active' | 'paused') {
     goal.value = state.goal;
     completedGoal.value = state.completedGoal ?? null;
     emit('changed', { threadId, ...state });
-  } catch (failure) { if (!lifetime?.signal.aborted) actionError.value = (failure as Error).message; }
+  } catch (failure) {
+    if (!lifetime?.signal.aborted) {
+      actionError.value = (failure as Error).message;
+      await focusFeedback(lifetime);
+    }
+  }
   finally { if (reader === lifetime) busy.value = ''; }
 }
 
@@ -216,7 +269,12 @@ async function endGoal() {
     completedGoal.value = state.completedGoal ?? null;
     emit('changed', { threadId, ...state });
     emit('close');
-  } catch (failure) { if (!lifetime?.signal.aborted) actionError.value = (failure as Error).message; }
+  } catch (failure) {
+    if (!lifetime?.signal.aborted) {
+      actionError.value = (failure as Error).message;
+      await focusFeedback(lifetime);
+    }
+  }
   finally { if (reader === lifetime) busy.value = ''; }
 }
 </script>
@@ -225,14 +283,15 @@ async function endGoal() {
   <component :is="anchor ? DesktopComposerPopover : NativeSheet" :anchor="anchor" :open="open" :labelledby="titleId" :dismissible="!busy"
     :panel-class="anchor ? 'goal-panel' : 'settings-modal goal-panel'" :label="anchor ? '目标' : undefined"
     @close="emit('close')" @after-close="emit('after-close')">
-    <section class="goal-content" :class="{ 'settings-modal': anchor }" @focusin="($event.target as HTMLElement).scrollIntoView({ block: 'nearest' })">
-    <header class="modal-heading"><h2 :id="titleId">目标</h2><button type="button" class="icon-button" aria-label="关闭目标" :disabled="!!busy" @click="emit('close')"><Close /></button></header>
+    <section ref="goalContent" class="goal-content" :class="{ 'settings-modal': anchor }" @focusin="($event.target as HTMLElement).scrollIntoView({ block: 'nearest' })">
+    <header class="modal-heading"><h2 :id="titleId">目标</h2><button ref="closeButton" type="button" class="icon-button" aria-label="关闭目标" :disabled="!!busy" @click="emit('close')"><Close /></button></header>
     <p v-if="loading" class="goal-description" role="status">{{ threadId ? '正在读取目标…' : '正在连接目标服务…' }}</p>
     <div v-else-if="!ready" class="goal-read-error">
       <p ref="feedback" class="error-text" role="alert" tabindex="-1">{{ loadError }}</p>
       <button type="button" class="secondary-button" @click="load(true)"><Refresh />重新读取目标</button>
     </div>
     <template v-else>
+      <p v-if="actionError" ref="feedback" class="error-text" role="alert" tabindex="-1">{{ actionError }}</p>
       <template v-if="shownGoal && !formOpen">
         <div class="goal-overview">
           <p class="goal-status" :data-status="shownGoal.status" role="status">{{ goalStatusLabels[shownGoal.status] }}</p>
@@ -249,15 +308,14 @@ async function endGoal() {
         <p v-if="goal?.status === 'budgetLimited'" class="goal-description">{{ canResume ? '预算已调整，可以继续目标。' : '预算已用完，调整预算后再继续。' }}</p>
         <p v-else-if="goal?.status === 'usageLimited'" class="goal-description">用量恢复后可以继续目标。</p>
         <p v-else-if="goal?.status === 'blocked'" class="goal-description">处理阻碍后，可以继续这个目标。</p>
-        <p v-if="actionError" ref="feedback" class="error-text" role="alert" tabindex="-1">{{ actionError }}</p>
         <div v-if="goal && goal.status !== 'complete'" class="goal-actions" :aria-busy="!!busy">
           <button v-if="goal.status === 'active'" type="button" class="primary-button" :disabled="!!busy" @click="setStatus('paused')"><Loading v-if="busy === 'pausing'" class="is-spin" /><VideoPause v-else />{{ busy === 'pausing' ? '正在暂停…' : '暂停目标' }}</button>
           <button v-else-if="canResume" type="button" class="primary-button" :disabled="!!busy" @click="setStatus('active')"><Loading v-if="busy === 'resuming'" class="is-spin" /><VideoPlay v-else />{{ busy === 'resuming' ? '正在继续…' : '继续目标' }}</button>
           <button ref="editButton" type="button" class="secondary-button" :disabled="!!busy" @click="edit()"><EditPen />编辑目标</button>
           <button type="button" class="text-button goal-end" :disabled="!!busy" @click="endGoal">{{ busy === 'ending' ? '正在结束…' : '结束目标' }}</button>
         </div>
-        <button v-else ref="editButton" type="button" class="primary-button goal-new" :disabled="!!busy" @click="edit(true)">开始新目标</button>
       </template>
+      <button v-if="showStartGoal" ref="editButton" type="button" class="primary-button goal-new" :disabled="!!busy" @click="edit(true)">开始新目标</button>
       <form v-if="formOpen" :aria-busy="busy === 'saving'" @submit.prevent="save">
         <p v-if="waitingForTurn" class="goal-description" role="status">聊天已创建，正在确认首条消息。</p>
         <label :for="titleId + '-objective'">{{ editingExisting ? '目标内容' : '希望完成什么' }}</label>
@@ -265,7 +323,6 @@ async function endGoal() {
         <label :for="titleId + '-budget'">Token 预算<span class="goal-optional">选填</span></label>
         <input :id="titleId + '-budget'" v-model="tokenBudget" type="number" min="1" step="1" inputmode="numeric" :disabled="!!busy" :aria-invalid="!budgetValid" :aria-describedby="titleId + '-budget-hint'" placeholder="不设预算" />
         <p :id="titleId + '-budget-hint'" class="goal-description">{{ budgetValid ? editingExisting ? '留空会取消当前预算。' : '留空不设置 Token 预算。' : '请输入正整数，或留空不设预算。' }}</p>
-        <p v-if="actionError" ref="feedback" class="error-text" role="alert" tabindex="-1">{{ actionError }}</p>
         <div class="goal-form-actions">
           <button type="submit" class="primary-button" :disabled="!canSave"><Loading v-if="busy === 'saving'" class="is-spin" />{{ busy === 'saving' ? '正在保存…' : editingExisting ? '保存目标' : '设置目标' }}</button>
           <button type="button" class="text-button" :disabled="!!busy" @click="cancelEdit">取消</button>
