@@ -12,6 +12,9 @@ const thread = { id: 'reply-layout-chat', title: '隔离问题布局聊天', sta
 const project = { projectId: 'reply-layout-project', label: '隔离问题布局项目' };
 const capabilities = { readLive: true, send: true, interactions: true, native: false, create: false,
   images: false, queue: false, catalog: false, settings: false, goals: false, interrupt: false };
+const queue = { revision: 'short-queue', messages: [1, 2, 3].map(index => ({
+  id: String(index), prompt: `合成队列消息 ${index}`, status: 'queued',
+})) };
 const interaction = { id: 'reply-layout-request', turnId: 'reply-layout-turn', kind: 'questions',
   title: '隔离问题', message: '', replySupported: true, skipSupported: false, questions: [{
     id: 'choice', header: '回归问题', question: '请选择一个合成选项，或填写自己的答案以验证长内容下的布局。', secret: false,
@@ -37,12 +40,13 @@ const server = http.createServer(async (request, response) => {
     if (url.pathname === '/api/operations') return json({ operations: [], results: [] });
     if (url.pathname === '/api/projects') return json({ projects: current.capabilities.create ? [project] : [], capabilities: current.capabilities });
     if (url.pathname === '/api/threads') return json({ threads: [thread], nextCursor: null });
+    if (current.queue && request.method === 'GET' && url.pathname === `/api/threads/${thread.id}/queue`) return json(current.queue);
     if (url.pathname === '/api/update-settings') return json({ configured: false, source: null, version: '0.3.28', mode: 'automatic' });
     if (url.pathname.endsWith('/events')) {
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       current.stream = response;
       current.snapshot = { thread, turns: [], nextCursor: null, connection: 'live', capabilities: current.capabilities,
-        firstTurnPending: false, interactions: [interaction] };
+        firstTurnPending: false, interactions: [interaction], queue: current.queue };
       response.write('event: snapshot\ndata: ' + JSON.stringify(current.snapshot) + '\n\n');
       return;
     }
@@ -92,15 +96,45 @@ async function waitDock(page, inert) {
   }, inert);
 }
 
+async function checkShortQueue(page, viewport, reopen) {
+  await page.setViewportSize(viewport);
+  await page.locator('.composer-region.short-keyboard').waitFor();
+  const edit = page.getByRole('button', { name: '编辑第 1 条消息', exact: true });
+  const send = page.getByRole('button', { name: '加入队列', exact: true });
+  // 直接使用屏幕坐标，防止自动滚动把被遮住的按钮移到可点位置。
+  for (const [button, label] of [[send, '加入队列'], [reopen, '重新展开问题'], [edit, '队列编辑']]) {
+    await visibleBounds(button, viewport, label);
+    assert.ok(await button.evaluate(element => {
+      const { x, y, width, height } = element.getBoundingClientRect();
+      return width >= 44 && height >= 44 && [1, height / 2, height - 1].every(offset =>
+        element.contains(document.elementFromPoint(x + width / 2, y + offset)));
+    }), `${label}的触摸区不能被相邻控件覆盖`);
+  }
+  const box = await edit.boundingBox();
+  await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+  const editor = page.getByRole('textbox', { name: '待执行内容', exact: true });
+  await editor.waitFor();
+  assert.equal(await editor.inputValue(), queue.messages[0].prompt);
+  assert.equal(await page.locator('.composer-region.question-mode').count(), 0, '编辑队列不能展开待回复问题');
+}
+
 const browser = await chromium.launch({ headless: true });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 try {
-  for (const viewport of [{ width: 402, height: 874 }, { width: 874, height: 402 }, { width: 1280, height: 900 }]) {
-   for (const scenario of ['reply-layout-draft-and-short-viewport', 'reply-layout-new-chat-clears-view']) {
-    const shortened = { width: viewport.width, height: Math.min(420, viewport.height - 140) };
+  for (const [viewport, queueHeight] of [
+    [{ width: 402, height: 874 }], [{ width: 874, height: 402 }], [{ width: 1280, height: 900 }],
+    [{ width: 568, height: 320 }, 168], [{ width: 667, height: 375 }, 198],
+  ]) {
+   const scenarios = queueHeight ? ['reply-layout-short-queue'] : ['reply-layout-draft-and-short-viewport', 'reply-layout-new-chat-clears-view'];
+   for (const scenario of scenarios) {
+    const shortened = { width: viewport.width, height: queueHeight ?? Math.min(420, viewport.height - 140) };
     const newChat = scenario === 'reply-layout-new-chat-clears-view';
     current = { scenario, viewport, submissions: 0, capabilities: { ...capabilities, create: newChat } };
+    if (queueHeight) {
+      current.queue = queue;
+      Object.assign(current.capabilities, { queue: true, queueEdit: true, queueStart: true });
+    }
     const context = await browser.newContext({ viewport, hasTouch: true, isMobile: viewport.width < 900,
       serviceWorkers: 'block', reducedMotion: 'reduce' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
@@ -114,6 +148,7 @@ try {
       viewport, shortened, status: 'passed' };
     try {
       await page.goto(origin + '/?thread=' + thread.id);
+      if (queueHeight) await page.addStyleTag({ content: ':root { --safe-left: 44px; --safe-right: 44px; --safe-bottom: 21px; }' });
       const dock = page.locator('.composer-dock');
       const close = page.getByRole('button', { name: '收起待回复的问题', exact: true });
       const reopen = page.getByRole('button', { name: '有问题待回复', exact: true });
@@ -143,17 +178,25 @@ try {
         assert.equal(activity.filter(call => call.method === 'POST').length, 0, '新建草稿与视图切换不自动创建或回复');
         continue;
       }
-      await visibleBounds(footer, viewport, '问题回复栏');
-      await visibleBounds(close, viewport, '收起问题按钮', true);
-      await visibleBounds(submit, viewport, '回复发送按钮', true);
-      assert.ok(await page.locator('.question-scroll').evaluate(element => element.scrollHeight > element.clientHeight), '长问题内容使用原滚动区');
-      await page.screenshot({ path: path.join(output, `reply-layout-expanded-${viewport.width}.png`) });
+      if (!queueHeight) {
+        await visibleBounds(footer, viewport, '问题回复栏');
+        await visibleBounds(close, viewport, '收起问题按钮', true);
+        await visibleBounds(submit, viewport, '回复发送按钮', true);
+        assert.ok(await page.locator('.question-scroll').evaluate(element => element.scrollHeight > element.clientHeight), '长问题内容使用原滚动区');
+        await page.screenshot({ path: path.join(output, `reply-layout-expanded-${viewport.width}.png`) });
+      }
 
       await close.click();
       await waitDock(page, false);
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
       assert.equal(await composer.innerText(), '问题出现前的普通消息草稿');
       await composer.fill('收起问题时编辑的普通消息草稿');
+      if (queueHeight) {
+        await checkShortQueue(page, shortened, reopen);
+        assert.equal(await page.locator('.composer-input').innerText(), '收起问题时编辑的普通消息草稿');
+        assert.ok(!calls.some(call => call.viewport === viewport && call.method === 'POST'), '打开编辑器不能提交消息或问题回复');
+        continue;
+      }
       await visibleBounds(reopen, viewport, '重新展开问题按钮', true);
       await reopen.click();
       await waitDock(page, true);

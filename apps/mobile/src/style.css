@@ -253,7 +253,6 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .composer-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
 .composer-status-actions { display: flex; flex-wrap: wrap; gap: 4px 8px; }
 .composer-status-actions > button { min-height: 44px; padding-inline: 8px; }
-.question-mode .composer-support { overflow: hidden; }
 .composer-region.question-mode .message-queue { max-height: min(88px, 36dvh); }
 .composer-dock { display: grid; grid-template-rows: 1fr; flex: 0 1 auto; min-height: var(--composer-min-height); margin-inline: calc(var(--composer-gutter) - var(--workspace-gutter)); opacity: 1; transition: grid-template-rows 240ms var(--motion-ease), opacity 160ms ease; }
 .composer-dock-content { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
@@ -268,8 +267,30 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .goal-summary > svg:last-child { width: 12px; height: 12px; color: var(--muted); }
 .composer-support > .pending-interactions { flex: 0 0 auto; min-height: 0; width: 100%; max-width: 780px; margin: 0 auto 8px; overflow: hidden; }
 .composer-support:has(> .pending-interactions.has-pending.is-minimized.keyboard-open) { min-height: 56px; }
-.composer-support > .pending-interactions.has-pending.is-minimized.keyboard-open { position: sticky; bottom: 0; z-index: 1; }
-.question-mode .composer-support > .pending-interactions { flex-shrink: 1; }
+.composer-support:not(:has(> .message-queue:not(.desktop-queue))) > .pending-interactions.has-pending.is-minimized.keyboard-open { position: sticky; bottom: 0; z-index: 1; }
+.question-mode .composer-support > .pending-interactions { flex-shrink: 1; min-height: 100px; }
+.composer-region.keyboard-open .message-queue:not(.desktop-queue) { min-height: 46px; margin-bottom: 0; }
+/* 短横屏的键盘上方只够两行。队列与待回复入口并排，输入和工具共用下一行。 */
+@media (min-width: 500px) {
+  .app-shell:not(.desktop-workspace) .short-keyboard:not(.question-mode):has(.message-queue, .pending-interactions.has-pending) {
+    --composer-min-height: 52px;
+    --composer-gutter: 8px;
+    --workspace-gutter: 8px;
+    padding-block: 4px;
+    & .composer { flex-direction: row; padding: 4px 6px; }
+    & .composer-content { justify-content: safe center; }
+    & .composer-toolbar { position: static; max-width: 72%; align-self: center; }
+    & .composer-support:has(> .message-queue):has(> .pending-interactions.has-pending.is-minimized) {
+      flex-flow: row wrap;
+      align-items: start;
+      column-gap: 4px;
+      min-height: 54px;
+      & > * { flex-basis: 100%; }
+      & > .message-queue { flex: 1 1 244px; max-height: 46px; padding-inline: 4px; border: 1px solid var(--border); border-radius: 18px; }
+      & > .pending-interactions { flex: 1 1 210px; margin-bottom: 0; }
+    }
+  }
+}
 .chat-pane:has(.short-keyboard, .pending-interactions.keyboard-open.is-replying) .conversation-scroll { --conversation-inset-start: 0px; --conversation-inset-end: 0px; }
 .composer-notice { max-width: 780px; margin: 0 auto 7px; padding: 0 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .composer-parent-link { display: inline-flex; align-items: center; gap: 5px; min-height: 44px; }

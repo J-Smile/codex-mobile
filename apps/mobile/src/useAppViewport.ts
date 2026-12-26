@@ -9,7 +9,10 @@ export function useAppViewport(options: {
   const shortKeyboardViewport = ref(false);
   const viewport = window.visualViewport;
   const root = document.documentElement;
+  const touch = matchMedia('(any-pointer: coarse)');
   let width = 0, height = 0, restingHeight = 0;
+  let orientation: OrientationType | undefined;
+  let previousViewport: { width: number; height: number } | undefined;
   let frame = 0, settleTimer = 0;
   let closingKeyboard = false;
 
@@ -27,10 +30,20 @@ export function useAppViewport(options: {
     const widthChanged = nextWidth !== width;
     const focused = document.activeElement as HTMLElement | null;
     const editing = focused?.isContentEditable || focused?.matches('input, textarea, select');
-    // resizes-content 下布局视口也会随键盘缩小，基准只沿用同一宽度的无键盘高度。
-    const baseline = widthChanged ? layoutHeight : Math.max(layoutHeight, restingHeight);
-    const open = !!(editing || closingKeyboard) && baseline - visibleHeight > 100;
+    if (widthChanged) {
+      const nextOrientation = window.screen?.orientation?.type;
+      // 旋转时键盘可能已压缩新方向的布局。优先取上次同宽的高度，首次旋转用原宽度估算。
+      const rotatedHeight = previousViewport?.width === nextWidth ? previousViewport.height : width;
+      previousViewport = { width, height: restingHeight };
+      restingHeight = keyboardOpen.value && nextOrientation !== orientation ? rotatedHeight : layoutHeight;
+      orientation = nextOrientation;
+    }
+    // 只有触屏需要用历史高度识别 resizes-content，普通桌面缩窗随当前布局变化。
+    const baseline = touch.matches ? Math.max(layoutHeight, restingHeight) : layoutHeight;
+    // 触屏键盘在横屏会分两次各缩短约 96px，等到超过 100px 会漏掉第一段。
+    const open = !!(editing || closingKeyboard) && baseline - visibleHeight >= 96;
     if (open) {
+      restingHeight = baseline;
       const top = Math.min(Math.max(0, viewport?.offsetTop || 0), Math.max(0, layoutHeight - visibleHeight));
       root.style.setProperty('--app-height', `${visibleHeight}px`);
       root.style.setProperty('--viewport-top', `${top}px`);

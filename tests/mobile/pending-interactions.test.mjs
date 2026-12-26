@@ -423,6 +423,11 @@ test('回复已投递但未确认时保留卡片答案，重复点击不再提�
 test('不可回复或断线卡片不占用普通输入，连接恢复仍保留答案', async t => {
   const f = fixture(t, [question()]);
   f.app.draft.value.text.details = '尚未提交';
+  f.app.responseBody.value = {
+    scrollTo() {},
+    closest: selector => selector === '[inert]' ? {} : null,
+    scrollIntoView() { assert.fail('离开聊天后不能将页面滚回问题卡片'); },
+  };
   f.props.disabled = true;
   f.props.unavailableReason = '当前连接不支持在手机回复';
   await settled();
@@ -525,6 +530,118 @@ test('HTTP 在途释放普通输入，下一问题优先，完成后待确认请
   f.app.draft.value.minimized = false; await f.app.minimize();
   assert.equal(f.app.draft.value.minimized, true);
   await f.app.submit(); assert.equal(f.calls.length, 1);
+});
+
+test('审批发送中释放普通输入并禁止重复提交，失败定位错误，重试成功清理且旧快照不复活', async t => {
+  const approval = { id: 'command', turnId: 'turn', kind: 'approval', title: '允许执行此命令？', replySupported: true };
+  let reject;
+  const f = fixture(t, [approval], count => count === 1
+    ? new Promise((_, fail) => { reject = fail; })
+    : { resolved: true });
+  const scrolls = [];
+  f.app.panel.value = { scrollTop: 0, scrollHeight: 170 };
+  f.app.responseBody.value = { scrollTo: options => scrolls.push(options.top) };
+  const sending = f.app.submit();
+  await settled();
+  assert.deepEqual(f.events.at(-1)[1], { pending: true, expanded: false });
+  assert.equal(f.app.draft.value.busy, true);
+  await f.app.submit('decline');
+  assert.equal(f.calls.length, 1);
+  reject(Object.assign(new Error('未投递，请重试'), { outcome: 'not-dispatched' }));
+  await sending; await settled();
+  assert.deepEqual(scrolls, [0]);
+  assert.equal(f.app.panel.value.scrollTop, 170);
+  assert.equal(f.app.draft.value.error, '未投递，请重试');
+  assert.equal(f.app.inactive.value, false);
+  assert.deepEqual(f.events.at(-1)[1], { pending: true, expanded: true });
+  await f.app.submit(); await settled();
+  assert.deepEqual(f.calls.map(call => JSON.parse(call.body)), [{ decision: 'accept' }, { decision: 'accept' }]);
+  assert.deepEqual(f.events.at(-1)[1], { pending: false, expanded: false });
+  f.props.interactions = [{ ...approval }]; await settled();
+  assert.equal(f.app.active.value, undefined);
+});
+
+test('表单失败后撤销回复权限，优先展示当前限制，恢复后保留错误和原值供重试', async t => {
+  const form = { id: 'form', turnId: 'turn', kind: 'form', title: '确认信息', replySupported: true,
+    fields: [{ name: 'enabled', type: 'boolean', label: '启用', required: false }] };
+  const f = fixture(t, [form], count => {
+    if (count === 1) throw Object.assign(new Error('明确未投递'), { outcome: 'not-dispatched' });
+    return { resolved: true };
+  });
+  const scrolls = [];
+  f.app.responseBody.value = {
+    scrollTo: options => scrolls.push(options.top),
+    closest: () => null,
+    scrollIntoView: options => scrolls.push(options.block),
+  };
+  f.app.draft.value.fields.enabled = false;
+  await f.app.submit(); await settled();
+  assert.equal(f.app.replyNotice.value, '明确未投递');
+  f.props.unavailableReason = '请在电脑上处理';
+  f.props.disabled = true; await settled();
+  assert.equal(f.app.replyNotice.value, '请在电脑上处理');
+  assert.deepEqual(scrolls, [0, 0, 'nearest']);
+  assert.equal(f.events.at(-1)[1].expanded, false);
+  await f.app.submit('decline');
+  assert.equal(f.calls.length, 1);
+  f.props.disabled = false; await settled();
+  assert.equal(f.app.replyNotice.value, '明确未投递');
+  assert.equal(f.events.at(-1)[1].expanded, true);
+  await f.app.submit(); await settled();
+  assert.deepEqual(f.calls.map(call => JSON.parse(call.body)), [
+    { action: 'accept', content: { enabled: false } },
+    { action: 'accept', content: { enabled: false } },
+  ]);
+  assert.equal(f.app.active.value, undefined);
+});
+
+test('审批在途自动展示下一项，开始作答后旧审批失败不切回或滚动当前问题', async t => {
+  const approval = { id: 'command', turnId: 'turn', kind: 'approval', title: '确认命令', replySupported: true };
+  let reject;
+  const f = fixture(t, [approval, question()], () => new Promise((_, fail) => { reject = fail; }));
+  const sending = f.app.submit();
+  await settled();
+  const answer = f.app.draft.value;
+  assert.equal(f.app.active.value.id, 'request-1');
+  f.app.keepFocusedRequest();
+  answer.text.choice = '第二项仍在填写';
+  const scrolls = [];
+  f.app.responseBody.value = { scrollTo: options => scrolls.push(options.top) };
+  reject(Object.assign(new Error('审批未投递'), { outcome: 'not-dispatched' }));
+  await sending; await settled();
+  assert.equal(f.app.active.value.id, 'request-1');
+  assert.equal(f.app.draft.value, answer);
+  assert.equal(f.app.replyNotice.value, '');
+  assert.deepEqual(scrolls, []);
+  await f.app.selectRequest({ target: { value: approval.id } });
+  assert.equal(f.app.replyNotice.value, '审批未投递');
+  assert.equal(f.app.inactive.value, false);
+  await f.app.selectRequest({ target: { value: 'request-1' } });
+  assert.equal(f.app.draft.value.text.choice, '第二项仍在填写');
+  assert.equal(f.calls.length, 1);
+});
+
+test('同聊天切换问题与审批，拒绝回执只清理审批，返回原题保留输入和选择器焦点', async t => {
+  const approval = { id: 'permission', turnId: 'turn', kind: 'approval', title: '允许本轮任务访问？', replySupported: true };
+  const f = fixture(t, [question(), approval]);
+  let focused = 0;
+  f.app.requestPicker.value = { focus() { focused++; } };
+  f.app.selectOption(1);
+  await f.app.changeQuestion(1);
+  f.app.draft.value.text.details = '问题草稿';
+  await f.app.selectRequest({ target: { value: approval.id } });
+  assert.equal(focused, 1);
+  assert.equal(f.app.active.value.id, approval.id);
+  assert.equal(f.calls.length, 0);
+  await f.app.submit('decline'); await settled();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].url, '/api/threads/isolated-chat/interactions/permission');
+  assert.deepEqual(JSON.parse(f.calls[0].body), { decision: 'decline' });
+  assert.deepEqual(f.app.replies.visible.map(entry => entry.id), ['request-1']);
+  assert.equal(f.app.question.value.id, 'details');
+  assert.equal(f.app.draft.value.text.details, '问题草稿');
+  assert.equal(f.app.draft.value.choices.choice, 1);
+  assert.deepEqual(f.events.at(-1)[1], { pending: true, expanded: true });
 });
 
 test('桌面只读请求不挡可答问题，处理后仍可查看原只读请求', async t => {
