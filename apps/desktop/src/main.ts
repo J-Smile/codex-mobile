@@ -68,7 +68,7 @@ document.querySelector('#app')!.insertAdjacentHTML('beforeend', `
         </section>
         <section id="settings-appearance" class="settings-panel" aria-labelledby="appearance-title" hidden>
           <header class="settings-heading"><h2 id="appearance-title">外观</h2></header>
-          <div id="theme-preferences" class="settings-group" data-feedback>
+          <div id="theme-preferences" class="settings-group">
             <fieldset class="theme-options"><legend>主题</legend><div class="theme-choices">
               ${[['light', '浅色'], ['dark', '深色'], ['dopamine', '多巴胺'], ['system', '跟随系统']].map(([value, label]) => `
                 <label class="theme-choice">
@@ -78,6 +78,7 @@ document.querySelector('#app')!.insertAdjacentHTML('beforeend', `
                 </label>`).join('')}
             </div></fieldset>
             <span id="theme-current" role="status">当前：跟随系统</span>
+            <p id="theme-error" class="notice error-text" role="alert" hidden></p>
           </div>
         </section>
         <section id="settings-updates" class="settings-panel" aria-labelledby="updates-title" hidden>
@@ -564,15 +565,22 @@ for (const input of themeInputs) input.checked = input.value === (savedTheme || 
 function currentTheme() {
   return document.querySelector<HTMLInputElement>('input[name="theme"]:checked')!.value;
 }
-function applyTheme() {
+let themeVersion = 0;
+async function applyTheme() {
+  const version = ++themeVersion;
   const theme = currentTheme();
   const color = theme === 'system' ? (systemTheme.matches ? 'dark' : 'light') : theme;
   document.documentElement.dataset.theme = color;
   document.documentElement.classList.toggle('dark-theme', color === 'dark');
-  void request('set_workspace_theme', { theme, caption: captionColors() }).catch(error => {
-    element('theme-preferences').append(element('notice'));
-    feedback(errorMessage(error), true);
-  });
+  let failure = '';
+  try {
+    await request('set_workspace_theme', { theme, caption: captionColors() });
+  } catch (error) {
+    failure = errorMessage(error);
+  }
+  if (version !== themeVersion) return;
+  statusText('theme-error', failure);
+  element('theme-error').hidden = !failure;
 }
 function renderThemeChoice() {
   const selected = document.querySelector<HTMLInputElement>('input[name="theme"]:checked')!;
@@ -583,11 +591,13 @@ for (const input of themeInputs) input.addEventListener('change', () => {
   if (input.value === 'system') localStorage.removeItem('codex-mobile-desktop-theme');
   else localStorage.setItem('codex-mobile-desktop-theme', input.value);
   renderThemeChoice();
-  applyTheme();
+  void applyTheme();
 });
-systemTheme.addEventListener('change', applyTheme);
+systemTheme.addEventListener('change', () => {
+  if (currentTheme() === 'system') void applyTheme();
+});
 forcedColors.addEventListener('change', applyTheme);
-applyTheme();
+void applyTheme();
 async function updateAutostart(enabled?: boolean) {
   const toggle = field('launch-on-login');
   const retry = button('retry-autostart');

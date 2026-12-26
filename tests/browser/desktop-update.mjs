@@ -368,7 +368,14 @@ try {
   assert.equal(await page.locator('#theme-current').innerText(), '当前：多巴胺');
   assert.equal(await page.evaluate(() => localStorage.getItem('codex-mobile-desktop-theme')), 'dopamine');
   assert.deepEqual(await lastTheme(page), { theme: 'dopamine', caption: dopamineCaption });
+  const themeCallCount = () => page.evaluate(() => window.updateFixture.calls.filter(command => command === 'set_workspace_theme').length);
+  const beforeMediaChanges = await themeCallCount();
+  await page.evaluate(() => {
+    window.updateFixture.schemeChanges = 0;
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { window.updateFixture.schemeChanges++; });
+  });
   await page.emulateMedia({ colorScheme: 'dark' });
+  await page.waitForFunction(() => window.updateFixture.schemeChanges === 1);
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'dopamine');
   assert.equal(await page.locator('#theme-preferences').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(255, 251, 230)');
   assert.equal(await page.locator('[data-setting="appearance"]').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(255, 183, 207)');
@@ -381,12 +388,16 @@ try {
   assert.deepEqual(await lastTheme(themedClient), { theme: 'dopamine', caption: dopamineCaption });
   await themedClient.close();
   await page.emulateMedia({ colorScheme: 'light' });
+  await page.waitForFunction(() => window.updateFixture.schemeChanges === 2);
+  assert.equal(await themeCallCount(), beforeMediaChanges, '固定主题不因系统深浅往返而重复同步工作区');
   await page.getByRole('radio', { name: '跟随系统', exact: true }).check();
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
   assert.equal(await page.evaluate(() => localStorage.getItem('codex-mobile-desktop-theme')), null);
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
   assert.deepEqual(await lastTheme(page), { theme: 'system', caption: darkCaption });
+  assert.equal(await themeCallCount(), beforeMediaChanges + 2, '切回跟随系统和系统变暗各同步一次');
+  results.push({ id: 'HOST-035', scenario: 'fixed-theme-ignores-system-changes-until-following-system', status: 'passed' });
   await page.getByRole('radio', { name: '浅色', exact: true }).check();
   assert.equal(await page.locator('#theme-current').innerText(), '当前：浅色');
   assert.deepEqual(await lastTheme(page), { theme: 'light', caption: lightCaption });
@@ -875,7 +886,7 @@ try {
   const darkTheme = settings.locator('input[name="theme"][value="dark"]');
   await darkTheme.focus();
   await settings.keyboard.press('Space');
-  const themeError = settings.locator('#theme-preferences #notice');
+  const themeError = settings.locator('#theme-error');
   await themeError.waitFor();
   await settings.evaluate(() => window.updateFixture.finish());
   assert.equal(await darkTheme.evaluate(input => input === document.activeElement), true);
@@ -1100,6 +1111,37 @@ try {
   assert.equal(await settings.locator('#connection-summary').innerText(), '本机已连接', '成功撤销返回的新宿主状态可恢复连接摘要');
   assert.equal(await connectionError.count(), 0);
   results.push({ id: 'HOST-034', scenario: 'same-name-phone-revoke-retry-uses-full-id-and-fresh-host-state', status: 'passed' });
+
+  await settings.locator('#open-settings').click();
+  await settings.locator('#relay-name').fill('待保存名称');
+  await settings.evaluate(() => { window.updateFixture.failure = 'configure_relay'; });
+  await settings.locator('#save-relay').click();
+  const saveError = settings.locator('#relay-form #notice');
+  await saveError.waitFor();
+  await settings.locator('[data-setting="appearance"]').click();
+  await darkTheme.check();
+  assert.equal(await themeError.isVisible(), false, '当前主题同步成功后撤下先前的外观错误');
+  await settings.evaluate(() => { window.updateFixture.failure = 'set_workspace_theme'; });
+  await lightTheme.check();
+  assert.equal(await themeError.innerText(), '合成外观同步失败');
+  assert.match(await saveError.textContent(), /合成保存失败/);
+  await settings.evaluate(() => {
+    window.updateFixture.hold = 'set_workspace_theme';
+    window.updateFixture.failure = 'set_workspace_theme';
+  });
+  await lightTheme.focus();
+  await settings.keyboard.press('ArrowRight');
+  assert.equal(await darkTheme.isChecked(), true);
+  await settings.keyboard.press('ArrowRight');
+  assert.deepEqual(await lastTheme(settings), { theme: 'dopamine', caption: dopamineCaption });
+  assert.equal(await themeError.isVisible(), false);
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await themeError.isVisible(), false, '迟到的深色同步失败不能覆盖当前主题');
+  assert.equal(await settings.evaluate(() => document.activeElement.value), 'dopamine');
+  await settings.locator('#open-settings').click();
+  assert.equal(await settings.locator('#relay-name').inputValue(), '待保存名称');
+  assert.match(await saveError.innerText(), /合成保存失败/);
+  results.push({ id: 'HOST-036', scenario: 'theme-sync-keeps-latest-choice-and-separate-save-error', status: 'passed' });
   await settingsContext.close();
 
   assert.deepEqual(errors, [], '桌面更新页面不能产生未处理异常');
