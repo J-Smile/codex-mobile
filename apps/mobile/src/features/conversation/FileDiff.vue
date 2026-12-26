@@ -48,11 +48,15 @@ const selectedIndex = computed(() => {
   return match;
 });
 const field = ref<HTMLInputElement>();
+const note = ref<HTMLElement>();
 const comment = ref('');
 watch([code, sourceIndex, visible], ([element, index, shown], _, cleanup) => {
   if (!element || !shown || index < 0) return;
   // NativeSheet 挂载内容后才打开 dialog，隐藏时滚动定位不会生效。
-  const frame = requestAnimationFrame(() => element.children[index]?.scrollIntoView({ block: 'center' }));
+  const frame = requestAnimationFrame(() => {
+    // CollapseMotion 收起时先禁用内容，动画结束后才关闭 details。
+    if (!element.closest('[inert]')) element.children[index]?.scrollIntoView({ block: 'center' });
+  });
   cleanup(() => cancelAnimationFrame(frame));
 }, { flush: 'post' });
 function move(event: KeyboardEvent) {
@@ -68,13 +72,22 @@ function move(event: KeyboardEvent) {
   }
 }
 function select(index: number) {
-  line.value = rows.value[index];
-  void nextTick(() => field.value?.focus());
+  const selected = rows.value[index];
+  line.value = selected;
+  const origin = code.value?.children[index]?.querySelector('button');
+  void nextTick(() => {
+    if (line.value !== selected || !visible.value || code.value?.closest('[inert]')) return;
+    if (origin && typeof document !== 'undefined' && document.activeElement !== origin) return;
+    field.value?.focus();
+  });
 }
 function cancel() {
   const index = selectedIndex.value;
   const button = index < 0 ? undefined : code.value?.children[index]?.querySelector('button');
-  (button ?? code.value?.parentElement)?.focus();
+  const active = typeof document !== 'undefined' ? document.activeElement : undefined;
+  if (!code.value?.closest('[inert]') && (!active || !note.value || note.value.contains(active))) {
+    (button ?? code.value?.parentElement)?.focus();
+  }
   line.value = undefined;
   comment.value = '';
 }
@@ -88,7 +101,8 @@ function keys(event: KeyboardEvent) {
 }
 function add() {
   const entry = line.value;
-  if (!visible.value || entry?.number == null || selectedIndex.value < 0) return;
+  const element = code.value;
+  if (!element || !visible.value || element.closest('[inert]') || entry?.number == null || selectedIndex.value < 0) return;
   if (!props.addQuote?.(entry.number, entry.text, entry.kind === 'removed', comment.value.trim())) return;
   line.value = undefined;
   comment.value = '';
@@ -100,11 +114,11 @@ function add() {
   <pre v-memo="[rows, visible && !!addQuote, sourceIndex, selectedIndex]" class="diff-output" tabindex="0" aria-label="文件改动详情"><code ref="code" @keydown="move"><span
     v-for="(entry, index) in rows" :key="index" v-memo="[entry, visible && !!addQuote, index === sourceIndex, selectedIndex === index]"
     :class="['diff-line', 'diff-' + entry.kind, { 'quoted-line': index === sourceIndex }]" :data-line="entry.number"><button
-      v-if="addQuote && entry.number != null" type="button" class="line-quote" :data-line="entry.number"
+      v-if="visible && addQuote && entry.number != null" type="button" class="line-quote" :data-line="entry.number"
       :tabindex="index === firstLine ? 0 : -1" :aria-pressed="selectedIndex === index"
       :aria-label="'批注' + (entry.kind === 'removed' ? '原' : '') + '第 ' + entry.number + ' 行'"
       title="批注此行，上下键切换" @click="select(index)"></button>{{ entry.text }}{{ index < rows.length - 1 ? '\n' : '' }}</span></code></pre>
-  <div v-if="line" class="line-note" @keydown="keys">
+  <div v-if="line" ref="note" class="line-note" @keydown="keys">
     <code>{{ line.kind === 'removed' ? '原第' : '第' }} {{ line.number }} 行　{{ line.text }}</code>
     <span v-if="selectedIndex < 0" class="muted small" role="status">原行缺失或重复，批注已保留。可重新选择行号。</span>
     <input ref="field" v-model="comment" maxlength="600" aria-label="行批注" placeholder="写下意见，也可只引用原文" />

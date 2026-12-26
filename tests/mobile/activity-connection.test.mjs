@@ -2,42 +2,77 @@ import test from 'node:test';
 import { getEventListeners } from 'node:events';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { compileScript, parse } from '@vue/compiler-sfc';
+import { setImmediate } from 'node:timers/promises';
+import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
+import { requestItem } from '../../apps/mobile/src/api.ts';
+import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
 import * as presentation from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import * as subagentPresentation from '../../apps/mobile/src/features/conversation/subagentPresentation.ts';
 
 const compiled = Object.fromEntries(['ActivityGroup', 'ItemView', 'TurnView', 'FileChangeSummary'].map(name => {
   const source = readFileSync(new URL('../../apps/mobile/src/features/conversation/' + name + '.vue', import.meta.url), 'utf8');
-  const script = compileScript(parse(source).descriptor, { id: name + '-connection-test' }).content;
-  return [name, ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText];
+  const { descriptor } = parse(source);
+  const id = name + '-connection-test';
+  const script = compileScript(descriptor, { id });
+  const template = name === 'ItemView' ? compileTemplate({
+    id, filename: name + '.vue', source: descriptor.template.content,
+    compilerOptions: { bindingMetadata: script.bindings },
+  }).code : '';
+  return [name, ts.transpileModule(script.content + '\n' + template, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText];
 }));
 
 function fixture(t, component, input, requestItem) {
   const previous = { matchMedia: globalThis.matchMedia, document: globalThis.document };
   globalThis.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
-  globalThis.document = Object.assign(new EventTarget(), { hidden: false });
-  const props = (component === 'TurnView' ? vue.shallowReactive : vue.reactive)({ threadId: 'isolated-chat', theme: 'light', live: true, ...input });
-  const module = { exports: {} }, cleanup = [];
+  globalThis.document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => null });
+  const details = vue.shallowReactive(new Map());
+  const module = { exports: {} };
   new Function('require', 'module', 'exports', compiled[component])(name => {
-    if (name === 'vue') return { ...vue, useId: () => 'activity-test', onUnmounted: callback => cleanup.push(callback) };
+    if (name === 'vue') return { ...vue, useId: () => 'activity-test', onUnmounted: vue.onScopeDispose };
     if (name === './itemPresentation') return presentation;
     if (name === './subagentPresentation') return subagentPresentation;
     if (name === './useConversationHistory') return {
       useConversationDisclosure: () => vue.ref(),
-      useConversationItemDetail: () => {
-        const detail = vue.ref(), version = vue.ref();
-        return { detail, version, save(item, nextVersion) { detail.value = item; version.value = nextVersion; } };
-      },
+      useConversationItemDetail: key => ({
+        detail: vue.computed(() => details.get(key())?.item),
+        version: vue.computed(() => details.get(key())?.version),
+        save(item, version) { details.set(key(), { item, version }); },
+      }),
     };
+    if (name === './preview/MarkdownPreview.vue') return { __esModule: true, default: 'md-preview' };
+    if (name === '@element-plus/icons-vue') return { CopyDocument: 'copy-icon' };
     if (name === '../../api') return { requestItem };
     return {};
   }, module, module.exports);
-  const scope = vue.effectScope();
-  const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit() {} }));
-  t.after(() => { cleanup.forEach(callback => callback()); scope.stop(); Object.assign(globalThis, previous); });
-  return { app, props, scope };
+  function setup(values) {
+    const scope = vue.effectScope();
+    t.after(() => scope.stop());
+    const props = (component === 'TurnView' ? vue.shallowReactive : vue.reactive)({ threadId: 'isolated-chat', theme: 'light', live: true, ...values });
+    const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit() {} }));
+    const render = module.exports.render && (() => module.exports.render({}, [], props, vue.proxyRefs(app)));
+    return { app, props, scope, render };
+  }
+  t.after(() => { Object.assign(globalThis, previous); });
+  return { ...setup(input), setup };
+}
+
+function mockItemRequests(t) {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', url => {
+    const { promise, resolve } = Promise.withResolvers();
+    const { pathname, searchParams } = new URL(url, 'https://example.test');
+    requests.push({
+      pathname, version: searchParams.get('version'),
+      respond(body, status = 200) {
+        resolve(Response.json(body, { status }));
+        return setImmediate();
+      },
+    });
+    return promise;
+  });
+  return requests;
 }
 
 test('历史文件摘要和关闭的桌面浮层不监听窗口，展开、关闭和卸载按需绑定清理', async t => {
@@ -170,12 +205,15 @@ test('断线的执行摘要等待同步，保持缓存状态和展开选择，�
   assert.equal(app.label.value, '未成功 npm test');
 });
 
+function deferredAnswer(version, text = '预览') {
+  return { id: 'answer', type: 'agentMessage', text, detailsAvailable: true, detailVersion: version,
+    deferredText: { version, length: 10, tail: '' } };
+}
+
 test('长正文自动读取全文，追加不重取，迟到更正版本和切聊天回执被丢弃', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const pending = [];
-  const make = version => ({ id: 'answer', type: 'agentMessage', text: '预览', detailsAvailable: true, detailVersion: version,
-    deferredText: { version, length: 10, tail: '' } });
-  const { app, props } = fixture(t, 'ItemView', { item: make('v1') }, (...args) => new Promise(resolve => pending.push({ args, resolve })));
+  const { app, props } = fixture(t, 'ItemView', { item: deferredAnswer('v1') }, (...args) => new Promise(resolve => pending.push({ args, resolve })));
   const settle = async () => { await Promise.resolve(); await vue.nextTick(); };
   t.mock.timers.tick(0);
   assert.equal(pending.length, 1);
@@ -185,10 +223,10 @@ test('长正文自动读取全文，追加不重取，迟到更正版本和切�
   assert.equal(app.displayText.value, '完整正文🙂');
   t.mock.timers.tick(1000);
   assert.equal(pending.length, 1);
-  props.item = make('v2');
+  props.item = deferredAnswer('v2');
   await settle();
   t.mock.timers.tick(0);
-  props.item = make('v3');
+  props.item = deferredAnswer('v3');
   await settle();
   pending[1].resolve({ id: 'answer', type: 'agentMessage', text: '旧更正' });
   await settle();
@@ -200,6 +238,251 @@ test('长正文自动读取全文，追加不重取，迟到更正版本和切�
   pending[2].resolve({ id: 'answer', type: 'agentMessage', text: '上个聊天' });
   await settle();
   assert.equal(app.displayText.value, '新聊天');
+});
+
+test('切到同编号同版本的 B 后，A 的迟到失败和重新进入不会覆盖 B 或重读 B', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const input = threadId => ({ threadId, item: deferredAnswer('v1', threadId + ' 预览') });
+  const first = fixture(t, 'ItemView', input('A'), requestItem);
+  t.mock.timers.tick(0);
+  first.scope.stop();
+  const second = first.setup(input('B'));
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests.map(entry => entry.pathname), ['/api/threads/A/item', '/api/threads/B/item']);
+  await requests[1].respond({ item: { text: 'B 正文' } });
+  assert.equal(second.app.displayText.value, 'B 正文');
+  await requests[0].respond({ message: 'A 迟到失败' }, 404);
+  assert.equal(first.app.detailError.value, '');
+  assert.equal(second.app.detailError.value, '');
+  assert.equal(second.app.displayText.value, 'B 正文');
+
+  second.scope.stop();
+  const reopened = first.setup(input('A'));
+  assert.equal(reopened.app.displayText.value, 'A 预览');
+  t.mock.timers.tick(0);
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].pathname, '/api/threads/A/item');
+  await requests[2].respond({ message: 'A 当前失败' }, 404);
+  assert.equal(reopened.app.detailError.value, 'A 当前失败');
+  reopened.app.retry.value++;
+  await vue.nextTick();
+  reopened.scope.stop();
+  const restored = first.setup(input('B'));
+  t.mock.timers.tick(250);
+  assert.equal(requests.length, 3, '切走时取消 A 已排队的重试，返回 B 直接复用其全文');
+  assert.equal(restored.app.displayText.value, 'B 正文');
+  assert.equal(restored.app.detailError.value, '');
+});
+
+test('长正文重试中换版只补读新版，同版追加不自动重试，手动重试保留尾段', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const { app, props } = fixture(t, 'ItemView', { item: deferredAnswer('v1') }, requestItem);
+  t.mock.timers.tick(0);
+  await requests[0].respond({ message: '首次失败' }, 404);
+  assert.equal(app.detailError.value, '首次失败');
+  app.retry.value++;
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  props.item = deferredAnswer('v2', '新预览');
+  await vue.nextTick();
+  t.mock.timers.tick(250);
+  assert.equal(requests.length, 2);
+  await requests[1].respond({ message: '旧重试失败' }, 404);
+  assert.equal(app.detailError.value, '');
+  assert.equal(app.displayText.value, '新预览');
+  t.mock.timers.tick(0);
+  assert.equal(requests[2]?.version, 'v2');
+  await requests[2].respond({ message: '新版失败' }, 404);
+  assert.equal(app.detailError.value, '新版失败');
+  const turns = [{ id: 'turn', status: 'inProgress', items: [props.item] }];
+  props.item = mergeStreamUpdate(turns, {
+    connection: 'live', textAppends: [{ turnId: 'turn', itemId: 'answer', offset: props.item.deferredText.length, text: '🙂' }],
+  })[0].items[0];
+  await vue.nextTick();
+  t.mock.timers.tick(250);
+  assert.equal(requests.length, 3, '流式尾段不改变详情版本');
+  assert.equal(app.detailError.value, '新版失败');
+  app.retry.value++;
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  await requests[3].respond({ item: { text: '第二版完整回复已更新' } });
+  t.mock.timers.tick(250);
+  assert.deepEqual(requests.map(entry => entry.version), ['v1', 'v1', 'v2', 'v2']);
+  assert.equal(app.displayText.value, '第二版完整回复已更新🙂');
+  assert.equal(app.detailError.value, '');
+});
+
+function userMessage(text) {
+  return { id: 'user', type: 'userMessage', content: [{ type: 'text', text }, { type: 'inputText', text: '补充说明' }] };
+}
+
+function deferredMessage(detailVersion, text) {
+  return { ...userMessage(text.slice(0, 2048)), deferredBody: true, detailsAvailable: true, detailVersion };
+}
+
+function userBubble(view) {
+  const children = view.render().children[0].children;
+  const preview = children.flatMap(node => node.children)
+    .find(node => node?.type === 'md-preview' && node.props.id === 'user-' + view.props.item.id);
+  return {
+    text: preview.props['model-value'],
+    retry: children.find(node => node.type === 'button' && node.children === '重新读取完整消息'),
+  };
+}
+
+test('用户长消息重试中换版，切到同编号的 B 后只保留 B 的重试入口、正文和复制内容', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const first = fixture(t, 'ItemView', { threadId: 'A', item: deferredMessage('body:1', '旧'.repeat(6000)) }, requestItem);
+  t.mock.timers.tick(0);
+  await requests[0].respond({ message: 'A 首读失败' }, 404);
+  userBubble(first).retry.props.onClick();
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  assert.equal(userBubble(first).retry, undefined);
+
+  const full = '新'.repeat(6000) + '🙂';
+  const preview = full.slice(0, 2048) + '\n补充说明';
+  first.props.item = deferredMessage('body:2', full);
+  await vue.nextTick();
+  assert.equal(userBubble(first).text, preview);
+  await requests[1].respond({ message: '消息已更正，正在读取最新版本。' }, 409);
+  assert.equal(first.app.detailError.value, '');
+  t.mock.timers.tick(0);
+  assert.equal(requests[2].version, 'body:2');
+  first.scope.stop();
+
+  const second = first.setup({ threadId: 'B', item: deferredMessage('body:2', full) });
+  t.mock.timers.tick(0);
+  await requests[3].respond({ message: 'B 首读失败' }, 404);
+  await requests[2].respond({ message: 'A 迟到失败' }, 404);
+  t.mock.timers.tick(250);
+  assert.equal(first.app.detailError.value, '');
+  assert.equal(second.app.detailError.value, 'B 首读失败');
+  assert.equal(userBubble(second).text, preview);
+  assert.equal(second.app.userCopy.value, preview);
+  assert.equal(requests.length, 4);
+  userBubble(second).retry.props.onClick();
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  await requests[4].respond({ item: userMessage(full) });
+  t.mock.timers.tick(250);
+  assert.equal(userBubble(second).text, full + '\n补充说明');
+  assert.equal(second.app.userCopy.value, full + '\n补充说明');
+  assert.equal(userBubble(second).retry, undefined);
+  assert.deepEqual(requests.map(entry => [entry.pathname, entry.version]), [
+    ['/api/threads/A/item', 'body:1'], ['/api/threads/A/item', 'body:1'], ['/api/threads/A/item', 'body:2'],
+    ['/api/threads/B/item', 'body:2'], ['/api/threads/B/item', 'body:2'],
+  ]);
+});
+
+test('用户长消息同前缀换版不显示已缓存的旧尾段，更正为短消息时撤销排队的重试', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const prefix = '同'.repeat(6000);
+  const view = fixture(t, 'ItemView', { item: deferredMessage('body:1', prefix + '旧尾段') }, requestItem);
+  t.mock.timers.tick(0);
+  await requests[0].respond({ item: userMessage(prefix + '旧尾段') });
+  assert.equal(userBubble(view).text, prefix + '旧尾段\n补充说明');
+
+  view.props.item = deferredMessage('body:2', prefix + '新尾段');
+  await vue.nextTick();
+  assert.equal(userBubble(view).text, prefix.slice(0, 2048) + '\n补充说明');
+  t.mock.timers.tick(0);
+  await requests[1].respond({ message: '新版未保存' }, 404);
+  assert.equal(view.app.userCopy.value, prefix.slice(0, 2048) + '\n补充说明');
+  userBubble(view).retry.props.onClick();
+  await vue.nextTick();
+  view.props.item = userMessage('更正后的短消息');
+  await vue.nextTick();
+  t.mock.timers.tick(250);
+  assert.equal(userBubble(view).text, '更正后的短消息\n补充说明');
+  assert.equal(view.app.userCopy.value, '更正后的短消息\n补充说明');
+  assert.equal(view.app.detailError.value, '');
+  assert.equal(userBubble(view).retry, undefined);
+  assert.deepEqual(requests.map(entry => entry.version), ['body:1', 'body:2']);
+});
+
+test('清空聊天不发起空编号读取，重进原聊天复用在途请求，只有新实例显示失败和重试', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const reply = { question: '如何复现？', answer: '复现步骤'.repeat(2000) + '回答末尾' };
+  const full = '<send_user_message_question_reply>\n' + JSON.stringify([reply]) + '\n</send_user_message_question_reply>\n附注';
+  const item = deferredMessage('body:1', full);
+  const first = fixture(t, 'ItemView', { threadId: 'A', item }, requestItem);
+  t.mock.timers.tick(0);
+  first.scope.stop();
+  const hidden = first.setup({ threadId: '', item, live: false });
+  t.mock.timers.tick(250);
+  assert.deepEqual(requests.map(entry => entry.pathname), ['/api/threads/A/item']);
+
+  hidden.scope.stop();
+  const history = first.setup({ threadId: 'B', item, live: false });
+  t.mock.timers.tick(0);
+  await requests[1].respond({ item: userMessage(full) });
+  assert.deepEqual(history.app.userReply.value.answers, [reply]);
+  assert.equal(userBubble(history).text, '附注\n补充说明');
+  history.scope.stop();
+  const reopened = first.setup({ threadId: 'A', item, live: false });
+  t.mock.timers.tick(0);
+  assert.equal(requests.length, 2, 'A 仍在读取，重进时共用首读');
+  await requests[0].respond({ message: '正文暂未保存' }, 404);
+  assert.equal(first.app.detailError.value, '');
+  assert.equal(hidden.app.detailError.value, '');
+  assert.equal(reopened.app.detailError.value, '正文暂未保存');
+  assert.deepEqual(reopened.app.userReply.value.answers, [], 'A 的预览不应沿用 B 已解析的问答');
+  userBubble(reopened).retry.props.onClick();
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  await requests[2].respond({ item: userMessage(full) });
+  assert.deepEqual(reopened.app.userReply.value.answers, [reply]);
+  assert.equal(userBubble(reopened).text, '附注\n补充说明');
+  assert.equal(reopened.app.userCopy.value, reply.question + '\n' + reply.answer + '\n\n附注\n补充说明');
+  assert.equal(userBubble(reopened).retry, undefined);
+  assert.deepEqual(requests.map(entry => entry.pathname), ['/api/threads/A/item', '/api/threads/B/item', '/api/threads/A/item']);
+});
+
+test('工具重开复用在途读取，收起时换版和切聊天取消未开始的读取', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const command = detailVersion => ({ id: 'cmd', type: 'commandExecution', status: 'completed', detailsAvailable: true, detailVersion });
+  const first = fixture(t, 'ItemView', { threadId: 'A', item: command('v1') }, requestItem);
+  async function toggle(view, open) {
+    view.app.open.value = open;
+    await vue.nextTick();
+  }
+  await toggle(first, true);
+  t.mock.timers.tick(0);
+  await toggle(first, false);
+  await toggle(first, true);
+  t.mock.timers.tick(250);
+  assert.equal(requests.length, 1);
+  await requests[0].respond({ message: 'A 读取失败' }, 404);
+  assert.equal(first.app.detailError.value, 'A 读取失败');
+  await toggle(first, false);
+  first.props.item = command('v2');
+  await vue.nextTick();
+  t.mock.timers.tick(250);
+  assert.equal(first.app.detailError.value, '');
+  assert.equal(requests.length, 1);
+  await toggle(first, true);
+  first.scope.stop();
+
+  const second = first.setup({ threadId: 'B', item: command('v2') });
+  await toggle(second, true);
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests.map(entry => [entry.pathname, entry.version]), [
+    ['/api/threads/A/item', 'v1'], ['/api/threads/B/item', 'v2'],
+  ]);
+  await requests[1].respond({ item: { aggregatedOutput: 'B 输出' } });
+  await toggle(second, false);
+  await toggle(second, true);
+  t.mock.timers.tick(250);
+  assert.equal(requests.length, 2);
+  assert.equal(second.app.commandOutput.value, 'B 输出');
+  assert.equal(second.app.detailError.value, '');
 });
 
 test('工具运行时合并读取，同一版本完成立即补取，失败重试仍取当前版本', async t => {
@@ -231,6 +514,84 @@ test('工具运行时合并读取，同一版本完成立即补取，失败重�
   await vue.nextTick();
   assert.deepEqual(calls, ['v1', 'v2', 'v2']);
   assert.equal(app.commandOutput.value, 'v2');
+});
+
+test('活动和文件摘要共用同版详情，一处重试成功清除两处错误并取消另一处排队读取', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const path = 'src/example.ts';
+  const file = detailVersion => ({ id: 'files', type: 'fileChange', status: 'completed', detailsAvailable: true,
+    detailVersion, changes: [{ path, kind: 'update' }] });
+  const requests = mockItemRequests(t);
+  const input = { item: file('v1'), changePath: path };
+  const activity = fixture(t, 'ItemView', input, requestItem);
+  const summary = activity.setup({ ...input, initiallyExpanded: true });
+  activity.app.open.value = true;
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  assert.equal(requests.length, 1);
+  await requests[0].respond({ message: '详情暂不可用' }, 404);
+  for (const { app } of [activity, summary]) {
+    assert.equal(app.detailError.value, '详情暂不可用');
+    assert.equal(app.detailReady.value, false);
+  }
+
+  summary.app.retry.value++;
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  assert.equal(requests.length, 2);
+  assert.equal(activity.app.detailError.value, '详情暂不可用');
+  await requests[1].respond({ item: { changes: [{ path, diff: '+第一版' }] } });
+  for (const { app } of [activity, summary]) {
+    assert.equal(app.detailError.value, '');
+    assert.equal(app.item.value.changes[0].diff, '+第一版');
+  }
+
+  activity.props.item = file('v2');
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  assert.equal(requests.length, 3);
+  summary.props.item = activity.props.item;
+  await vue.nextTick();
+  assert.equal(summary.app.detailReady.value, false);
+  await requests[2].respond({ item: { changes: [{ path, diff: '+第二版' }] } });
+  t.mock.timers.tick(250);
+  assert.deepEqual(requests.map(request => request.version), ['v1', 'v1', 'v2']);
+  assert.equal(summary.app.item.value.changes[0].diff, '+第二版');
+});
+
+test('运行中换版立即清除旧错误，限频等待后仍保留当前版本的真实失败', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  const versions = [];
+  const item = { id: 'cmd', type: 'commandExecution', status: 'inProgress', detailsAvailable: true, detailVersion: 'v1' };
+  const { app, props } = fixture(t, 'ItemView', { item, initiallyExpanded: true }, async (_, id, version) => {
+    versions.push(version);
+    throw new Error(version + ' 读取失败');
+  });
+  t.mock.timers.tick(0);
+  await vue.nextTick();
+  assert.equal(app.detailError.value, 'v1 读取失败');
+  props.item = { ...item, detailVersion: 'v2' };
+  await vue.nextTick();
+  t.mock.timers.tick(249);
+  assert.equal(app.detailError.value, '');
+  assert.deepEqual(versions, ['v1']);
+  t.mock.timers.tick(1);
+  await vue.nextTick();
+  assert.deepEqual(versions, ['v1', 'v2']);
+  assert.equal(app.detailError.value, 'v2 读取失败');
+
+  app.retry.value++;
+  await vue.nextTick();
+  t.mock.timers.tick(50);
+  props.item = { ...item, detailVersion: 'v3' };
+  await vue.nextTick();
+  t.mock.timers.tick(199);
+  assert.equal(app.detailError.value, '');
+  assert.deepEqual(versions, ['v1', 'v2']);
+  t.mock.timers.tick(1);
+  await vue.nextTick();
+  assert.deepEqual(versions, ['v1', 'v2', 'v3'], '排队的 v2 重试被 v3 取代，读取窗口不重新计时');
+  assert.equal(app.detailError.value, 'v3 读取失败');
 });
 
 test('详情换版读取期间不显示旧详情或无输出占位', async t => {

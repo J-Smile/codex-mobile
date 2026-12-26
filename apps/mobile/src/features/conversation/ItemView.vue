@@ -68,7 +68,8 @@ let disposed = false;
 // 流式更新合并到同一个读取流程，执行结束时立即补取最终输出。
 function scheduleDetails() {
   clearTimeout(detailTimer);
-  if (disposed || !props.item.detailsAvailable || (!deferred.value && !open.value) || loading.value || savedDetail.version.value === props.item.detailVersion) return;
+  if (disposed || !props.threadId || !props.item.detailsAvailable || (!deferred.value && !open.value)
+    || loading.value || savedDetail.version.value === props.item.detailVersion) return;
   const delay = itemRunning(props.item) ? Math.max(0, 250 - (Date.now() - lastRequestAt)) : 0;
   detailTimer = setTimeout(loadDetails, delay);
 }
@@ -92,7 +93,14 @@ async function loadDetails() {
   }
 }
 
-watch(() => [open.value, props.threadId, props.item.id, props.item.detailVersion, retry.value], () => {
+// 失败只属于当前记录的当前版本。其他入口已读到同版详情时，一并撤销本处排队的读取。
+const detailIdentity = [() => props.threadId, () => props.item.id, () => props.item.detailVersion];
+watch([...detailIdentity, detailReady], () => {
+  detailError.value = '';
+  if (detailReady.value) clearTimeout(detailTimer);
+});
+// 同版尾段追加会替换消息对象，不应触发失败详情的隐式重试。
+watch([...detailIdentity, open, deferred, () => props.item.detailsAvailable, () => props.item.status, retry], () => {
   if (open.value) detailsOpen.value = true;
   scheduleDetails();
 }, { immediate: true });
