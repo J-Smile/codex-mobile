@@ -17,6 +17,87 @@ const capabilities = { readLive: true, catalog: true, catalogEvents: true, creat
 const archivedRows = rows.slice(-44).map(row => ({ ...row, id: 'archive-' + row.id, title: '归档' + row.title, archived: true }));
 let state;
 const errors = [], results = [];
+
+async function checkShortScreenSearch(page, viewport, list) {
+  // 只压缩可视视口，保留布局高度，模拟软键盘升降。先测命中，避免定位器自动滚动掩盖遮挡。
+  async function setVisibleHeight(height) {
+    await page.evaluate(value => {
+      if (value) Object.defineProperty(visualViewport, 'height', { configurable: true, value });
+      else delete visualViewport.height;
+      visualViewport.dispatchEvent(new Event('resize'));
+    }, height);
+    await page.waitForFunction(expected => document.querySelector('.app-shell').clientHeight === expected, height || viewport.height);
+  }
+  async function checkHit(control) {
+    assert.ok(await control.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      return rect.width >= 44 && rect.height >= 44 && rect.top >= visualViewport.offsetTop
+        && rect.top + 44 <= visualViewport.offsetTop + visualViewport.height
+        && el.contains(document.elementFromPoint(x, rect.top + 43))
+        && el.contains(document.elementFromPoint(x, rect.top + rect.height / 2));
+    }), '键盘上方应至少露出 44px，且中心能点中目标');
+  }
+
+  const filter = page.locator('.project-filter');
+  await filter.tap();
+  const picker = page.getByRole('dialog', { name: '选择项目', exact: true });
+  const findProject = picker.getByRole('searchbox', { name: '查找项目' });
+  await findProject.tap();
+  await setVisibleHeight(210);
+  await findProject.fill('项目');
+  const options = picker.locator('.settings-cluster');
+  await options.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  assert.ok(await options.evaluate(el => el.scrollTop > 0));
+  await checkHit(findProject);
+  // Chromium 的原生清除图标位于搜索框右侧，不能用聊天搜索的自定义按钮代替。
+  const field = await findProject.boundingBox();
+  await page.touchscreen.tap(field.x + field.width - 20, field.y + field.height / 2);
+  assert.equal(await findProject.inputValue(), '', '滚动后仍能轻点原生清除入口');
+  await findProject.fill('历史');
+  await setVisibleHeight(160);
+  const project = picker.getByRole('button').filter({ hasText: '历史项目' });
+  await checkHit(project);
+  await setVisibleHeight(112);
+  await checkHit(findProject);
+  await checkHit(project);
+  await project.tap();
+  await setVisibleHeight(0);
+  await page.locator('.project-filter:focus').waitFor();
+  const firstRow = list.locator('.browser-thread').first();
+  await firstRow.getByText(rows[450].title, { exact: true }).waitFor();
+  await checkHit(firstRow);
+
+  await list.evaluate(el => { el.scrollTop = 640; });
+  await page.locator('.navigation-search-launch').tap();
+  const search = page.getByRole('searchbox', { name: '搜索聊天' });
+  await search.fill('隔离聊天');
+  await setVisibleHeight(112);
+  const matches = page.locator('.search-catalog .browser-list');
+  const firstMatch = matches.locator('.browser-thread').first();
+  await firstMatch.getByText(rows[0].title, { exact: true }).waitFor();
+  await checkHit(firstMatch);
+  const clear = page.getByRole('button', { name: '清空聊天搜索' });
+  await checkHit(clear);
+  await clear.tap();
+  assert.equal(await search.inputValue(), '');
+  assert.ok(await search.evaluate(el => document.activeElement === el));
+  await search.fill('隔离聊天');
+  await firstMatch.getByText(rows[0].title, { exact: true }).waitFor();
+  await matches.evaluate(el => { el.scrollTop = 512; });
+  await setVisibleHeight(0);
+  assert.equal(await matches.evaluate(el => el.scrollTop), 512);
+  assert.ok(await search.evaluate(el => document.activeElement === el && el.value === '隔离聊天'));
+  await page.getByRole('button', { name: '取消搜索' }).tap();
+  await page.locator('.navigation-search-launch:focus').waitFor();
+  assert.equal(await filter.innerText(), '历史项目');
+  assert.equal(await list.evaluate(el => el.scrollTop), 640);
+
+  await filter.tap();
+  await picker.getByRole('button', { name: '全部项目', exact: true }).tap();
+  await page.locator('.project-filter:focus').waitFor();
+}
+
 const server = http.createServer((request, response) => {
   const url = new URL(request.url, 'http://fixture');
   const json = value => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(value)); };
@@ -114,6 +195,7 @@ try {
         const list = page.locator('.navigation-pane .browser-list');
         const firstRow = list.locator('.browser-thread').first();
         const footer = page.locator('.navigation-footer');
+        await checkShortScreenSearch(page, viewport, list);
         for (const archived of [false, true]) {
           if (archived) await page.getByRole('button', { name: '已归档', exact: true }).tap();
           await firstRow.getByText((archived ? archivedRows : rows)[0].title, { exact: true }).waitFor();
@@ -334,7 +416,10 @@ try {
         assert.equal(await input.inputValue(), '隔离聊天');
         await page.waitForFunction(top => Math.abs(document.querySelector('.search-catalog .browser-list')?.scrollTop - top) <= 1, searchTop);
         result.searchReturn = { query: await input.inputValue(), before: searchTop, after: await searchList.evaluate(element => element.scrollTop) };
+        await dialog.locator('.search-close:focus').waitFor();
         await dialog.getByRole('button', { name: '取消搜索', exact: true }).click();
+        await dialog.waitFor({ state: 'hidden' });
+        result.searchReturn.focusAfterCancel = await page.evaluate(() => document.activeElement.matches('.navigation-search-launch') ? '搜索入口' : document.activeElement.tagName);
       }
       await page.getByText('这个项目还没有聊天', { exact: true }).waitFor();
       await page.getByRole('button', { name: '查看全部项目', exact: true }).click();

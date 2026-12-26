@@ -791,6 +791,45 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .settings-row > .project-filter-label { display: grid; gap: 4px; min-width: 0; text-align: left; }
 .project-filter-label strong { font-weight: 500; }
 .project-filter-label small { overflow-wrap: anywhere; color: var(--muted); font-size: 12px; }
+/* 项目筛选始终由选项区滚动，收放键盘时保留位置和查找框的清除入口。 */
+:root:not([data-desktop-workspace]) [aria-labelledby="filter-project-title"] {
+  container: project-filter / size;
+  & .workspace-sheet { display: grid; grid-template-rows: auto auto minmax(0, 1fr); }
+  & .settings-cluster {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: max-content;
+    align-self: start;
+    max-height: 100%;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+  & .settings-action { outline-offset: -3px; }
+  & .settings-action:nth-child(-n+2) { align-self: start; min-height: 44px; }
+  & .settings-action:first-child { border-right: 1px solid var(--border); }
+  & .settings-cluster > :nth-child(n+3) { grid-column: 1 / -1; }
+  @container project-filter (max-height: 360px) {
+    & .workspace-sheet {
+      height: 100cqh;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      grid-template-rows: auto minmax(0, 1fr);
+      gap: 4px 8px;
+      padding-bottom: var(--safe-bottom-visible);
+    }
+    & .modal-heading { display: contents; }
+    & h2 { align-self: center; font-size: 16px; }
+    & .project-filter-search { grid-area: 1 / 2; min-width: 0; min-height: 44px; padding-block: 6px; margin: 0; outline-offset: -3px; }
+    & .settings-cluster { grid-column: 1 / -1; }
+  }
+  @container project-filter (max-height: 200px) {
+    & .native-sheet-handle { position: absolute; left: var(--sheet-inset); width: 44px; }
+    & h2 { margin-left: 52px; }
+  }
+  @container project-filter (max-height: 155px) and (min-width: 500px) {
+    & .settings-cluster { grid-template-columns: auto auto minmax(0, 1fr); }
+    & .settings-cluster > :nth-child(3) { grid-column: 3; }
+  }
+}
 .navigation-device { margin: 0; padding-inline: 8px; font-size: 12px; }
 .navigation-content > .thread-browser { flex: 1; min-height: 0; height: auto; }
 .navigation-content { animation: none; }

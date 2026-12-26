@@ -383,4 +383,16 @@ input::-webkit-search-cancel-button { display: none; }
   .results-stale + .browser-error { padding-block: 0; }
   .search-footer { display: none; }
 }
+@container chat-search (max-height: 150px) and (min-width: 500px) {
+  .search-catalog:not(.desktop-catalog) { display: grid; grid-template: auto minmax(0, 1fr) / auto minmax(0, 1fr); }
+  .search-catalog:not(.desktop-catalog) .search-scope {
+    grid-area: 1 / 1;
+    flex-direction: column;
+    justify-content: center;
+    gap: 0;
+    padding-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .search-catalog:not(.desktop-catalog) .browser-list { grid-column: 1 / -1; }
+}
 </style>
