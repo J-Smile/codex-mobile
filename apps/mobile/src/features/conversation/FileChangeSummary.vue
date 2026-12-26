@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, useId, watch } from 'vue';
+import { computed, reactive, ref, useId, watch } from 'vue';
 import { ArrowDown, DocumentAdd } from '@element-plus/icons-vue';
 import ItemView from './ItemView.vue';
 import { changePathLabel, turnFileChanges } from './itemPresentation';
@@ -14,8 +14,9 @@ const summaryOpen = ref(false);
 const contentId = useId();
 const content = ref<HTMLElement>();
 const trigger = ref<HTMLButtonElement>();
-const position = ref({ left: '0px', bottom: '0px', width: '0px', maxHeight: '0px' });
+const position = ref({ left: '0px', top: 'auto', bottom: '0px', width: '0px', maxHeight: '0px' });
 const expandedFiles = reactive(new Set<string>());
+let lastPositionKey = '';
 const visibleFiles = computed(() => showAll.value ? files.value : files.value.slice(0, 3));
 const counts = computed(() => {
   if (files.value.some(file => file.additions == null || file.deletions == null)) return;
@@ -24,30 +25,80 @@ const counts = computed(() => {
 function positionSummary() {
   if (!trigger.value) return;
   const rect = trigger.value.getBoundingClientRect();
-  const width = Math.min(320, innerWidth - 24);
+  const width = Math.max(0, Math.min(320, innerWidth - 24));
+  const padding = 12;
+  const viewportHeight = window.visualViewport?.height || innerHeight;
+  const positionKey = [rect.left, rect.top, rect.width, rect.height, innerWidth, viewportHeight].join(':');
+  if (positionKey === lastPositionKey) return;
+  lastPositionKey = positionKey;
+  const spaceAbove = Math.max(0, rect.top - padding);
+  const spaceBelow = Math.max(0, viewportHeight - rect.bottom - padding);
+  const above = spaceAbove >= 120 || spaceAbove >= spaceBelow;
   position.value = {
-    left: Math.max(12, Math.min(innerWidth - width - 12, rect.left + rect.width / 2 - width / 2)) + 'px',
-    bottom: innerHeight - rect.top + 8 + 'px', width: width + 'px', maxHeight: Math.max(44, Math.min(360, rect.top - 12)) + 'px',
+    left: Math.max(padding, Math.min(innerWidth - width - padding, rect.left + rect.width / 2 - width / 2)) + 'px',
+    top: above ? 'auto' : Math.max(padding, rect.bottom + 8) + 'px',
+    bottom: above ? Math.max(padding, viewportHeight - rect.top + 8) + 'px' : 'auto',
+    width: width + 'px', maxHeight: Math.max(44, Math.min(360, above ? spaceAbove : spaceBelow)) + 'px',
   };
 }
 function prepareSummary(event: Event) {
   if (!props.compact || event.target !== content.value || (event as ToggleEvent).newState !== 'open') return;
+  lastPositionKey = '';
   positionSummary();
   summaryOpen.value = true;
 }
-function closeSummary() { if (props.compact) content.value?.hidePopover(); }
+function restoreTriggerFocus(panel: HTMLElement | undefined) {
+  if (!panel || typeof document === 'undefined') return;
+  const active = document.activeElement;
+  const nodeType = active && 'nodeType' in active ? active.nodeType : 0;
+  if (nodeType && panel.contains(active)) trigger.value?.focus({ preventScroll: true });
+}
+function closeSummary() {
+  if (!props.compact) return;
+  const panel = content.value;
+  summaryOpen.value = false;
+  lastPositionKey = '';
+  panel?.hidePopover();
+  restoreTriggerFocus(panel);
+}
 function syncSummary(event: Event) {
   if (!props.compact || event.target !== content.value) return;
   summaryOpen.value = (event as ToggleEvent).newState === 'open';
   if (summaryOpen.value) content.value?.focus({ preventScroll: true });
+  else restoreTriggerFocus(content.value);
 }
 function onScroll(event: Event) {
-  if (summaryOpen.value && event.target instanceof Element && trigger.value && event.target.contains(trigger.value)) positionSummary();
+  if (!summaryOpen.value) return;
+  const target = event.target as { nodeType?: number; contains?: (node: Node) => boolean } | null;
+  if (target?.nodeType && content.value?.contains(target as Node)) return;
+  if (target?.nodeType && trigger.value && typeof target.contains === 'function' && !target.contains(trigger.value)) return;
+  positionSummary();
 }
-watch(() => [props.threadId, props.turnId], closeSummary);
-window.addEventListener('resize', closeSummary);
-window.addEventListener('scroll', onScroll, true);
-onBeforeUnmount(() => { window.removeEventListener('resize', closeSummary); window.removeEventListener('scroll', onScroll, true); });
+watch(() => files.value.map(file => file.path), paths => {
+  const current = new Set(paths);
+  for (const path of expandedFiles) if (!current.has(path)) expandedFiles.delete(path);
+  if (!paths.length) closeSummary();
+});
+if (props.compact) {
+  watch([() => props.threadId, () => props.turnId], () => {
+    expandedFiles.clear();
+    closeSummary();
+  });
+  watch([summaryOpen, content], ([open, panel], _, cleanup) => {
+    if (!open || !panel) return;
+    const controller = new AbortController();
+    window.addEventListener('resize', closeSummary, { signal: controller.signal });
+    window.addEventListener('scroll', onScroll, { capture: true, signal: controller.signal });
+    const composer = trigger.value?.closest<HTMLElement>('.composer-region');
+    const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => positionSummary()) : undefined;
+    if (trigger.value) resizeObserver?.observe(trigger.value);
+    if (composer) resizeObserver?.observe(composer);
+    cleanup(() => {
+      controller.abort();
+      resizeObserver?.disconnect();
+    });
+  });
+}
 </script>
 
 <template>
@@ -63,7 +114,7 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeSummary); wind
         <span v-if="counts" class="file-counts" title="本轮文件编辑记录的累计行数"><span class="lines-added">+{{ counts.additions }}</span><span class="lines-removed">−{{ counts.deletions }}</span></span>
       </div>
     </header>
-    <details v-for="file in (compact ? files : visibleFiles)" :key="file.path" class="file-summary-entry" @toggle="($event.target as HTMLDetailsElement).open ? expandedFiles.add(file.path) : expandedFiles.delete(file.path)">
+    <details v-for="file in (compact ? files : visibleFiles)" :key="JSON.stringify([threadId, turnId, file.path])" class="file-summary-entry" @toggle="($event.target as HTMLDetailsElement).open ? expandedFiles.add(file.path) : expandedFiles.delete(file.path)">
       <summary :title="file.path">
         <span class="file-summary-path">{{ changePathLabel(file.path, cwd) }}</span>
         <span v-if="file.additions != null && file.deletions != null" class="file-counts"><span class="lines-added">+{{ file.additions }}</span><span class="lines-removed">−{{ file.deletions }}</span></span>

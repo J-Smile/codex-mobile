@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { getEventListeners } from 'node:events';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { compileScript, parse } from '@vue/compiler-sfc';
@@ -7,7 +8,7 @@ import * as vue from 'vue';
 import * as presentation from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import * as subagentPresentation from '../../apps/mobile/src/features/conversation/subagentPresentation.ts';
 
-const compiled = Object.fromEntries(['ActivityGroup', 'ItemView', 'TurnView'].map(name => {
+const compiled = Object.fromEntries(['ActivityGroup', 'ItemView', 'TurnView', 'FileChangeSummary'].map(name => {
   const source = readFileSync(new URL('../../apps/mobile/src/features/conversation/' + name + '.vue', import.meta.url), 'utf8');
   const script = compileScript(parse(source).descriptor, { id: name + '-connection-test' }).content;
   return [name, ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText];
@@ -36,8 +37,114 @@ function fixture(t, component, input, requestItem) {
   const scope = vue.effectScope();
   const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit() {} }));
   t.after(() => { cleanup.forEach(callback => callback()); scope.stop(); Object.assign(globalThis, previous); });
-  return { app, props };
+  return { app, props, scope };
 }
+
+test('历史文件摘要和关闭的桌面浮层不监听窗口，展开、关闭和卸载按需绑定清理', async t => {
+  const previous = globalThis.window;
+  const window = new EventTarget();
+  globalThis.window = window;
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  const counts = () => ['scroll', 'resize'].map(name => getEventListeners(window, name).length);
+  const items = [{ id: 'file', type: 'fileChange', status: 'completed', changes: [{ path: 'a.vue' }] }];
+  const history = fixture(t, 'FileChangeSummary', { items });
+  assert.equal(history.app.files.value.length, 1);
+  const { app, props, scope } = fixture(t, 'FileChangeSummary', { items, compact: true, turnId: 'live' });
+  assert.deepEqual(counts(), [0, 0]);
+  const toggle = newState => app.syncSummary({ target: app.content.value, newState });
+  app.content.value = { focus() {}, hidePopover() { toggle('closed'); } };
+  toggle('open');
+  await vue.nextTick();
+  assert.deepEqual(counts(), [1, 1]);
+  window.dispatchEvent(new Event('resize'));
+  await vue.nextTick();
+  assert.deepEqual(counts(), [0, 0]);
+  toggle('open');
+  await vue.nextTick();
+  props.turnId = 'next';
+  await vue.nextTick();
+  assert.deepEqual(counts(), [0, 0]);
+  toggle('open');
+  await vue.nextTick();
+  assert.deepEqual(counts(), [1, 1]);
+  scope.stop();
+  assert.deepEqual(counts(), [0, 0]);
+});
+
+test('文件摘要同轮保留路径展开，切换轮次清理同路径旧展开', async t => {
+  const items = [{ id: 'file', type: 'fileChange', status: 'completed', changes: [{ path: 'same.ts' }] }];
+  const { app, props } = fixture(t, 'FileChangeSummary', { items, compact: true, turnId: 'turn-one' });
+  app.expandedFiles.add('same.ts');
+  await vue.nextTick();
+  assert.equal(app.expandedFiles.has('same.ts'), true);
+  props.items = [{ id: 'next-file', type: 'fileChange', status: 'completed', changes: [{ path: 'same.ts' }] }];
+  await vue.nextTick();
+  assert.equal(app.expandedFiles.has('same.ts'), true, '同轮数据更新不应清理路径展开');
+  props.turnId = 'turn-two';
+  await vue.nextTick();
+  assert.equal(app.expandedFiles.has('same.ts'), false, '跨轮同路径不得沿用旧展开');
+});
+
+test('文件摘要同轮清空先复位浮层、展开和焦点，恢复路径不读取隐藏旧详情', async t => {
+  const previousWindow = globalThis.window;
+  const window = new EventTarget();
+  globalThis.window = Object.assign(window, { innerWidth: 390, innerHeight: 640 });
+  t.after(() => { if (previousWindow === undefined) delete globalThis.window; else globalThis.window = previousWindow; });
+  const makeItems = paths => [{ id: 'file-' + paths.join('-'), type: 'fileChange', status: 'completed', changes: paths.map(path => ({ path })) }];
+  const f = fixture(t, 'FileChangeSummary', { items: makeItems(['a.ts', 'b.ts', 'c.ts', 'd.ts']), compact: true, turnId: 'turn-one' });
+  let hidden = 0, focused = 0;
+  const panel = { nodeType: 1, hidePopover() { hidden++; }, contains(node) { return node === panel; }, focus() {} };
+  f.app.content.value = panel;
+  f.app.trigger.value = { focus() { focused++; }, getBoundingClientRect() { return { left: 100, top: 500, right: 140, bottom: 540, width: 40, height: 40 }; } };
+  globalThis.document.activeElement = panel;
+  f.app.expandedFiles.add('b.ts');
+  f.app.summaryOpen.value = true;
+  await vue.nextTick();
+  assert.deepEqual(['scroll', 'resize'].map(name => getEventListeners(window, name).length), [1, 1]);
+  f.props.items = makeItems(['b.ts']);
+  await vue.nextTick();
+  assert.equal(f.app.expandedFiles.has('b.ts'), true, '同轮仍存在的路径保留展开');
+  f.props.items = [];
+  await vue.nextTick();
+  assert.equal(f.app.expandedFiles.size, 0, '同轮清空时不得保留隐藏详情展开状态');
+  assert.equal(f.app.summaryOpen.value, false, '节点卸载前必须复位浮层状态');
+  assert.equal(hidden, 1, '没有 toggle 事件时也必须主动关闭浮层');
+  assert.equal(focused, 1, '面板内焦点应回到摘要入口');
+  assert.deepEqual(['scroll', 'resize'].map(name => getEventListeners(window, name).length), [0, 0]);
+  f.props.items = makeItems(['a.ts', 'b.ts', 'c.ts']);
+  await vue.nextTick();
+  assert.equal(f.app.expandedFiles.size, 0, '恢复文件后不得自动读取已隐藏的旧详情');
+});
+
+test('文件浮层只为真实祖先滚动定位，跳过浮层内部和无关滚动', t => {
+  const previousWindow = globalThis.window;
+  const previousWidth = globalThis.innerWidth;
+  const previousHeight = globalThis.innerHeight;
+  const window = new EventTarget();
+  globalThis.window = Object.assign(window, { innerWidth: 390, innerHeight: 640 });
+  globalThis.innerWidth = 390;
+  globalThis.innerHeight = 640;
+  t.after(() => {
+    if (previousWindow === undefined) delete globalThis.window; else globalThis.window = previousWindow;
+    if (previousWidth === undefined) delete globalThis.innerWidth; else globalThis.innerWidth = previousWidth;
+    if (previousHeight === undefined) delete globalThis.innerHeight; else globalThis.innerHeight = previousHeight;
+  });
+  const f = fixture(t, 'FileChangeSummary', { items: [{ id: 'file', type: 'fileChange', status: 'completed', changes: [{ path: 'a.ts' }] }], compact: true });
+  let reads = 0;
+  const trigger = { getBoundingClientRect() { reads++; return { left: 100, top: 500, right: 140, bottom: 540, width: 40, height: 40 }; } };
+  const internal = { nodeType: 1 };
+  const panel = { contains(node) { return node === internal; } };
+  const unrelated = { nodeType: 1, contains() { return false; } };
+  const ancestor = { nodeType: 1, contains(node) { return node === trigger; } };
+  f.app.trigger.value = trigger;
+  f.app.content.value = panel;
+  f.app.summaryOpen.value = true;
+  f.app.onScroll({ target: internal });
+  f.app.onScroll({ target: unrelated });
+  assert.equal(reads, 0, '浮层内部和无关滚动不应读取入口位置');
+  f.app.onScroll({ target: ancestor });
+  assert.equal(reads, 1, '真实祖先滚动仍需读取入口位置');
+});
 
 test('断线的执行摘要等待同步，保持缓存状态和展开选择，恢复后重新显示执行状态', t => {
   const item = { id: 'cmd', type: 'commandExecution', command: 'npm test', status: 'inProgress' };
@@ -92,6 +199,37 @@ test('长正文自动读取全文，追加不重取，迟到更正版本和切�
   assert.equal(app.displayText.value, '新聊天');
 });
 
+test('工具运行时合并读取，同一版本完成立即补取，失败重试仍取当前版本', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  const calls = [];
+  const item = { id: 'cmd', type: 'commandExecution', status: 'inProgress', detailsAvailable: true, detailVersion: 'v1' };
+  const { app, props } = fixture(t, 'ItemView', { item }, async (_, id, version) => {
+    calls.push(version);
+    if (calls.length === 2) throw new Error('读取失败');
+    return { id, type: 'commandExecution', aggregatedOutput: version };
+  });
+  app.open.value = true;
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  await vue.nextTick();
+  props.item = { ...item, detailVersion: 'v2' };
+  await vue.nextTick();
+  t.mock.timers.tick(50);
+  assert.deepEqual(calls, ['v1']);
+  props.item = { ...props.item, status: 'completed' };
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  await vue.nextTick();
+  assert.deepEqual(calls, ['v1', 'v2']);
+  assert.equal(app.detailError.value, '读取失败');
+  app.retry.value++;
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  await vue.nextTick();
+  assert.deepEqual(calls, ['v1', 'v2', 'v2']);
+  assert.equal(app.commandOutput.value, 'v2');
+});
+
 test('工具等待同步不清空输出或详情展开，恢复连接后使用实际完成状态', async t => {
   const { app, props } = fixture(t, 'ItemView', { item: {
     id: 'cmd', type: 'commandExecution', command: 'npm test', status: 'inProgress', aggregatedOutput: '第一行\n仍保留的输出',
@@ -111,6 +249,15 @@ test('工具等待同步不清空输出或详情展开，恢复连接后使用�
   assert.equal(app.activityPrefix.value, '已运行');
   assert.equal(app.toolStatus.value, '完成');
   assert.equal(app.detailsOpen.value, true);
+});
+
+test('拒绝工具显示已拒绝，失败和不支持预览的文件不互相误报', t => {
+  const declined = fixture(t, 'ItemView', { item: { id: 'declined', type: 'commandExecution', status: 'declined', exitCode: 1, command: 'npm test' } });
+  assert.equal(declined.app.activityPrefix.value, '已拒绝');
+  assert.equal(declined.app.toolStatus.value, '已拒绝');
+  const unsupported = fixture(t, 'ItemView', { item: { id: 'pdf', type: 'fileChange', status: 'completed', changes: [{ path: '/fixture/report.pdf', kind: 'update' }] } });
+  assert.equal(unsupported.app.activityPrefix.value, '已编辑');
+  assert.equal(unsupported.app.toolStatus.value, '完成');
 });
 
 test('运行过程保留最新运行项，隐藏重复摘要并保留断线和完成状态', t => {
