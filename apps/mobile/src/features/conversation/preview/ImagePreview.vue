@@ -5,8 +5,9 @@ import { constrainImage, MAX_IMAGE_SCALE, zoomImage, type ImagePoint, type Image
 import type { ImageNote, UploadedImage } from '../../composer/useImageAttachments';
 
 const props = defineProps<{ images?: UploadedImage[] }>();
-const selected = ref<{ src: string; alt: string; notes?: ImageNote[] } | null>(null);
+const selected = ref<{ src: string; alt: string; opener: HTMLImageElement; draft?: UploadedImage } | null>(null);
 const activeNote = ref(0);
+const gallery = ref<HTMLElement>();
 const dialog = ref<HTMLDialogElement>();
 const stage = ref<HTMLElement>();
 const image = ref<HTMLImageElement>();
@@ -24,8 +25,8 @@ async function openImage(event: MouseEvent | KeyboardEvent) {
   status.value = 'loading';
   reset();
   activeNote.value = 0;
-  const notes = props.images?.find(entry => entry.id === target.dataset.imageId)?.notes;
-  selected.value = { src: target.currentSrc || target.src, alt: target.alt || '图片', notes };
+  const draft = props.images?.find(entry => entry.id === target.dataset.imageId);
+  selected.value = { src: target.currentSrc || target.src, alt: target.alt || '图片', opener: target, draft };
   await nextTick();
   dialog.value?.showModal();
   if (stage.value) {
@@ -37,14 +38,28 @@ async function openImage(event: MouseEvent | KeyboardEvent) {
   }
 }
 
+function updateImageStatus(event: Event) {
+  if (event.currentTarget !== image.value) return;
+  status.value = event.type === 'load' ? 'ready' : 'error';
+}
+
 function onImageKey(event: KeyboardEvent) {
   if (event.key === 'Enter' || event.key === ' ') void openImage(event);
 }
 
-function closed() {
+function close() {
+  dialog.value?.close();
   cancelAnimationFrame(resizeFrame);
   observer?.disconnect();
+  observer = undefined;
   pointers.clear();
+  image.value?.removeAttribute('src');
+  // 上传成功后缩略图会按新 ID 重建，原入口可能已移除或正在退场。
+  const current = selected.value;
+  const focused = document.activeElement;
+  if (current?.draft && (focused === current.opener || focused === document.body || dialog.value?.contains(focused))) {
+    gallery.value?.querySelector<HTMLImageElement>(`img[data-image-id="${CSS.escape(current.draft.id)}"]`)?.focus({ preventScroll: true });
+  }
   selected.value = null;
 }
 
@@ -74,8 +89,7 @@ function zoom(scale: number, from?: ImagePoint, to?: ImagePoint) {
   constrain();
 }
 
-function relativePoint(point: ImagePoint): ImagePoint {
-  const bounds = stage.value!.getBoundingClientRect();
+function relativePoint(point: ImagePoint, bounds = stage.value!.getBoundingClientRect()): ImagePoint {
   return { x: point.x - bounds.left - bounds.width / 2, y: point.y - bounds.top - bounds.height / 2 };
 }
 
@@ -86,18 +100,25 @@ function pointerDown(event: PointerEvent) {
 }
 
 function pointerMove(event: PointerEvent) {
-  if (!pointers.has(event.pointerId)) return;
-  const before = [...pointers.values()].slice(0, 2);
-  pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-  const after = [...pointers.values()].slice(0, 2);
-  if (before.length === 1) {
-    transform.value = { ...transform.value, x: transform.value.x + after[0]!.x - before[0]!.x, y: transform.value.y + after[0]!.y - before[0]!.y };
+  const previous = pointers.get(event.pointerId);
+  if (!previous) return;
+  const point = { x: event.clientX, y: event.clientY };
+  if (pointers.size === 1) {
+    // 原始比例下只更新触点，第二指加入时仍从当前位置开始缩放。
+    pointers.set(event.pointerId, point);
+    if (transform.value.scale === 1) return;
+    transform.value.x += point.x - previous.x;
+    transform.value.y += point.y - previous.y;
     constrain();
-  } else {
-    const center = (points: ImagePoint[]) => relativePoint({ x: (points[0]!.x + points[1]!.x) / 2, y: (points[0]!.y + points[1]!.y) / 2 });
-    const distance = (points: ImagePoint[]) => Math.hypot(points[0]!.x - points[1]!.x, points[0]!.y - points[1]!.y);
-    zoom(transform.value.scale * distance(after) / Math.max(1, distance(before)), center(before), center(after));
+    return;
   }
+  const before = [...pointers.values()];
+  pointers.set(event.pointerId, point);
+  const after = [...pointers.values()];
+  const bounds = stage.value!.getBoundingClientRect();
+  const center = (points: ImagePoint[]) => relativePoint({ x: (points[0]!.x + points[1]!.x) / 2, y: (points[0]!.y + points[1]!.y) / 2 }, bounds);
+  const distance = (points: ImagePoint[]) => Math.hypot(points[0]!.x - points[1]!.x, points[0]!.y - points[1]!.y);
+  zoom(transform.value.scale * distance(after) / Math.max(1, distance(before)), center(before), center(after));
 }
 
 function pointerEnd(event: PointerEvent) {
@@ -106,6 +127,12 @@ function pointerEnd(event: PointerEvent) {
 
 function wheel(event: WheelEvent) {
   zoom(transform.value.scale * Math.exp(-event.deltaY * 0.002), relativePoint({ x: event.clientX, y: event.clientY }));
+}
+
+function keepZoomFocus(event: FocusEvent) {
+  if (!event.relatedTarget && event.target instanceof HTMLButtonElement && event.target.disabled) {
+    (event.currentTarget as HTMLElement).focus({ preventScroll: true });
+  }
 }
 
 function panWithKeyboard(event: KeyboardEvent) {
@@ -121,40 +148,37 @@ function panWithKeyboard(event: KeyboardEvent) {
   constrain();
 }
 
-onBeforeUnmount(() => {
-  cancelAnimationFrame(resizeFrame);
-  observer?.disconnect();
-  dialog.value?.close();
-});
+onBeforeUnmount(close);
 </script>
 
 <template>
-  <div @click="openImage" @keydown="onImageKey">
+  <div ref="gallery" @click="openImage" @keydown="onImageKey">
     <slot />
     <Teleport to="body">
-      <dialog v-if="selected" ref="dialog" class="image-preview" role="dialog" aria-label="图片预览" @close="closed" @keydown="panWithKeyboard">
+      <dialog v-if="selected" ref="dialog" class="image-preview" role="dialog" aria-label="图片预览"
+        @cancel.prevent="close" @close="dialog === $event.currentTarget && close()" @keydown="panWithKeyboard">
         <header class="image-preview-toolbar">
-          <div class="image-preview-controls" role="group" aria-label="缩放图片">
+          <div class="image-preview-controls" role="group" aria-label="缩放图片" tabindex="-1" @focusout="keepZoomFocus">
             <button type="button" class="icon-button" aria-label="缩小图片" :disabled="status !== 'ready' || transform.scale <= 1" @click="zoom(transform.scale / 1.5)"><ZoomOut /></button>
             <output class="image-preview-scale" aria-label="缩放比例">{{ Math.round(transform.scale * 100) }}%</output>
             <button type="button" class="icon-button" aria-label="放大图片" :disabled="status !== 'ready' || transform.scale >= MAX_IMAGE_SCALE" @click="zoom(transform.scale * 1.5)"><ZoomIn /></button>
+            <button type="button" class="text-button image-preview-reset" :disabled="status !== 'ready' || transform.scale === 1" @click="reset">还原</button>
           </div>
-          <button type="button" class="text-button image-preview-reset" :disabled="status !== 'ready' || transform.scale === 1" @click="reset">还原</button>
-          <button type="button" class="icon-button image-preview-close" aria-label="关闭图片预览" autofocus @click="dialog?.close()"><Close /></button>
+          <button type="button" class="icon-button image-preview-close" aria-label="关闭图片预览" autofocus @click="close"><Close /></button>
         </header>
         <div ref="stage" class="image-preview-stage" :class="{ 'image-preview-zoomed': transform.scale > 1 }"
           @pointerdown.prevent="pointerDown" @pointermove="pointerMove" @pointerup="pointerEnd" @pointercancel="pointerEnd" @lostpointercapture="pointerEnd"
           @wheel.prevent="wheel" @dblclick.prevent="zoom(transform.scale > 1 ? 1 : 2)">
           <div class="image-preview-content" :style="{ visibility: status === 'ready' ? 'visible' : 'hidden', transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})` }">
-            <img ref="image" :src="selected.src" :alt="selected.alt" draggable="false" @load="status = 'ready'" @error="status = 'error'" />
-            <span v-for="(note, i) in selected.notes" :key="i" class="image-marker" aria-hidden="true" :class="{ current: activeNote === i, reverse: note.x > 50 }"
+            <img ref="image" :src="selected.src" :alt="selected.alt" draggable="false" @load="updateImageStatus" @error="updateImageStatus" />
+            <span v-for="(note, i) in selected.draft?.notes" :key="i" class="image-marker" aria-hidden="true" :class="{ current: activeNote === i, reverse: note.x > 50 }"
               :data-number="i + 1" :style="{ left: note.x + '%', top: note.y + '%', transform: 'translate(-50%, -50%) scale(' + 1 / transform.scale + ')' }" />
           </div>
           <div v-if="status === 'loading'" class="image-preview-status" role="status"><Loading class="is-spin" />正在加载图片…</div>
           <p v-else-if="status === 'error'" class="image-preview-status error-text" role="alert">图片加载失败，请关闭后重试。</p>
         </div>
-        <div v-if="status === 'ready' && selected.notes?.length" class="image-preview-notes" role="group" aria-label="图片标注">
-          <button v-for="(note, i) in selected.notes" :key="i" type="button" :aria-pressed="activeNote === i" @click="showNote(note, i)">
+        <div v-if="status === 'ready' && selected.draft?.notes?.length" class="image-preview-notes" role="group" aria-label="图片标注">
+          <button v-for="(note, i) in selected.draft?.notes" :key="i" type="button" :aria-pressed="activeNote === i" @click="showNote(note, i)">
             <span>{{ i + 1 }}</span>{{ note.text }}
           </button>
         </div>
@@ -171,12 +195,14 @@ onBeforeUnmount(() => {
   background: var(--sidebar);
 }
 .image-preview-controls { display: flex; align-items: center; border-radius: 22px; background: var(--panel); }
-.image-preview-controls .icon-button:hover:not(:disabled), .image-preview-close:hover { background: var(--hover); }
+.image-preview-controls:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+.image-preview-controls button:hover:not(:disabled), .image-preview-close:hover { background: var(--hover); }
 .image-preview-scale { min-width: 46px; font-weight: 600; color: var(--signal); }
-.image-preview-reset { border-radius: 10px; }
+.image-preview-reset { border-radius: 22px; }
 .image-preview-reset:not(:disabled) { color: var(--signal); }
 .image-preview-close { background: var(--panel); }
-.image-preview-stage { background: var(--sidebar); container-type: size; }
+.image-preview { background: var(--sidebar); }
+.image-preview-stage { margin-inline: var(--safe-left) var(--safe-right); container-type: size; }
 .image-preview-content { position: relative; }
 .image-preview-content img { display: block; max-width: calc(100cqw - 32px); max-height: calc(100cqh - 32px); -webkit-user-drag: none; }
 .image-preview-notes {
@@ -195,7 +221,7 @@ onBeforeUnmount(() => {
 .image-preview-notes button:active { background: var(--hover); }
 .image-preview-status { padding: 10px 14px; border-radius: 12px; background: var(--page); text-align: center; overflow-wrap: anywhere; }
 .image-preview-status.error-text { color: var(--error); }
-.image-preview-hint { padding-top: 10px; border-top: 1px solid var(--border); background: var(--sidebar); }
+.image-preview-hint { padding: 10px max(16px, var(--safe-right)) max(12px, var(--safe-bottom-visible)) max(16px, var(--safe-left)); border-top: 1px solid var(--border); }
 @media (max-height: 450px) { .image-preview-hint { padding-top: 6px; padding-bottom: max(6px, var(--safe-bottom-visible)); } }
 @media (prefers-reduced-motion: no-preference) {
   .image-preview[open] .image-preview-toolbar { animation: image-preview-ready 200ms ease-out; }

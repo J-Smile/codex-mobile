@@ -17,23 +17,30 @@ const field = ref<HTMLInputElement>();
 const comment = ref('');
 const code = ref<HTMLElement>();
 const line = computed(() => selected.value == null ? undefined : rows.value[selected.value]);
-watch([code, sourceIndex], ([element, index]) => {
-  if (index >= 0) element?.children[index]?.scrollIntoView({ block: 'center' });
+watch([code, sourceIndex], ([element, index], _, cleanup) => {
+  if (!element || index < 0) return;
+  // NativeSheet 挂载内容后才打开 dialog，隐藏时滚动定位不会生效。
+  const frame = requestAnimationFrame(() => element.children[index]?.scrollIntoView({ block: 'center' }));
+  cleanup(() => cancelAnimationFrame(frame));
 }, { flush: 'post' });
 function move(event: KeyboardEvent) {
   if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
-  const buttons = Array.from(code.value!.querySelectorAll('button'));
-  const index = buttons.indexOf(event.target as HTMLButtonElement);
-  if (index < 0) return;
+  if (!(event.target instanceof HTMLButtonElement)) return;
   event.preventDefault();
-  buttons[index + (event.key === 'ArrowDown' ? 1 : -1)]?.focus();
+  const direction = event.key === 'ArrowDown' ? 'nextElementSibling' : 'previousElementSibling';
+  let row = event.target.parentElement?.[direction];
+  while (row) {
+    const button = row.querySelector('button');
+    if (button) return button.focus();
+    row = row[direction];
+  }
 }
 function select(index: number) {
   selected.value = index;
   void nextTick(() => field.value?.focus());
 }
 function cancel() {
-  code.value?.querySelector<HTMLButtonElement>('[aria-pressed=true]')?.focus();
+  if (selected.value != null) code.value?.children[selected.value]?.querySelector('button')?.focus();
   selected.value = undefined;
   comment.value = '';
 }
@@ -56,7 +63,13 @@ function add() {
 
 <template>
   <p v-if="sourceLine && sourceIndex < 0" role="status">此记录中未找到原行，草稿保留了摘录。</p>
-  <pre class="diff-output" tabindex="0" aria-label="文件改动详情"><code ref="code" @keydown="move"><span v-for="(entry, index) in rows" :key="index" :class="['diff-line', 'diff-' + entry.kind, { 'quoted-line': index === sourceIndex }]" :data-line="entry.number"><button v-if="addQuote && entry.number != null" type="button" class="line-quote" :data-line="entry.number" :tabindex="index === firstLine ? 0 : -1" :aria-pressed="selected === index" :aria-label="'批注' + (entry.kind === 'removed' ? '原' : '') + '第 ' + entry.number + ' 行'" title="批注此行，上下键切换" @click="select(index)"></button>{{ entry.text }}{{ index < rows.length - 1 ? '\n' : '' }}</span></code></pre>
+  <pre class="diff-output" tabindex="0" aria-label="文件改动详情"><code ref="code" @keydown="move"><span
+    v-for="(entry, index) in rows" :key="index" v-memo="[entry, !!addQuote, index === sourceIndex, selected === index]"
+    :class="['diff-line', 'diff-' + entry.kind, { 'quoted-line': index === sourceIndex }]" :data-line="entry.number"><button
+      v-if="addQuote && entry.number != null" type="button" class="line-quote" :data-line="entry.number"
+      :tabindex="index === firstLine ? 0 : -1" :aria-pressed="selected === index"
+      :aria-label="'批注' + (entry.kind === 'removed' ? '原' : '') + '第 ' + entry.number + ' 行'"
+      title="批注此行，上下键切换" @click="select(index)"></button>{{ entry.text }}{{ index < rows.length - 1 ? '\n' : '' }}</span></code></pre>
   <div v-if="line" class="line-note" @keydown="keys">
     <code>{{ line.kind === 'removed' ? '原第' : '第' }} {{ line.number }} 行　{{ line.text }}</code>
     <input ref="field" v-model="comment" maxlength="600" aria-label="行批注" placeholder="写下意见，也可只引用原文" />
@@ -66,15 +79,17 @@ function add() {
 </template>
 
 <style scoped>
-.diff-output { padding: 8px 0; margin: 0; border: 1px solid var(--border); border-radius: 0 0 10px 10px; max-height: 320px; overflow: auto; background: var(--page); color: var(--text); font-size: 12px; line-height: 22px; white-space: pre; overflow-wrap: normal; }
+.diff-output { padding: 8px 0; margin: 0; border: 1px solid var(--border); border-radius: 0 0 10px 10px; max-height: 320px; overflow: auto; overscroll-behavior-x: contain; background: var(--page); color: var(--text); font-size: 12px; line-height: 22px; white-space: pre; overflow-wrap: normal; }
 .diff-output code { display: block; width: max-content; min-width: 100%; font: inherit; }
-.diff-line { display: block; min-height: 22px; padding-right: 16px; border-left: 3px solid transparent; }
+.diff-line { display: block; min-height: 22px; padding-right: 16px; border-left: 3px solid transparent; background: var(--page); }
 .diff-line.quoted-line { outline: 2px solid var(--focus); outline-offset: -2px; }
 .diff-line:has(.line-quote)::before { display: none; }
-.line-quote { background: transparent; border: 0; font: inherit; padding: 0; cursor: pointer; }
+.line-quote { border: 0; font: inherit; padding: 0; cursor: pointer; }
+.diff-line[data-line]::before, .line-quote { position: sticky; left: 0; background: inherit; }
+.line-quote:focus-visible { outline-offset: -2px; }
 .line-quote:is(:hover, :focus-visible, [aria-pressed=true]) { color: var(--signal); background: var(--signal-soft); }
 .line-quote::before, .diff-line::before { content: attr(data-line); }
-.diff-line::before, .line-quote { display: inline-block; width: 44px; margin-right: 12px; padding-right: 8px; text-align: right; color: var(--muted); user-select: none; }
+.diff-line::before, .line-quote { display: inline-block; box-sizing: border-box; width: 44px; margin-right: 12px; padding-right: 8px; text-align: right; color: var(--muted); user-select: none; }
 .diff-added { background: color-mix(in srgb, var(--addition) 12%, var(--page)); border-left-color: var(--addition); }
 .diff-removed { background: color-mix(in srgb, var(--error) 10%, var(--page)); border-left-color: var(--error); }
 .diff-hunk { color: var(--muted); background: var(--panel); }
