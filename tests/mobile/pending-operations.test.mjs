@@ -372,6 +372,97 @@ for (const retryFirst of [false, true]) {
   });
 }
 
+test('旧核对首次发现其他聊天，补查失败保留新回执并等待手动核对', async t => {
+  const other = { id: id(2), target: 'other', kind: 'message', phase: 'unknown' };
+  const checking = Promise.withResolvers();
+  const oldQuery = Promise.withResolvers();
+  let reads = 0;
+  const f = submissionFixture(t, call => {
+    if (call.method === 'POST') {
+      if (call.body.prompt === '首次') throw new ApiError('首次未送达', 400, 'not-dispatched');
+      return { accepted: true };
+    }
+    if (++reads === 1) {
+      checking.resolve();
+      return oldQuery.promise;
+    }
+    if (reads === 2) throw new ApiError('补查断网', 503);
+    return { operations: [other] };
+  });
+  f.operationsReady.value = true;
+  const first = assert.rejects(send(f, 'chat', { prompt: '首次', images: [] }), { name: 'AbortError' });
+  await checking.promise;
+  let requestId;
+  await f.sendMessage('chat', { prompt: '手动重试', images: [], mode: 'now' }, id => { requestId = id; });
+  // 原生纯文字发送成功时，App 按本次请求编号登记回执。
+  const receipt = { requestId, queued: false, visible: true };
+  f.messageReceipts.set('chat', { ...receipt });
+  oldQuery.resolve({ operations: [other] });
+  await first;
+  assert.deepEqual(f.calls.map(call => call.method), ['POST', 'GET', 'POST', 'GET']);
+  assert.equal(requestId, f.calls[2].body.requestId);
+  assert.deepEqual(f.messageReceipts.get('chat'), receipt);
+  assert.deepEqual(f.unresolvedOperations.value, []);
+  assert.deepEqual(stored(f), []);
+  assert.match(f.readiness('chat', true, 0), /重新核对/);
+
+  await f.loadOperations();
+  assert.equal(reads, 3);
+  assert.equal(f.calls.length, 5);
+  assert.deepEqual(f.unresolvedOperations.value, [other]);
+  assert.deepEqual(f.messageReceipts.get('chat'), receipt);
+  assert.equal(f.readiness('chat', true, 0), '');
+});
+
+for (const lateFailure of [false, true]) {
+  test(`补查中结案后刷新失败，迟到的补查${lateFailure ? '失败' : '成功'}不重开旧项或追加查询`, async t => {
+    const previous = globalThis.window;
+    globalThis.window = { confirm: () => true };
+    t.after(() => { globalThis.window = previous; });
+    const closing = { id: id(1), target: 'other', kind: 'message', phase: 'unknown' };
+    const keep = { id: id(2), target: 'keep', kind: 'message', phase: 'unknown' };
+    const snapshot = { operations: [closing, keep], results: [closing, keep] };
+    const oldQuery = Promise.withResolvers();
+    const checking = Promise.withResolvers();
+    const followUp = Promise.withResolvers();
+    let reads = 0;
+    const f = submissionFixture(t, call => {
+      if (call.method === 'POST') return call.body.confirm ? { closed: true } : { accepted: true };
+      if (++reads === 1) return snapshot;
+      if (reads === 2) return oldQuery.promise;
+      if (reads === 3) {
+        checking.resolve();
+        return followUp.promise;
+      }
+      if (reads === 4) throw new ApiError('结案后刷新失败', 503);
+      return { operations: [keep], results: [keep] };
+    }, [saved('other'), saved('keep', 2)]);
+    await f.loadOperations();
+    const old = f.loadOperations();
+    await send(f, 'chat', { prompt: '新消息', images: [] });
+    oldQuery.resolve(snapshot);
+    await checking.promise;
+    await f.closeOperation(f.unresolvedOperations.value.find(operation => operation.id === closing.id));
+    assert.deepEqual(f.unresolvedOperations.value, [keep]);
+    assert.deepEqual(stored(f), [saved('keep', 2)]);
+    assert.equal(f.calls.at(-1).url, '/api/operations?ids=' + keep.id);
+    assert.match(f.readiness('other', true, 0), /重新核对/);
+
+    if (lateFailure) followUp.reject(new ApiError('迟到失败', 503));
+    else followUp.resolve(snapshot);
+    await old;
+    assert.equal(reads, 4);
+    assert.deepEqual(f.unresolvedOperations.value, [keep]);
+    assert.equal(f.operationsReady.value, false);
+    await f.loadOperations();
+    assert.equal(f.readiness('other', true, 0), '');
+    assert.match(f.readiness('keep', true, 0), /尚未确认/);
+    assert.equal(reads, 5);
+    assert.deepEqual(f.calls.filter(call => call.method === 'POST').map(call => call.url),
+      ['/api/threads/chat/messages', '/api/operations/' + closing.id]);
+  });
+}
+
 test('旧查询迟到不能恢复已接受消息的等待', async t => {
   let resolveQuery;
   const f = submissionFixture(t, call => {

@@ -231,6 +231,7 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
       if (disposed || signal.aborted) return;
       ++revision;
       forget(operation.target, operation.id);
+      unresolvedOperations.value = unresolvedOperations.value.filter(value => value.id !== operation.id);
       await loadOperations();
     } catch (failure) { if (!disposed && !signal.aborted) operationsError.value = (failure as Error).message; }
   }
