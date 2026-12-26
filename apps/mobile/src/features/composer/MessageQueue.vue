@@ -2,7 +2,7 @@
 import { computed, Teleport, nextTick, ref, watch } from 'vue';
 import { ArrowDown as Expand, Close, CopyDocument, Loading } from '@element-plus/icons-vue';
 import { ArrowDown, ArrowUp, Ellipsis, ListEnd, Pencil, Send, Trash2 } from '@lucide/vue';
-import type { QueueSnapshot } from '../../types';
+import type { QueuedMessage, QueueSnapshot } from '../../types';
 import type { QueueActions } from './useMessageQueue';
 import { useComposerMenu } from './useComposerMenu';
 import { composeDraftContext, splitDraftContext, type DraftContext } from './composerContext';
@@ -15,7 +15,7 @@ import { menuKeys } from '../../components/menuKeys';
 
 const props = defineProps<{ editorHost?: HTMLElement; threadId: string; queue: QueueSnapshot | null; loading: boolean; busy: boolean; error: string; actions: QueueActions; disabled?: boolean; desktop?: boolean; capabilities?: Record<string, boolean>; active?: boolean }>();
 const emit = defineEmits<{ reload: []; edited: [] }>();
-const { menu, anchor, showMenu, closeMenu } = useComposerMenu();
+const { menu, anchor, showMenu, closeMenu, closeMenuOnEscape } = useComposerMenu();
 const menuMessage = ref('');
 const menuIndex = computed(() => menuMessage.value ? rows.value.findIndex(message => message.id === menuMessage.value) : -1);
 const menuRow = computed(() => rows.value[menuIndex.value]);
@@ -34,51 +34,62 @@ watch(editingOpen, open => {
     void nextTick(() => emit('edited'));
   }
 });
-const editingMessage = computed(() => props.queue?.messages.find(message => message.id === editing.value?.id));
-const editingChanged = computed(() => !!editing.value && props.queue?.revision !== editing.value.revision);
-const latestContent = computed(() => {
-  const message = editingMessage.value;
-  return splitDraftContext(userMessageContent(message?.prompt || '', !!message?.attachmentCount).text);
+const editingMessage = computed(() => {
+  const id = editing.value?.id;
+  return rows.value.find(message => message.id === id);
 });
-function edit(message: { id: string; prompt: string; attachmentCount?: number }) {
-  if (!canEdit.value || editingOpen.value) return;
+const editingChanged = computed(() => !!editing.value && props.queue?.revision !== editing.value.revision);
+const editRevoked = computed(() => props.capabilities?.queueEdit === false);
+const showRecovery = computed(() => !!editing.value && (!editingMessage.value || editingChanged.value || editRevoked.value));
+function editableContent(message: QueuedMessage) {
+  const { prefix, text } = userMessageContent(message.prompt, !!message.attachmentCount);
+  return { prefix, ...splitDraftContext(text) };
+}
+const latestContent = computed(() => editingMessage.value && editableContent(editingMessage.value));
+function edit(message: QueuedMessage) {
+  if (!canEdit.value || editingOpen.value || !props.queue) return;
   closeMenu();
-  const content = userMessageContent(message.prompt, !!message.attachmentCount);
-  if (props.queue) {
-    const parts = splitDraftContext(content.text);
-    editing.value = { id: message.id, prompt: parts.text, prefix: content.prefix, contexts: parts.contexts, revision: props.queue.revision };
-    editingOpen.value = true;
-  }
+  const { text, prefix, contexts } = editableContent(message);
+  editing.value = { id: message.id, prompt: text, prefix, contexts, revision: props.queue.revision };
+  editingOpen.value = true;
 }
 function closeEditor() { if (!props.busy) editingOpen.value = false; }
+function reload() {
+  if (props.error && !props.busy && !props.loading) emit('reload');
+}
 async function save() {
   const draft = editing.value;
   if (draft && canEdit.value && editingMessage.value && !editingChanged.value
     && await props.actions.edit?.(draft.id, draft.prefix + composeDraftContext(draft.contexts, draft.prompt), draft.revision)) editingOpen.value = false;
 }
 const copyStatus = ref('');
-watch(() => editing.value?.prompt, () => { copyStatus.value = ''; });
+let copyAttempt = 0;
+function resetCopyStatus() {
+  copyAttempt++;
+  copyStatus.value = '';
+}
+// 改回相同正文也不能接收上一次复制的回执。
+watch([editing, () => editing.value?.prompt, showRecovery], resetCopyStatus, { flush: 'sync' });
 async function copyEdits() {
   const current = editing.value;
-  if (!current) return;
-  const text = current.prompt;
-  const isCurrentDraft = () => editing.value === current && current.prompt === text;
+  if (!current || !editingOpen.value || !showRecovery.value) return;
+  resetCopyStatus();
+  const attempt = copyAttempt;
+  const isCurrent = () => editingOpen.value && attempt === copyAttempt;
   try {
-    await copyText(composeDraftContext(current.contexts, text));
-    if (isCurrentDraft()) copyStatus.value = '已复制修改';
+    await copyText(composeDraftContext(current.contexts, current.prompt));
+    if (isCurrent()) copyStatus.value = '已复制修改';
   } catch {
-    if (isCurrentDraft()) {
-      editor.value?.select();
-      copyStatus.value = '请手动复制选中的文字';
-    }
+    if (!isCurrent()) return;
+    editor.value?.select();
+    copyStatus.value = '请手动复制选中的文字';
   }
 }
 function keepEditing() {
-  if (!editing.value || !editingMessage.value || !props.queue || props.busy || props.disabled) return;
-  const content = userMessageContent(editingMessage.value.prompt, !!editingMessage.value.attachmentCount);
-  editing.value.prefix = content.prefix;
-  editing.value.contexts = splitDraftContext(content.text).contexts;
-  editing.value.revision = props.queue.revision;
+  if (!editing.value || !props.queue || !props.capabilities?.queueEdit || locked.value || !latestContent.value) return;
+  const { prefix, contexts } = latestContent.value;
+  // 确认新版会替换引用，即使正文相同，旧稿的复制结果也不再适用。
+  editing.value = { ...editing.value, prefix, contexts, revision: props.queue.revision };
 }
 function move(offset: -1 | 1) {
   const index = menuIndex.value;
@@ -113,8 +124,8 @@ function onMenuToggle() {
 <template>
   <section v-if="rows.length || loading || error || queue?.error" class="message-queue" :class="{ 'desktop-queue': desktop }" aria-label="待执行消息">
     <p v-if="queue?.error" class="queue-error small" role="alert">{{ queue.error }}</p>
-    <p v-if="loading" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</p>
-    <p v-if="error" class="queue-error small" role="alert">{{ error }} <button type="button" class="text-button" :disabled="busy || loading" @click="emit('reload')">重新读取</button></p>
+    <p v-if="loading && (desktop || !editingOpen)" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</p>
+    <p v-if="error && (desktop || !editingOpen)" class="queue-error small" role="alert">{{ error }} <button type="button" class="text-button" :disabled="busy || loading" @click="reload">重新读取</button></p>
     <ol class="queue-list" :inert="desktop && editingOpen">
       <li v-for="(message, index) in rows" :key="message.id" class="queue-row">
         <ListEnd class="queue-row-icon" aria-hidden="true" />
@@ -139,7 +150,7 @@ function onMenuToggle() {
   </section>
   <Teleport to="body">
     <div ref="menu" popover="auto" class="composer-menu queue-menu" :class="{ 'desktop-queue-menu': desktop }" role="menu" aria-label="待执行消息操作"
-      @toggle="onMenuToggle" @keydown="menuKeys" @focusin="($event.target as HTMLElement).scrollIntoView({ block: 'nearest' })">
+      @toggle="onMenuToggle" @keydown="menuKeys" @keydown.esc.prevent="closeMenuOnEscape">
       <template v-if="menuRow">
         <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="!canEdit" @click="edit(menuRow)"><Pencil />编辑消息</button>
         <button v-if="capabilities?.queueReorder && menuIndex > 0" type="button" role="menuitem" :disabled="queueBlocked" @click="move(-1)"><ArrowUp />上移消息</button>
@@ -155,20 +166,25 @@ function onMenuToggle() {
       <header class="modal-heading"><h2 id="queue-edit-title">编辑待执行消息</h2><button type="button" class="icon-button" aria-label="关闭队列编辑" :disabled="busy" @click="closeEditor"><Close /></button></header>
       <div v-if="editing.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in editing.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
       <textarea ref="editor" v-model="editing.prompt" aria-label="待执行内容" class="queue-editor" :disabled="disabled || busy" autofocus />
-      <div v-if="rows.find(message => message.id === editing?.id)?.imageUrls.length" class="queued-images"><img v-for="(url, index) in rows.find(message => message.id === editing?.id)?.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" /></div>
-      <div v-if="!editingMessage || editingChanged" class="queue-edit-recovery">
+      <div v-if="editingMessage?.imageUrls.length" class="queued-images"><img v-for="(url, index) in editingMessage.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" /></div>
+      <div v-if="showRecovery" class="queue-edit-recovery">
         <p v-if="!editingMessage" role="status">消息已执行或移除</p>
-        <details v-else open><summary>队列中的最新内容<Expand aria-hidden="true" /></summary>
+        <p v-else-if="editRevoked" role="status">当前无法编辑队列，你可以复制修改。</p>
+        <details v-if="editingChanged && latestContent" open><summary>队列中的最新内容<Expand aria-hidden="true" /></summary>
           <div v-if="latestContent.contexts.length" class="queued-contexts"><span v-for="context in latestContent.contexts" :key="context.mention">{{ context.label }}</span></div>
           <p class="queue-latest-text" role="status">{{ latestContent.text || '附件消息' }}</p>
         </details>
         <div class="row-recovery">
           <button type="button" class="text-button" @click="copyEdits"><CopyDocument aria-hidden="true" />复制修改</button>
-          <button v-if="editingMessage" type="button" class="text-button" :disabled="disabled || busy" @click="keepEditing">保留输入，继续编辑</button>
+          <button v-if="editingMessage && capabilities?.queueEdit" type="button" class="text-button" :disabled="locked" @click="keepEditing">保留输入，继续编辑</button>
         </div>
         <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
       </div>
-      <p v-if="error" role="alert" class="queue-error">{{ error }}</p>
+      <p v-if="error && !desktop" role="alert" class="queue-error">
+        {{ error }}
+        <button v-if="!desktop" type="button" class="text-button" :disabled="busy || loading" @click="reload">重新读取</button>
+      </p>
+      <p v-else-if="!desktop && loading" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</p>
       <div class="queue-edit-actions"><button type="button" class="secondary-button" :disabled="busy" @click="closeEditor">取消</button>
       <button type="submit" class="primary-button" :disabled="!canEdit || !editingMessage || editingChanged"><Loading v-if="busy" class="is-spin" />{{ busy ? '正在保存…' : '保存' }}</button></div>
     </form>

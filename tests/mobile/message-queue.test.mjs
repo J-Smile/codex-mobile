@@ -102,15 +102,67 @@ test('删除过程中切换聊天，旧聊天返回结果不会改写新聊天�
   assert.equal(queue.busy.value, false);
 });
 
+for (const status of [200, 409]) {
+  test(`同一聊天撤销再恢复队列能力，迟到的排序回执 ${status} 不覆盖新快照或解除新写入锁`, async t => {
+    const oldWrite = deferred();
+    const restoredRead = deferred();
+    const newWrite = deferred();
+    const reads = [];
+    const writes = [];
+    const { queue, threadId } = fixture(t, (_, options) => {
+      if (options.method === 'POST') {
+        writes.push(options);
+        return writes.length === 1 ? oldWrite.promise : newWrite.promise;
+      }
+      reads.push(options.signal);
+      return reads.length === 2 ? restoredRead.promise : Promise.resolve(response(snapshot('initial', ['a', 'b'])));
+    });
+    await setImmediate();
+    const sorting = queue.reorder(['b', 'a'], 'initial');
+    assert.equal(queue.busy.value, true);
 
+    // App 在队列能力撤销时传空 ID，选中的聊天没有变化。
+    threadId.value = '';
+    await nextTick();
+    assert.equal(writes[0].signal.aborted, true);
+    assert.equal(queue.busy.value, false);
+    queue.acceptSnapshot(snapshot('disabled', ['a']), 'first');
+    queue.acceptError('旧队列异常', 'first');
+    assert.equal(queue.queue.value, null);
+    assert.equal(queue.error.value, '');
+    assert.equal(await queue.remove('a'), false);
+    assert.equal(reads.length, 1);
+    assert.equal(writes.length, 1);
 
+    threadId.value = 'first';
+    await nextTick();
+    assert.equal(reads.length, 2);
+    assert.equal(queue.loading.value, true);
+    const live = snapshot('live', ['a', 'b', 'c']);
+    queue.acceptSnapshot(live, 'first');
+    assert.equal(reads[1].aborted, true);
+    assert.equal(queue.loading.value, false);
+    const removing = queue.remove('a');
+    restoredRead.resolve(response(snapshot('stale', ['a', 'b'])));
+    oldWrite.resolve(status === 200 ? response(snapshot('sorted', ['b', 'a'])) : response({ message: '旧排序冲突' }, status));
+    assert.equal(await sorting, false);
+    await setImmediate();
+    assert.deepEqual(queue.queue.value, live);
+    assert.equal(queue.error.value, '');
+    assert.equal(queue.busy.value, true);
+    assert.equal(reads.length, 2);
 
-
-
-
-
-
-
+    const duplicate = queue.remove('a');
+    assert.equal(writes.length, 2);
+    assert.deepEqual(JSON.parse(writes[1].body), { action: 'delete', messageId: 'a', revision: 'live' });
+    const updated = snapshot('removed', ['b', 'c']);
+    newWrite.resolve(response(updated));
+    assert.equal(await duplicate, false);
+    assert.equal(await removing, true);
+    assert.equal(queue.busy.value, false);
+    assert.deepEqual(queue.queue.value, updated);
+  });
+}
 
 test('队列读取挂起会释放加载状态，保留已有消息并允许手动刷新', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
