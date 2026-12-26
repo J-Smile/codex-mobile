@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { activityIconKind, activityPrefix, runningActivityLabel, activitySummary, conversationBlocks, fileChangeLabel, itemDeclined, itemFailed, itemLabel, webCitationText, assistantMessageText, turnDuration, turnFileChanges, diffRows, navigationMessages, presentedItem } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { subagentDetails } from '../../apps/mobile/src/features/conversation/subagentPresentation.ts';
 
 test('文件差异按段头恢复行号，不把文件头当增删行，原文可完整复制', () => {
   const text = '--- a/test.ts\n+++ b/test.ts\n@@ -12,2 +14,2 @@\n context\n-old\n+new\n@@ -30 +32 @@\n-last\n+next';
@@ -231,4 +232,34 @@ test('已加载的长正文按详情版本搜索，流式尾部只拼一次，�
   const rows = version => navigationMessages(turns, true, row => presentedItem(row, {text:'之前的答复'}, version));
   assert.equal(rows('new')[0].text, '之前的答复补充');
   assert.deepEqual(rows('old'), []);
+});
+
+test('普通子任务详情换版时保留当前等待、失败和目标，同版响应才恢复详情', () => {
+  const current = {
+    id: 'delegate', type: 'collabAgentToolCall', detailsAvailable: true, detailVersion: 'v2',
+    status: 'inProgress', receiverThreadIds: ['child-new'],
+  };
+  const stale = {
+    ...current, status: 'completed', receiverThreadIds: ['child-old'],
+    agentsStates: { 'child-old': { status: 'completed', agentPath: '/root/old' } },
+  };
+  const waiting = presentedItem(current, stale, 'v1');
+  assert.equal(waiting.status, 'inProgress');
+  assert.deepEqual(waiting.receiverThreadIds, ['child-new']);
+  assert.equal(waiting.agentsStates, undefined);
+  assert.equal(subagentDetails(waiting)[0].id, 'child-new');
+
+  const failedCurrent = { ...current, status: 'failed', receiverThreadIds: ['child-failed'] };
+  const failed = presentedItem(failedCurrent, stale, 'v1');
+  assert.equal(failed.status, 'failed');
+  assert.deepEqual(failed.receiverThreadIds, ['child-failed']);
+
+  const detail = {
+    ...current, status: 'completed',
+    agentsStates: { 'child-new': { status: 'completed', agentPath: '/root/new' } },
+  };
+  const recovered = presentedItem(current, detail, 'v2');
+  assert.equal(recovered.status, 'completed');
+  assert.deepEqual(recovered.agentsStates, detail.agentsStates);
+  assert.equal(subagentDetails(recovered)[0].id, 'child-new');
 });

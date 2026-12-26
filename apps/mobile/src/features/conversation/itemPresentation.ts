@@ -289,7 +289,7 @@ export function itemLabel(item: ThreadItem): string {
 }
 
 export function presentedItem(item: ThreadItem, detail?: ThreadItem, version?: string) {
-  if (!item.detailsAvailable || !detail || ((item.deferredText || item.deferredBody) && version !== item.detailVersion)) return item;
+  if (!item.detailsAvailable || !detail || version !== item.detailVersion) return item;
   return item.deferredText ? { ...item, text: detail.text + item.deferredText.tail } : { ...item, ...detail };
 }
 
