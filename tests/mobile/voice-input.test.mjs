@@ -25,7 +25,9 @@ function fixture(t, options = {}) {
     resultAt(resultIndex, ...results) {
       this.onresult?.({
         resultIndex,
-        results: results.map(result => [{ transcript: typeof result === 'string' ? result : result.transcript, isFinal: typeof result === 'string' ? undefined : result.isFinal }]),
+        results: results.map(result => typeof result === 'string'
+          ? [{ transcript: result }]
+          : Object.assign([{ transcript: result.transcript }], { isFinal: result.isFinal })),
       });
     }
   }
@@ -70,7 +72,7 @@ test('连续识别按变化索引保留最终片段，避免重新读取未变�
   assert.equal(draft(), '原有草稿 打开页面');
 
   let unchangedReads = 0;
-  const unchanged = new Proxy([{ transcript: '打开页面', isFinal: true }], {
+  const unchanged = new Proxy(Object.assign([{ transcript: '打开页面' }], { isFinal: true }), {
     get(target, property, receiver) {
       if (property === '0') unchangedReads++;
       return Reflect.get(target, property, receiver);
@@ -78,7 +80,7 @@ test('连续识别按变化索引保留最终片段，避免重新读取未变�
   });
   recognition.onresult?.({
     resultIndex: 1,
-    results: { length: 2, 0: unchanged, 1: [{ transcript: '查看', isFinal: false }] },
+    results: { length: 2, 0: unchanged, 1: Object.assign([{ transcript: '查看' }], { isFinal: false }) },
   });
   assert.equal(unchangedReads, 0);
   assert.equal(draft(), '原有草稿 打开页面查看');
