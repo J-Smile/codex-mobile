@@ -1,26 +1,38 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { compileScript, parse } from '@vue/compiler-sfc';
+import { getEventListeners } from 'node:events';
+import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
 import { diffRows } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/conversation/FileDiff.vue', import.meta.url), 'utf8');
-const script = compileScript(parse(source).descriptor, { id: 'file-diff-test' }).content;
-const compiled = ts.transpileModule(script, {
+const { descriptor } = parse(source);
+const script = compileScript(descriptor, { id: 'file-diff-test' });
+const template = compileTemplate({
+  id: 'file-diff-test', filename: 'FileDiff.vue', source: descriptor.template.content,
+  compilerOptions: { bindingMetadata: script.bindings },
+});
+const compiled = ts.transpileModule(script.content + '\n' + template.code, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText;
 
-function fixture(t, input) {
+function fixture(t, input, panel) {
   const frames = new Set(), scrolls = [], focus = [];
+  const counts = { parses: 0, visited: 0 };
+  const runtime = { ...vue, renderList(rows, ...args) {
+    counts.visited += rows.length;
+    return vue.renderList(rows, ...args);
+  } };
   class Button {
     constructor(parentElement) { this.parentElement = parentElement; }
     focus() { focus.push(this.parentElement.index); }
   }
   const module = { exports: {} };
   new Function('require', 'module', 'exports', 'HTMLButtonElement', 'requestAnimationFrame', 'cancelAnimationFrame', compiled)(
-    name => name === 'vue' ? vue : { diffRows }, module, module.exports, Button,
+    name => name === 'vue' ? runtime : { diffRows(text) { counts.parses++; return diffRows(text); } },
+    module, module.exports, Button,
     callback => { frames.add(callback); return callback; }, callback => frames.delete(callback),
   );
   const scope = vue.effectScope();
@@ -39,10 +51,121 @@ function fixture(t, input) {
   }));
   app.code.value = vue.markRaw({
     get children() { return children.value; },
-    parentElement: { focus() { focus.push('diff'); } },
+    parentElement: { parentElement: panel, hasAttribute: () => false, focus() { focus.push('diff'); } },
   });
-  return { app, props, scope, frames, scrolls, focus, get children() { return children.value; } };
+  const cache = [];
+  const render = () => module.exports.render({}, cache, props, vue.proxyRefs(app));
+  return { app, props, scope, frames, scrolls, focus, render, counts, get children() { return children.value; } };
 }
+
+function disclosure(tagName, parentElement) {
+  return Object.assign(new EventTarget(), {
+    tagName, parentElement, open: false,
+    matches(selector) { return selector === ':popover-open' && this.open; },
+    hasAttribute(name) { return tagName === 'DETAILS' ? name === 'open' && this.open : name === 'popover'; },
+    toggle(open) { this.open = open; this.dispatchEvent(new Event('toggle')); },
+  });
+}
+
+function countClass(node, className) {
+  if (!node || typeof node !== 'object') return 0;
+  const own = typeof node.props?.class === 'string' && node.props.class.split(/\s+/).includes(className) ? 1 : 0;
+  return own + (Array.isArray(node.children) ? node.children.reduce((total, child) => total + countClass(child, className), 0) : 0);
+}
+
+test('折叠摘要和关闭浮层跳过隐藏换版，重展只解析最新差异，回调换引用不遍历原行', async t => {
+  const popover = disclosure('DIV');
+  const details = disclosure('DETAILS', popover);
+  const text = Array.from({ length: 2000 }, (_, i) => '+内容' + (i + 1)).join('\n');
+  const f = fixture(t, { text, addQuote: () => false }, details);
+  f.render();
+  details.toggle(true);
+  f.props.text = text + '\n+中间版';
+  f.render();
+  assert.deepEqual(f.counts, { parses: 0, visited: 0 });
+  f.props.text = text + '\n+最终版';
+  popover.toggle(true);
+  f.render();
+  assert.equal(f.app.rows.value.at(-1).text, '+最终版');
+  assert.deepEqual(f.counts, { parses: 1, visited: 2001 });
+  f.props.addQuote = () => true;
+  f.render();
+  details.toggle(false);
+  f.props.text = '+未显示';
+  f.render();
+  f.props.text = text + '\n+最终版';
+  details.toggle(true);
+  f.render();
+  assert.deepEqual(f.counts, { parses: 1, visited: 2001 });
+  f.props.sourceLine = { number: 2001, text: '+最终版' };
+  f.render();
+  await vue.nextTick();
+  assert.deepEqual(f.counts, { parses: 1, visited: 4002 });
+  assert.equal(f.frames.size, 1);
+  popover.toggle(false);
+  await vue.nextTick();
+  assert.equal(f.frames.size, 0);
+  popover.toggle(true);
+  await vue.nextTick();
+  for (const callback of f.frames) callback();
+  assert.deepEqual(f.scrolls, [2000]);
+  f.scope.stop();
+  for (const panel of [details, popover]) assert.equal(getEventListeners(panel, 'toggle').length, 0);
+});
+
+test('仍挂载的差异收起后保留意见，隐藏换版不可加入，重展按最新唯一原行提交', async t => {
+  const panel = disclosure('DETAILS');
+  panel.toggle(true);
+  const calls = [];
+  const original = '@@ -7 +7 @@\n-old\n+new';
+  const f = fixture(t, { text: original, addQuote(...args) { calls.push(args); return true; } }, panel);
+  f.app.select(1);
+  f.app.comment.value = '保留这条意见';
+  await vue.nextTick();
+  panel.toggle(false);
+  f.props.text = original + '\n' + original;
+  f.app.add();
+  assert.equal(f.counts.parses, 1);
+  panel.toggle(true);
+  assert.equal(f.app.selectedIndex.value, -1);
+  f.app.add();
+  assert.deepEqual(calls, []);
+  assert.equal(f.app.comment.value, '保留这条意见');
+  panel.toggle(false);
+  f.props.text = '@@ -6,2 +6,2 @@\n base\n-old\n+new';
+  panel.toggle(true);
+  assert.equal(f.app.selectedIndex.value, 2);
+  f.app.add();
+  assert.deepEqual(calls, [[7, '-old', true, '保留这条意见']]);
+  assert.equal(f.app.comment.value, '');
+});
+
+test('隐藏期间撤回或恢复批注能力不遍历行，重展后模板同步按钮并保留意见', async t => {
+  const panel = disclosure('DETAILS');
+  panel.toggle(true);
+  const calls = [];
+  const f = fixture(t, {
+    text: '@@ -7 +7 @@\n-old\n+new', addQuote(...args) { calls.push(args); return true; },
+  }, panel);
+  assert.equal(countClass(f.render(), 'line-quote'), 2);
+  f.app.select(1);
+  f.app.comment.value = '暂不丢失';
+  panel.toggle(false);
+  f.props.addQuote = undefined;
+  f.props.text = '@@ -7 +7 @@\n-隐藏版\n+new';
+  assert.equal(countClass(f.render(), 'line-quote'), 0);
+  assert.deepEqual(f.counts, { parses: 1, visited: 3 });
+  f.app.add();
+  assert.deepEqual(calls, []);
+  assert.equal(f.app.comment.value, '暂不丢失');
+  f.props.addQuote = (...args) => { calls.push(args); return true; };
+  panel.toggle(true);
+  assert.equal(countClass(f.render(), 'line-quote'), 2);
+  assert.deepEqual(f.counts, { parses: 2, visited: 6 });
+  f.app.add();
+  assert.deepEqual(calls, [[7, '-隐藏版', true, '暂不丢失']]);
+  assert.equal(f.app.line.value, undefined);
+});
 
 test('大段差异等面板打开后定位，切换摘录或关闭时撤销尚未执行的滚动', async t => {
   const text = Array.from({ length: 2000 }, (_, i) => '+内容' + (i + 1)).join('\n');

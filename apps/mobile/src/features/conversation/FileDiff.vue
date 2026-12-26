@@ -6,8 +6,29 @@ const props = defineProps<{
   sourceLine?: { number: number; text: string };
   addQuote?: (number: number, text: string, removed: boolean, comment: string) => boolean;
 }>();
-const rows = computed(() => diffRows(props.text));
+const code = ref<HTMLElement>();
+const visible = ref(false);
+// 外层文件摘要或浮层收起后，已展开的明细仍可能挂载。只在重新显示时读取最新文本。
+watch(code, (element, _, cleanup) => {
+  if (!element) return;
+  const panels: HTMLElement[] = [];
+  for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+    if (parent.tagName === 'DETAILS' || parent.hasAttribute('popover')) panels.push(parent);
+  }
+  const sync = () => {
+    visible.value = panels.every(panel => panel.tagName === 'DETAILS'
+      ? panel.hasAttribute('open') : panel.matches(':popover-open'));
+  };
+  sync();
+  for (const panel of panels) panel.addEventListener('toggle', sync);
+  cleanup(() => {
+    for (const panel of panels) panel.removeEventListener('toggle', sync);
+  });
+}, { flush: 'sync' });
+const visibleText = computed<string | undefined>(previous => visible.value ? props.text : previous);
+const rows = computed(() => visibleText.value === undefined ? [] : diffRows(visibleText.value));
 const sourceIndex = computed(() => {
+  if (!visible.value) return -1;
   const source = props.sourceLine;
   return source ? rows.value.findIndex(row => row.number === source.number && row.text === source.text) : -1;
 });
@@ -15,6 +36,7 @@ const firstLine = computed(() => rows.value.findIndex(line => line.number != nul
 // 换版时保留点选的摘录，只有唯一匹配的行才能接收批注。
 const line = shallowRef<ReturnType<typeof diffRows>[number]>();
 const selectedIndex = computed(() => {
+  if (!visible.value) return -1;
   const original = line.value;
   if (!original) return -1;
   let match = -1;
@@ -27,9 +49,8 @@ const selectedIndex = computed(() => {
 });
 const field = ref<HTMLInputElement>();
 const comment = ref('');
-const code = ref<HTMLElement>();
-watch([code, sourceIndex], ([element, index], _, cleanup) => {
-  if (!element || index < 0) return;
+watch([code, sourceIndex, visible], ([element, index, shown], _, cleanup) => {
+  if (!element || !shown || index < 0) return;
   // NativeSheet 挂载内容后才打开 dialog，隐藏时滚动定位不会生效。
   const frame = requestAnimationFrame(() => element.children[index]?.scrollIntoView({ block: 'center' }));
   cleanup(() => cancelAnimationFrame(frame));
@@ -67,7 +88,7 @@ function keys(event: KeyboardEvent) {
 }
 function add() {
   const entry = line.value;
-  if (entry?.number == null || selectedIndex.value < 0) return;
+  if (!visible.value || entry?.number == null || selectedIndex.value < 0) return;
   if (!props.addQuote?.(entry.number, entry.text, entry.kind === 'removed', comment.value.trim())) return;
   line.value = undefined;
   comment.value = '';
@@ -75,9 +96,9 @@ function add() {
 </script>
 
 <template>
-  <p v-if="sourceLine && sourceIndex < 0" role="status">此记录中未找到原行，草稿保留了摘录。</p>
-  <pre class="diff-output" tabindex="0" aria-label="文件改动详情"><code ref="code" @keydown="move"><span
-    v-for="(entry, index) in rows" :key="index" v-memo="[entry, !!addQuote, index === sourceIndex, selectedIndex === index]"
+  <p v-if="visible && sourceLine && sourceIndex < 0" role="status">此记录中未找到原行，草稿保留了摘录。</p>
+  <pre v-memo="[rows, visible && !!addQuote, sourceIndex, selectedIndex]" class="diff-output" tabindex="0" aria-label="文件改动详情"><code ref="code" @keydown="move"><span
+    v-for="(entry, index) in rows" :key="index" v-memo="[entry, visible && !!addQuote, index === sourceIndex, selectedIndex === index]"
     :class="['diff-line', 'diff-' + entry.kind, { 'quoted-line': index === sourceIndex }]" :data-line="entry.number"><button
       v-if="addQuote && entry.number != null" type="button" class="line-quote" :data-line="entry.number"
       :tabindex="index === firstLine ? 0 : -1" :aria-pressed="selectedIndex === index"
