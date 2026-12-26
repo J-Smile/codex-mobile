@@ -66,10 +66,13 @@ test('委派失败后离线或只剩同名子对话时不能重试，原目标�
   await vue.nextTick();
   assert.equal(f.app.canSubmit.value, true);
 
+  const restored = { ...target, path: '/root/restored/检查', status: '执行中' };
   for (const state of [
     { unavailable: '连接恢复后可委派任务', targets: [target, namesake] },
     { unavailable: '', targets: [] },
-    { unavailable: '', targets: [namesake] },
+    { queueSupported: false, targets: [namesake] },
+    { queueSupported: true, targets: [namesake] },
+    { queueSupported: false, targets: [namesake, restored] },
   ]) {
     Object.assign(f.props, state);
     await vue.nextTick();
@@ -81,13 +84,16 @@ test('委派失败后离线或只剩同名子对话时不能重试，原目标�
     assert.equal(f.events.length, 1);
   }
 
-  f.props.targets = [namesake, target];
+  f.props.queueSupported = true;
   await vue.nextTick();
   assert.equal(f.app.canSubmit.value, true);
   assert.equal(f.events.length, 1);
   f.app.submit();
-  assert.deepEqual(f.events, [['submit', request], ['submit', request]]);
-  assert.equal(vue.toRaw(f.events[1][1].target), target);
+  assert.deepEqual(f.events, [
+    ['submit', request],
+    ['submit', { prompt: delegationPrompt(task, restored), mode: 'queue', target: restored }],
+  ]);
+  assert.equal(vue.toRaw(f.events[1][1].target), restored);
 });
 
 test('重名执行者按完整路径区分，同路径或无路径时选项和详情显示完整 ID', t => {
@@ -113,16 +119,70 @@ test('重名执行者按完整路径区分，同路径或无路径时选项和�
   assert.equal(detail(), first.path);
 });
 
-test('官方委派未支持队列时只提交即时请求，队列能力消失保留任务', async t => {
-  const f = fixture(t, 'composer/AgentDelegation.vue', { open: true, targets: [], initialTask: '检查页面', busy: false, unavailable: '', queueSupported: true });
+test('排队委派在途时撤回排队权限，失败后保留原任务和处理时间，恢复后只允许手动重试', async t => {
+  const target = { id: 'child', name: '检查', path: '/root/check', status: '执行中' };
+  const f = fixture(t, 'composer/AgentDelegation.vue', {
+    open: true, targets: [target], initialTask: '原稿', busy: false, unavailable: '', queueSupported: true,
+  });
+  const task = '完成当前任务后检查页面';
+  const request = { prompt: delegationPrompt(task, target), mode: 'queue', target };
+  f.app.task.value = task;
+  f.app.targetId.value = target.id;
   f.app.mode.value = 'queue';
+  f.app.submit();
+  f.props.busy = true;
+  await vue.nextTick();
+  f.app.submit();
+  assert.deepEqual(f.events, [['submit', request]]);
+
   f.props.queueSupported = false;
   await vue.nextTick();
-  assert.equal(f.app.mode.value, 'now');
-  assert.equal(f.app.task.value, '检查页面');
+  f.props.busy = false;
+  f.props.unavailable = '此前操作结果尚未确认，请先核对原聊天。';
+  await vue.nextTick();
+  assert.equal(f.app.task.value, task);
+  assert.equal(f.app.targetId.value, target.id);
+  assert.equal(f.app.mode.value, 'queue');
+  assert.equal(f.app.canSubmit.value, false);
   f.app.submit();
-  assert.equal(f.events[0][1].mode, 'now');
-  assert.match(f.events[0][1].prompt, /请创建一个子智能体/);
+  assert.equal(f.events.length, 1);
+
+  f.props.queueSupported = true;
+  await vue.nextTick();
+  assert.equal(f.app.canSubmit.value, false);
+  f.app.submit();
+  assert.equal(f.events.length, 1);
+
+  f.props.unavailable = '';
+  f.props.error = '未投递，请重试';
+  await vue.nextTick();
+  assert.equal(f.app.canSubmit.value, true);
+  assert.equal(f.events.length, 1);
+  f.app.submit();
+  assert.deepEqual(f.events, [['submit', request], ['submit', request]]);
+});
+
+test('委派没有排队权限时默认可选现在，已选排队的任务须主动改选现在才可即时提交', async t => {
+  const f = fixture(t, 'composer/AgentDelegation.vue', {
+    open: true, targets: [], initialTask: '检查页面', busy: false, unavailable: '', queueSupported: false,
+  });
+  assert.equal(f.app.mode.value, 'now');
+  assert.equal(f.app.canSubmit.value, true);
+  f.props.queueSupported = true;
+  await vue.nextTick();
+  f.app.mode.value = 'queue';
+  f.props.queueSupported = false;
+  assert.equal(f.app.canSubmit.value, false);
+  await vue.nextTick();
+  assert.equal(f.app.mode.value, 'queue');
+  assert.match(f.app.unavailableReason.value, /排队.*现在/);
+  f.app.submit();
+  assert.deepEqual(f.events, []);
+
+  f.app.mode.value = 'now';
+  assert.equal(f.app.canSubmit.value, true);
+  f.app.submit();
+  assert.deepEqual(f.events, [['submit', { prompt: delegationPrompt('检查页面'), mode: 'now', target: undefined }]]);
 });
 
 // UPDATE-001 原凭据保存/删除场景随入口移除迁移为只读失败恢复；不再保留写凭据能力。

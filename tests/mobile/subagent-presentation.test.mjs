@@ -1,10 +1,45 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { compileScript, parse } from '@vue/compiler-sfc';
+import ts from 'typescript';
+import * as vue from 'vue';
 import { isSubagentItem, subagentDetails, subagentLabel, subagents } from '../../apps/mobile/src/features/conversation/subagentPresentation.ts';
 import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
 import { subagentTargets } from '../../apps/mobile/src/features/composer/subagentDelegation.ts';
 import { activitySummary, conversationBlocks, itemFailed, itemLabel, presentedItem } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import { conversationLink } from '../../apps/mobile/src/features/conversation/links.ts';
+
+const subagentActivitySource = readFileSync(new URL('../../apps/mobile/src/features/conversation/SubagentActivity.vue', import.meta.url), 'utf8');
+const subagentActivityScript = compileScript(parse(subagentActivitySource).descriptor, { id: 'subagent-presentation-test' });
+const subagentActivityCompiled = ts.transpileModule(subagentActivityScript.content, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+}).outputText;
+
+function subagentActivityView(item) {
+  const module = { exports: {} };
+  new Function('require', 'module', 'exports', subagentActivityCompiled)(name => {
+    if (name === 'vue') return vue;
+    if (name === './subagentPresentation') return { subagentDetails };
+    if (name === './links') return { conversationLink };
+    return {};
+  }, module, module.exports);
+  const scope = vue.effectScope();
+  const props = vue.reactive({ item });
+  const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit() {} }));
+  return { app, props, scope };
+}
+
+function subagentActivityRows(view) {
+  return view.app.agents.value.map(agent => ({
+    id: agent.id,
+    status: agent.status,
+    action: agent.action,
+    message: agent.message,
+    href: conversationLink(agent.id),
+    linkLabel: agent.linkLabel,
+  }));
+}
 
 test('子智能体生命周期保留名称、模型和子线程身份，不把启动当成完成', () => {
   const item = { id: 'started', type: 'subAgentActivity', kind: 'started', agentThreadId: 'child', agentPath: '/root/research', model: 'model-a', reasoningEffort: 'high' };
@@ -222,4 +257,114 @@ test('同一等待记录换版后按新接收者计数，旧详情的子任务�
   assert.deepEqual(subagentDetails(detail).map(agent => [agent.id, agent.action, agent.message]), [
     ['child-a', '查看结果', '已完成检查'],
   ]);
+});
+
+test('同一父聊天的协作活动从多目标换版为零目标后，折叠与展开都移除旧目标', () => {
+  const initial = {
+    id: 'wait-zero', type: 'collabAgentToolCall', tool: 'wait', status: 'completed',
+    receiverThreadIds: ['child-a', 'child-b'], detailVersion: 'v1', detailsAvailable: true,
+    agentsStates: {
+      'child-a': { name: '检查', status: 'completed', message: 'A' },
+      'child-b': { name: '汇总', status: 'errored', message: '旧错误' },
+    },
+  };
+  const parent = { id: 'parent-zero', status: 'completed', items: [initial] };
+  const [updated] = mergeStreamUpdate([parent], {
+    turns: [{ id: parent.id, status: 'completed', itemOrder: [initial.id] }],
+    updates: [{ turnId: parent.id, item: {
+      ...initial, receiverThreadIds: [], agentsStates: {}, detailVersion: 'v2',
+    } }],
+  });
+  const [group] = conversationBlocks(updated.items, [], 'thread');
+  const current = group.items[0];
+  assert.equal(activitySummary(group.items), '已结束等待');
+  assert.equal(itemLabel(current), '已结束等待');
+  assert.deepEqual(subagentDetails(current), []);
+  const detail = presentedItem(current, {
+    ...current, agentsStates: {}, detailVersion: 'v2',
+  }, 'v2');
+  assert.deepEqual(subagentDetails(detail), []);
+  assert.equal(JSON.stringify(detail).includes('child-a'), false);
+  assert.equal(JSON.stringify(detail).includes('旧错误'), false);
+});
+
+test('移除失败目标后只保留同名不同 ID 的目标状态、计数和跳转', () => {
+  const failedId = 'child-failed';
+  const keptId = 'child-kept';
+  const initial = {
+    id: 'wait-remove', type: 'collabAgentToolCall', tool: 'wait', status: 'completed',
+    receiverThreadIds: [failedId, keptId], detailVersion: 'v1', detailsAvailable: true,
+    agentsStates: {
+      [failedId]: { name: '检查', status: 'errored', message: '旧错误详情' },
+      [keptId]: { name: '检查', status: 'completed', message: '保留结果' },
+    },
+  };
+  const parent = { id: 'parent-remove', status: 'completed', items: [initial] };
+  const [before] = conversationBlocks(parent.items, [], 'thread');
+  assert.equal(activitySummary(before.items), '调用了 2 个子智能体');
+  assert.equal(itemLabel(before.items[0]), '已结束等待 · 1 项未成功');
+
+  const [updated] = mergeStreamUpdate([parent], {
+    turns: [{ id: parent.id, status: 'completed', itemOrder: [initial.id] }],
+    updates: [{ turnId: parent.id, item: {
+      ...initial,
+      receiverThreadIds: [keptId],
+      agentsStates: { [keptId]: { name: '检查', status: 'completed', message: '保留结果' } },
+      detailVersion: 'v2',
+    } }],
+  });
+  const [after] = conversationBlocks(updated.items, [], 'thread');
+  const current = after.items[0];
+  assert.equal(activitySummary(after.items), '调用了 1 个子智能体');
+  assert.equal(itemLabel(current), '已结束等待');
+
+  const stale = presentedItem(current, initial, 'v1');
+  const entries = subagentDetails(stale);
+  assert.deepEqual(entries.map(agent => [agent.id, agent.status, agent.message, conversationLink(agent.id)]), [
+    [keptId, '已完成', '保留结果', '/?thread=' + keptId],
+  ]);
+  assert.equal(entries[0].linkLabel.includes(failedId), false);
+  assert.equal(entries[0].message.includes('旧错误详情'), false);
+  assert.equal(JSON.stringify(stale).includes(failedId), false);
+});
+
+test('SubagentActivity 详情首次失败后重试成功，保留目标状态和跳转链接', () => {
+  const firstId = 'child-first';
+  const secondId = 'child-second';
+  const summary = {
+    id: 'wait-detail', type: 'collabAgentToolCall', tool: 'wait', status: 'completed',
+    receiverThreadIds: [firstId, secondId], detailsAvailable: true, detailVersion: 'v1',
+  };
+  const view = subagentActivityView(summary);
+  const initial = subagentActivityRows(view);
+  assert.deepEqual(initial.map(row => [row.id, row.status, row.action, row.href]), [
+    [firstId, '查看子对话', '打开子对话', '/?thread=' + firstId],
+    [secondId, '查看子对话', '打开子对话', '/?thread=' + secondId],
+  ]);
+
+  // ItemView 在首次详情失败时保留当前摘要，SubagentActivity 继续拿到原目标集合。
+  let detail;
+  const failedProjection = presentedItem(summary, detail, 'v1');
+  assert.equal(failedProjection, summary);
+  view.props.item = failedProjection;
+  assert.deepEqual(subagentActivityRows(view).map(row => [row.id, row.href]), initial.map(row => [row.id, row.href]));
+
+  detail = {
+    ...summary,
+    prompt: '检查两个子任务',
+    agentsStates: {
+      [firstId]: { name: '检查', status: 'completed', message: '已完成检查' },
+      [secondId]: { name: '检查', status: 'errored', message: '检查失败' },
+    },
+  };
+  const recoveredProjection = presentedItem(summary, detail, 'v1');
+  view.props.item = recoveredProjection;
+  assert.equal(view.app.prompt.value, '检查两个子任务');
+  assert.deepEqual(subagentActivityRows(view).map(row => [row.id, row.status, row.action, row.message, row.href, row.linkLabel]), [
+    [firstId, '已完成', '查看结果', '已完成检查', '/?thread=' + firstId, '查看结果 · 检查 · ' + firstId],
+    [secondId, '执行失败', '打开子对话', '检查失败', '/?thread=' + secondId, '打开子对话 · 检查 · ' + secondId],
+  ]);
+  assert.match(subagentActivitySource, /const agents = computed\(\(\) => subagentDetails\(props\.item\)\)/);
+  assert.match(subagentActivitySource, /:href="conversationLink\(agent\.id\)"/);
+  view.scope.stop();
 });

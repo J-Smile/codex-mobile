@@ -14,14 +14,19 @@ const props = withDefaults(defineProps<{
   unavailable?: string;
   queueSupported?: boolean;
 }>(), { initialTask: '', busy: false, error: '', unavailable: '', queueSupported: true });
-const emit = defineEmits<{ submit: [request: DelegationRequest]; close: []; 'after-close': [] }>();
+const emit = defineEmits<{ edit: []; submit: [request: DelegationRequest]; close: []; 'after-close': [] }>();
 const title = '交给子智能体';
 const task = ref(props.initialTask);
 const taskField = ref<HTMLTextAreaElement>();
 const targetId = ref('');
 const mode = ref<'now' | 'queue'>('now');
 const target = computed(() => targetId.value ? props.targets.find(agent => agent.id === targetId.value) : undefined);
-const canSubmit = computed(() => !props.busy && !props.unavailable && !!task.value.trim() && (!targetId.value || !!target.value));
+const unavailableReason = computed(() => {
+  if (props.unavailable) return props.unavailable;
+  if (mode.value === 'queue' && props.queueSupported === false) return '暂时无法排队。请等待恢复或选择“现在”。';
+  return '';
+});
+const canSubmit = computed(() => !props.busy && !unavailableReason.value && !!task.value.trim() && (!targetId.value || !!target.value));
 
 const targetPathsByName = computed(() => {
   const groups = new Map<string, Map<string, number>>();
@@ -60,7 +65,7 @@ function close() {
 }
 
 function submit() {
-  if (!canSubmit.value || (mode.value === 'queue' && props.queueSupported === false)) return;
+  if (!canSubmit.value) return;
   emit('submit', { prompt: delegationPrompt(task.value, target.value), mode: mode.value, target: target.value });
 }
 
@@ -70,7 +75,6 @@ watch(() => props.open, (open) => {
   targetId.value = '';
   mode.value = 'now';
 }, { immediate: true });
-watch(() => props.queueSupported, supported => { if (supported === false) mode.value = 'now'; });
 </script>
 
 <template>
@@ -82,7 +86,7 @@ watch(() => props.queueSupported, supported => { if (supported === false) mode.v
           <h2 id="delegation-title">{{ title }}</h2>
           <button type="button" class="icon-button" aria-label="关闭子智能体指派" :disabled="busy" @click="close"><Close /></button>
         </div>
-        <form :aria-busy="busy" @submit.prevent="submit">
+        <form :aria-busy="busy" @input="emit('edit')" @submit.prevent="submit">
           <label for="delegation-task">任务内容</label>
           <textarea id="delegation-task" ref="taskField" v-model="task" class="delegation-task" :disabled="busy" rows="4" required autofocus
             aria-describedby="delegation-hint" placeholder="交给它什么任务？" @focus="revealTask"></textarea>
@@ -99,14 +103,14 @@ watch(() => props.queueSupported, supported => { if (supported === false) mode.v
             </div>
             <div class="delegation-field-row">
               <label for="delegation-mode">处理时间</label>
-              <select id="delegation-mode" v-model="mode" :disabled="busy">
+              <select id="delegation-mode" v-model="mode" :disabled="busy" aria-describedby="delegation-hint">
                 <option value="now">现在</option>
-                <option v-if="queueSupported" value="queue">当前任务之后</option>
+                <option v-if="queueSupported || mode === 'queue'" value="queue" :disabled="!queueSupported">当前任务之后</option>
               </select><ArrowDown aria-hidden="true" />
             </div>
           </div>
           <p v-if="target" id="delegation-detail" class="muted small delegation-detail">{{ targetLabel(target, 'detail') }} · {{ target.status }}</p>
-          <p id="delegation-hint" class="muted small delegation-hint" role="status">{{ unavailable || '结果会汇总到当前对话。' }}</p>
+          <p id="delegation-hint" class="muted small delegation-hint" role="status">{{ unavailableReason || '结果会汇总到当前对话。' }}</p>
           <p v-if="error" class="error-text" role="alert">{{ error }}</p>
           <button type="submit" class="primary-button" :disabled="!canSubmit">
             <Loading v-if="busy" class="is-spin" />{{ busy ? '正在提交…' : '委派任务' }}
