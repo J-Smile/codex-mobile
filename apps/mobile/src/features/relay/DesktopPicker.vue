@@ -17,7 +17,7 @@ interface Computer {
 const props = defineProps<{
   open: boolean;
   current?: string;
-  computers?: Computer[];
+  computers?: () => Computer[];
   serverLatency?: number | null;
   message?: string;
 }>();
@@ -26,13 +26,14 @@ const rows = shallowRef<Computer[]>([]);
 const error = ref('');
 const waiting = ref('');
 const loading = ref(false);
-const choices = computed(() => props.computers ?? rows.value);
+const choices = computed(() => props.computers?.() ?? rows.value);
 const pending = computed(() => choices.value.find(item => item.id === waiting.value && !item.paired));
 let retry: ReturnType<typeof setTimeout> | undefined;
 
 function refresh() {
   if (loading.value || !props.open || props.computers) return;
   clearTimeout(retry);
+  retry = undefined;
   loading.value = true;
   error.value = '';
   navigateDesktopHost('computers');
@@ -44,11 +45,14 @@ function receive(event: Event) {
   loading.value = false;
   error.value = result.error || '';
   rows.value = result.desktops ?? [];
+  clearTimeout(retry);
+  retry = undefined;
   if (rows.value.some(row => !row.paired)) retry = setTimeout(refresh, 5_000);
 }
 
 watch(() => props.open, open => {
   clearTimeout(retry);
+  retry = undefined;
   waiting.value = '';
   rows.value = [];
   error.value = '';
@@ -58,6 +62,7 @@ watch(() => props.open, open => {
 onMounted(() => window.addEventListener('codex-workspace-computers', receive));
 onUnmounted(() => {
   clearTimeout(retry);
+  retry = undefined;
   window.removeEventListener('codex-workspace-computers', receive);
 });
 

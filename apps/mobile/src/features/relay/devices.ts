@@ -1,5 +1,25 @@
 const hexKey = /^[0-9a-f]{64}$/;
 const inviteToken = /^[A-Za-z0-9_-]{43}$/;
+
+export const accountPath = '/relay/account';
+export const accountChangeKey = 'codex-mobile-account-change';
+
+export interface AccountDirectory {
+  id: string;
+  name: string;
+  hasPasskey?: boolean;
+  accountEvents?: boolean;
+  sourceDesktopId?: string;
+  desktops: { id: string; name: string; online: boolean; publicKey?: string }[];
+}
+
+export async function readAccount(signal?: AbortSignal): Promise<AccountDirectory | undefined> {
+  const response = await fetch(accountPath, { cache: 'no-store', signal });
+  if (response.status === 401) return;
+  if (!response.ok) throw new Error('无法读取云端账号。');
+  return response.json();
+}
+
 interface InvitationDetails {
   publicKey: string;
   name: string;

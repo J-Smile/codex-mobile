@@ -1,14 +1,56 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import ts from 'typescript';
-import { ref, computed, watch, effectScope, nextTick } from 'vue';
+import { ref, shallowRef, computed, watch, effectScope, nextTick } from 'vue';
 import { relayLinkAccountError } from '../../apps/mobile/src/features/conversation/links.ts';
 
 const source = fs.readFileSync(new URL('../../apps/mobile/src/features/relay/RelayHome.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('RelayHome.ts', source, ts.ScriptTarget.Latest, true);
 const methods = ['initialize', 'attachDesktop', 'switchRemote', 'choose', 'directoryUrl', 'closePicker', 'openPicker', 'notifiedThreadOpened'];
-const compiled = ts.transpileModule(ast.statements.filter(node => ts.isFunctionDeclaration(node) && methods.includes(node.name?.text)).map(node => node.getText(ast)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+const actionsSource = stripTypeScriptTypes(ast.statements.filter(node => ts.isFunctionDeclaration(node) && methods.includes(node.name?.text)).map(node => node.getText(ast)).join('\n'));
+const accountWatch = stripTypeScriptTypes(ast.statements.find(node => ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
+  && node.expression.expression.getText(ast) === 'watch' && node.getText(ast).includes('readAccount(')).getText(ast));
+const pickerSource = fs.readFileSync(new URL('../../apps/mobile/src/features/relay/DesktopPicker.vue', import.meta.url), 'utf8');
+const pickerAst = ts.createSourceFile('DesktopPicker.ts', pickerSource, ts.ScriptTarget.Latest, true);
+const pickerActions = stripTypeScriptTypes(pickerAst.statements
+  .filter(node => ts.isFunctionDeclaration(node) && ['refresh', 'receive'].includes(node.name?.text))
+  .map(node => node.getText(pickerAst)).join('\n'));
+
+test('只有可见列表和显示延迟的电脑参与测速，互访同步和失败提示不抢占探测', () => {
+  const setup = ast.statements.find(node => ts.isVariableStatement(node) && node.getText(ast).includes('useRelayLatency('));
+  const optionsSource = setup.declarationList.declarations[0].initializer.arguments[0].getText(ast);
+  const active = ref(), pickerOpen = ref(false), binding = ref(), scanOpen = ref(false), pageVisible = ref(true);
+  const deviceRows = ref([
+    { online: true, paired: { id: 'ready' } },
+    { online: true, paired: { id: 'synced' } },
+    { online: true, paired: { id: 'checking' } },
+    { online: true, paired: { id: 'failed' } },
+    { online: false, paired: { id: 'offline' } },
+    { online: true },
+  ]);
+  const bindings = {
+    active, pickerOpen, binding, scanOpen, pageVisible, deviceRows, account: ref({ id: 'account' }),
+    loading: ref(false), pairing: ref(false), changingAccount: ref(false), currentConnection() {}, accessSample() {},
+    accessState: desktop => ({ synced: 'done', checking: 'checking', failed: 'failed' })[desktop.id],
+  };
+  const options = new Function(...Object.keys(bindings), 'return ' + stripTypeScriptTypes('(' + optionsSource + ')'))(...Object.values(bindings));
+  assert.equal(options.visibleAccount(), 'account');
+  assert.deepEqual(options.desktops(), [{ id: 'ready' }, { id: 'synced' }]);
+  binding.value = { name: '待确认电脑' };
+  assert.equal(options.visibleAccount(), undefined);
+  binding.value = undefined;
+  active.value = { id: 'ready' };
+  assert.equal(options.visibleAccount(), undefined);
+  pickerOpen.value = true;
+  assert.equal(options.visibleAccount(), 'account');
+  scanOpen.value = true;
+  assert.equal(options.visibleAccount(), undefined);
+  scanOpen.value = false;
+  pageVisible.value = false;
+  assert.equal(options.visibleAccount(), undefined);
+});
 
 test('设备目录打开时同步外观，进入聊天和卸载后让出浏览器栏', t => {
   const registration = ast.statements.find(node => ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
@@ -32,9 +74,6 @@ test('设备目录打开时同步外观，进入聊天和卸载后让出浏览�
 });
 
 test('账号目录推送取消迟到检查，多次断线只有一次读取，后台释放后拒收旧事件', async t => {
-  const statement = ast.statements.find(node => ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
-    && node.expression.expression.getText(ast) === 'watch' && node.getText(ast).includes('accountId, _, onCleanup'));
-  const code = ts.transpileModule(statement.getText(ast), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   const account = ref(), pageVisible = ref(true), statusKnown = ref(false), sources = [], pending = [];
   const EventSource = class extends EventTarget {
     constructor() { super(); sources.push(this); }
@@ -45,7 +84,7 @@ test('账号目录推送取消迟到检查，多次断线只有一次读取，�
     readAccount: signal => new Promise(resolve => pending.push({ signal, resolve })), releaseConnection() {}, choose() {}, location: { reload() { assert.fail('有效推送不能退出账号'); } },
   };
   const scope = effectScope();
-  scope.run(() => new Function(...Object.keys(bindings), code)(...Object.values(bindings)));
+  scope.run(() => new Function(...Object.keys(bindings), accountWatch)(...Object.values(bindings)));
   t.after(() => scope.stop());
   const directory = { id: 'account', accountEvents: true, desktops: [{ id: 'pc', online: true }] };
   account.value = directory;
@@ -74,6 +113,63 @@ test('账号目录推送取消迟到检查，多次断线只有一次读取，�
   sources[1].send(directory);
   assert.equal(account.value.desktops[0].online, true);
 });
+
+test('电脑列表收到已配对结果后清理待同步刷新，不再向宿主发旧请求', () => {
+  const props = { open: true, computers: undefined };
+  const loading = ref(false), error = ref(''), rows = shallowRef([]);
+  const scheduled = [];
+  let navigations = 0;
+  const bindings = {
+    props, loading, error, rows,
+    navigateDesktopHost: () => { navigations++; },
+    setTimeout: callback => { const timer = { callback, cancelled: false }; scheduled.push(timer); return timer; },
+    clearTimeout: timer => { if (timer) timer.cancelled = true; },
+  };
+  const actions = new Function(...Object.keys(bindings), 'let retry;\n' + pickerActions + '\nreturn { refresh, receive };')(...Object.values(bindings));
+  actions.receive({ detail: { desktops: [{ id: 'remote', name: '远程电脑', paired: false }] } });
+  assert.equal(scheduled.length, 1);
+  actions.receive({ detail: { desktops: [{ id: 'remote', name: '远程电脑', paired: true }] } });
+  assert.equal(scheduled[0].cancelled, true);
+  if (!scheduled[0].cancelled) scheduled[0].callback();
+  assert.equal(navigations, 0);
+});
+
+test('无推送时复用首访快照，切后台停止轮询，回前台和移除完成后立即核对目录', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const account = ref(), pageVisible = ref(true), removing = ref(''), pending = [];
+  const bindings = {
+    watch, account, pageVisible, removing, loading: ref(false), statusKnown: ref(false), active: ref(),
+    readAccount: signal => new Promise(resolve => pending.push({ signal, resolve })),
+  };
+  const scope = effectScope();
+  scope.run(() => new Function(...Object.keys(bindings), accountWatch)(...Object.values(bindings)));
+  t.after(() => scope.stop());
+  account.value = { id: 'account', desktops: [] };
+  await nextTick();
+  t.mock.timers.tick(9_999);
+  assert.deepEqual(pending, []);
+  t.mock.timers.tick(1);
+  assert.equal(pending.length, 1);
+  pageVisible.value = false;
+  await nextTick();
+  assert.ok(pending[0].signal.aborted);
+  t.mock.timers.tick(30_000);
+  assert.equal(pending.length, 1);
+  pageVisible.value = true;
+  await nextTick();
+  assert.equal(pending.length, 2);
+  removing.value = 'pc';
+  await nextTick();
+  assert.ok(pending[1].signal.aborted);
+  removing.value = '';
+  await nextTick();
+  assert.equal(pending.length, 3);
+  pending[2].resolve({ id: 'account', desktops: [{ id: 'pc', online: true }] });
+  pending[0].resolve({ id: 'account', desktops: [] });
+  await nextTick();
+  assert.equal(account.value.desktops[0].online, true);
+});
+
 function fixture(url, pairedIds = ['current', 'previous']) {
   const saved = new Map([['active:account', 'previous']]);
   const state = { workspaceApp: ref({ prepareDeviceSwitch: () => true }), loading: ref(false), accountError: ref(''), error: ref(''), account: ref(), desktops: ref([]), active: ref(), statusKnown: ref(false), pendingPairingLink: ref(), pickerOpen: ref(true), scanOpen: ref(true), pairingTarget: ref({}), remove: ref('previous') };
@@ -89,9 +185,19 @@ function fixture(url, pairedIds = ['current', 'previous']) {
     readAccount: async () => ({ id: 'account', desktops: [{ id: 'current', name: '当前电脑', online: true }, { id: 'previous', name: '原电脑', online: false }] }),
     loadDesktops: async () => pairedIds.map(id => ({ id })), incomingLink: () => false, relayLinkAccountError,
     RelayConnection: class { request() {} close() {} }, bindRelayDesktop: () => () => {}, listenForRelayMedia: () => () => {}, cancelApproval() {} };
-  const actions = new Function(...Object.keys(bindings), 'let initializationFailed, activeConnection, initialSession, releaseConnection, removalTrigger;\n' + compiled + '\nreturn { initialize, switchRemote, choose, openPicker, notifiedThreadOpened, session: () => initialSession };')(...Object.values(bindings));
+  const actions = new Function(...Object.keys(bindings), 'let initializationFailed, activeConnection, initialSession, releaseConnection, removalTrigger;\n' + actionsSource + '\nreturn { initialize, switchRemote, choose, openPicker, notifiedThreadOpened, session: () => initialSession };')(...Object.values(bindings));
   return { ...state, ...actions, saved, location, sessions, worker };
 }
+
+test('云端首次进入复用预取结果，401 不读取旧账号，重试才重新查询', async () => {
+  const f = fixture('https://mobile.example/?desktop=current');
+  await f.initialize(Promise.resolve(undefined));
+  assert.equal(f.account.value, undefined);
+  assert.deepEqual(f.sessions, []);
+  await f.initialize();
+  assert.equal(f.active.value.id, 'current');
+  assert.deepEqual(f.sessions, [['current', '/api/session']]);
+});
 
 test('通知冷启动优先链接所属电脑，保存后普通入口仍恢复同一台', async () => {
   const f = fixture('https://mobile.example/?desktop=current#thread=notice&account=account');

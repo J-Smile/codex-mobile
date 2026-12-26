@@ -29,8 +29,7 @@ async function decoded(value: string) {
     if (disposed) return;
     accepted = true;
     scanIssue.value = '';
-    scanner?.stop();
-    cameraReady.value = false;
+    releaseResources();
     if (typeof credential === 'string') emit('connect', credential);
     else emit('pair', credential);
   } catch (failure) {
@@ -58,7 +57,10 @@ async function startCamera() {
       preferredCamera: 'environment', maxScansPerSecond: 5, returnDetailedScanResult: true,
     });
     await scanner.start();
-    if (disposed || accepted) return;
+    if (disposed || accepted || readingImage.value) {
+      stopCamera();
+      return;
+    }
     if (document.hidden) pauseCamera();
     else cameraReady.value = true;
   } catch {
@@ -73,7 +75,10 @@ async function readImage(event: Event) {
   if (!file || readingImage.value) return;
   readingImage.value = true;
   scanIssue.value = '';
+  cameraIssue.value = '';
   try {
+    pauseCamera('');
+    if (disposed) return;
     const Scanner = (await import('qr-scanner')).default;
     const result = await Scanner.scanImage(file, { returnDetailedScanResult: true });
     await decoded(result.data);
@@ -81,10 +86,36 @@ async function readImage(event: Event) {
   finally { readingImage.value = false; input.value = ''; }
 }
 
-function pauseCamera() {
-  scanner?.stop();
+function stopCamera() {
+  if (!scanner) return;
+  void scanner.pause(true);
+  scanner.stop();
+}
+
+function pauseCamera(message = '扫描已暂停，点击重试继续。') {
+  stopCamera();
+  if (disposed) return;
   cameraReady.value = false;
-  cameraIssue.value = '扫描已暂停，点击重试继续。';
+  cameraIssue.value = message;
+}
+
+function releaseResources() {
+  disposed = true;
+  const currentScanner = scanner;
+  scanner = undefined;
+  if (currentScanner) {
+    void currentScanner.pause(true);
+    currentScanner.destroy();
+  }
+  cameraReady.value = false;
+  dialog.value?.close();
+  document.removeEventListener('visibilitychange', onVisibility);
+}
+
+function close() {
+  if (disposed) return;
+  releaseResources();
+  emit('close');
 }
 
 function onVisibility() {
@@ -97,20 +128,17 @@ onMounted(() => {
   document.addEventListener('visibilitychange', onVisibility);
 });
 onBeforeUnmount(() => {
-  disposed = true;
-  scanner?.destroy();
-  dialog.value?.close();
-  document.removeEventListener('visibilitychange', onVisibility);
+  releaseResources();
 });
 </script>
 
 <template>
   <dialog ref="dialog" class="scanner-backdrop" aria-labelledby="scan-title" aria-describedby="scan-description"
-    @click.self="emit('close')" @cancel.prevent="emit('close')">
+    @click.self="close" @cancel.prevent="close">
     <section class="scanner-sheet">
       <div class="modal-heading scanner-heading">
         <h2 id="scan-title">{{ login ? '扫码登录' : '扫码连接' }}</h2>
-        <button class="icon-button scanner-close" type="button" aria-label="关闭扫码" autofocus @click="emit('close')"><Close /></button>
+        <button class="icon-button scanner-close" type="button" aria-label="关闭扫码" autofocus @click="close"><Close /></button>
       </div>
       <p v-if="target" id="scan-description" class="scanner-intro">扫描「{{ target.name }}」上通过「手机扫码连接」显示的二维码。</p>
       <p v-else id="scan-description" class="scanner-intro">{{ relay ? '在电脑端点「手机扫码连接」，扫描显示的二维码。' : '扫描桌面程序中显示的局域网二维码。' }}</p>
@@ -173,10 +201,10 @@ onBeforeUnmount(() => {
 .scanner-reticle span:nth-child(4) { align-self: end; justify-self: end; transform: rotate(180deg); }
 .scanner-camera-symbol { grid-area: 1 / 1; width: 28px; height: 28px; }
 .scanner-controls { grid-area: controls; display: grid; align-content: start; gap: 9px; min-width: 0; }
-.scanner-status { display: flex; align-items: center; gap: 7px; min-height: 21px; margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
-.scanner-status.error-text { color: var(--error); }
+.scanner-status { display: flex; align-items: center; gap: 7px; min-width: 0; min-height: 21px; margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; white-space: normal; }
+.scanner-status.error-text { align-items: flex-start; color: var(--error); }
 .scanner-status svg { width: 14px; height: 14px; }
-.scanner-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.scanner-actions { position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; gap: 8px; background: var(--page); }
 .scanner-actions button { flex: 1; min-height: 44px; padding: 8px 10px; font-size: 14px; white-space: nowrap; }
 .scanner-actions button svg { width: 16px; height: 16px; }
 .scanner-album.is-fallback { border-color: transparent; background: var(--signal); color: var(--signal-ink); }

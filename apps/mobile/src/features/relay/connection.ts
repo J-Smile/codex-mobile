@@ -119,11 +119,12 @@ class Uplink {
     return new Promise<void>((resolve, reject) => {
       this.controller.signal.throwIfAborted();
       if (this.cipher && data[0] === frame.cancel) {
-        // 已取出的批次按 nonce 顺序完成；只移除尚未加密的上传片段。
+        // 只清理尚未加密的帧。请求头仍在队列时，远端没有该请求，无需再发取消。
         for (let index = this.queue.length - 1; index >= 0; index--) {
-          if (this.queue[index].id === id && this.queue[index].data[0] === frame.requestData) {
-            this.queue.splice(index, 1)[0].resolve();
-          }
+          if (this.queue[index].id !== id) continue;
+          const [entry] = this.queue.splice(index, 1);
+          entry.resolve();
+          if (entry.data[0] === frame.request) return resolve();
         }
       }
       this.queue.push({ data, priority, id, resolve, reject });
@@ -272,8 +273,8 @@ class Channel {
     if (input && typeof input !== 'string' && !(input instanceof Blob)) {
       throw new RelayError('不支持此上传格式。', 400);
     }
-    const body = typeof input === 'string' ? encoder.encode(input) : input || new Uint8Array(0);
-    const length = body instanceof Blob ? body.size : body.byteLength;
+    const body = typeof input === 'string' ? encoder.encode(input) : input;
+    const length = body instanceof Blob ? body.size : body?.byteLength ?? 0;
     if (length > (path === '/api/images' ? maxBody : 1024 * 1024)) {
       throw new RelayError('文件或请求过大。', 413);
     }
@@ -339,7 +340,7 @@ class Channel {
       };
       this.pending.set(id, pending);
       signal?.addEventListener('abort', abort, { once: true });
-      void this.send(frame.request, id, encoder.encode(JSON.stringify({
+      const head = this.send(frame.request, id, encoder.encode(JSON.stringify({
         method,
         path,
         length,
@@ -349,9 +350,10 @@ class Channel {
         range: headers.get('range'),
         lastEventId: headers.get('last-event-id'),
         responseWindow: receiveWindow,
-      }))).then(() => {
-        if (length) return this.upload(id, body, length);
-      }).catch(error => { if (!finished) { pending.fail(error); cancelRemote(); } });
+      })));
+      // 同一请求在上行队列内有序，短正文可与请求头共用一批，无需等一次 HTTP 回执。
+      const sent = body ? Promise.all([head, this.upload(id, body, length)]) : head;
+      void sent.catch(error => { if (!finished) { pending.fail(error); cancelRemote(); } });
     });
   }
 }
@@ -401,6 +403,7 @@ export class RelayConnection {
         redirect: 'error',
         cache: 'no-store',
       }).catch(() => { throw unavailable(); });
+      signal.throwIfAborted();
       if (response.status === 403) throw new RelayError(this.desktop.authorization === 'account'
         ? '请在已配对的手机上打开 Codex Mobile，同步电脑互访权限。'
         : '这台电脑暂不允许连接，请检查手机配对状态。', 403);

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
 
@@ -188,16 +189,21 @@ try {
     page.on('pageerror', error => errors.push(String(error)));
     try {
       await page.clock.install();
+      // 先等上一页的连接退出。初始目录也能显示在线，需单独等本页的订阅响应。
+      await Promise.all(Array.from(accountStreams, stream => once(stream, 'close', { signal: AbortSignal.timeout(5_000) })));
+      const connected = page.waitForResponse(response => response.url().endsWith('/relay/account/events') && response.status() === 200);
       await page.goto(`http://127.0.0.1:${server.address().port}/`);
+      await connected;
       await page.getByText('在线', { exact: true }).waitFor();
       assert.equal(accountStreams.size, 1);
+      const [stream] = accountStreams;
       desktops[0].online = false;
-      for (const stream of accountStreams) stream.write('event: account\ndata: ' + JSON.stringify(accountDirectory()) + '\n\n');
+      stream.write('event: account\ndata: ' + JSON.stringify(accountDirectory()) + '\n\n');
       await page.getByText('离线', { exact: true }).waitFor();
       await page.clock.runFor(60_000);
       assert.equal(accountReads, 1, '健康设备订阅只在初始化读取一次账号，没有十秒轮询');
       desktops[0].online = true;
-      for (const stream of accountStreams) stream.write('event: account\ndata: ' + JSON.stringify(accountDirectory()) + '\n\n');
+      stream.write('event: account\ndata: ' + JSON.stringify(accountDirectory()) + '\n\n');
       await page.getByText('在线', { exact: true }).waitFor();
       await page.screenshot({ path: path.join(output, 'realtime-devices-' + viewport.width + '.png') });
       results.push({ id: 'READ-046', viewport, passed: true, accountReads, activeSubscriptions: accountStreams.size });

@@ -1,4 +1,4 @@
-import { reactive, shallowRef, watch } from 'vue';
+import { computed, reactive, shallowRef, watch } from 'vue';
 import { RelayConnection } from './connection.ts';
 import type { Desktop } from './devices.ts';
 
@@ -17,12 +17,8 @@ export function formatRelayLatency(sample?: number | null) {
   return sample < 1 ? '<1 ms' : sample + ' ms';
 }
 
-async function probe(signal: AbortSignal, measure: (request: AbortSignal) => Promise<number | null>) {
-  if (signal.aborted) return null;
-  const request = new AbortController();
-  const abort = () => request.abort();
-  signal.addEventListener('abort', abort, { once: true });
-  const timeout = setTimeout(abort, probeTimeout);
+async function probe(request: AbortController, measure: (signal: AbortSignal) => Promise<number | null>) {
+  const timeout = setTimeout(() => request.abort(), probeTimeout);
   try {
     const sample = await measure(request.signal);
     return request.signal.aborted ? null : sample;
@@ -30,7 +26,6 @@ async function probe(signal: AbortSignal, measure: (request: AbortSignal) => Pro
     return null;
   } finally {
     clearTimeout(timeout);
-    signal.removeEventListener('abort', abort);
   }
 }
 
@@ -50,55 +45,86 @@ export function useRelayLatency(options: {
 }) {
   const serverLatency = shallowRef<number | null>();
   const desktopLatency = reactive(new Map<string, number | null>());
-  const onlineIds = () => options.desktops().map(desktop => desktop.id).sort().join(',');
+  const online = computed(() => new Map(options.desktops().map(desktop => [desktop.id, desktop])));
 
-  watch([options.visibleAccount, onlineIds], ([account], [lastAccount], onCleanup) => {
+  watch(options.visibleAccount, (account, _, onCleanup) => {
     if (!account) return;
-    if (account !== lastAccount) {
-      serverLatency.value = undefined;
-      desktopLatency.clear();
-    }
-    const desktops = options.desktops();
-    const eligible = new Set(desktops.map(desktop => desktop.id));
-    for (const id of desktopLatency.keys()) {
-      if (!eligible.has(id)) desktopLatency.delete(id);
-    }
-    const controller = new AbortController();
-    const { signal } = controller;
+    serverLatency.value = undefined;
+    desktopLatency.clear();
+    const running = new Map<string, AbortController>();
+    let waiting: Map<string, Desktop>;
+    let health: AbortController | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    async function refresh() {
-      const health = probe(signal, measureServer).then(value => {
-        if (!signal.aborted) serverLatency.value = value;
-      });
-      for (let offset = 0; offset < desktops.length && !signal.aborted; offset += maxDesktopProbes) {
-        await Promise.all(desktops.slice(offset, offset + maxDesktopProbes).map(async desktop => {
-          const sample = options.accessSample?.(desktop);
-          if (sample && Date.now() - sample.measuredAt < refreshInterval) {
-            desktopLatency.set(desktop.id, sample.value);
-            return;
+    function drain() {
+      for (const [id, desktop] of waiting) {
+        if (running.size >= maxDesktopProbes) break;
+        waiting.delete(id);
+        const sample = options.accessSample?.(desktop);
+        if (sample && Date.now() - sample.measuredAt < refreshInterval) {
+          desktopLatency.set(id, sample.value);
+          continue;
+        }
+        const controller = new AbortController();
+        running.set(id, controller);
+        void probe(controller, async signal => {
+          const active = options.activeConnection(id);
+          const connection = active?.hasTunnel ? active : new RelayConnection(desktop);
+          try {
+            return await connection.measureLatency(signal);
+          } finally {
+            if (connection !== active) connection.close();
           }
-          const value = await probe(signal, async request => {
-            const active = options.activeConnection(desktop.id);
-            const connection = active?.hasTunnel ? active : new RelayConnection(desktop);
-            try {
-              return await connection.measureLatency(request);
-            } finally {
-              if (connection !== active) connection.close();
-            }
-          });
-          if (!signal.aborted) desktopLatency.set(desktop.id, value);
-        }));
+        }).then(value => {
+          if (running.get(id) !== controller) return;
+          running.delete(id);
+          desktopLatency.set(id, value);
+          drain();
+        });
       }
-      await health;
-      if (!signal.aborted) timer = setTimeout(refresh, refreshInterval);
+      if (!health && !running.size && !timer) timer = setTimeout(refresh, refreshInterval);
     }
 
+    function refresh() {
+      timer = undefined;
+      health = new AbortController();
+      void probe(health, measureServer).then(value => {
+        if (!health) return;
+        health = undefined;
+        serverLatency.value = value;
+        drain();
+      });
+      waiting = new Map(online.value);
+      drain();
+    }
+
+    // 先处理同一轮的关闭或账号切换，再按上下线变化增减探测。
+    const stop = watch(online, (current, previous) => {
+      for (const id of previous.keys()) {
+        if (current.has(id)) continue;
+        waiting.delete(id);
+        running.get(id)?.abort();
+        running.delete(id);
+        desktopLatency.delete(id);
+      }
+      for (const [id, desktop] of current) {
+        if (!previous.has(id)) waiting.set(id, desktop);
+      }
+      if (waiting.size) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      drain();
+    }, { flush: 'post' });
     onCleanup(() => {
-      controller.abort();
+      stop();
       clearTimeout(timer);
+      health?.abort();
+      health = undefined;
+      for (const controller of running.values()) controller.abort();
+      running.clear();
     });
-    void refresh();
+    refresh();
   }, { immediate: true });
 
   return { serverLatency, desktopLatency };

@@ -23,18 +23,19 @@ const mainCompiled = ts.transpileModule(mainAst.statements.filter(node => !ts.is
   }] },
 }).outputText;
 
-function bootstrap(url, session, cloud = false) {
+function bootstrap(url, session, cloud = false, secure = true) {
   const page = Promise.withResolvers(), mounted = Promise.withResolvers();
   const calls = [], imports = [], failures = [];
   const bindings = {
     document: { documentElement: { dataset: { theme: 'light' } } }, location: new URL(url),
-    relayMode: () => cloud,
+    relayMode: () => cloud, navigator: { serviceWorker: {} },
+    readAccount() { calls.push('/relay/account'); return session; },
     request(path) { calls.push(path); return session; },
     loadModule(name) {
       imports.push(name);
       return name === 'vue' ? Promise.resolve({ createApp: (Page, props) => ({ mount: target => mounted.resolve({ Page, props, target }) }) }) : page.promise;
     },
-    window: { dispatchEvent: event => failures.push(event.type) }, Event,
+    window: { isSecureContext: secure, addEventListener() {}, dispatchEvent: event => failures.push(event.type) }, Event,
   };
   const initialSession = new Function(...Object.keys(bindings), mainCompiled + '\nreturn initialSession;')(...Object.values(bindings));
   return { initialSession, calls, imports, failures, showPage: () => page.resolve({ default: { name: 'FixturePage' } }), mounted: mounted.promise };
@@ -66,12 +67,14 @@ function fixture(url = 'https://fixture.invalid/', respond = async () => ({ ok: 
   return { ...state, ...actions, calls, addresses, location, linkErrors, get refreshes() { return refreshes; } };
 }
 
-test('云网页启动只加载云入口，配对前不会请求桌面 HTTP API', async () => {
-  const boot = bootstrap('https://fixture.invalid/', undefined, true);
-  assert.deepEqual(boot.calls, []);
+test('云网页并行读取一次账号和页面，不在配对前访问桌面 API', async () => {
+  const account = Promise.resolve({ id: 'test', desktops: [] });
+  const boot = bootstrap('https://fixture.invalid/', account, true);
+  assert.deepEqual(boot.calls, ['/relay/account']);
   assert.deepEqual(boot.imports, ['./features/relay/RelayHome.vue', 'vue']);
   boot.showPage();
-  assert.equal((await boot.mounted).target, '#app');
+  assert.equal((await boot.mounted).props.initialAccount, account);
+  assert.deepEqual(bootstrap('http://fixture.invalid/', undefined, true, false).calls, []);
 });
 
 test('会话初始化期间地址换成旧账号通知时，从当前目录开始且不读取同编号正文', async t => {

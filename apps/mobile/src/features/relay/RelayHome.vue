@@ -15,25 +15,15 @@ import DesktopPicker from './DesktopPicker.vue';
 import RelayServerLatency from './RelayServerLatency.vue';
 import RelayWelcomePreview from './RelayWelcomePreview.vue';
 import { requestDesktopApproval } from './desktopApproval';
-import { forgetDesktop, grantDesktopAccess, linkDesktop, loadDesktops, readPairingInvitation, removeAccountDesktop, saveDesktop, type Desktop, type PairingInvitation, type PairingTarget } from './devices';
+import { accountChangeKey, accountPath, readAccount, type AccountDirectory, forgetDesktop, grantDesktopAccess, linkDesktop, loadDesktops, readPairingInvitation, removeAccountDesktop, saveDesktop, type Desktop, type PairingInvitation, type PairingTarget } from './devices';
 import { createPasskey, signInWithPasskey, signUpWithPasskey, supportsPasskeys } from './passkeys';
 import { useRelayLatency } from './useRelayLatency';
 import { useDesktopAccess } from './useDesktopAccess';
 
 const App = defineAsyncComponent(() => import('../../App.vue'));
 const QrConnect = defineAsyncComponent(() => import('../pairing/QrConnect.vue'));
-const props = defineProps<{ desktopWorkspace?: boolean; initialSession?: Promise<unknown> }>();
-const accountPath = '/relay/account';
-const accountChangeKey = 'codex-mobile-account-change';
+const props = defineProps<{ desktopWorkspace?: boolean; initialAccount?: Promise<AccountDirectory | undefined> }>();
 const selectionKey = (accountId: string) => 'codex-mobile-active-desktop:' + accountId;
-interface AccountDirectory {
-  id: string;
-  name: string;
-  hasPasskey?: boolean;
-  accountEvents?: boolean;
-  sourceDesktopId?: string;
-  desktops: { id: string; name: string; online: boolean; publicKey?: string }[];
-}
 const account = shallowRef<AccountDirectory>();
 const directoryHeading = ref<HTMLElement>();
 const desktops = shallowRef<Desktop[]>([]);
@@ -49,6 +39,7 @@ const workspaceApp = ref<{ prepareDeviceSwitch: () => boolean }>();
 const pickerOpen = ref(false);
 const scanOpen = ref(false);
 const pairingTarget = shallowRef<PairingTarget>();
+const binding = shallowRef<PairingInvitation>();
 const loading = ref(true);
 const pairing = ref(false);
 const approval = shallowRef<{ name: string; code: string }>();
@@ -119,16 +110,25 @@ const { accessState, accessSample } = useDesktopAccess(() => {
 
 const { serverLatency, desktopLatency } = useRelayLatency({
   visibleAccount: () => pageVisible.value && !loading.value && !scanOpen.value && !pairing.value && !changingAccount.value
-    && (pickerOpen.value || !active.value) ? account.value?.id : undefined,
-  desktops: () => deviceRows.value.flatMap(row => row.online && row.paired && accessState(row.paired) !== 'checking' ? [row.paired] : []),
+    && !binding.value && (pickerOpen.value || !active.value) ? account.value?.id : undefined,
+  desktops: () => deviceRows.value.flatMap(({ online, paired }) => {
+    if (!online || !paired) return [];
+    const state = accessState(paired);
+    return state === 'checking' || state === 'failed' ? [] : [paired];
+  }),
   activeConnection: currentConnection,
   accessSample,
 });
 
+// 由面板内容按需读取，关闭后目录推送无需重建桌面列表。
+const pickerComputers = () => deviceRows.value.map(({ id, name, online, paired, status }) => ({
+  id, name, online, paired: !!paired, status, latency: desktopLatency.get(id),
+}));
+
 watch(
-  () => pageVisible.value && !loading.value && !removing.value ? account.value?.id : undefined,
-  (accountId, _, onCleanup) => {
-    if (!accountId) return;
+  [() => account.value?.id, () => pageVisible.value && !loading.value && !removing.value],
+  ([accountId, visible], [previousId], onCleanup) => {
+    if (!accountId || !visible) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let request: AbortController | undefined;
@@ -188,16 +188,11 @@ watch(
       events?.close();
     });
     if (account.value?.accountEvents) subscribe();
+    // 首次读取的目录可直接使用，回到前台或移除结束后立即核对。
+    else if (accountId !== previousId) timer = setTimeout(refresh, 10_000);
     else void refresh();
   },
 );
-
-async function readAccount(signal?: AbortSignal): Promise<AccountDirectory | undefined> {
-  const response = await fetch(accountPath, { cache: 'no-store', signal });
-  if (response.status === 401) return;
-  if (!response.ok) throw new Error('无法读取云端账号。');
-  return response.json();
-}
 
 async function revealLoginKey() {
   showLoginKey.value = !showLoginKey.value;
@@ -331,8 +326,6 @@ function selectDesktop(target: PairingTarget, desktop?: Desktop) {
     choose(desktop);
   }
 }
-
-const binding = shallowRef<PairingInvitation>();
 
 async function add(value: string | PairingInvitation = link.value, confirmed = false) {
   if (props.desktopWorkspace || pairing.value || removing.value) return;
@@ -496,13 +489,13 @@ async function removeFromAccount(id: string) {
   } finally { removing.value = ''; }
 }
 
-async function initialize() {
+async function initialize(initialAccount?: Promise<AccountDirectory | undefined>) {
   initializationFailed = false;
   loading.value = true;
   accountError.value = '';
   try {
     if (!window.isSecureContext || !navigator.serviceWorker) throw new Error('请用 HTTPS 打开手机网页。');
-    const current = await readAccount();
+    const current = await (initialAccount ?? readAccount());
     if (!current) {
       if (props.desktopWorkspace) throw new Error('电脑连接已过期，请返回本机重新选择。');
       incomingLink();
@@ -600,23 +593,17 @@ function retryInitialization() {
   if (pageVisible.value && initializationFailed && !loading.value && !changingAccount.value) void initialize();
 }
 
-function accountChanged(event: StorageEvent) {
-  if (event.key === accountChangeKey) location.reload();
-}
-
 onMounted(() => {
   window.addEventListener('hashchange', incomingLink);
-  window.addEventListener('storage', accountChanged);
   window.addEventListener('online', retryInitialization);
   window.addEventListener('pageshow', retryInitialization);
   document.addEventListener('visibilitychange', updateVisibility);
-  void initialize();
+  void initialize(props.initialAccount);
 });
 onUnmounted(() => {
   cancelApproval();
   releaseConnection?.();
   window.removeEventListener('hashchange', incomingLink);
-  window.removeEventListener('storage', accountChanged);
   window.removeEventListener('online', retryInitialization);
   window.removeEventListener('pageshow', retryInitialization);
   document.removeEventListener('visibilitychange', updateVisibility);
@@ -703,7 +690,7 @@ onUnmounted(() => {
     </section>
   </main>
   <DesktopPicker v-if="desktopWorkspace" :open="pickerOpen || (!active && !loading)"
-    :computers="deviceRows.map(row => ({ id: row.id, name: row.name, online: row.online, paired: !!row.paired, status: row.status, latency: desktopLatency.get(row.id) }))"
+    :computers="pickerComputers"
     :server-latency="serverLatency" :current="active?.id" :message="error || accountError"
     @select="switchRemote" @local="returnToLocal" @close="active ? closePicker() : returnToLocal()" />
   <NativeSheet v-else-if="account || binding" :open="pickerOpen || !!binding" :labelledby="binding ? 'binding-title' : 'desktop-picker-title'" panel-class="settings-modal app-settings" @close="binding ? binding = undefined : closePicker()">
@@ -800,6 +787,7 @@ onUnmounted(() => {
 }
 .relay-directory .relay-card { width: min(100%, 520px); }
 .relay-directory .relay-brand { margin-bottom: 22px; }
+.relay-body > .text-button { min-height: 44px; }
 .relay-directory-heading { display: flex; justify-content: space-between; gap: 12px; align-items: center; margin: 0 0 9px; color: var(--muted); font-size: 12px; }
 .relay-directory-heading h2 { margin: 0; color: var(--text); font-size: 14px; font-weight: 600; }
 .relay-directory-heading span { flex: none; font-variant-numeric: tabular-nums; }

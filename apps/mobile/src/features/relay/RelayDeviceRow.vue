@@ -72,8 +72,8 @@ const removalId = useId();
   display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; padding: 2px 12px;
   border-top: 1px solid var(--border); background: var(--sidebar);
 }
-.relay-remove p { flex: 1 0 100%; min-width: 0; margin: 7px 0; font-size: 12px; }
-.relay-remove .text-button { flex: none; min-height: 44px; font-size: 13px; }
+.relay-remove p { flex: 1 0 100%; min-width: 0; margin: 7px 0; font-size: 12px; overflow-wrap: anywhere; }
+.relay-remove .text-button { flex: none; min-width: 44px; min-height: 44px; font-size: 13px; }
 .relay-confirm-removal, .relay-confirm-removal:hover { color: var(--error); }
 @media (hover: hover) { .relay-device-choice:hover:not(:disabled) { background: var(--hover); } }
 </style>

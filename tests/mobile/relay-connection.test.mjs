@@ -48,7 +48,7 @@ const origin = 'http://localhost';
 const transportError = { message: /无法通过云中转连接电脑/ };
 const integrityError = { message: /加密连接校验失败/ };
 const packetTypes = {
-  auth: 1, authenticated: 2, request: 3, response: 6, responseData: 7, responseEnd: 8,
+  auth: 1, authenticated: 2, request: 3, requestData: 4, cancel: 5, response: 6, responseData: 7, responseEnd: 8, responseNext: 10,
 };
 const networkReset = () => new TypeError('fixture network reset');
 
@@ -171,13 +171,13 @@ function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, r
       const kind = plaintext[0];
       kinds.push(kind);
       const id = plaintext.readUInt32BE(1);
-      packets.push({ kind, id, bytes: plaintext.length - 5 });
+      packets.push({ kind, id, bytes: plaintext.length - 5, payload: kind === packetTypes.requestData ? plaintext.subarray(5) : undefined });
       if (kind === packetTypes.auth) {
         if (attempt === 1 && startup === 'auth-eof') controller.close();
         else send(packetTypes.authenticated, 0, attempt === 1 && startup === 'revoked' ? 'revoked' : 'ok');
         continue;
       }
-      if (kind === 4) {
+      if (kind === packetTypes.requestData) {
         const upload = uploads.get(id);
         if (!upload) continue;
         uploaded = true;
@@ -384,6 +384,128 @@ test('上传等待回执时控制请求优先，取消只移除未加密片段�
   assert.equal(attempts(), 1, '控制调度不能通过重建加密连接绕过 nonce 顺序');
 });
 
+test('手机预取、测速和并发读取共用一次握手，取消测速后仍能正常发送', async t => {
+  const { connection, attempts, requests, sessionHeaders } = relay(t);
+  const session = connection.request('/api/session', { signal: new AbortController().signal });
+  const probe = new AbortController();
+  const cancelled = assert.rejects(connection.measureLatency(probe.signal), { name: 'AbortError' });
+  const projects = connection.request('/api/projects');
+  probe.abort();
+  await cancelled;
+  assert.deepEqual(await (await session).json(), { connected: true });
+  assert.deepEqual(await (await projects).json(), { connected: true });
+  assert.equal((await connection.request('/api/threads/fixture/messages', { method: 'POST', body: '{}' })).status, 200);
+  assert.equal(attempts(), 1);
+  assert.equal(sessionHeaders.length, 1);
+  assert.deepEqual(requests.map(item => item.path).sort(), ['/api/projects', '/api/session', '/api/threads/fixture/messages']);
+});
+
+test('取消读取会撤回排队的窗口额度，已发请求只通知远端一次且不影响下一条消息', async t => {
+  const gate = Promise.withResolvers(), granted = Promise.withResolvers();
+  t.after(gate.resolve);
+  const { connection, packets, attempts } = relay(t, { responseGate: gate.promise, responseCredit: granted.resolve });
+  const reader = (await connection.request('/api/download')).body.getReader();
+  for (let i = 0; i < 4; i++) await reader.read();
+  const credits = await granted.promise;
+  for (let i = 4; i < 8 + credits; i++) await reader.read();
+  await new Promise(resolve => setImmediate(resolve));
+  await reader.cancel();
+  const next = connection.request('/api/threads/next/messages', { method: 'POST', body: '{}' });
+  gate.resolve();
+  assert.equal((await next).status, 200);
+  assert.deepEqual(packets.filter(frame => frame.id === 1).map(frame => frame.kind), [packetTypes.request, packetTypes.responseNext, packetTypes.cancel]);
+  assert.deepEqual(packets.filter(frame => frame.id === 2).map(frame => frame.kind), [packetTypes.request, packetTypes.requestData]);
+  assert.equal(attempts(), 1);
+});
+
+test('实时订阅下跨批次的正文不串请求，边界字节和顺序完整', async t => {
+  const { connection, batches, batchPackets, packets, requestHeads, attempts } = relay(t);
+  const stream = await connection.request('/api/threads/fixture/events');
+  const chunk = 8 * 1024 - 64;
+  const bodies = ['a'.repeat(chunk - 1) + '字', 'b'.repeat(chunk * 8 + 1)];
+  const responses = await Promise.all(bodies.map(body => connection.request('/api/images', { method: 'POST', body })));
+  assert.deepEqual(responses.map(r => r.status), [201, 201]);
+  for (const [index, body] of bodies.entries()) {
+    const frames = packets.filter(item => item.id === index + 2);
+    assert.equal(frames[0].kind, packetTypes.request);
+    assert.equal(requestHeads[index + 1].length, Buffer.byteLength(body));
+    assert.ok(frames.slice(1).every(item => item.kind === packetTypes.requestData && item.bytes <= chunk));
+    assert.deepEqual(Buffer.concat(frames.slice(1).map(item => item.payload)), Buffer.from(body));
+  }
+  assert.ok(batches.every(size => size <= 16 * 1024));
+  assert.ok(batchPackets.every(batch => batch.length <= 8));
+  assert.equal(attempts(), 1);
+  await stream.body.cancel();
+});
+
+test('排队时取消的短消息与空正文操作不会发出请求头、正文或取消帧', async t => {
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  t.after(gate.resolve);
+  const { connection, requests, batchPackets, attempts } = relay(t, {
+    uploadGate: gate.promise, uploadStarted: entered.resolve,
+  });
+  const upload = connection.request('/api/images', { method: 'POST', body: new Blob(['fixture']) });
+  await entered.promise;
+  const controller = new AbortController();
+  const stopped = [undefined, '{}'].map(body => assert.rejects(
+    connection.request('/api/threads/fixture/messages', { method: 'POST', body, signal: controller.signal }),
+    { name: 'AbortError' },
+  ));
+  const next = connection.request('/api/threads/next/messages', { method: 'POST', body: '{"prompt":"继续"}' });
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort();
+  await Promise.all(stopped);
+  gate.resolve();
+  assert.equal((await upload).status, 201);
+  assert.equal((await next).status, 200);
+  assert.deepEqual(requests.map(item => item.path), ['/api/images', '/api/threads/next/messages']);
+  assert.deepEqual(batchPackets.at(-1), [packetTypes.request, packetTypes.requestData]);
+  assert.equal(attempts(), 1);
+});
+
+test('上行回执失败只拒绝在途和排队请求，新隧道不重放旧消息', async t => {
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  t.after(gate.resolve);
+  const { connection, requests, attempts, packets } = relay(t, {
+    uploadGate: gate.promise, uploadStarted: entered.resolve,
+  });
+  const uploading = assert.rejects(connection.request('/api/images', {
+    method: 'POST', body: new Blob([new Uint8Array(100 * 1024)]),
+  }), transportError);
+  await entered.promise;
+  const queued = assert.rejects(connection.request('/api/threads/fixture/messages', {
+    method: 'POST', body: '{"prompt":"排队"}',
+  }), transportError);
+  await new Promise(resolve => setImmediate(resolve));
+  const sent = packets.length;
+  gate.reject(networkReset());
+  await Promise.all([uploading, queued]);
+  assert.equal(packets.length, sent);
+  assert.equal(connection.hasTunnel, false);
+  assert.equal((await connection.request('/api/session')).status, 200);
+  assert.equal(attempts(), 2);
+  assert.deepEqual(requests.map(item => [item.attempt, item.path]), [[1, '/api/images'], [2, '/api/session']]);
+});
+
+test('切换电脑后旧会话迟到的 401 不触发新页面退出，当前会话仍报告过期', async t => {
+  const sessions = [], expired = [];
+  t.mock.method(globalThis, 'fetch', (url, { signal }) => {
+    const response = Promise.withResolvers();
+    sessions.push({ ...response, signal });
+    return response.promise;
+  });
+  const connect = id => new RelayConnection({ id }, origin, () => expired.push(id));
+  const old = connect('old'), current = connect('current');
+  const stopped = assert.rejects(old.request('/api/session'), transportError);
+  sessions[0].resolve(new Response(null, { status: 401 }));
+  old.close();
+  const denied = assert.rejects(current.request('/api/session'), { status: 401 });
+  sessions[1].resolve(new Response(null, { status: 401 }));
+  await Promise.all([stopped, denied]);
+  assert.equal(sessions[0].signal.aborted, true);
+  assert.deepEqual(expired, ['current']);
+});
+
 test('实时订阅启停切换上传批次预算，取消订阅后恢复吞吐且 nonce 不重置', async t => {
   const { connection, batches, attempts } = relay(t);
   async function upload() {
@@ -422,8 +544,8 @@ test('实时订阅期间两片上传与窗口确认共用16KiB批次，不增加
   assert.equal(attempts(), 1);
 });
 
-test('新建和追加消息经过加密云连接时保留 API 协议版本', async t => {
-  const { connection, requestHeads } = relay(t);
+test('新建和追加消息同批发送请求头与短正文，保留 API 协议版本', async t => {
+  const { connection, requestHeads, batchPackets } = relay(t);
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
   globalThis.document = { querySelector: () => ({}) };
   t.after(() => { if (previous) Object.defineProperty(globalThis, 'document', previous); else delete globalThis.document; });
@@ -434,6 +556,7 @@ test('新建和追加消息经过加密云连接时保留 API 协议版本', asy
     assert.equal(requestHeads.at(-1).contract, '2');
     assert.equal(requestHeads.at(-1).contentType, 'application/json');
     assert.equal(requestHeads.at(-1).path, path);
+    assert.deepEqual(batchPackets.at(-1), [packetTypes.request, packetTypes.requestData]);
   }
   await connection.request('/api/session');
   assert.equal(requestHeads.at(-1).contract, null);
@@ -467,7 +590,7 @@ test('已收到聊天快照的连接遇到网络重置或正常 EOF，失败的�
           assert.match(failure.cause.message, transportError.message);
           return true;
         }),
-        assert.rejects(connection.request('/api/threads/fixture/turns', { method: 'POST' }), transportError),
+        assert.rejects(connection.request('/api/threads/fixture/turns', { method: 'POST', body: '{}' }), transportError),
       ]);
       assert.deepEqual(await (await connection.request('/api/session')).json(), { connected: true });
       assert.equal(attempts(), 2);

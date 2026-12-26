@@ -290,6 +290,55 @@ test('电脑列表按需测量，限制两台并发，关闭或切后台时保�
   assert.equal(probes.length, 5);
 });
 
+function pendingLatency(t, account, desktops) {
+  const scope = effectScope();
+  t.after(() => scope.stop());
+  const probes = [], health = [];
+  t.mock.method(globalThis, 'fetch', (_, { signal }) => {
+    const request = Promise.withResolvers();
+    health.push({ ...request, signal });
+    return request.promise;
+  });
+  const latency = scope.run(() => useRelayLatency({
+    visibleAccount: () => account.value,
+    desktops,
+    activeConnection: id => ({
+      hasTunnel: true,
+      measureLatency(signal) {
+        const request = Promise.withResolvers();
+        probes.push({ ...request, id, signal, owner: account.value });
+        return request.promise;
+      },
+    }),
+  }));
+  return { ...latency, probes, health, scope };
+}
+
+test('同编号电脑跨账号切换和回前台时分别清理旧测速，迟到的失败不覆盖新结果', async t => {
+  const account = ref('A');
+  const { desktopLatency, serverLatency, probes, health } = pendingLatency(t, account, () => [{ id: 'pc' }]);
+  account.value = 'B';
+  await settle();
+  account.value = undefined;
+  await settle();
+  account.value = 'B';
+  await settle();
+  assert.deepEqual(probes.map(item => item.owner), ['A', 'B', 'B']);
+  for (const calls of [health, probes]) assert.deepEqual(calls.map(item => item.signal.aborted), [true, true, false]);
+  probes[2].resolve(15);
+  health[2].resolve(new Response(null, { status: 204 }));
+  await settle();
+  const fresh = serverLatency.value;
+  assert.equal(typeof fresh, 'number');
+  for (const index of [1, 0]) {
+    probes[index].reject(new Error('旧隧道已关闭'));
+    health[index].resolve(new Response(null, { status: 503 }));
+  }
+  await settle();
+  assert.equal(serverLatency.value, fresh);
+  assert.equal(desktopLatency.get('pc'), 15);
+});
+
 test('电脑探测超时释放临时隧道并显示不可测', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const previousLocation = globalThis.location;
@@ -315,4 +364,65 @@ test('电脑探测超时释放临时隧道并显示不可测', async t => {
   await settle();
   assert.equal(desktopLatency.get('slow'), null);
   assert.equal(closeCalls, 1);
+});
+
+test('列表不可见时不读取设备，上下线只增减对应探测，关停后迟到结果不能串到新账号', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const account = ref(), rows = shallowRef([]);
+  let reads = 0;
+  const { desktopLatency, serverLatency, probes, health, scope } = pendingLatency(t, account, () => {
+    reads++;
+    return rows.value;
+  });
+  const [a, b, c, d] = ['a', 'b', 'c', 'd'].map(id => ({ id }));
+  rows.value = [a, b];
+  await settle();
+  assert.equal(reads, 0);
+  account.value = 'first';
+  await settle();
+  assert.deepEqual(probes.map(p => p.id), ['a', 'b']);
+  probes[0].resolve(0);
+  await settle();
+  rows.value = [b, a, c, d];
+  await settle();
+  assert.deepEqual(probes.map(p => p.id), ['a', 'b', 'c']);
+  assert.equal(probes[1].signal.aborted, false);
+  assert.equal(desktopLatency.get('a'), 0);
+  rows.value = [c, d];
+  await settle();
+  assert.ok(probes[1].signal.aborted);
+  assert.equal(probes[2].signal.aborted, false);
+  assert.equal(desktopLatency.has('a'), false);
+  assert.deepEqual(probes.map(p => p.id), ['a', 'b', 'c', 'd']);
+  assert.equal(health.length, 1);
+  rows.value = [a, d];
+  account.value = undefined;
+  await settle();
+  assert.equal(probes.length, 4, '同一轮目录更新和关闭不能先给新电脑发请求');
+  assert.ok(health[0].signal.aborted);
+  assert.ok(probes[2].signal.aborted && probes[3].signal.aborted);
+  const before = reads;
+  rows.value = [c];
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.equal(reads, before);
+  assert.equal(health.length, 1);
+  account.value = 'second';
+  await settle();
+  assert.equal(health.length, 2);
+  assert.equal(probes.length, 5);
+  probes[4].resolve(42);
+  health[1].resolve(new Response(null, { status: 503 }));
+  await settle();
+  for (const old of probes.slice(1, 4)) old.resolve(999);
+  health[0].resolve(new Response(null, { status: 204 }));
+  await settle();
+  assert.equal(serverLatency.value, null);
+  assert.deepEqual([...desktopLatency], [['c', 42]]);
+  t.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(health.length, 3);
+  assert.equal(probes.length, 6);
+  scope.stop();
+  assert.ok(health[2].signal.aborted && probes[5].signal.aborted);
 });
