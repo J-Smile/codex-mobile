@@ -15,6 +15,46 @@ test('委派目标从原生事件去重，保留名称并采用最新生命周�
   assert.deepEqual(subagentTargets([{ id: 'other', type: 'agentMessage', text: '回复' }]), []);
 });
 
+test('正文连续更新时不重复解析未变化的执行者，替换同 ID 的协作条目后立即采用新状态', () => {
+  let pathReads = 0, stateReads = 0;
+  const history = Array.from({ length: 128 }, (_, index) => ({
+    id: 'activity-' + index, type: 'subAgentActivity', kind: 'started', agentThreadId: 'child',
+    get agentPath() { pathReads++; return '/root/check'; },
+  }));
+  const wait = {
+    id: 'wait', type: 'collabAgentToolCall', receiverThreadIds: ['child'],
+    get agentsStates() { stateReads++; return { child: { status: 'running' } }; },
+  };
+  for (let i = 0; i < 10; i++) {
+    const message = { id: 'reply', type: 'agentMessage', text: '进度 ' + i };
+    assert.deepEqual(subagentTargets([...history, wait, message]), [
+      { id: 'child', name: 'check', path: '/root/check', status: '执行中' },
+    ]);
+  }
+  assert.equal(pathReads, history.length);
+  assert.equal(stateReads, 1);
+
+  const finished = { id: wait.id, type: wait.type, agentsStates: { child: { status: 'completed' } } };
+  assert.equal(subagentTargets([...history, finished])[0].status, '已完成');
+  assert.equal(subagentTargets(history)[0].status, '已启动');
+  assert.equal(pathReads, history.length);
+});
+
+test('同名执行者更新路径时保留首次出现顺序和完整 ID，旧结果与原条目不被改写', () => {
+  const first = { id: 'a', type: 'subAgentActivity', kind: 'started', agentThreadId: 'thread-0001', agentPath: '/root/a/检查' };
+  const second = { ...first, id: 'b', agentThreadId: 'thread-0002', agentPath: '/root/b/检查' };
+  const before = subagentTargets([first, second]);
+  const moved = { ...first, id: 'move', kind: 'completed', agentPath: '/root/new/复核' };
+  const wait = { id: 'wait', type: 'collabAgentToolCall', receiverThreadIds: [second.agentThreadId, first.agentThreadId] };
+  const after = subagentTargets([first, second, moved, wait]);
+  assert.deepEqual(after, [
+    { id: 'thread-0001', name: '复核', path: moved.agentPath, status: '已完成' },
+    { id: 'thread-0002', name: '检查', path: second.agentPath, status: '已启动' },
+  ]);
+  assert.deepEqual(before[0], { id: 'thread-0001', name: '检查', path: '/root/a/检查', status: '已启动' });
+  assert.deepEqual(subagentTargets([first, second]), before);
+});
+
 test('同名子对话按 ID 区分，重复和空接收者不增加选项，状态更新保留各自完整路径', () => {
   const name = 'very-long-name-'.repeat(10);
   const first = { id: 'a', type: 'subAgentActivity', kind: 'started', agentThreadId: 'one', agentPath: '/root/a/' + name };

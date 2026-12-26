@@ -1,5 +1,5 @@
 import type { ThreadItem } from '../../types';
-import { subagents } from '../conversation/subagentPresentation.ts';
+import { isSubagentItem, subagents } from '../conversation/subagentPresentation.ts';
 
 export interface SubagentTarget {
   id: string;
@@ -14,17 +14,29 @@ export interface DelegationRequest {
   target?: SubagentTarget;
 }
 
+// 流更新会替换变化的条目。只复用原条目的解析结果，同 ID 的新快照仍需重新读取。
+const agentsByItem = new WeakMap<ThreadItem, ReturnType<typeof subagents>>();
+
 export function subagentTargets(items: ThreadItem[]): SubagentTarget[] {
   const targets = new Map<string, SubagentTarget>();
   for (const item of items) {
-    for (const agent of subagents(item)) {
-      const previous = targets.get(agent.id);
-      targets.set(agent.id, {
-        id: agent.id,
-        name: agent.path ? agent.name : previous?.name || agent.name,
-        path: agent.path || previous?.path || '',
-        status: agent.status === '查看子对话' ? previous?.status || agent.status : agent.status,
-      });
+    if (!isSubagentItem(item)) continue;
+    let agents = agentsByItem.get(item);
+    if (!agents) {
+      agents = subagents(item);
+      agentsByItem.set(item, agents);
+    }
+    for (const { id, name, path, status } of agents) {
+      const previous = targets.get(id);
+      if (!previous) {
+        targets.set(id, { id, name, path, status });
+        continue;
+      }
+      if (path) {
+        previous.name = name;
+        previous.path = path;
+      }
+      if (status !== '查看子对话') previous.status = status;
     }
   }
   return [...targets.values()];
