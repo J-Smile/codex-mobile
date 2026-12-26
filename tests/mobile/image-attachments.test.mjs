@@ -71,6 +71,22 @@ test('多图上传使用现有认证请求，重开保留已上传图片草稿�
   assert.deepEqual(reopened.readyImages().map(entry => entry.id), [before[1].id]);
 });
 
+test('多图草稿只在可恢复内容改变时同步写入，批量清稿保留未发送图片', async t => {
+  let count = 0;
+  const { attachments, open } = fixture(t, async () => Response.json(image(['a', 'b', 'c'][count++])));
+  const writes = [];
+  const persist = localStorage.setItem;
+  localStorage.setItem = (key, value) => {
+    writes.push(JSON.parse(value)['chat-a'] || []);
+    persist(key, value);
+  };
+  await attachments.add([photo(), photo(), photo()]);
+  assert.deepEqual(writes, [[image('a')], [image('a'), image('b')], [image('a'), image('b'), image('c')]]);
+  attachments.clear('chat-a', [image('a').id, image('b').id]);
+  assert.equal(writes.length, 4);
+  assert.deepEqual(open().attachments.readyImages(), [image('c')]);
+});
+
 test('首次只上传一张图片也会更新已订阅的界面状态并持久化草稿', async (t) => {
   let complete;
   let visible;

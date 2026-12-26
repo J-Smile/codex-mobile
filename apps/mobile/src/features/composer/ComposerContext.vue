@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, ref, useId, watch } from 'vue';
+import { computed, defineAsyncComponent, ref, useId, watch } from 'vue';
 import { ChatLineRound, Close, Connection, Document, Monitor, Search } from '@element-plus/icons-vue';
 import { request } from '../../api';
 import { threadContext } from './composerContext';
@@ -18,26 +18,50 @@ const query = computed({
   get: () => props.inlineQuery ?? searchText.value,
   set: value => { searchText.value = value; },
 });
-watch(() => props.open, open => { if (!open && props.anchor) searchText.value = ''; });
+const searchQuery = computed(() => query.value.trim());
+const searchInput = ref<HTMLInputElement>();
 const results = ref<HTMLElement>();
-const highlighted = ref(0);
+const selectedKey = ref('');
 const loading = ref(false);
 const error = ref('');
-const retry = ref(0);
+const contextRetry = ref(0);
 const catalog = ref<ContextCatalog>({ plugins: [], browserTabs: [], files: [] });
 const chatResults = ref<ContextEntry[]>([]);
 const chatError = ref('');
 const chatLoading = ref(false);
+const chatCursor = ref<string | null>(null);
+const chatAction = computed(() => {
+  if (chatLoading.value && (chatCursor.value || selectedKey.value === 'more')) return '正在查找…';
+  if (chatError.value) return '重试聊天搜索';
+  return chatCursor.value ? '继续搜索聊天' : '';
+});
+const contextError = computed(() => error.value || catalog.value.fileMessage);
 const sections = computed(() => [
   { id: 'plugins', title: '插件', items: catalog.value.plugins, empty: catalog.value.pluginMessage || '没有匹配的已启用插件' },
   { id: 'browser', title: '标签页', items: catalog.value.browserTabs, empty: catalog.value.browserMessage || '没有匹配的浏览器标签页' },
   { id: 'files', title: '文件和聊天', items: [...catalog.value.files, ...chatResults.value],
-    empty: catalog.value.fileMessage || (query.value.trim() ? '没有匹配的文件或聊天' : '输入名称以查找文件或聊天') },
+    empty: searchQuery.value ? '没有匹配的文件或聊天' : '输入名称以查找文件或聊天' },
 ].filter((section) => section.id === 'files' || (!loading.value && !error.value && catalog.value.mode !== 'references'))
   .sort((a, b) => Number(b.items.length > 0) - Number(a.items.length > 0)));
 const icons = { plugin: Connection, file: Document, browser: Monitor, thread: ChatLineRound };
 
-watch([() => props.open, () => props.threadId, () => props.projectId, query, retry, () => props.commands !== undefined, () => props.sourceThreadId], ([open, threadId, projectId, search, , , sourceThreadId], _, cleanup) => {
+// 桌面浮层发出关闭通知时搜索框可能还在，等本次点击完成再判断焦点去向。
+watch(() => props.open, (open, _, cleanup) => {
+  if (open || !props.anchor) return;
+  searchText.value = '';
+  if (!searchInput.value) return;
+  const frame = requestAnimationFrame(() => {
+    if (document.activeElement === document.body) emit('after-close');
+  });
+  cleanup(() => cancelAnimationFrame(frame));
+});
+function afterSheetClose() {
+  if (props.anchor) return;
+  searchText.value = '';
+  emit('after-close');
+}
+
+watch([() => props.open, () => props.threadId, () => props.projectId, searchQuery, contextRetry, () => props.commands !== undefined, () => props.sourceThreadId], ([open, threadId, projectId, search, , , sourceThreadId], _, cleanup) => {
   catalog.value = { mode: catalog.value.mode, plugins: [], browserTabs: [], files: [] };
   loading.value = false;
   error.value = '';
@@ -56,37 +80,94 @@ watch([() => props.open, () => props.threadId, () => props.projectId, query, ret
       if (!controller.signal.aborted) catalog.value = result;
     } catch (failure) { if (!controller.signal.aborted) error.value = (failure as Error).message; }
     finally { if (!controller.signal.aborted) loading.value = false; }
-  }, search.trim() ? 150 : 0);
+  }, search ? 150 : 0);
   cleanup(() => { clearTimeout(timer); controller.abort(); });
 }, { immediate: true });
 
-watch([() => props.open, () => props.threadId, query, retry, () => props.commands !== undefined], ([open, threadId, search], _, cleanup) => {
+let chatController: AbortController | undefined;
+watch([() => props.open, () => props.threadId, searchQuery, () => props.commands !== undefined], ([open, , search], _, cleanup) => {
+  if (selectedKey.value === 'more') selectedKey.value = '';
   chatResults.value = [];
+  chatCursor.value = null;
   chatError.value = '';
-  chatLoading.value = false;
-  if (!open || props.commands || !search.trim()) return;
-  const controller = new AbortController();
-  chatLoading.value = true;
-  const timer = setTimeout(async () => {
-    try {
-      const result = await request<{ threads: DesktopThread[] }>('/api/thread-catalog?' + new URLSearchParams({ query: search.trim() }), { signal: controller.signal });
-      if (!controller.signal.aborted) chatResults.value = result.threads.filter(thread => thread.id !== threadId).map(threadContext);
-    } catch (failure) { if (!controller.signal.aborted) chatError.value = (failure as Error).message; }
-    finally { if (!controller.signal.aborted) chatLoading.value = false; }
-  }, 150);
-  cleanup(() => { clearTimeout(timer); controller.abort(); });
+  chatLoading.value = open && !props.commands && !!search;
+  if (!chatLoading.value) return;
+  const timer = setTimeout(loadChats, 150);
+  cleanup(() => {
+    clearTimeout(timer);
+    chatController?.abort();
+    chatController = undefined;
+  });
 }, { immediate: true });
+
+function continueChats(event?: MouseEvent) {
+  if (event) focusSearch(event);
+  if (!event?.detail) selectedKey.value = 'more';
+  void loadChats();
+}
+
+async function loadChats() {
+  if (chatController) return;
+  const controller = new AbortController();
+  chatController = controller;
+  chatLoading.value = true;
+  chatError.value = '';
+  const params = new URLSearchParams({ query: searchQuery.value });
+  if (chatCursor.value) params.set('cursor', chatCursor.value);
+  try {
+    const page = await request<{ threads: DesktopThread[]; nextCursor: string | null }>('/api/thread-catalog?' + params, { signal: controller.signal });
+    if (controller.signal.aborted) return;
+    const offset = chatResults.value.length;
+    const known = new Set(chatResults.value.map(entry => entry.id));
+    for (const thread of page.threads) {
+      if (thread.id === props.threadId || known.has(thread.id)) continue;
+      known.add(thread.id);
+      chatResults.value.push(threadContext(thread));
+    }
+    chatCursor.value = page.nextCursor;
+    const firstNew = chatResults.value[offset];
+    if (selectedKey.value === 'more' && firstNew) selectedKey.value = candidateKey(firstNew);
+  } catch (failure) { if (!controller.signal.aborted) chatError.value = (failure as Error).message; }
+  finally {
+    if (!controller.signal.aborted) {
+      chatLoading.value = false;
+      chatController = undefined;
+    }
+  }
+}
 
 const entries = computed(() => sections.value.flatMap(section => section.items));
 const candidates = computed(() => props.commands ?? entries.value);
-const activeOption = computed(() => candidates.value.length ? titleId + '-option-' + highlighted.value : undefined);
-watch(candidates, () => {
-  highlighted.value = 0;
-  if (results.value) results.value.scrollTop = 0;
+function candidateKey(entry: { id: string; kind?: ContextEntry['kind'] }) {
+  return (entry.kind ?? 'command') + ':' + entry.id;
+}
+const entryIndices = computed(() => {
+  const indices = new Map<string, number>();
+  candidates.value.forEach((entry, index) => indices.set(candidateKey(entry), index));
+  if (chatAction.value) indices.set('more', candidates.value.length);
+  return indices;
 });
+const highlighted = computed(() => entryIndices.value.get(selectedKey.value) ?? 0);
+const activeOption = computed(() => entryIndices.value.size ? titleId + '-option-' + highlighted.value : undefined);
+
+// 换词后只保留标识，等两路结果返回。选择和确认始终从当前列表读取。
+watch([() => props.open, () => props.threadId, () => props.projectId, () => props.sourceThreadId, () => props.commands !== undefined], () => {
+  selectedKey.value = '';
+});
+watch([candidates, loading, chatLoading], ([items, contextPending, chatsPending]) => {
+  if (!items.length && !chatAction.value && results.value) results.value.scrollTop = 0;
+  if (selectedKey.value && (entryIndices.value.has(selectedKey.value) || contextPending || chatsPending)) return;
+  selectedKey.value = items[0] ? candidateKey(items[0]) : '';
+});
+watch(activeOption, option => {
+  if (option) results.value?.querySelector('.highlighted')?.scrollIntoView({ block: 'nearest' });
+}, { flush: 'post' });
+function focusSearch(event: MouseEvent) {
+  if (event.detail === 0) searchInput.value?.focus({ preventScroll: true });
+}
 function navigate(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229 || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return;
-  const count = candidates.value.length;
+  const count = entryIndices.value.size;
   if (event.key === 'Enter' || (inline.value && event.key === 'Tab' && count)) {
     event.preventDefault();
     if (event.repeat) return;
@@ -94,11 +175,13 @@ function navigate(event: KeyboardEvent) {
     const entry = entries.value[highlighted.value];
     if (command) emit('command', command.id);
     else if (entry) select(entry);
+    else if (chatAction.value) continueChats();
   } else if (['ArrowUp', 'ArrowDown'].includes(event.key)) {
     event.preventDefault();
     if (!count) return;
-    highlighted.value = (highlighted.value + (event.key === 'ArrowDown' ? 1 : count - 1)) % count;
-    void nextTick(() => results.value?.querySelector('.highlighted')?.scrollIntoView({ block: 'nearest' }));
+    const index = (highlighted.value + (event.key === 'ArrowDown' ? 1 : count - 1)) % count;
+    const current = candidates.value[index];
+    selectedKey.value = current ? candidateKey(current) : 'more';
   }
 }
 defineExpose({ navigate, activeOption, titleId });
@@ -108,11 +191,17 @@ function select(entry: ContextEntry) { emit('select', entry.mention); }
 <template>
   <component :is="inline ? 'div' : anchor ? DesktopComposerPopover : NativeSheet"
     v-bind="inline ? { class: 'inline-candidates' } : { anchor, open, labelledby: titleId, panelClass: 'settings-modal' }"
-    @close="emit('close')" @after-close="query = ''; emit('after-close')">
+    @close="emit('close')" @after-close="afterSheetClose">
       <section class="context-sheet" @mousedown="inline && $event.preventDefault()">
         <template v-if="!inline">
           <header class="modal-heading"><h2 :id="titleId">添加上下文</h2><button type="button" class="icon-button" aria-label="关闭上下文选择" :autofocus="!searchFirst" @click="emit('close')"><Close /></button></header>
-          <label class="context-search"><Search /><input v-model="query" @keydown="anchor && navigate($event)" :aria-label="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" :placeholder="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" autocomplete="off" :autofocus="searchFirst" /><span v-if="loading || chatLoading" class="context-loading" role="status" aria-label="正在查找" /></label>
+          <label class="context-search">
+            <Search />
+            <input ref="searchInput" v-model="query" @keydown="navigate($event)" :aria-controls="titleId + '-results'" :aria-activedescendant="activeOption"
+              :aria-label="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'"
+              :placeholder="catalog.mode === 'references' ? '搜索文件或聊天' : '搜索插件、文件或聊天'" autocomplete="off" :autofocus="searchFirst" />
+            <span v-if="loading || chatLoading" class="context-loading" role="status" aria-label="正在查找" />
+          </label>
           <p v-if="catalog.mode === 'references'" class="context-empty">文件和聊天会作为文字引用加入消息，由当前聊天读取。</p>
         </template>
         <div :id="titleId + '-results'" ref="results" class="context-results" :aria-busy="loading || chatLoading" :role="inline ? 'listbox' : 'group'" :aria-label="commands ? '输入命令' : '上下文候选'">
@@ -123,17 +212,27 @@ function select(entry: ContextEntry) { emit('select', entry.mention); }
           </template>
           <template v-else>
             <p v-if="inline && (loading || chatLoading)" class="context-empty" role="status">正在查找…</p>
-            <div v-if="error" class="context-error" role="alert"><span>{{ error }}</span><button type="button" class="text-button" @click="retry++">重新读取上下文</button></div>
-            <div v-if="chatError" class="context-error" role="alert"><span>聊天搜索：{{ chatError }}</span><button type="button" class="text-button" @click="retry++">重试聊天搜索</button></div>
+            <div v-if="contextError" class="context-error" role="alert">
+              <span>{{ contextError }}</span>
+              <button type="button" class="text-button" @mousedown.prevent @click="focusSearch($event); contextRetry++">重新读取上下文</button>
+            </div>
             <section v-for="section in sections" :key="section.id" class="context-section" :aria-labelledby="titleId + '-' + section.id">
               <h3 :id="titleId + '-' + section.id">{{ section.title }}</h3>
-              <button v-for="entry in section.items" :key="entry.id" type="button" class="context-result" :role="inline ? 'option' : undefined"
-                :id="titleId + '-option-' + entries.indexOf(entry)" :class="{ highlighted: (inline || anchor) && entries[highlighted] === entry }" :aria-selected="inline ? entries[highlighted] === entry : undefined"
+              <button v-for="entry in section.items" :key="candidateKey(entry)" type="button" class="context-result" :role="inline ? 'option' : undefined"
+                :id="titleId + '-option-' + entryIndices.get(candidateKey(entry))" :class="{ highlighted: entries[highlighted] === entry }" :aria-selected="inline ? entries[highlighted] === entry : undefined"
                 :title="entry.description" @click="select(entry)">
                 <component :is="icons[entry.kind]" class="context-entry-icon" />
                 <span class="context-result-copy"><strong>{{ entry.label }}</strong><small>{{ entry.description }}</small></span>
               </button>
-              <p v-if="!section.items.length && !loading && (section.id !== 'files' || !chatLoading)" class="context-empty">{{ section.empty }}</p>
+              <template v-if="section.id === 'files' && chatAction">
+                <p v-if="chatError" class="context-error" role="alert">聊天搜索：{{ chatError }}</p>
+                <button :id="titleId + '-option-' + entries.length" type="button" class="context-result chat-action"
+                  :class="{ highlighted: highlighted === entries.length }" :role="inline ? 'option' : undefined"
+                  :aria-selected="inline ? highlighted === entries.length : undefined" :disabled="chatLoading" @mousedown.prevent @click="continueChats">
+                  {{ chatAction }}
+                </button>
+              </template>
+              <p v-else-if="!section.items.length && !loading && (section.id !== 'files' || (!chatLoading && !contextError))" class="context-empty">{{ section.empty }}</p>
             </section>
           </template>
         </div>
@@ -157,28 +256,34 @@ function select(entry: ContextEntry) { emit('select', entry.mention); }
 }
 .command-result strong { min-width: 106px; font-size: 14px; font-weight: 550; }
 .command-result span { color: var(--muted); font-size: 13px; }
-.composer-popover .context-sheet { max-height: min(420px, var(--reka-popover-content-available-height) - 30px); }
+.composer-popover .context-sheet {
+  max-width: calc(min(var(--reka-popover-trigger-width), 100vw - 24px) - 40px);
+  max-height: min(420px, var(--reka-popover-content-available-height) - 30px);
+}
 
 .context-sheet { display: flex; flex-direction: column; max-height: min(560px, calc(var(--app-height, 100dvh) - var(--safe-top-visible) - 82px)); min-height: 0; }
-.context-sheet .modal-heading { flex: none; }
-.context-sheet .context-search { display: flex; flex: none; align-items: center; gap: 8px; min-height: 48px; margin: 4px 0 12px; padding: 0 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--page); }
+.context-sheet:has(.context-search) { overflow-y: auto; overscroll-behavior: contain; }
+.context-sheet .modal-heading { position: static; flex: none; }
+.context-sheet .context-search { position: sticky; top: 3px; z-index: 1; display: flex; flex: none; align-items: center; gap: 8px; min-height: 48px; margin: 4px 0 12px; padding: 0 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--page); }
 .context-search > svg { width: 17px; height: 17px; color: var(--signal); flex: none; }
 .context-search input { min-width: 0; min-height: 44px; width: 100%; padding: 10px 0; border: 0; outline: none; background: none; color: var(--text); font-size: 16px; }
 .context-search input::placeholder { color: var(--muted); }
-.context-search:focus-within { outline: 2px solid var(--signal); outline-offset: 1px; }
+.context-search:focus-within { outline: 2px solid var(--signal); outline-offset: -2px; }
 .context-search input:focus-visible { outline: none; }
 .context-loading { width: 13px; height: 13px; flex: none; border: 1.5px solid var(--muted); border-right-color: transparent; border-radius: 50%; animation: context-spin .8s linear infinite; }
 .context-results { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.context-search ~ .context-results { min-height: 90px; overscroll-behavior: auto; }
+.chat-action { justify-content: center; font-size: 14px; }
 .context-section + .context-section { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 12px; }
 .context-section h3 { margin: 6px 10px; font-size: 13px; font-weight: 600; color: var(--muted); }
 .context-result { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 8px 10px; border: 0; border-radius: 10px; background: none; color: var(--text); text-align: left; }
 .context-result:hover, .context-result:focus-visible { background: var(--hover); }
 .context-entry-icon { flex: none; width: 18px; height: 18px; color: var(--signal); }
-.context-result-copy { display: block; min-width: 0; }
+.context-result-copy { display: block; flex: 1 1 auto; min-width: 0; }
 .context-result strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 500; line-height: 1.6; }
 .context-result small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .context-empty { margin: 10px 10px 6px; color: var(--muted); font-size: 13px; line-height: 1.6; }
-.context-error { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 10px; color: var(--error); font-size: 13px; line-height: 1.6; }
+.context-error { overflow-wrap: anywhere; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 10px; color: var(--error); font-size: 13px; line-height: 1.6; }
 .context-error > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .context-error button { min-height: 44px; flex: none; font-size: 13px; }
 button:focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }

@@ -22,6 +22,12 @@ function fixture(t, options = {}) {
     stop() { this.stopped = true; options.onStop?.(this); }
     abort() { this.aborted = true; }
     result(...texts) { this.onresult?.({ results: texts.map((transcript) => [{ transcript }]) }); }
+    resultAt(resultIndex, ...results) {
+      this.onresult?.({
+        resultIndex,
+        results: results.map(result => [{ transcript: typeof result === 'string' ? result : result.transcript, isFinal: typeof result === 'string' ? undefined : result.isFinal }]),
+      });
+    }
   }
   const scope = effectScope();
   const voice = scope.run(() => useVoiceInput({
@@ -31,7 +37,7 @@ function fixture(t, options = {}) {
     writeDraft: (value) => { draft = value; },
   }));
   t.after(() => scope.stop());
-  return { voice, instances, draft: () => draft, changeContext: () => { context = 'chat-b'; }, dispose: () => scope.stop() };
+  return { voice, instances, draft: () => draft, setDraft: value => { draft = value; }, changeContext: () => { context = 'chat-b'; }, setContext: value => { context = value; }, dispose: () => scope.stop() };
 }
 
 test('语音临时结果整体替换，保留原草稿并避免重复片段', (t) => {
@@ -53,6 +59,36 @@ test('语音临时结果整体替换，保留原草稿并避免重复片段', (t
   assert.equal(draft(), '原有草稿 打开页面查看结果。');
 });
 
+test('连续识别按变化索引保留最终片段，避免重新读取未变化历史', (t) => {
+  const { voice, instances, draft } = fixture(t);
+  voice.start();
+  const recognition = instances[0];
+  recognition.onstart();
+  recognition.resultAt(0, { transcript: '打开', isFinal: false });
+  assert.equal(draft(), '原有草稿 打开');
+  recognition.resultAt(0, { transcript: '打开页面', isFinal: true });
+  assert.equal(draft(), '原有草稿 打开页面');
+
+  let unchangedReads = 0;
+  const unchanged = new Proxy([{ transcript: '打开页面', isFinal: true }], {
+    get(target, property, receiver) {
+      if (property === '0') unchangedReads++;
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  recognition.onresult?.({
+    resultIndex: 1,
+    results: { length: 2, 0: unchanged, 1: [{ transcript: '查看', isFinal: false }] },
+  });
+  assert.equal(unchangedReads, 0);
+  assert.equal(draft(), '原有草稿 打开页面查看');
+  recognition.resultAt(1,
+    { transcript: '打开页面', isFinal: true },
+    { transcript: '查看结果', isFinal: true },
+  );
+  assert.equal(draft(), '原有草稿 打开页面查看结果');
+});
+
 test('重复开始不会并发录音，取消后旧回调不能覆盖新对话', (t) => {
   const { voice, instances, draft, changeContext } = fixture(t);
   voice.start();
@@ -69,6 +105,69 @@ test('重复开始不会并发录音，取消后旧回调不能覆盖新对话',
   voice.start();
   oldResult({ results: [[{ transcript: '再次迟到' }]] });
   assert.equal(draft(), '原有草稿 第一段');
+});
+
+test('切换会话后迟到的启动或结果回调会释放旧识别，不占用新草稿', (t) => {
+  const { voice, instances, draft, changeContext } = fixture(t);
+  voice.start();
+  const recognition = instances[0];
+  const oldStart = recognition.onstart;
+  const oldResult = recognition.onresult;
+  changeContext();
+  oldStart();
+  assert.equal(voice.busy.value, false);
+  assert.equal(recognition.aborted, true);
+  assert.equal(recognition.onstart, null);
+  assert.equal(recognition.onresult, null);
+  oldResult({ results: [[{ transcript: '旧会话的文字' }]] });
+  assert.equal(draft(), '原有草稿');
+
+  voice.start();
+  const next = instances[1];
+  next.onstart();
+  next.result('新会话的文字');
+  assert.equal(draft(), '原有草稿 新会话的文字');
+});
+
+test('听写中切换会话时，迟到结果会主动中止旧识别并保留草稿', (t) => {
+  const { voice, instances, draft, setContext } = fixture(t);
+  voice.start();
+  const recognition = instances[0];
+  recognition.onstart();
+  recognition.result('当前会话');
+  setContext('chat-b');
+  const lateResult = recognition.onresult;
+  lateResult({ results: [[{ transcript: '旧会话补全' }]] });
+  assert.equal(voice.busy.value, false);
+  assert.equal(recognition.aborted, true);
+  assert.equal(recognition.onresult, null);
+  assert.equal(draft(), '原有草稿 当前会话');
+});
+
+test('切换会话后主动结束也直接释放旧识别', (t) => {
+  const { voice, instances, setContext } = fixture(t);
+  voice.start();
+  const recognition = instances[0];
+  recognition.onstart();
+  setContext('chat-b');
+  voice.stop();
+  assert.equal(voice.busy.value, false);
+  assert.equal(recognition.aborted, true);
+  assert.equal(recognition.onend, null);
+});
+
+test('手动输入会打断语音，保留新草稿并拒绝迟到结果', (t) => {
+  const { voice, instances, draft, setDraft } = fixture(t);
+  voice.start();
+  const recognition = instances[0];
+  recognition.onstart();
+  recognition.result('语音草稿');
+  const lateResult = recognition.onresult;
+  setDraft('用户手动输入');
+  voice.clear();
+  assert.equal(recognition.aborted, true);
+  lateResult({ results: [[{ transcript: '迟到语音' }]] });
+  assert.equal(draft(), '用户手动输入');
 });
 
 test('权限和网络失败释放识别状态，草稿保留且可重试', (t) => {
@@ -189,6 +288,23 @@ test('同步开始、结束与错误回调不会遗留计时器或误报启动�
   t.mock.timers.tick(60_000);
   assert.equal(failed.voice.busy.value, false);
   assert.match(failed.voice.error.value, /连接失败/);
+});
+
+test('自然结束后释放识别监听，迟到回调不会再次写入草稿', (t) => {
+  const { voice, instances, draft } = fixture(t);
+  voice.start();
+  const recognition = instances[0];
+  const lateResult = recognition.onresult;
+  recognition.onstart();
+  recognition.result('已完成');
+  recognition.onend();
+  assert.equal(voice.busy.value, false);
+  assert.equal(recognition.onstart, null);
+  assert.equal(recognition.onresult, null);
+  assert.equal(recognition.onerror, null);
+  assert.equal(recognition.onend, null);
+  lateResult({ results: [[{ transcript: '迟到文字' }]] });
+  assert.equal(draft(), '原有草稿 已完成');
 });
 
 test('手动取消启动、清理上下文和卸载都清除等待并保留草稿', (t) => {

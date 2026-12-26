@@ -15,7 +15,7 @@ let composing = false;
 function text() {
   const field = element.value;
   if (!field) return '';
-  const value = editorText(field).replace(/\r\n?/g, '\n');
+  const value = (field.firstElementChild ? editorText(field) : field.textContent || '').replace(/\r\n?/g, '\n');
   return props.multiline ? value : value.replace(/\n/g, ' ');
 }
 
@@ -25,9 +25,10 @@ function sync() {
 }
 
 function onInput(event: Event) {
-  empty.value = !text();
+  const value = text();
+  empty.value = !value;
   if (composing || (event as InputEvent).isComposing) return;
-  emit('update:modelValue', text());
+  emit('update:modelValue', value);
   emit('input', event as InputEvent);
 }
 
@@ -67,7 +68,9 @@ function selectionStart() {
   const range = document.createRange();
   range.selectNodeContents(element.value);
   range.setEnd(selection.focusNode!, selection.focusOffset);
-  return editorText(range.cloneContents()).replace(/\r\n?/g, '\n').length;
+  // 只有包含原生块或换行占位时，才需要复制节点并还原光标前的换行。
+  const prefix = element.value.firstElementChild ? editorText(range.cloneContents()) : range.toString();
+  return prefix.replace(/\r\n?/g, '\n').length;
 }
 
 function setCaret(offset: number) {

@@ -23,6 +23,18 @@ test('草稿显示与编辑正文时保留上下文，移除引用不修改正�
   }
 });
 
+test('超长 Windows 路径在草稿往返时保留完整引用和正文', () => {
+  const path = 'C:/' + 'nested directory/'.repeat(32) + 'long [review].ts';
+  const mention = '[long \\[review\\].ts](<' + path + '>)';
+  const chat = threadContext({ id: 'chat/1', title: '相关 [聊天]' });
+  const text = '继续处理这个文件\n\n保留正文和换行。';
+  const draft = composeDraftContext([{ mention }, chat], text);
+  const parts = splitDraftContext(draft);
+  assert.deepEqual(parts.contexts, [{ mention, label: 'long [review].ts' }, { mention: chat.mention, label: '相关 [聊天]' }]);
+  assert.equal(parts.text, text);
+  assert.equal(composeDraftContext(parts.contexts, parts.text), draft);
+});
+
 test('桌面快捷操作保留正文、引用与光标，历史只取当前聊天已加载的用户正文', async t => {
   globalThis.window = { getSelection: () => ({ isCollapsed: true }) };
   t.after(() => { delete globalThis.window; });

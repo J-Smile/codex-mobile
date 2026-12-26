@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, Teleport, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, Teleport, nextTick, ref, watch } from 'vue';
 import { ArrowDown as Expand, Close, CopyDocument, Loading } from '@element-plus/icons-vue';
 import { ArrowDown, ArrowUp, Ellipsis, ListEnd, Pencil, Send, Trash2 } from '@lucide/vue';
 import type { QueueSnapshot } from '../../types';
 import type { QueueActions } from './useMessageQueue';
+import { useComposerMenu } from './useComposerMenu';
 import { composeDraftContext, splitDraftContext, type DraftContext } from './composerContext';
 import { questionReplyText, userMessageContent } from '../conversation/itemPresentation';
 import { copyText } from '../conversation/clipboard';
@@ -14,13 +15,10 @@ import { menuKeys } from '../../components/menuKeys';
 
 const props = defineProps<{ editorHost?: HTMLElement; threadId: string; queue: QueueSnapshot | null; loading: boolean; busy: boolean; error: string; actions: QueueActions; disabled?: boolean; desktop?: boolean; capabilities?: Record<string, boolean>; active?: boolean }>();
 const emit = defineEmits<{ reload: []; edited: [] }>();
-const queueElement = ref<HTMLElement>();
-const menu = ref<HTMLElement>();
+const { menu, anchor, showMenu, closeMenu } = useComposerMenu();
 const menuMessage = ref('');
-const menuPosition = ref({ left: '0px', bottom: '0px' });
-let menuAnchor: HTMLElement | undefined;
-const menuRow = computed(() => rows.value.find(message => message.id === menuMessage.value));
-const menuIndex = computed(() => rows.value.findIndex(message => message.id === menuMessage.value));
+const menuIndex = computed(() => menuMessage.value ? rows.value.findIndex(message => message.id === menuMessage.value) : -1);
+const menuRow = computed(() => rows.value[menuIndex.value]);
 const locked = computed(() => !!(props.disabled || props.busy || props.loading));
 const queueBlocked = computed(() => !!props.queue?.error || !!props.queue?.messages.some(message => message.sending));
 const canEdit = computed(() => props.capabilities?.queueEdit && !locked.value && !queueBlocked.value);
@@ -44,7 +42,7 @@ const latestContent = computed(() => {
 });
 function edit(message: { id: string; prompt: string; attachmentCount?: number }) {
   if (!canEdit.value || editingOpen.value) return;
-  menu.value?.hidePopover();
+  closeMenu();
   const content = userMessageContent(message.prompt, !!message.attachmentCount);
   if (props.queue) {
     const parts = splitDraftContext(content.text);
@@ -84,7 +82,7 @@ function keepEditing() {
 function move(offset: -1 | 1) {
   const index = menuIndex.value;
   const target = index + offset;
-  menu.value?.hidePopover();
+  closeMenu();
   if (!props.queue || index < 0 || !props.queue.messages[target]) return;
   const ids = props.queue.messages.map(message => message.id);
   [ids[target], ids[index]] = [ids[index]!, ids[target]!];
@@ -98,34 +96,21 @@ const rows = computed(() => (props.queue?.messages || []).map(message => {
     imageUrls: (message.images || []).map(path => mediaUrl(threadUrl(props.threadId, 'attachment') + '?' + new URLSearchParams({ queueMessageId: message.id, path }))),
   };
 }));
-watch(() => rows.value.map(message => message.id), (ids) => {
-  if (menuMessage.value && !ids.includes(menuMessage.value)) menu.value?.hidePopover();
-});
-function closeMenu() { menu.value?.hidePopover(); }
-function positionMenu() {
-  if (!menuAnchor) return;
-  const rect = menuAnchor.getBoundingClientRect();
-  menuPosition.value = { left: Math.max(8, Math.min(innerWidth - 216, rect.right - 208)) + 'px', bottom: Math.min(innerHeight - 196, innerHeight - rect.top + 4) + 'px' };
-}
-function onScroll(event: Event) {
-  if (menuMessage.value && event.target instanceof Element && queueElement.value && event.target.contains(queueElement.value)) positionMenu();
-}
-async function openMenu(messageId: string, event: MouseEvent) {
-  menuAnchor = event.currentTarget as HTMLElement;
+function openMenu(messageId: string, event: MouseEvent) {
+  const button = event.currentTarget as HTMLButtonElement;
   menuMessage.value = messageId;
-  positionMenu();
-  await nextTick();
-  menu.value?.showPopover();
-  menu.value?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
+  void nextTick(() => showMenu(button));
 }
-watch(locked, disabled => { if (disabled) closeMenu(); });
-window.addEventListener('resize', closeMenu);
-window.addEventListener('scroll', onScroll, true);
-onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.removeEventListener('scroll', onScroll, true); });
+function onMenuToggle() {
+  if (!menu.value?.matches(':popover-open')) {
+    anchor.value = undefined;
+    menuMessage.value = '';
+  }
+}
 </script>
 
 <template>
-  <section v-if="rows.length || loading || error || queue?.error" ref="queueElement" class="message-queue" :class="{ 'desktop-queue': desktop }" aria-label="待执行消息">
+  <section v-if="rows.length || loading || error || queue?.error" class="message-queue" :class="{ 'desktop-queue': desktop }" aria-label="待执行消息">
     <p v-if="queue?.error" class="queue-error small" role="alert">{{ queue.error }}</p>
     <p v-if="loading" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</p>
     <p v-if="error" class="queue-error small" role="alert">{{ error }} <button type="button" class="text-button" :disabled="busy || loading" @click="emit('reload')">重新读取</button></p>
@@ -152,7 +137,8 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
     </ol>
   </section>
   <Teleport to="body">
-    <div ref="menu" popover="auto" class="composer-menu queue-menu" :class="{ 'desktop-queue-menu': desktop }" role="menu" aria-label="待执行消息操作" :style="menuPosition" @toggle="($event as ToggleEvent).newState === 'closed' && (menuMessage = '')" @keydown="menuKeys">
+    <div ref="menu" popover="auto" class="composer-menu queue-menu" :class="{ 'desktop-queue-menu': desktop }" role="menu" aria-label="待执行消息操作"
+      @toggle="onMenuToggle" @keydown="menuKeys" @focusin="($event.target as HTMLElement).scrollIntoView({ block: 'nearest' })">
       <template v-if="menuRow">
         <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="!canEdit" @click="edit(menuRow)"><Pencil />编辑消息</button>
         <button v-if="capabilities?.queueReorder && menuIndex > 0" type="button" role="menuitem" :disabled="queueBlocked" @click="move(-1)"><ArrowUp />上移消息</button>
@@ -202,6 +188,7 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
 .queue-actions .queue-send { display: inline-flex; width: auto; gap: 4px; padding-inline: 8px; background: transparent; font: inherit; font-size: 12px; }
 .queue-actions .icon-button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .queue-error { color: var(--muted); }
+.queue-error .text-button { min-height: 44px; }
 .queue-edit-form { display: flex; flex-direction: column; gap: 16px; }
 .desktop-editor {
   min-height: 0; max-height: 45dvh; overflow: auto; overscroll-behavior: contain;
@@ -245,7 +232,7 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
 .queued-content .queued-images img { width: 24px; height: 24px; border-radius: 4px; }
 .desktop-queue .queue-actions .icon-button { width: 28px; min-width: 28px; height: 28px; border-radius: 6px; }
 .desktop-queue .queue-actions .queue-send { width: auto; }
-.queue-menu.composer-menu { position: fixed; inset: auto; width: 208px; min-width: 0; max-height: calc(100dvh - 80px); margin: 0; padding: 4px; border: 1px solid var(--border); border-radius: 12px; background: var(--page); color: var(--text); box-shadow: 0 4px 20px rgb(0 0 0 / .1); backdrop-filter: none; }
+.queue-menu.composer-menu { position: fixed; inset: auto; width: 208px; min-width: 0; max-height: calc(var(--app-height, 100dvh) - var(--safe-top-visible) - var(--safe-bottom-visible) - 16px); margin: 0; padding: 4px; border: 1px solid var(--border); border-radius: 12px; background: var(--page); color: var(--text); box-shadow: 0 4px 20px rgb(0 0 0 / .1); backdrop-filter: none; }
 .queue-menu.composer-menu button { width: 100%; min-height: 44px; padding: 8px 12px; font-size: 13px; border-radius: 8px; }
 .desktop-queue-menu.composer-menu button { min-height: 40px; }
 .message-queue:not(.desktop-queue) .queue-actions .icon-button > svg { width: 18px; height: 18px; }
@@ -260,6 +247,15 @@ onBeforeUnmount(() => { window.removeEventListener('resize', closeMenu); window.
   .queue-row-icon, .queue-send > span { display: none; }
   .queue-actions .queue-send { padding-inline: 16px 4px; }
   .queue-actions [aria-haspopup="menu"] { padding-inline: 4px 16px; }
+}
+@media (max-width: 360px) {
+  .message-queue:not(.desktop-queue) .queued-content:has(.queued-contexts) {
+    display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-rows: 18px 20px;
+    row-gap: 0; padding-block: 3px;
+  }
+  .message-queue:not(.desktop-queue) .queued-content .queued-contexts { grid-area: 1 / 2; max-width: 100%; }
+  .queued-content:has(.queued-contexts) p { grid-area: 2 / 2; }
+  .queued-content :is(.queued-images, .queued-attachment-count, .is-spin) { grid-row: 1 / -1; }
 }
 @media (pointer: coarse) {
   .desktop-editor .queue-edit-actions button, .desktop-editor .modal-heading .icon-button { min-width: 44px; min-height: 44px; }

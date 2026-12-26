@@ -2,6 +2,11 @@ import { computed, onScopeDispose, ref } from 'vue';
 
 interface RecognitionResult {
   readonly [index: number]: { transcript: string };
+  readonly isFinal?: boolean;
+}
+interface RecognitionEvent {
+  readonly results: ArrayLike<RecognitionResult>;
+  readonly resultIndex?: number;
 }
 interface Recognition {
   lang: string;
@@ -9,7 +14,7 @@ interface Recognition {
   interimResults: boolean;
   maxAlternatives: number;
   onstart: (() => void) | null;
-  onresult: ((event: { results: ArrayLike<RecognitionResult> }) => void) | null;
+  onresult: ((event: RecognitionEvent) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
   start(): void;
@@ -37,8 +42,23 @@ export function useVoiceInput(options: {
   const phase = ref<'idle' | 'starting' | 'listening' | 'stopping'>('idle');
   const error = ref('');
   const busy = computed(() => phase.value !== 'idle');
-  let session: { recognition: Recognition; context: string; baseDraft: string } | null = null;
+  let session: {
+    recognition: Recognition;
+    context: string;
+    baseDraft: string;
+    resultParts: string[];
+    resultFinal: boolean[];
+    stableText: string;
+    stableCount: number;
+  } | null = null;
   let transitionTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function releaseRecognition(recognition: Recognition) {
+    recognition.onstart = null;
+    recognition.onresult = null;
+    recognition.onerror = null;
+    recognition.onend = null;
+  }
 
   function cancel() {
     clearTimeout(transitionTimer);
@@ -47,10 +67,7 @@ export function useVoiceInput(options: {
     session = null;
     phase.value = 'idle';
     if (current) {
-      current.recognition.onstart = null;
-      current.recognition.onresult = null;
-      current.recognition.onerror = null;
-      current.recognition.onend = null;
+      releaseRecognition(current.recognition);
       try { current.recognition.abort(); }
       catch { /* 已结束的识别不需要再次中止。 */ }
     }
@@ -74,6 +91,43 @@ export function useVoiceInput(options: {
     }, waitingPhase === 'starting' ? START_WAIT_MS : STOP_WAIT_MS);
   }
 
+  function readTranscript(current: NonNullable<typeof session>, event: RecognitionEvent) {
+    const length = event.results.length;
+    const hasResultIndex = Number.isInteger(event.resultIndex);
+    const start = hasResultIndex
+      ? Math.max(0, Math.min(event.resultIndex!, length))
+      : 0;
+    if (!hasResultIndex) {
+      current.stableText = '';
+      current.stableCount = 0;
+    }
+    for (let index = start; index < length; index++) {
+      const result = event.results[index];
+      current.resultParts[index] = result?.[0]?.transcript || '';
+      current.resultFinal[index] = result?.isFinal === true;
+    }
+    current.resultParts.length = length;
+    current.resultFinal.length = length;
+    if (start < current.stableCount) {
+      current.stableText = '';
+      current.stableCount = 0;
+    }
+    // resultIndex 之前的结果没有变化，可以直接提交到稳定前缀，避免重复读取整段历史。
+    while (current.stableCount < start) {
+      current.stableText += current.resultParts[current.stableCount] || '';
+      current.stableCount++;
+    }
+    while (current.stableCount < length && current.resultFinal[current.stableCount]) {
+      current.stableText += current.resultParts[current.stableCount] || '';
+      current.stableCount++;
+    }
+    let interimText = '';
+    for (let index = current.stableCount; index < length; index++) {
+      interimText += current.resultParts[index] || '';
+    }
+    return current.stableText + interimText;
+  }
+
   function errorMessage(code: string) {
     if (code === 'not-allowed' || code === 'service-not-allowed') {
       return browser.isSecureContext === false
@@ -88,7 +142,8 @@ export function useVoiceInput(options: {
   }
 
   function start() {
-    if (busy.value || !options.contextKey()) return false;
+    const context = options.contextKey();
+    if (busy.value || !context) return false;
     error.value = '';
     if (!Constructor) {
       error.value = '此浏览器不支持页面语音识别。请使用手机键盘的麦克风，或通过 HTTPS 在 Chrome / Safari 打开。';
@@ -96,7 +151,15 @@ export function useVoiceInput(options: {
     }
     try {
       const recognition = new Constructor();
-      const current = { recognition, context: options.contextKey(), baseDraft: options.readDraft() };
+      const current = {
+        recognition,
+        context,
+        baseDraft: options.readDraft(),
+        resultParts: [],
+        resultFinal: [],
+        stableText: '',
+        stableCount: 0,
+      };
       session = current;
       phase.value = 'starting';
       recognition.lang = 'zh-CN';
@@ -105,15 +168,16 @@ export function useVoiceInput(options: {
       recognition.maxAlternatives = 1;
       recognition.onstart = () => {
         if (session !== current || phase.value !== 'starting') return;
+        if (options.contextKey() !== current.context) { cancel(); return; }
         clearTimeout(transitionTimer);
         transitionTimer = undefined;
         phase.value = 'listening';
       };
       recognition.onresult = (event) => {
-        if (session !== current || options.contextKey() !== current.context) return;
-        // 每次结果包含本次识别的全部片段，整体替换转写部分可避免临时结果重复追加。
-        const parts = Array.from({ length: event.results.length }, (_, index) => event.results[index][0]?.transcript || '');
-        const text = parts.join('');
+        if (session !== current) return;
+        if (options.contextKey() !== current.context) { cancel(); return; }
+        // 结果列表包含全部片段，按 resultIndex 只读取变化部分并替换临时转写。
+        const text = readTranscript(current, event);
         if (!text) return;
         const separator = current.baseDraft && !/\s$/.test(current.baseDraft) ? ' ' : '';
         const nextDraft = current.baseDraft + separator + text;
@@ -129,6 +193,7 @@ export function useVoiceInput(options: {
       };
       recognition.onerror = (event) => {
         if (session !== current) return;
+        if (options.contextKey() !== current.context) { cancel(); return; }
         cancel();
         if (event.error !== 'aborted') error.value = errorMessage(event.error);
       };
@@ -138,6 +203,7 @@ export function useVoiceInput(options: {
         transitionTimer = undefined;
         session = null;
         phase.value = 'idle';
+        releaseRecognition(current.recognition);
       };
       // 在调用浏览器前计时，同步回调也能正确清理；正常听写没有时长限制。
       waitForTransition();
@@ -151,11 +217,13 @@ export function useVoiceInput(options: {
   }
 
   function stop() {
-    if (!session) return;
+    const current = session;
+    if (!current) return;
+    if (options.contextKey() !== current.context) { cancel(); return; }
     if (phase.value !== 'listening') { cancel(); return; }
     phase.value = 'stopping';
     waitForTransition();
-    try { session.recognition.stop(); }
+    try { current.recognition.stop(); }
     catch { cancel(); }
   }
 

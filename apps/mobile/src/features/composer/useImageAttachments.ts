@@ -58,16 +58,20 @@ export function useImageAttachments(options: { draftKey: () => string }) {
   const canReload = computed(() => !hasPendingUploads.value
     && !Object.values(drafts).some(values => values.some(image => image.status === 'error' && !image.unavailable)));
 
-  function saveDrafts() {
+  // 只跟踪可恢复的图片与标注，临时预览和上传进度不重复写入所有会话的草稿。
+  const serializedDrafts = computed(() => {
     const saved = Object.fromEntries(Object.entries(drafts).flatMap(([key, values]) => {
       const ready = values.filter(image => image.status === 'ready' || image.unavailable)
         .map(({ id, name, url, size, type, notes, unavailable }) => ({ id, name, url, size, type, ...(notes?.length ? { notes } : {}), ...(unavailable ? { unavailable } : {}) }));
       return ready.length ? [[key, ready]] : [];
     }));
-    try { localStorage.setItem(scopedStorageKey, JSON.stringify(saved)); return true; }
+    return JSON.stringify(saved);
+  });
+  function saveDrafts() {
+    try { localStorage.setItem(scopedStorageKey, serializedDrafts.value); return true; }
     catch { error.value = '图片已上传，但浏览器未能保存图片草稿。'; return false; }
   }
-  watch(drafts, saveDrafts, { deep: true, flush: 'sync' });
+  watch(serializedDrafts, saveDrafts, { flush: 'sync' });
 
   async function upload(key: string, entry: DraftImage, file: File) {
     if (disposed) return;
@@ -112,19 +116,26 @@ export function useImageAttachments(options: { draftKey: () => string }) {
     for (const { entry, file } of additions) if (drafts[key]?.includes(entry)) await upload(key, entry, file);
   }
 
-  function remove(id: string, key = options.draftKey()) {
-    const entry = drafts[key]?.find(image => image.id === id);
-    if (!entry) return;
-    controllers.get(id)?.abort();
-    controllers.delete(id);
-    files.delete(id);
-    if (entry.previewUrl) URL.revokeObjectURL(entry.previewUrl);
-    drafts[key] = drafts[key]!.filter(image => image.id !== id);
-    if (!drafts[key]!.length) delete drafts[key];
+  function clear(key = options.draftKey(), ids?: string[]) {
+    const current = drafts[key];
+    if (!current) return;
+    const remaining: DraftImage[] = [];
+    for (const entry of current) {
+      if (ids && !ids.includes(entry.id)) {
+        remaining.push(entry);
+        continue;
+      }
+      controllers.get(entry.id)?.abort();
+      controllers.delete(entry.id);
+      files.delete(entry.id);
+      if (entry.previewUrl) URL.revokeObjectURL(entry.previewUrl);
+    }
+    if (!remaining.length) delete drafts[key];
+    else if (remaining.length !== current.length) drafts[key] = remaining;
   }
 
-  function clear(key = options.draftKey(), ids?: string[]) {
-    for (const entry of [...drafts[key] || []]) if (!ids || ids.includes(entry.id)) remove(entry.id, key);
+  function remove(id: string, key = options.draftKey()) {
+    clear(key, [id]);
   }
 
   function clearAll() {
