@@ -212,7 +212,7 @@ const settled = async () => { await vue.nextTick(); await setImmediate(); await 
 function fixture(t, entries, responder = async () => ({ resolved: true })) {
   const props = vue.reactive({ threadId: 'isolated-chat', interactions: entries });
   const calls = [], events = [], module = { exports: {} };
-  new Function('require', 'module', 'exports', 'HTMLTextAreaElement', compiled)(name => {
+  new Function('require', 'module', 'exports', 'HTMLTextAreaElement', 'ResizeObserver', compiled)(name => {
     if (name === 'vue') return { ...vue, useId: () => 'questions-test' };
     if (name === './interactions') return interactions;
     if (name === '../../api') return {
@@ -220,7 +220,7 @@ function fixture(t, entries, responder = async () => ({ resolved: true })) {
       request: async (url, options) => { calls.push({ url, ...options }); return responder(calls.length); },
     };
     return {};
-  }, module, module.exports, class HTMLTextAreaElement {});
+  }, module, module.exports, class HTMLTextAreaElement {}, class ResizeObserver { observe() {} disconnect() {} });
   const scope = vue.effectScope();
   const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit: (...event) => events.push(event) }));
   t.after(() => scope.stop());
@@ -257,7 +257,7 @@ test('请求到达保留编辑，主动展开后收起或电脑解决会恢复�
 });
 
 async function openQuestionFromEditor(t, entries) {
-  const { app, props } = fixture(t, []);
+  const { app, props, calls, events } = fixture(t, []);
   const editor = {}, answer = {};
   const document = { body: {}, activeElement: editor };
   const restoreEditor = t.mock.fn(() => { document.activeElement = editor; });
@@ -267,14 +267,14 @@ async function openQuestionFromEditor(t, entries) {
   };
   app.panel.value = vue.markRaw({
     ownerDocument: document,
-    contains: node => node === answer,
+    contains: node => node === answer || node === app.requestPicker.value,
     focus() { document.activeElement = answer; },
   });
   props.interactions = entries;
   await settled();
   await app.expand();
   assert.equal(document.activeElement, answer);
-  return { app, props, document, editor, restoreEditor };
+  return { app, props, calls, events, document, editor, restoreEditor };
 }
 
 test('收起或电脑解决后，已进入队列编辑的焦点不被旧回调抢走', async t => {
@@ -336,6 +336,169 @@ test('切换到可答或只读请求后，新卡片的选择器保留焦点，�
     assert.equal(document.activeElement, picker);
     assert.equal(app.replies.drafts[entry.id].text.choice, '未提交的作答');
   }
+});
+
+test('同一请求转只读或待确认时不抢选择器焦点，恢复可答后保留题号和两题答案', async t => {
+  for (const deliveryStatus of [null, 'unknown']) {
+    const entry = question({ deliveryStatus: null });
+    const other = question({ id: 'other', replySupported: false });
+    const { app, props, calls, events, document, restoreEditor } = await openQuestionFromEditor(t, [entry, other]);
+    const draft = app.draft.value;
+    draft.choices.choice = 1;
+    draft.step = 1;
+    draft.text.details = '未提交的补充';
+    app.requestPicker.value = {};
+    document.activeElement = app.requestPicker.value;
+
+    props.interactions = [{ ...entry, replySupported: false, deliveryStatus }, other];
+    await settled();
+    assert.equal(app.active.value.id, entry.id);
+    assert.equal(events.at(-1)[1].expanded, false);
+    assert.equal(restoreEditor.mock.callCount(), 0);
+    assert.equal(document.activeElement, app.requestPicker.value);
+    await app.submit();
+
+    props.interactions = [entry, other];
+    await settled();
+    assert.equal(events.at(-1)[1].expanded, true);
+    assert.equal(document.activeElement, app.requestPicker.value);
+    assert.equal(app.draft.value, draft);
+    assert.equal(app.question.value.id, 'details');
+    assert.deepEqual(questionAnswers(entry, draft), { choice: ['排队'], details: ['未提交的补充'] });
+    assert.equal(calls.length, 0);
+  }
+});
+
+test('转只读移除作答框后恢复普通输入，恢复可答时等待主动展开', async t => {
+  const entry = question();
+  const { app, props, calls, document, editor, restoreEditor } = await openQuestionFromEditor(t, [entry]);
+  app.draft.value.text.choice = '保留自由回复';
+  vue.watch(app.active, () => { document.activeElement = document.body; }, { flush: 'post', once: true });
+  props.interactions = [{ ...entry, replySupported: false }];
+  await settled();
+  assert.equal(restoreEditor.mock.callCount(), 1);
+  assert.equal(document.activeElement, editor);
+
+  props.interactions = [entry];
+  await settled();
+  assert.equal(app.minimized.value, true);
+  assert.equal(document.activeElement, editor);
+  await app.expand();
+  assert.equal(app.minimized.value, false);
+  assert.equal(app.draft.value.text.choice, '保留自由回复');
+  assert.equal(calls.length, 0);
+});
+
+test('桌面处理另一项后，持焦选择器卸载只回到同一卡片，保持原题和草稿', async t => {
+  for (const mode of ['展开', '收起', '发送中', '已移焦', '换卡', '不可交互']) {
+    const entry = question();
+    const { app, props, calls } = fixture(t, [entry, question({ id: 'other', replySupported: false })]);
+    const draft = app.draft.value;
+    draft.step = 1;
+    draft.text.details = '保留当前作答';
+    draft.minimized = mode === '收起';
+    draft.busy = mode === '发送中';
+    const picker = vue.markRaw({});
+    const document = { body: {}, activeElement: picker };
+    const focus = t.mock.fn(function () { document.activeElement = this; });
+    const section = vue.markRaw({ ownerDocument: document, closest: () => mode === '不可交互' ? {} : null, focus });
+    const button = vue.markRaw({ focus });
+    app.panel.value = section;
+    app.requestPicker.value = picker;
+    if (draft.minimized) app.reopen.value = button;
+    else if (!draft.busy) app.closeButton.value = button;
+    await settled();
+
+    // 模拟渲染移除选择器，回焦前用户可能已经移到其他控件。
+    const editor = {};
+    vue.watch(() => app.visibleRequests.value.length, () => {
+      app.requestPicker.value = undefined;
+      document.activeElement = mode === '已移焦' ? editor : document.body;
+      if (mode === '换卡') app.panel.value = vue.markRaw({ ownerDocument: document, focus });
+    }, { flush: 'post', once: true });
+    if (mode === '换卡') props.threadId = 'other-chat';
+    props.interactions = [entry];
+    await settled();
+    if (['已移焦', '换卡', '不可交互'].includes(mode)) {
+      assert.equal(focus.mock.callCount(), 0, mode);
+      assert.equal(document.activeElement, mode === '已移焦' ? editor : document.body);
+    } else {
+      assert.equal(focus.mock.callCount(), 1, mode);
+      assert.deepEqual(focus.mock.calls[0].arguments, [{ preventScroll: true }]);
+      assert.equal(document.activeElement, draft.busy ? section : button);
+    }
+    if (mode !== '换卡') {
+      assert.equal(app.question.value.id, 'details');
+      assert.equal(app.draft.value.text.details, '保留当前作答');
+      assert.equal(app.minimized.value, mode === '收起');
+    }
+    assert.equal(calls.length, 0);
+  }
+});
+
+test('切请求和展开等待渲染时，保留已转到队列编辑或选择器的焦点', async t => {
+  const next = question({ id: 'next' });
+  const { app, document } = await openQuestionFromEditor(t, [question(), next]);
+  const queueEditor = {};
+  const picker = { focus() { document.activeElement = picker; } };
+  app.requestPicker.value = picker;
+  const selecting = app.selectRequest({ target: { value: next.id } });
+  document.activeElement = queueEditor;
+  await selecting;
+  assert.equal(app.active.value.id, next.id);
+  assert.equal(document.activeElement, queueEditor);
+
+  app.minimize();
+  await settled();
+  const expanding = app.expand();
+  document.activeElement = picker;
+  await expanding;
+  assert.equal(app.minimized.value, false);
+  assert.equal(document.activeElement, picker);
+});
+
+test('切请求后立即收起或进入有同编号请求的聊天，迟到的选择器回焦失效', async t => {
+  const entry = question(), next = question({ id: 'next' });
+  const { app, props } = fixture(t, [entry, next]);
+  const focus = t.mock.fn();
+  app.requestPicker.value = { focus };
+  vue.watch(app.active, () => app.minimize(), { flush: 'post', once: true });
+  await app.selectRequest({ target: { value: next.id } });
+  assert.equal(app.minimized.value, true);
+  assert.equal(focus.mock.callCount(), 0);
+
+  const selecting = app.selectRequest({ target: { value: entry.id } });
+  props.threadId = 'other';
+  props.interactions = [entry, next];
+  await selecting;
+  assert.equal(app.active.value.id, entry.id);
+  assert.equal(app.minimized.value, false);
+  assert.equal(focus.mock.callCount(), 0);
+});
+
+test('工作区打开目标请求可从页面主体回焦，换聊天后不展开同编号请求', async t => {
+  const entry = question(), next = question({ id: 'next' });
+  const { app, props, document, editor } = await openQuestionFromEditor(t, [entry, next]);
+  const answer = document.activeElement;
+  app.minimize();
+  await settled();
+  const opening = app.showRequest(next.id);
+  document.activeElement = document.body;
+  await opening;
+  assert.equal(app.active.value.id, next.id);
+  assert.equal(app.replies.drafts[entry.id].minimized, true);
+  assert.equal(document.activeElement, answer);
+
+  app.minimize();
+  await settled();
+  assert.equal(document.activeElement, editor);
+  const switching = app.showRequest(entry.id);
+  props.threadId = 'other';
+  props.interactions = [entry, next];
+  await switching;
+  assert.equal(app.active.value.id, entry.id);
+  assert.equal(app.minimized.value, true);
+  assert.equal(document.activeElement, editor);
 });
 
 test('连接恢复时正在编辑，保留原请求答案并等待主动展开', async t => {
@@ -414,6 +577,87 @@ test('同一检查点恢复时不重新应用提交前的未投递状态，已�
   assert.equal(f.app.draft.value.deliveryStatus, undefined, '新快照明确未投递才可重新答复');
 });
 
+test('切题后聚焦并滚动新题，保留第一题选择', async t => {
+  const f = fixture(t, [question()]);
+  const focused = [], scrolled = [];
+  f.app.responseBody.value = {
+    focus: options => focused.push(options),
+    closest: () => null,
+    scrollIntoView: options => scrolled.push(options),
+  };
+  f.app.selectOption(0);
+  await f.app.changeQuestion(1);
+  assert.equal(f.app.question.value.id, 'details');
+  assert.equal(f.app.draft.value.choices.choice, 0);
+  assert.equal(f.app.draft.value.text.details, undefined);
+  assert.deepEqual(focused, [{ preventScroll: true }]);
+  assert.deepEqual(scrolled, [{ block: 'nearest', inline: 'nearest', behavior: 'instant' }]);
+});
+
+test('inert 问题卡切题时不聚焦或滚动', async t => {
+  const f = fixture(t, [question()]);
+  const focused = [], scrolled = [];
+  f.app.responseBody.value = {
+    focus: options => focused.push(options),
+    closest: () => ({}),
+    scrollIntoView: options => scrolled.push(options),
+  };
+  f.app.selectOption(0);
+  await f.app.changeQuestion(1);
+  assert.equal(f.app.question.value.id, 'details');
+  assert.equal(f.app.draft.value.choices.choice, 0);
+  assert.deepEqual(focused, []);
+  assert.deepEqual(scrolled, []);
+});
+
+test('短屏切题时外层问题卡滚到卡底，保留第一题选择', async t => {
+  const f = fixture(t, [question()]);
+  f.props.keyboardOpen = true;
+  const focused = [], scrolled = [], panelScrolls = [];
+  f.app.panel.value = { ownerDocument: { activeElement: null }, scrollHeight: 320, scrollTo: options => panelScrolls.push(options) };
+  f.app.responseBody.value = {
+    focus: options => focused.push(options),
+    closest: () => null,
+    scrollIntoView: options => scrolled.push(options),
+  };
+  f.app.selectOption(0);
+  await f.app.changeQuestion(1);
+  assert.equal(f.app.draft.value.choices.choice, 0);
+  assert.deepEqual(focused, [{ preventScroll: true }]);
+  assert.deepEqual(scrolled, [{ block: 'nearest', inline: 'nearest', behavior: 'instant' }]);
+  assert.deepEqual(panelScrolls, [{ top: 320, behavior: 'instant' }]);
+});
+
+test('切题等待更新时移焦、换请求或换题，旧回调不聚焦也不滚动', async t => {
+  const entry = question(), next = question({ id: 'next' });
+  const replacement = question({ questions: [entry.questions[0], { ...entry.questions[1], id: 'other' }] });
+  for (const [change, update, expectedRequest, expectedQuestion] of [
+    ['移焦', ({ document, editor }) => { document.activeElement = editor; }, entry.id, 'details'],
+    ['换请求', ({ app }) => app.replies.select(next.id), next.id, 'choice'],
+    ['换题号', ({ app }) => { app.draft.value.step = 0; }, entry.id, 'choice'],
+    ['同位置换题', ({ props }) => { props.interactions = [replacement, next]; }, entry.id, 'other'],
+  ]) {
+    const { app, props, calls } = fixture(t, [entry, next]);
+    const document = { activeElement: {}, body: {} }, editor = {};
+    const focus = t.mock.fn(), scroll = t.mock.fn();
+    props.keyboardOpen = true;
+    app.panel.value = vue.markRaw({ ownerDocument: document, scrollHeight: 320, scrollTo: scroll });
+    app.responseBody.value = { closest: () => null, focus, scrollIntoView: scroll };
+    app.selectOption(0);
+    const changing = app.changeQuestion(1);
+    update({ app, props, document, editor });
+    const focused = document.activeElement;
+    await changing;
+    assert.equal(document.activeElement, focused);
+    assert.equal(app.active.value.id, expectedRequest, change);
+    assert.equal(app.question.value.id, expectedQuestion, change);
+    assert.equal(app.replies.drafts[entry.id].choices.choice, 0);
+    assert.equal(focus.mock.callCount(), 0, change);
+    assert.equal(scroll.mock.callCount(), 0, change);
+    assert.equal(calls.length, 0);
+  }
+});
+
 test('异步跳过只清当前题并进入下一题，最后提交实际答案和明确跳过的题目', async t => {
   const f = fixture(t, [question({ source: 'async-message' })]);
   f.app.selectOption(0);
@@ -481,6 +725,30 @@ test('回到已跳过题重新作答取消跳过，正常发送完整答案', as
   await f.app.changeQuestion(1);
   await f.app.submit();
   assert.deepEqual(JSON.parse(f.calls[0].body), { answers: { choice: ['直接发送'], details: ['保留既有行为'] } });
+});
+
+test('短屏收起时切题的迟到回调不抢焦点，答案和题目状态保留', async t => {
+  const f = fixture(t, [question()]);
+  f.props.keyboardOpen = true;
+  const focused = [], scrolled = [];
+  f.app.responseBody.value = {
+    focus: options => focused.push(options),
+    closest: () => null,
+    scrollIntoView: options => scrolled.push(options),
+  };
+  f.app.selectOption(0);
+  f.app.draft.value.step = 1;
+  const changing = f.app.changeQuestion(0);
+  f.app.minimize();
+  await changing;
+  await settled();
+  assert.equal(f.app.minimized.value, true);
+  assert.equal(f.app.question.value.id, 'choice');
+  assert.equal(f.app.draft.value.choices.choice, 0);
+  assert.equal(f.app.draft.value.text.details, undefined);
+  assert.deepEqual(focused, []);
+  assert.deepEqual(scrolled, []);
+  assert.deepEqual(f.events.at(-1)[1], { pending: true, expanded: false });
 });
 
 test('回复已投递但未确认时保留卡片答案，重复点击不再提交，权威快照才结束', async t => {
@@ -677,7 +945,7 @@ test('表单失败后撤销回复权限，优先展示当前限制，恢复后�
   assert.equal(f.app.active.value, undefined);
 });
 
-test('审批在途自动展示下一项，开始作答后旧审批失败不切回或滚动当前问题', async t => {
+test('审批在途自动展示下一项，开始作答后旧审批失败不切回、聚焦或滚动当前问题', async t => {
   const approval = { id: 'command', turnId: 'turn', kind: 'approval', title: '确认命令', replySupported: true };
   let reject;
   const f = fixture(t, [approval, question()], () => new Promise((_, fail) => { reject = fail; }));
@@ -687,13 +955,19 @@ test('审批在途自动展示下一项，开始作答后旧审批失败不切�
   assert.equal(f.app.active.value.id, 'request-1');
   f.app.keepFocusedRequest();
   answer.text.choice = '第二项仍在填写';
-  const scrolls = [];
-  f.app.responseBody.value = { scrollTo: options => scrolls.push(options.top) };
+  const focused = [], scrolls = [];
+  f.app.responseBody.value = {
+    focus: options => focused.push(options),
+    scrollTo: options => scrolls.push(options.top),
+    closest: () => null,
+    scrollIntoView: options => scrolls.push(options),
+  };
   reject(Object.assign(new Error('审批未投递'), { outcome: 'not-dispatched' }));
   await sending; await settled();
   assert.equal(f.app.active.value.id, 'request-1');
   assert.equal(f.app.draft.value, answer);
   assert.equal(f.app.replyNotice.value, '');
+  assert.deepEqual(focused, []);
   assert.deepEqual(scrolls, []);
   await f.app.selectRequest({ target: { value: approval.id } });
   assert.equal(f.app.replyNotice.value, '审批未投递');
@@ -701,6 +975,103 @@ test('审批在途自动展示下一项，开始作答后旧审批失败不切�
   await f.app.selectRequest({ target: { value: 'request-1' } });
   assert.equal(f.app.draft.value.text.choice, '第二项仍在填写');
   assert.equal(f.calls.length, 1);
+});
+
+test('拒绝审批的成功回执迟到时保留下一项的输入、焦点及滚动位置', async t => {
+  const approval = { id: 'command', turnId: 'turn', kind: 'approval', title: '确认命令', replySupported: true };
+  let resolve;
+  const { app, calls } = fixture(t, [approval, question()], () => new Promise(done => { resolve = done; }));
+  const sending = app.submit('decline');
+  await settled();
+  assert.equal(app.active.value.id, 'request-1');
+  app.keepFocusedRequest();
+  app.draft.value.text.choice = '正在作答';
+  const focus = t.mock.fn(), scroll = t.mock.fn();
+  const input = {}, document = { body: {}, activeElement: input };
+  app.panel.value = vue.markRaw({ ownerDocument: document, focus, scrollTop: 24, scrollHeight: 320, scrollTo: scroll });
+  app.responseBody.value = { focus, scrollTo: scroll, scrollIntoView: scroll };
+  app.requestPicker.value = { focus };
+  resolve({ resolved: true });
+  await sending; await settled();
+  assert.deepEqual(app.replies.visible.map(item => item.id), ['request-1']);
+  assert.equal(app.draft.value.text.choice, '正在作答');
+  assert.equal(document.activeElement, input);
+  assert.equal(focus.mock.callCount(), 0);
+  assert.equal(scroll.mock.callCount(), 0);
+  assert.equal(app.panel.value.scrollTop, 24);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0].body), { decision: 'decline' });
+});
+
+test('恢复可答后聚焦收起按钮，迟到的拒绝失败不换卡、不滚动键盘上方的问题', async t => {
+  const approval = { id: 'command', kind: 'approval', title: '确认命令', replySupported: true };
+  const entry = question();
+  const pending = Promise.withResolvers();
+  const { app, props, calls } = fixture(t, [entry, approval], () => pending.promise);
+  app.selectOption(1);
+  await app.changeQuestion(1);
+  const draft = app.draft.value;
+  draft.text.details = '第二题未提交';
+  props.interactions = [approval, { ...entry, replySupported: false }];
+  await settled();
+  const sending = app.submit('decline');
+  await settled();
+  assert.equal(app.active.value.id, approval.id);
+  assert.equal(app.draft.value.busy, true);
+  app.keepFocusedRequest();
+
+  props.interactions = [approval, entry];
+  props.keyboardOpen = true;
+  await settled();
+  assert.equal(app.active.value.id, entry.id);
+  const close = {}, document = { body: {}, activeElement: close };
+  const focus = t.mock.fn(function () { document.activeElement = this; });
+  const scroll = t.mock.fn();
+  app.panel.value = vue.markRaw({ ownerDocument: document, focus, scrollTop: 24, scrollHeight: 320, scrollTo: scroll });
+  app.responseBody.value = { focus, scrollTo: scroll, scrollIntoView: scroll };
+  app.requestPicker.value = { focus };
+  app.keepFocusedRequest();
+  pending.reject(Object.assign(new Error('拒绝未投递'), { outcome: 'not-dispatched' }));
+  await sending;
+  await settled();
+  assert.equal(app.replies.drafts[approval.id].error, '拒绝未投递');
+  assert.equal(app.active.value.id, entry.id);
+  assert.equal(app.draft.value, draft);
+  assert.equal(app.question.value.id, 'details');
+  assert.deepEqual(questionAnswers(entry, draft), { choice: ['排队'], details: ['第二题未提交'] });
+  assert.equal(document.activeElement, close);
+  assert.equal(focus.mock.callCount(), 0);
+  assert.equal(scroll.mock.callCount(), 0);
+  assert.equal(app.panel.value.scrollTop, 24);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0].body), { decision: 'decline' });
+});
+
+test('审批明确未投递后重试同一决定，原问题的题号、选择和草稿不变', async t => {
+  for (const decision of ['decline', 'accept']) {
+    const entry = question();
+    const approval = { id: 'approval', kind: 'approval', title: '确认操作', replySupported: true };
+    const { app, calls } = fixture(t, [entry, approval], count => {
+      if (count === 1) throw Object.assign(new Error('审批未投递'), { outcome: 'not-dispatched' });
+      return { resolved: true };
+    });
+    app.selectOption(1);
+    await app.changeQuestion(1);
+    const draft = app.draft.value;
+    draft.text.details = '保留第二题草稿';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await app.selectRequest({ target: { value: approval.id } });
+      if (attempt) assert.equal(app.replyNotice.value, '审批未投递');
+      await app.submit(decision);
+      await settled();
+      assert.equal(app.active.value.id, entry.id);
+      assert.equal(app.draft.value, draft);
+      assert.equal(app.question.value.id, 'details');
+      assert.deepEqual(questionAnswers(entry, draft), { choice: ['排队'], details: ['保留第二题草稿'] });
+    }
+    assert.deepEqual(calls.map(call => JSON.parse(call.body)), [{ decision }, { decision }]);
+    assert.deepEqual(app.replies.visible.map(item => item.id), [entry.id]);
+  }
 });
 
 test('同聊天切换问题与审批，拒绝回执只清理审批，返回原题保留输入和选择器焦点', async t => {

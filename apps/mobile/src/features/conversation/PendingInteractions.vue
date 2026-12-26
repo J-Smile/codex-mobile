@@ -13,15 +13,28 @@ const replies = reactive(props.state || new InteractionReplyState());
 const entry = ref<PendingInteraction>();
 const draft = ref<InteractionDraft>();
 const active = computed(() => replies.active);
+const visibleRequests = computed(() => replies.visible);
 const checking = computed(() => !!active.value && !replies.confirmed(active.value));
 const minimized = computed(() => checking.value || !!props.compact || !!draft.value?.minimized);
 const panel = ref<HTMLElement>();
 const reopen = ref<HTMLButtonElement>();
+const closeButton = ref<HTMLButtonElement>();
 const requestPicker = ref<HTMLSelectElement>();
 const responseBody = ref<HTMLElement>();
 const answerInput = ref<HTMLTextAreaElement | HTMLInputElement>();
 const replying = ref(false);
 let returnToEditor: (() => void) | undefined;
+watch(() => visibleRequests.value.length, async (count, previous) => {
+  if (count !== 1 || previous < 2) return;
+  const section = panel.value;
+  const picker = requestPicker.value;
+  if (!section || !picker || section.ownerDocument.activeElement !== picker) return;
+  // 桌面处理掉另一项时，只有原卡片的选择器失焦才交给相邻按钮。
+  await nextTick();
+  if (panel.value !== section || !active.value || requestPicker.value || section.closest('[inert]')) return;
+  if (section.ownerDocument.activeElement !== section.ownerDocument.body) return;
+  (closeButton.value || reopen.value || section).focus({ preventScroll: true });
+});
 watch([() => props.keyboardOpen, panel], ([open, section], _, onCleanup) => {
   if (!open) replying.value = false;
   if (!open || !section) return;
@@ -106,28 +119,42 @@ function returnFocus(toOpener = false) {
     if (thread !== props.threadId || (active.value?.replySupported && !inactive.value && !minimized.value)) return;
     const document = section?.ownerDocument;
     const focused = document?.activeElement;
-    if (focused && focused !== document?.body && !section?.contains(focused)) return;
+    if (focused && focused !== document?.body) {
+      if (!section?.contains(focused)) return;
+      // 转只读时保留卡内焦点。进入待确认状态收起正文后，选择器仍可操作。
+      if (active.value && (!minimized.value || focused === requestPicker.value)) return;
+    }
     if (restore) restore();
     else if (toOpener) reopen.value?.focus({ preventScroll: true });
   });
 }
 
-async function expand() {
-  if (!active.value || !draft.value) return;
-  returnToEditor ||= props.composer?.captureFocus();
-  draft.value.minimized = false;
-  const key = draft.value.requestKey;
-  await nextTick();
-  if (active.value && key === draft.value?.requestKey && !minimized.value) (responseBody.value || panel.value)?.focus({ preventScroll: true });
+function canRefocusRequest(key: string, previous: Element | null | undefined) {
+  if (!active.value || draft.value?.requestKey !== key || draft.value.minimized) return false;
+  const document = panel.value?.ownerDocument;
+  const focused = document?.activeElement;
+  return !focused || focused === document?.body || focused === previous;
 }
 
-defineExpose({
-  async showRequest(id: string) {
-    replies.select(id);
-    await nextTick();
-    if (active.value?.id === id) await expand();
-  },
-});
+async function expand() {
+  // 工作区刚选中另一项时，模板引用和 draft 仍属于上一张卡片。
+  const current = active.value && replies.drafts[active.value.id];
+  if (!current) return;
+  returnToEditor ||= props.composer?.captureFocus();
+  current.minimized = false;
+  const previous = panel.value?.ownerDocument.activeElement;
+  await nextTick();
+  if (!minimized.value && canRefocusRequest(current.requestKey, previous)) {
+    (responseBody.value || panel.value)?.focus({ preventScroll: true });
+  }
+}
+
+async function showRequest(id: string) {
+  replies.select(id);
+  if (active.value?.id === id) await expand();
+}
+
+defineExpose({ showRequest });
 
 function minimize() {
   if (!draft.value || draft.value.busy) return;
@@ -136,14 +163,20 @@ function minimize() {
 }
 
 async function selectRequest(event: Event) {
-  replies.select((event.target as HTMLSelectElement).value);
+  const id = (event.target as HTMLSelectElement).value;
+  replies.select(id);
+  const key = replies.drafts[id]?.requestKey;
+  const previous = panel.value?.ownerDocument.activeElement;
   await nextTick();
-  requestPicker.value?.focus({ preventScroll: true });
+  if (key && canRefocusRequest(key, previous)) requestPicker.value?.focus({ preventScroll: true });
 }
 
 function keepFocusedRequest() {
-  // 发送后会自动展示下一项。用户开始作答后，前一项迟到的失败不能把焦点抢回去。
-  if (active.value && replies.visible.some(request => replies.drafts[request.id]?.busy)) replies.select(active.value.id);
+  const current = active.value;
+  replying.value = !!current && !minimized.value;
+  if (!current || !replying.value || draft.value?.busy) return;
+  // 用户可能先聚焦卡头按钮，上一项迟到的失败不能切走当前请求。
+  if (visibleRequests.value.some(request => replies.drafts[request.id]?.busy)) replies.select(current.id);
 }
 
 function selectOption(index: number) {
@@ -161,11 +194,20 @@ function customInput() {
 }
 
 async function changeQuestion(step: number) {
-  if (!draft.value || inactive.value) return;
-  draft.value.step = step;
-  draft.value.error = '';
+  const current = draft.value;
+  if (!current || inactive.value) return;
+  const previous = panel.value?.ownerDocument.activeElement;
+  current.step = step;
+  current.error = '';
+  const questionId = question.value?.id;
   await nextTick();
-  responseBody.value?.focus({ preventScroll: true });
+  const body = responseBody.value;
+  if (!body || draft.value !== current || current.step !== step || question.value?.id !== questionId) return;
+  if (inactive.value || minimized.value || body.closest('[inert]') || !canRefocusRequest(current.requestKey, previous)) return;
+  // 短屏整卡可能仍停在上一题的操作栏，只滚动到能看见新题的位置。
+  body.focus({ preventScroll: true });
+  body.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+  if (props.keyboardOpen && panel.value) panel.value.scrollTo({ top: panel.value.scrollHeight, behavior: 'instant' });
 }
 
 function skipQuestion() {
@@ -230,13 +272,13 @@ function advance() {
 </script>
 
 <template>
-  <CollapseMotion class="pending-interactions" :class="{ 'has-pending': !!active || !!entry, 'is-minimized': minimized || draft?.busy, 'keyboard-open': keyboardOpen, 'is-replying': replying }" :open="!!active" @focusin="replying = !!active && !minimized" @after-close="afterClose">
+  <CollapseMotion class="pending-interactions" :class="{ 'has-pending': !!active || !!entry, 'is-minimized': minimized || draft?.busy, 'keyboard-open': keyboardOpen, 'is-replying': replying }" :open="!!active" @focusin="keepFocusedRequest" @after-close="afterClose">
     <section v-if="entry && draft" ref="panel" :key="draft.requestKey" class="pending-interaction" tabindex="-1" :aria-labelledby="prefix + '-title'" :aria-busy="draft.busy" @pointerdown.capture="rememberEditor">
       <div class="interaction-header">
-        <label v-if="replies.visible.length > 1" class="interaction-picker">
-          <span>{{ replies.visible.length }} 项请求</span>
+        <label v-if="visibleRequests.length > 1" class="interaction-picker">
+          <span>{{ visibleRequests.length }} 项请求</span>
           <select ref="requestPicker" :value="active?.id" aria-label="切换请求" @change="selectRequest">
-            <option v-for="(request, index) in replies.visible" :key="request.id" :value="request.id">{{ index + 1 }}. {{ request.questions?.[0]?.question || request.message || request.title }}{{ replies.confirmed(request) ? '' : '（待核对）' }}</option>
+            <option v-for="(request, index) in visibleRequests" :key="request.id" :value="request.id">{{ index + 1 }}. {{ request.questions?.[0]?.question || request.message || request.title }}{{ replies.confirmed(request) ? '' : '（待核对）' }}</option>
           </select>
         </label>
         <div v-if="checking || draft.busy" class="interaction-reopen" role="status">
@@ -249,7 +291,7 @@ function advance() {
         <div v-else class="interaction-heading">
           <ChatDotRound /><h3 :id="prefix + '-title'">{{ entry.kind === 'questions' ? '问题' : entry.title }}</h3>
           <span v-if="entry.kind === 'questions' && questions.length > 1" class="question-progress" :aria-label="'第 ' + (draft.step + 1) + ' 题，共 ' + questions.length + ' 题'">{{ draft.step + 1 }} / {{ questions.length }}</span>
-          <button type="button" class="interaction-close" :aria-label="entry.kind === 'questions' ? '收起待回复的问题' : '收起待处理请求'" @click="minimize"><Close /></button>
+          <button ref="closeButton" type="button" class="interaction-close" :aria-label="entry.kind === 'questions' ? '收起待回复的问题' : '收起待处理请求'" @click="minimize"><Close /></button>
         </div>
       </div>
       <p v-if="entry.server && !minimized && !draft.busy" class="interaction-source" :title="entry.server">来源：{{ entry.server }}</p>
@@ -272,7 +314,7 @@ function advance() {
           </div>
           <div v-if="desktopSupported" class="interaction-actions"><button type="button" class="interaction-desktop" @click="emit('desktop')">在电脑上打开<ArrowRight /></button></div>
         </template>
-        <form v-else class="interaction-form" :class="{ 'question-form': entry.kind === 'questions' }" @focusin="keepFocusedRequest" @submit.prevent="advance">
+        <form v-else class="interaction-form" :class="{ 'question-form': entry.kind === 'questions' }" @submit.prevent="advance">
           <fieldset v-if="entry.kind === 'questions' && question" :key="question.id" :disabled="inactive" class="question-fieldset">
             <legend class="sr-only">{{ question.question }}</legend>
             <div ref="responseBody" class="question-scroll" tabindex="-1" role="group" :aria-label="question.question">
@@ -464,6 +506,11 @@ button:disabled { opacity: .45; cursor: default; }
 @container minimized-request (max-width: 220px) {
   .interaction-header:has(.interaction-picker) { grid-template-columns: minmax(110px, 1fr) minmax(0, 1fr); }
   .interaction-picker + .interaction-reopen > svg:first-child { display: none; }
+}
+@media (min-width: 500px) and (max-width: 900px) and (max-height: 300px) {
+  /* 收键盘后安全区重新占位，避免卡片留白挤掉题干或操作栏。 */
+  .composer-region.question-mode .pending-interactions:has(.multiple-questions) { margin-bottom: max(0px, calc(8px - var(--safe-bottom-visible))); }
+  .composer-region.question-mode .pending-interaction:has(.multiple-questions) { padding-bottom: 4px; }
 }
 @media (min-width: 500px) and (max-height: 500px) {
   .question-footer { flex-direction: row; align-items: flex-end; }
