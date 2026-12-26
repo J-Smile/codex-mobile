@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, useId, watch } from 'vue';
+import { computed, defineAsyncComponent, ref, shallowReactive, useId, watch } from 'vue';
 import { ChatLineRound, Close, Connection, Document, Monitor, Search } from '@element-plus/icons-vue';
 import { request } from '../../api';
 import { threadContext } from './composerContext';
@@ -26,7 +26,7 @@ const loading = ref(false);
 const error = ref('');
 const contextRetry = ref(0);
 const catalog = ref<ContextCatalog>({ plugins: [], browserTabs: [], files: [] });
-const chatResults = ref<ContextEntry[]>([]);
+const chatsById = shallowReactive(new Map<string, ContextEntry>());
 const chatError = ref('');
 const chatLoading = ref(false);
 const chatCursor = ref<string | null>(null);
@@ -39,7 +39,7 @@ const contextError = computed(() => error.value || catalog.value.fileMessage);
 const sections = computed(() => [
   { id: 'plugins', title: '插件', items: catalog.value.plugins, empty: catalog.value.pluginMessage || '没有匹配的已启用插件' },
   { id: 'browser', title: '标签页', items: catalog.value.browserTabs, empty: catalog.value.browserMessage || '没有匹配的浏览器标签页' },
-  { id: 'files', title: '文件和聊天', items: [...catalog.value.files, ...chatResults.value],
+  { id: 'files', title: '文件和聊天', items: [...catalog.value.files, ...chatsById.values()],
     empty: searchQuery.value ? '没有匹配的文件或聊天' : '输入名称以查找文件或聊天' },
 ].filter((section) => section.id === 'files' || (!loading.value && !error.value && catalog.value.mode !== 'references'))
   .sort((a, b) => Number(b.items.length > 0) - Number(a.items.length > 0)));
@@ -87,7 +87,7 @@ watch([() => props.open, () => props.threadId, () => props.projectId, searchQuer
 let chatController: AbortController | undefined;
 watch([() => props.open, () => props.threadId, searchQuery, () => props.commands !== undefined], ([open, , search], _, cleanup) => {
   if (selectedKey.value === 'more') selectedKey.value = '';
-  chatResults.value = [];
+  chatsById.clear();
   chatCursor.value = null;
   chatError.value = '';
   chatLoading.value = open && !props.commands && !!search;
@@ -117,15 +117,14 @@ async function loadChats() {
   try {
     const page = await request<{ threads: DesktopThread[]; nextCursor: string | null }>('/api/thread-catalog?' + params, { signal: controller.signal });
     if (controller.signal.aborted) return;
-    const offset = chatResults.value.length;
-    const known = new Set(chatResults.value.map(entry => entry.id));
+    let firstNew: ContextEntry | undefined;
     for (const thread of page.threads) {
-      if (thread.id === props.threadId || known.has(thread.id)) continue;
-      known.add(thread.id);
-      chatResults.value.push(threadContext(thread));
+      if (thread.id === props.threadId || chatsById.has(thread.id)) continue;
+      const entry = threadContext(thread);
+      chatsById.set(entry.id, entry);
+      firstNew ??= entry;
     }
     chatCursor.value = page.nextCursor;
-    const firstNew = chatResults.value[offset];
     if (selectedKey.value === 'more' && firstNew) selectedKey.value = candidateKey(firstNew);
   } catch (failure) { if (!controller.signal.aborted) chatError.value = (failure as Error).message; }
   finally {
@@ -144,19 +143,22 @@ function candidateKey(entry: { id: string; kind?: ContextEntry['kind'] }) {
 const entryIndices = computed(() => {
   const indices = new Map<string, number>();
   candidates.value.forEach((entry, index) => indices.set(candidateKey(entry), index));
-  if (chatAction.value) indices.set('more', candidates.value.length);
   return indices;
 });
-const highlighted = computed(() => entryIndices.value.get(selectedKey.value) ?? 0);
-const activeOption = computed(() => entryIndices.value.size ? titleId + '-option-' + highlighted.value : undefined);
+// 补页按钮始终排在候选末尾，加载或重试时无需重建整份候选索引。
+const optionCount = computed(() => candidates.value.length + (chatAction.value ? 1 : 0));
+const selectedIndex = computed(() => selectedKey.value === 'more' && chatAction.value
+  ? candidates.value.length : entryIndices.value.get(selectedKey.value));
+const highlighted = computed(() => selectedIndex.value ?? 0);
+const activeOption = computed(() => optionCount.value ? titleId + '-option-' + highlighted.value : undefined);
 
 // 换词后只保留标识，等两路结果返回。选择和确认始终从当前列表读取。
 watch([() => props.open, () => props.threadId, () => props.projectId, () => props.sourceThreadId, () => props.commands !== undefined], () => {
   selectedKey.value = '';
 });
 watch([candidates, loading, chatLoading], ([items, contextPending, chatsPending]) => {
-  if (!items.length && !chatAction.value && results.value) results.value.scrollTop = 0;
-  if (selectedKey.value && (entryIndices.value.has(selectedKey.value) || contextPending || chatsPending)) return;
+  if (!optionCount.value && results.value) results.value.scrollTop = 0;
+  if (selectedKey.value && (selectedIndex.value !== undefined || contextPending || chatsPending)) return;
   selectedKey.value = items[0] ? candidateKey(items[0]) : '';
 });
 watch(activeOption, option => {
@@ -167,7 +169,7 @@ function focusSearch(event: MouseEvent) {
 }
 function navigate(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229 || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return;
-  const count = entryIndices.value.size;
+  const count = optionCount.value;
   if (event.key === 'Enter' || (inline.value && event.key === 'Tab' && count)) {
     event.preventDefault();
     if (event.repeat) return;

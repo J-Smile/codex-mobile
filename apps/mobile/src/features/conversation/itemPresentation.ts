@@ -1,5 +1,5 @@
 import type { ThreadItem, Turn } from '../../types';
-import { isSubagentItem, subagentLabel, subagents } from './subagentPresentation.ts';
+import { isSubagentItem, subagentIds, subagentLabel } from './subagentPresentation.ts';
 
 export function webCitationText(text: string) {
   if (!text.includes('\uE200')) return text;
@@ -188,7 +188,7 @@ export function activitySummary(items: ThreadItem[]) {
     } else if (item.type === 'imageView') images++;
     else if (item.type === 'webSearch') actions.add(item.type);
     else if (isSubagentItem(item)) {
-      for (const agent of subagents(item)) agents.add(agent.id);
+      for (const id of subagentIds(item)) agents.add(id);
     } else {
       if (item.type === 'agentMessage') actions.add(item.type);
       const source = item.server || item.namespace;

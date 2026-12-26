@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
 import { delegationPrompt, subagentTargets } from '../../apps/mobile/src/features/composer/subagentDelegation.ts';
 
 test('委派目标从原生事件去重，保留名称并采用最新生命周期', () => {
@@ -38,6 +39,60 @@ test('正文连续更新时不重复解析未变化的执行者，替换同 ID �
   assert.equal(subagentTargets([...history, finished])[0].status, '已完成');
   assert.equal(subagentTargets(history)[0].status, '已启动');
   assert.equal(pathReads, history.length);
+});
+
+test('流快照替换同 ID 条目时重新解析新对象，未变化对象继续命中缓存', () => {
+  let stateReads = 0;
+  const waiting = {
+    id: 'wait', type: 'collabAgentToolCall', receiverThreadIds: ['child'],
+    get agentsStates() {
+      stateReads++;
+      return { child: { status: 'running' } };
+    },
+  };
+  const initial = [{ id: 'parent', status: 'inProgress', items: [waiting] }];
+  assert.equal(subagentTargets(initial[0].items)[0].status, '执行中');
+  assert.equal(stateReads, 1);
+
+  const completed = {
+    id: waiting.id, type: waiting.type, receiverThreadIds: waiting.receiverThreadIds,
+    get agentsStates() {
+      stateReads++;
+      return { child: { status: 'completed' } };
+    },
+  };
+  const [updated] = mergeStreamUpdate(initial, {
+    turns: [{ id: 'parent', status: 'completed', itemOrder: [waiting.id] }],
+    updates: [{ turnId: 'parent', item: completed }],
+  });
+  assert.notEqual(updated.items[0], waiting);
+  assert.equal(subagentTargets(updated.items)[0].status, '已完成');
+  assert.equal(stateReads, 2);
+
+  assert.equal(subagentTargets([waiting])[0].status, '执行中');
+  assert.equal(stateReads, 2);
+});
+
+test('执行者失败与恢复采用新状态，无状态的后续快照不覆盖已知结果', () => {
+  const running = {
+    id: 'wait-1', type: 'collabAgentToolCall', receiverThreadIds: ['child'],
+    agentsStates: { child: { status: 'running', agentPath: '/root/check' } },
+  };
+  const failed = {
+    id: 'wait-2', type: 'collabAgentToolCall', receiverThreadIds: ['child'],
+    agentsStates: { child: { status: 'errored' } },
+  };
+  const recovered = {
+    id: 'wait-3', type: 'collabAgentToolCall', receiverThreadIds: ['child'],
+    agentsStates: { child: { status: 'running' } },
+  };
+  const placeholder = { id: 'wait-4', type: 'collabAgentToolCall', receiverThreadIds: ['child'] };
+
+  assert.deepEqual(subagentTargets([running, failed]), [
+    { id: 'child', name: 'check', path: '/root/check', status: '执行失败' },
+  ]);
+  assert.equal(subagentTargets([running, failed, placeholder])[0].status, '执行失败');
+  assert.equal(subagentTargets([running, failed, recovered, placeholder])[0].status, '执行中');
 });
 
 test('同名执行者更新路径时保留首次出现顺序和完整 ID，旧结果与原条目不被改写', () => {

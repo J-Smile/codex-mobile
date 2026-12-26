@@ -24,16 +24,20 @@ function textValue(value: unknown) {
   return typeof value === 'string' && value.trim() ? value : '';
 }
 
+function agentId(value: unknown) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 function collabTargets(states: unknown, receivers?: unknown) {
-  const targets = new Map<string, RecordValue>();
-  // 先按接收顺序占位，详情补全同一目标，状态表独有的目标排在后面。
+  // 按接收顺序保留原始状态键，组摘要只取去重后的 ID，单项和详情再读状态。
+  const targets = new Map<string, string | undefined>();
   for (const value of Array.isArray(receivers) ? receivers : [receivers]) {
-    const id = textValue(value).trim();
-    if (id) targets.set(id, {});
+    const id = agentId(value);
+    if (id) targets.set(id, undefined);
   }
-  for (const [key, state] of Object.entries(recordValue(states))) {
+  for (const key of Object.keys(recordValue(states))) {
     const id = key.trim();
-    if (id) targets.set(id, recordValue(state));
+    if (id) targets.set(id, key);
   }
   return targets;
 }
@@ -46,17 +50,29 @@ function pathName(path: string) {
   return path.split(/[\\/]/).filter(Boolean).at(-1) || '';
 }
 
+function activityName(path: string) {
+  return pathName(path) || '子智能体';
+}
+
+export function subagentIds(item: ThreadItem) {
+  if (item.type === 'subAgentActivity') {
+    const id = agentId(item.agentThreadId);
+    return id ? [id] : [];
+  }
+  return collabTargets(item.agentsStates, item.receiverThreadIds).keys();
+}
+
 export function subagents(item: ThreadItem) {
   if (!isSubagentItem(item)) return [];
   if (item.type === 'subAgentActivity') {
-    const id = textValue(item.agentThreadId).trim();
+    const id = agentId(item.agentThreadId);
     if (!id) return [];
     const path = textValue(item.agentPath);
     const kind = textValue(item.kind);
     const failed = kind === 'errored' || kind === 'failed' || kind === 'error';
     return [{
       id,
-      name: pathName(path) || '子智能体',
+      name: activityName(path),
       path,
       status: activityStates[kind] || '状态已更新',
       failed,
@@ -66,7 +82,9 @@ export function subagents(item: ThreadItem) {
       message: textValue(item.message),
     }];
   }
-  return Array.from(collabTargets(item.agentsStates, item.receiverThreadIds), ([id, state]) => {
+  const states = item.agentsStates;
+  return Array.from(collabTargets(states, item.receiverThreadIds), ([id, key]) => {
+    const state = key ? recordValue(states[key]) : {};
     const stateCode = textValue(state.status);
     const path = textValue(state.agentPath) || textValue(state.path);
     const name = textValue(state.name) || pathName(path) || '子智能体 ' + id.slice(0, 8);
@@ -106,8 +124,7 @@ export function subagentLabel(item: ThreadItem) {
       errored: '子智能体执行失败', failed: '子智能体执行失败', error: '子智能体执行失败',
     };
     const label = labels[item.kind] || '子智能体状态更新';
-    const agent = subagents(item)[0];
-    return agent ? label + ' · ' + agent.name : label;
+    return agentId(item.agentThreadId) ? label + ' · ' + activityName(textValue(item.agentPath)) : label;
   }
   const waiting = item.tool === 'wait';
   if (waiting && (item.status === 'inProgress' || item.status === 'running')) return '正在等待子智能体';
@@ -122,9 +139,12 @@ export function subagentLabel(item: ThreadItem) {
   }
 
   // 调用结果与目标状态独立，折叠时只统计已知的子任务错误。
-  if (!item.agentsStates) return label;
+  const states = item.agentsStates;
+  if (!states) return label;
   let failures = 0;
-  for (const state of collabTargets(item.agentsStates).values()) {
+  for (const key of collabTargets(states).values()) {
+    if (!key) continue;
+    const state = recordValue(states[key]);
     if (agentFailed(textValue(state.status))) failures++;
   }
   return failures ? label + ' · ' + failures + ' 项未成功' : label;

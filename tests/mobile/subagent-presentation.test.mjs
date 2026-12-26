@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { isSubagentItem, subagentDetails, subagentLabel, subagents } from '../../apps/mobile/src/features/conversation/subagentPresentation.ts';
 import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
 import { subagentTargets } from '../../apps/mobile/src/features/composer/subagentDelegation.ts';
-import { activitySummary, conversationBlocks, itemLabel, presentedItem } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { activitySummary, conversationBlocks, itemFailed, itemLabel, presentedItem } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import { conversationLink } from '../../apps/mobile/src/features/conversation/links.ts';
 
 test('子智能体生命周期保留名称、模型和子线程身份，不把启动当成完成', () => {
@@ -39,6 +39,9 @@ test('协作调用的完成状态与子智能体本身的执行状态分别呈�
 test('无目标的等待不虚构子对话，其他工具仍沿用原渲染', () => {
   assert.deepEqual(subagents({ id: 'wait', type: 'collabAgentToolCall', tool: 'wait', receiverThreadIds: [], agentsStates: {} }), []);
   assert.deepEqual(subagents({ id: 'missing', type: 'subAgentActivity', kind: 'started' }), []);
+  const activity = { id: 'blank', type: 'subAgentActivity', kind: 'started', agentThreadId: '  ', agentPath: '/root/check' };
+  assert.equal(itemLabel(activity), '已启动子智能体');
+  assert.equal(itemLabel({ ...activity, agentThreadId: 'child', agentPath: '' }), '已启动子智能体 · 子智能体');
   assert.equal(isSubagentItem({ id: 'command', type: 'commandExecution' }), false);
 });
 
@@ -153,4 +156,70 @@ test('折叠摘要只读取已知状态，保留等待中和已结束的区别',
     agentsStates: { child: { status: 'notFound', get message() { assert.fail('折叠摘要不应读取结果正文'); } } } };
   assert.equal(subagentLabel(item), '正在等待子智能体');
   assert.equal(subagentLabel({ ...item, status: 'completed' }), '已结束等待 · 1 项未成功');
+});
+
+test('折叠组跨活动去重且不读结果，展开按接收顺序保留子任务失败和链接', () => {
+  let stateReads = 0;
+  let messageReads = 0;
+  const error = '检查失败\n' + '错误详情'.repeat(500);
+  const activity = {
+    id: 'activity', type: 'subAgentActivity', kind: 'completed', agentThreadId: ' child-a ', agentPath: '/root/check',
+    get message() { messageReads++; return '检查结果'; },
+  };
+  const wait = {
+    id: 'wait', type: 'collabAgentToolCall', tool: 'wait', status: 'completed',
+    receiverThreadIds: [' child-b ', 'child-a', 'child-b', '  '],
+    agentsStates: {
+      'child-c': { status: 'completed', get message() { messageReads++; return '汇总结果'; } },
+      'child-b': { status: 'completed', message: '旧结果' },
+      get ' child-b '() {
+        stateReads++;
+        return { status: 'errored', get message() { messageReads++; return error; } };
+      },
+      ' ': { status: 'failed' },
+    },
+  };
+  const command = { id: 'command', type: 'commandExecution', status: 'failed', exitCode: 2 };
+  const [group] = conversationBlocks([activity, wait, command], [], 'thread');
+  assert.equal(activitySummary(group.items), '运行了命令 · 调用了 3 个子智能体');
+  assert.equal(stateReads, 0);
+  assert.deepEqual(group.items.filter(itemFailed), [command]);
+  assert.equal(itemLabel(activity), '子智能体已完成 · check');
+  assert.equal(itemLabel(wait), '已结束等待 · 1 项未成功');
+  assert.equal(messageReads, 0);
+
+  assert.equal(subagentDetails(activity)[0].message, '检查结果');
+  assert.deepEqual(subagentDetails(wait).map(agent => [conversationLink(agent.id), agent.action, agent.failed, agent.message]), [
+    ['/?thread=child-b', '打开子对话', true, error],
+    ['/?thread=child-a', '打开子对话', false, ''],
+    ['/?thread=child-c', '查看结果', false, '汇总结果'],
+  ]);
+  assert.equal(messageReads, 3);
+});
+
+test('同一等待记录换版后按新接收者计数，旧详情的子任务错误不覆盖本次调用失败', () => {
+  const start = { id: 'start', type: 'subAgentActivity', kind: 'started', agentThreadId: 'child-a' };
+  const wait = {
+    id: 'wait', type: 'collabAgentToolCall', tool: 'wait', status: 'completed',
+    receiverThreadIds: ['child-a', 'child-b'], detailsAvailable: true, detailVersion: 'v1',
+  };
+  const turn = { id: 'parent', status: 'completed', items: [start, wait] };
+  const before = conversationBlocks(turn.items, [], 'thread');
+  assert.equal(activitySummary(before[0].items), '调用了 2 个子智能体');
+
+  const failed = { ...wait, status: 'failed', receiverThreadIds: ' child-a ', detailVersion: 'v2' };
+  const [updated] = mergeStreamUpdate([turn], { updates: [{ turnId: turn.id, item: failed }] });
+  const [group] = conversationBlocks(updated.items, before, 'thread');
+  assert.equal(activitySummary(group.items), '调用了 1 个子智能体');
+  const current = group.items[1];
+  const old = { ...wait, agentsStates: { 'child-a': { status: 'errored', message: '旧错误' } } };
+  const pending = presentedItem(current, old, 'v1');
+  assert.equal(itemLabel(pending), '等待子智能体失败');
+  assert.deepEqual(subagentDetails(pending).map(agent => [agent.id, agent.message]), [['child-a', '']]);
+
+  const detail = presentedItem(current, { agentsStates: { 'child-a': { status: 'completed', message: '已完成检查' } } }, 'v2');
+  assert.equal(itemFailed(detail), true);
+  assert.deepEqual(subagentDetails(detail).map(agent => [agent.id, agent.action, agent.message]), [
+    ['child-a', '查看结果', '已完成检查'],
+  ]);
 });
