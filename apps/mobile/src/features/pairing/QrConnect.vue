@@ -16,98 +16,94 @@ const starting = ref(false);
 const cameraReady = ref(false);
 const readingImage = ref(false);
 const canUseCamera = window.isSecureContext && !!navigator.mediaDevices?.getUserMedia;
-let accepted = false;
+const scanSession = ref(0);
 let decoding = false;
 let scanner: QrScanner | undefined;
 let disposed = false;
 
-async function decoded(value: string) {
-  if (disposed || accepted || decoding) return;
+function isCurrent(session: number) {
+  return !disposed && session === scanSession.value;
+}
+
+async function decoded(value: string, session: number) {
+  if (!isCurrent(session) || decoding) return;
   decoding = true;
   try {
     const credential = props.relay ? await readPairingInvitation(value, props.target) : parseConnectionKey(value);
-    if (disposed) return;
-    accepted = true;
+    if (!isCurrent(session)) return;
     scanIssue.value = '';
     releaseResources();
     if (typeof credential === 'string') emit('connect', credential);
     else emit('pair', credential);
   } catch (failure) {
-    if (!disposed) scanIssue.value = (failure as Error).message;
+    if (isCurrent(session)) scanIssue.value = (failure as Error).message;
   } finally {
-    decoding = false;
+    if (isCurrent(session)) decoding = false;
   }
 }
 
 async function startCamera() {
-  if (starting.value || disposed) return;
+  if (starting.value || readingImage.value || disposed) return;
   if (!canUseCamera) {
     cameraIssue.value = window.isSecureContext ? '当前浏览器无法使用相机。' : '网页需要 HTTPS 地址才能打开相机。';
     return;
   }
+  const session = scanSession.value;
   starting.value = true;
   cameraIssue.value = '';
   scanIssue.value = '';
   try {
     const Scanner = (await import('qr-scanner')).default;
-    if (disposed || !video.value) return;
-    scanner ||= new Scanner(video.value, (result) => {
-      if (!readingImage.value) void decoded(result.data);
+    if (!isCurrent(session) || !video.value) return;
+    scanner = new Scanner(video.value, (result) => {
+      void decoded(result.data, session);
     }, {
       preferredCamera: 'environment', maxScansPerSecond: 5, returnDetailedScanResult: true,
     });
     await scanner.start();
-    if (disposed || accepted || readingImage.value) {
-      stopCamera();
-      return;
-    }
+    if (!isCurrent(session)) return;
     if (document.hidden) pauseCamera();
     else cameraReady.value = true;
   } catch {
-    if (disposed || accepted) return;
-    cameraIssue.value = '相机暂时不可用，请检查网页的相机权限。';
-  } finally { starting.value = false; }
+    if (isCurrent(session)) pauseCamera('相机暂时不可用，请检查网页的相机权限。');
+  } finally {
+    if (isCurrent(session)) starting.value = false;
+  }
 }
 
 async function readImage(event: Event) {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
-  if (!file || readingImage.value) return;
+  if (!file || readingImage.value || disposed) return;
   readingImage.value = true;
   scanIssue.value = '';
-  cameraIssue.value = '';
+  pauseCamera('');
+  const session = scanSession.value;
   try {
-    pauseCamera('');
-    if (disposed) return;
     const Scanner = (await import('qr-scanner')).default;
     const result = await Scanner.scanImage(file, { returnDetailedScanResult: true });
-    await decoded(result.data);
-  } catch { if (!disposed) scanIssue.value = '未识别到连接二维码，请选择完整、清晰的二维码图片。'; }
+    await decoded(result.data, session);
+  } catch { if (isCurrent(session)) scanIssue.value = '未识别到连接二维码，请选择完整、清晰的二维码图片。'; }
   finally { readingImage.value = false; input.value = ''; }
 }
 
-function stopCamera() {
-  if (!scanner) return;
-  void scanner.pause(true);
-  scanner.stop();
-}
-
 function pauseCamera(message = '扫描已暂停，点击重试继续。') {
-  stopCamera();
-  if (disposed) return;
+  // 旧帧和邀请校验可能晚到，扫码库也会延后清理旧 video 上的流。
+  scanSession.value++;
+  decoding = false;
+  starting.value = false;
   cameraReady.value = false;
   cameraIssue.value = message;
+  if (scanner) {
+    void scanner.pause(true);
+    scanner.destroy();
+    scanner = undefined;
+  }
 }
 
 function releaseResources() {
   disposed = true;
-  const currentScanner = scanner;
-  scanner = undefined;
-  if (currentScanner) {
-    void currentScanner.pause(true);
-    currentScanner.destroy();
-  }
-  cameraReady.value = false;
+  pauseCamera('');
   dialog.value?.close();
   document.removeEventListener('visibilitychange', onVisibility);
 }
@@ -119,7 +115,7 @@ function close() {
 }
 
 function onVisibility() {
-  if (document.hidden && cameraReady.value) pauseCamera();
+  if (document.hidden && (cameraReady.value || starting.value)) pauseCamera();
 }
 
 onMounted(() => {
@@ -134,7 +130,7 @@ onBeforeUnmount(() => {
 
 <template>
   <dialog ref="dialog" class="scanner-backdrop" aria-labelledby="scan-title" aria-describedby="scan-description"
-    @click.self="close" @cancel.prevent="close">
+    @click.self="close" @cancel.self.prevent="close">
     <section class="scanner-sheet">
       <div class="modal-heading scanner-heading">
         <h2 id="scan-title">{{ login ? '扫码登录' : '扫码连接' }}</h2>
@@ -143,7 +139,7 @@ onBeforeUnmount(() => {
       <p v-if="target" id="scan-description" class="scanner-intro">扫描「{{ target.name }}」上通过「手机扫码连接」显示的二维码。</p>
       <p v-else id="scan-description" class="scanner-intro">{{ relay ? '在电脑端点「手机扫码连接」，扫描显示的二维码。' : '扫描桌面程序中显示的局域网二维码。' }}</p>
       <div class="scanner-preview" :class="{ 'is-ready': cameraReady }" aria-hidden="true">
-        <video ref="video" playsinline muted></video>
+        <video :key="scanSession" ref="video" playsinline muted></video>
         <Camera v-if="!cameraReady" class="scanner-camera-symbol" />
         <div class="scanner-reticle"><span></span><span></span><span></span><span></span></div>
       </div>
