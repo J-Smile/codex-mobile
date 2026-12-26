@@ -139,6 +139,11 @@ async function showRestartReminder() {
   await nextTick();
   if (!reminder.open) reminder.showModal();
 }
+function renderAutostart() {
+  const toggle = field('launch-on-login');
+  toggle.disabled = busy || startupEnabled === undefined;
+  if (!busy) toggle.checked = startupEnabled === true;
+}
 function render() {
   if (!state) return;
   const running = state.service.running;
@@ -178,8 +183,7 @@ function render() {
   button('check-update').disabled = busy || settings.mode === 'source' || state.update.phase === 'checking' || state.update.phase === 'applying';
   button('apply-update').hidden = state.update.phase !== 'ready';
   button('apply-update').disabled = busy;
-  field('launch-on-login').disabled = busy || startupEnabled === undefined;
-  if (!busy) field('launch-on-login').checked = startupEnabled === true;
+  renderAutostart();
   if (restartRequired && !busy && !openingWorkspace.value && !reminder.open && !localStorage.getItem(reminderKey)) {
     void showRestartReminder();
   }
@@ -611,12 +615,19 @@ window.addEventListener('keydown', event => {
   void showPage('chat');
 });
 
+void request<boolean>('get_autostart').then(enabled => {
+  startupEnabled = enabled;
+  if (state) renderAutostart();
+}).catch(error => {
+  const hint = element('startup-hint');
+  hint.textContent = errorMessage(error);
+  hint.hidden = false;
+  hint.classList.add('error-text');
+});
 try { await refresh(); }
 catch (error) {
   await showPage('home');
   statusFailed(error);
 }
-try { startupEnabled = await request<boolean>('get_autostart');render(); }
-catch (error) { element('startup-hint').textContent=errorMessage(error);element('startup-hint').hidden=false;element('startup-hint').classList.add('error-text'); }
 if (state && !reminder.open && element('management').hidden) await openWorkspace({ target: 'local' });
 document.addEventListener('visibilitychange', () => scheduleStatus(true));

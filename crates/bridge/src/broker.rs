@@ -996,9 +996,17 @@ mod tests {
                     None,
                 )
                 .unwrap();
+            // 首次订阅尚未建立，期间已解决的字符串编号不能重发或清掉同值的数字编号。
+            let mut resolved = approval.clone();
+            resolved["id"] = json!("19");
+            router.incoming(resolved);
+            router.incoming(json!({"method":"serverRequest/resolved",
+                "params":{"threadId":"same","requestId":"19"}}));
+            assert!(replies.try_recv().is_err());
             router.incoming(json!({"id":resume["id"],"result":{"thread":{"id":"same"}}}));
             assert_eq!(replies.try_recv().unwrap(), approval);
             assert_eq!(replies.try_recv().unwrap()["id"], 1);
+            assert!(replies.try_recv().is_err());
             if id == "old" {
                 router.disconnect(id);
             }

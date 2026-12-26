@@ -51,6 +51,9 @@ const retry = ref(0);
 const deferred = computed(() => !!props.item.deferredText || !!props.item.deferredBody);
 const item = computed(() => props.item.detailsAvailable
   ? presentedItem(props.item, detail.value, savedDetail.version.value) : props.item);
+// 详情换版时旧版本只能保留在缓存中，不能让读取中的当前项显示旧输出或无输出占位。
+const detailReady = computed(() => !props.item.detailsAvailable
+  || (!!detail.value && savedDetail.version.value === props.item.detailVersion));
 const creationRequest = computed(() => chatCreationRequestText(item.value));
 const change = computed(() => props.item.changes?.find((entry: { path: string }) => entry.path === props.changePath));
 const changes = computed(() => (item.value.changes || [])
@@ -230,7 +233,7 @@ async function copy(value: string) {
       <p v-if="duration" class="muted small">耗时 {{ duration }}</p>
       <p v-if="loading" class="muted small" role="status">正在读取输出…</p>
       <p v-if="detailError" class="error-text" role="alert">{{ detailError }} <button class="text-button" @click="retry++">重试</button></p>
-      <template v-if="!props.item.detailsAvailable || detail">
+      <template v-if="detailReady">
         <template v-if="item.type === 'commandExecution'">
           <div class="tool-section-label">执行命令</div><pre>{{ item.command }}</pre>
           <div class="output-heading"><span class="tool-section-label">终端输出</span><button class="text-button copy-button" @click="copy(commandOutput)"><CopyDocument />{{ copied ? '已复制' : '复制输出' }}</button></div>

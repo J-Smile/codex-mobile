@@ -497,6 +497,13 @@ async fn reconnect_checkpoint_skips_unchanged_body_and_changed_text_requires_sna
         .push(support::native_thread(id, json!("project")));
     mock.set_thread(id, support::official_thread(id, true))
         .await;
+    mock.pending_requests.lock().await.insert(
+        "731".into(),
+        json!({"id":731,"method":"item/tool/requestUserInput","params":{
+            "threadId":id,"turnId":format!("turn-{id}"),
+            "questions":[{"id":"color","question":"选择颜色"}]
+        }}),
+    );
     let app = Bridge::open(
         f.paths.clone(),
         ServiceConfig {
@@ -546,6 +553,10 @@ async fn reconnect_checkpoint_skips_unchanged_body_and_changed_text_requires_sna
     let mut pending = String::new();
     let (kind, initial) = next_event(&mut response, &mut pending).await;
     assert_eq!(kind, "snapshot");
+    assert_eq!(initial["connection"], "live");
+    assert_eq!(initial["capabilities"]["interactions"], true);
+    assert_eq!(initial["interactions"].as_array().unwrap().len(), 1);
+    assert_eq!(initial["interactions"][0]["replySupported"], true);
     let checkpoint = initial["checkpoint"].as_str().unwrap();
     let body_reads = app
         .history
@@ -568,6 +579,22 @@ async fn reconnect_checkpoint_skips_unchanged_body_and_changed_text_requires_sna
         body_reads,
         "同版本恢复不能再读取正文与文件历史"
     );
+    // 另一端解决问题后，完整订阅收增量，仅凭检查点恢复的订阅收新基线。
+    mock.pending_requests.lock().await.remove("731");
+    mock.broadcasts
+        .send(json!({"method":"serverRequest/resolved","params":{"threadId":id,"requestId":731}}))
+        .unwrap();
+    let (kind, cleared) = next_event(&mut response, &mut pending).await;
+    assert_eq!(kind, "update");
+    assert_eq!(cleared["thread"]["id"], id);
+    assert!(cleared["turns"].is_array());
+    assert_eq!(cleared["interactions"], json!([]));
+    assert_ne!(cleared["checkpoint"], checkpoint);
+    let checkpoint = cleared["checkpoint"].as_str().unwrap();
+    let (kind, restored) = next_event(&mut reopened, &mut String::new()).await;
+    assert_eq!(kind, "snapshot");
+    assert_eq!(restored["interactions"], json!([]));
+    assert_eq!(restored["checkpoint"], checkpoint);
     mock.broadcasts.send(json!({"method":"item/started","params":{"threadId":id,"turnId":format!("turn-{id}"),"item":{"id":"new-answer","type":"agentMessage","text":""}}})).unwrap();
     mock.broadcasts.send(json!({"method":"item/agentMessage/delta","params":{"threadId":id,"turnId":format!("turn-{id}"),"itemId":"new-answer","delta":"中文🙂"}})).unwrap();
     tokio::time::timeout(

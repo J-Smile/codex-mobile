@@ -76,8 +76,11 @@ test('设备目录打开时同步外观，进入聊天和卸载后让出浏览�
 test('账号目录推送取消迟到检查，多次断线只有一次读取，后台释放后拒收旧事件', async t => {
   const account = ref(), pageVisible = ref(true), statusKnown = ref(false), sources = [], pending = [];
   const EventSource = class extends EventTarget {
-    constructor() { super(); sources.push(this); }
-    close() { this.closed = true; }
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 2;
+    constructor() { super(); this.readyState = EventSource.CONNECTING; sources.push(this); }
+    close() { this.closed = true; this.readyState = EventSource.CLOSED; }
     send(value) { this.dispatchEvent(new MessageEvent('account', { data: JSON.stringify(value) })); }
   };
   const bindings = { watch, account, pageVisible, statusKnown, loading: ref(false), removing: ref(''), active: ref(), accountPath: '/relay/account', EventSource,
@@ -112,6 +115,104 @@ test('账号目录推送取消迟到检查，多次断线只有一次读取，�
   assert.equal(sources.length, 2);
   sources[1].send(directory);
   assert.equal(account.value.desktops[0].online, true);
+});
+
+test('账号目录流区分 CONNECTING 与 CLOSED，关闭后按既有定时回读恢复且持续失败不紧循环', async t => {
+  const account = ref(), pageVisible = ref(true), statusKnown = ref(false), sources = [], pending = [], scheduled = [];
+  const EventSource = class extends EventTarget {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 2;
+    constructor() { super(); this.readyState = EventSource.CONNECTING; sources.push(this); }
+    close() { this.closed = true; this.readyState = EventSource.CLOSED; }
+    send(value) { this.dispatchEvent(new MessageEvent('account', { data: JSON.stringify(value) })); }
+    fail(readyState) { this.readyState = readyState; this.onerror?.(); }
+  };
+  const setTimeout = (callback, delay) => {
+    const timer = { callback, delay, cancelled: false };
+    scheduled.push(timer);
+    return timer;
+  };
+  const clearTimeout = timer => { if (timer) timer.cancelled = true; };
+  const runTimer = timer => { timer.cancelled = true; timer.callback(); };
+  const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
+  const bindings = {
+    watch, account, pageVisible, statusKnown, loading: ref(false), removing: ref(''), active: ref(),
+    accountPath: '/relay/account', EventSource, setTimeout, clearTimeout,
+    readAccount: signal => new Promise((resolve, reject) => pending.push({ signal, resolve, reject })),
+    releaseConnection() {}, choose() {}, location: { reload() { assert.fail('有效推送不能退出账号'); } },
+  };
+  const scope = effectScope();
+  scope.run(() => new Function(...Object.keys(bindings), accountWatch)(...Object.values(bindings)));
+  t.after(() => scope.stop());
+  const directory = { id: 'account', accountEvents: true, desktops: [{ id: 'pc', online: true }] };
+  account.value = directory;
+  await nextTick();
+  assert.equal(sources.length, 1);
+
+  sources[0].fail(EventSource.CONNECTING);
+  assert.equal(sources.length, 1);
+  assert.equal(pending.length, 1);
+  pending[0].resolve(directory);
+  await flush();
+  assert.equal(sources.length, 1);
+
+  sources[0].fail(EventSource.CLOSED);
+  assert.equal(sources[0].closed, true);
+  assert.equal(pending.length, 2);
+  pending[1].resolve(directory);
+  await flush();
+  assert.equal(sources.length, 1);
+  const firstRetry = scheduled.find(timer => !timer.cancelled && timer.delay === 10_000);
+  assert.ok(firstRetry);
+
+  runTimer(firstRetry);
+  assert.equal(pending.length, 3);
+  pending[2].resolve(directory);
+  await flush();
+  assert.equal(sources.length, 2);
+
+  const firstReplacement = sources[1];
+  firstReplacement.fail(EventSource.CLOSED);
+  assert.equal(pending.length, 4);
+  pending[3].resolve(directory);
+  await flush();
+  assert.equal(sources.length, 2);
+  const secondRetry = scheduled.find(timer => !timer.cancelled && timer.delay === 10_000);
+  assert.ok(secondRetry);
+  runTimer(secondRetry);
+  assert.equal(pending.length, 5);
+  pending[4].resolve(directory);
+  await flush();
+  assert.equal(sources.length, 3);
+
+  const secondReplacement = sources[2];
+  secondReplacement.fail(EventSource.CLOSED);
+  assert.equal(pending.length, 6);
+  pending[5].resolve(directory);
+  await flush();
+  assert.equal(sources.length, 3);
+  const thirdRetry = scheduled.find(timer => !timer.cancelled && timer.delay === 10_000);
+  assert.ok(thirdRetry);
+  runTimer(thirdRetry);
+  assert.equal(pending.length, 7);
+  pending[6].resolve(directory);
+  await flush();
+  assert.equal(sources.length, 4);
+
+  sources[0].send({ ...directory, desktops: [{ id: 'pc', online: false }] });
+  firstReplacement.send({ ...directory, desktops: [{ id: 'pc', online: false }] });
+  secondReplacement.send({ ...directory, desktops: [{ id: 'pc', online: false }] });
+  assert.equal(account.value.desktops[0].online, true);
+  const recovered = sources[3];
+  pageVisible.value = false;
+  await nextTick();
+  assert.equal(recovered.closed, true);
+  recovered.send({ ...directory, desktops: [{ id: 'pc', online: false }] });
+  assert.equal(account.value.desktops[0].online, true);
+  pageVisible.value = true;
+  await nextTick();
+  assert.equal(sources.length, 5);
 });
 
 test('电脑列表收到已配对结果后清理待同步刷新，不再向宿主发旧请求', () => {

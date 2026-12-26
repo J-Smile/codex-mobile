@@ -2161,6 +2161,76 @@ mod native_tests {
     }
 
     #[tokio::test]
+    async fn first_follow_drains_a_question_resolved_during_project_lookup() {
+        use crate::test_support::{native_thread, official_thread, MockDesktop};
+
+        let fixture = Fixture::new();
+        let mock = MockDesktop::start_control_fixture(&fixture).await;
+        mock.set_thread(CHAT, official_thread(CHAT, true)).await;
+        mock.native_threads
+            .lock()
+            .await
+            .push(native_thread(CHAT, json!("project")));
+        let question = json!({"id":731,"method":"item/tool/requestUserInput","params":{
+            "threadId":CHAT,"turnId":format!("turn-{CHAT}"),
+            "questions":[{"id":"color","question":"选择颜色"}]
+        }});
+        mock.pending_requests
+            .lock()
+            .await
+            .insert("731".into(), question.clone());
+        let desktop = Desktop::new(
+            fixture.paths.clone(),
+            Arc::new(History::new(fixture.paths.codex_home.clone())),
+        );
+        let connection = desktop.session.connect().await.unwrap();
+        let mut events = connection.subscribe();
+        // 模拟另一聊天正在补项目。控制连接仍可接收回放、resume 回执及随后的解决通知。
+        let lookup = desktop.catalog_hydration.lock().await;
+        let mut live = desktop.subscribe(CHAT);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            assert!(matches!(
+                events.recv().await.unwrap(),
+                AppServerEvent::ServerRequest { message, .. } if message == question
+            ));
+            assert_eq!(connection.pending_requests(CHAT), vec![question]);
+            mock.pending_requests.lock().await.remove("731");
+            let resolved = json!({"method":"serverRequest/resolved","params":{"threadId":CHAT,"requestId":731}});
+            mock.broadcasts.send(resolved.clone()).unwrap();
+            assert!(matches!(
+                events.recv().await.unwrap(),
+                AppServerEvent::Notification { message, .. } if message == resolved
+            ));
+            assert!(connection.pending_requests(CHAT).is_empty());
+            assert!(live.borrow().snapshot.is_none());
+
+            // watch 可以合并中间发布，用后续同聊天事件确认之前的广播已处理完。
+            mock.broadcasts
+                .send(json!({"method":"thread/name/updated","params":{"threadId":CHAT,"threadName":"解决后"}}))
+                .unwrap();
+            drop(lookup);
+            let view = live
+                .wait_for(|view| {
+                    view.snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot["thread"]["title"] == "解决后")
+                })
+                .await
+                .unwrap();
+            assert_eq!(view.snapshot.as_ref().unwrap()["interactions"], json!([]));
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            desktop.project_assignment(CHAT).await,
+            Some(json!("project"))
+        );
+        assert_eq!(mock.count("thread/resume").await, 1);
+        drop(live);
+        desktop.close().await;
+    }
+
+    #[tokio::test]
     async fn control_follow_waits_for_shared_snapshot_after_native_polling() {
         let (fixture, desktop, peer, native) = read_fixture().await;
         desktop.session.enable_shared_fixture();

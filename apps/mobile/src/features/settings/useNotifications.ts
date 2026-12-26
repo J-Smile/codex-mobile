@@ -11,7 +11,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
   const desktop = relayDesktop();
   const account = relayAccount();
   const supported = window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
-  const enabled = ref(false);
+  const enabled = ref<boolean | undefined>(false);
   const busy = ref(false);
   const error = ref('');
   const notice = ref('');
@@ -70,6 +70,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
   // 前后台切换只保留一轮状态核对，切换电脑卸载时取消在途请求。
   function cancelStatus() {
     statusEpoch++;
+    if (enabled.value === undefined) busy.value = false;
     statusController?.abort();
     statusController = undefined;
     statusRequest = undefined;
@@ -77,21 +78,28 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
 
   function refreshStatus(reset = false) {
     if (reset) {
-      enabled.value = false;
+      enabled.value = supported && authenticated() ? undefined : false;
       error.value = '';
       notice.value = '';
     }
     if (disposed || !supported || !authenticated() || (typeof document !== 'undefined' && document.hidden)) return;
     if (statusRequest) return statusRequest;
+    // 只有首次核对需要锁住开关，回前台时保留已确认的操作方向。
+    const initial = enabled.value === undefined;
+    if (initial) busy.value = true;
     const controller = new AbortController();
     const epoch = statusEpoch;
     statusController = controller;
     let pending!: Promise<void>;
     pending = (async () => {
       try {
-        const subscription = await (await registration())?.pushManager.getSubscription();
-        if (!subscription || controller.signal.aborted || disposed || epoch !== statusEpoch) {
-          if (!controller.signal.aborted && !disposed && epoch === statusEpoch) enabled.value = false;
+        const worker = await registration();
+        if (controller.signal.aborted) return;
+        const subscription = await worker?.pushManager.getSubscription();
+        if (controller.signal.aborted || disposed || epoch !== statusEpoch) return;
+        if (!subscription) {
+          enabled.value = false;
+          if (initial) error.value = '';
           return;
         }
         const result = await request<{ enabled: boolean; error: string }>('/api/notifications/status', {
@@ -105,6 +113,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
         if (!controller.signal.aborted && !disposed && epoch === statusEpoch) error.value = (failure as Error).message;
       } finally {
         if (statusRequest === pending) {
+          if (initial) busy.value = false;
           statusRequest = undefined;
           statusController = undefined;
         }
@@ -157,6 +166,10 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
 
   async function toggle() {
     const closing = enabled.value;
+    if (closing === undefined) {
+      if (!busy.value) await refreshStatus();
+      return;
+    }
     const login = beginAction();
     if (login === undefined) return;
     try {

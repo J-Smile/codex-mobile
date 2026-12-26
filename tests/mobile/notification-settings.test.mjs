@@ -21,21 +21,26 @@ function fixture(t, desktop = '', account = '', options = {}) {
   }
   let subscription = options.endpoint ? syntheticSubscription(options.endpoint) : null;
   const registered = { active: true, scope: desktop ? `https://mobile.example/relay-push/${account}/${desktop}/` : 'https://mobile.example/', pushManager: {
-    getSubscription: async () => subscription,
+    getSubscription: t.mock.fn(async () => subscription),
     subscribe: async () => subscription = syntheticSubscription('https://web.push.apple.com/test'),
   } };
   const bindings = {
     exports: {}, ref, watch, onScopeDispose, relayDesktop: () => desktop, relayAccount: () => account, document, location: { origin: 'https://mobile.example' },
     window: { isSecureContext: true, PushManager: {}, Notification: {} },
-    navigator: { serviceWorker: { getRegistration: async scope => { registrationScopes.push(scope); return registered; },
+    navigator: { serviceWorker: {
+      getRegistration: async scope => {
+        registrationScopes.push(scope);
+        if (options.registrationReady) await options.registrationReady;
+        return registered;
+      },
       addEventListener: (name, handler) => listeners.set(name, handler), removeEventListener: name => listeners.delete(name) } },
     Notification: { requestPermission: () => { permissions++; return Promise.resolve(options.permission || 'granted'); } }, atob,
     request: async (url, requestOptions = {}) => {
       calls.push([url, requestOptions.body ? JSON.parse(requestOptions.body) : null]);
       if (url.endsWith('/status') && options.deferStatus) {
         // 记录取消信号，仍允许用例交付已经在途的旧响应。
-        const { promise, resolve } = Promise.withResolvers();
-        statusWaiters.push({ signal: requestOptions.signal, resolve });
+        const { promise, resolve, reject } = Promise.withResolvers();
+        statusWaiters.push({ signal: requestOptions.signal, resolve, reject });
         return promise;
       }
       if (url.endsWith('/test')) return options.onTest?.();
@@ -53,13 +58,14 @@ function fixture(t, desktop = '', account = '', options = {}) {
   t.after(() => scope.stop());
   return { ...app, calls, authenticated, permissions: () => permissions, removed: () => removed, opened, listeners, registrationScopes, statusWaiters,
     setHidden: hidden => { document.hidden = hidden; document.dispatchEvent(new Event('visibilitychange')); },
+    subscriptionReads: () => registered.pushManager.getSubscription.mock.callCount(),
     deferSubscriptionRead() {
       const pending = Promise.withResolvers();
-      t.mock.method(registered.pushManager, 'getSubscription', async () => {
+      registered.pushManager.getSubscription.mock.mockImplementationOnce(async () => {
         const value = subscription;
         await pending.promise;
         return value;
-      }, { times: 1 });
+      });
       return pending;
     },
     getSubscription: () => subscription, setSubscription: value => { subscription = value; },
@@ -69,7 +75,12 @@ function fixture(t, desktop = '', account = '', options = {}) {
 
 test('列表页无需选中对话即可开启所有通知，测试和关闭也不提交对话编号', async t => {
   const f = fixture(t);
-  await nextTick();
+  await setImmediate();
+  assert.equal(f.registrationScopes.length, 1);
+  assert.equal(f.subscriptionReads(), 1);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.enabled.value, false);
+  assert.equal(f.busy.value, false);
   await f.toggle();
   assert.equal(f.enabled.value, true);
   assert.equal(f.permissions(), 1);
@@ -86,6 +97,7 @@ test('列表页无需选中对话即可开启所有通知，测试和关闭也�
 
 test('测试通知发现本地订阅已失效时关闭开关并保留失败反馈', async t => {
   const f = fixture(t);
+  await setImmediate();
   await f.toggle();
   f.setSubscription(null);
   await f.sendTest();
@@ -100,6 +112,7 @@ test('发送测试通知时切回前台不会提前查询，发送失败后核�
     onTest: () => delivery.promise,
     statusResult: { enabled: true, error: '系统推送未送达，请发送测试通知检查。' },
   });
+  await setImmediate();
   await f.toggle();
   const sending = f.sendTest();
   await setImmediate();
@@ -123,6 +136,7 @@ test('服务端已删除订阅时测试失败会按状态关闭开关并保留�
   const f = fixture(t, '', '', {
     onTest: () => { throw new Error('系统通知发送失败，请检查通知设置。'); },
   });
+  await setImmediate();
   await f.toggle();
   await f.sendTest();
   await setImmediate();
@@ -151,6 +165,70 @@ test('同一聊天编号只有通知所属的账号和电脑可以接收并确�
   assert.deepEqual(acknowledgements, [true]);
 });
 
+test('首次核对完成前，注册、订阅读取和状态请求三个阶段都不能操作开关', async t => {
+  const registration = Promise.withResolvers();
+  const f = fixture(t, '', '', {
+    endpoint: 'https://web.push.apple.com/existing',
+    registrationReady: registration.promise,
+    deferStatus: true,
+  });
+  const subscription = f.deferSubscriptionRead();
+  async function checkPending(registrations, reads, requests) {
+    assert.equal(f.enabled.value, undefined);
+    assert.equal(f.busy.value, true);
+    assert.equal(f.error.value, '');
+    await f.toggle();
+    await f.sendTest();
+    assert.equal(f.permissions(), 0);
+    assert.equal(f.removed(), 0);
+    assert.equal(f.registrationScopes.length, registrations);
+    assert.equal(f.subscriptionReads(), reads);
+    assert.equal(f.calls.length, requests);
+  }
+  await checkPending(1, 0, 0);
+  f.setHidden(true);
+  assert.equal(f.busy.value, false);
+  f.setHidden(false);
+  f.setHidden(false);
+  registration.resolve();
+  await setImmediate();
+  await checkPending(2, 1, 0);
+  subscription.resolve();
+  await setImmediate();
+  await checkPending(2, 1, 1);
+  assert.equal(f.statusWaiters[0].signal.aborted, false);
+  f.statusWaiters[0].resolve({ enabled: true, error: '' });
+  await setImmediate();
+  assert.equal(f.enabled.value, true);
+  assert.equal(f.busy.value, false);
+  await f.toggle();
+  assert.deepEqual(f.calls.map(([url]) => url), ['/api/notifications/status', '/api/notifications/unsubscribe']);
+  assert.equal(f.removed(), 1);
+});
+
+test('首次核对失败后点击只重查，明确关闭后再点击才请求授权', async t => {
+  const f = fixture(t, '', '', { endpoint: 'https://web.push.apple.com/existing', deferStatus: true });
+  await setImmediate();
+  f.statusWaiters[0].reject(new Error('状态读取失败。'));
+  await setImmediate();
+  assert.equal(f.enabled.value, undefined);
+  assert.equal(f.busy.value, false);
+  assert.equal(f.error.value, '状态读取失败。');
+  const retry = f.toggle();
+  await setImmediate();
+  assert.equal(f.busy.value, true);
+  assert.equal(f.permissions(), 0);
+  assert.deepEqual(f.calls.map(([url]) => url), ['/api/notifications/status', '/api/notifications/status']);
+  f.statusWaiters[1].resolve({ enabled: false, error: '' });
+  await retry;
+  assert.equal(f.enabled.value, false);
+  assert.equal(f.busy.value, false);
+  assert.equal(f.error.value, '');
+  await f.toggle();
+  assert.equal(f.permissions(), 1);
+  assert.equal(f.calls.at(-1)[0], '/api/notifications/subscribe');
+});
+
 test('回到前台只补一次状态核对，电脑通知使用账号和电脑隔离的注册作用域', async t => {
   const f = fixture(t, 'office', 'current', {
     endpoint: 'https://web.push.apple.com/existing',
@@ -165,10 +243,14 @@ test('回到前台只补一次状态核对，电脑通知使用账号和电脑�
   f.setHidden(false);
   await setImmediate();
   assert.equal(f.calls.filter(([url]) => url.endsWith('/status')).length, 2);
-  f.statusWaiters.at(-1).resolve({ enabled: true, error: '' });
-  await setImmediate();
   f.statusWaiters[0].resolve({ enabled: false, error: '旧状态迟到' });
   await setImmediate();
+  assert.equal(f.enabled.value, undefined);
+  assert.equal(f.busy.value, true);
+  assert.equal(f.subscriptionReads(), 2);
+  f.statusWaiters[1].resolve({ enabled: true, error: '' });
+  await setImmediate();
+  assert.equal(f.busy.value, false);
   assert.equal(f.enabled.value, true);
   assert.equal(f.error.value, '');
   f.dispose();
@@ -177,17 +259,24 @@ test('回到前台只补一次状态核对，电脑通知使用账号和电脑�
   assert.equal(f.calls.filter(([url]) => url.endsWith('/status')).length, 2);
 });
 
-test('手动切换会取消旧状态请求，迟到的关闭结果不会覆盖已开启的订阅', async t => {
+test('确认关闭后回到前台仍可手动开启，迟到的关闭结果不会覆盖新订阅', async t => {
   const f = fixture(t, '', '', {
     endpoint: 'https://web.push.apple.com/existing',
     deferStatus: true,
   });
   await setImmediate();
+  f.statusWaiters[0].resolve({ enabled: false, error: '' });
+  await setImmediate();
+  f.setHidden(true);
+  f.setHidden(false);
+  await setImmediate();
+  assert.equal(f.enabled.value, false);
+  assert.equal(f.busy.value, false);
   await f.toggle();
   assert.equal(f.enabled.value, true);
-  assert.equal(f.calls.filter(([url]) => url.endsWith('/status')).length, 1);
-  assert.equal(f.statusWaiters[0].signal.aborted, true);
-  f.statusWaiters[0].resolve({ enabled: false, error: '旧状态迟到' });
+  assert.equal(f.calls.filter(([url]) => url.endsWith('/status')).length, 2);
+  assert.equal(f.statusWaiters[1].signal.aborted, true);
+  f.statusWaiters[1].resolve({ enabled: false, error: '旧状态迟到' });
   await setImmediate();
   assert.equal(f.enabled.value, true);
   assert.equal(f.error.value, '');
@@ -195,7 +284,7 @@ test('手动切换会取消旧状态请求，迟到的关闭结果不会覆盖�
 
 test('退出登录清理全局开关，未登录不会发起订阅', async t => {
   const f = fixture(t);
-  await nextTick();
+  await setImmediate();
   await f.toggle();
   f.authenticated.value = false;
   await nextTick();
@@ -208,6 +297,7 @@ test('退出登录清理全局开关，未登录不会发起订阅', async t => 
 test('开启通知等待公钥时注销，不创建本地订阅或向电脑提交订阅', async t => {
   const key = Promise.withResolvers();
   const f = fixture(t, '', '', { keyResponse: key.promise });
+  await setImmediate();
   const opening = f.toggle();
   await setImmediate();
   assert.equal(f.calls.at(-1)[0], '/api/notifications/key');
@@ -222,6 +312,7 @@ test('开启通知等待公钥时注销，不创建本地订阅或向电脑提�
 
 test('关闭通知读取订阅时注销，旧结果不会反向开启或继续退订', async t => {
   const f = fixture(t);
+  await setImmediate();
   await f.toggle();
   const count = f.calls.length;
   const read = f.deferSubscriptionRead();
@@ -301,6 +392,7 @@ test('关闭请求已发出后重新登录，迟到的成功回执不移除本�
 
 test('测试通知等待订阅读取时卸载，不再提交测试或写回提示', async t => {
   const f = fixture(t);
+  await setImmediate();
   await f.toggle();
   const read = f.deferSubscriptionRead();
   const sending = f.sendTest();

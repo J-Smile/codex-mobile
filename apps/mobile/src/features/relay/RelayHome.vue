@@ -133,6 +133,16 @@ watch(
     let timer: ReturnType<typeof setTimeout> | undefined;
     let request: AbortController | undefined;
     let events: EventSource | undefined;
+    // CLOSED 后先核对账号快照，建流交给定时重试，CONNECTING 仍由原生重连。
+    let retryEventsLater = false;
+    function scheduleRefresh() {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        retryEventsLater = false;
+        void refresh();
+      }, 10_000);
+    }
     function apply(current: AccountDirectory | undefined) {
       if (stopped) return;
       if (!current || current.id !== accountId) { releaseConnection?.(); active.value = undefined; account.value = undefined; location.reload(); return; }
@@ -153,13 +163,13 @@ watch(
         if (controller.signal.aborted) return;
         if (events && !current?.accountEvents) { events.close(); events = undefined; }
         apply(current);
-        if (current?.accountEvents) subscribe();
+        if (current?.accountEvents && !retryEventsLater) subscribe();
       } catch {
         if (!stopped && request === controller) statusKnown.value = false;
       } finally {
         clearTimeout(deadline);
         if (request === controller) request = undefined;
-        if (!stopped && !events) timer = setTimeout(refresh, 10_000);
+        if (!stopped && !events) scheduleRefresh();
       }
     }
 
@@ -176,6 +186,11 @@ watch(
       });
       current.onerror = () => {
         if (stopped || events !== current) return;
+        if (current.readyState === EventSource.CLOSED) {
+          events = undefined;
+          current.close();
+          retryEventsLater = true;
+        }
         statusKnown.value = false;
         void refresh();
       };

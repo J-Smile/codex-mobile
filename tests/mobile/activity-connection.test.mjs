@@ -233,6 +233,30 @@ test('工具运行时合并读取，同一版本完成立即补取，失败重�
   assert.equal(app.commandOutput.value, 'v2');
 });
 
+test('详情换版读取期间不显示旧详情或无输出占位', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = [];
+  const make = detailVersion => ({ id: 'cmd', type: 'commandExecution', status: 'completed', command: 'printf ok', detailsAvailable: true, detailVersion });
+  const { app, props } = fixture(t, 'ItemView', { item: make('v1') }, (...args) => new Promise((resolve, reject) => pending.push({ args, resolve, reject })));
+  const settle = async () => { await Promise.resolve(); await vue.nextTick(); };
+  app.open.value = true;
+  await settle();
+  t.mock.timers.tick(0);
+  await settle();
+  assert.equal(pending.length, 1);
+  pending[0].resolve({ id: 'cmd', type: 'commandExecution', aggregatedOutput: '' });
+  await settle();
+  assert.equal(app.detailReady.value, true);
+  props.item = make('v2');
+  await settle();
+  t.mock.timers.tick(0);
+  await settle();
+  assert.equal(pending.length, 2);
+  assert.equal(app.loading.value, true);
+  assert.equal(app.detailReady.value, false);
+  assert.equal(app.commandOutput.value, '');
+});
+
 test('工具等待同步不清空输出或详情展开，恢复连接后使用实际完成状态', async t => {
   const { app, props } = fixture(t, 'ItemView', { item: {
     id: 'cmd', type: 'commandExecution', command: 'npm test', status: 'inProgress', aggregatedOutput: '第一行\n仍保留的输出',

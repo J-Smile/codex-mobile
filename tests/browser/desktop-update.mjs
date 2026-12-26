@@ -33,7 +33,12 @@ await context.addInitScript(() => {
     update: { phase: 'idle', message: '准备检查' },
     updateSettings: { version: '0.3.28', mode: 'automatic' }, release: null,
   };
-  const fixture = window.updateFixture = { status, calls: [], requests: [], resolve: null, reject: null, failure: new URL(location.href).searchParams.has('status-failure') ? 'status' : '', startup: false, clipboard: '' };
+  const params = new URLSearchParams(location.search);
+  const fixture = window.updateFixture = {
+    status, calls: [], requests: [], resolve: null, reject: null, startup: false, clipboard: '',
+    hold: params.has('hold-autostart') ? 'get_autostart' : '',
+    failure: params.has('status-failure') ? 'status' : '',
+  };
   Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { fixture.clipboard = text; } } });
   window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
     fixture.calls.push(command);
@@ -86,8 +91,10 @@ const darkCaption = [[17, 17, 19], [237, 238, 240]];
 const dopamineCaption = [[255, 254, 245], [32, 33, 31]];
 try {
   await page.clock.install();
-  await page.goto(origin);
+  await page.goto(origin + '/?hold-autostart');
   await page.waitForFunction(() => window.updateFixture.requests.some(item => item.command === 'open_workspace'));
+  assert.deepEqual(await page.evaluate(() => window.updateFixture.calls.filter(command => ['get_autostart', 'open_workspace'].includes(command))),
+    ['get_autostart', 'open_workspace'], '自启读取尚未返回时应已请求打开本机工作区');
   assert.equal(await page.locator('.desktop-toolbar').count(), 0);
   assert.equal(await page.locator('#management').isVisible(), false);
   assert.deepEqual(await lastTheme(page), { theme: 'system', caption: lightCaption }, '首次进入聊天就同步标题栏颜色');
@@ -104,6 +111,11 @@ try {
   await page.keyboard.press('ArrowDown');
   await page.waitForFunction(() => document.activeElement?.dataset.setting === 'general');
   await page.keyboard.press('Enter');
+  assert.equal(await page.locator('#launch-on-login').isDisabled(), true, '尚未读取自启状态时禁止修改');
+  await page.evaluate(() => window.updateFixture.finish());
+  await page.locator('#launch-on-login:enabled').waitFor();
+  assert.equal(await page.locator('#launch-on-login').isChecked(), false);
+  results.push({ id: 'HOST-020', scenario: 'pending-autostart-does-not-block-local-workspace', status: 'passed' });
   assert.equal(await page.locator('#settings-channels, [data-setting="channels"]').count(), 0);
   results.push({ id: 'CONTROL-031', scenario: 'no-forwarding-controls', status: 'passed' });
   assert.equal(await page.getByRole('button', {name:'从 CC Switch 导入'}).count(), 0);
@@ -569,6 +581,7 @@ try {
   await failedStartup.goto(origin + '/?status-failure');
   await failedStartup.locator('#connection-page').waitFor();
   assert.match(await failedStartup.locator('#notice').innerText(), /合成状态读取失败/);
+  assert.equal(await failedStartup.evaluate(() => window.updateFixture.calls.includes('open_workspace')), false);
   assert.equal(await failedStartup.locator('#open-chat').isEnabled(), true);
   await failedStartup.locator('#open-settings').click();
   await failedStartup.locator('#relay-name').fill('先填的草稿');
