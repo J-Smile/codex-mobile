@@ -44,6 +44,92 @@ test('未编辑时跟随同一聊天改名，已有输入不被推送覆盖，�
   assert.deepEqual(f.calls[0], { url: '/api/threads/chat/manage?action=rename', input: { title: '新名称' } });
 });
 
+test('改名按去空白后的码点校验，超限保留原文，修正后完整提交第 200 个字符', async t => {
+  const f = fixture(t, call => ({ threadId: 'chat', ...call.input }));
+  const title = '甲'.repeat(199) + '😀';
+  const longDraft = `  ${title}乙  `;
+  f.app.title.value = longDraft;
+  const invalid = await f.render();
+  assert.doesNotMatch(invalid, /<input[^>]*maxlength=/i);
+  assert.match(invalid, /aria-invalid="true"/);
+  assert.match(invalid, /aria-describedby="management-limit"/);
+  assert.match(invalid, /id="management-limit"[^>]*>聊天名称最多 200 个字符/);
+  assert.equal(f.app.canRename.value, false);
+  await f.app.apply('rename');
+  assert.equal(f.app.title.value, longDraft);
+  assert.deepEqual(f.calls, []);
+
+  f.app.title.value = `  ${title}  `;
+  assert.equal(f.app.canRename.value, true);
+  assert.doesNotMatch(await f.render(), /management-limit|aria-invalid="true"/);
+  await f.app.apply('rename');
+  assert.deepEqual(f.calls, [{ url: '/api/threads/chat/manage?action=rename', input: { title } }]);
+  assert.deepEqual(f.events, [['close'], ['changed', { threadId: 'chat', title }]]);
+});
+
+test('空白、未改名和输入法组词期间不提交旧名称，结束组词后只保存用户确认的名称', async t => {
+  const f = fixture(t, call => ({ threadId: 'chat', ...call.input }));
+  for (const value of ['', '　 ', '  原名  ']) {
+    f.app.title.value = value;
+    assert.equal(f.app.canRename.value, false);
+    await f.app.apply('rename');
+  }
+  f.app.title.value = '已有输入';
+  f.app.composingTitle.value = true;
+  assert.equal(f.app.canRename.value, false);
+  await f.app.apply('rename');
+  f.app.title.value = '已有输入法候选词';
+  f.app.composingTitle.value = false;
+  assert.equal(f.app.canRename.value, true);
+  assert.deepEqual(f.calls, []);
+  await f.app.apply('rename');
+  assert.deepEqual(f.calls, [{ url: '/api/threads/chat/manage?action=rename', input: { title: '已有输入法候选词' } }]);
+});
+
+test('组词中撤权保留输入，恢复权限或切换聊天后可继续改名', async t => {
+  const f = fixture(t, call => ({ threadId: 'other', ...call.input }));
+  f.app.title.value = '保留的草稿';
+  f.app.composingTitle.value = true;
+  f.props.capabilities.threadRename = false;
+  await vue.nextTick();
+  await f.app.apply('rename');
+  assert.deepEqual(f.calls, []);
+  f.props.capabilities.threadRename = true;
+  await vue.nextTick();
+  assert.equal(f.app.title.value, '保留的草稿');
+  assert.equal(f.app.canRename.value, true);
+
+  f.app.composingTitle.value = true;
+  f.props.thread = { id: 'other', title: '另一聊天' };
+  await vue.nextTick();
+  assert.equal(f.app.title.value, '另一聊天');
+  f.app.title.value = '新名称';
+  await f.app.apply('rename');
+  assert.deepEqual(f.calls, [{ url: '/api/threads/other/manage?action=rename', input: { title: '新名称' } }]);
+});
+
+for (const failed of [false, true]) {
+  test(`改名迟到${failed ? '失败' : '成功'}不覆盖另一聊天的超限输入或关闭面板`, async t => {
+    const pending = Promise.withResolvers();
+    const f = fixture(t, () => pending.promise);
+    f.app.title.value = '第一条新名称';
+    const saving = f.app.apply('rename');
+    f.props.thread = { id: 'other', title: '另一聊天' };
+    await vue.nextTick();
+    const draft = '😀'.repeat(201);
+    f.app.title.value = draft;
+    if (failed) pending.reject(new Error('第一条改名失败'));
+    else pending.resolve({ threadId: 'chat', title: '第一条新名称' });
+    await saving;
+    assert.equal(f.app.title.value, draft);
+    assert.equal(f.app.error.value, '');
+    assert.equal(f.app.canRename.value, false);
+    assert.deepEqual(f.events, failed ? [] : [['changed', { threadId: 'chat', title: '第一条新名称' }]]);
+    f.app.title.value = '😀'.repeat(200);
+    assert.equal(f.app.canRename.value, true);
+  });
+}
+
 test('改名失败保留原输入，重试同一聊天时防止重复提交，成功只关闭一次', async t => {
   let pending = Promise.withResolvers();
   const f = fixture(t, () => pending.promise);

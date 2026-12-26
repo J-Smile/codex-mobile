@@ -25,6 +25,16 @@ const title = computed({
   set: (value: string) => { draft.value = value === target.value?.title ? undefined : value; },
 });
 const trimmedTitle = computed(() => title.value.trim());
+const composingTitle = ref(false);
+const titleLimit = 200;
+const titleTooLong = computed(() => {
+  // 与桥接按码点计数，粘贴长文本时只读到第一个超限字符。
+  let count = 0;
+  for (const _ of trimmedTitle.value) {
+    if (++count > titleLimit) return true;
+  }
+  return false;
+});
 const pinned = computed(() => typeof target.value?.pinnedIndex === 'number');
 // 通知可能在回执到达前切换聊天，同一聊天仍只允许一个管理请求。
 const pendingActions = shallowReactive(new Map<string, Action>());
@@ -36,7 +46,7 @@ const deleteButton = ref<HTMLButtonElement>();
 const cancelButton = ref<HTMLButtonElement>();
 let generation = 0;
 const canRename = computed(() => props.connected && props.capabilities.threadRename && !busy.value
-  && !!trimmedTitle.value && trimmedTitle.value !== target.value?.title && [...trimmedTitle.value].length <= 200);
+  && !composingTitle.value && !!trimmedTitle.value && trimmedTitle.value !== target.value?.title && !titleTooLong.value);
 watch(() => props.open ? props.thread?.id : undefined, () => {
   generation++;
   if (props.open) resetForm();
@@ -44,11 +54,15 @@ watch(() => props.open ? props.thread?.id : undefined, () => {
 watch(() => props.capabilities.threadDelete, allowed => {
   if (!allowed) confirmingDelete.value = false;
 });
+watch(() => props.capabilities.threadRename, allowed => {
+  if (!allowed) composingTitle.value = false;
+});
 watch(feedback, element => { if (props.open) element?.focus(); }, { flush: 'post' });
 onBeforeUnmount(() => { generation++; });
 
 function resetForm() {
   draft.value = undefined;
+  composingTitle.value = false;
   error.value = '';
   confirmingDelete.value = false;
 }
@@ -96,8 +110,11 @@ async function apply(action: Action) {
       <template v-if="target">
         <form v-if="capabilities.threadRename" class="thread-rename" @submit.prevent="apply('rename')">
           <label :for="titleId + '-title'">聊天名称</label>
-          <input :id="titleId + '-title'" v-model="title" maxlength="200" :disabled="!!busy" autocomplete="off" />
+          <input :key="target.id" :id="titleId + '-title'" v-model="title" :disabled="!!busy" autocomplete="off"
+            :aria-invalid="titleTooLong" :aria-describedby="titleTooLong ? titleId + '-limit' : undefined"
+            @compositionstart="composingTitle = true" @compositionend="composingTitle = false" @change="composingTitle = false" />
           <button type="submit" class="text-button" :disabled="!canRename"><Loading v-if="busy === 'rename'" class="is-spin" />保存名称</button>
+          <p v-if="titleTooLong" :id="titleId + '-limit'" class="error-text" role="status">聊天名称最多 {{ titleLimit }} 个字符，请缩短后保存。</p>
         </form>
         <p v-if="pendingText && !target.archived" class="muted small" role="status">归档或删除前请核对，{{ pendingText }}。</p>
         <div class="thread-actions">
@@ -128,7 +145,8 @@ section :is(button, input, [tabindex]) { scroll-margin-block: 8px max(8px, var(-
 }
 .management-title { margin: 0 0 12px; overflow-wrap: anywhere; color: var(--muted); font-size: 14px; }
 .thread-rename { display: flex; flex-wrap: wrap; gap: 8px; padding-block: 12px; }
-.thread-rename label { width: 100%; margin: 0; font-size: 14px; }
+.thread-rename label, .thread-rename .error-text { width: 100%; margin: 0; }
+.thread-rename label { font-size: 14px; }
 .thread-rename input { flex: 1; min-width: 0; min-height: 44px; font-size: 16px; }
 .thread-rename button { flex: none; min-height: 44px; }
 .thread-actions { border-block: 1px solid var(--border); }
