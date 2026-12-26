@@ -7,7 +7,7 @@ import { relativeTime, type ThreadCatalog } from './useThreadCatalog';
 
 const props = defineProps<{ catalog: ThreadCatalog; recentQuestion?: (id: string) => string | undefined; active: boolean; project?: Project | null; unassigned?: boolean; archived?: boolean; selectedId?: string; desktop?: boolean; searchMode?: boolean; query?: string; autofocus?: boolean; canCreate?: boolean; projects: Project[]; pinnedOpen?: boolean }>();
 const emit = defineEmits<{ back: []; select: [thread: DesktopThread]; manage: [thread: DesktopThread, restoreRow: () => Promise<boolean>]; create: []; all: []; 'update:query': [value: string]; 'update:pinnedOpen': [value: boolean] }>();
-const { threads, nextCursor, loading, error, stale, statuses, attentionIds, pending, position: scrollTop, resetVersion } = props.catalog;
+const { threads, nextCursor, loading, error, stale, statuses, attentionIds, pending, visiblePinIndex, position: scrollTop, resetVersion } = props.catalog;
 const list = ref<HTMLElement>();
 const searchInput = ref<HTMLInputElement>();
 const searchClose = ref<HTMLButtonElement>();
@@ -29,17 +29,16 @@ const rowHeight = computed(() => {
 });
 const projectLabels = computed(() => new Map(props.projects.map(project => [project.projectId, project.label])));
 const showProject = computed(() => props.searchMode || (!props.desktop && !props.project && !props.unassigned));
-const pins = computed(() => !props.searchMode && !props.archived ? threads.value.filter(thread => typeof thread.pinnedIndex === 'number').sort((a,b) => a.pinnedIndex! - b.pinnedIndex!) : []);
+const pins = computed(() => props.searchMode || props.archived ? [] : threads.value
+  .filter(thread => typeof visiblePinIndex(thread) === 'number')
+  .sort((a, b) => visiblePinIndex(a)! - visiblePinIndex(b)!));
+// 只有列表首行可能是置顶标题。普通搜索结果直接复用目录，按可见范围切片。
 const rows = computed(() => {
-  const pinnedIds = new Set(pins.value.map(thread => thread.id));
-  const result: ({ kind: 'heading'; id: string } | { kind: 'thread'; id: string; thread: DesktopThread })[] = [];
-  if (pins.value.length) {
-    result.push({ kind: 'heading', id: 'pinned-heading' });
-    if (props.pinnedOpen !== false) result.push(...pins.value.map(thread => ({ kind: 'thread' as const, id: thread.id, thread })));
-  }
-  result.push(...threads.value.filter(thread => !pinnedIds.has(thread.id)).map(thread => ({ kind: 'thread' as const, id: thread.id, thread })));
-  return result;
+  if (!pins.value.length) return threads.value;
+  const recent = threads.value.filter(thread => typeof visiblePinIndex(thread) !== 'number');
+  return props.pinnedOpen === false ? [null, ...recent] : [null, ...pins.value, ...recent];
 });
+const firstThreadIndex = computed(() => pins.value.length ? 1 : 0);
 const start = computed(() => Math.max(0, Math.floor(scrollTop.value / rowHeight.value) - 5));
 const end = computed(() => Math.min(rows.value.length, Math.ceil((scrollTop.value + viewportHeight.value) / rowHeight.value) + 5));
 const visibleRows = computed(() => rows.value.slice(start.value, end.value));
@@ -75,6 +74,14 @@ let pullStart: { x: number; y: number } | undefined;
 function updateBrowsing() {
   props.catalog.setBrowsing(scrollTop.value > 4 || pressed || !!list.value?.contains(document.activeElement));
 }
+function setPressed(value: boolean) {
+  pressed = value;
+  updateBrowsing();
+}
+function scrollRowIntoView(element: HTMLElement, index: number) {
+  const top = index * rowHeight.value;
+  if (top < element.scrollTop || top + rowHeight.value > element.scrollTop + element.clientHeight) element.scrollTop = top;
+}
 function onScroll() {
   hidePreview();
   const element = list.value;
@@ -90,8 +97,14 @@ function manage(thread: DesktopThread, event: MouseEvent | KeyboardEvent) {
   hidePreview();
   if (stale.value) return;
   const opener = event.currentTarget as HTMLButtonElement;
-  const position = rows.value.findIndex(row => row.id === thread.id) - Number(rows.value[0]?.kind === 'heading');
+  const position = rows.value.findIndex(row => row?.id === thread.id) - firstThreadIndex.value;
   opener.focus({ preventScroll: true });
+  // 右键松开时遮罩可能已经接管了指针，列表收不到 pointerup。
+  setPressed(false);
+  // 原生面板可能先于 after-close 恢复焦点，置顶后原按钮仍在预渲染范围内。
+  opener.addEventListener('focus', () => {
+    if (props.active && list.value) scrollRowIntoView(list.value, Number(opener.dataset.rowIndex));
+  }, { once: true });
   emit('manage', thread, async () => {
     if (!props.active || !list.value?.clientHeight) return false;
     if (!stale.value) {
@@ -99,8 +112,8 @@ function manage(thread: DesktopThread, event: MouseEvent | KeyboardEvent) {
         opener.focus({ preventScroll: true });
         if (document.activeElement === opener) return true;
       }
-      const current = rows.value.findIndex(row => row.id === thread.id);
-      const adjacent = Math.min(position + Number(rows.value[0]?.kind === 'heading'), rows.value.length - 1);
+      const current = rows.value.findIndex(row => row?.id === thread.id);
+      const adjacent = Math.min(position + firstThreadIndex.value, rows.value.length - 1);
       if (await focusRow(current >= 0 ? current : adjacent, document.activeElement)) return true;
     }
     searchClose.value?.focus({ preventScroll: true });
@@ -109,11 +122,11 @@ function manage(thread: DesktopThread, event: MouseEvent | KeyboardEvent) {
 }
 function clearSearch() { emit('update:query', ''); searchInput.value?.focus({ preventScroll: true }); }
 function pullBegin(event: TouchEvent) {
-  pressed = true; updateBrowsing();
+  setPressed(true);
   pullStart = !props.desktop && !props.searchMode && list.value?.scrollTop === 0 && event.touches.length === 1 ? { x: event.touches[0]!.clientX, y: event.touches[0]!.clientY } : undefined;
 }
 function pullEnd(event: TouchEvent) {
-  pressed = false; updateBrowsing();
+  setPressed(false);
   const touch = event.changedTouches[0];
   if (pullStart && touch && touch.clientY - pullStart.y > 80 && Math.abs(touch.clientX - pullStart.x) < 30) void props.catalog.refresh(true);
   pullStart = undefined;
@@ -129,27 +142,29 @@ function resultKeys(event: KeyboardEvent, thread?: DesktopThread) {
     manage(thread, event);
     return;
   }
-  const selectable = rows.value.flatMap((row,index) => row.kind === 'thread' ? [index] : []);
   if (event.key === 'Enter' && event.target === searchInput.value) {
-    const first = rows.value[selectable[0]!];
-    if (first?.kind === 'thread') { event.preventDefault(); select(first.thread); }
+    const first = rows.value[firstThreadIndex.value];
+    if (first) { event.preventDefault(); select(first); }
     return;
   }
   if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-  const current = document.activeElement instanceof HTMLElement ? document.activeElement.closest<HTMLElement>('[data-row-index]') : null;
-  if (!current && event.key !== 'ArrowDown') return;
+  if (!thread && event.key !== 'ArrowDown') return;
   event.preventDefault();
-  const index = selectable.indexOf(Number(current?.dataset.rowIndex ?? -1));
-  if (event.key === 'ArrowUp' && index === 0 && props.searchMode) { searchInput.value?.focus(); return; }
-  const target = event.key === 'Home' ? 0 : event.key === 'End' ? selectable.length - 1 : Math.min(selectable.length - 1, Math.max(0, index + (event.key === 'ArrowDown' ? 1 : -1)));
-  const row = selectable[target];
-  if (row !== undefined) void focusRow(row);
+  const first = firstThreadIndex.value;
+  const last = rows.value.length - 1;
+  if (last < first) return;
+  const index = thread ? Number((event.currentTarget as HTMLButtonElement).dataset.rowIndex) : first - 1;
+  if (event.key === 'ArrowUp' && index === first && props.searchMode) { searchInput.value?.focus(); return; }
+  if (event.key === 'Home') void focusRow(first);
+  else if (event.key === 'End') void focusRow(last);
+  else if (event.key === 'ArrowDown') void focusRow(Math.min(last, index + 1));
+  else void focusRow(Math.max(first, index - 1));
 }
 async function focusRow(index: number, expectedFocus?: Element | null) {
   const element = list.value;
   const row = rows.value[index];
-  if (!element || row?.kind !== 'thread') return false;
-  if (index * rowHeight.value < element.scrollTop || (index + 1) * rowHeight.value > element.scrollTop + element.clientHeight) element.scrollTop = index * rowHeight.value;
+  if (!element || !row) return false;
+  scrollRowIntoView(element, index);
   onScroll();
   await nextTick();
   if (expectedFocus && document.activeElement !== expectedFocus && document.activeElement !== document.body) return true;
@@ -170,7 +185,13 @@ watch(list, (element, _, cleanup) => {
   const observer = new ResizeObserver(measure); observer.observe(element);
   measure(); cleanup(() => observer.disconnect());
 }, { flush: 'post' });
-watch(resetVersion, () => { scrollTop.value = 0; if (list.value) list.value.scrollTop = 0; });
+// 等待时可以滚动旧结果。新结果或重试入口出现时回到顶部，同词补页保留位置。
+watch([resetVersion, stale, () => stale.value && !!error.value], () => {
+  scrollTop.value = 0;
+  if (list.value) list.value.scrollTop = 0;
+  // 后续快照可能先于浏览器的 scroll 事件到达。
+  updateBrowsing();
+});
 watch([() => threads.value.length, rowHeight], () => { if (props.active) void nextTick(onScroll); });
 watch(() => props.active, active => {
   if (!active) { pressed = false; return; }
@@ -186,8 +207,11 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
       <button v-if="query" type="button" class="icon-button" aria-label="清空聊天搜索" @mousedown.prevent @click="clearSearch"><Close /></button>
       <button ref="searchClose" type="button" :autofocus="!autofocus" class="icon-button search-close" :aria-label="desktop ? '关闭搜索' : '取消搜索'" @click="emit('back')"><Close v-if="desktop" /><span v-else>取消</span></button>
     </div>
-    <p v-if="searchMode" class="search-scope">当前电脑 · 全部项目 · {{ archived ? '已归档' : '未归档' }}</p>
-    <div v-if="!searchMode && (!desktop || pending || !pins.length || !archived)" class="catalog-status-bar"><button v-if="pending && !stale" class="catalog-update text-button" type="button" @click="catalog.applyPending()">列表有更新<ArrowDown aria-hidden="true" /></button><span v-else>{{ archived ? '已归档' : '最近活动' }}</span>
+    <p v-if="searchMode" class="search-scope">
+      <span>当前电脑 · 全部项目 · {{ archived ? '已归档' : '未归档' }}</span>
+      <span role="status">{{ stale && !error ? '正在搜索…' : '' }}</span>
+    </p>
+    <div v-if="!searchMode" class="catalog-status-bar"><button v-if="pending && !stale" class="catalog-update text-button" type="button" @click="catalog.applyPending()">列表有更新<ArrowDown aria-hidden="true" /></button><span v-else>{{ archived ? '已归档' : '最近活动' }}</span>
       <span v-if="!archived && threads.length && !stale && !pending" class="catalog-count">{{ !statuses ? '待同步' : attentionIds?.size ? '已核对范围 · ' + attentionIds.size + ' 个待处理' : '' }}</span>
     </div>
     <Teleport to="body">
@@ -200,27 +224,26 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
           <time v-if="previewThread.updatedAt">{{ relativeTime(previewThread.updatedAt) }}</time></footer>
       </aside>
     </Teleport>
-    <p v-if="stale && !error" class="browser-status" role="status">正在搜索…</p>
-    <div ref="list" class="browser-list" :aria-busy="loading || stale" @scroll.passive="onScroll" @focusin="updateBrowsing" @focusout="nextTick(updateBrowsing)" @pointerdown="pressed = true; updateBrowsing()" @pointerup="pressed = false; updateBrowsing()" @pointercancel="pressed = false; updateBrowsing()" @touchstart.passive="pullBegin" @touchend.passive="pullEnd" @touchcancel.passive="pullStart = undefined; pressed = false; updateBrowsing()">
+    <div ref="list" class="browser-list" :aria-busy="loading || (stale && !error)" @scroll.passive="onScroll" @focusin="updateBrowsing" @focusout="nextTick(updateBrowsing)" @pointerdown="setPressed(true)" @pointerup="setPressed(false)" @pointercancel="setPressed(false)" @touchstart.passive="pullBegin" @touchend.passive="pullEnd" @touchcancel.passive="pullStart = undefined; setPressed(false)">
       <p v-if="waitingForQuery" class="browser-status">输入聊天名称</p>
       <!-- 保持虚拟列表总高度，避免替换可见行时浏览器把滚动位置截短。 -->
       <nav v-else aria-label="聊天列表" :class="{ 'results-stale': stale }" :inert="stale" :style="{ height: rows.length * rowHeight + 'px', paddingTop: start * rowHeight + 'px' }">
-        <template v-for="(row, index) in visibleRows" :key="row.id">
-          <button v-if="row.kind === 'heading'" type="button" class="pinned-heading" :aria-expanded="pinnedOpen !== false" @click="emit('update:pinnedOpen', pinnedOpen === false)"><span><Pin v-if="desktop" aria-hidden="true" />置顶</span><component :is="desktop ? ChevronRight : ArrowRight" :class="{ expanded: pinnedOpen !== false }" aria-hidden="true" /></button>
-          <div v-else class="catalog-row" :class="{ 'last-pin': desktop && row.id === pins.at(-1)?.id }">
-            <button type="button" :data-row-index="start + index" :class="['thread-button', 'browser-thread', { selected: desktop && selectedId === row.thread.id }]" :aria-current="desktop && selectedId === row.thread.id ? 'true' : undefined" :aria-description="desktop && row.thread.isUnread ? '有未读回复' : undefined" :aria-keyshortcuts="desktop ? 'Shift+F10 ContextMenu' : undefined" :title="!compact || coarse ? row.thread.title : undefined" @pointermove="schedulePreview($event, row.id)" @focus="schedulePreview($event, row.id)" @pointerleave="hidePreview" @blur="hidePreview" @pointerdown="hidePreview" @contextmenu.prevent="manage(row.thread, $event)" @keydown="resultKeys($event, row.thread)" @click="select(row.thread)">
+        <template v-for="(thread, index) in visibleRows" :key="thread?.id ?? 'pinned-heading'">
+          <button v-if="!thread" type="button" class="pinned-heading" :aria-expanded="pinnedOpen !== false" @click="emit('update:pinnedOpen', pinnedOpen === false)"><span><Pin v-if="desktop" aria-hidden="true" />置顶</span><component :is="desktop ? ChevronRight : ArrowRight" :class="{ expanded: pinnedOpen !== false }" aria-hidden="true" /></button>
+          <div v-else class="catalog-row" :class="{ 'last-pin': desktop && thread.id === pins.at(-1)?.id }">
+            <button type="button" :data-row-index="start + index" :class="['thread-button', 'browser-thread', { selected: desktop && selectedId === thread.id }]" :aria-current="desktop && selectedId === thread.id ? 'true' : undefined" :aria-description="desktop && thread.isUnread ? '有未读回复' : undefined" :aria-keyshortcuts="desktop ? 'Shift+F10 ContextMenu' : undefined" :title="!compact || coarse ? thread.title : undefined" @pointermove="schedulePreview($event, thread.id)" @focus="schedulePreview($event, thread.id)" @pointerleave="hidePreview" @blur="hidePreview" @pointerdown="hidePreview" @contextmenu.prevent="manage(thread, $event)" @keydown="resultKeys($event, thread)" @click="select(thread)">
               <ChatDotRound v-if="!desktop" class="browser-thread-icon" aria-hidden="true" />
               <span class="browser-thread-copy">
-                <span class="thread-title">{{ row.thread.title || '未命名聊天' }}</span>
-                <small v-if="showProject || attentionIds?.has(row.id)">
-                  <strong v-if="attentionIds?.has(row.id)" class="thread-attention" :class="{ approval: statuses?.get(row.id) === '待审批' }">{{ statuses?.get(row.id) }}</strong>
-                  <span v-if="showProject">{{ projectLabels.get(row.thread.projectId || '') || '未分配项目' }}</span>
+                <span class="thread-title">{{ thread.title || '未命名聊天' }}</span>
+                <small v-if="showProject || attentionIds?.has(thread.id)">
+                  <strong v-if="attentionIds?.has(thread.id)" class="thread-attention" :class="{ approval: statuses?.get(thread.id) === '待审批' }">{{ statuses?.get(thread.id) }}</strong>
+                  <span v-if="showProject">{{ projectLabels.get(thread.projectId || '') || '未分配项目' }}</span>
                 </small>
               </span>
               <span class="browser-thread-detail">
-                <span v-if="statuses?.get(row.id) === '执行中'" class="thread-executing" title="执行中"><LoaderCircle v-if="desktop" class="is-spin" :size="14" aria-hidden="true" /><span :class="{ 'sr-only': desktop }">执行中</span></span>
-                <span v-if="!desktop && row.thread.isUnread" class="thread-unread" title="有未读回复"><span class="sr-only">有未读回复</span></span>
-                <time v-if="!compact && row.thread.updatedAt">{{ relativeTime(row.thread.updatedAt) }}</time>
+                <span v-if="statuses?.get(thread.id) === '执行中'" class="thread-executing" title="执行中"><LoaderCircle v-if="desktop" class="is-spin" :size="14" aria-hidden="true" /><span :class="{ 'sr-only': desktop }">执行中</span></span>
+                <span v-if="!desktop && thread.isUnread" class="thread-unread" title="有未读回复"><span class="sr-only">有未读回复</span></span>
+                <time v-if="!compact && thread.updatedAt">{{ relativeTime(thread.updatedAt) }}</time>
               </span>
             </button>
           </div>
@@ -253,8 +276,11 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
 .pinned-heading { display: flex; align-items: center; justify-content: space-between; height: var(--catalog-row-height); width: 100%; padding: 8px 10px; border: 0; background: transparent; color: var(--muted); text-align: left; font-size: 13px; flex: none; }
 .pinned-heading svg { width: 14px; height: 14px; }
 .pinned-heading .expanded { transform: rotate(90deg); }
-.search-scope { margin: 0; padding: 10px 24px; color: var(--muted); font-size: 12px; }
-.results-stale { opacity: .55; }
+.search-scope { display: flex; justify-content: space-between; gap: 8px; margin: 0; padding: 10px 24px; color: var(--muted); font-size: 12px; }
+.browser-list:has(> .results-stale) { display: flex; flex-direction: column; }
+.results-stale { flex: none; opacity: .55; }
+.results-stale + .browser-error { order: -1; flex: none; display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; }
+.browser-error .secondary-button { flex: none; }
 .catalog-count { margin-left: auto; }
 .catalog-status-bar { display: flex; align-items: center; min-height: 44px; padding-inline: var(--catalog-inset); color: var(--muted); font-size: 12px; flex: none; }
 .catalog-update { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; flex: none; }
@@ -279,16 +305,13 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
 .desktop-catalog .pinned-heading { font-size: 12px; font-weight: 500; }
 .desktop-catalog .browser-thread-copy { display: flex; align-items: center; gap: 6px; }
 .desktop-catalog .browser-thread-copy small { flex: none; font-size: 12px; }
-.desktop-catalog:not(.search-catalog) .thread-title {
-  text-overflow: clip;
-  mask-image: linear-gradient(to right, currentColor calc(100% - 16px), transparent);
-}
 .desktop-catalog .thread-attention { color: var(--link, var(--signal)); }
 .desktop-catalog .thread-executing { padding: 0; color: var(--link, var(--signal)); background: transparent; }
 .desktop-catalog .thread-executing svg { width: 14px; height: 14px; }
 .desktop-catalog .thread-executing::before { content: none; }
 @media (prefers-reduced-motion: reduce) { .desktop-catalog .thread-executing svg { animation: none; } }
-.desktop-catalog .catalog-status-bar { min-height: 32px; padding-inline: 18px; }
+.desktop-catalog .catalog-status-bar { min-height: var(--catalog-row-height); padding-inline: 18px; }
+.desktop-catalog .catalog-update { min-height: var(--catalog-row-height); padding-block: 0; }
 .desktop-catalog .browser-thread-detail time { font-size: 11px; font-variant-numeric: tabular-nums; }
 .desktop-catalog .browser-thread-detail:empty { display: none; }
 .thread-browser { --catalog-inset: clamp(16px, 5vw, 24px); display: flex; flex: 1; flex-direction: column; min-height: 0; height: 100%; background: var(--sidebar); }
@@ -350,13 +373,14 @@ input::-webkit-search-cancel-button { display: none; }
   .search-catalog .browser-search input { font-size: 18px; }
   .search-catalog .browser-thread-copy { display: grid; gap: 2px; }
   .search-catalog .browser-thread-copy small { max-width: 100%; }
-  .search-footer { padding-inline: 16px; }
+  .search-scope, .search-footer { padding-inline: 16px; }
   .search-keyboard-hint { display: none; }
 }
 @container chat-search (max-height: 320px) {
   .search-catalog .browser-search { min-height: 48px; padding-block: 2px; }
   .search-catalog .browser-search input { padding-block: 6px; font-size: 16px; }
   .search-scope { padding-block: 4px; }
+  .results-stale + .browser-error { padding-block: 0; }
   .search-footer { display: none; }
 }
 </style>

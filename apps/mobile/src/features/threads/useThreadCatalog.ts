@@ -16,20 +16,25 @@ export function catalogStatus(thread: DesktopThread) {
 }
 type CatalogStatuses = ReadonlyMap<string, NonNullable<ReturnType<typeof catalogStatus>>>;
 export function timestampMs(value = 0) { return value > 1e12 ? value : value * 1000; }
+let catalogDate: Intl.DateTimeFormat | undefined;
 export function relativeTime(value?: number) {
   if (!value) return '';
   const time = timestampMs(value), elapsed = Date.now() - time;
   if (elapsed < 60_000) return '刚刚';
   if (elapsed < 3_600_000) return Math.floor(elapsed / 60_000) + ' 分钟前';
   if (elapsed < 86_400_000) return Math.floor(elapsed / 3_600_000) + ' 小时前';
-  return new Date(time).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+  catalogDate ??= new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' });
+  return catalogDate.format(time);
 }
 export type CatalogScope = { projectId?: string; unassigned?: boolean; archived?: boolean; query?: string };
 type ThreadPage = { threads: DesktopThread[]; nextCursor: string | null; projects?: Project[]; capabilities?: Record<string, boolean> };
-export type CatalogBookmark = { threads: DesktopThread[]; nextCursor: string | null; position: number; limit: number };
+type PendingOrder = { threads: DesktopThread[]; visiblePins: ReadonlyMap<string, number> };
+export type CatalogBookmark = {
+  threads: DesktopThread[]; nextCursor: string | null; position: number; limit: number; paged?: boolean; pending?: PendingOrder;
+};
 export type ThreadCatalog = ReturnType<typeof useThreadCatalog>;
 
-const offlineMessage = '网络已离线，重新连接后将更新聊天列表。';
+const offlineMessage = '网络已离线，聊天列表暂停更新。';
 const reconnectMessage = '聊天列表正在重新连接，状态可能不是最新。';
 
 export function useThreadCatalog(options: {
@@ -49,7 +54,7 @@ export function useThreadCatalog(options: {
   const stale = ref(false);
   const statuses = shallowRef<CatalogStatuses>();
   const attentionIds = computed(() => statuses.value && new Set([...statuses.value].filter(([, state]) => state !== '执行中').map(([id]) => id)));
-  const pending = shallowRef<ThreadPage>();
+  const pending = shallowRef<PendingOrder | undefined>(options.initial?.pending);
   const resetVersion = ref(0);
   const position = ref(options.initial?.position || 0);
   const retryFromStart = ref(true);
@@ -65,6 +70,8 @@ export function useThreadCatalog(options: {
   let debounce: ReturnType<typeof setTimeout> | undefined;
   let baseline: { epoch: string; revision: number; statuses?: CatalogStatuses } | undefined;
   let limit = options.initial?.limit || 50;
+  let paged = options.initial?.paged ?? false;
+  let getReadLive: boolean | undefined;
   let initialized = !!options.initial;
   let browsing = position.value > 4;
   let disposed = false;
@@ -93,9 +100,28 @@ export function useThreadCatalog(options: {
     if (scope.value.query?.trim()) params.set('query', scope.value.query.trim());
     return params;
   }
+  function visiblePinIndex(thread: DesktopThread) {
+    return pending.value ? pending.value.visiblePins.get(thread.id) : thread.pinnedIndex;
+  }
+  function deferredOrder(ordered: DesktopThread[], append = false) {
+    if (options.search || !initialized || forceOrder || (!browsing && !pending.value)) return;
+    const previous = threads.value;
+    const groupPins = !scope.value.archived;
+    // 详情会明确返回 null，目录可省略未置顶字段。
+    const changed = (!append && ordered.length !== previous.length)
+      || previous.some((thread, index) => thread.id !== ordered[index]?.id
+        || (groupPins && (visiblePinIndex(thread) ?? null) !== (ordered[index]?.pinnedIndex ?? null)))
+      || (append && groupPins && ordered.slice(previous.length).some(thread => typeof thread.pinnedIndex === 'number'));
+    if (!changed) return;
+    // 只冻结分组的位置。管理菜单和状态提示始终使用新数据。
+    const visiblePins = pending.value?.visiblePins ?? new Map(previous.flatMap(thread =>
+      typeof thread.pinnedIndex === 'number' ? [[thread.id, thread.pinnedIndex] as const] : []));
+    return { threads: ordered, visiblePins };
+  }
   function accept(page: ThreadPage, append = false, live?: boolean) {
     if (page.projects) options.metadata(page.projects, page.capabilities);
     const previous = threads.value;
+    const previousOrder = pending.value?.threads ?? previous;
     const values = new Map(page.threads.map(thread => [thread.id, thread]));
     const incoming = [...values.values()];
     // 只使用本次确认的目录行。为保持位置而保留的旧行、其他 GET 页和导航书签不能证明仍在等待。
@@ -104,27 +130,29 @@ export function useThreadCatalog(options: {
         const state = catalogStatus(thread);
         return state ? [[thread.id, state] as const] : [];
       })) : undefined;
-    // 兼容 GET 目录只刷新首页；已翻过的历史继续保留，不在轮询时缩回第一页。
-    if (!options.events() && !append && initialized && !stale.value && page.nextCursor) {
-      incoming.push(...previous.filter(thread => !values.has(thread.id)));
-      page = { ...page, threads: incoming, nextCursor: nextCursor.value };
-    }
-    const changedOrder = incoming.length !== previous.length || incoming.some((thread, index) => thread.id !== previous[index]?.id);
-    if (append) {
-      const known = new Set(previous.map(thread => thread.id));
-      threads.value = [...previous.map(thread => values.get(thread.id) || thread), ...incoming.filter(thread => !known.has(thread.id))];
-      if (pending.value) pending.value = options.events() ? page : {
-        ...page,
-        threads: [...new Map([...pending.value.threads, ...incoming].map(thread => [thread.id, thread])).values()],
-      };
-    } else if (!options.search && browsing && initialized && !stale.value && !forceOrder && changedOrder) {
-      threads.value = previous.map(thread => values.get(thread.id) || thread);
-      pending.value = page;
+    // GET 只刷新首页。真正翻过页后才保留后续内容和游标，未翻页时完全替换旧首页。
+    if (!options.events() && !append && paged && page.nextCursor) {
+      incoming.push(...previousOrder.filter(thread => !values.has(thread.id)));
     } else {
-      threads.value = incoming;
-      pending.value = undefined;
+      // 只延迟可见顺序，补页和重试必须接在最新结果之后。
+      nextCursor.value = page.nextCursor;
+      paged = append && !options.events();
     }
-    if (!pending.value || append) nextCursor.value = page.nextCursor;
+    // GET 只返回追加页，事件流返回扩大的完整窗口。先得到真正应用更新时的顺序。
+    const ordered = append && !options.events()
+      ? [...new Map([...previousOrder, ...incoming].map(thread => [thread.id, thread])).values()]
+      : incoming;
+    pending.value = deferredOrder(ordered, append);
+    if (pending.value) {
+      const visible = previous.map(thread => values.get(thread.id) ?? thread);
+      if (append) {
+        const known = new Set(previous.map(thread => thread.id));
+        visible.push(...incoming.filter(thread => !known.has(thread.id)));
+      }
+      threads.value = visible;
+    } else {
+      threads.value = ordered;
+    }
     initialized = true;
     retryFromStart.value = true;
     offline = false;
@@ -136,7 +164,6 @@ export function useThreadCatalog(options: {
   function applyPending() {
     if (pending.value) {
       threads.value = pending.value.threads;
-      nextCursor.value = pending.value.nextCursor;
       pending.value = undefined;
     }
     position.value = 0; resetVersion.value++;
@@ -178,6 +205,8 @@ export function useThreadCatalog(options: {
       error.value = JSON.parse((event as MessageEvent).data).message;
       loading.value = false;
       retryFromStart.value = !expanding;
+      // 补页明确失败后服务端会结束流，取消该窗口的自动重连，等待用户重试。
+      if (expanding) stop();
     });
     current.onerror = () => {
       if (stream !== current) return;
@@ -228,7 +257,9 @@ export function useThreadCatalog(options: {
         reset ? request<{ projects: Project[]; capabilities?: Record<string, boolean> }>('/api/projects', { signal: current.signal, timeoutMs: 15_000 }) : undefined,
       ]);
       if (current.signal.aborted || controller !== current) return;
-      accept(page, !reset, metadata?.capabilities?.readLive);
+      // 补页不再请求项目元数据，沿用本轮首页确认的读取能力。
+      if (reset) getReadLive = metadata?.capabilities?.readLive !== false && page.capabilities?.readLive !== false;
+      accept(page, !reset, getReadLive);
       if (metadata) options.metadata(metadata.projects, metadata.capabilities);
     } catch (failure) { if (!current.signal.aborted && controller === current) fail(failure); }
     finally {
@@ -241,17 +272,31 @@ export function useThreadCatalog(options: {
   async function refresh(reorder = false) {
     if (reorder) { forceOrder = true; baseline = undefined; pending.value = undefined; stop(); }
     if (!enabled() || disposed) return;
+    if (!reorder && error.value && !retryFromStart.value) return;
+    clearTimeout(debounce);
     if (offline && !reorder && !stream && !controller) {
       error.value = offlineMessage;
       return;
     }
     if (options.events()) {
-      subscribe();
+      subscribe(expanding);
     } else if (!controller) await load(true);
   }
   function updateCatalogThread(thread: Pick<DesktopThread, 'id'> & Partial<DesktopThread>) {
-    threads.value = threads.value.map(entry => entry.id === thread.id ? { ...entry, ...thread } : entry);
-    if (pending.value) pending.value = { ...pending.value, threads: pending.value.threads.map(entry => entry.id === thread.id ? { ...entry, ...thread } : entry) };
+    function merge(entries: DesktopThread[]) {
+      const index = entries.findIndex(entry => entry.id === thread.id);
+      if (index < 0) return;
+      const current = entries[index]!;
+      const updated = { ...current, ...thread };
+      const rows = entries.slice();
+      rows[index] = updated;
+      return { rows, pinChanged: (current.pinnedIndex ?? null) !== (updated.pinnedIndex ?? null) };
+    }
+    const visible = merge(threads.value);
+    const ordered = pending.value ? merge(pending.value.threads) : visible;
+    if (ordered?.pinChanged) pending.value = deferredOrder(ordered.rows);
+    else if (ordered && pending.value) pending.value = { ...pending.value, threads: ordered.rows };
+    if (visible) threads.value = visible.rows;
   }
   function removeCatalogThread(id: string) {
     threads.value = threads.value.filter(thread => thread.id !== id);
@@ -263,6 +308,7 @@ export function useThreadCatalog(options: {
   }
   function reset() {
     stop(); clearTimeout(debounce); baseline = undefined; limit = 50; expanding = false; initialized = false;
+    paged = false;
     retryFromStart.value = true;
     pending.value = undefined; nextCursor.value = null; error.value = '';
     stale.value = !!options.search && !!scope.value.query?.trim();
@@ -275,7 +321,10 @@ export function useThreadCatalog(options: {
     else void refresh();
   });
   watch([options.authenticated, options.active, options.events], ([authenticated, , events], [wasAuthenticated, , previousEvents]) => {
-    if (wasAuthenticated && events !== previousEvents) { stop(); baseline = undefined; initialized = false; nextCursor.value = null; }
+    if (wasAuthenticated && events !== previousEvents) {
+      stop(); baseline = undefined; initialized = false; nextCursor.value = null;
+      expanding = false; paged = false; retryFromStart.value = true;
+    }
     if (!authenticated) { reset(); threads.value = []; return; }
     if (!enabled()) stop();
     else void refresh();
@@ -283,7 +332,7 @@ export function useThreadCatalog(options: {
   function visibility(event: Event) {
     if (event.type === 'online') {
       offline = false;
-      if (error.value === offlineMessage) error.value = reconnectMessage;
+      if (error.value === offlineMessage) error.value = retryFromStart.value ? reconnectMessage : '加载更早聊天已中断，请重试。';
     }
     if (!enabled()) stop();
     else void refresh();
@@ -307,7 +356,9 @@ export function useThreadCatalog(options: {
   });
   return { threads, nextCursor, loading, error, stale, attentionIds, statuses, pending, position, resetVersion, retryFromStart,
     get retrying() { return stream && 'retrying' in stream && stream.retrying; },
-    refresh, load, applyPending, updateCatalogThread, removeCatalogThread, markThreadRead,
-    bookmark(): CatalogBookmark { return { threads: threads.value, nextCursor: nextCursor.value, position: position.value, limit }; },
+    refresh, load, applyPending, visiblePinIndex, updateCatalogThread, removeCatalogThread, markThreadRead,
+    bookmark(): CatalogBookmark {
+      return { threads: threads.value, nextCursor: nextCursor.value, position: position.value, limit, paged, pending: pending.value };
+    },
     setBrowsing(value: boolean) { browsing = value; }, reset };
 }

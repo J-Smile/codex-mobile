@@ -19,8 +19,9 @@ function fixture(t, { realtime = true, search = false, initialScope = {}, initia
       const stream = { url };
       const body = new ReadableStream({ start(controller) {
         stream.send = (name, data) => controller.enqueue(new TextEncoder().encode('event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n'));
+        stream.end = () => { if (!stream.closed && controller.desiredSize !== null) controller.close(); stream.closed = true; };
         stream.drop = () => controller.error(new Error('网络中断'));
-        options.signal.addEventListener('abort', () => { stream.closed = true; if (controller.desiredSize !== null) controller.close(); });
+        options.signal.addEventListener('abort', stream.end);
       } });
       streams.push(stream);
       return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
@@ -71,15 +72,99 @@ test('浏览中状态原位更新，排序延迟到用户主动应用，不写�
   assert.equal(f.catalog.pending.value, undefined);
 });
 
+test('详情未置顶的 null 与目录省略字段等价，审批和真实置顶变更仍能到达', async t => {
+  const f = fixture(t);
+  await f.catalog.refresh(); await settle();
+  const [first, second] = rows(0, 2);
+  f.send([first, second]); await settle();
+  f.catalog.position.value = 128;
+  f.catalog.setBrowsing(true);
+  f.catalog.updateCatalogThread({ ...first, pinnedIndex: null });
+  const waiting = { ...first, status: { type: 'active', activeFlags: ['waitingOnApproval'] } };
+  f.send([waiting, { ...second, pinnedIndex: null }], 2); await settle();
+  assert.equal(f.catalog.pending.value, undefined);
+  assert.deepEqual([...f.catalog.attentionIds.value], [first.id]);
+  assert.equal(f.catalog.position.value, 128);
+  f.send([{ ...waiting, pinnedIndex: 0 }, second], 3); await settle();
+  assert.ok(f.catalog.pending.value);
+  assert.equal(f.catalog.visiblePinIndex(f.catalog.threads.value[0]), undefined);
+  f.send([{ ...waiting, pinnedIndex: null }, second], 4); await settle();
+  assert.equal(f.catalog.pending.value, undefined);
+  assert.equal(f.catalog.position.value, 128);
+});
+
+test('详情先于目录切换置顶时，浏览分组和已核对的待回答状态不跟着跳动', async t => {
+  const f = fixture(t);
+  await f.catalog.refresh(); await settle();
+  const [first, second] = rows(0, 2);
+  const pinned = { ...first, pinnedIndex: 1, status: { type: 'active', activeFlags: ['waitingOnUserInput'] } };
+  f.send([pinned, second]); await settle();
+  f.catalog.position.value = 80;
+  f.catalog.setBrowsing(true);
+  f.catalog.updateCatalogThread({ ...first, pinnedIndex: null, status: 'idle' });
+  assert.equal(f.catalog.threads.value[0].pinnedIndex, null);
+  assert.equal(f.catalog.visiblePinIndex(f.catalog.threads.value[0]), 1);
+  assert.equal(f.catalog.statuses.value.get(first.id), '待回答');
+  f.send([first, second], 2); await settle();
+  assert.equal(f.catalog.visiblePinIndex(f.catalog.threads.value[0]), 1);
+  assert.equal(f.catalog.statuses.value.size, 0);
+  assert.equal(f.catalog.position.value, 80);
+  f.catalog.applyPending();
+  assert.equal(f.catalog.visiblePinIndex(f.catalog.threads.value[0]), undefined);
+});
+
+test('浏览时置顶只更新真实状态，连续快照和扩大窗口保持分组，应用后使用最新顺序', async t => {
+  const f = fixture(t);
+  await f.catalog.refresh(); await settle();
+  const [first, second, third, fourth] = rows(0, 4);
+  f.send([{ ...first, pinnedIndex: 1 }, second, third]); await settle();
+  f.catalog.setBrowsing(true);
+  f.catalog.position.value = 64;
+  const next = [first, { ...second, pinnedIndex: 1, status: 'active' }, third];
+  f.send(next, 2); await settle();
+  assert.ok(f.catalog.pending.value, '即使 ID 顺序未变也要推迟重新分组');
+  assert.equal(f.catalog.threads.value[1].pinnedIndex, 1, '聊天管理拿到实时置顶状态');
+  assert.equal(f.catalog.statuses.value.get(second.id), '执行中');
+  const pins = () => f.catalog.threads.value.map(f.catalog.visiblePinIndex);
+  assert.deepEqual(pins(), [1, undefined, undefined]);
+  f.send([next[1], first, third], 3); await settle();
+  await f.catalog.load(); await settle();
+  f.send([next[1], first, third, fourth], 4, null); await settle();
+  assert.deepEqual(pins(), [1, undefined, undefined, undefined]);
+  assert.equal(f.catalog.position.value, 64);
+  f.catalog.applyPending();
+  assert.equal(f.catalog.threads.value[0].id, second.id);
+  assert.equal(f.catalog.visiblePinIndex(first), undefined);
+  assert.equal(f.catalog.position.value, 0);
+});
+
+test('扩大目录时新收到置顶变化，已在浏览的行不提前移动，撤销变化后提示消失', async t => {
+  const f = fixture(t);
+  await f.catalog.refresh(); await settle();
+  const page = rows(0, 4);
+  f.send(page.slice(0, 3)); await settle();
+  f.catalog.setBrowsing(true);
+  await f.catalog.load(); await settle();
+  f.send([{ ...page[2], pinnedIndex: 1 }, page[0], page[1], page[3]], 2, null); await settle();
+  assert.ok(f.catalog.pending.value);
+  assert.deepEqual(f.catalog.threads.value.map(row => row.id), page.map(row => row.id));
+  assert.equal(f.catalog.visiblePinIndex(f.catalog.threads.value[2]), undefined);
+  f.send(page, 3, null); await settle();
+  assert.equal(f.catalog.pending.value, undefined);
+});
+
 test('补页失败停止扩窗，手动重试仍是同一页并保留已读内容', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fixture(t); await f.catalog.refresh(); await settle(); f.send(); await settle();
   await f.catalog.load(); await settle();
-  f.streams.at(-1).send('scope-error', { message: '暂时失败' }); await settle();
+  f.streams.at(-1).send('scope-error', { message: '暂时失败' });
+  f.streams.at(-1).end(); await settle();
   t.mock.timers.tick(3_000); await settle();
+  assert.equal(f.streams.length, 2, '服务端报错结束流后，等待手动重试');
+  f.active.value = false; await settle();
+  f.active.value = true; await settle();
   assert.equal(f.streams.length, 2);
   assert.equal(f.catalog.threads.value.length, 50);
-  f.streams.at(-1).drop(); await settle();
   assert.equal(f.catalog.error.value, '暂时失败');
   assert.equal(f.catalog.retryFromStart.value, false);
   await f.catalog.load(f.catalog.retryFromStart.value); await settle();
@@ -122,6 +207,52 @@ test('空搜索不读取目录，改词保留但禁用旧结果，迟到响应�
   assert.equal(f.streams.length, 2); assert.equal(f.catalog.threads.value.length, 0);
 });
 
+test('搜索扩窗以完整结果为准，已改名的聊天不保留在首行', async t => {
+  const f = fixture(t, { search: true, initialScope: { query: '聊天' } });
+  await f.catalog.refresh(); await settle(); f.send(rows(0, 2)); await settle();
+  await f.catalog.load(); await settle();
+  f.send(rows(1, 2), 2, null); await settle();
+  assert.deepEqual(f.catalog.threads.value.map(row => row.id), ['chat-1', 'chat-2']);
+  assert.equal(f.catalog.pending.value, undefined);
+});
+
+test('GET换词后页面提前恢复，原定的防抖不重复查询或自动重试失败结果', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t, { realtime: false, search: true });
+  for (const query of ['成功', '失败']) {
+    f.respond(() => query === '失败' ? Response.json({ message: '读取失败' }, { status: 503 })
+      : { threads: rows(0, 2), nextCursor: null });
+    f.range.value = { query }; await settle();
+    f.window.dispatchEvent(new Event('pageshow')); await settle();
+    t.mock.timers.tick(250); await settle();
+    assert.equal(f.calls.filter(call => call.url.includes('query=' + encodeURIComponent(query))).length, 1);
+  }
+  assert.equal(f.calls.filter(call => call.url === '/api/projects').length, 2);
+  assert.equal(f.catalog.error.value, '读取失败');
+  assert.equal(f.catalog.stale.value, true);
+  assert.equal(f.catalog.threads.value.length, 2);
+});
+
+test('GET搜索未翻页时轮询替换首屏和游标，下一页失败后重新打开不会自动读取', async t => {
+  const f = fixture(t, { realtime: false, search: true, initialScope: { query: '聊天' } });
+  f.respond(() => ({ threads: rows(0, 2), nextCursor: 'old' }));
+  await f.catalog.refresh();
+  f.respond(() => ({ threads: rows(1, 2), nextCursor: 'current' }));
+  await f.catalog.refresh();
+  assert.deepEqual(f.catalog.threads.value.map(row => row.id), ['chat-1', 'chat-2']);
+  assert.equal(f.catalog.nextCursor.value, 'current');
+  f.respond(() => Response.json({ message: '读取失败' }, { status: 503 }));
+  await f.catalog.load();
+  const count = f.calls.length;
+  f.active.value = false; await settle();
+  f.active.value = true; await settle();
+  assert.equal(f.calls.length, count);
+  f.respond(() => ({ threads: rows(3, 1), nextCursor: null }));
+  await f.catalog.load(f.catalog.retryFromStart.value);
+  assert.match(f.calls.at(-1).url, /cursor=current/);
+  assert.deepEqual(f.catalog.threads.value.map(row => row.id), ['chat-1', 'chat-2', 'chat-3']);
+});
+
 test('归档项目和未分配范围各自查询，切换后不能接受旧目录', async t => {
   const f = fixture(t, { initialScope: { archived: true, projectId: 'A' } }); await f.catalog.refresh(); await settle();
   let params = new URL(f.streams[0].url, 'http://fixture').searchParams;
@@ -147,6 +278,29 @@ test('GET补页失败保留游标，重试不跳顶部，后台及失败时不�
   assert.equal(f.catalog.nextCursor.value, null);
   f.active.value = false; await settle(); const count = f.calls.length;
   t.mock.timers.tick(6_000); await settle(); assert.equal(f.calls.length, count);
+});
+
+test('补页离线中断后联网提示手动重试，迟到结果不动原位置和游标', async t => {
+  const f = fixture(t, { realtime: false });
+  await f.catalog.refresh();
+  f.catalog.position.value = 800;
+  const page = Promise.withResolvers();
+  f.respond(() => page.promise);
+  const loading = f.catalog.load();
+  f.window.dispatchEvent(new Event('offline'));
+  assert.equal(f.calls.at(-1).signal.aborted, true);
+  f.window.dispatchEvent(new Event('online'));
+  page.resolve({ threads: rows(70), nextCursor: 'late' }); await loading;
+  assert.match(f.catalog.error.value, /重试/);
+  assert.equal(f.catalog.loading.value, false);
+  assert.equal(f.catalog.threads.value.length, 50);
+  assert.equal(f.catalog.nextCursor.value, 'next');
+  f.respond(() => ({ threads: rows(50), nextCursor: null }));
+  await f.catalog.load(f.catalog.retryFromStart.value);
+  assert.equal(f.calls.at(-1).url, '/api/threads?cursor=next');
+  assert.equal(f.catalog.threads.value.length, 100);
+  assert.equal(f.catalog.position.value, 800);
+  assert.equal(f.catalog.error.value, '');
 });
 
 test('GET首页刷新保留已翻历史，管理后立即重新核对，不等待轮询', async t => {
@@ -201,6 +355,37 @@ test('目录源更新失败后重试当前窗口，不额外读取更早聊天',
   await f.catalog.load(f.catalog.retryFromStart.value); await settle();
   assert.equal(new URL(f.streams.at(-1).url, 'http://fixture').searchParams.get('limit'), '50');
   assert.equal(f.catalog.threads.value.length, 50);
+});
+
+test('GET首页插入新聊天后，浏览中补页和重试使用新边界，不漏掉原首页末行', async t => {
+  const f = fixture(t, { realtime: false });
+  f.respond(() => ({ threads: rows(1, 2), nextCursor: 'after-2' }));
+  await f.catalog.refresh();
+  f.catalog.position.value = 64;
+  f.catalog.setBrowsing(true);
+  f.catalog.updateCatalogThread({ id: 'chat-1', pinnedIndex: null });
+  f.respond(() => ({ threads: rows(0, 2), nextCursor: 'after-1' }));
+  await f.catalog.refresh();
+  const ids = () => f.catalog.threads.value.map(row => row.id);
+  assert.deepEqual(ids(), ['chat-1', 'chat-2']);
+  assert.ok(f.catalog.pending.value);
+  f.respond(() => Response.json({ message: '补页失败' }, { status: 503 }));
+  await f.catalog.load();
+  assert.equal(f.catalog.error.value, '补页失败');
+  assert.equal(f.catalog.position.value, 64);
+  f.respond(url => ({
+    threads: url.includes('after-1') ? rows(2, 2) : rows(3, 1),
+    nextCursor: null,
+  }));
+  await f.catalog.load(f.catalog.retryFromStart.value);
+  assert.deepEqual(f.calls.slice(-2).map(call => call.url), ['/api/threads?cursor=after-1', '/api/threads?cursor=after-1']);
+  assert.deepEqual(ids(), ['chat-1', 'chat-2', 'chat-3']);
+  assert.equal(f.catalog.position.value, 64);
+  f.catalog.updateCatalogThread({ id: 'chat-0', title: '尚未应用的新聊天' });
+  f.catalog.applyPending();
+  assert.deepEqual(ids(), ['chat-0', 'chat-1', 'chat-2', 'chat-3']);
+  assert.equal(f.catalog.threads.value[0].title, '尚未应用的新聊天');
+  assert.equal(f.catalog.nextCursor.value, null);
 });
 
 test('GET浏览中收到排序更新后继续翻页，应用更新保留全部已加载聊天', async t => {
@@ -337,6 +522,34 @@ test('目录自动重连后忽略旧会话探测返回的过期结果', async t 
   assert.equal(f.catalog.error.value, '');
 });
 
+test('切换电脑返回时仍看原分组，待处理标记须等重新核对，应用后按最新置顶展示', async t => {
+  const [first, second] = rows(0, 2);
+  const pinned = { ...second, pinnedIndex: 1, status: { type: 'active', activeFlags: ['waitingOnApproval'] } };
+  let bookmark;
+  await t.test('离开前有待应用的分组变化', async t => {
+    const f = fixture(t);
+    await f.catalog.refresh(); await settle();
+    f.send([first, second]); await settle();
+    f.catalog.position.value = 64;
+    f.catalog.setBrowsing(true);
+    f.send([first, pinned], 2); await settle();
+    assert.ok(f.catalog.attentionIds.value.has(second.id));
+    bookmark = f.catalog.bookmark();
+  });
+  const f = fixture(t, { initial: bookmark });
+  const visible = () => f.catalog.visiblePinIndex(f.catalog.threads.value[1]);
+  assert.equal(visible(), undefined);
+  assert.equal(f.catalog.attentionIds.value, undefined);
+  await f.catalog.refresh(); await settle();
+  f.send([first, pinned], 3); await settle();
+  assert.equal(visible(), undefined);
+  assert.equal(f.catalog.position.value, 64);
+  assert.ok(f.catalog.attentionIds.value.has(second.id));
+  f.catalog.applyPending();
+  assert.equal(visible(), 1);
+  assert.equal(f.catalog.position.value, 0);
+});
+
 test('目录书签、离线、源错误及前后台切换撤下提示，同版本还需服务器确认后才恢复', async t => {
   const waiting = [{ ...rows(0, 1)[0], status: { type: 'active', activeFlags: ['waitingOnUserInput'] } }];
   const f = fixture(t, { initial: { threads: waiting, nextCursor: null, limit: 50, position: 20 } });
@@ -354,6 +567,26 @@ test('目录书签、离线、源错误及前后台切换撤下提示，同版�
   f.streams.at(-1).send('scope-error', { message: '官方连接已断开' }); await settle(); assert.equal(shown(), false);
   f.send([{ ...waiting[0], status: 'idle' }], 10); await settle(); assert.equal(shown(), false);
 });
+
+for (const source of ['项目', '目录']) {
+  test(`GET补页沿用首页${source}返回的只读能力，不重复查询项目或显示历史等待状态`, async t => {
+    const f = fixture(t, { realtime: false, readLive: source !== '项目' });
+    f.respond(url => {
+      const append = url.includes('cursor=');
+      return {
+        threads: [{ ...rows(append ? 1 : 0, 1)[0], status: { type: 'active', activeFlags: ['waitingOnApproval'] } }],
+        nextCursor: append ? null : 'next',
+        capabilities: !append && source === '目录' ? { readLive: false } : undefined,
+      };
+    });
+    await f.catalog.refresh();
+    assert.equal(f.catalog.statuses.value, undefined);
+    await f.catalog.load();
+    assert.equal(f.catalog.threads.value.length, 2);
+    assert.equal(f.catalog.statuses.value, undefined);
+    assert.equal(f.calls.filter(call => call.url === '/api/projects').length, 1);
+  });
+}
 
 test('GET目录只标记刚核对的一页，不能把已翻过的行、只读数据或查询失败当作当前等待', async t => {
   const f = fixture(t, { realtime: false, readLive: true });

@@ -36,16 +36,20 @@ const server = http.createServer((request, response) => {
       state.windows.push({ limit, projectId, query, rows: entries.length });
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       const current = state;
-      current.publishCatalog = () => {
-        const threads = entries.map(row => row.id === 'fixture-2' ? { ...row, status: { type: 'active', activeFlags: current.waitingFlags } } : row);
+      const publishCatalog = (success = true) => {
+        if (response.destroyed) return;
+        if (!success) return response.write('event: scope-error\ndata: {"message":"暂时无法搜索"}\n\n');
+        const threads = entries.map(row => row.id === 'fixture-2' ? { ...row, pinnedIndex: current.pinnedIndex, status: { type: 'active', activeFlags: current.waitingFlags } } : row);
         response.write('event: scope\ndata: ' + JSON.stringify({ scope: 'catalog', epoch: 'list-fixture', revision: ++current.revision, mode: 'snapshot', data: { threads, nextCursor: matches.length > limit && entries.length ? 'next' : null, projects, capabilities } }) + '\n\n');
       };
-      current.publishCatalog();
+      current.publishCatalog = publishCatalog;
+      if (query && current.searchGate) current.searchGate.promise.then(publishCatalog);
+      else publishCatalog();
       const timer = setInterval(() => response.write('event: heartbeat\ndata: {}\n\n'), 15_000);
       request.on('close', () => clearInterval(timer)); return;
     }
     if (/^\/api\/threads\/[^/]+\/events$/.test(url.pathname)) {
-      const thread = rows.find(row => row.id === url.pathname.split('/')[3]);
+      const thread = { ...rows.find(row => row.id === url.pathname.split('/')[3]), pinnedIndex: null };
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       state.threadStreams++;
       const current = state;
@@ -84,7 +88,7 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
 try {
-  for (const viewport of [{ width: 402, height: 874 }, { width: 874, height: 402 }, { width: 1280, height: 900 }]) {
+  for (const viewport of [{ width: 402, height: 874 }, { width: 874, height: 402 }, { width: 568, height: 320 }, { width: 1280, height: 900 }]) {
     const desktop = viewport.width >= 1000;
     state = { calls: [], windows: [], tick: 0, threadStreams: 0, closedThreadStreams: 0, revision: 0, waitingFlags: ['waitingOnApproval'] };
     const task = setInterval(() => state.tick++, 100);
@@ -103,6 +107,36 @@ try {
       if (!desktop) assert.ok(await page.locator('.navigation-header').getByRole('heading', { name: '聊天', exact: true }).isVisible());
       const visibleCount = await page.locator('.navigation-pane .browser-list').evaluate(el => Math.ceil(el.clientHeight / el.querySelector('.catalog-row').getBoundingClientRect().height));
       assert.ok(result.firstScreen.renderedRows <= visibleCount + 5, '只渲染可见行和预留的五行');
+      if (viewport.width === 568) {
+        // 直连入口没有切换电脑，单独模拟横屏安全区。
+        const safe = { left: 44, right: 44, bottom: 24 };
+        await page.addStyleTag({ content: `:root { --safe-left: ${safe.left}px; --safe-right: ${safe.right}px; --safe-bottom: ${safe.bottom}px; }` });
+        const list = page.locator('.navigation-pane .browser-list');
+        const firstRow = list.locator('.browser-thread').first();
+        const footer = page.locator('.navigation-footer');
+        for (const archived of [false, true]) {
+          if (archived) await page.getByRole('button', { name: '已归档', exact: true }).tap();
+          await firstRow.getByText((archived ? archivedRows : rows)[0].title, { exact: true }).waitFor();
+          const listBox = await list.boundingBox();
+          const firstBox = await firstRow.boundingBox();
+          const footerBox = await footer.boundingBox();
+          assert.ok(listBox && firstBox && firstBox.y >= listBox.y && firstBox.y + firstBox.height <= listBox.y + listBox.height, '短横屏首行应完整落在可滚动目录内');
+          assert.ok(footerBox && listBox.y + listBox.height <= footerBox.y && footerBox.y + footerBox.height <= viewport.height, '短横屏目录与页脚不能重叠');
+          for (const name of ['首行', 'Codex Token 用量', '打开设置']) {
+            const button = name === '首行' ? firstRow : footer.getByRole('button', { name, exact: true });
+            assert.ok(await button.evaluate((element, inset) => {
+              const rect = element.getBoundingClientRect();
+              return rect.width >= 44 && rect.height >= 44
+                && rect.left >= inset.left && rect.right <= innerWidth - inset.right
+                && rect.top >= 0 && rect.bottom <= innerHeight - inset.bottom
+                && element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+            }, safe), name + ' 应在安全区内且能点中');
+          }
+          if (!archived) result.shortLandscape = { listHeight: listBox.height, firstRowHeight: firstBox.height, footerTop: footerBox.y };
+        }
+        await page.screenshot({ path: path.join(output, 'chat-list-short-landscape.png') });
+        continue;
+      }
       const waitingRow = page.locator('.navigation-pane .browser-thread').filter({has: page.getByText('隔离聊天 3', {exact:true})});
       const attention = waitingRow.getByText('待审批', { exact: true });
       await attention.waitFor();
@@ -135,12 +169,48 @@ try {
       assert.equal(await waitingRow.getByText('执行中', { exact: true }).isVisible(), true);
       assert.equal(await waitingRow.locator('.thread-unread').isVisible(), !desktop);
       assert.equal(state.threadStreams, 0, '目录可以撤回等待状态，无需打开任何聊天');
+      await waitingRow.focus();
+      const rowTop = (await waitingRow.boundingBox()).y;
+      const statusBar = page.locator('.navigation-pane .catalog-status-bar');
+      const barHeight = (await statusBar.boundingBox()).height;
+      state.pinnedIndex = 1;
+      state.publishCatalog();
+      const applyOrder = page.locator('.navigation-pane .catalog-update');
+      await applyOrder.waitFor();
+      assert.equal((await applyOrder.boundingBox()).height, barHeight, '更新按钮占用原有状态栏');
+      assert.equal(await waitingRow.evaluate(row => row === document.activeElement), true);
+      assert.equal(await page.locator('.navigation-pane .pinned-heading').count(), 0);
+      assert.ok(Math.abs((await waitingRow.boundingBox()).y - rowTop) <= 1, '置顶推送不挤动浏览中的行');
+      if (viewport.width === 874) await applyOrder.press('Enter');
+      else await applyOrder.click();
+      const heading = page.locator('.navigation-pane .pinned-heading');
+      await heading.waitFor();
+      assert.equal(await waitingRow.getAttribute('data-row-index'), '1');
+      if (desktop) {
+        await heading.click();
+        await waitingRow.waitFor({ state: 'detached' });
+        assert.equal(await heading.getAttribute('aria-expanded'), 'false');
+        await heading.click();
+        await waitingRow.waitFor();
+        assert.equal(await heading.getAttribute('aria-expanded'), 'true');
+      }
+      state.pinnedIndex = undefined;
+      state.publishCatalog();
+      if (desktop) await applyOrder.click();
+      await heading.waitFor({ state: 'detached' });
       state.snapshotGate = Promise.withResolvers();
       await page.locator('.navigation-pane .browser-thread').first().click();
       await page.locator('.header-status').getByText('正在读取对话', { exact: true }).waitFor();
       state.snapshotGate.resolve();
       state.snapshotGate = undefined;
       await page.locator('#md-list-answer').waitFor();
+      if (desktop) {
+        await waitingRow.focus();
+        state.waitingFlags = ['waitingOnUserInput'];
+        state.publishCatalog();
+        await waitingRow.getByText('待回答', { exact: true }).waitFor();
+        assert.equal(await applyOrder.count(), 0, '详情未置顶的空值不触发重排');
+      }
       await page.waitForTimeout(300);
       if (desktop) await page.getByRole('button', { name: '收起对话列表', exact: true }).click();
       else await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
@@ -177,9 +247,49 @@ try {
       await page.getByRole('button', { name: '搜索聊天', exact: true }).click();
       const dialog = page.getByRole('dialog', { name: '搜索聊天', exact: true });
       const input = dialog.getByRole('searchbox', { name: '搜索聊天', exact: true });
+      const resultsList = dialog.locator('.browser-list');
+      await input.fill('隔离聊天');
+      await dialog.getByText('隔离聊天 3', { exact: true }).waitFor();
+      const listTop = (await resultsList.boundingBox()).y;
+      state.searchGate = Promise.withResolvers();
+      await input.fill('隔离聊天 2');
+      await dialog.getByText('正在搜索…', { exact: true }).waitFor();
+      await resultsList.evaluate(element => { element.scrollTop = 640; });
+      await page.waitForFunction(() => document.querySelector('.search-catalog .browser-list').scrollTop > 0);
+      state.searchGate.resolve(true);
+      await dialog.getByText('正在搜索…', { exact: true }).waitFor({ state: 'hidden' });
+      assert.equal(await resultsList.evaluate(element => element.scrollTop), 0, '等长新结果回到首行');
+      assert.equal(await resultsList.locator('.thread-title').first().textContent(), '隔离聊天 2');
+      state.searchGate = Promise.withResolvers();
       await input.fill('隔离聊天 451');
+      await dialog.getByText('正在搜索…', { exact: true }).waitFor();
+      assert.ok(Math.abs((await resultsList.boundingBox()).y - listTop) <= 1, '改词不挤动原有列表');
+      assert.equal(await resultsList.locator('nav').evaluate(el => el.inert), true);
+      await input.press('ArrowDown');
+      await input.press('Enter');
+      assert.ok(await input.evaluate(element => element === document.activeElement), '换词时键盘不会选中旧结果');
+      await resultsList.evaluate(element => { element.scrollTop = 640; });
+      state.searchGate.resolve(false);
+      const retry = dialog.getByRole('button', { name: '重试', exact: true });
+      await retry.waitFor();
+      state.searchGate = undefined;
+      assert.equal(await resultsList.evaluate(element => element.scrollTop), 0, '滚动旧结果后，失败提示仍在视口内');
+      assert.equal(await resultsList.getAttribute('aria-busy'), 'false');
+      if (viewport.width === 874) {
+        await page.setViewportSize({ width: 874, height: 210 });
+        await page.waitForFunction(() => document.querySelector('.search-catalog').getBoundingClientRect().bottom <= innerHeight + 1);
+      }
+      assert.ok(await retry.evaluate(button => {
+        const rect = button.getBoundingClientRect();
+        const list = button.closest('.browser-list').getBoundingClientRect();
+        return rect.top >= list.top && rect.bottom <= list.bottom && rect.height >= 44
+          && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+      }), '换词失败无需滚过旧结果即可重试');
+      await retry.click();
       const match = dialog.locator('.browser-thread').first();
-      await match.waitFor();
+      await match.getByText('隔离聊天 451', { exact: true }).waitFor();
+      assert.equal(await resultsList.locator('nav').evaluate(el => el.inert), false);
+      if (viewport.width === 874) await page.setViewportSize(viewport);
       await input.dispatchEvent('compositionstart');
       await input.dispatchEvent('keydown', { key: 'Escape', isComposing: true });
       await input.dispatchEvent('compositionend');
@@ -230,8 +340,11 @@ try {
       await page.getByRole('button', { name: '查看全部项目', exact: true }).click();
       await page.locator('.navigation-pane .browser-thread').first().waitFor();
       await page.locator('.navigation-pane .browser-list').evaluate(element => { element.scrollTop = element.scrollHeight; });
-      await page.waitForFunction(() => document.querySelector('.navigation-pane .browser-list nav')?.style.paddingTop !== '0px');
-      await page.waitForTimeout(350);
+      await page.waitForFunction(() => {
+        const nav = document.querySelector('.navigation-pane .browser-list nav');
+        const row = nav?.querySelector('.catalog-row');
+        return row && parseFloat(nav.style.paddingTop) > 0 && nav.clientHeight === 100 * row.clientHeight;
+      });
       assert.ok(state.windows.some(window => window.limit === 100), '滚动后按需扩页');
       assert.ok(state.windows.filter(window => !window.query && !window.projectId).every(window => window.limit <= 100), '滚动未要求的历史不继续预取');
       if (desktop) {

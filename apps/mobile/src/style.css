@@ -580,6 +580,46 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
   .composer-attachments { padding-bottom: 6px; }
   .draft-image { width: 80px; height: 56px; }
 }
+/* 短横屏仍保留完整的首行和底部操作。导航内容不足时由外层继续纵向滚动。 */
+@media (orientation: landscape) and (max-height: 500px) and (max-width: 900px) {
+  .app-shell:not(.desktop-workspace) .navigation-content {
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+  .app-shell:not(.desktop-workspace) .navigation-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 6px 8px;
+    padding-bottom: 8px;
+  }
+  .app-shell:not(.desktop-workspace) .navigation-toolbar {
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
+  }
+  .app-shell:not(.desktop-workspace) .desktop-switch {
+    grid-column: 2;
+    grid-row: 1;
+    min-width: 0;
+    margin-top: 0;
+  }
+  .app-shell:not(.desktop-workspace) .navigation-search-launch {
+    grid-column: 1;
+    grid-row: 2;
+    min-width: 0;
+    margin-top: 0;
+  }
+  .app-shell:not(.desktop-workspace) .navigation-range {
+    grid-column: 2;
+    grid-row: 2;
+    min-width: 0;
+    margin-top: 0;
+  }
+  .app-shell:not(.desktop-workspace) .navigation-content > .thread-browser {
+    flex: 1 0 108px;
+    min-height: 108px;
+  }
+}
 @media (min-width: 520px) and (max-height: 500px) {
   .goal-summary > span { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
   .goal-summary small { margin-top: 0; }
