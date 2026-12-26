@@ -7,6 +7,6 @@ export function menuKeys(event: KeyboardEvent) {
   const target = event.key === 'Home' || index < 0 && event.key === 'ArrowDown' ? 0
     : event.key === 'End' || index < 0 && event.key === 'ArrowUp' ? buttons.length - 1
     : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
-  buttons[target]?.focus({ preventScroll: true });
+  buttons[target]?.focus();
   event.preventDefault();
 }

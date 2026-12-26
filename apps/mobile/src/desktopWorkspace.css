@@ -300,11 +300,21 @@
   .desktop-workspace.show-chat .navigation-content > .thread-browser { min-height: 92px; }
   .desktop-workspace.show-chat .chat-pane { margin-top: 0; min-height: calc(var(--chat-top, 53px) + 130px); }
 }
-@media (width < 880px), (height < 580px) {
+@media (width < 880px), (height <= 580px) {
   .desktop-workspace .chat-pane { container: desktop-chat / size; }
   .desktop-workspace .chat-topbar .error-banner > span { max-height: clamp(44px, 100cqh - 300px, 120px); overflow-y: auto; }
-  .desktop-workspace .composer .composer-menu { max-height: max(60px, calc(100cqh - var(--chat-top, 53px) - 100% - 30px)); }
+  .desktop-workspace #composer-menu { max-height: max(60px, calc(100cqh - var(--chat-top, 53px) - 100% - 30px)); }
   .desktop-workspace .chat-menu { max-height: calc(100cqh - var(--chat-top, 53px) - 20px); }
+}
+@media (height <= 580px) {
+  /* 短高窗口中，长草稿会占满输入区上方。菜单改为工具栏上方的覆盖层，保持操作项可见。 */
+  .desktop-workspace #composer-menu {
+    bottom: 52px;
+    max-height: max(60px, calc(min(100cqh, 100dvh) - var(--chat-top, 53px) - 60px));
+    scroll-padding-block: 8px;
+    overscroll-behavior: contain;
+  }
+  .desktop-workspace .composer-menu-open .composer-region { z-index: 9; }
 }
 @container desktop-chat (max-height: 360px) {
   .desktop-workspace .chat-header { min-height: 44px; padding-block: 0; }
@@ -313,7 +323,11 @@
   .desktop-workspace .composer { min-height: var(--composer-min-height); --desktop-composer-padding: 2px 12px 48px; }
   .desktop-workspace .composer-input { min-height: 36px; padding-block: 6px; }
   .desktop-workspace .composer-toolbar { bottom: 2px; }
-  .desktop-workspace .composer .composer-menu { bottom: 52px; max-height: calc(min(100cqh, 100dvh) - 64px); }
+  .desktop-workspace #composer-menu {
+    bottom: 50px;
+    max-height: max(60px, calc(min(100cqh, 100dvh) - var(--chat-top, 53px) - 64px));
+    scroll-padding-block: 4px;
+  }
   .desktop-workspace .composer-menu-open .composer-region { z-index: 9; }
 }
 

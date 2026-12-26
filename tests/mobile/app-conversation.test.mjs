@@ -11,7 +11,7 @@ import { threadUrl } from '../../apps/mobile/src/api.ts';
 import { mergeStreamUpdate, useThreadStream } from '../../apps/mobile/src/core/useThreadStream.ts';
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
 import { threadActive } from '../../apps/mobile/src/features/threads/useThreadCatalog.ts';
-import { chatCreationRequestText } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { chatCreationRequestText, conversationBlocks } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import { captureReadingPlace, restoreReadingPlace } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 import { delegationPrompt, subagentTargets } from '../../apps/mobile/src/features/composer/subagentDelegation.ts';
@@ -26,16 +26,22 @@ methods.add('captureDraft');
 declarations.add('shouldQueue');
 declarations.add('currentOperation');
 methods.add('deferUntilSearchCloses');
+for (const name of ['toggleSearch', 'closeSearch', 'selectSearchThread', 'finishSearchClose']) methods.add(name);
+declarations.add('searchArchived');
+declarations.add('creationSources');
 declarations.add('arrivingTurns');
 declarations.add('runningTurn');
 declarations.add('delegationTargets');
 for (const name of ['threadCwd', 'livePresentation', 'turnPresentation', 'deferredTurnCount']) declarations.add(name);
 methods.add('knownThread');
+methods.add('operationLabel');
 for (const name of ['onPageVisibility', 'retryDesktopConnection', 'loadOperations']) methods.add(name);
 for (const name of ['previewRefresh', 'operationCheck', 'operationsReady', 'unresolvedOperations']) declarations.add(name);
 for (const name of ['visiblePending', 'pendingBubbles', 'sendingNativeText', 'currentMessageReceipt']) declarations.add(name);
 methods.add('clearSubmittedDraft');
 methods.add('delegate');
+methods.add('markDelegationEdited');
+declarations.add('delegationRevision');
 methods.add('openDelegation');
 methods.add('closeDelegation');
 declarations.add('delegationUnavailable');
@@ -57,10 +63,12 @@ methods.add('userScrolledBack');
 methods.add('scrollPosition');
 methods.add('jumpToLatest');
 methods.add('locateMessage');
+methods.add('readingPlaceState');
 methods.add('returnToReading');
 methods.add('clearReadingHit');
 declarations.add('currentHit');
 declarations.add('readingTurn');
+declarations.add('readingPendingNotice');
 declarations.add('returnPlace');
 declarations.add('reviewTarget');
 declarations.add('focusAfterReview');
@@ -76,7 +84,7 @@ const selected = ast.statements.filter(node => {
   if (ts.isVariableStatement(node)) return node.declarationList.declarations.some(entry => declarations.has(entry.name.getText(ast)));
   return ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
     && node.expression.expression.getText(ast) === 'watch'
-    && ['selectedId', '[view, authenticated]', 'currentMessageReceipt', '() => managementCatalog.value?.threads.value'].includes(node.expression.arguments[0]?.getText(ast));
+    && ['selectedId', 'authenticated', '[view, authenticated]', 'currentMessageReceipt', '() => managementCatalog.value?.threads.value'].includes(node.expression.arguments[0]?.getText(ast));
 }).map(node => node.getText(ast)).join('\n');
 const script = stripTypeScriptTypes(selected);
 
@@ -84,6 +92,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   const queueSnapshots = [];
   const streamResumptions = [];
   const readMarks = [];
+  const restoreCalls = [];
   function catalog(threads = shallowRef([])) {
     return {
       threads, statuses: ref(), refresh() {},
@@ -114,6 +123,8 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
     booting: ref(false), managementOpen: ref(false), settingsOpen: ref(false), updateSettingsOpen: ref(false), goalOpen: ref(false), modeBusy: ref(false),
     scanOpen: ref(false), filterOpen: ref(false), projectPickerOpen: ref(false), queueBusy: ref(false),
     queueLoading: ref(false), queueError: ref(''),
+    missingRows: new Set(),
+    detailReady: new Set(),
   };
   if (!globalThis.CSS) {
     globalThis.CSS = { escape: String };
@@ -129,29 +140,38 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
           const top = state.turns.value.findIndex(entry => entry.id === turn.id) * 240 - this.scrollTop;
           return { top, bottom: top + 240, height: 240 };
         };
-        const row = { dataset: { historyRow: turn.id + '-row' }, getBoundingClientRect, ownerDocument: {}, classList: { add() {}, remove() {} } };
+        const rowId = turn.items?.[0]?.id || turn.id + '-row';
+        const row = { dataset: { historyRow: rowId }, getBoundingClientRect, ownerDocument: {}, classList: { add() {}, remove() {} } };
+        const groupedRows = (turn.items || []).flatMap(item => ['activity:' + item.id, 'images:' + item.id]);
+        const rows = new Set([rowId, ...groupedRows]);
         return { dataset: { historyTurn: turn.id }, getBoundingClientRect, querySelectorAll: () => [row],
-          querySelector: selector => selector === `[data-history-row="${row.dataset.historyRow}"]` ? row : null };
+          querySelector: selector => {
+            const match = /^\[data-history-row="(.*)"\]$/.exec(selector);
+            if (!match || !rows.has(match[1]) || state.missingRows.has(match[1])) return null;
+            return match[1] === rowId ? row : { ...row, dataset: { historyRow: match[1] } };
+          } };
       });
     },
   });
   const bindings = {
     threadActive,
     readRetryMessages: () => [], persistRetryMessages() {}, ApiError: class ApiError extends Error {},
-    ...state, useCreatedThread, captureReadingPlace, restoreReadingPlace, request, computed, reactive, ref, shallowRef, nextTick, watch, threadUrl, mergeStreamUpdate,
+    ...state, useCreatedThread, captureReadingPlace,
+    restoreReadingPlace: (...args) => { restoreCalls.push(args); return restoreReadingPlace(...args); },
+    request, computed, reactive, ref, shallowRef, nextTick, watch, threadUrl, mergeStreamUpdate,
     normalCatalog: catalog(state.threads), subagentTargets, emit() {},
     requestAnimationFrame: callback => { void nextTick(callback); return 1; },
-    composeDraftContext, splitDraftContext, chatCreationRequestText,
+    composeDraftContext, splitDraftContext, chatCreationRequestText, conversationBlocks,
     location: { origin: 'https://example.test' },
     messageQueue: { acceptSnapshot: (...args) => queueSnapshots.push(args) },
-    notifications: { busy: ref(false) }, desktopUpgrade: { reconnecting: ref(false) }, attachments: {
+    notifications: { busy: ref(false) }, desktopUpgrade: { reconnecting: ref(false), stop() {} }, attachments: {
       hasPendingUploads: ref(false), canReload: ref(true), saveDrafts: () => true, readyImages: () => state.draftImages.value,
       clear: (threadId, ids) => {
         if (threadId === state.selectedId.value) state.draftImages.value = state.draftImages.value.filter(image => !ids.includes(image.id));
       },
     }, document: Object.assign(new EventTarget(), { hidden: false, body: {}, querySelector: () => null }),
     createChat: () => assert.fail('空输入不应创建对话'),
-    useConversationHistory: options => ({ ...options, reset() {} }), showConversationLinkError: assert.fail,
+    useConversationHistory: options => ({ ...options, reset() {}, loadedItem: (threadId, item) => state.detailReady.has(JSON.stringify([threadId, item.id])) ? { ...item, text: '完整正文' } : item }), showConversationLinkError: assert.fail,
     markThreadRead: async thread => { readMarks.push(thread.id); },
     saveDrafts: () => true, saveModelDrafts: () => true,
     updateAddress() {}, alignNavigation() {}, resizeComposer() {}, preloadMarkdownPreview: async () => {},
@@ -164,11 +184,11 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   bindings.submissions = submissions;
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), script
-    + '\nreturn { ' + [...methods].join(', ') + ', managementThread, managementPending, normalCatalog, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, capture: conversationHistory.capture };')(...Object.values(bindings)));
+    + '\nreturn { ' + [...methods].join(', ') + ', managementThread, managementPending, normalCatalog, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, currentOperation, capture: conversationHistory.capture };')(...Object.values(bindings)));
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
-  return { ...app, ...state, submissions, queueSnapshots, streamResumptions, readMarks, document: bindings.document, attachments: bindings.attachments };
+  return { ...app, ...state, submissions, queueSnapshots, streamResumptions, readMarks, restoreCalls, document: bindings.document, attachments: bindings.attachments };
 }
 
 function turns(from, through, prefix = 'turn-') {
@@ -812,6 +832,76 @@ test('子对话明确拒绝后留在委派面板，原草稿与本次任务分�
   assert.equal(app.draft.value, '');
 });
 
+for (const change of ['保持原面板', '修改后还原', '关闭后重开']) {
+  test(`委派首次核对找回回执时只关闭未改动的原面板：${change}`, async t => {
+    const lookup = deferred();
+    const queries = [];
+    const app = fixture(t, () => { throw new Error('委派回执丢失'); }, undefined, url => {
+      queries.push(new URL(url, 'https://example.test').searchParams.get('ids'));
+      return lookup.promise;
+    });
+    app.capabilities.value.delegation = true;
+    app.openDelegation();
+    const pending = app.delegate({ prompt: delegationPrompt('检查页面'), mode: 'now' });
+    await settled();
+    assert.equal(app.sending.value, false);
+    assert.equal(queries.length, 1);
+    if (change === '修改后还原') {
+      app.markDelegationEdited();
+      app.markDelegationEdited();
+    } else if (change === '关闭后重开') {
+      app.closeDelegation();
+      app.draft.value = '新草稿';
+      app.openDelegation();
+    }
+    const id = app.submissions.calls.find(call => call.method === 'POST').body.requestId;
+    assert.deepEqual(queries, [id]);
+    lookup.resolve({ operations: [], results: [{ id, target: 'child', kind: 'message', phase: 'accepted' }] });
+    await pending;
+    assert.equal(app.currentMessageReceipt.value.requestId, id);
+    assert.equal(app.delegationOpen.value, change !== '保持原面板');
+    assert.equal(app.notice.value, change === '保持原面板' ? '已发送委派请求' : '');
+    assert.equal(app.draft.value, change === '关闭后重开' ? '新草稿' : '');
+    assert.equal(app.submissions.calls.filter(call => call.method === 'POST').length, 1);
+  });
+}
+
+for (const change of ['关闭后重开', '编辑原面板']) {
+  test(`委派首次核对期间${change}，迟到的未投递结果不覆盖当前错误`, async t => {
+    const lookup = deferred();
+    const app = fixture(t, () => { throw new Error('旧请求失败'); }, undefined, () => lookup.promise);
+    app.capabilities.value.delegation = true;
+    app.openDelegation();
+    const mode = change === '关闭后重开' ? 'queue' : 'now';
+    const pending = app.delegate({ prompt: delegationPrompt('旧任务'), mode });
+    await settled();
+    const { calls } = app.submissions;
+    const id = calls[0].body.requestId;
+    assert.ok(id);
+    assert.deepEqual(calls.map(call => [call.method, call.url]), [
+      ['POST', '/api/threads/child/messages'], ['GET', '/api/operations?ids=' + id],
+    ]);
+    assert.equal(app.sending.value, false);
+    assert.match(app.delegationUnavailable.value, /待确认/);
+    if (change === '关闭后重开') {
+      app.closeDelegation();
+      app.openDelegation();
+    } else {
+      app.markDelegationEdited();
+    }
+    app.delegationError.value = '当前面板错误';
+    lookup.resolve({ operations: [], results: [{ id, target: 'child', kind: 'message', phase: 'not-dispatched' }] });
+    await pending;
+    assert.equal(app.submissions.notDispatched.has('child'), true);
+    assert.equal(app.delegationUnavailable.value, '');
+    assert.equal(app.delegationError.value, '当前面板错误');
+    assert.equal(app.delegationOpen.value, true);
+    assert.equal(app.draft.value, '未发送的草稿');
+    assert.equal(app.notice.value, '');
+    assert.equal(calls.length, 2);
+  });
+}
+
 test('仅凭拒绝文本不能重发结果未知的委派，其他聊天仍可操作', async t => {
   const app = fixture(t, () => Response.json({ message: directRejection }, { status: 503 }));
   app.capabilities.value.delegation = true;
@@ -1367,16 +1457,48 @@ test('跨聊天优先恢复条目，失去条目回到同轮，失去轮次使�
   const frame = app.capture();
   assert.equal(frame.readingPlace.turnId, 'turn-3');
   assert.equal(frame.readingPlace.rowId, 'turn-3-row');
-  for (const [place, expected] of [
-    [frame.readingPlace, 802],
-    [{ ...frame.readingPlace, rowId: 'gone', rowOffset: -15 }, 802],
-    [{ ...frame.readingPlace, turnId: 'gone' }, 562],
+  for (const [place, expected, readingTurn] of [
+    [frame.readingPlace, 802, 'turn-3'],
+    [{ ...frame.readingPlace, rowId: 'gone', rowOffset: -15 }, 802, 'turn-3'],
+    [{ ...frame.readingPlace, turnId: 'gone' }, 562, ''],
   ]) {
     await app.activateConversation('other', 'project');
     await app.activateConversation('parent', 'project', { ...frame, turns: turns(0, 9), readingPlace: place });
     assert.equal(app.scroller.value.scrollTop, expected);
+    assert.equal(app.readingTurn.value, readingTurn);
   }
 });
+
+for (const scroll of [false, true]) {
+  test(`切回聊天等待正文时，${scroll ? '主动上翻后不恢复旧位置和刻度' : '详情就绪才恢复正文和刻度一次'}`, async t => {
+    const app = fixture(t, assert.fail);
+    app.props.desktopWorkspace = true;
+    const list = app.scroller.value;
+    const history = turns(1, 10);
+    const item = { id: 'body', type: 'userMessage', detailsAvailable: true, detailVersion: 'v1',
+      deferredBody: true, content: [{ type: 'text', text: '提问预览' }] };
+    history[3].items = [item];
+    const readingPlace = { turnId: 'turn-4', rowId: item.id, turnOffset: -20, rowOffset: -20, width: 390 };
+    app.detailReady.add(JSON.stringify(['child', item.id]));
+    await app.activateConversation('parent', 'project', { ...saved(), turns: history, readingPlace });
+    assert.equal(app.restoreCalls.length, 0);
+    assert.equal(app.readingTurn.value, '');
+    assert.equal(list.scrollTop, 582);
+    if (scroll) {
+      app.beginReadingScroll({ deltaY: -90 });
+      list.scrollTop -= 90;
+      app.onScroll();
+    }
+    app.detailReady.add(JSON.stringify(['parent', item.id]));
+    app.scrollBottom();
+    await nextTick();
+    app.scrollBottom();
+    await nextTick();
+    assert.equal(list.scrollTop, scroll ? 492 : 740);
+    assert.equal(app.readingTurn.value, scroll ? '' : 'turn-4');
+    assert.equal(app.restoreCalls.length, scroll ? 0 : 1);
+  });
+}
 
 test('恢复旧位置后，迟到排版仍对齐原文，随后直接滚动不被拉回', async t => {
   const app = fixture(t, () => assert.fail('阅读不发请求'));
@@ -1437,6 +1559,163 @@ test('补页途中离开再回到同一父对话，旧响应与下一帧回调�
   assert.equal(app.scroller.value.scrollTop, 271);
   assert.equal(app.loadingHistory.value, false);
   assert.equal(app.error.value, '');
+});
+
+for (const failed of [false, true]) {
+  test(`定位后切换聊天，旧补页迟到${failed ? '失败' : '成功'}不干扰新聊天的补页、提示和返回位置`, async t => {
+    const previous = deferred();
+    const current = deferred();
+    const requests = [];
+    const app = fixture(t, (url, { signal }) => {
+      requests.push({ url, signal });
+      return requests.length === 1 ? previous.promise : current.promise;
+    });
+    const list = app.scroller.value;
+    app.turns.value = turns(11, 20);
+    app.historyCursor.value = 'before-11';
+    app.locateMessage('turn-16', 'turn-16-row');
+    assert.equal(app.returnPlace.value.turnId, 'turn-11');
+    const oldLoad = app.loadOlder();
+
+    const frame = { ...saved(), turns: turns(3, 12), scrollTop: 480 };
+    frame.turns[2].items = [{ id: 'body', type: 'agentMessage', text: '新聊天的原文' }];
+    await app.activateConversation('parent', 'project', frame);
+    assert.equal(requests[0].signal.aborted, true);
+    assert.equal(app.returnPlace.value, undefined);
+    app.locateMessage('turn-9', 'turn-9-row');
+    const origin = app.returnPlace.value;
+    assert.equal(origin.turnId, 'turn-5');
+    const hitTop = list.scrollTop;
+    const loading = app.loadOlder();
+    app.locateMessage('missing');
+    if (failed) previous.reject(new Error('旧聊天补页失败'));
+    else previous.resolve({ thread: { id: 'child' }, turns: turns(6, 10, 'child-'), nextCursor: 'before-6' });
+    await oldLoad;
+
+    assert.equal(app.turns.value, frame.turns);
+    assert.equal(app.turns.value[2].items[0].text, '新聊天的原文');
+    assert.equal(app.historyCursor.value, 'before-3');
+    assert.equal(app.loadingHistory.value, true);
+    assert.equal(app.historyError.value, '');
+    assert.equal(app.notice.value, '该位置尚未加载，请先加载更早的消息。');
+    assert.equal(app.readingTurn.value, 'turn-9');
+    assert.equal(app.returnPlace.value, origin);
+    assert.equal(list.scrollTop, hitTop);
+    assert.equal(app.restoreCalls.length, 0);
+    const duplicate = app.loadOlder();
+    assert.deepEqual(requests.map(entry => entry.url), [
+      '/api/threads/child/history?items=1&parts=1&cursor=before-11',
+      '/api/threads/parent/history?items=1&parts=1&cursor=before-3',
+    ]);
+    current.resolve(page(1, 2, null));
+    await Promise.all([loading, duplicate]);
+    assert.equal(list.scrollTop, hitTop + 2 * 240);
+    app.returnToReading();
+    assert.equal(list.scrollTop, frame.scrollTop + 2 * 240);
+    assert.equal(app.returnPlace.value, undefined);
+  });
+}
+
+for (const stage of ['补页合并后', '尺寸变化后']) {
+  test(`${stage}切换聊天，旧排版回调不移动新聊天，新聊天仍可对齐命中行并返回最新`, async t => {
+    const app = fixture(t, async () => ({ thread: { id: 'child' }, turns: turns(1, 2), nextCursor: null }));
+    const list = app.scroller.value;
+    app.turns.value = turns(3, 12);
+    app.locateMessage('turn-8', 'turn-8-row');
+    assert.equal(app.returnPlace.value.turnId, 'turn-3');
+    let loading;
+    if (stage === '补页合并后') {
+      app.historyCursor.value = 'before-3';
+      loading = app.loadOlder();
+      // 只让请求返回，切换发生在合并之后、等待排版的 nextTick 之前。
+      await Promise.resolve();
+      assert.equal(app.turns.value[0].id, 'turn-1');
+    } else {
+      list.clientWidth = 640;
+      app.scrollBottom();
+    }
+
+    const switching = app.activateConversation('other', 'project');
+    app.turns.value = turns(1, 10, 'other-');
+    app.locateMessage('other-5', 'other-5-row');
+    const hitTop = list.scrollTop;
+    list.clientWidth = 720;
+    list.scrollTop += 20;
+    await switching;
+    if (loading) await loading;
+    assert.equal(app.restoreCalls.length, 0);
+    assert.equal(list.scrollTop, hitTop + 20);
+    assert.equal(app.readingTurn.value, 'other-5');
+    assert.equal(app.returnPlace.value, 'latest');
+
+    app.scrollBottom();
+    await nextTick();
+    assert.equal(app.restoreCalls.length, 1);
+    assert.equal(list.scrollTop, hitTop);
+    app.returnToReading();
+    await nextTick();
+    assert.equal(list.scrollTop, list.scrollHeight);
+    assert.equal(app.returnPlace.value, undefined);
+  });
+}
+
+test('旧聊天尺寸变化与新聊天首份快照共用一帧时，仍按新聊天跟尾', async t => {
+  const app = fixture(t, assert.fail);
+  const list = app.scroller.value;
+  app.turns.value = turns(1, 10);
+  app.locateMessage('turn-6', 'turn-6-row');
+  list.clientWidth = 640;
+  app.scrollBottom();
+
+  app.openThread({ id: 'parent', title: '父对话' });
+  app.applySnapshot(snapshot(1, 12, null));
+  await nextTick();
+  assert.equal(app.selectedId.value, 'parent');
+  assert.equal(list.scrollTop, list.scrollHeight);
+  assert.equal(app.restoreCalls.length, 0);
+  assert.equal(app.returnPlace.value, undefined);
+  assert.equal(app.newOutput.value, false);
+});
+
+test('连续补页中切换聊天，即使游标相同，旧页失败也不能替换新聊天的错误或重试目标', async t => {
+  const previous = deferred();
+  const attempts = [];
+  const app = fixture(t, async url => {
+    attempts.push(url);
+    if (attempts.length === 1) return page(11, 15, 'before-11');
+    if (attempts.length === 2) return previous.promise;
+    if (attempts.length === 3) throw new Error('当前聊天读取失败');
+    return { thread: { id: 'child' }, turns: turns(6, 10), nextCursor: 'before-6' };
+  });
+  await app.activateConversation('parent', 'project', { ...saved(), turns: turns(3, 8), scrollTop: 0 });
+  app.locateMessage('turn-5', 'turn-5-row');
+  app.applySnapshot(snapshot(16, 20, 'before-16'));
+  await settled();
+  assert.equal(attempts.length, 2);
+  assert.equal(app.returnPlace.value.turnId, 'turn-3');
+
+  await app.activateConversation('child', 'project', {
+    ...saved(), threadId: 'child', thread: { id: 'child' }, turns: turns(11, 20), historyCursor: 'before-11', scrollTop: 240,
+  });
+  app.locateMessage('turn-15', 'turn-15-row');
+  await app.loadOlder();
+  assert.equal(app.historyError.value, '当前聊天读取失败');
+  previous.reject(new Error('旧聊天读取失败'));
+  await settled();
+  assert.equal(app.historyError.value, '当前聊天读取失败');
+  assert.equal(app.returnPlace.value.turnId, 'turn-12');
+  assert.equal(app.historyCursor.value, 'before-11');
+  await Promise.all([app.loadOlder(), app.loadOlder()]);
+  assert.deepEqual(attempts, [
+    '/api/threads/parent/history?items=1&parts=1&cursor=before-16',
+    '/api/threads/parent/history?items=1&parts=1&cursor=before-11',
+    '/api/threads/child/history?items=1&parts=1&cursor=before-11',
+    '/api/threads/child/history?items=1&parts=1&cursor=before-11',
+  ]);
+  assert.equal(app.historyError.value, '');
+  assert.equal(app.historyCursor.value, 'before-6');
+  app.returnToReading();
+  assert.equal(app.scroller.value.scrollTop, 240 + 5 * 240);
 });
 
 test('补页失败保留已读缓存，重连快照沿未完成游标继续，重复轮次保持顺序', async t => {
@@ -1597,6 +1876,144 @@ for (const laterError of ['', '停止操作未完成']) {
     assert.equal(app.submissions.calls.filter(call => call.method === 'POST').length, 1);
   });
 }
+
+test('A 丢回执后切到 B，核对失败和重试期间不覆盖 B 错误，确认后不重发', async t => {
+  const writes = [], ids = [], first = deferred(), retry = deferred();
+  const app = fixture(t, (url, options) => {
+    writes.push([url, JSON.parse(options.body).requestId]);
+    throw new Error('A 丢失回执');
+  }, undefined, url => {
+    ids.push(new URL(url, 'https://example.test').searchParams.get('ids'));
+    return ids.length === 1 ? first.promise : retry.promise;
+  });
+  app.draft.value = 'A 的原稿';
+  const sending = app.send();
+  await settled();
+  const id = writes[0][1];
+  assert.deepEqual(ids, [id]);
+  app.selectedId.value = 'other';
+  app.draft.value = 'B 的草稿';
+  app.error.value = 'B 的已有错误';
+  assert.equal(app.composerAction.value.disabled, false, '首次后台核对不额外锁定 B');
+  first.reject(new Error('全局核对失败'));
+  await sending;
+  assert.match(app.submissions.operationsError.value, /无法核对/);
+  assert.equal(app.composerAction.value.disabled, true);
+  await app.send();
+  assert.equal(app.error.value, 'B 的已有错误');
+  const checking = app.loadOperations();
+  await app.send();
+  assert.equal(app.composerAction.value.disabled, true);
+  assert.equal(app.error.value, 'B 的已有错误');
+  retry.resolve({ operations: [], results: [{ id, target: 'child', kind: 'message', phase: 'accepted' }] });
+  await checking;
+  assert.equal(app.composerAction.value.disabled, false);
+  assert.equal(app.submissions.operationsError.value, '');
+  assert.equal(app.error.value, 'B 的已有错误');
+  assert.equal(app.currentMessageReceipt.value, undefined);
+  assert.equal(app.submissions.messageReceipts.get('child').requestId, id);
+  assert.equal(app.draft.value, 'B 的草稿');
+  assert.equal(app.drafts.child, 'A 的原稿');
+  assert.deepEqual(ids, [id, id]);
+  assert.deepEqual(writes, [['/api/threads/child/messages', id]]);
+});
+
+test('A 的迟到成功回执不清同文新编辑，也不改写 B 的正文阅读位置', async t => {
+  const writes = [], ids = [], checking = deferred();
+  const app = fixture(t, (url, options) => {
+    writes.push([url, JSON.parse(options.body).requestId]);
+    throw new Error('A 回执延迟');
+  }, undefined, url => {
+    ids.push(new URL(url, 'https://example.test').searchParams.get('ids'));
+    return checking.promise;
+  });
+  app.draft.value = 'A 的原稿';
+  const sending = app.send();
+  await settled();
+  const id = writes[0][1];
+  app.draft.value = 'A 的临时改写';
+  app.draft.value = 'A 的原稿';
+  app.selectedId.value = 'other';
+  app.draft.value = 'B 的草稿';
+  app.error.value = 'B 的正文错误';
+  const bTurns = turns(20, 22);
+  app.turns.value = bTurns;
+  app.scroller.value.scrollTop = 417;
+  app.stickToBottom.value = false;
+  app.newOutput.value = true;
+
+  checking.resolve({ operations: [], results: [{ id, target: 'child', kind: 'message', phase: 'accepted' }] });
+  await sending;
+  await settled();
+
+  assert.deepEqual(ids, [id]);
+  assert.equal(app.selectedId.value, 'other');
+  assert.equal(app.draft.value, 'B 的草稿');
+  assert.equal(app.error.value, 'B 的正文错误');
+  assert.equal(app.drafts.child, 'A 的原稿');
+  assert.deepEqual(app.turns.value, bTurns);
+  assert.equal(app.scroller.value.scrollTop, 417);
+  assert.equal(app.stickToBottom.value, false);
+  assert.equal(app.newOutput.value, true);
+  assert.equal(app.currentMessageReceipt.value, undefined);
+  assert.equal(app.submissions.messageReceipts.get('child').requestId, id);
+});
+
+test('同名聊天分别结束等待，A 的迟到失败不覆盖 B 的错误或全局核对失败', async t => {
+  const previous = globalThis.window;
+  globalThis.window = { confirm: () => true };
+  t.after(() => { globalThis.window = previous; });
+  const a = { id: 'saved-operation-0001', target: 'child', kind: 'message', phase: 'unknown' };
+  const b = { ...a, id: 'saved-operation-0002', target: 'other' };
+  const closing = deferred();
+  let rows = [a, b], offline = false;
+  const app = fixture(t, assert.fail, undefined, url => {
+    if (url === '/api/operations/' + a.id) return closing.promise;
+    if (url === '/api/operations/' + b.id) {
+      rows = [a];
+      return { closed: true };
+    }
+    if (offline) throw new Error('全局核对失败');
+    return { operations: rows };
+  });
+  await app.loadOperations();
+  assert.notEqual(app.operationLabel(a), app.operationLabel(b), '列表外的操作可区分');
+  app.threads.value = rows.map(row => ({ id: row.target, title: '同名聊天' }));
+  assert.notEqual(app.operationLabel(a), app.operationLabel(b));
+  assert.match(app.operationLabel(a), /同名聊天/);
+  app.draft.value = 'A 原稿';
+  const pending = app.submissions.closeOperation(app.currentOperation.value);
+  app.selectedId.value = b.target;
+  app.draft.value = 'B 原稿';
+  app.error.value = 'B 的已有错误';
+  offline = true;
+  await app.loadOperations();
+  const globalError = app.submissions.operationsError.value;
+  assert.match(globalError, /无法核对/);
+  closing.reject(new Error('A 结束等待失败'));
+  await pending;
+  assert.equal(app.submissions.operationsError.value, globalError);
+  assert.equal(app.currentOperation.value.id, b.id);
+  assert.equal(app.currentOperation.value.actionError, undefined);
+  await app.send();
+  assert.equal(app.error.value, 'B 的已有错误');
+  offline = false;
+  await app.loadOperations();
+  assert.equal(app.submissions.operationsError.value, '');
+  assert.equal(app.composerAction.value.disabled, true);
+  await app.submissions.closeOperation(app.currentOperation.value);
+  assert.equal(app.currentOperation.value, undefined);
+  assert.equal(app.composerAction.value.disabled, false);
+  assert.equal(app.draft.value, 'B 原稿');
+  app.selectedId.value = a.target;
+  assert.equal(app.currentOperation.value.actionError, 'A 结束等待失败');
+  assert.equal(app.composerAction.value.disabled, true);
+  assert.equal(app.draft.value, 'A 原稿');
+  assert.deepEqual(app.submissions.calls.filter(call => call.method === 'POST'), [a, b].map(row => ({
+    url: '/api/operations/' + row.id, method: 'POST', body: { confirm: 'close-unknown' },
+  })));
+  assert.deepEqual(app.submissions.calls.filter(call => call.method === 'GET').map(call => call.url), Array(4).fill('/api/operations'));
+});
 
 test('自动核对不抢占启动和手动核对，隐藏恢复共用在途，旧结果不解开新等待且失败可重试', async t => {
   const queries = [];
@@ -1940,6 +2357,7 @@ test('离开底部即提供返回入口，阅读时保留位置，点击后立�
 
 test('连续定位保留最初读处，提问刻度跟随命中行，回最新和切会话清除定位', async t => {
   const app = fixture(t, () => assert.fail('查找只读已加载内容'));
+  app.props.desktopWorkspace = true;
   app.turns.value = turns(1, 20);
   const list = app.scroller.value;
   list.scrollTop = 820;
@@ -1951,6 +2369,7 @@ test('连续定位保留最初读处，提问刻度跟随命中行，回最新�
   app.locateMessage('turn-2', 'turn-2-row');
   app.returnToReading();
   assert.equal(list.scrollTop, 820);
+  assert.equal(app.readingTurn.value, 'turn-4', '回到刚才立即恢复原提问刻度');
   assert.equal(app.returnPlace.value, undefined);
   app.locateMessage('turn-5', 'turn-5-row');
   app.jumpToLatest({ type: 'click' });
@@ -1967,6 +2386,347 @@ test('连续定位保留最初读处，提问刻度跟随命中行，回最新�
   await settled();
   assert.equal(app.returnPlace.value, undefined);
   assert.equal(app.readingTurn.value, '');
+});
+
+test('详情换版尚未挂载时保留回到刚才记录，重试后才恢复并清理记录', t => {
+  const app = fixture(t, () => assert.fail('详情定位不应发请求'));
+  const item = {
+    id: 'item:with:colon', type: 'agentMessage', text: '当前预览', detailsAvailable: true,
+    deferredText: { version: 'body-v2', length: 1000000, tail: '流式尾段' }, detailVersion: 'body-v2',
+  };
+  app.turns.value = [{ id: 'turn-1', status: 'completed', items: [item] }, ...turns(2, 3)];
+  const list = app.scroller.value;
+  app.onScroll();
+  app.locateMessage('turn-1', item.id);
+  const saved = app.returnPlace.value;
+  app.missingRows.add(item.id);
+  app.returnToReading();
+  assert.equal(app.returnPlace.value, saved, '详情行未挂载时不应消耗返回记录');
+  assert.equal(app.notice.value, '正文仍在加载，请稍后重试。');
+
+  app.missingRows.delete(item.id);
+  app.returnToReading();
+  assert.equal(app.returnPlace.value, saved, '详情行恢复但版本未就绪时仍应保留返回记录');
+  assert.equal(app.notice.value, '正文仍在加载，请稍后重试。');
+
+  app.detailReady.add(JSON.stringify(['child', item.id]));
+  app.returnToReading();
+  assert.equal(app.returnPlace.value, undefined);
+  assert.equal(app.notice.value, '');
+  assert.ok(app.restoreCalls.length > 0);
+  assert.equal(list.scrollTop, 0);
+
+  app.returnPlace.value = saved;
+  app.notice.value = '委派请求仍在处理中';
+  app.returnToReading();
+  assert.equal(app.notice.value, '委派请求仍在处理中', '成功恢复不能清掉其他来源的提示');
+});
+
+function searchDuringReadingRetry(t) {
+  const app = fixture(t, assert.fail);
+  const item = { id: 'body', type: 'agentMessage', text: '原聊天预览', detailsAvailable: true,
+    deferredText: { version: 'v1', length: 10000, tail: '尾段' }, detailVersion: 'v1' };
+  app.turns.value = [{ id: 'turn-1', status: 'completed', items: [item] }, ...turns(2, 10)];
+  app.locateMessage('turn-5', 'turn-5-row');
+  app.returnToReading();
+  assert.equal(app.notice.value, '正文仍在加载，请稍后重试。');
+  app.toggleSearch();
+  app.search.value = '聊天';
+  return { app, item };
+}
+
+test('正文等待期间重开正在退出的搜索，取消后仍能在原聊天重试', async t => {
+  const { app, item } = searchDuringReadingRetry(t);
+  const origin = app.returnPlace.value;
+  app.selectSearchThread({ id: 'discarded', title: '原选择' });
+  app.toggleSearch();
+  app.closeSearch();
+  app.scrollBottom();
+  app.finishSearchClose();
+  app.detailReady.add(JSON.stringify(['child', item.id]));
+  assert.equal(app.selectedId.value, 'child');
+  assert.equal(app.returnPlace.value, origin);
+  app.returnToReading();
+  await nextTick();
+  assert.equal(app.scroller.value.scrollTop, 0);
+  assert.equal(app.restoreCalls.length, 1);
+  assert.equal(app.notice.value, '');
+});
+
+for (const [action, navigate] of [
+  ['直接选择', app => app.selectSearchThread({ id: 'other', title: '新聊天' })],
+  ['重开后换选', app => {
+    app.selectSearchThread({ id: 'discarded', title: '原选择' });
+    app.toggleSearch();
+    app.selectSearchThread({ id: 'other', title: '新聊天' });
+  }],
+  ['取消后再次进入搜索', app => {
+    app.closeSearch();
+    app.finishSearchClose();
+    app.toggleSearch();
+    assert.equal(app.search.value, '');
+    app.search.value = '新聊天';
+    app.selectSearchThread({ id: 'other', title: '新聊天' });
+  }],
+  ['通知替换搜索结果', app => {
+    app.selectSearchThread({ id: 'discarded', title: '原选择' });
+    app.openNotifiedThread('other');
+    assert.equal(app.returnToSearch.value, false);
+  }],
+  ['直接取消后通知替换待执行的历史导航', app => {
+    app.closeSearch();
+    void app.activateConversation('parent', 'project', saved());
+    app.openNotifiedThread('other');
+  }],
+]) {
+  test(`正文等待期间${action}，只进入新聊天一次并保留独立定位和短屏上翻`, async t => {
+    const { app, item } = searchDuringReadingRetry(t);
+    const list = app.scroller.value;
+    const origin = app.returnPlace.value;
+    const selected = [];
+    t.after(watch(app.selectedId, id => selected.push(id), { flush: 'sync' }));
+    navigate(app);
+    assert.deepEqual(selected, [], '面板释放焦点前不切换聊天');
+    assert.equal(app.returnPlace.value, origin);
+    assert.equal(app.notice.value, '正文仍在加载，请稍后重试。');
+    app.scrollBottom();
+    app.finishSearchClose();
+    app.detailReady.add(JSON.stringify(['child', item.id]));
+    assert.deepEqual(selected, ['other']);
+    assert.equal(app.returnPlace.value, undefined);
+    assert.equal(app.notice.value, '');
+    app.turns.value = [{ id: 'turn-1', status: 'completed', items: [{ ...item, text: '新聊天预览' }] }, ...turns(2, 10)];
+    list.scrollTop = list.scrollHeight - list.clientHeight;
+    app.onScroll();
+    app.beginReadingScroll({ deltaY: -200 });
+    list.scrollTop = 0;
+    app.onScroll();
+    app.locateMessage('turn-6', 'turn-6-row');
+    app.returnToReading();
+    await nextTick();
+    assert.equal(app.restoreCalls.length, 0);
+    assert.equal(app.notice.value, '正文仍在加载，请稍后重试。');
+    assert.equal(app.returnPlace.value.rowId, 'body');
+    app.scrollBottom();
+    app.beginReadingScroll({ deltaY: -80 });
+    list.clientHeight = 260;
+    list.clientWidth = 720;
+    list.scrollTop -= 80;
+    const readingTop = list.scrollTop;
+    app.onScroll();
+    await nextTick();
+    assert.equal(list.scrollTop, readingTop);
+    assert.equal(app.restoreCalls.length, 0);
+    assert.equal(app.turns.value[0].items[0].text, '新聊天预览');
+    app.detailReady.add(JSON.stringify(['other', item.id]));
+    app.returnToReading();
+    app.returnToReading();
+    await nextTick();
+    assert.equal(list.scrollTop, 0);
+    assert.equal(app.restoreCalls.length, 1);
+    assert.deepEqual(selected, ['other']);
+    assert.equal(app.notice.value, '');
+    assert.equal(app.returnPlace.value, undefined);
+  });
+}
+
+test('浏览器历史替换未打开的搜索结果，只恢复目标正文，回列表不重开旧搜索', async t => {
+  const { app } = searchDuringReadingRetry(t);
+  app.selectSearchThread({ id: 'discarded', title: '原选择' });
+  const readingPlace = { turnId: 'turn-4', rowId: 'turn-4-row', turnOffset: -20, rowOffset: -20, width: 390 };
+  await app.activateConversation('parent', 'project', { ...saved(), turns: turns(1, 10), readingPlace });
+  assert.equal(app.selectedId.value, 'child');
+  app.scrollBottom();
+  app.finishSearchClose();
+  await nextTick();
+  assert.equal(app.selectedId.value, 'parent');
+  assert.equal(app.returnPlace.value, undefined);
+  assert.equal(app.notice.value, '');
+  assert.equal(app.scroller.value.scrollTop, 740);
+  assert.equal(app.readingTurn.value, 'turn-4');
+  assert.equal(app.restoreCalls.length, 1);
+  await app.activateConversation('', 'project');
+  assert.equal(app.searchOpen.value, false);
+});
+
+for (const desktop of [false, true]) {
+  test(`搜索结果实际打开后返回列表，${desktop ? '桌面关闭搜索并清空查询' : '手机保留关键词且不主动弹键盘'}`, async t => {
+    const app = fixture(t, assert.fail);
+    app.props.desktopWorkspace = desktop;
+    app.openProjects();
+    app.toggleSearch();
+    app.search.value = '目标';
+    app.selectSearchThread({ id: 'other', title: '目标聊天' });
+    app.finishSearchClose();
+    await nextTick();
+    assert.equal(app.selectedId.value, 'other');
+    await app.activateConversation('', 'project');
+    assert.equal(app.searchOpen.value, !desktop);
+    assert.equal(app.search.value, desktop ? '' : '目标');
+    if (!desktop) assert.equal(app.searchAutofocus.value, false);
+  });
+}
+
+test('搜索退场期间退出登录，面板卸载后新会话的通知无需等待旧关闭回调', async t => {
+  const app = fixture(t, assert.fail);
+  app.toggleSearch();
+  app.closeSearch();
+  app.openNotifiedThread('discarded');
+  assert.equal(app.selectedId.value, 'child');
+  app.authenticated.value = false;
+  await nextTick();
+  app.toggleSearch();
+  assert.equal(app.searchOpen.value, false, '登录页面没有可接收关闭回调的搜索面板');
+  app.authenticated.value = true;
+  await nextTick();
+  app.openNotifiedThread('other');
+  assert.equal(app.selectedId.value, 'other');
+});
+
+test('重开搜索再关闭时保留搜索结果以外的聊天导航', async t => {
+  const app = fixture(t, assert.fail);
+  app.toggleSearch();
+  await app.activateConversation('parent', 'project', saved());
+  app.toggleSearch();
+  app.closeSearch();
+  app.finishSearchClose();
+  await nextTick();
+  assert.equal(app.selectedId.value, 'parent');
+  assert.equal(app.scroller.value.scrollTop, saved().scrollTop);
+});
+
+for (const [action, newerNotice] of [['回到最新消息', ''], ['回到最新消息', '已发送委派请求'], ['切换聊天', '']]) {
+  test(`正文等待期间${action}，${newerNotice ? '保留新的委派通知' : '清除过期提示'}`, async t => {
+    const app = fixture(t, () => assert.fail('放弃阅读定位不应发请求'));
+    const origin = { id: 'turn-1', status: 'completed', items: [{ id: 'body', type: 'agentMessage', text: '原正文' }] };
+    app.turns.value = [origin, ...turns(2, 8)];
+    app.locateMessage('turn-4', 'turn-4-row');
+    app.turns.value = [{ ...origin, itemsPartial: true, items: [] }, ...turns(2, 8)];
+    app.returnToReading();
+    app.scrollBottom();
+    await nextTick();
+    assert.equal(app.returnPlace.value.rowId, 'body', '自动排版不能取消回到刚才');
+    assert.equal(app.notice.value, '正文仍在加载，请稍后重试。');
+
+    if (newerNotice) app.notice.value = newerNotice;
+    if (action === '切换聊天') {
+      await app.activateConversation('other', 'project');
+      assert.equal(app.selectedId.value, 'other');
+    } else {
+      app.jumpToLatest({ type: 'click' });
+      assert.equal(app.stickToBottom.value, true);
+    }
+    assert.equal(app.returnPlace.value, undefined);
+    assert.equal(app.readingTurn.value, '');
+    assert.equal(app.notice.value, newerNotice);
+  });
+}
+
+test('列表重进同一聊天时首次恢复不因同尺寸已恢复锚点跳过', async t => {
+  const app = fixture(t, () => assert.fail('恢复阅读位置不应发请求'));
+  app.turns.value = turns(1, 8);
+  app.scroller.value.scrollTop = 480;
+  app.onScroll();
+  app.openProjects();
+  const frame = app.capture();
+  app.restoreHistoryAnchor();
+  const before = app.restoreCalls.length;
+  await app.activateConversation('child', 'project', frame);
+  assert.equal(app.restoreCalls.length, before + 1);
+});
+
+test('旧 activity/images 分组行优先回退，冒号 ID 与普通缺行仍保留未就绪状态', t => {
+  const app = fixture(t, () => assert.fail('分组回退不应发请求'));
+  const item = { id: 'item:with:colon', type: 'commandExecution', text: '已渲染命令' };
+  app.turns.value = [{ id: 'turn-1', status: 'completed', itemsPartial: true, items: [item] }, ...turns(2, 3)];
+  const list = app.scroller.value;
+  const place = { turnId: 'turn-1', turnOffset: 0, rowOffset: 0, width: 390 };
+  for (const prefix of ['activity:', 'images:']) {
+    const groupedPlace = { ...place, rowId: prefix + item.id };
+    assert.equal(app.readingPlaceState(list, groupedPlace), 'ready', '当前分组行已有已渲染正文');
+    app.missingRows.add(groupedPlace.rowId);
+    assert.equal(app.readingPlaceState(list, groupedPlace), 'fallback', '旧分组行不受 itemsPartial 阻塞');
+    app.returnPlace.value = groupedPlace;
+    app.returnToReading();
+    assert.equal(app.returnPlace.value, undefined);
+    assert.equal(app.notice.value, '');
+    app.missingRows.delete(groupedPlace.rowId);
+  }
+
+  const ordinaryPlace = { ...place, rowId: item.id };
+  app.missingRows.add(item.id);
+  app.returnPlace.value = ordinaryPlace;
+  assert.equal(app.readingPlaceState(list, ordinaryPlace), 'pending', '普通行缺失且条目仍可能在部分快照中');
+  app.returnToReading();
+  assert.equal(app.returnPlace.value, ordinaryPlace);
+  assert.equal(app.notice.value, '正文仍在加载，请稍后重试。');
+  app.turns.value[0].itemsPartial = false;
+  app.returnPlace.value = ordinaryPlace;
+  assert.equal(app.readingPlaceState(list, ordinaryPlace), 'fallback', '完整快照中的卸载普通行应回退到幸存轮次');
+  app.returnToReading();
+  assert.equal(app.returnPlace.value, undefined);
+  assert.equal(app.notice.value, '');
+});
+
+test('补页失败仍保留部分轮次的返回记录，完整轮次只剩隐藏内容时才放弃定位', async t => {
+  const older = deferred();
+  const app = fixture(t, () => older.promise);
+  const original = { id: 'turn-1', status: 'completed', items: [{ id: 'body', type: 'agentMessage', text: '原正文' }] };
+  app.turns.value = [original, ...turns(2, 8)];
+  app.historyCursor.value = 'before-1';
+  app.locateMessage('turn-5', 'turn-5-row');
+  const place = app.returnPlace.value;
+  const list = app.scroller.value;
+  const findTurn = list.querySelector.bind(list);
+  list.querySelector = selector => selector === '[data-history-turn="turn-1"]' ? null : findTurn(selector);
+  const hidden = { ...original, items: [{ id: 'internal', type: 'reasoning' }] };
+  const loading = app.loadOlder();
+  app.turns.value = [hidden, ...turns(2, 8)];
+  app.returnToReading();
+  assert.equal(app.returnPlace.value, place);
+  older.reject(new Error('历史读取失败'));
+  await loading;
+  for (const turn of [original, { ...hidden, itemsPartial: true }, { ...hidden, status: 'inProgress' },
+    { ...hidden, plan: { steps: [{ step: '整理', status: 'completed' }] } }]) {
+    app.turns.value = [turn, ...turns(2, 8)];
+    app.returnToReading();
+    assert.equal(app.returnPlace.value, place);
+    assert.equal(app.notice.value, '正文仍在加载，请稍后重试。');
+  }
+  app.turns.value = [hidden, ...turns(2, 8)];
+  app.returnToReading();
+  assert.equal(app.returnPlace.value, undefined);
+  assert.equal(app.notice.value, '原位置已变化，请重新定位。');
+  assert.equal(app.restoreCalls.length, 0);
+  assert.equal(app.historyError.value, '历史读取失败');
+  assert.equal(app.historyCursor.value, 'before-1');
+});
+
+test('目标条目稳定移除后回到幸存轮次，重复恢复不再次定位同一尺寸内容', async t => {
+  const app = fixture(t, () => assert.fail('稳定移除只使用当前正文'));
+  app.turns.value = [{ id: 'turn-1', status: 'completed', items: [{ id: 'item-1', type: 'commandExecution' }] }, ...turns(2, 3)];
+  const list = app.scroller.value;
+  app.onScroll();
+  app.locateMessage('turn-1', 'item-1');
+  app.missingRows.add('item-1');
+  app.turns.value[0].items = [];
+  app.returnToReading();
+  assert.equal(app.returnPlace.value, undefined);
+  assert.equal(app.notice.value, '');
+
+  app.openProjects();
+  const frame = {
+    threadId: 'child', projectId: 'project', thread: null, turns: turns(1, 2), historyCursor: null,
+    scrollTop: 20, readingPlace: { turnId: 'turn-1', turnOffset: 0, rowOffset: 0, width: 390 }, stickToBottom: false, newOutput: true,
+  };
+  const before = app.restoreCalls.length;
+  await app.activateConversation('child', 'project', frame);
+  list.scrollTop = 0;
+  const after = app.restoreCalls.length;
+  assert.equal(after, before + 1, '稳定移除后的首次恢复应只调用一次定位');
+  app.restoreHistoryAnchor();
+  app.restoreHistoryAnchor();
+  assert.equal(app.restoreCalls.length, after, '同一尺寸和内容不重复执行阅读定位');
 });
 
 test('图片短评按附件和标注的顺序随原图发出，不覆盖正文', async t => {

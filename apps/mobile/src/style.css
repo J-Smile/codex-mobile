@@ -426,6 +426,7 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .welcome-enter-from { opacity: 0; transform: translateY(6px); }
 .welcome-leave-to { opacity: 0; }
 .error-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--error); background: color-mix(in srgb, var(--error) 8%, var(--page)); padding: 4px 12px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.navigation-pane .operation-list { display: block; max-height: 28dvh; overflow: auto; overflow-wrap: anywhere; }
 .error-banner > span { flex: 1; min-width: 0; }
 .error-banner .text-button { flex: none; min-width: 44px; min-height: 44px; padding: 0 8px; color: inherit; font-size: 13px; }
 .error-banner .icon-button { color: inherit; }

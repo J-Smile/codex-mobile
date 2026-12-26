@@ -23,7 +23,8 @@ function fixture(t, desktop = false) {
     },
   });
   const module = { exports: {} };
-  const document = { addEventListener() {}, removeEventListener() {} };
+  const body = {};
+  const document = { body, activeElement: body, addEventListener() {}, removeEventListener() {} };
   const imports = {
     vue: { ...vue, onBeforeUnmount: callback => t.after(callback) },
     './itemPresentation': presentation, './preview/markdownRenderThrottle': markdown,
@@ -36,7 +37,7 @@ function fixture(t, desktop = false) {
   const icon = () => vue.h('svg');
   const view = { ...module.exports.default, template: descriptor.template.content, setup: () => ({ ...nav }),
     components: { Search: icon, X: icon, ArrowLeft: icon } };
-  return { nav, props, details, reads, events, render: () => renderToString(vue.createSSRApp(view, props)) };
+  return { nav, props, details, reads, events, document, render: () => renderToString(vue.createSSRApp(view, props)) };
 }
 
 function message(id, type = 'agentMessage') {
@@ -80,8 +81,67 @@ test('桌面提问刻度与查找共享正文，尾轮更新和迟到详情只�
   assert.deepEqual(nav.results.value, []);
 });
 
+test('桌面查找实时接收提问和回复，隐藏刻度在关闭时才同步新提问和阅读位置', async t => {
+  const { props, nav } = fixture(t, true);
+  const question = id => ({ id, items: [{ id: 'q-' + id, type: 'userMessage', content: [{ type: 'text', text: id }] }] });
+  props.turns = [question('a'), question('b')];
+  await vue.nextTick();
+  const rail = nav.prompts.value;
+  assert.equal(nav.current.value.rowId, 'q-b');
+  await nav.find(true);
+  props.turns = [...props.turns, question('c')];
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value.map(row => row.rowId), ['q-c', 'q-b', 'q-a']);
+  assert.equal(nav.prompts.value, rail);
+  nav.all.value = true;
+  props.readingTurn = 'a';
+  props.turns = [...props.turns, { id: 'live', items: [{ id: 'reply', type: 'agentMessage', text: '新回复' }] }];
+  await vue.nextTick();
+  assert.equal(nav.results.value[0].rowId, 'reply');
+  assert.equal(nav.prompts.value, rail);
+  nav.close();
+  await vue.nextTick();
+  assert.deepEqual(nav.prompts.value.map(row => row.rowId), ['q-a', 'q-b', 'q-c']);
+  assert.equal(nav.current.value.rowId, 'q-a');
+});
+
+test('流式尾轮未命中时保留结果列表，命中后只增加新摘录，换词或补齐旧详情重新匹配', async t => {
+  const { props, nav, details } = fixture(t);
+  const old = { id: 'old', items: [message('a'), message('b')] };
+  const live = text => ({ id: 'live', items: [{ id: 'c', type: 'agentMessage', text }] });
+  details.set('a', { text: '旧正文里的 KEY' });
+  props.turns = [old, live('正在生成')];
+  await nav.find();
+  nav.query.value = 'key';
+  await vue.nextTick();
+  const original = nav.results.value;
+  assert.deepEqual(original.map(row => row.match), ['KEY']);
+  const reread = [];
+  for (const row of nav.rows.value.filter(row => row.turnId === 'old')) {
+    const text = row.text;
+    Object.defineProperty(row, 'text', { get() { reread.push(row.rowId); return text; } });
+  }
+  props.turns = [old, live('正在生成回复')];
+  await vue.nextTick();
+  assert.equal(nav.results.value, original);
+  props.turns = [old, live('回复带有 key')];
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value.map(row => row.rowId), ['c', 'a']);
+  assert.equal(nav.results.value[1], original[0]);
+  assert.deepEqual(reread, [], '旧轮命中和未命中的两条正文都不应重读');
+  assert.equal(nav.cursor.value, 1);
+  details.set('b', { text: '补齐的 Key' });
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value.map(row => row.match), ['key', 'Key', 'KEY']);
+  assert.equal(nav.cursor.value, 2);
+  nav.query.value = '补齐';
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value.map(row => row.rowId), ['b']);
+  assert.equal(nav.cursor.value, 0);
+});
+
 test('手机查找中新增命中不改变键盘目标，关闭后停止提取，重开读取当前版本', async t => {
-  const { props, nav, details, reads, events } = fixture(t);
+  const { props, nav, details, reads, events, render } = fixture(t);
   props.turns = ['a', 'b', 'c'].map(id => ({ id: 'turn-' + id, items: [message(id)] }));
   details.set('a', { text: '回复 A' });
   details.set('b', { text: '回复 B' });
@@ -95,6 +155,14 @@ test('手机查找中新增命中不改变键盘目标，关闭后停止提取�
   details.set('c', { text: '回复 C' });
   await vue.nextTick();
   assert.equal(nav.cursor.value, 2);
+  const html = await render();
+  assert.match(html, /aria-controls="chat-find-results"/);
+  assert.match(html, /id="chat-find-results"[^>]*role="listbox"/);
+  assert.match(html, /aria-activedescendant="chat-find-result-2"/);
+  const selected = html.match(/<button\b[^>]*aria-selected="true"[^>]*>/g);
+  assert.equal(selected?.length, 1);
+  assert.match(selected[0], /role="option"/);
+  assert.match(selected[0], /id="chat-find-result-2"/);
   nav.keys({ key: 'Enter', preventDefault() {} });
   assert.deepEqual(events, [['locate', 'turn-a', 'a']]);
   await vue.nextTick();
@@ -109,6 +177,57 @@ test('手机查找中新增命中不改变键盘目标，关闭后停止提取�
   await vue.nextTick();
   assert.equal(nav.cursor.value, 0);
   assert.equal(nav.results.value[0].rowId, 'c');
+});
+
+test('关闭期间插入新命中，重开仍保留同一轮的键盘目标和回车后的下一条', async t => {
+  const { nav, props, events } = fixture(t);
+  const turn = id => ({ id, items: [{ type: 'agentMessage', id: 'reply', text: '命中 ' + id }] });
+  props.turns = ['a', 'b', 'c'].map(turn);
+  await nav.find();
+  nav.query.value = '命中';
+  await vue.nextTick();
+  nav.keys({ key: 'ArrowDown', preventDefault() {} });
+  nav.close();
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value, []);
+  props.turns = [...props.turns, turn('d')];
+  await nav.find();
+  assert.equal(nav.results.value[nav.cursor.value].turnId, 'b');
+  nav.keys({ key: 'Enter', preventDefault() {} });
+  await vue.nextTick();
+  props.turns = [...props.turns, turn('e')];
+  await nav.find();
+  assert.equal(nav.results.value[nav.cursor.value].turnId, 'a');
+  nav.keys({ key: 'Enter', preventDefault() {} });
+  assert.deepEqual(events, [['locate', 'b', 'reply'], ['locate', 'a', 'reply']]);
+});
+
+test('桌面重开时原命中已消失、范围改变或查询为空都从首条开始', async t => {
+  const { nav, props } = fixture(t, true);
+  const turn = id => ({ id, items: [{ type: 'userMessage', id: 'q', content: [{ type: 'text', text: '提问 ' + id }] }] });
+  props.turns = ['a', 'b', 'c'].map(turn);
+  await nav.find(true);
+  nav.query.value = '提问';
+  await vue.nextTick();
+  nav.keys({ key: 'ArrowDown', preventDefault() {} });
+  nav.close();
+  await vue.nextTick();
+  props.turns = [turn('a'), turn('c')];
+  await vue.nextTick();
+  await nav.find(true);
+  assert.equal(nav.results.value[nav.cursor.value].turnId, 'c');
+  nav.keys({ key: 'ArrowDown', preventDefault() {} });
+  nav.close();
+  await vue.nextTick();
+  await nav.find();
+  assert.equal(nav.cursor.value, 0);
+  nav.query.value = '';
+  await vue.nextTick();
+  nav.keys({ key: 'ArrowDown', preventDefault() {} });
+  nav.close();
+  await vue.nextTick();
+  await nav.find();
+  assert.equal(nav.cursor.value, 0);
 });
 
 test('更改关键词和范围从首条开始，相同消息编号按轮次定位，Shift+Enter 从头回绕', async t => {
@@ -134,6 +253,55 @@ test('更改关键词和范围从首条开始，相同消息编号按轮次定�
   assert.deepEqual(events, [['locate', 'first', 'q']]);
 });
 
+test('首条仍被选中时换词和切换范围重新显示命中，流式追加未命中时不打断浏览', async t => {
+  const { nav, props } = fixture(t);
+  props.turns = [{ id: 'turn', items: [
+    { type: 'userMessage', id: 'q', content: [{ type: 'text', text: '目标提问' }] },
+    { type: 'agentMessage', id: 'a', text: '目标回复' },
+    { type: 'agentMessage', id: 'b', text: '其他回复' },
+  ] }];
+  const revealed = [];
+  nav.root.value = {
+    querySelector(selector) {
+      assert.equal(selector, '.match-current');
+      return { scrollIntoView() { revealed.push(nav.results.value[nav.cursor.value].rowId); } };
+    },
+  };
+  await nav.find();
+  nav.query.value = '目标';
+  await vue.nextTick();
+  props.turns = [...props.turns, { id: 'live', items: [{ id: 'c', type: 'agentMessage', text: '生成中' }] }];
+  await vue.nextTick();
+  nav.all.value = false;
+  await vue.nextTick();
+  assert.deepEqual(revealed, ['b', 'a', 'q']);
+});
+
+test('关闭查找只在焦点空闲时返回入口，立即重开或卸载不抢焦点', async t => {
+  const { nav, document } = fixture(t);
+  nav.root.value = { querySelector() {} };
+  const focused = [];
+  const first = { isConnected: true, focus(options) { focused.push(['first', options]); } };
+  const second = { isConnected: true, focus(options) { focused.push(['second', options]); } };
+  await nav.find(false, first);
+  nav.close(true);
+  await vue.nextTick();
+  assert.deepEqual(focused, [['first', { preventScroll: true }]]);
+  focused.length = 0;
+  await nav.find(false, first);
+  nav.close(true);
+  document.activeElement = second;
+  await vue.nextTick();
+  document.activeElement = document.body;
+  await nav.find(false, first);
+  nav.close(true);
+  await nav.find(true, second);
+  nav.close(true);
+  nav.root.value = null;
+  await vue.nextTick();
+  assert.deepEqual(focused, []);
+});
+
 test('加载历史失败时显示错误和重试，恢复后才提示没有匹配的正文', async t => {
   const { props, nav, render } = fixture(t);
   props.error = '历史读取失败';
@@ -141,6 +309,7 @@ test('加载历史失败时显示错误和重试，恢复后才提示没有匹�
   const failed = await render();
   assert.match(failed, /历史读取失败/);
   assert.match(failed, /重试加载历史/);
+  assert.doesNotMatch(failed, /aria-activedescendant|role="option"/);
   assert.doesNotMatch(failed, /没有匹配/);
   props.error = '';
   assert.match(await render(), /没有匹配的正文/);

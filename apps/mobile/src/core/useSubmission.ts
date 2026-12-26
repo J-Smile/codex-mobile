@@ -21,6 +21,7 @@ export interface PendingOperation {
 }
 type Identity = { requestId: string };
 type OperationResponse = { operations: PendingOperation[]; results?: PendingOperation[] };
+type TrackedOperation = PendingOperation & { actionError?: string };
 interface SubmissionContext {
   resuming: boolean;
   capable?: boolean;
@@ -34,7 +35,21 @@ interface SubmissionContext {
 
 export function useSubmission(readContext: (target: string) => SubmissionContext) {
   // 绑定本次页面的电脑；异步回执不能写进后来选择的电脑。
-  const storageKey = desktopStorageKey('codex-mobile-pending-v2');
+  const pendingKey = 'codex-mobile-pending-v2';
+  const storageKey = desktopStorageKey(pendingKey);
+  // 新建页没有聊天订阅。浏览器明确离线时暂停远端创建，本机回环仍可用。
+  const networkOffline = ref(false);
+  const browser = globalThis.window;
+  if (browser?.location && !['localhost', '127.0.0.1', '[::1]'].includes(browser.location.hostname)) {
+    const syncNetwork = () => { networkOffline.value = browser.navigator.onLine === false; };
+    syncNetwork();
+    browser.addEventListener('offline', syncNetwork);
+    browser.addEventListener('online', syncNetwork);
+    onScopeDispose(() => {
+      browser.removeEventListener('offline', syncNetwork);
+      browser.removeEventListener('online', syncNetwork);
+    });
+  }
   const identities = reactive(new Map<string, Identity>());
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
@@ -49,8 +64,8 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
   const pendingSends = reactive(new Set<string>());
   const notDispatched = reactive(new Set<string>());
   const messageReceipts = reactive(new Map<string, { requestId: string; queued: boolean; visible: boolean }>());
-  const unresolvedOperations = ref<PendingOperation[]>([]);
-  const recoveredCreations = ref<PendingOperation[]>([]);
+  const unresolvedOperations = ref<TrackedOperation[]>([]);
+  const recoveredCreations = ref<TrackedOperation[]>([]);
   const operationsReady = ref(false);
   const operationsError = ref('');
   let lifetime = new AbortController();
@@ -66,6 +81,11 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
     catch (failure) { identities.set(target, { requestId: id }); throw failure; }
   }
 
+  function setActionError(rows: TrackedOperation[], operation: PendingOperation, message: string) {
+    const current = rows.find(row => row.id === operation.id && row.target === operation.target && row.phase === operation.phase);
+    if (current) current.actionError = message;
+  }
+
   async function loadOperations(submission?: { target: string; requestId: string }): Promise<void> {
     const version = revision;
     const query = ++querySequence;
@@ -79,6 +99,7 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
       const responses: OperationResponse[] = [];
       if (!saved.length) responses.push(await request<OperationResponse>('/api/operations', { signal }));
       for (let offset = 0; offset < saved.length; offset += 100) {
+        if (stale()) return;
         const ids = saved.slice(offset, offset + 100).map(([, identity]) => identity.requestId).join(',');
         responses.push(await request<OperationResponse>('/api/operations?ids=' + encodeURIComponent(ids), { signal }));
       }
@@ -116,7 +137,15 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
             || { id, target, kind: target.startsWith('new:') ? 'create' : 'message', phase: 'unknown', localOnly: true });
         }
       }
-      unresolvedOperations.value = [...pending.values()];
+      // 核对其他操作时保留原行的失败。终态或换号后不再沿用。
+      const unresolved = [...pending.values()];
+      for (const row of unresolvedOperations.value) {
+        if (row.actionError) setActionError(unresolved, row, row.actionError);
+      }
+      for (const row of recoveredCreations.value) {
+        if (row.actionError) setActionError(recovered, row, row.actionError);
+      }
+      unresolvedOperations.value = unresolved;
       recoveredCreations.value = recovered;
       operationsReady.value = !oldServer;
       operationsError.value = oldServer ? '电脑版本不支持查询已完成的操作，请更新电脑端后重新核对；草稿已保留。' : '';
@@ -143,7 +172,8 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
     if (state.firstTurnPending) return '正在核对新聊天首轮，请稍候。';
     if (state.capable === undefined) return '正在核对当前连接能力，请稍候，草稿会保留。';
     if (state.capable !== true) return '当前连接暂不支持此操作，草稿会保留。';
-    if (!state.connected) return '连接恢复后可发送，草稿已保留。';
+    if (!state.connected || desktopStorageKey(pendingKey) !== storageKey
+      || (target.startsWith('new:') && networkOffline.value)) return '连接恢复后可发送，草稿已保留。';
     if (missingSource) return '请先选择来源聊天和官方项目。';
     const operation = blocked(target);
     if (operation) return operation;
@@ -234,12 +264,17 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
       forget(operation.target, operation.id);
       unresolvedOperations.value = unresolvedOperations.value.filter(value => value.id !== operation.id);
       await loadOperations();
-    } catch (failure) { if (!disposed && !signal.aborted) operationsError.value = (failure as Error).message; }
+    } catch (failure) {
+      if (!disposed && !signal.aborted) setActionError(unresolvedOperations.value, operation, (failure as Error).message);
+    }
   }
 
   function acknowledgeCreation(operation: PendingOperation) {
     try { forget(operation.target, operation.id); }
-    catch { operationsError.value = '创建结果已确认，但浏览器无法保存状态，请重新核对。'; return; }
+    catch {
+      setActionError(recoveredCreations.value, operation, '聊天已创建，但浏览器无法保存查看状态。请检查存储空间后重试。');
+      return;
+    }
     recoveredCreations.value = recoveredCreations.value.filter(value => value.id !== operation.id);
     ++revision;
   }

@@ -27,6 +27,9 @@ const error = ref('');
 const contextRetry = ref(0);
 const catalog = ref<ContextCatalog>({ plugins: [], browserTabs: [], files: [] });
 const chatsById = shallowReactive(new Map<string, ContextEntry>());
+// 文件未命中时保持同一个空值，加载和重试无需重建聊天列表与键盘索引。
+const matchingFiles = computed(() => catalog.value.files.length ? catalog.value.files : undefined);
+const filesAndChats = computed(() => [...(matchingFiles.value ?? []), ...chatsById.values()]);
 const chatError = ref('');
 const chatLoading = ref(false);
 const chatCursor = ref<string | null>(null);
@@ -39,7 +42,7 @@ const contextError = computed(() => error.value || catalog.value.fileMessage);
 const sections = computed(() => [
   { id: 'plugins', title: '插件', items: catalog.value.plugins, empty: catalog.value.pluginMessage || '没有匹配的已启用插件' },
   { id: 'browser', title: '标签页', items: catalog.value.browserTabs, empty: catalog.value.browserMessage || '没有匹配的浏览器标签页' },
-  { id: 'files', title: '文件和聊天', items: [...catalog.value.files, ...chatsById.values()],
+  { id: 'files', title: '文件和聊天', items: filesAndChats.value,
     empty: searchQuery.value ? '没有匹配的文件或聊天' : '输入名称以查找文件或聊天' },
 ].filter((section) => section.id === 'files' || (!loading.value && !error.value && catalog.value.mode !== 'references'))
   .sort((a, b) => Number(b.items.length > 0) - Number(a.items.length > 0)));
@@ -135,7 +138,10 @@ async function loadChats() {
   }
 }
 
-const entries = computed(() => sections.value.flatMap(section => section.items));
+const entries = computed(() => {
+  const populated = sections.value.filter(section => section.items.length);
+  return populated.length === 1 ? populated[0].items : populated.flatMap(section => section.items);
+});
 const candidates = computed(() => props.commands ?? entries.value);
 function candidateKey(entry: { id: string; kind?: ContextEntry['kind'] }) {
   return (entry.kind ?? 'command') + ':' + entry.id;

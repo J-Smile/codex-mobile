@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { effectScope } from 'vue';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+import { computed, effectScope } from 'vue';
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
 
 function fixture(t, options = {}) {
   let context = 'chat-a';
   let draft = '原有草稿';
   const instances = [];
+  const writes = [];
   class Recognition {
     onstart = null;
     onresult = null;
@@ -36,10 +39,10 @@ function fixture(t, options = {}) {
     browser: options.unsupported ? {} : { SpeechRecognition: Recognition, isSecureContext: options.secure !== false },
     contextKey: () => context,
     readDraft: () => draft,
-    writeDraft: (value) => { draft = value; },
+    writeDraft: (value) => { writes.push(value); draft = value; },
   }));
   t.after(() => scope.stop());
-  return { voice, instances, draft: () => draft, setDraft: value => { draft = value; }, changeContext: () => { context = 'chat-b'; }, setContext: value => { context = value; }, dispose: () => scope.stop() };
+  return { voice, instances, writes, draft: () => draft, setDraft: value => { draft = value; }, changeContext: () => { context = 'chat-b'; }, setContext: value => { context = value; }, dispose: () => scope.stop() };
 }
 
 test('语音临时结果整体替换，保留原草稿并避免重复片段', (t) => {
@@ -59,6 +62,23 @@ test('语音临时结果整体替换，保留原草稿并避免重复片段', (t
   recognition.onend();
   assert.equal(voice.busy.value, false);
   assert.equal(draft(), '原有草稿 打开页面查看结果。');
+});
+
+test('重复识别结果只写回一次，停止后的重复结果不改变终态草稿', (t) => {
+  const { voice, instances, writes, draft } = fixture(t);
+  voice.start();
+  const recognition = instances[0];
+  recognition.onstart();
+  recognition.result('重复片段');
+  recognition.result('重复片段');
+  assert.deepEqual(writes, ['原有草稿 重复片段']);
+
+  voice.stop();
+  recognition.result('重复片段');
+  recognition.onend();
+  assert.equal(voice.busy.value, false);
+  assert.deepEqual(writes, ['原有草稿 重复片段']);
+  assert.equal(draft(), '原有草稿 重复片段');
 });
 
 test('连续识别按变化索引保留最终片段，避免重新读取未变化历史', (t) => {
@@ -194,6 +214,55 @@ test('不支持的浏览器和启动异常不影响文字输入', (t) => {
   assert.equal(failed.voice.start(), false);
   assert.equal(failed.voice.busy.value, false);
   assert.match(failed.voice.error.value, /未能启动/);
+});
+
+test('语音按钮和窄栏菜单同步启动失败后回焦保留提示，手动编辑只清语音错误', t => {
+  const app = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8');
+  const toggle = app.match(/^function toggleVoice\(\) \{[\s\S]*?^\}/m)[0];
+  const notice = app.match(/^const voiceNotice = [\s\S]*?;/m)[0];
+  const button = app.match(/<button\b[^>]*v-if="!voiceInMenu"[^>]*@click="(\w+)"/)[1];
+  const menu = app.match(/<button\b[^>]*v-if="voiceInMenu"[^>]*@click="([^"]+)"/)[1];
+  const editor = app.match(/<PlainTextInput\b[^>]*ref="composer"[^>]*>/)[0];
+  const focusHandler = editor.match(/@focus="voice\.(\w+)"/)[1];
+  const beforeInput = editor.match(/@beforeinput="voice\.(\w+)"/)[1];
+
+  for (const [click, options, expected] of [
+    [button + '()', { unsupported: true }, /不支持/],
+    [menu, { startThrows: true }, /未能启动/],
+    [menu, { onStart: recognition => recognition.onerror({ error: 'network' }) }, /连接失败/],
+  ]) {
+    const { voice, draft, writes } = fixture(t, options);
+    // 模拟输入框同步触发实际绑定的 focus，保留页面上的附件错误。
+    const focus = t.mock.fn(() => voice[focusHandler]());
+    const page = {
+      voice, computed, composerMenu: click === menu, composer: { value: { blur() {}, focus } },
+      attachments: { error: { value: '图片上传失败' } },
+    };
+    const voiceNotice = vm.runInNewContext([toggle, notice, click, 'voiceNotice'].join('\n'), page);
+    assert.equal(page.composerMenu, false);
+    assert.equal(focus.mock.callCount(), 1);
+    assert.equal(voice.busy.value, false);
+    assert.match(voiceNotice.value, expected);
+    assert.equal(page.attachments.error.value, '图片上传失败');
+    voice[beforeInput]();
+    assert.equal(voiceNotice.value, '');
+    assert.equal(page.attachments.error.value, '图片上传失败');
+    assert.equal(draft(), '原有草稿');
+    assert.deepEqual(writes, []);
+  }
+
+  // 同一焦点入口在听写中仍须立即中止识别，不能等到开始键入。
+  const { voice, instances, draft } = fixture(t);
+  voice.start();
+  const recognition = instances[0];
+  recognition.onstart();
+  recognition.result('已识别');
+  const lateResult = recognition.onresult;
+  voice[focusHandler]();
+  assert.equal(recognition.aborted, true);
+  assert.equal(voice.busy.value, false);
+  lateResult({ results: [[{ transcript: '迟到补全' }]] });
+  assert.equal(draft(), '原有草稿 已识别');
 });
 
 test('启动没有任何回调时释放输入，保留草稿，迟到回调不能影响重试', (t) => {

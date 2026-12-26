@@ -10,16 +10,37 @@ export function useAppViewport(options: {
   const viewport = window.visualViewport;
   const root = document.documentElement;
   const touch = matchMedia('(any-pointer: coarse)');
-  let width = 0, height = 0, restingHeight = 0;
-  let orientation: OrientationType | undefined;
-  let previousViewport: { width: number; height: number } | undefined;
+  let width = 0, height = 0;
+  let restingWidth = 0, restingHeight = 0;
+  let landscape: boolean | undefined;
+  let previousViewport: { width: number; restingWidth: number; restingHeight: number } | undefined;
   let frame = 0, settleTimer = 0;
   let closingKeyboard = false;
+  let appliedHeight: number | undefined;
+  let appliedTop: number | undefined;
 
   function clearGeometry() {
+    if (appliedHeight === undefined) return;
     root.style.removeProperty('--app-height');
     root.style.removeProperty('--viewport-top');
     root.style.removeProperty('--safe-bottom-visible');
+    appliedHeight = undefined;
+    appliedTop = undefined;
+  }
+
+  function applyGeometry(height: number, top: number) {
+    const entering = appliedHeight === undefined;
+    if (entering || appliedHeight !== height) {
+      root.style.setProperty('--app-height', `${height}px`);
+    }
+    if (entering || appliedTop !== top) {
+      root.style.setProperty('--viewport-top', `${top}px`);
+    }
+    if (entering) {
+      root.style.setProperty('--safe-bottom-visible', '0px');
+    }
+    appliedHeight = height;
+    appliedTop = top;
   }
 
   function measure() {
@@ -31,14 +52,21 @@ export function useAppViewport(options: {
     const focused = document.activeElement as HTMLElement | null;
     const editing = focused?.isContentEditable || focused?.matches('input, textarea, select');
     if (widthChanged) {
-      const nextOrientation = window.screen?.orientation?.type;
-      // 旋转时键盘可能已压缩新方向的布局。优先取上次同宽的高度，首次旋转用原宽度估算。
-      const rotatedHeight = previousViewport?.width === nextWidth ? previousViewport.height : width;
-      previousViewport = { width, height: restingHeight };
-      if (keyboardOpen.value && nextOrientation !== orientation) restingHeight = rotatedHeight;
-      else if (keyboardOpen.value) restingHeight = Math.max(restingHeight, layoutHeight);
-      else restingHeight = layoutHeight;
-      orientation = nextOrientation;
+      const nextLandscape = window.screen?.orientation?.type?.startsWith('landscape');
+      if (nextLandscape !== landscape) {
+        // 同方向改宽不覆盖另一方向的记录。转回时匹配完整布局宽度或离开时的宽度。
+        const previous = previousViewport;
+        previousViewport = { width, restingWidth, restingHeight };
+        if (previous && (nextWidth === previous.restingWidth || nextWidth === previous.width)) {
+          restingWidth = previous.restingWidth;
+          restingHeight = previous.restingHeight;
+        } else {
+          restingWidth = nextWidth;
+          restingHeight = width;
+        }
+        landscape = nextLandscape;
+      }
+      if (!keyboardOpen.value) restingHeight = layoutHeight;
     }
     // 只有触屏需要用历史高度识别 resizes-content，普通桌面缩窗随当前布局变化。
     const baseline = touch.matches ? Math.max(layoutHeight, restingHeight) : layoutHeight;
@@ -47,10 +75,9 @@ export function useAppViewport(options: {
     if (open) {
       restingHeight = baseline;
       const top = Math.min(Math.max(0, viewport?.offsetTop || 0), Math.max(0, layoutHeight - visibleHeight));
-      root.style.setProperty('--app-height', `${visibleHeight}px`);
-      root.style.setProperty('--viewport-top', `${top}px`);
-      root.style.setProperty('--safe-bottom-visible', '0px');
+      applyGeometry(visibleHeight, top);
     } else {
+      restingWidth = nextWidth;
       restingHeight = layoutHeight;
       closingKeyboard = false;
       clearGeometry();

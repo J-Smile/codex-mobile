@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import ts from 'typescript';
+import { computed, reactive, ref } from 'vue';
 import { ApiError } from '../../apps/mobile/src/api.ts';
+import { bindRelayDesktop } from '../../apps/mobile/src/transport.ts';
 import { submissionFixture, emptyOperations } from '../fixtures/submission.mjs';
 
 const id = n => 'operation-' + String(n).padStart(16, '0');
@@ -8,6 +13,9 @@ const saved = (target = 'chat', number = 1) => [target, { requestId: id(number) 
 const stored = f => JSON.parse(f.data.get('codex-mobile-pending-v2'));
 const send = (core, target = 'chat', input = { prompt: '原消息', images: [], model: 'chosen' }) =>
   core.sendMessage(target, { ...input, mode: 'now' });
+
+const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
+const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
 
 test('初次核对及重试在途显示等待，只有核对失败才提示手动重试', async t => {
   let reply = Promise.withResolvers();
@@ -91,19 +99,68 @@ test('人工结案只标记 unknown，不重发；进行中或失败结案保留
   const unknown = { id: id(1), target: 'chat', kind: 'message', phase: 'unknown' };
   let fail = true;
   const f = submissionFixture(t, call => {
-    if (call.method === 'POST' && fail) throw new ApiError('结案失败', 503);
+    if (fail && call.method === 'GET') return { operations: [unknown], results: [unknown] };
+    if (fail) throw new ApiError('结案失败', 503);
     return emptyOperations(call.url);
   }, [saved()]);
   await f.closeOperation({ ...unknown, phase: 'dispatching' });
   assert.deepEqual(f.calls, []);
+  await f.loadOperations();
   await f.closeOperation(unknown);
   assert.deepEqual(stored(f), [saved()]);
-  assert.equal(f.operationsError.value, '结案失败');
+  assert.equal(f.unresolvedOperations.value[0].actionError, '结案失败');
+  assert.equal(f.operationsError.value, '');
+  assert.equal(f.readiness('other', true, 0), '');
+  assert.match(f.readiness('chat', true, 0), /尚未确认/);
   fail = false;
   await f.closeOperation(unknown);
   assert.deepEqual(stored(f), []);
   assert.deepEqual(f.calls.filter(call => call.method === 'POST'), Array(2).fill({ url: '/api/operations/' + id(1), method: 'POST', body: { confirm: 'close-unknown' } }));
   assert.deepEqual(f.unresolvedOperations.value, []);
+});
+
+test('原编号已核对结束，迟到的结案失败不污染同聊天的新编号', async t => {
+  const previous = globalThis.window;
+  globalThis.window = { confirm: () => true };
+  t.after(() => { globalThis.window = previous; });
+  const first = { id: id(1), target: 'chat', kind: 'message', phase: 'unknown' };
+  const next = { ...first, id: id(2) };
+  const closing = Promise.withResolvers();
+  let snapshot = { operations: [first], results: [first] };
+  const f = submissionFixture(t, call => call.method === 'POST' ? closing.promise : snapshot, [saved()]);
+  await f.loadOperations();
+  const pending = f.closeOperation(f.unresolvedOperations.value[0]);
+  snapshot = { operations: [next], results: [{ ...first, closed: true }] };
+  await f.loadOperations();
+  closing.reject(new ApiError('旧操作已结束', 409));
+  await pending;
+  assert.deepEqual(f.unresolvedOperations.value, [next]);
+  assert.equal(f.operationsError.value, '');
+  assert.deepEqual(stored(f), []);
+  assert.match(f.readiness('chat', true, 0), /尚未确认/);
+  assert.deepEqual(f.calls.map(call => call.url), [
+    '/api/operations?ids=' + first.id, '/api/operations/' + first.id, '/api/operations?ids=' + first.id,
+  ]);
+});
+
+test('查看已创建聊天时保存失败只提示原项目，保留原编号直至重试成功', async t => {
+  const result = { id: id(1), target: 'new:project', kind: 'create', phase: 'accepted', receipt: { threadId: 'created', firstTurnAccepted: true } };
+  const f = submissionFixture(t, () => ({ operations: [], results: [result] }), [saved(result.target)]);
+  await f.loadOperations();
+  const persist = localStorage.setItem;
+  localStorage.setItem = () => { throw new Error('QuotaExceeded'); };
+  f.acknowledgeCreation(result);
+  await f.loadOperations();
+  assert.match(f.recoveredCreations.value[0].actionError, /无法保存查看状态/);
+  assert.deepEqual(stored(f), [saved(result.target)]);
+  assert.equal(f.operationsError.value, '');
+  assert.equal(f.readiness('other', true, 0), '');
+  assert.match(f.readiness(result.target, true, 0), /查看原聊天/);
+  localStorage.setItem = persist;
+  f.acknowledgeCreation(f.recoveredCreations.value[0]);
+  assert.deepEqual(stored(f), []);
+  assert.deepEqual(f.recoveredCreations.value, []);
+  assert.deepEqual(f.calls.map(call => [call.method, call.url]), Array(2).fill(['GET', '/api/operations?ids=' + result.id]));
 });
 
 test('终态解除旧等待；创建回执保留到查看原聊天，不额外保存正文', async t => {
@@ -174,6 +231,100 @@ test('保存超过100个ID时分批查询且不重复提示', async t => {
   assert.deepEqual(f.calls.map(call => new URL(call.url, 'http://local').searchParams.get('ids').split(',').length), [100, 100, 5]);
   assert.equal(f.unresolvedOperations.value.length, 205);
   assert.equal(new Set(f.unresolvedOperations.value.map(entry => entry.id)).size, 205);
+});
+
+for (const secondBatchFails of [false, true]) {
+  test(`205 个编号的核对被前台接管并${secondBatchFails ? '在第二批失败' : '全部成功'}，旧首批晚到不续查，提交保留原错误`, async t => {
+    const initial = Array.from({ length: 204 }, (_, n) => saved('chat-' + n, n));
+    const first = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const batches = [];
+    const f = submissionFixture(t, call => {
+      if (call.method === 'POST') throw new ApiError('发送回执丢失', 503);
+      batches.push(new URL(call.url, 'http://local').searchParams.get('ids')?.split(','));
+      if (batches.length === 1) {
+        started.resolve();
+        return first.promise;
+      }
+      if (secondBatchFails) {
+        if (batches.length === 2) return { operations: [], results: [{ id: id(1), target: 'chat-1', kind: 'message', phase: 'accepted' }] };
+        if (batches.length === 3) throw new ApiError('前台第二批核对失败', 502);
+      }
+      return emptyOperations(call.url);
+    }, initial);
+    f.operationsReady.value = true;
+    f.unresolvedOperations.value = initial.map(([target, entry]) => ({ id: entry.requestId, target, kind: 'message', phase: 'unknown' }));
+    const sending = send(f, 'A');
+    await started.promise;
+    const initialIds = initial.map(([, entry]) => entry.requestId);
+    const ids = [...initialIds, f.calls[0].body.requestId];
+    await f.loadOperations();
+    const foregroundError = f.operationsError.value;
+    first.resolve({ operations: [], results: [{ id: ids[0], target: 'chat-0', kind: 'message', phase: 'accepted' }] });
+    await assert.rejects(sending, error => error instanceof ApiError && error.status === 503 && error.message === '发送回执丢失');
+
+    const expectedBatches = [ids.slice(0, 100), ids.slice(0, 100), ids.slice(100, 200)];
+    if (!secondBatchFails) expectedBatches.push(ids.slice(200));
+    assert.deepEqual(batches, expectedBatches);
+    assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
+    assert.deepEqual(f.unresolvedOperations.value.map(entry => entry.id), secondBatchFails ? initialIds : ids);
+    assert.deepEqual(stored(f).map(([, entry]) => entry.requestId), ids);
+    assert.equal(f.messageReceipts.size, 0);
+    assert.equal(f.operationsReady.value, !secondBatchFails);
+    if (secondBatchFails) assert.match(foregroundError, /操作状态暂时无法核对/);
+    assert.equal(f.operationsError.value, foregroundError);
+  });
+}
+
+test('前台核对确认同一编号后，旧核对晚到不清 A 改回同文的新编辑或 B 的草稿', async t => {
+  const first = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const f = submissionFixture(t, call => {
+    if (call.method === 'POST') throw new ApiError('回执丢失', 503);
+    if (f.calls.length === 2) {
+      started.resolve();
+      return first.promise;
+    }
+    return { operations: [], results: [{ id: f.calls[0].body.requestId, target: 'A', kind: 'message', phase: 'accepted' }] };
+  });
+  f.operationsReady.value = true;
+  f.unresolvedOperations.value = [{ id: id(1), target: 'other', kind: 'message', phase: 'unknown' }];
+  // 用页面实际的发送和草稿清理逻辑，核对回执匹配后确实走到了清理入口。
+  const methods = ['send', 'sendMessage', 'captureDraft', 'clearSubmittedDraft', 'markDraftEdited', 'retryDesktopConnection', 'loadOperations'];
+  const script = ast.statements.filter(node => ts.isFunctionDeclaration(node) ? methods.includes(node.name?.text)
+    : ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => entry.name.getText(ast) === 'draft'))
+    .map(node => node.getText(ast)).join('\n');
+  const selectedId = ref('A');
+  const drafts = reactive({});
+  const cleared = [];
+  const bindings = {
+    computed, selectedId, drafts, draftKey: selectedId, draftEdits: new Map(), submissions: f,
+    authenticated: ref(true), document: { hidden: false }, props: {}, operationsReady: f.operationsReady, unresolvedOperations: f.unresolvedOperations,
+    newChat: ref(false), shouldQueue: ref(false), hasMessage: ref(true), sendDisabledReason: ref(''),
+    streamStatus: ref('connected'), capabilities: ref({ send: true }), pendingMessages: ref([]),
+    error: ref(''), notice: ref(''), modelSelection: ref({}), modelDrafts: {}, scrollBottom() {},
+    attachments: { readyImages: () => [], clear: key => cleared.push(key) },
+  };
+  const app = new Function(...Object.keys(bindings), stripTypeScriptTypes(script)
+    + '\nlet operationCheck; return { send, draft, retryDesktopConnection, get operationCheck() { return operationCheck; } };')(...Object.values(bindings));
+  app.draft.value = '第一段';
+  const sending = app.send();
+  await started.promise;
+  app.draft.value = '第二段';
+  app.draft.value = '第一段';
+  selectedId.value = 'B';
+  app.draft.value = '另一条消息';
+  app.retryDesktopConnection();
+  await app.operationCheck;
+  first.resolve(emptyOperations(f.calls[1].url));
+  await sending;
+  const requestId = f.calls[0].body.requestId;
+  assert.deepEqual(f.calls.map(call => call.url), ['/api/threads/A/messages', '/api/operations?ids=' + requestId, '/api/operations?ids=' + requestId]);
+  assert.equal(f.messageReceipts.get('A').requestId, requestId);
+  assert.deepEqual(cleared, ['A']);
+  assert.equal(drafts.A, '第一段');
+  assert.equal(app.draft.value, '另一条消息');
+  assert.deepEqual(stored(f), []);
 });
 
 test('同目标并发禁止重复，跨目标独立且冻结本次文字图片模型', async t => {
@@ -703,6 +854,81 @@ test('能力未决、明确拒绝、断线与首轮均阻止发送和新建，�
   assert.deepEqual(f.calls.map(call => [call.method, call.url]), [
     ['POST', '/api/threads/chat/messages'], ['POST', '/api/threads'],
   ]);
+});
+
+function networkWindow(t, hostname, onLine) {
+  const previous = globalThis.window;
+  const browser = Object.assign(new EventTarget(), { location: { hostname }, navigator: { onLine } });
+  globalThis.window = browser;
+  t.after(() => { globalThis.window = previous; });
+  return browser;
+}
+
+test('认证仍有效时远端断网阻止新建，恢复网络不替已有聊天确认流连接', async t => {
+  const browser = networkWindow(t, 'remote.invalid', true);
+  const newChat = ref(true);
+  const draftKey = computed(() => newChat.value ? 'new:project' : 'chat');
+  const streamStatus = ref('disconnected');
+  const bindings = {
+    newChat, draftKey, streamStatus, authenticated: ref(true), capabilities: ref({ create: true, send: true }),
+    resuming: ref(false), imagesUploading: ref(false), imageErrors: ref(false), voice: { busy: ref(false) }, firstTurnPending: ref(false),
+  };
+  const context = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'submissionContext');
+  const readContext = new Function(...Object.keys(bindings), stripTypeScriptTypes(context.getText(ast))
+    + '\nreturn submissionContext;')(...Object.values(bindings));
+  const f = submissionFixture(t, () => ({ threadId: 'created', firstTurnAccepted: true }), [], readContext);
+  f.operationsReady.value = true;
+  const reason = computed(() => f.readiness(draftKey.value, true, 0));
+  const random = t.mock.method(crypto, 'getRandomValues');
+  const started = t.mock.fn();
+  const create = () => f.createChat('source', 'project', { prompt: '创建', images: [] }, started);
+  assert.equal(reason.value, '');
+  browser.navigator.onLine = false;
+  browser.dispatchEvent(new Event('offline'));
+  assert.match(reason.value, /连接恢复/);
+  await assert.rejects(create(), { message: reason.value });
+
+  browser.navigator.onLine = true;
+  browser.dispatchEvent(new Event('online'));
+  assert.equal(reason.value, '');
+  newChat.value = false;
+  assert.match(reason.value, /连接恢复/);
+  await assert.rejects(send(f), { message: reason.value });
+  assert.equal(random.mock.callCount(), 0);
+  assert.equal(started.mock.callCount(), 0);
+  assert.deepEqual(stored(f), []);
+  assert.deepEqual(f.calls, []);
+
+  streamStatus.value = 'connected';
+  assert.equal(reason.value, '');
+  newChat.value = true;
+  await create();
+  assert.equal(started.mock.callCount(), 1);
+  assert.deepEqual(f.calls.map(call => [call.method, call.url]), [['POST', '/api/threads']]);
+});
+
+test('本机回环在浏览器离线时仍可新建聊天', async t => {
+  networkWindow(t, '127.0.0.1', false);
+  const f = submissionFixture(t, () => ({ threadId: 'created', firstTurnAccepted: true }));
+  f.operationsReady.value = true;
+  await f.createChat('source', 'project', { prompt: '创建', images: [] });
+  assert.deepEqual(f.calls.map(call => call.url), ['/api/threads']);
+});
+
+test('原电脑的云传输解绑或换账号后，即使上下文仍已连接也不生成提交编号', async t => {
+  const release = bindRelayDesktop('account', 'A', assert.fail);
+  t.after(release);
+  const f = submissionFixture(t, assert.fail);
+  f.operationsReady.value = true;
+  const random = t.mock.method(crypto, 'getRandomValues');
+  assert.equal(f.readiness('new:project', true, 0), '');
+  release();
+  await assert.rejects(f.createChat('source', 'project', { prompt: '创建', images: [] }), /连接恢复/);
+  t.after(bindRelayDesktop('other', 'A', assert.fail));
+  await assert.rejects(send(f), /连接恢复/);
+  assert.equal(random.mock.callCount(), 0);
+  assert.deepEqual([...f.data.keys()], ['codex-mobile-pending-v2']);
+  assert.deepEqual(f.calls, []);
 });
 
 test('认证失效后旧发送回执不覆盖重登后的核对和新请求', async t => {

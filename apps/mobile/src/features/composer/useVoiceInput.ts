@@ -45,11 +45,12 @@ export function useVoiceInput(options: {
   let session: {
     recognition: Recognition;
     context: string;
-    baseDraft: string;
+    baseDraft?: string;
     resultParts: string[];
     resultFinal: boolean[];
     stableText: string;
     stableCount: number;
+    lastWrittenDraft?: string;
   } | null = null;
   let transitionTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -151,10 +152,9 @@ export function useVoiceInput(options: {
     }
     try {
       const recognition = new Constructor();
-      const current = {
+      const current: NonNullable<typeof session> = {
         recognition,
         context,
-        baseDraft: options.readDraft(),
         resultParts: [],
         resultFinal: [],
         stableText: '',
@@ -179,6 +179,8 @@ export function useVoiceInput(options: {
         // 结果列表包含全部片段，按 resultIndex 只读取变化部分并替换临时转写。
         const text = readTranscript(current, event);
         if (!text) return;
+        // 旧发送回执可能在听写启动后清稿，首个非空结果才固定本轮正文。
+        current.baseDraft ??= options.readDraft();
         const separator = current.baseDraft && !/\s$/.test(current.baseDraft) ? ' ' : '';
         const nextDraft = current.baseDraft + separator + text;
         if (phase.value === 'starting') {
@@ -189,6 +191,9 @@ export function useVoiceInput(options: {
           // 停止后的结果仍可能分批送达，有进展时继续等待最终确认。
           waitForTransition();
         }
+        // 浏览器可能重复发送同一临时片段，保持状态推进但跳过无变化的草稿写回。
+        if (nextDraft === current.lastWrittenDraft) return;
+        current.lastWrittenDraft = nextDraft;
         options.writeDraft(nextDraft);
       };
       recognition.onerror = (event) => {
@@ -228,5 +233,5 @@ export function useVoiceInput(options: {
   }
 
   onScopeDispose(clear);
-  return { supported, phase, busy, error, start, stop, clear };
+  return { supported, phase, busy, error, start, stop, cancel, clear };
 }

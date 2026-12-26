@@ -13,7 +13,7 @@ const props = defineProps<{
 const emit = defineEmits<{ stop: []; send: [immediate: boolean] }>();
 const trigger = ref<HTMLButtonElement>();
 const menuId = useId();
-const { menu, anchor, showMenu, closeMenu } = useComposerMenu();
+const { menu, anchor, showMenu, closeMenu, closeMenuOnEscape } = useComposerMenu();
 let press: { x: number; y: number; timer: number } | undefined;
 let suppressClick = false;
 
@@ -76,7 +76,7 @@ onBeforeUnmount(cancelTimer);
   <Teleport to="body">
     <div :id="menuId" ref="menu" popover="auto" class="composer-menu send-choices" role="menu" aria-label="发送方式"
       @toggle="!menu?.matches(':popover-open') && (anchor = undefined)" @keydown="menuKeys"
-      @keydown.esc.prevent="closeMenu(); trigger?.focus({ preventScroll: true })">
+      @keydown.esc.prevent="closeMenuOnEscape">
       <button type="button" role="menuitem" @click="choose(false)"><ListEnd />加入队列</button>
       <button type="button" role="menuitem" @click="choose(true)"><Send />立即发送</button>
     </div>

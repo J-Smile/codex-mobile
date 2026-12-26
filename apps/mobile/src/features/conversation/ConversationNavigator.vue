@@ -17,6 +17,7 @@ const cursor = ref(0);
 const selectedPrompt = ref('');
 const preview = ref('');
 type NavigationRows = ReturnType<typeof navigationMessages>;
+type SearchResult = NavigationRows[number] & { before: string; match: string; after: string };
 const includeReplies = computed(() => open.value && all.value);
 watch(includeReplies, visible => { if (visible) flushPendingMarkdown(); });
 // 流式合并保留未改轮次的引用。每轮只订阅自己的详情，查找和提问刻度共用同一次提取。
@@ -37,30 +38,54 @@ const rows = computed<NavigationRows>(previous => {
     return row === before || (before.own && row.turnId === before.turnId && row.rowId === before.rowId && row.text === before.text);
   }) ? previous : list;
 });
-const prompts = computed(() => {
+const prompts = computed<NavigationRows>(previous => {
   if (!props.desktop) return [];
-  return includeReplies.value ? rows.value.filter(row => row.own) : rows.value;
+  // 查找期间保留隐藏刻度和原入口，关闭时再按最新正文更新提问。
+  return open.value ? previous ?? [] : rows.value;
 });
 const current = computed(() => {
+  if (open.value) return;
   const selected = prompts.value.find(row => row.turnId === props.readingTurn && row.rowId === selectedPrompt.value);
   return selected || prompts.value.find(row => row.turnId === props.readingTurn) || prompts.value.at(-1);
 });
-const results = computed(() => {
-  if (!rows.value.length || !open.value) return [];
+const matchMessage = computed(() => {
+  if (!open.value) return;
   const keyword = query.value.trim().toLowerCase();
-  return rows.value.flatMap(row => {
+  // 只保留当前查询。未变化的正文行沿用上次命中或未命中结果，流式追加不再扫描旧正文。
+  const matches = new WeakMap<NavigationRows[number], SearchResult | null>();
+  return (row: NavigationRows[number]) => {
+    const cached = matches.get(row);
+    if (cached !== undefined) return cached;
     const hit = keyword ? row.text.toLowerCase().indexOf(keyword) : 0;
-    if (hit < 0) return [];
     const start = Math.max(0, hit - 18);
-    return [{ ...row, before: (start ? '…' : '') + row.text.slice(start, hit),
-      match: row.text.slice(hit, hit + keyword.length), after: row.text.slice(hit + keyword.length, hit + keyword.length + 120) }];
-  }).reverse();
+    const result = hit < 0 ? null : { ...row, before: (start ? '…' : '') + row.text.slice(start, hit),
+      match: row.text.slice(hit, hit + keyword.length), after: row.text.slice(hit + keyword.length, hit + keyword.length + 120) };
+    matches.set(row, result);
+    return result;
+  };
+});
+const results = computed<SearchResult[]>(previous => {
+  const messages = rows.value;
+  const match = matchMessage.value;
+  if (!match) return [];
+  const list: SearchResult[] = [];
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const result = match(messages[index]!);
+    if (result) list.push(result);
+  }
+  return previous?.length === list.length && list.every((row, index) => row === previous[index]) ? previous : list;
 });
 let opener: HTMLElement | undefined;
 function close(restore = false) {
   open.value = false;
   preview.value = '';
-  if (restore && opener?.isConnected) void nextTick(() => opener?.focus({ preventScroll: true }));
+  const trigger = opener;
+  opener = undefined;
+  if (restore && trigger) void nextTick(() => {
+    if (!open.value && root.value && trigger.isConnected && document.activeElement === document.body) {
+      trigger.focus({ preventScroll: true });
+    }
+  });
 }
 async function find(onlyMine = false, trigger?: HTMLElement) {
   if (!open.value) opener = trigger || document.activeElement as HTMLElement;
@@ -129,20 +154,25 @@ watch(open, visible => {
     if (!props.desktop) rowsByTurn = new WeakMap();
   }
 });
-watch([open, cursor], () => {
+// 手动滚动不会改变选中序号，换词或切换范围后仍要让首条命中可见。
+watch([open, cursor, query, all], () => {
   if (open.value) root.value?.querySelector('.match-current')?.scrollIntoView({ block: 'nearest' });
 }, { flush: 'post' });
+let resumeTarget: Pick<SearchResult, 'turnId' | 'rowId'> | undefined;
 watch([query, all, results], ([term, scope, list], [oldTerm, oldScope, previous]) => {
-  if (term !== oldTerm || scope !== oldScope) {
+  const selected = previous[cursor.value];
+  if (!open.value) {
+    // 关闭后释放结果，只记住下次键盘定位的消息，避免新命中插入后序号错位。
+    if (term.trim() && selected) resumeTarget = { turnId: selected.turnId, rowId: selected.rowId };
+    return;
+  }
+  const target = selected ?? resumeTarget;
+  resumeTarget = undefined;
+  if (term !== oldTerm || scope !== oldScope || !target) {
     cursor.value = 0;
     return;
   }
-  if (!open.value) return;
-  // 迟到的详情会在当前结果前插入新命中，回车仍应跳到原来选中的消息。
-  const selected = previous[cursor.value];
-  if (selected) {
-    cursor.value = Math.max(0, list.findIndex(row => row.turnId === selected.turnId && row.rowId === selected.rowId));
-  } else if (cursor.value >= list.length) cursor.value = 0;
+  cursor.value = Math.max(0, list.findIndex(row => row.turnId === target.turnId && row.rowId === target.rowId));
 });
 watch([rail, open, () => current.value?.turnId, () => current.value?.rowId, () => prompts.value.length], () => {
   if (!open.value) revealTick(rail.value?.querySelector('.current'));
@@ -153,8 +183,9 @@ defineExpose({ find, close });
 
 <template>
   <div ref="root" class="conversation-navigation">
-    <button v-if="canReturn && !open" class="read-return" type="button" @click="emit('back')"><ArrowLeft />回到刚才</button>
-    <nav v-if="desktop && prompts.length > 1" v-show="!open" ref="rail" @keydown="railKeys" aria-label="提问导航" class="prompt-rail" @keydown.esc.stop="preview = ''">
+    <button v-if="canReturn" v-show="!open" class="read-return" type="button" @click="emit('back')"><ArrowLeft />回到刚才</button>
+    <nav v-if="desktop && prompts.length > 1" v-show="!open" v-memo="[open, prompts, current]"
+      ref="rail" @keydown="railKeys" aria-label="提问导航" class="prompt-rail" @keydown.esc.stop="preview = ''">
       <button type="button" class="rail-search" aria-label="筛选我的提问" @click="find(true, $event.currentTarget as HTMLElement)"><Search /></button>
       <button v-for="row in prompts" :key="row.turnId + ':' + row.rowId" type="button" class="rail-tick"
         :tabindex="current === row ? 0 : -1" :aria-current="current === row ? 'location' : undefined" :class="{ current: current === row }"
@@ -165,6 +196,7 @@ defineExpose({ find, close });
     <section v-if="open" id="chat-find" aria-label="查找当前对话" class="find-panel" @keydown.esc="escape">
       <div class="find-bar">
         <div class="find-field"><Search /><input ref="field" v-model="query" type="search" autocomplete="off"
+          aria-controls="chat-find-results" :aria-activedescendant="results[cursor] ? 'chat-find-result-' + cursor : undefined"
           :placeholder="all ? '查找当前对话' : '只查我的提问'" aria-label="搜索对话内容" @keydown="keys" /></div>
         <button type="button" aria-label="关闭对话查找" @click="close(true)"><X /></button>
       </div>
@@ -173,8 +205,9 @@ defineExpose({ find, close });
         <button type="button" :aria-pressed="!all" @click="all = false">我的提问</button>
         <span role="status">已加载 · {{ results.length }} 条</span>
       </div>
-      <div class="find-results">
-        <button v-for="(row, i) in results" :key="row.turnId + ':' + row.rowId" type="button" :class="{ 'match-current': i === cursor }"
+      <div id="chat-find-results" class="find-results" :role="results.length ? 'listbox' : 'group'" aria-label="对话查找结果">
+        <button v-for="(row, i) in results" :key="row.turnId + ':' + row.rowId" :id="'chat-find-result-' + i"
+          type="button" role="option" :aria-selected="i === cursor" :class="{ 'match-current': i === cursor }"
           :tabindex="i === cursor ? 0 : -1" @keydown.up.prevent="field?.focus(); keys($event)" @keydown.down.prevent="field?.focus(); keys($event)" @click="jump(row)" @focus="cursor = i">
           <small>{{ row.own ? '我' : '回复' }}</small><span>{{ row.before }}<mark v-if="row.match">{{ row.match }}</mark>{{ row.after }}</span>
         </button>
