@@ -86,10 +86,53 @@ test('上传期间打开草稿，缩略图替换后恢复对应入口，保留�
   }
 });
 
+test('审阅中较早的差异晚到，关闭预览只滚动已回焦的原文件行', async t => {
+  const { preview, document } = fixture(t, 'FilePreview', { theme: 'light' });
+  const other = {};
+  const scrolls = [];
+  const heading = { scrollIntoView(options) { scrolls.push(options); } };
+  const opener = {
+    focus() { document.activeElement = this; },
+    closest(selector) { return selector === 'dialog[open] .file-diff-heading' ? heading : null; },
+  };
+  for (const focus of [opener, document.body, other]) {
+    await preview.open('/fixture/chart.png', { name: 'chart.png', kind: 'image' }, opener);
+    preview.dialog.value.close = () => { document.activeElement = focus; };
+    scrolls.length = 0;
+    preview.close();
+    assert.equal(document.activeElement, focus === other ? other : opener);
+    assert.deepEqual(scrolls, focus === other ? [] : [{ block: 'nearest', inline: 'nearest' }]);
+  }
+});
+
+test('普通对话入口关闭文件预览不寻找审阅标题，用户移焦后保持新焦点', async t => {
+  const { preview, document } = fixture(t, 'FilePreview', { theme: 'light' });
+  const other = {};
+  const opener = {
+    focus() { document.activeElement = this; },
+    closest(selector) {
+      assert.equal(selector, 'dialog[open] .file-diff-heading');
+      return null;
+    },
+  };
+  await preview.open('/fixture/chart.png', { name: 'chart.png', kind: 'image' }, opener);
+  document.activeElement = opener;
+  preview.close();
+  assert.equal(document.activeElement, opener);
+
+  await preview.open('/fixture/chart.png', { name: 'chart.png', kind: 'image' }, opener);
+  document.activeElement = other;
+  preview.close();
+  assert.equal(document.activeElement, other);
+});
+
 test('播放控件失败后恢复键盘焦点，旧媒体错误不覆盖重试或下一次文件预览', async t => {
   const { preview, document, closeButton } = fixture(t, 'FilePreview', { theme: 'light' });
   preview.closeButton.value = closeButton;
-  const opener = { focus() { document.activeElement = this; } };
+  const opener = {
+    focus() { document.activeElement = this; },
+    closest() { return null; },
+  };
   const open = kind => preview.open('/fixture/' + kind, { name: kind, kind }, opener);
   await open('audio');
   const old = vue.markRaw({ removeAttribute() {} });

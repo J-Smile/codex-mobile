@@ -91,6 +91,10 @@ function close() {
   if (target) requestAnimationFrame(() => {
     // WebKit 有时要等到下一帧才从 iframe 释放焦点。
     if (document.activeElement === document.body) target.focus({ preventScroll: true });
+    // 较早的差异可能在预览期间加载完成，把已回焦的文件行挤出审阅面板。
+    if (document.activeElement === target) {
+      target.closest('dialog[open] .file-diff-heading')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
   });
 }
 
