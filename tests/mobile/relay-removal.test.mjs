@@ -11,7 +11,7 @@ const method = ast.statements.find(node => ts.isFunctionDeclaration(node) && nod
 const compiled = ts.transpileModule(method.getText(ast), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 function fixture(removeAccountDesktop, forgetDesktop = async () => {}) {
   const state = { account: ref({id:'account',desktops:[{id:'pending'},{id:'active'}]}), desktops:ref([{id:'active'}]), active:ref({id:'active'}),
-    removing:ref(''), remove:ref('pending'), pairing:ref(false), changingAccount:ref(false), error:ref('') };
+    removing:ref(''), remove:ref('pending'), scanOpen:ref(true), pairing:ref(false), changingAccount:ref(false), error:ref('') };
   let released = 0, navigated = 0;
   const bindings = {...state, removeAccountDesktop, forgetDesktop, releaseConnection:()=>released++, choose:()=>navigated++};
   const run = new Function(...Object.keys(bindings),'let removalTrigger;'+compiled+';return removeFromAccount;')(...Object.values(bindings));
@@ -21,6 +21,7 @@ test('云端移除等待期间不清目录且重复点击不重发，失败后�
   let resolve, reject, calls = 0;
   const f=fixture(()=>{calls++;return new Promise((yes,no)=>{resolve=yes;reject=no;});});
   const pending=f.run('pending'); await f.run('pending');
+  assert.equal(f.scanOpen.value,false);
   assert.equal(calls,1);assert.equal(f.account.value.desktops.length,2);
   reject(Error('服务器暂不可用'));await pending;
   assert.equal(f.error.value,'服务器暂不可用');assert.equal(f.remove.value,'pending');

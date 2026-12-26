@@ -125,11 +125,17 @@ const pickerComputers = () => deviceRows.value.map(({ id, name, online, paired, 
   id, name, online, paired: !!paired, status, latency: desktopLatency.get(id),
 }));
 
+function canReadDirectory() {
+  return pageVisible.value && !loading.value && !removing.value && accountAction.value !== 'sign-out';
+}
+
 watch(
-  [() => account.value?.id, () => pageVisible.value && !loading.value && !removing.value],
+  [() => account.value?.id, canReadDirectory],
   ([accountId, visible], [previousId], onCleanup) => {
     if (!accountId || !visible) return;
     let stopped = false;
+    // 已排队的回包可能先于 Vue 清理旧订阅执行。
+    const isCurrent = () => !stopped && account.value?.id === accountId && canReadDirectory();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let request: AbortController | undefined;
     let events: EventSource | undefined;
@@ -144,7 +150,6 @@ watch(
       }, 10_000);
     }
     function apply(current: AccountDirectory | undefined) {
-      if (stopped) return;
       if (!current || current.id !== accountId) { releaseConnection?.(); active.value = undefined; account.value = undefined; location.reload(); return; }
       account.value = current;
       statusKnown.value = true;
@@ -154,38 +159,40 @@ watch(
       }
     }
     async function refresh() {
-      if (stopped || request) return;
+      if (!isCurrent() || request) return;
       const controller = new AbortController();
       request = controller;
       const deadline = setTimeout(() => controller.abort(), 8_000);
       try {
         const current = await readAccount(controller.signal);
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !isCurrent()) return;
         if (events && !current?.accountEvents) { events.close(); events = undefined; }
         apply(current);
         if (current?.accountEvents && !retryEventsLater) subscribe();
       } catch {
-        if (!stopped && request === controller) statusKnown.value = false;
+        if (request === controller && isCurrent()) statusKnown.value = false;
       } finally {
         clearTimeout(deadline);
-        if (request === controller) request = undefined;
-        if (!stopped && !events) scheduleRefresh();
+        if (request === controller) {
+          request = undefined;
+          if (isCurrent() && !events) scheduleRefresh();
+        }
       }
     }
 
     function subscribe() {
-      if (stopped || events) return;
+      if (!isCurrent() || events) return;
       clearTimeout(timer);
       const current = new EventSource(accountPath + '/events');
       events = current;
       current.addEventListener('account', event => {
-        if (stopped || events !== current) return;
+        if (!isCurrent() || events !== current) return;
         request?.abort();
         request = undefined;
         apply(JSON.parse((event as MessageEvent).data));
       });
       current.onerror = () => {
-        if (stopped || events !== current) return;
+        if (!isCurrent() || events !== current) return;
         if (current.readyState === EventSource.CLOSED) {
           events = undefined;
           current.close();
@@ -328,6 +335,23 @@ function directoryUrl() {
   return url;
 }
 
+// 直接粘贴时没有指定电脑，重开列表也要使上次校验失效。
+let pairingSession = 0;
+
+function resetPairingTarget() {
+  pairingSession++;
+  scanOpen.value = false;
+  pairingTarget.value = undefined;
+}
+
+// 本机移除和其他设备推送的目录变更都以账号中的电脑为准。
+watch(account, current => {
+  const target = pairingTarget.value;
+  if (!target || current?.desktops.some(device => device.id === target.id)) return;
+  resetPairingTarget();
+  if (binding.value?.id === target.id) binding.value = undefined;
+}, { flush: 'sync' });
+
 function selectDesktop(target: PairingTarget, desktop?: Desktop) {
   if (removing.value) return;
   if (!desktop) {
@@ -348,9 +372,11 @@ async function add(value: string | PairingInvitation = link.value, confirmed = f
   error.value = '';
   accountError.value = '';
   pairing.value = true;
+  const session = pairingSession;
   let pending: RelayConnection | undefined;
   try {
     const invitation = typeof value === 'string' ? await readPairingInvitation(value, pairingTarget.value) : value;
+    if (session !== pairingSession) return;
     if (invitation.expiresAt <= Date.now()) throw new Error('二维码已过期，请在电脑上重新生成。');
     const { id } = invitation;
     const currentAccount = account.value?.id;
@@ -417,6 +443,7 @@ async function add(value: string | PairingInvitation = link.value, confirmed = f
     link.value = '';
     choose(desktop, accountId);
   } catch (failure) {
+    if (typeof value === 'string' && session !== pairingSession) return;
     if (!approvalRequest?.signal.aborted) {
       if (account.value) error.value = (failure as Error).message;
       else accountError.value = (failure as Error).message;
@@ -428,7 +455,7 @@ async function add(value: string | PairingInvitation = link.value, confirmed = f
     pairing.value = false;
     if (error.value && account.value) {
       await nextTick();
-      (pickerOpen.value ? pickerFeedback.value : directoryFeedback.value)?.focus();
+      if (session === pairingSession) (pickerOpen.value ? pickerFeedback.value : directoryFeedback.value)?.focus();
     }
   }
 }
@@ -440,6 +467,8 @@ function incomingLink() {
   const invitation = url.href;
   url.hash = '';
   history.replaceState(history.state, '', url.href);
+  // 新链接沿用当前扫码目标，校验期间撤下上一份未确认的邀请。
+  binding.value = undefined;
   if (account.value) pickerOpen.value = true;
   void add(invitation);
   return true;
@@ -485,6 +514,7 @@ async function forget(desktop: Desktop) {
 async function removeFromAccount(id: string) {
   const current = account.value;
   if (!current || removing.value || pairing.value || changingAccount.value) return;
+  scanOpen.value = false;
   removing.value = id;
   error.value = '';
   try {
@@ -570,16 +600,13 @@ async function initialize(initialAccount?: Promise<AccountDirectory | undefined>
 
 function notifiedThreadOpened() {
   closePicker();
-  binding.value = undefined;
-  scanOpen.value = false;
   if (account.value && active.value) localStorage.setItem(selectionKey(account.value.id), active.value.id);
 }
 
 function openPicker(message = '') {
   error.value = message;
   binding.value = undefined;
-  scanOpen.value = false;
-  pairingTarget.value = undefined;
+  resetPairingTarget();
   pickerOpen.value = true;
 }
 
@@ -590,10 +617,16 @@ function scanForDesktop() {
   scanOpen.value = true;
 }
 
+function closeScan() {
+  if (pickerOpen.value) scanOpen.value = false;
+  else resetPairingTarget();
+}
+
 function closePicker() {
   cancelApproval();
+  binding.value = undefined;
   pickerOpen.value = false;
-  pairingTarget.value = undefined;
+  resetPairingTarget();
   remove.value = '';
   removalTrigger = undefined;
 }
@@ -708,9 +741,9 @@ onUnmounted(() => {
     :computers="pickerComputers"
     :server-latency="serverLatency" :current="active?.id" :message="error || accountError"
     @select="switchRemote" @local="returnToLocal" @close="active ? closePicker() : returnToLocal()" />
-  <NativeSheet v-else-if="account || binding" :open="pickerOpen || !!binding" :labelledby="binding ? 'binding-title' : 'desktop-picker-title'" panel-class="settings-modal app-settings" @close="binding ? binding = undefined : closePicker()">
+  <NativeSheet v-else-if="account || binding" :open="pickerOpen || !!binding" :labelledby="binding ? 'binding-title' : 'desktop-picker-title'" panel-class="settings-modal app-settings" @close="closePicker">
     <template v-if="binding">
-      <div class="modal-heading"><h2 id="binding-title">绑定「{{ binding?.name }}」</h2><button class="icon-button" type="button" aria-label="取消绑定" @click="binding = undefined"><Close /></button></div>
+      <div class="modal-heading"><h2 id="binding-title">绑定「{{ binding?.name }}」</h2><button class="icon-button" type="button" aria-label="取消绑定" @click="closePicker"><Close /></button></div>
       <p>绑定到{{ accountLabel || '你的账号' }}后，手机可以访问这台电脑，账号中的电脑也可以互相访问对话和文件。</p>
       <p class="muted">仅绑定你信任的电脑。之后可在手机的电脑列表中移除，立即撤销双向访问。</p>
       <button class="primary-button relay-primary" type="button" @click="binding && add(binding, true)">确认绑定并允许互访</button>
@@ -758,7 +791,7 @@ onUnmounted(() => {
       <p v-if="active && passkeyError" class="relay-feedback error-text" role="alert">{{ passkeyError }}</p>
     </template>
   </NativeSheet>
-  <QrConnect v-if="scanOpen" relay :login="!account" :target="pairingTarget" @close="scanOpen = false" @pair="add" />
+  <QrConnect v-if="scanOpen" relay :login="!account" :target="pairingTarget" @close="closeScan" @pair="add" />
 </template>
 
 <style scoped>

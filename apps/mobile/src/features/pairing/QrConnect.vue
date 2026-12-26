@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type QrScanner from 'qr-scanner';
 import { Camera, Close, Loading, Picture, Refresh } from '@element-plus/icons-vue';
 import { parseConnectionKey } from './connectionLink';
-import { readPairingInvitation, type PairingInvitation, type PairingTarget } from '../relay/devices';
+import { accountChangeKey, readPairingInvitation, type PairingInvitation, type PairingTarget } from '../relay/devices';
 
 const props = defineProps<{ relay?: boolean; login?: boolean; target?: PairingTarget }>();
 const emit = defineEmits<{ close: []; connect: [key: string]; pair: [invitation: PairingInvitation] }>();
@@ -45,9 +45,10 @@ async function decoded(value: string, session: number) {
 async function startCamera() {
   if (starting.value || readingImage.value || disposed) return;
   if (!canUseCamera) {
-    cameraIssue.value = window.isSecureContext ? '当前浏览器无法使用相机。' : '网页需要 HTTPS 地址才能打开相机。';
+    pauseCamera(window.isSecureContext ? '当前浏览器无法使用相机。' : '网页需要 HTTPS 地址才能打开相机。');
     return;
   }
+  if (document.hidden) return pauseCamera();
   const session = scanSession.value;
   starting.value = true;
   cameraIssue.value = '';
@@ -71,26 +72,40 @@ async function startCamera() {
   }
 }
 
-async function readImage(event: Event) {
+function chooseImage() {
+  // 系统选图窗打开期间，先前的扫码结果也不能触发连接。
+  if (starting.value || cameraReady.value) pauseCamera();
+  imageInput.value?.click();
+}
+
+async function onImageSelection(event: Event) {
+  if (disposed) return;
   const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  if (!file || readingImage.value || disposed) return;
-  readingImage.value = true;
+  const file = event.type === 'cancel' ? undefined : input.files?.[0];
+  input.value = '';
+  if (!file) {
+    pauseCamera();
+    return;
+  }
+  if (readingImage.value) return;
   scanIssue.value = '';
   pauseCamera('');
+  readingImage.value = true;
   const session = scanSession.value;
   try {
     const Scanner = (await import('qr-scanner')).default;
+    if (!isCurrent(session)) return;
     const result = await Scanner.scanImage(file, { returnDetailedScanResult: true });
     await decoded(result.data, session);
   } catch { if (isCurrent(session)) scanIssue.value = '未识别到连接二维码，请选择完整、清晰的二维码图片。'; }
-  finally { readingImage.value = false; input.value = ''; }
+  finally { if (isCurrent(session)) readingImage.value = false; }
 }
 
-function pauseCamera(message = '扫描已暂停，点击重试继续。') {
+function pauseCamera(message = cameraIssue.value || '扫描已暂停，点击重试继续。') {
   // 旧帧和邀请校验可能晚到，扫码库也会延后清理旧 video 上的流。
   scanSession.value++;
   decoding = false;
+  readingImage.value = false;
   starting.value = false;
   cameraReady.value = false;
   cameraIssue.value = message;
@@ -102,10 +117,12 @@ function pauseCamera(message = '扫描已暂停，点击重试继续。') {
 }
 
 function releaseResources() {
+  if (disposed) return;
   disposed = true;
   pauseCamera('');
-  dialog.value?.close();
+  if (dialog.value?.open) dialog.value.close();
   document.removeEventListener('visibilitychange', onVisibility);
+  if (props.relay) window.removeEventListener('storage', onAccountChange);
 }
 
 function close() {
@@ -115,22 +132,28 @@ function close() {
 }
 
 function onVisibility() {
-  if (document.hidden && (cameraReady.value || starting.value)) pauseCamera();
+  if (document.hidden && (cameraReady.value || starting.value || readingImage.value)) pauseCamera();
 }
+
+function onAccountChange(event: StorageEvent) {
+  // 其他标签页更换账号后，页面重载前也不能提交旧邀请。
+  if (event.key === accountChangeKey) close();
+}
+
+watch([() => props.login, () => props.target?.id], close);
 
 onMounted(() => {
   dialog.value?.showModal();
   void startCamera();
   document.addEventListener('visibilitychange', onVisibility);
+  if (props.relay) window.addEventListener('storage', onAccountChange);
 });
-onBeforeUnmount(() => {
-  releaseResources();
-});
+onBeforeUnmount(releaseResources);
 </script>
 
 <template>
   <dialog ref="dialog" class="scanner-backdrop" aria-labelledby="scan-title" aria-describedby="scan-description"
-    @click.self="close" @cancel.self.prevent="close">
+    @click.self="close" @cancel.self.prevent="close" @close="close">
     <section class="scanner-sheet">
       <div class="modal-heading scanner-heading">
         <h2 id="scan-title">{{ login ? '扫码登录' : '扫码连接' }}</h2>
@@ -151,12 +174,13 @@ onBeforeUnmount(() => {
         <p v-else class="scanner-status" role="status">将二维码放入取景框</p>
         <div class="scanner-actions">
           <button class="secondary-button scanner-album" :class="{ 'is-fallback': !cameraReady }" type="button"
-            :disabled="readingImage" @click="imageInput?.click()"><Picture aria-hidden="true" />{{ readingImage ? '识别中…' : '从相册选择' }}</button>
+            :disabled="readingImage" @click="chooseImage"><Picture aria-hidden="true" />{{ readingImage ? '识别中…' : '从相册选择' }}</button>
           <button v-if="canUseCamera && !cameraReady && !starting" class="secondary-button" type="button"
             :disabled="readingImage" @click="startCamera"><Refresh aria-hidden="true" />重试相机</button>
         </div>
       </div>
-      <input ref="imageInput" type="file" accept="image/*" class="hidden-input" aria-label="选择二维码图片" @change="readImage" />
+      <input ref="imageInput" type="file" accept="image/*" class="hidden-input" aria-label="选择二维码图片"
+        @change="onImageSelection" @cancel.stop="onImageSelection" />
     </section>
   </dialog>
 </template>

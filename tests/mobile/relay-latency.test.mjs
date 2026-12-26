@@ -339,6 +339,43 @@ test('同编号电脑跨账号切换和回前台时分别清理旧测速，迟�
   assert.equal(desktopLatency.get('pc'), 15);
 });
 
+test('同一账号电脑移除后立即上线，旧结果不占并发位也不覆盖新值', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const account = ref();
+  const rows = shallowRef([]);
+  const { desktopLatency, probes, health } = pendingLatency(t, account, () => rows.value);
+  const [first, second, third] = ['first', 'second', 'third'].map(id => ({ id }));
+
+  account.value = 'fixture-account';
+  rows.value = [first, second, third];
+  await settle();
+  assert.deepEqual(probes.map(probe => probe.id), ['first', 'second']);
+
+  rows.value = [second, third];
+  await settle();
+  assert.ok(probes[0].signal.aborted);
+  assert.deepEqual(probes.map(probe => probe.id), ['first', 'second', 'third']);
+
+  rows.value = [first, second, third];
+  await settle();
+  assert.deepEqual(probes.map(probe => probe.id), ['first', 'second', 'third']);
+  probes[0].resolve(901);
+  await settle();
+  assert.equal(desktopLatency.has('first'), false);
+
+  probes[1].resolve(20);
+  await settle();
+  assert.deepEqual(probes.map(probe => probe.id), ['first', 'second', 'third', 'first']);
+  probes[2].resolve(30);
+  probes[3].resolve(40);
+  await settle();
+  assert.equal(desktopLatency.get('first'), 40);
+  assert.equal(desktopLatency.get('second'), 20);
+  assert.equal(desktopLatency.get('third'), 30);
+  health[0].resolve(new Response(null, { status: 204 }));
+  await settle();
+});
+
 test('电脑探测超时释放临时隧道并显示不可测', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const previousLocation = globalThis.location;
