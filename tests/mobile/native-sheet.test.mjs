@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { setImmediate } from 'node:timers/promises';
 import { compileScript, parse } from '@vue/compiler-sfc';
@@ -15,11 +16,23 @@ const source = readFileSync(new URL('../../apps/mobile/src/components/NativeShee
 const compiled = compileSetup(parse(source).descriptor, 'native-sheet-test');
 const spring = Symbol('Motion.spring');
 
-function fixture(t, { reduced = false, compact = true, keyboard = false, deferFrame = false } = {}) {
-  const events = [], animations = [], cleanup = [];
+function fixture(t, { reduced = false, touch = true, keyboard = false, deferFrame = false } = {}) {
+  const animations = [];
   const viewport = Object.assign(new EventTarget(), { width: 390, height: keyboard ? 504 : 844 });
-  const window = Object.assign(new EventTarget(), { innerWidth: 390, innerHeight: 844, visualViewport: viewport });
-  const document = { documentElement: { clientHeight: 844 } };
+  const screen = { orientation: { type: 'portrait-primary' } };
+  const window = Object.assign(new EventTarget(), { innerWidth: 390, innerHeight: 844, visualViewport: viewport, screen });
+  const document = { body: { isConnected: true }, documentElement: { clientHeight: 844 } };
+  function viewportListeners() {
+    return [getEventListeners(window, 'resize').length, getEventListeners(viewport, 'resize').length,
+      getEventListeners(viewport, 'scroll').length];
+  }
+  function resizeViewport(width, height, orientation) {
+    screen.orientation.type = orientation;
+    viewport.width = window.innerWidth = width;
+    viewport.height = window.innerHeight = document.documentElement.clientHeight = height;
+    window.dispatchEvent(new Event('resize'));
+    viewport.dispatchEvent(new Event('resize'));
+  }
   let frameId = 0;
   const frames = new Map();
   const requestFrame = callback => {
@@ -47,6 +60,10 @@ function fixture(t, { reduced = false, compact = true, keyboard = false, deferFr
         for (const [key, value] of Object.entries(current)) element.style[key] = String(value);
         element.animation = null;
       },
+      cancel() {
+        this.cancelled = true;
+        if (element.animation === this) element.animation = null;
+      },
       complete() {
         if (element.animation === this) {
           for (const [key, values] of Object.entries(keyframes)) element.style[key] = String(values.at(-1));
@@ -59,31 +76,39 @@ function fixture(t, { reduced = false, compact = true, keyboard = false, deferFr
     animations.push(animation);
     return animation;
   }
-  const panel = surface(), shade = surface();
-  const dialog = { open: false, shown: 0, closed: 0, showModal() { this.open = true; this.shown++; }, close() { if (this.open) { this.open = false; this.closed++; } } };
-  const handle = { captured: false, setPointerCapture() { this.captured = true; }, hasPointerCapture() { return this.captured; }, releasePointerCapture() { this.captured = false; } };
-  const props = vue.reactive({ open: false, labelledby: 'sheet-title', panelClass: '', dismissible: true });
   const module = { exports: {} };
   new Function('require', 'module', 'exports', 'matchMedia', 'getComputedStyle', 'DOMMatrixReadOnly', 'window', 'document', 'requestAnimationFrame', 'cancelAnimationFrame', compiled)(
     name => name === 'motion-v' ? { animateMini, spring }
-      : { ...vue, onMounted(callback) { callback(); }, onBeforeUnmount(callback) { cleanup.push(callback); } }, module, module.exports,
-    query => ({ matches: query.includes('reduced-motion') ? reduced : compact }),
+      : { ...vue, onMounted(callback) { callback(); }, onBeforeUnmount: vue.onScopeDispose }, module, module.exports,
+    query => ({ matches: query.includes('reduced-motion') ? reduced : touch }),
     element => ({ ...element.style, ...element.animation?.current }),
     class { constructor(transform) { this.m42 = Number(/translate3d\(0,\s*([\d.]+)px/.exec(transform)?.[1] || 0); } },
     window, document, requestFrame, id => frames.delete(id),
   );
-  const scope = vue.effectScope();
-  const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit(name) { events.push(name); if (name === 'close') props.open = false; } }));
-  app.dialog.value = dialog;
-  app.panel.value = panel;
-  app.shade.value = shade;
-  t.after(() => { cleanup.forEach(callback => callback()); scope.stop(); });
-  const pointer = (clientY, timeStamp, clientX = 100) => ({ pointerId: 1, isPrimary: true, button: 0, currentTarget: handle, clientX, clientY, timeStamp, detail: 1 });
-  return { app, props, panel, shade, dialog, handle, events, get animations() { return animations.filter(animation => animation === panel.animation || animation === shade.animation); }, pointer, viewport, window, document,
-    async paint() { const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback(0)); await settled(); },
-    async open() { props.open = true; await settled(); },
-    async finish() { this.animations.forEach(animation => animation.complete()); await settled(); },
-  };
+  function mount() {
+    const events = [];
+    const panel = surface(), shade = surface();
+    const dialog = { open: false, shown: 0, closed: 0, showModal() { this.open = true; this.shown++; }, close() { if (this.open) { this.open = false; this.closed++; } } };
+    const handle = { captured: false, setPointerCapture() { this.captured = true; }, hasPointerCapture() { return this.captured; }, releasePointerCapture() { this.captured = false; } };
+    const props = vue.reactive({ open: false, labelledby: 'sheet-title', panelClass: '', dismissible: true });
+    const scope = vue.effectScope();
+    const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit(name) { events.push(name); if (name === 'close') props.open = false; } }));
+    app.dialog.value = dialog;
+    app.panel.value = panel;
+    app.shade.value = shade;
+    const unmount = () => scope.stop();
+    t.after(unmount);
+    const pointer = (clientY, timeStamp, clientX = 100) => ({ pointerId: 1, isPrimary: true, button: 0, currentTarget: handle, clientX, clientY, timeStamp, detail: 1 });
+    return {
+      mount, unmount, app, props, panel, shade, dialog, handle, events, pointer,
+      viewport, window, document, resizeViewport, viewportListeners,
+      get animations() { return animations.filter(animation => animation === panel.animation || animation === shade.animation); },
+      async paint() { const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback(0)); await settled(); },
+      async open() { props.open = true; await settled(); },
+      async finish() { this.animations.forEach(animation => animation.complete()); await settled(); },
+    };
+  }
+  return mount();
 }
 async function settled() { await vue.nextTick(); await setImmediate(); await vue.nextTick(); }
 
@@ -113,6 +138,7 @@ test('normal and reduced-motion exits restore the opener only after native close
     const restored = [];
     const opener = {
       isConnected: true,
+      closest: () => null,
       getClientRects: () => [{}],
       focus(options) {
         restored.push({ options, dialogOpen: sheet.dialog.open, events: [...sheet.events] });
@@ -135,11 +161,67 @@ test('normal and reduced-motion exits restore the opener only after native close
   }
 });
 
+test('嵌套面板返回上层按钮，设置切换到在线升级后返回最初的入口', async t => {
+  for (const switching of [false, true]) {
+    const first = fixture(t), second = first.mount();
+    const { document } = first;
+    const opener = {
+      isConnected: true, getClientRects: () => [{}], closest: () => null,
+      focus() { document.activeElement = this; },
+    };
+    const child = { ...opener, closest: selector => switching && selector.includes('[inert]') ? first.panel : null };
+    opener.focus();
+    await first.open();
+    await first.finish();
+    child.focus();
+    if (switching) first.props.open = false;
+    await second.open();
+    await second.finish();
+    const field = { isConnected: true };
+    document.activeElement = field;
+    if (switching) {
+      await first.finish();
+      assert.equal(document.activeElement, field);
+      child.isConnected = false;
+    }
+    second.props.open = false;
+    await settled();
+    document.activeElement = document.body;
+    await second.finish();
+    assert.equal(document.activeElement, switching ? opener : child);
+    assert.equal(first.dialog.open, !switching);
+    assert.deepEqual(second.events, ['after-close']);
+  }
+});
+
+test('原生关闭清除准备或入场动画，不抢走用户的新焦点，也不重复通知', async t => {
+  for (const keyboard of [false, true]) {
+    const sheet = fixture(t, { keyboard });
+    sheet.document.activeElement = { isConnected: true, closest: () => null, getClientRects: () => [{}],
+      focus() { assert.fail('焦点已移到其他控件'); } };
+    await sheet.open();
+    const entering = sheet.animations;
+    assert.equal(entering.length, keyboard ? 1 : 2);
+    sheet.dialog.close();
+    sheet.document.activeElement = { isConnected: true };
+    sheet.app.nativeClosed();
+    await settled();
+    assert.ok(entering.every(animation => animation.cancelled));
+    assert.equal(sheet.app.present.value, false);
+    assert.equal(sheet.app.ready.value, false);
+    assert.equal(getEventListeners(sheet.viewport, 'scroll').length, 0);
+    entering.forEach(animation => animation.complete());
+    sheet.app.nativeClosed();
+    await settled();
+    assert.deepEqual(sheet.events, ['close', 'after-close']);
+  }
+});
+
 test('closing does not restore an opener removed or hidden while the sheet was open', async t => {
   for (const hidden of [false, true]) {
     const sheet = fixture(t);
     let restored = false;
-    const opener = { isConnected: true, getClientRects: () => [{}], focus() { restored = true; } };
+    const opener = { isConnected: true, closest: () => null, getClientRects: () => [{}], focus() { restored = true; } };
     sheet.document.activeElement = opener;
     await sheet.open();
     await sheet.finish();
@@ -204,6 +286,32 @@ test('closing during entry cancels its pending autofocus and a later opening can
   assert.deepEqual(focus, [{ preventScroll: true }]);
 });
 
+test('多个触屏面板共用视口基准，最后一个面板卸载时一并释放键盘监听', async t => {
+  const sheet = fixture(t, { keyboard: true, deferFrame: true });
+  const other = sheet.mount();
+  assert.deepEqual(sheet.viewportListeners(), [1, 1, 0]);
+  sheet.unmount();
+  assert.deepEqual(sheet.viewportListeners(), [1, 1, 0]);
+  await other.open();
+  assert.deepEqual(sheet.viewportListeners(), [2, 2, 1]);
+  other.unmount();
+  await other.paint();
+  assert.deepEqual(sheet.viewportListeners(), [0, 0, 0]);
+  assert.equal(other.dialog.open, false);
+  assert.equal(other.animations.length, 0);
+  assert.deepEqual(other.events, []);
+});
+
+test('桌面窗口只降低高度时下一帧即可入场，不等待软键盘收起', async t => {
+  const sheet = fixture(t, { touch: false, deferFrame: true });
+  sheet.viewport.height = sheet.window.innerHeight = sheet.document.documentElement.clientHeight = 540;
+  sheet.viewport.dispatchEvent(new Event('resize'));
+  await sheet.open();
+  await sheet.paint();
+  assert.equal(sheet.app.ready.value, true);
+  assert.equal(getEventListeners(sheet.window, 'resize').length, 0);
+});
+
 test('keyboard dismissal also waits when innerHeight and the layout viewport shrink with the keyboard', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const sheet = fixture(t, { deferFrame: true });
@@ -233,13 +341,63 @@ test('keyboard dismissal also waits when innerHeight and the layout viewport shr
 
 test('rotating a closed sheet resets the viewport reference before a normal landscape entry', async t => {
   const sheet = fixture(t, { deferFrame: true });
-  sheet.viewport.width = sheet.window.innerWidth = 844;
-  sheet.viewport.height = sheet.window.innerHeight = sheet.document.documentElement.clientHeight = 390;
-  sheet.viewport.dispatchEvent(new Event('resize'));
+  sheet.resizeViewport(844, 390, 'landscape-primary');
   await sheet.open();
   await sheet.paint();
   assert.equal(sheet.app.ready.value, true);
   assert.equal(sheet.animations.length, 2);
+});
+
+test('键盘压缩布局时旋转和快速重开都等高度稳定，取消准备后只留共享监听', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sheet = fixture(t, { deferFrame: true });
+  sheet.resizeViewport(390, 504, 'portrait-primary');
+  await sheet.open();
+  sheet.resizeViewport(844, 210, 'landscape-primary');
+  t.mock.timers.tick(150);
+  await sheet.paint();
+  assert.equal(sheet.app.ready.value, false);
+  assert.deepEqual(sheet.viewportListeners(), [2, 2, 1]);
+  sheet.props.open = false;
+  await settled();
+  assert.deepEqual(sheet.viewportListeners(), [1, 1, 0]);
+  assert.equal(sheet.dialog.open, false);
+
+  await sheet.open();
+  t.mock.timers.tick(860);
+  await sheet.paint();
+  assert.equal(sheet.app.ready.value, false);
+  assert.deepEqual(sheet.viewportListeners(), [2, 2, 1]);
+  sheet.resizeViewport(844, 390, 'landscape-primary');
+  t.mock.timers.tick(120);
+  await sheet.paint();
+  assert.equal(sheet.app.ready.value, true);
+  assert.deepEqual(sheet.viewportListeners(), [1, 1, 0]);
+  assert.deepEqual(sheet.events, ['after-close']);
+});
+
+test('带键盘转回竖屏后沿用原可用高度，浏览器栏不会让同宽重开多等一秒', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sheet = fixture(t, { deferFrame: true });
+  sheet.resizeViewport(360, 700, 'portrait-primary');
+  sheet.resizeViewport(360, 370, 'portrait-primary');
+  sheet.resizeViewport(844, 150, 'landscape-primary');
+  sheet.resizeViewport(360, 370, 'portrait-primary');
+  await sheet.open();
+  await sheet.paint();
+  assert.equal(sheet.app.ready.value, false);
+  sheet.resizeViewport(360, 700, 'portrait-primary');
+  t.mock.timers.tick(120);
+  await sheet.paint();
+  assert.equal(sheet.app.ready.value, true);
+  await sheet.finish();
+  sheet.props.open = false;
+  await settled();
+  await sheet.finish();
+  await sheet.open();
+  await sheet.paint();
+  assert.equal(sheet.app.ready.value, true);
+  assert.equal(getEventListeners(sheet.viewport, 'scroll').length, 0);
 });
 
 test('keyboard dismissal settles before entry, and a hidden preparation can close without leaving a modal', async t => {
@@ -332,6 +490,47 @@ test('reopening during exit cancels stale completion and queued native close eve
   assert.deepEqual(sheet.events, []);
 });
 
+test('离场动画丢失完成通知也能释放遮罩，迟到的通知不重复关闭', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const reduced of [false, true]) {
+    const sheet = fixture(t, { reduced });
+    await sheet.open();
+    await sheet.finish();
+    sheet.props.open = false;
+    await settled();
+    const shade = sheet.shade.animation;
+    sheet.panel.animation.complete();
+    t.mock.timers.tick(200);
+    await settled();
+    assert.equal(sheet.dialog.open, true);
+    t.mock.timers.tick(120);
+    assert.equal(sheet.dialog.open, false);
+    assert.equal(sheet.app.present.value, false);
+    assert.equal(shade.cancelled, true);
+    shade.complete();
+    await settled();
+    assert.deepEqual(sheet.events, ['after-close']);
+  }
+});
+
+test('快速关开再关闭时旧超时不能提前释放新遮罩，卸载后不再触发回调', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sheet = fixture(t);
+  await sheet.open();
+  sheet.props.open = false;
+  await settled();
+  t.mock.timers.tick(150);
+  await sheet.open();
+  sheet.props.open = false;
+  await settled();
+  t.mock.timers.tick(170);
+  assert.equal(sheet.dialog.open, true);
+  sheet.unmount();
+  t.mock.timers.tick(500);
+  assert.equal(sheet.dialog.open, false);
+  assert.deepEqual(sheet.events, []);
+});
+
 test('late and slow keyboard dismissal never starts a sheet against a moving bottom edge', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const sheet = fixture(t, { keyboard: true, deferFrame: true });
@@ -397,6 +596,86 @@ test('接手正在入场的面板时，位移和遮罩都从手指按下的位�
   assert.equal(sheet.shade.animation.keyframes.opacity[0], .44);
   await sheet.finish();
   assert.equal(sheet.dialog.open, true);
+});
+
+test('入场和回弹连续被抓手接管后，只在最终落位时聚焦一次', async t => {
+  for (const reduced of [false, true]) {
+    const sheet = fixture(t, { reduced });
+    const focus = [];
+    sheet.panel.querySelector = selector => selector.startsWith('[autofocus]')
+      ? { focus: options => focus.push(options) } : null;
+    await sheet.open();
+    sheet.document.activeElement = sheet.app.dialog.value;
+    for (const cancelled of [true, false]) {
+      const previous = sheet.animations;
+      sheet.app.beginDrag(sheet.pointer(100, 0));
+      sheet.app.moveDrag(sheet.pointer(118, 80));
+      sheet.app.endDrag(sheet.pointer(118, 100), cancelled);
+      previous.forEach(animation => animation.complete());
+      await settled();
+      assert.deepEqual(focus, []);
+      assert.equal(sheet.handle.captured, false);
+    }
+    await sheet.finish();
+    assert.deepEqual(focus, [{ preventScroll: true }]);
+    assert.deepEqual(sheet.events, []);
+  }
+});
+
+test('回弹时已选其他控件或面板开始退出，迟到的回弹不能再聚焦', async t => {
+  for (const closing of [false, true]) {
+    const sheet = fixture(t);
+    sheet.panel.querySelector = () => ({ focus() { assert.fail('不应重新聚焦'); } });
+    await sheet.open();
+    sheet.app.beginDrag(sheet.pointer(100, 0));
+    sheet.app.endDrag(sheet.pointer(100, 10), true);
+    const rebound = sheet.animations;
+    if (closing) sheet.props.open = false;
+    else sheet.document.activeElement = { isConnected: true };
+    await settled();
+    rebound.forEach(animation => animation.complete());
+    await settled();
+    await sheet.finish();
+    assert.equal(sheet.dialog.open, !closing);
+    assert.deepEqual(sheet.events, closing ? ['after-close'] : []);
+  }
+});
+
+test('回弹丢失完成通知时恢复位置和遮罩，旧计时不打断再次拖动', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const reduced of [false, true]) {
+    const sheet = fixture(t, { reduced });
+    let focused = 0;
+    sheet.panel.querySelector = selector => selector.startsWith('.native-sheet-handle')
+      ? { focus() { focused++; } } : null;
+    await sheet.open();
+    sheet.app.beginDrag(sheet.pointer(100, 0));
+    sheet.app.moveDrag(sheet.pointer(360, 100));
+    sheet.app.endDrag(sheet.pointer(360, 120), true);
+    t.mock.timers.tick(200);
+    sheet.app.beginDrag(sheet.pointer(100, 200));
+    sheet.app.moveDrag(sheet.pointer(130, 230));
+    t.mock.timers.tick(230);
+    assert.equal(sheet.handle.captured, true);
+    assert.notEqual(sheet.panel.style.transform, 'none');
+    assert.equal(focused, 0);
+    sheet.app.endDrag(sheet.pointer(130, 440), true);
+    const pending = sheet.animations;
+    assert.equal(pending.length, 2);
+    t.mock.timers.tick(320);
+    assert.equal(focused, 0);
+    t.mock.timers.tick(100);
+    assert.ok(pending.every(animation => animation.cancelled));
+    assert.equal(sheet.panel.style.transform, 'none');
+    assert.equal(sheet.panel.style.opacity, '1');
+    assert.equal(sheet.shade.style.opacity, '1');
+    assert.equal(sheet.dialog.open, true);
+    assert.equal(focused, 1);
+    pending.forEach(animation => animation.complete());
+    await settled();
+    assert.equal(focused, 1);
+    assert.deepEqual(sheet.events, []);
+  }
 });
 
 test('distance or a recent downward flick dismisses; a paused flick does not', async t => {
@@ -475,6 +754,51 @@ test('reduced motion keeps opacity feedback and removes entry and exit movement'
     await sheet.finish();
   }
   assert.equal(sheet.dialog.open, false);
+});
+
+test('折叠超时后迟到的过渡事件只通知一次，反向展开保留内容和焦点', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const source = readFileSync(new URL('../../apps/mobile/src/components/CollapseMotion.vue', import.meta.url), 'utf8');
+  const module = { exports: {} };
+  const field = {}, document = { activeElement: field, body: {} };
+  new Function('require', 'module', 'exports', 'document', 'matchMedia', compileSetup(parse(source).descriptor, 'collapse-motion-test'))(
+    () => ({ ...vue, onBeforeUnmount: vue.onScopeDispose }), module, module.exports, document, () => ({ matches: true }),
+  );
+  const events = [];
+  const toggle = vue.markRaw({ focus() { document.activeElement = this; } });
+  const props = vue.reactive({ open: true, focusTarget: null });
+  const scope = vue.effectScope();
+  t.after(() => scope.stop());
+  const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit(name) { events.push(name); } }));
+  app.container.value = { contains: target => target === field, getBoundingClientRect() {} };
+  const end = propertyName => app.onTransitionEnd({ target: app.container.value, propertyName });
+  props.open = false;
+  await vue.nextTick();
+  props.focusTarget = toggle;
+  await settled();
+  assert.equal(document.activeElement, toggle);
+  t.mock.timers.tick(320);
+  end('grid-template-rows');
+  assert.equal(app.mounted.value, false);
+  assert.deepEqual(events, ['after-close']);
+  props.open = true;
+  await settled();
+  document.activeElement = field;
+  props.focusTarget = null;
+  props.open = false;
+  await vue.nextTick();
+  const editor = {};
+  document.activeElement = editor;
+  props.focusTarget = toggle;
+  await settled();
+  assert.equal(document.activeElement, editor);
+  props.open = true;
+  await settled();
+  end('opacity');
+  t.mock.timers.tick(320);
+  assert.equal(app.mounted.value, true);
+  assert.equal(app.expanded.value, true);
+  assert.deepEqual(events, ['after-close']);
 });
 
 const permissionTemplate = parse(readFileSync(new URL('../../apps/mobile/src/features/settings/PermissionSettings.vue', import.meta.url), 'utf8')).descriptor;

@@ -12,6 +12,8 @@ const props = defineProps<{ thread: DesktopThread | null; connected: boolean; ne
   desktop?: boolean; sending?: boolean; refresh?: number }>();
 const emit = defineEmits<{ 'update:selection': [value: MessageModel] }>();
 const filter = ref('');
+const closeButton = ref<HTMLButtonElement>();
+const modelForm = ref<HTMLFormElement>();
 const modelSearch = ref<HTMLInputElement>();
 const modelList = ref<HTMLElement>();
 const focusSearch = ref(false);
@@ -53,6 +55,10 @@ const effortLabel = computed(() => {
   const supported = catalog.value.find(item => item.model === currentModel.value)?.efforts ?? connectionEfforts.value;
   return !loaded.value || supported.includes(inheritedEffort.value) ? effortName(inheritedEffort.value) : '';
 });
+function openSheet(event: MouseEvent) {
+  (event.currentTarget as HTMLButtonElement).focus({ preventScroll: true });
+  open.value = true;
+}
 let optionsRequest: AbortController | undefined;
 async function readOptions(background = false, initialOpen = false) {
   if ((!open.value && !background) || !props.connected) return;
@@ -115,6 +121,7 @@ watch(open, value => {
 });
 watch([() => props.connected, () => props.refresh], ([connected], old) => {
   if (!connected) {
+    if (modelForm.value?.matches(':focus-within')) closeButton.value?.focus();
     optionsRequest?.abort();
     composerModel.value = undefined;
     composerPermission.value = undefined;
@@ -125,11 +132,19 @@ watch([() => props.connected, () => props.refresh], ([connected], old) => {
 }, { immediate: true });
 onBeforeUnmount(() => { optionsRequest?.abort(); });
 const modelIds = computed(() => catalog.value.length ? [...new Set(catalog.value.map(item => item.model))] : recentModels.value);
-const modelOptions = computed(() => {
+// 320px 窄屏下原生选择框的文字区约 228px，长 ID 复用可换行列表。
+const useModelList = computed(() => loaded.value && (modelIds.value.length >= 11
+  || currentModel.value.length > 28 || modelIds.value.some(id => id.length > 28)));
+const modelOptions = computed<{ id: string; name: string; label?: string; detail?: string }[]>(() => {
+  const current = modelName(currentModel.value);
   const suffix = props.newThread ? '（最近使用）' : '（当前对话）';
   return [
-    { id: '', name: currentModel.value ? modelName(currentModel.value) + suffix : inheritLabel.value },
-    ...modelIds.value.map(id => ({ id, name: modelName(id) + (id === currentModel.value ? '（本轮指定）' : '') })),
+    { id: '', name: current ? current + suffix : inheritLabel.value, label: inheritLabel.value,
+      detail: current && (props.newThread ? '最近使用 ' + current : current) },
+    ...modelIds.value.map(id => {
+      if (id === currentModel.value) return { id, name: current + '（本轮指定）', label: current, detail: '本轮指定' };
+      return { id, name: modelName(id) };
+    }),
     { id: '__custom__', name: '输入模型 ID…' },
   ];
 });
@@ -188,7 +203,8 @@ function save() {
 </script>
 
 <template>
-  <button v-if="!desktop" type="button" class="model-button" :disabled="!connected || sending" aria-label="模型与思考强度" aria-haspopup="dialog" :aria-expanded="presented" :title="selection.model || currentModel || (newThread ? '桌面默认' : '模型与思考强度')" @click="open = true">
+  <button v-if="!desktop" type="button" class="model-button" :disabled="!connected || sending" aria-label="模型与思考强度" aria-haspopup="dialog" :aria-expanded="presented" :title="selection.model || currentModel || (newThread ? '桌面默认' : '模型与思考强度')"
+    @click="openSheet">
     <span class="model-name">{{ modelLabel }}</span><span v-if="effortLabel" class="model-effort">{{ effortLabel }}</span><ArrowDown />
   </button>
   <component :is="desktop ? DesktopComposerPopover : NativeSheet" :open="open"
@@ -199,14 +215,14 @@ function save() {
         <span class="model-name">{{ modelLabel }}</span><span v-if="effortLabel" class="model-effort">{{ effortLabel }}</span><ArrowDown />
       </button>
     </template>
-    <div v-if="!desktop" class="modal-heading"><h2 id="model-title">模型与思考强度</h2><button class="icon-button" aria-label="关闭模型设置" @click="open = false"><Close /></button></div>
-    <form class="model-settings-form" :class="{ 'desktop-model-form': desktop }" :aria-busy="loading" @submit.prevent="save">
+    <div v-if="!desktop" class="modal-heading"><h2 id="model-title">模型与思考强度</h2><button ref="closeButton" class="icon-button" aria-label="关闭模型设置" @click="open = false"><Close /></button></div>
+    <form ref="modelForm" class="model-settings-form" :class="{ 'desktop-model-form': desktop }" :aria-busy="loading" @submit.prevent="save">
       <template v-if="desktop">
         <div class="model-heading">
-          <button type="button" aria-label="关闭模型设置" @click="open = false"><X /></button>
+          <button ref="closeButton" type="button" aria-label="关闭模型设置" @click="open = false"><X /></button>
           <strong>{{ loading ? '正在读取…' : effortTitle }}</strong>
           <button type="button" :title="newThread ? '恢复桌面默认模型和思考强度' : '沿用当前对话的模型和思考强度'"
-            :disabled="fieldsDisabled || !(model || effort || customModel)" @click="modelChoice = ''; effort = ''"><RotateCcw /></button>
+            :disabled="fieldsDisabled || !(model || effort || customModel)" @click="closeButton?.focus(); modelChoice = ''; effort = ''"><RotateCcw /></button>
         </div>
         <div class="model-choice">
           <label for="chat-model" class="sr-only">模型</label>
@@ -225,27 +241,29 @@ function save() {
         </div>
       </template>
       <div v-if="!desktop" class="model-settings-field">
-        <label for="chat-model" :class="{ 'sr-only': loaded && modelIds.length >= 11 }">模型</label>
-        <template v-if="loaded && modelIds.length >= 11">
-          <div class="model-search">
+        <template v-if="useModelList">
+          <label class="model-search">
+            <span class="sr-only">模型</span>
             <Search aria-hidden="true" />
             <input id="chat-model" ref="modelSearch" :autofocus="focusSearch" v-model="filter" type="search" autocomplete="off" placeholder="搜索模型名称或 ID" :disabled="fieldsDisabled" @keydown.enter="!$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" />
-          </div>
+          </label>
           <div ref="modelList" class="model-list" role="group" aria-label="可用模型">
             <button v-for="item in filteredModels" :key="item.id" type="button" :aria-pressed="modelChoice === item.id" :disabled="fieldsDisabled" @click="modelChoice = item.id; filter = ''">
-              <span v-if="!item.id">{{ inheritLabel }}<small v-if="currentModel">{{ newThread ? '最近使用 ' : '' }}{{ modelName(currentModel) }}</small></span>
-              <span v-else>{{ item.id === '__custom__' ? item.name : modelName(item.id) }}<small v-if="item.id === currentModel">本轮指定</small></span>
+              <span>{{ item.label || item.name }}<small v-if="item.detail">{{ item.detail }}</small></span>
               <Check v-if="modelChoice === item.id" aria-hidden="true" />
             </button>
             <p v-if="!filteredModels.length" class="muted small">没有匹配的模型，清空搜索后可手填 ID。</p>
           </div>
         </template>
-        <div v-else class="model-select">
-          <select id="chat-model" v-model="modelChoice" :disabled="fieldsDisabled">
-            <option v-for="item in modelOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
-          </select>
-          <ArrowDown aria-hidden="true" />
-        </div>
+        <template v-else>
+          <label for="chat-model">模型</label>
+          <div class="model-select">
+            <select id="chat-model" v-model="modelChoice" :disabled="fieldsDisabled">
+              <option v-for="item in modelOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
+            </select>
+            <ArrowDown aria-hidden="true" />
+          </div>
+        </template>
       </div>
       <div v-if="customModel" class="model-settings-field">
         <label for="custom-chat-model">模型 ID</label><input id="custom-chat-model" v-model="model" :disabled="fieldsDisabled" required maxlength="150" autocomplete="off" autocapitalize="none" spellcheck="false" />
@@ -263,7 +281,7 @@ function save() {
       <p v-if="loaded && effort && !efforts.includes(effort)" class="error-text small">当前模型不支持所选强度，请重新选择或恢复默认。</p>
       <p v-if="error" class="error-text" role="alert">{{ error }}</p>
       <p v-if="!connected" class="muted small" role="status">连接恢复后可选择模型。</p>
-      <button v-if="!loaded && error" type="button" class="primary-button" :disabled="!connected" @click="readOptions()">重新读取选项</button>
+      <button v-if="!loaded && error" type="button" class="primary-button" :disabled="!connected" @click="closeButton?.focus(); readOptions()">重新读取选项</button>
       <div v-else-if="!desktop || modelChanged" class="model-form-actions" :class="{ 'quick-apply': desktop }">
         <button class="primary-button" :disabled="fieldsDisabled" aria-live="polite">{{ desktop ? '完成' : loading ? '正在读取选项…' : '用于下次发送' }}</button>
       </div>
@@ -273,10 +291,11 @@ function save() {
 
 <style scoped>
 .model-source { margin: 5px 0 0; color: var(--muted); font-size: 12px; text-align: center; }
-.model-search { display: flex; align-items: center; gap: 8px; padding-inline: 12px; color: var(--muted); background: var(--panel); border-radius: 13px; }
+.model-settings-field .model-search { display: flex; align-items: center; gap: 8px; margin: 0; padding-inline: 12px; font-weight: 400; color: var(--muted); background: var(--panel); border-radius: 13px; }
 .model-search input[type=search] { border: 0; min-height: 44px; min-width: 0; padding: 0; background: transparent; outline-offset: 0; }
-.model-list { position: relative; max-height: min(30dvh, 248px); overflow: auto; overscroll-behavior: contain; margin-top: 10px; background: var(--page); border-radius: 16px; padding: 4px 14px; }
-.model-list button { width: 100%; min-height: 48px; background: transparent; border: 0; padding: 8px 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; text-align: left; font-size: 16px; color: var(--text); overflow-wrap: anywhere; }
+.model-list { position: relative; height: min(30dvh, 248px); overflow: auto; overscroll-behavior: contain; margin-top: 10px; background: var(--page); border-radius: 16px; padding: 4px 0; }
+.model-list p { padding-inline: 14px; }
+.model-list button { width: 100%; min-height: 48px; background: transparent; border: 0; padding: 8px 14px; outline-offset: -3px; display: flex; align-items: center; justify-content: space-between; gap: 12px; text-align: left; font-size: 16px; color: var(--text); overflow-wrap: anywhere; }
 .model-list button + button { border-top: 1px solid var(--border); }
 .model-list button[aria-pressed=true] { font-weight: 550; }
 .model-list small { margin-left: 8px; color: var(--muted); font-size: 13px; font-weight: 400; }
@@ -288,13 +307,24 @@ function save() {
 .model-settings-field label { margin: 0 0 6px; font-weight: 600; }
 .model-settings-field p { margin: 6px 0 0; }
 .model-form-actions .primary-button { margin-top: 4px; overflow-wrap: anywhere; }
-.desktop-model-form { position: relative; gap: 0; --slider-fill: #0085fa; --slider-text: #075fbd; }
+/* 浮层的作用域标记在 Reka 定位层，尺寸和底色限定在本表单。 */
+.desktop-model-form {
+  position: relative; gap: 0; --slider-fill: #0085fa; --slider-text: #075fbd;
+  width: min(320px, 100vw - 24px); max-height: var(--reka-popover-content-available-height);
+  overflow: auto; overscroll-behavior: contain; padding: 11px 14px; border: 1px solid var(--border); border-radius: 16px;
+  background: var(--page); box-shadow: var(--sheet-shadow);
+}
 :root[data-theme="dark"] .desktop-model-form { --slider-text: #82bdff; }
 .model-heading, .effort-control { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .model-heading strong { color: var(--slider-text); font-size: 18px; font-weight: 600; }
 .model-heading button, .effort-control button { display: grid; place-items: center; flex: none; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--muted); }
 .model-heading button:hover:enabled, .effort-control button:hover:enabled { background: var(--hover); color: var(--text); }
-.model-choice { margin: -4px 32px 0; }
+.model-choice { margin: 0 32px; }
+.model-choice :deep(.settings-options) {
+  width: min(290px, var(--reka-select-content-available-width)); max-height: min(320px, var(--reka-select-content-available-height));
+  padding: 3px; border: 1px solid var(--border); border-radius: 10px; background: var(--page); box-shadow: var(--sheet-shadow);
+}
+.model-choice :deep(.settings-options [role="option"] > span:first-child) { white-space: normal; overflow-wrap: anywhere; }
 .model-choice :deep(.settings-select) { justify-content: center; gap: 3px; min-height: 26px; padding: 2px 6px; border: 0; background: transparent; color: var(--muted); }
 .model-choice :deep(.settings-select:hover) { color: var(--text); background: var(--hover); }
 .model-choice :deep(.settings-select svg) { width: 13px; height: 13px; }
@@ -315,9 +345,20 @@ function save() {
 .desktop-model-form .model-settings-field p { grid-column: 2; margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
 .desktop-model-form .model-form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 .desktop-model-form .model-form-actions button { margin: 0; min-width: 64px; width: auto; min-height: 34px; padding: 6px 12px; border-radius: 9px; font-size: 14px; }
-.desktop-model-form .quick-apply { position: absolute; top: 0; right: 36px; margin: 0; }
+.desktop-model-form .quick-apply { position: absolute; top: 11px; right: 50px; margin: 0; }
 .desktop-model-form .quick-apply button { min-width: 0; min-height: 32px; padding: 4px 7px; color: var(--slider-text); background: transparent; }
 .desktop-model-form .quick-apply button:hover:enabled { background: var(--hover); }
+@media (pointer: coarse) {
+  .model-heading button, .effort-control button, .desktop-model-form .quick-apply button { min-width: 44px; min-height: 44px; }
+  .model-choice :deep(.settings-select), .desktop-model-form .model-settings-field input { min-height: 44px; }
+  .desktop-model-form .quick-apply { right: 62px; }
+  .effort-slider { height: 44px; }
+  .effort-track { inset-block: 7px; }
+}
+@media (max-height: 500px) {
+  .model-settings-form:not(.desktop-model-form) { gap: 8px; }
+  .model-settings-form .model-source, .model-form-actions .primary-button { margin-top: 0; }
+}
 @media (max-width: 500px) {
   .desktop-model-form .model-settings-field { display: flex; align-items: stretch; flex-direction: column; }
 }

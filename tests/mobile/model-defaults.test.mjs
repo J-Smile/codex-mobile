@@ -241,3 +241,26 @@ test('长模型目录按名称或 ID 筛选，筛选不会改写已选型号或�
   f.app.filter.value = '';
   assert.equal(f.app.filteredModels.value.length, 33);
 });
+
+test('短目录里的长型号可按末尾区分，沿用和指定当前型号保持不同含义', async t => {
+  const prefix = 'fixture-long-id/' + 'a'.repeat(120);
+  const current = prefix + '-01', other = prefix + '-02';
+  const models = [current, other].map(model => ({ model, efforts: ['high'] }));
+  const f = fixture(t, () => ({ models, recentModels: [], efforts: ['high'] }),
+    { newThread: false, thread: { id: 'chat', model: current, reasoningEffort: 'high' } });
+  f.app.open.value = true;
+  await settled();
+  assert.equal(f.app.useModelList.value, true);
+  assert.equal(f.app.focusSearch.value, false);
+  const [inherit, explicit] = f.app.filteredModels.value;
+  assert.equal(inherit.id, '');
+  assert.equal(inherit.detail, explicit.label);
+  assert.equal(explicit.id, current);
+  assert.equal(explicit.detail, '本轮指定');
+  f.app.filter.value = '-02';
+  assert.deepEqual(f.app.filteredModels.value.map(item => item.id), [other]);
+  assert.deepEqual(f.events, []);
+  f.app.modelChoice.value = other;
+  f.app.save();
+  assert.deepEqual(f.events, [['update:selection', { model: other }]]);
+});

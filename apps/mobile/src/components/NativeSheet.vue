@@ -1,3 +1,32 @@
+<script lang="ts">
+// 同一页面的面板共用触屏键盘收起时的视口高度，避免每个隐藏面板都测量布局。
+let mountedSheets = 0;
+let restingWidth = 0;
+let restingHeight = 0;
+let previousViewport: { width: number; height: number } | undefined;
+let keyboardOrientation: OrientationType | undefined;
+const keyboardThreshold = 100;
+
+function rememberViewport() {
+  const viewport = window.visualViewport!;
+  const width = viewport.width || window.innerWidth;
+  const orientation = window.screen.orientation?.type;
+  if (width !== restingWidth) {
+    // 带键盘旋转时优先沿用上次同宽的高度，避免将浏览器栏占用的空间算成键盘。
+    const rotatedHeight = previousViewport?.width === width ? previousViewport.height : restingWidth;
+    previousViewport = { width: restingWidth, height: restingHeight };
+    restingHeight = keyboardOrientation && keyboardOrientation !== orientation ? rotatedHeight : 0;
+    restingWidth = width;
+  }
+  // 仅 resizes-content 同时压缩布局和可视视口时，旋转后才需要估算高度。
+  const height = Math.max(window.innerHeight, document.documentElement.clientHeight, viewport.height);
+  restingHeight = Math.max(restingHeight, height);
+  keyboardOrientation = restingHeight - height > keyboardThreshold ? orientation : undefined;
+}
+
+const panelOpeners = new WeakMap<HTMLElement, HTMLElement>();
+</script>
+
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { animateMini, spring, type AnimationPlaybackControls } from 'motion-v';
@@ -17,50 +46,41 @@ const present = ref(false);
 const ready = ref(false);
 const dragging = ref(false);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
-let restingWidth = window.visualViewport?.width || window.innerWidth;
-let restingHeight = Math.max(window.innerHeight, document.documentElement.clientHeight);
+let animationTimer: ReturnType<typeof setTimeout> | undefined;
 let animations: AnimationPlaybackControls[] = [];
 let transition = 0;
 let suppressHandleClick = false;
 let pressedBackdrop = false;
-let previousFocus: HTMLElement | null = null;
 let drag: {
   id: number; target: HTMLElement; startX: number; startY: number; offset: number; height: number; shadeOpacity: number;
   lastY: number; lastTime: number; velocity: number; distance: number; horizontalDistance: number;
 } | undefined;
 
-function rememberViewport() {
-  if (props.open) return;
-  const viewport = window.visualViewport;
-  const width = viewport?.width || window.innerWidth;
-  const height = Math.max(window.innerHeight, document.documentElement.clientHeight, viewport?.height || 0);
-  // resizes-content can shrink both innerHeight and the layout viewport with
-  // the keyboard. Keep the closed sheet's height reference until width changes.
-  restingHeight = width === restingWidth ? Math.max(restingHeight, height) : height;
-  restingWidth = width;
-}
-
-function stopAnimation() {
+function clearAnimations(action: 'stop' | 'cancel') {
   transition++;
-  for (const animation of animations) animation.stop();
+  clearTimeout(animationTimer);
+  for (const animation of animations) animation[action]();
   animations = [];
 }
 
 function finishClose() {
-  if (props.open) return;
+  if (props.open || !present.value) return;
+  clearAnimations('cancel');
   dialog.value?.close();
   present.value = false;
   ready.value = false;
-  // WebKit can leave focus on the body when the departing panel becomes inert.
-  if (previousFocus?.isConnected && previousFocus.getClientRects().length) previousFocus.focus({ preventScroll: true });
-  previousFocus = null;
+  // WebKit 可能把焦点留在 body，原生关闭已恢复焦点或用户另选控件时不再干预。
+  const previousFocus = panel.value && panelOpeners.get(panel.value);
+  const focused = document.activeElement;
+  if ((!focused?.isConnected || focused === document.body || focused === dialog.value)
+    && previousFocus?.isConnected && previousFocus.getClientRects().length) previousFocus.focus({ preventScroll: true });
   emit('after-close');
 }
 
-function animateSheet(open: boolean, openingShade?: AnimationPlaybackControls) {
+async function animateSheet(open: boolean, openingShade?: AnimationPlaybackControls) {
   const surface = panel.value, scrim = shade.value;
-  if (!surface || !scrim) return Promise.resolve(false);
-  if (!openingShade) stopAnimation();
+  if (!surface || !scrim) return;
+  if (!openingShade) clearAnimations('stop');
   const version = transition;
   const reduceMotion = reduced.matches;
   let movement: AnimationPlaybackControls;
@@ -79,12 +99,31 @@ function animateSheet(open: boolean, openingShade?: AnimationPlaybackControls) {
   const backdrop = openingShade ?? animateMini(scrim, { opacity: [Number(scrim.style.opacity || 1), open ? 1 : 0] },
     { duration: reduceMotion ? .1 : open ? .15 : .2, ease: 'easeOut' });
   animations = [movement, backdrop];
-  return Promise.all(animations.map(animation => animation.finished)).then(() => {
-    if (version !== transition) return false;
-    animations = [];
-    if (!open) finishClose();
-    return true;
-  });
+  const finish = () => {
+    if (!open) return finishClose();
+    clearAnimations('cancel');
+    // 抓手接管入场后由最后一次回弹完成聚焦，保留用户已选的控件。
+    if (!props.open || !dialog.value?.open) return;
+    const focused = document.activeElement;
+    if (focused && focused !== dialog.value && focused !== document.body) return;
+    const target = surface.querySelector<HTMLElement>('[autofocus]:not(:disabled)')
+      || surface.querySelector<HTMLElement>('.native-sheet-handle:not(:disabled)');
+    target?.focus({ preventScroll: true });
+  };
+  // 原生动画被取消后 Motion 可能不再通知完成，避免面板停在拖动位置或遮罩拦截操作。
+  animationTimer = setTimeout(() => {
+    if (open) {
+      surface.style.transform = 'none';
+      surface.style.opacity = '1';
+      scrim.style.opacity = '1';
+    }
+    finish();
+  }, open ? 420 : 320);
+  await Promise.all(animations.map(animation => animation.finished));
+  if (open) await nextTick();
+  if (version !== transition) return;
+  animations = [];
+  finish();
 }
 
 function releasePointer() {
@@ -99,7 +138,7 @@ function prepareLayout() {
   const keyboardVisible = () => {
     const width = viewport?.width || window.innerWidth;
     const height = Math.max(window.innerHeight, document.documentElement.clientHeight, width === restingWidth ? restingHeight : 0);
-    return viewport && height - viewport.height > 100;
+    return viewport && height - viewport.height > keyboardThreshold;
   };
   let frame = 0;
   let quiet: ReturnType<typeof setTimeout> | undefined;
@@ -138,33 +177,29 @@ watch(() => props.open, async (open, _, cleanup) => {
   if (open) {
     present.value = true;
     await nextTick();
-    if (cancelled || !props.open || !dialog.value) return;
+    if (cancelled || !props.open || !dialog.value || !panel.value) return;
     let openingShade: AnimationPlaybackControls | undefined;
     if (!dialog.value.open) {
       ready.value = false;
       const layout = prepareLayout();
       cancelPreparation = layout.cancel;
-      previousFocus = document.activeElement as HTMLElement | null;
+      const focused = document.activeElement as HTMLElement | null;
+      if (focused) {
+        // 从即将卸载的面板切到另一面板时沿用原入口，普通嵌套仍返回上层控件。
+        const leaving = focused.closest<HTMLElement>('.native-sheet-panel[inert]');
+        panelOpeners.set(panel.value, (leaving && panelOpeners.get(leaving)) || focused);
+      }
       dialog.value.showModal();
       openingShade = animateMini(shade.value!, { opacity: [0, 1] }, { duration: reduced.matches ? .1 : .15, ease: 'easeOut' });
       animations = [openingShade];
       await layout.finished;
       if (cancelled || !props.open || !dialog.value?.open) return;
     }
-    const entering = animateSheet(true, openingShade);
+    void animateSheet(true, openingShade);
     ready.value = true;
-    if (!(await entering) || cancelled || !props.open || !dialog.value?.open) return;
-    await nextTick();
-    // 面板落位后再聚焦，避免 WebKit 滚动仍在移动的 dialog，并保留用户已点选的输入框。
-    if (cancelled || !props.open || panel.value?.contains(document.activeElement)) return;
-    const target = panel.value?.querySelector<HTMLElement>('[autofocus]:not(:disabled)')
-      || panel.value?.querySelector<HTMLElement>('.native-sheet-handle:not(:disabled)');
-    target?.focus({ preventScroll: true });
-  } else if (dialog.value?.open) {
-    if (ready.value) animateSheet(false);
-    else { stopAnimation(); finishClose(); }
-  }
-  else present.value = false;
+  } else if (dialog.value?.open && ready.value) {
+    void animateSheet(false);
+  } else if (present.value) finishClose();
 }, { immediate: true, flush: 'post' });
 
 function requestClose() {
@@ -180,7 +215,7 @@ function nativeClosed() {
 function beginDrag(event: PointerEvent) {
   if (!props.open || !props.dismissible || !event.isPrimary || event.button !== 0 || !panel.value || !shade.value) return;
   suppressHandleClick = false;
-  stopAnimation();
+  clearAnimations('stop');
   const matrix = new DOMMatrixReadOnly(getComputedStyle(panel.value).transform);
   const target = event.currentTarget as HTMLElement;
   drag = { id: event.pointerId, target, startX: event.clientX, startY: event.clientY, offset: Math.max(0, matrix.m42),
@@ -212,7 +247,7 @@ function endDrag(event: PointerEvent, cancelled = false) {
   const dismiss = !cancelled && props.dismissible && distance > horizontalDistance && (distance >= threshold || flick);
   releasePointer();
   if (dismiss) requestClose();
-  else if (props.open) animateSheet(true);
+  else if (props.open) void animateSheet(true);
 }
 
 function handleClick(event: MouseEvent) {
@@ -226,16 +261,25 @@ function backdropClick() {
 }
 
 onMounted(() => {
+  mountedSheets++;
+  if (mountedSheets !== 1 || !window.visualViewport || !matchMedia('(any-pointer: coarse)').matches) return;
   rememberViewport();
   window.addEventListener('resize', rememberViewport);
-  window.visualViewport?.addEventListener('resize', rememberViewport);
+  window.visualViewport.addEventListener('resize', rememberViewport);
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener('resize', rememberViewport);
-  window.visualViewport?.removeEventListener('resize', rememberViewport);
+  mountedSheets--;
+  if (!mountedSheets) {
+    window.removeEventListener('resize', rememberViewport);
+    window.visualViewport?.removeEventListener('resize', rememberViewport);
+    restingWidth = 0;
+    restingHeight = 0;
+    previousViewport = undefined;
+    keyboardOrientation = undefined;
+  }
   releasePointer();
-  stopAnimation();
+  clearAnimations('cancel');
   dialog.value?.close();
 });
 </script>

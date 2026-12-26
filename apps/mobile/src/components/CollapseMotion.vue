@@ -9,7 +9,7 @@ const expanded = ref(props.open);
 let closeTimer: ReturnType<typeof setTimeout> | undefined;
 
 function finishClose() {
-  if (props.open) return;
+  if (props.open || !mounted.value) return;
   clearTimeout(closeTimer);
   mounted.value = false;
   emit('after-close');
@@ -27,7 +27,16 @@ watch(() => props.open, async (open) => {
     expanded.value = true;
     return;
   }
-  if (container.value?.contains(document.activeElement)) props.focusTarget?.focus({ preventScroll: true });
+  if (container.value?.contains(document.activeElement)) {
+    if (props.focusTarget) props.focusTarget.focus({ preventScroll: true });
+    // 执行组结束时才渲染摘要按钮，等父组件更新引用后再恢复焦点。
+    else void nextTick(() => {
+      const active = document.activeElement;
+      if (!props.open && container.value && (active === document.body || container.value.contains(active))) {
+        props.focusTarget?.focus({ preventScroll: true });
+      }
+    });
+  }
   const wasExpanded = expanded.value;
   expanded.value = false;
   if (!wasExpanded) { finishClose(); return; }

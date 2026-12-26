@@ -186,10 +186,10 @@
   width: min(100%, var(--desktop-content-width));
   margin-inline: auto;
 }
+.desktop-workspace .composer { min-height: 112px; }
 .desktop-workspace .composer,
 .desktop-workspace .composer:is(.expanded, :focus-within, :has(.model-button[aria-expanded="true"], .permission-control[aria-expanded="true"])) {
-  min-height: 112px;
-  padding: 12px 12px 56px;
+  padding: var(--desktop-composer-padding, 12px 12px 56px);
   background: var(--page);
   border-radius: 16px;
   box-shadow: inset 0 0 0 1px var(--composer-outline, var(--workspace-edge, var(--border))), 0 1px 3px rgb(0 0 0 / .04), 0 6px 22px rgb(0 0 0 / .045);
@@ -206,7 +206,6 @@
   font: inherit; font-size: 13px; white-space: nowrap;
 }
 .desktop-workspace .mode-chip svg { width: 14px; height: 14px; }
-@media (pointer: coarse) { .desktop-workspace .mode-chip { min-height: 44px; } }
 .desktop-workspace .composer-toolbar { container: composer-toolbar / inline-size; }
 .desktop-workspace .composer-toolbar .permission-control { font-size: 13px; }
 .desktop-workspace .composer-toolbar .permission-control svg { width: 16px; height: 16px; }
@@ -289,6 +288,35 @@
   .desktop-workspace .mode-chip svg:last-child:not(:first-child) { display: none; }
 }
 
+/* 侧栏与工具行都要放得下。语音正在使用时，窄窗仍会显示语音按钮。 */
+@media (width < 580px) {
+  .desktop-workspace .composer-region { --workspace-gutter: 12px; }
+}
+@media (width < 560px) {
+  /* 反向排列让短窗的滚动起点落在输入区，向上滚动仍能操作列表。 */
+  .app-shell.desktop-workspace.show-chat { flex-direction: column-reverse; overflow-y: auto; }
+  .desktop-workspace.show-chat .navigation-pane { order: 4; flex-basis: clamp(64px, 100% - 280px, 310px); }
+  .desktop-workspace.show-chat .navigation-content { overflow-y: auto; }
+  .desktop-workspace.show-chat .navigation-content > .thread-browser { min-height: 92px; }
+  .desktop-workspace.show-chat .chat-pane { margin-top: 0; min-height: calc(var(--chat-top, 53px) + 130px); }
+}
+@media (width < 880px), (height < 580px) {
+  .desktop-workspace .chat-pane { container: desktop-chat / size; }
+  .desktop-workspace .chat-topbar .error-banner > span { max-height: clamp(44px, 100cqh - 300px, 120px); overflow-y: auto; }
+  .desktop-workspace .composer .composer-menu { max-height: max(60px, calc(100cqh - var(--chat-top, 53px) - 100% - 30px)); }
+  .desktop-workspace .chat-menu { max-height: calc(100cqh - var(--chat-top, 53px) - 20px); }
+}
+@container desktop-chat (max-height: 360px) {
+  .desktop-workspace .chat-header { min-height: 44px; padding-block: 0; }
+  .desktop-workspace .chat-topbar .error-banner { padding-block: 0; }
+  .desktop-workspace .composer-region { --composer-min-height: 88px; padding-block: 0; }
+  .desktop-workspace .composer { min-height: var(--composer-min-height); --desktop-composer-padding: 2px 12px 48px; }
+  .desktop-workspace .composer-input { min-height: 36px; padding-block: 6px; }
+  .desktop-workspace .composer-toolbar { bottom: 2px; }
+  .desktop-workspace .composer .composer-menu { bottom: 52px; max-height: calc(min(100cqh, 100dvh) - 64px); }
+  .desktop-workspace .composer-menu-open .composer-region { z-index: 9; }
+}
+
 .search-modal { height: min(560px, calc(var(--app-height, 100dvh) - 100px)); padding: 0; overflow: hidden; display: flex; flex-direction: column; }
 .native-sheet-layer:has(.search-modal) { container: chat-search / size; }
 @container chat-search (max-height: 320px) {
@@ -298,8 +326,10 @@
   .native-sheet-panel:has(.search-modal) > .native-sheet-handle { display: none; }
 }
 
+@media (pointer: fine) { .desktop-workspace .work-thread-row .list-manage { display: none; } }
 
 @media (pointer: coarse) {
+  .desktop-workspace .mode-chip { min-width: 44px; min-height: 44px; }
   .desktop-workspace :is(.thread-button, .navigation-header button, .header-actions .icon-button, .chat-panel-actions > button, .chat-panel-threads a) { min-width: 44px; min-height: 44px; }
 }
 

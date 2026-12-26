@@ -33,6 +33,8 @@ const formOpen = ref(false);
 const objective = ref('');
 const tokenBudget = ref<string | number>('');
 const objectiveInput = ref<HTMLTextAreaElement>();
+const editButton = ref<HTMLButtonElement>();
+const feedback = ref<HTMLElement>();
 const shownGoal = computed(() => goal.value || completedGoal.value);
 const editingExisting = computed(() => !!goal.value && goal.value.status !== 'complete');
 const canResume = computed(() => !!goal.value && (['paused', 'blocked', 'usageLimited'].includes(goal.value.status)
@@ -101,15 +103,27 @@ watch([() => props.open, () => props.threadId], ([open, threadId]) => {
   formOpen.value = false;
   void load();
 }, { immediate: true });
-watch([() => props.goal, () => props.completedGoal], ([value, completed]) => {
-  if (!props.open) return;
+watch(() => props.open ? [props.goal, props.completedGoal] : null, state => {
+  if (!state) return;
+  const [value, completed] = state;
   if (value !== undefined) goal.value = value;
   if (completed !== undefined) completedGoal.value = completed;
   if (value?.status === 'complete') formOpen.value = false;
 }, { deep: true });
-// 目标服务异步就绪时，浮层可能已经把焦点放在关闭按钮上。
-watch(objectiveInput, field => {
-  if (props.anchor && props.open && field) field.focus({ preventScroll: true });
+watch(objectiveInput, (field, _, cleanup) => {
+  if (!props.open || !field) return;
+  if (props.anchor && !actionError.value) field.focus({ preventScroll: true });
+  // 键盘分段升起时，已聚焦的输入框仍可能被遮住。
+  const panel = field.closest('.settings-modal');
+  if (!panel) return;
+  const observer = new ResizeObserver(() => {
+    panel.querySelector('textarea:focus, input:focus')?.scrollIntoView({ block: 'nearest' });
+  });
+  observer.observe(panel);
+  cleanup(() => observer.disconnect());
+}, { flush: 'post' });
+watch(feedback, message => {
+  if (props.open) message?.focus({ preventScroll: true });
 }, { flush: 'post' });
 onBeforeUnmount(() => reader?.abort());
 
@@ -119,7 +133,15 @@ async function edit(newGoal = false) {
   actionError.value = '';
   formOpen.value = true;
   await nextTick();
-  objectiveInput.value?.focus({ preventScroll: true });
+  if (!props.anchor) objectiveInput.value?.focus({ preventScroll: true });
+}
+
+async function cancelEdit() {
+  if (!shownGoal.value) return emit('close');
+  actionError.value = '';
+  formOpen.value = false;
+  await nextTick();
+  editButton.value?.focus({ preventScroll: true });
 }
 
 async function save() {
@@ -196,19 +218,21 @@ async function endGoal() {
 </script>
 
 <template>
-  <component :is="anchor ? DesktopComposerPopover : NativeSheet" :anchor="anchor" :open="open" :labelledby="titleId" :dismissible="!busy" panel-class="settings-modal goal-panel" @close="emit('close')" @after-close="emit('after-close')">
-    <section class="goal-content">
+  <component :is="anchor ? DesktopComposerPopover : NativeSheet" :anchor="anchor" :open="open" :labelledby="titleId" :dismissible="!busy"
+    :panel-class="anchor ? 'goal-panel' : 'settings-modal goal-panel'" :label="anchor ? '目标' : undefined"
+    @close="emit('close')" @after-close="emit('after-close')">
+    <section class="goal-content" :class="{ 'settings-modal': anchor }" @focusin="($event.target as HTMLElement).scrollIntoView({ block: 'nearest' })">
     <header class="modal-heading"><h2 :id="titleId">目标</h2><button type="button" class="icon-button" aria-label="关闭目标" :disabled="!!busy" @click="emit('close')"><Close /></button></header>
     <p v-if="loading" class="goal-description" role="status">{{ threadId ? '正在读取目标…' : '正在连接目标服务…' }}</p>
     <div v-else-if="!ready" class="goal-read-error">
-      <p class="error-text" role="alert">{{ loadError }}</p>
+      <p ref="feedback" class="error-text" role="alert" tabindex="-1">{{ loadError }}</p>
       <button type="button" class="secondary-button" @click="load(true)"><Refresh />重新读取目标</button>
     </div>
     <template v-else>
       <template v-if="shownGoal && !formOpen">
         <div class="goal-overview">
           <p class="goal-status" :data-status="shownGoal.status" role="status">{{ goalStatusLabels[shownGoal.status] }}</p>
-          <p class="goal-objective">{{ shownGoal.objective }}</p>
+          <p class="goal-objective" tabindex="0">{{ shownGoal.objective }}</p>
           <meter v-if="shownGoal.tokenBudget !== null" class="goal-budget"
             :max="shownGoal.tokenBudget" :value="Math.min(shownGoal.tokensUsed, shownGoal.tokenBudget)"
             :aria-label="'已用 ' + shownGoal.tokensUsed.toLocaleString('zh-CN') + ' / ' + shownGoal.tokenBudget.toLocaleString('zh-CN') + ' Token'" />
@@ -221,13 +245,14 @@ async function endGoal() {
         <p v-if="goal?.status === 'budgetLimited'" class="goal-description">{{ canResume ? '预算已调整，可以继续目标。' : '预算已用完，调整预算后再继续。' }}</p>
         <p v-else-if="goal?.status === 'usageLimited'" class="goal-description">用量恢复后可以继续目标。</p>
         <p v-else-if="goal?.status === 'blocked'" class="goal-description">处理阻碍后，可以继续这个目标。</p>
+        <p v-if="actionError" ref="feedback" class="error-text" role="alert" tabindex="-1">{{ actionError }}</p>
         <div v-if="goal && goal.status !== 'complete'" class="goal-actions" :aria-busy="!!busy">
           <button v-if="goal.status === 'active'" type="button" class="primary-button" :disabled="!!busy" @click="setStatus('paused')"><Loading v-if="busy === 'pausing'" class="is-spin" /><VideoPause v-else />{{ busy === 'pausing' ? '正在暂停…' : '暂停目标' }}</button>
           <button v-else-if="canResume" type="button" class="primary-button" :disabled="!!busy" @click="setStatus('active')"><Loading v-if="busy === 'resuming'" class="is-spin" /><VideoPlay v-else />{{ busy === 'resuming' ? '正在继续…' : '继续目标' }}</button>
-          <button type="button" class="secondary-button" :disabled="!!busy" @click="edit()"><EditPen />编辑目标</button>
+          <button ref="editButton" type="button" class="secondary-button" :disabled="!!busy" @click="edit()"><EditPen />编辑目标</button>
           <button type="button" class="text-button goal-end" :disabled="!!busy" @click="endGoal">{{ busy === 'ending' ? '正在结束…' : '结束目标' }}</button>
         </div>
-        <button v-else type="button" class="primary-button goal-new" :disabled="!!busy" @click="edit(true)">开始新目标</button>
+        <button v-else ref="editButton" type="button" class="primary-button goal-new" :disabled="!!busy" @click="edit(true)">开始新目标</button>
       </template>
       <form v-if="formOpen" :aria-busy="busy === 'saving'" @submit.prevent="save">
         <p v-if="waitingForTurn" class="goal-description" role="status">聊天已创建，正在确认首条消息。</p>
@@ -236,12 +261,12 @@ async function endGoal() {
         <label :for="titleId + '-budget'">Token 预算<span class="goal-optional">选填</span></label>
         <input :id="titleId + '-budget'" v-model="tokenBudget" type="number" min="1" step="1" inputmode="numeric" :disabled="!!busy" :aria-invalid="!budgetValid" :aria-describedby="titleId + '-budget-hint'" placeholder="不设预算" />
         <p :id="titleId + '-budget-hint'" class="goal-description">{{ budgetValid ? editingExisting ? '留空会取消当前预算。' : '留空不设置 Token 预算。' : '请输入正整数，或留空不设预算。' }}</p>
+        <p v-if="actionError" ref="feedback" class="error-text" role="alert" tabindex="-1">{{ actionError }}</p>
         <div class="goal-form-actions">
           <button type="submit" class="primary-button" :disabled="!canSave"><Loading v-if="busy === 'saving'" class="is-spin" />{{ busy === 'saving' ? '正在保存…' : editingExisting ? '保存目标' : '设置目标' }}</button>
-          <button type="button" class="text-button" :disabled="!!busy" @click="shownGoal ? formOpen = false : emit('close')">取消</button>
+          <button type="button" class="text-button" :disabled="!!busy" @click="cancelEdit">取消</button>
         </div>
       </form>
-      <p v-if="actionError" class="error-text" role="alert">{{ actionError }}</p>
     </template>
     </section>
   </component>
@@ -254,7 +279,7 @@ async function endGoal() {
 .goal-status::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .goal-status[data-status="active"] { color: var(--signal); }
 .goal-status[data-status="complete"] { color: var(--online); }
-.goal-objective { margin: 0; font-size: 17px; font-weight: 600; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.goal-objective { max-height: clamp(3lh, 24dvh, 8lh); overflow-y: auto; margin: 0; font-size: 17px; font-weight: 600; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 .goal-budget { display: block; width: 100%; height: 8px; margin-top: 12px; }
 .goal-budget::-webkit-meter-bar { background: var(--page); border: 0; }
 .goal-budget::-webkit-meter-optimum-value { background: var(--signal); }
@@ -268,17 +293,41 @@ async function endGoal() {
 .goal-actions :is(.primary-button, .secondary-button), .goal-read-error .secondary-button, .goal-form-actions .primary-button, .goal-new { width: 100%; min-height: 48px; margin-top: 0; }
 .goal-actions .text-button, .goal-form-actions .text-button { min-height: 44px; font-size: 14px; }
 .goal-end { color: var(--error); }
-.goal-content textarea { display: block; width: 100%; min-height: 112px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--text); font: inherit; font-size: 16px; line-height: 1.5; resize: vertical; }
+.goal-content textarea {
+  display: block; width: 100%; padding: 12px; border: 1px solid var(--border); border-radius: 12px;
+  background: var(--panel); color: var(--text); font: inherit; font-size: 16px; line-height: 1.5; resize: vertical;
+}
+/* 预留面板顶距、抓手和焦点描边，标题固定时另留出标题高度。 */
+.native-sheet-content .goal-content textarea {
+  --editor-height: max(50px, calc(var(--app-height, 100dvh) - var(--safe-top-visible) - 64px - var(--goal-scroll-start, 6px)));
+  min-height: min(112px, var(--editor-height)); max-height: var(--editor-height);
+}
 .goal-content :is(textarea, input) { caret-color: var(--text); }
-.goal-content :is(textarea, input):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.goal-content :is(textarea, input, .goal-objective, .error-text):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .goal-optional { margin-left: 8px; color: var(--muted); font-size: 12px; font-weight: 400; }
 .goal-content :is(.primary-button, .secondary-button) > svg { width: 16px; height: 16px; flex: none; }
 .goal-form-actions { margin-top: 20px; }
+.goal-content :is(button, textarea, input, .goal-objective, .error-text) { scroll-margin-block: var(--goal-scroll-start, 6px) 6px; }
+.goal-content .error-text { max-height: min(6lh, calc(var(--app-height, 100dvh) * .24)); overflow-y: auto; scroll-margin-bottom: 74px; }
+@media (min-height: 451px) {
+  .native-sheet-content .goal-content { --goal-scroll-start: 60px; }
+}
+/* Reka 的定位层接收浮层作用域标记，尺寸与滚动落在目标内容区。 */
+.composer-popover .goal-content {
+  width: min(480px, var(--reka-popover-trigger-width), 100vw - 24px);
+  max-height: var(--reka-popover-content-available-height);
+  overflow: auto; overscroll-behavior: contain;
+  padding: 12px 18px 16px; border: 1px solid var(--border); border-radius: 16px;
+  background: var(--page); box-shadow: var(--sheet-shadow);
+}
 .composer-popover .goal-content form > label { margin: 10px 0 6px; }
 .composer-popover .goal-content form :is(textarea, input) { padding: 8px 10px; font-size: 14px; }
 .composer-popover .goal-content textarea { min-height: 84px; }
 .composer-popover .goal-content input { min-height: 40px; }
 .composer-popover .goal-form-actions { margin-top: 12px; }
 .composer-popover .goal-form-actions .primary-button { min-height: 40px; padding: 8px; font-size: 14px; }
+@media (pointer: coarse) {
+  .composer-popover .goal-content input, .composer-popover .goal-form-actions .primary-button { min-height: 44px; }
+}
 .goal-read-error { padding-top: 8px; }
 </style>

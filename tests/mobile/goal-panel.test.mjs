@@ -121,6 +121,28 @@ test('新建目标中已创建聊天但后续失败时保留表单，重新读�
   assert.deepEqual(JSON.parse(f.calls.at(-1).body), { objective: '不应创建第二条聊天', tokenBudget: 123456789, status: 'active' });
 });
 
+test('设置失败且回读中断时禁止重发，重新读到空目标后可用原稿重试', async t => {
+  const f = fixture(t, async (_url, options, count) => {
+    if (count === 2) throw new Error('设置失败');
+    if (count === 3) throw new Error('回读中断');
+    return { goal: options.method ? goal('active', JSON.parse(options.body)) : null };
+  });
+  await settled();
+  f.app.objective.value = '保留此次输入';
+  f.app.tokenBudget.value = 7200;
+  await f.app.save();
+  assert.equal(f.app.loadError.value, '回读中断');
+  await f.app.save();
+  assert.equal(f.calls.length, 3);
+  await f.app.load(true);
+  assert.equal(f.app.actionError.value, '设置失败');
+  assert.equal(f.app.canSave.value, true);
+  await f.app.save();
+  assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'GET', 'GET', 'PATCH']);
+  assert.deepEqual(JSON.parse(f.calls.at(-1).body), { objective: '保留此次输入', tokenBudget: 7200, status: 'active' });
+  assert.deepEqual(f.events.map(([name]) => name), ['changed', 'close']);
+});
+
 test('新建目标时切换到其他聊天或关闭后，旧回执不能关闭新面板', async t => {
   for (const leave of ['switch', 'close']) {
     const pending = deferred();
@@ -227,6 +249,29 @@ test('预算耗尽时不可继续，提高或取消预算后仍由用户显式�
   assert.equal(f.calls.length, 3);
 });
 
+test('关闭时不遍历目标进度，重开后继续跟随实时状态', async t => {
+  let reads = 0;
+  const f = fixture(t, async () => ({ goal: goal() }));
+  await settled();
+  f.props.open = false;
+  await settled();
+  f.props.goal = { ...goal(), get tokensUsed() { reads++; return 3200; } };
+  await settled();
+  assert.equal(reads, 0);
+  assert.equal(f.calls.length, 1);
+  f.props.open = true;
+  await settled();
+  assert.equal(f.calls.length, 2);
+  f.props.goal = goal('paused', { tokensUsed: 4200 });
+  await settled();
+  assert.equal(f.app.shownGoal.value.tokensUsed, 4200);
+  assert.equal(f.app.canResume.value, true);
+  await f.app.edit();
+  f.props.goal.status = 'complete';
+  await settled();
+  assert.equal(f.app.formOpen.value, false);
+});
+
 test('读取中的桌面新状态不会被较早的接口结果覆盖', async t => {
   const pending = deferred();
   const f = fixture(t, () => pending.promise, { goal: goal() });
@@ -259,6 +304,48 @@ test('编辑预算空白明确清空，保存失败保留表单且成功后同�
   assert.equal(f.events[0][0], 'changed');
   assert.equal(f.events[0][1].goal.tokenBudget, null);
   assert.equal(f.events[1][0], 'close');
+});
+
+test('编辑失败后取消清除本次错误，返回原目标入口且不再次写入', async t => {
+  const current = goal('paused', { objective: '长目标'.repeat(300) });
+  const f = fixture(t, async (_url, options) => {
+    if (options.method) throw new Error('保存目标失败');
+    return { goal: current };
+  });
+  await settled();
+  await f.app.edit();
+  f.app.objective.value = '未保存的修改';
+  f.app.tokenBudget.value = 8000;
+  await f.app.save();
+  assert.equal(f.app.actionError.value, '保存目标失败');
+  assert.equal(f.app.canSave.value, true);
+  let focused = false;
+  const cancelling = f.app.cancelEdit();
+  f.app.editButton.value = { focus() { focused = true; } };
+  await cancelling;
+  assert.equal(focused, true);
+  assert.equal(f.app.formOpen.value, false);
+  assert.equal(f.app.actionError.value, '');
+  assert.deepEqual(f.app.shownGoal.value, current);
+  await f.app.edit();
+  assert.equal(f.app.objective.value, current.objective);
+  assert.equal(f.app.tokenBudget.value, '5000');
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.events, []);
+});
+
+test('取消首次设置直接关闭，取消已完成目标上的新建只返回详情', async t => {
+  for (const completedGoal of [null, goal('complete')]) {
+    const f = fixture(t, async () => ({ goal: null, completedGoal }));
+    await settled();
+    if (completedGoal) await f.app.edit(true);
+    f.app.objective.value = '不会发送的草稿';
+    await f.app.cancelEdit();
+    assert.deepEqual(f.events, completedGoal ? [] : [['close']]);
+    assert.deepEqual(f.app.shownGoal.value, completedGoal);
+    if (completedGoal) assert.equal(f.app.formOpen.value, false);
+    assert.equal(f.calls.length, 1);
+  }
 });
 
 test('暂停和继续发送真实状态更新，结束使用 DELETE 而非标记完成', async t => {
