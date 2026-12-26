@@ -23,7 +23,7 @@ type Identity = { requestId: string };
 type OperationResponse = { operations: PendingOperation[]; results?: PendingOperation[] };
 interface SubmissionContext {
   resuming: boolean;
-  capable: boolean;
+  capable?: boolean;
   connected: boolean;
   uploading: boolean;
   imageErrors: boolean;
@@ -141,7 +141,8 @@ export function useSubmission(readContext: (target: string) => SubmissionContext
     if (state.resuming) return '正在继续上一任务';
     if (!target) return '请先选择聊天。';
     if (state.firstTurnPending) return '正在核对新聊天首轮，请稍候。';
-    if (!state.capable) return '当前连接暂不支持此操作，草稿会保留。';
+    if (state.capable === undefined) return '正在核对当前连接能力，请稍候，草稿会保留。';
+    if (state.capable !== true) return '当前连接暂不支持此操作，草稿会保留。';
     if (!state.connected) return '连接恢复后可发送，草稿已保留。';
     if (missingSource) return '请先选择来源聊天和官方项目。';
     const operation = blocked(target);

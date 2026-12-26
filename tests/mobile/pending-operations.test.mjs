@@ -663,6 +663,48 @@ test('按钮与业务直调共用就绪规则，只有准备好的输入可以�
   assert.equal(core.calls.length, 1);
 });
 
+test('能力未决、明确拒绝、断线与首轮均阻止发送和新建，严格 true 后恢复', async t => {
+  const state = {
+    capable: undefined, connected: true, imageSupported: true, uploading: false,
+    imageErrors: false, voiceBusy: false, resuming: false, firstTurnPending: false,
+  };
+  const f = submissionFixture(t, call => {
+    return call.method === 'POST' && call.url.endsWith('/messages')
+      ? { accepted: true }
+      : { threadId: 'created', firstTurnAccepted: true };
+  }, [], () => state);
+  f.operationsReady.value = true;
+  let started = 0;
+  async function assertBlocked(reason) {
+    assert.match(f.readiness('chat', true, 0), reason);
+    await assert.rejects(f.sendMessage('chat', { prompt: '消息', images: [], mode: 'now' }, () => { started++; }), reason);
+    await assert.rejects(f.createChat('source', 'project', { prompt: '创建', images: [] }, () => { started++; }), reason);
+    assert.equal(started, 0);
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(stored(f), []);
+  }
+
+  await assertBlocked(/正在核对当前连接能力/);
+  state.capable = false;
+  await assertBlocked(/当前连接暂不支持/);
+  state.capable = true;
+  state.connected = false;
+  await assertBlocked(/连接恢复/);
+  state.connected = true;
+  state.firstTurnPending = true;
+  await assertBlocked(/首轮/);
+
+  state.firstTurnPending = false;
+  assert.equal(f.readiness('chat', true, 0), '');
+  assert.equal(f.readiness('new:project', true, 0), '');
+  await f.sendMessage('chat', { prompt: '恢复后的消息', images: [], mode: 'now' }, () => { started++; });
+  await f.createChat('source', 'project', { prompt: '恢复后的创建', images: [] }, () => { started++; });
+  assert.equal(started, 2);
+  assert.deepEqual(f.calls.map(call => [call.method, call.url]), [
+    ['POST', '/api/threads/chat/messages'], ['POST', '/api/threads'],
+  ]);
+});
+
 test('认证失效后旧发送回执不覆盖重登后的核对和新请求', async t => {
   const finish = [];
   const f = submissionFixture(t, call => {
