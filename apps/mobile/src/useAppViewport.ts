@@ -35,7 +35,9 @@ export function useAppViewport(options: {
       // 旋转时键盘可能已压缩新方向的布局。优先取上次同宽的高度，首次旋转用原宽度估算。
       const rotatedHeight = previousViewport?.width === nextWidth ? previousViewport.height : width;
       previousViewport = { width, height: restingHeight };
-      restingHeight = keyboardOpen.value && nextOrientation !== orientation ? rotatedHeight : layoutHeight;
+      if (keyboardOpen.value && nextOrientation !== orientation) restingHeight = rotatedHeight;
+      else if (keyboardOpen.value) restingHeight = Math.max(restingHeight, layoutHeight);
+      else restingHeight = layoutHeight;
       orientation = nextOrientation;
     }
     // 只有触屏需要用历史高度识别 resizes-content，普通桌面缩窗随当前布局变化。

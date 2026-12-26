@@ -78,6 +78,21 @@ test('问题输入框旋转后键盘仍在，恢复完整横屏高度时退出�
   assert.equal(app.styles.size, 0);
 });
 
+test('同方向宽度变化保留键盘基线，随后旋转仍按旋转路径测量', t => {
+  const app = fixture(t);
+  app.resize(390, 844);
+  app.document.activeElement = { isContentEditable: true };
+  app.resize(390, 420);
+  app.resize(430, 420, 'portrait-primary');
+  assert.equal(app.keyboardOpen.value, true);
+  assert.equal(app.styles.get('--app-height'), '420px');
+  assert.equal(app.styles.get('--safe-bottom-visible'), '0px');
+  app.resize(844, 198, 'landscape-primary');
+  assert.equal(app.keyboardOpen.value, true);
+  assert.equal(app.shortKeyboardViewport.value, true);
+  assert.equal(app.styles.get('--app-height'), '198px');
+});
+
 test('触屏横屏键盘分两次各缩短 96px 时仍保持键盘布局', t => {
   const app = fixture(t);
   app.resize(844, 390, 'landscape-primary');
