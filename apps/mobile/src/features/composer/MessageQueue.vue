@@ -62,11 +62,12 @@ async function copyEdits() {
   const current = editing.value;
   if (!current) return;
   const text = current.prompt;
+  const isCurrentDraft = () => editing.value === current && current.prompt === text;
   try {
     await copyText(composeDraftContext(current.contexts, text));
-    if (editing.value === current && current.prompt === text) copyStatus.value = '已复制修改';
+    if (isCurrentDraft()) copyStatus.value = '已复制修改';
   } catch {
-    if (editing.value === current) {
+    if (isCurrentDraft()) {
       editor.value?.select();
       copyStatus.value = '请手动复制选中的文字';
     }
