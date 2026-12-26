@@ -23,7 +23,7 @@ function rowButton(index) {
 
 function fixture(t, overrides = {}) {
   const previous = globalThis.document;
-  globalThis.document = { activeElement: null };
+  globalThis.document = { body: {}, activeElement: null };
   const catalog = { visiblePinIndex: thread => thread.pinnedIndex, threads: vue.shallowRef(entries()), nextCursor: vue.ref('next'), loading: vue.ref(false), error: vue.ref(''), stale: vue.ref(false), pending: vue.ref(), position: vue.ref(0), resetVersion: vue.ref(0),
     load() { loaded++; }, refresh() { refreshed++; }, setBrowsing() {}, applyPending() {} };
   let loaded = 0, refreshed = 0;
@@ -52,6 +52,53 @@ test('500条聊天只渲染可见窗口，手动靠近末尾才补页', async t 
   assert.ok(f.app.start.value > 450); assert.ok(f.app.visibleRows.value.length <= 20);
   assert.equal(f.loaded(), 1);
   f.props.active = false; f.app.onScroll(); assert.equal(f.loaded(), 1);
+});
+
+test('大目录只读取一次置顶序号，折叠复用分组，搜索与归档沿用目录顺序', async t => {
+  const f = fixture(t);
+  let reads = 0;
+  const threads = entries(5000).map((thread, index) => ({
+    ...thread,
+    get pinnedIndex() {
+      reads++;
+      if (index === 4100) return 0;
+      if (index === 42) return 1;
+    },
+  }));
+  f.catalog.threads.value = threads;
+  await vue.nextTick();
+  assert.deepEqual(f.app.rows.value.slice(0, 4), [null, threads[4100], threads[42], threads[0]]);
+  assert.equal(f.app.rows.value.length, threads.length + 1);
+  assert.equal(reads, threads.length);
+  f.props.pinnedOpen = false;
+  assert.equal(f.app.rows.value[43], threads[43], '移除置顶后其余聊天相对顺序不变');
+  f.props.pinnedOpen = true;
+  assert.equal(f.app.rows.value[1], threads[4100]);
+  f.props.archived = true;
+  assert.equal(f.app.rows.value, threads);
+  f.props.archived = false;
+  f.props.searchMode = true;
+  assert.equal(f.app.rows.value, threads);
+  assert.equal(reads, threads.length, '折叠、展开和切换范围无需重读置顶序号');
+});
+
+test('列表深处预览和打开管理只读取渲染窗口内的聊天编号', async t => {
+  const f = fixture(t, { desktop: true });
+  let reads = 0;
+  const threads = entries(5000).map(({ id, title }) => ({
+    title,
+    get id() { reads++; return id; },
+  }));
+  f.catalog.threads.value = threads;
+  await vue.nextTick();
+  const index = 4200;
+  f.element.scrollTop = index * f.app.rowHeight.value;
+  f.app.onScroll();
+  f.app.preview.value = { id: 'chat-4200', top: 0, left: 0 };
+  assert.equal(f.app.previewThread.value, threads[index]);
+  f.app.manage(threads[index], { currentTarget: rowButton(index) });
+  assert.equal(f.emitted[0][1], threads[index]);
+  assert.ok(reads <= f.app.visibleRows.value.length, '不从目录开头扫描到第 4201 条');
 });
 
 test('应用更新回顶后立即核对浏览状态，不等待下一次滚动事件', async t => {
@@ -117,12 +164,92 @@ test('键盘定位跳过置顶标题，折叠后从第一条普通聊天开始�
   assert.deepEqual(f.emitted, [['select', threads[0]]]);
 });
 
+test('键盘越过视口只滚动缺失部分，极矮窗口对齐行首，切换焦点后不抢回', async t => {
+  const f = fixture(t, { desktop: true });
+  f.element.clientHeight = 106;
+  f.element.querySelector = selector => rowButton(Number(selector.match(/\d+/)[0]));
+  await vue.nextTick();
+  await f.app.focusRow(3);
+  assert.equal(f.element.scrollTop, 22, '前三行占 96px，第四行还需露出 22px');
+  await f.app.focusRow(2);
+  assert.equal(f.element.scrollTop, 22);
+  await f.app.focusRow(0);
+  assert.equal(f.element.scrollTop, 0);
+  f.element.clientHeight = 24;
+  await f.app.focusRow(90);
+  assert.equal(f.element.scrollTop, 90 * 32);
+  const opener = document.activeElement;
+  f.app.resultKeys({ key: 'End', currentTarget: opener, preventDefault() {} }, f.catalog.threads.value[90]);
+  const filter = {};
+  document.activeElement = filter;
+  await vue.nextTick();
+  assert.equal(document.activeElement, filter, '等待虚拟窗口更新时用户已转到筛选按钮');
+});
+
+test('补页插入首个置顶分组后，旧行号仍存在也不能聚焦另一条聊天', async t => {
+  const f = fixture(t);
+  await vue.nextTick();
+  const threads = f.catalog.threads.value;
+  const last = threads.length - 1;
+  f.element.querySelector = () => rowButton(last);
+  rowButton(0).focus();
+  const focusing = f.app.focusRow(last);
+  assert.equal(f.loaded(), 1);
+  // 虚拟窗口移除原按钮，目录同时在前面插入置顶标题和聊天。
+  document.activeElement = document.body;
+  f.catalog.threads.value = [...threads, { id: 'pin', title: '置顶', pinnedIndex: 0 }];
+  assert.equal(f.app.rows.value[last], threads[last - 2]);
+  assert.equal(await focusing, false);
+  assert.equal(document.activeElement, document.body);
+});
+
+test('候选操作及组合结束后的 229 不选行、不退出，下一次普通确认和取消仍生效', t => {
+  const f = fixture(t, { searchMode: true, query: '旧词' });
+  const input = vue.markRaw({});
+  f.app.searchInput.value = input;
+  for (const { composing = false, ...flags } of [{ composing: true }, { isComposing: true }, { keyCode: 229 }]) {
+    f.app.composing.value = composing;
+    const event = { ...flags, target: input, preventDefault() { assert.fail('候选按键不应触发选行'); } };
+    for (const key of ['ArrowDown', 'Enter']) f.app.resultKeys({ ...event, key });
+    f.app.closeSearch({ ...event, key: 'Escape' });
+    assert.equal(f.emitted.length, 0);
+  }
+  f.app.resultKeys({ key: 'Enter', target: input, preventDefault() {} });
+  f.app.closeSearch({ key: 'Escape' });
+  assert.deepEqual(f.emitted, [['select', f.catalog.threads.value[0]], ['back']]);
+});
+
 test('改词期间旧结果不能点击打开，当前结果到达后恢复操作', async t => {
   const f = fixture(t, { searchMode: true, query: '新词' });
   f.catalog.stale.value = true; f.app.select(entries(1)[0]);
   assert.equal(f.emitted.length, 0);
   f.catalog.stale.value = false; f.app.select(entries(1)[0]);
   assert.equal(f.emitted[0][0], 'select');
+});
+
+test('连续换词时旧结果停在当前虚拟窗口，清空后回到顶部', async t => {
+  const f = fixture(t, { searchMode: true, query: '原词' });
+  await vue.nextTick();
+  for (const top of [640, 1280]) {
+    f.element.scrollTop = top;
+    f.app.onScroll();
+    const first = f.app.visibleRows.value[0];
+    f.props.query += '新';
+    f.catalog.stale.value = true;
+    f.catalog.position.value = 0;
+    f.catalog.resetVersion.value++;
+    await vue.nextTick();
+    assert.equal(f.element.scrollTop, top);
+    assert.equal(f.catalog.position.value, top);
+    assert.equal(f.app.visibleRows.value[0], first);
+  }
+  f.props.query = '';
+  f.catalog.stale.value = false;
+  f.catalog.threads.value = [];
+  f.catalog.resetVersion.value++;
+  await vue.nextTick();
+  assert.equal(f.element.scrollTop, 0);
+  assert.equal(f.catalog.position.value, 0);
 });
 
 test('等长新结果和换词失败都回到首行，同词补页失败保留位置', async t => {
@@ -148,6 +275,54 @@ test('等长新结果和换词失败都回到首行，同词补页失败保留�
   f.catalog.error.value = '补页失败';
   await vue.nextTick();
   assert.equal(f.element.scrollTop, 640);
+});
+
+test('换词重试按钮禁用或随快照移除时，键盘焦点回到搜索框', async t => {
+  const f = fixture(t, { searchMode: true, query: '新词' });
+  const retry = vue.markRaw({});
+  const input = vue.markRaw({ focus(options) {
+    assert.equal(options.preventScroll, true);
+    document.activeElement = this;
+  } });
+  f.app.retryButton.value = retry;
+  f.app.searchInput.value = input;
+  f.catalog.stale.value = true;
+  f.catalog.error.value = '换词失败';
+  await vue.nextTick();
+  document.activeElement = retry;
+  f.catalog.error.value = '连接已恢复，正在重试';
+  await vue.nextTick();
+  assert.equal(document.activeElement, retry, '只更新错误文字时原按钮仍可用');
+  f.catalog.loading.value = true;
+  await vue.nextTick();
+  assert.equal(document.activeElement, input, '重试期间按钮禁用');
+  f.catalog.loading.value = false;
+  await vue.nextTick();
+  document.activeElement = retry;
+  f.catalog.error.value = '';
+  f.catalog.stale.value = false;
+  await vue.nextTick();
+  assert.equal(document.activeElement, input, '新快照直接撤下重试按钮');
+  assert.equal(f.loaded(), 0, '回焦不发起额外加载');
+});
+
+test('重试入口消失时保留用户新选的控件，清空搜索才主动回到输入框', async t => {
+  const f = fixture(t, { searchMode: true, query: '新词' });
+  const input = vue.markRaw({ focus() { document.activeElement = this; } });
+  f.app.searchInput.value = input;
+  f.app.retryButton.value = vue.markRaw({});
+  f.catalog.error.value = '换词失败';
+  f.catalog.stale.value = true;
+  await vue.nextTick();
+  document.activeElement = f.app.retryButton.value;
+  f.catalog.error.value = '';
+  const cancel = {};
+  document.activeElement = cancel;
+  await vue.nextTick();
+  assert.equal(document.activeElement, cancel);
+  f.app.clearSearch();
+  assert.deepEqual(f.emitted, [['update:query', '']]);
+  assert.equal(document.activeElement, input);
 });
 
 test('桌面管理快捷键只打开目标聊天的面板，旧结果和手机不响应', async t => {
@@ -266,6 +441,53 @@ test('搜索只剩的一条聊天被移除后回到取消，普通空目录交�
   f.app.searchClose.value = undefined;
   assert.equal(await restore(), false);
 });
+
+test('管理移除最后一条搜索结果，等候回焦时已聚焦的搜索框优先于取消按钮', async t => {
+  const f = fixture(t, { searchMode: true, query: '聊天 0' });
+  f.catalog.threads.value = entries(1);
+  const opener = rowButton(0);
+  const input = vue.markRaw({ closest: () => null, focus() { document.activeElement = this; } });
+  f.app.searchInput.value = input;
+  f.app.searchClose.value = vue.markRaw({ focus: () => assert.fail('不应抢回取消按钮') });
+  f.app.manage(f.catalog.threads.value[0], { currentTarget: opener });
+  const [, , restore] = f.emitted.at(-1);
+  opener.isConnected = false;
+  f.catalog.threads.value = [];
+  await vue.nextTick();
+  document.activeElement = document.body;
+  const restoring = restore();
+  input.focus();
+  assert.equal(await restoring, false);
+  assert.equal(document.activeElement, input);
+});
+
+for (const change of ['换词', '切换项目', '收起侧栏']) {
+  test('管理回焦等待虚拟行期间' + change + '，不再聚焦原行', async t => {
+    const searchMode = change === '换词';
+    const f = fixture(t, { desktop: true, searchMode, query: searchMode ? '聊天' : undefined });
+    const opener = rowButton(1);
+    f.app.manage(f.catalog.threads.value[1], { currentTarget: opener });
+    const [, , restore] = f.emitted.at(-1);
+    opener.isConnected = false;
+    f.catalog.threads.value = f.catalog.threads.value.filter((_, index) => index !== 1);
+    f.element.querySelector = () => assert.fail('旧目录的行号已失效');
+    await vue.nextTick();
+    document.activeElement = document.body;
+    const restoring = restore();
+    if (searchMode) {
+      f.props.query = '新词';
+      f.catalog.stale.value = true;
+      f.catalog.resetVersion.value++;
+      f.app.searchClose.value = vue.markRaw({ focus() { document.activeElement = this; } });
+    } else if (change === '切换项目') {
+      f.props.project = { projectId: 'new' };
+      f.catalog.threads.value = [];
+      f.catalog.resetVersion.value++;
+    } else f.props.active = false;
+    assert.equal(await restoring, searchMode);
+    assert.equal(document.activeElement, searchMode ? f.app.searchClose.value : document.body);
+  });
+}
 
 test('下拉刷新要求顶部纵向意图，横滑和短拖不刷新', async t => {
   const f = fixture(t); await vue.nextTick();

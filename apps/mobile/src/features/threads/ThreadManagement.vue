@@ -57,7 +57,13 @@ watch(() => props.capabilities.threadDelete, allowed => {
 watch(() => props.capabilities.threadRename, allowed => {
   if (!allowed) composingTitle.value = false;
 });
-watch(feedback, element => { if (props.open) element?.focus(); }, { flush: 'post' });
+watch(feedback, (element, previous) => {
+  if (!props.open || !element) return;
+  const { activeElement, body } = element.ownerDocument;
+  if (!activeElement || activeElement === body || activeElement === previous || activeElement === element.closest('dialog[open]')) {
+    element.focus();
+  }
+}, { flush: 'post' });
 onBeforeUnmount(() => { generation++; });
 
 function resetForm() {
@@ -75,10 +81,22 @@ function afterClose() {
 }
 
 async function setDeleteConfirmation(show: boolean) {
+  const origin = cancelButton.value;
   const current = generation;
   confirmingDelete.value = show;
   await nextTick();
-  if (current === generation) (show ? cancelButton : deleteButton).value?.focus();
+  if (current !== generation) return;
+  if (show) {
+    // 展开内容可能把取消按钮推到短屏视口外，让浏览器按焦点自动滚动到它。
+    cancelButton.value?.focus();
+    return;
+  }
+  const button = deleteButton.value;
+  if (!button || button.disabled || !props.connected || !props.capabilities.threadDelete || busy.value) return;
+  const ownerDocument = button.ownerDocument;
+  const focused = ownerDocument?.activeElement;
+  if (focused && focused !== origin && focused !== ownerDocument?.body) return;
+  button.focus({ preventScroll: true });
 }
 
 async function apply(action: Action) {

@@ -11,6 +11,7 @@ const { threads, nextCursor, loading, error, stale, statuses, attentionIds, pend
 const list = ref<HTMLElement>();
 const searchInput = ref<HTMLInputElement>();
 const searchClose = ref<HTMLButtonElement>();
+const retryButton = ref<HTMLButtonElement>();
 const viewportHeight = ref(0);
 const compact = computed(() => props.desktop && !props.searchMode);
 const coarse = ref(false);
@@ -29,22 +30,43 @@ const rowHeight = computed(() => {
 });
 const projectLabels = computed(() => new Map(props.projects.map(project => [project.projectId, project.label])));
 const showProject = computed(() => props.searchMode || (!props.desktop && !props.project && !props.unassigned));
-const pins = computed(() => props.searchMode || props.archived ? [] : threads.value
-  .filter(thread => typeof visiblePinIndex(thread) === 'number')
-  .sort((a, b) => visiblePinIndex(a)! - visiblePinIndex(b)!));
-// 只有列表首行可能是置顶标题。普通搜索结果直接复用目录，按可见范围切片。
-const rows = computed(() => {
-  if (!pins.value.length) return threads.value;
-  const recent = threads.value.filter(thread => typeof visiblePinIndex(thread) !== 'number');
-  return props.pinnedOpen === false ? [null, ...recent] : [null, ...pins.value, ...recent];
+const pinGroups = computed(() => {
+  if (props.searchMode || props.archived) return;
+  const all = threads.value;
+  const pinned: { thread: DesktopThread; order: number }[] = [];
+  let recent: DesktopThread[] | undefined;
+  for (let index = 0; index < all.length; index++) {
+    const thread = all[index];
+    const order = visiblePinIndex(thread);
+    if (typeof order === 'number') {
+      // 遇到首条置顶才分组，无置顶时直接复用目录。
+      recent ??= all.slice(0, index);
+      pinned.push({ thread, order });
+    } else recent?.push(thread);
+  }
+  if (!recent) return;
+  pinned.sort((a, b) => a.order - b.order);
+  return { pinned, recent };
 });
-const firstThreadIndex = computed(() => pins.value.length ? 1 : 0);
+const rows = computed(() => {
+  const groups = pinGroups.value;
+  if (!groups) return threads.value;
+  const leading: (DesktopThread | null)[] = [null];
+  if (props.pinnedOpen !== false) {
+    for (const pin of groups.pinned) leading.push(pin.thread);
+  }
+  return leading.concat(groups.recent);
+});
+const firstThreadIndex = computed(() => pinGroups.value ? 1 : 0);
 const start = computed(() => Math.max(0, Math.floor(scrollTop.value / rowHeight.value) - 5));
 const end = computed(() => Math.min(rows.value.length, Math.ceil((scrollTop.value + viewportHeight.value) / rowHeight.value) + 5));
 const visibleRows = computed(() => rows.value.slice(start.value, end.value));
 const waitingForQuery = computed(() => props.searchMode && !props.query?.trim());
 const preview = ref<{ id: string; left: number; top: number }>();
-const previewThread = computed(() => threads.value.find(thread => thread.id === preview.value?.id));
+const previewThread = computed(() => {
+  const id = preview.value?.id;
+  return visibleRows.value.find(thread => thread?.id === id);
+});
 const latestQuestion = computed(() => preview.value && props.recentQuestion?.(preview.value.id));
 let peekTimer: ReturnType<typeof setTimeout> | undefined;
 let warmUntil = 0;
@@ -80,7 +102,10 @@ function setPressed(value: boolean) {
 }
 function scrollRowIntoView(element: HTMLElement, index: number) {
   const top = index * rowHeight.value;
-  if (top < element.scrollTop || top + rowHeight.value > element.scrollTop + element.clientHeight) element.scrollTop = top;
+  const height = element.clientHeight;
+  const bottom = top + Math.min(rowHeight.value, height);
+  if (top < element.scrollTop) element.scrollTop = top;
+  else if (bottom > element.scrollTop + height) element.scrollTop = bottom - height;
 }
 function onScroll() {
   hidePreview();
@@ -97,7 +122,7 @@ function manage(thread: DesktopThread, event: MouseEvent | KeyboardEvent) {
   hidePreview();
   if (stale.value) return;
   const opener = event.currentTarget as HTMLButtonElement;
-  const position = rows.value.findIndex(row => row?.id === thread.id) - firstThreadIndex.value;
+  const position = Number(opener.dataset.rowIndex) - firstThreadIndex.value;
   opener.focus({ preventScroll: true });
   // 右键松开时遮罩可能已经接管了指针，列表收不到 pointerup。
   setPressed(false);
@@ -114,10 +139,15 @@ function manage(thread: DesktopThread, event: MouseEvent | KeyboardEvent) {
       }
       const current = rows.value.findIndex(row => row?.id === thread.id);
       const adjacent = Math.min(position + firstThreadIndex.value, rows.value.length - 1);
-      if (await focusRow(current >= 0 ? current : adjacent, document.activeElement)) return true;
+      if (await focusRow(current >= 0 ? current : adjacent)) return true;
     }
-    searchClose.value?.focus({ preventScroll: true });
-    return document.activeElement === searchClose.value;
+    const close = searchClose.value;
+    if (!close || !props.active) return false;
+    // 即使没有相邻行，等待 focusRow 返回时搜索框也可能已获得焦点。
+    const focused = document.activeElement;
+    if (focused && focused !== document.body && focused !== opener && !focused.closest?.('dialog:not([open])')) return false;
+    close.focus({ preventScroll: true });
+    return document.activeElement === close;
   });
 }
 function clearSearch() { emit('update:query', ''); searchInput.value?.focus({ preventScroll: true }); }
@@ -136,7 +166,7 @@ function closeSearch(event: KeyboardEvent) {
   if (props.searchMode && !composing.value && !event.isComposing && event.keyCode !== 229) emit('back');
 }
 function resultKeys(event: KeyboardEvent, thread?: DesktopThread) {
-  if (stale.value || event.isComposing || event.keyCode === 229) return;
+  if (!props.active || stale.value || composing.value || event.isComposing || event.keyCode === 229) return;
   if (thread && props.desktop && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
     event.preventDefault();
     manage(thread, event);
@@ -160,14 +190,15 @@ function resultKeys(event: KeyboardEvent, thread?: DesktopThread) {
   else if (event.key === 'ArrowDown') void focusRow(Math.min(last, index + 1));
   else void focusRow(Math.max(first, index - 1));
 }
-async function focusRow(index: number, expectedFocus?: Element | null) {
+async function focusRow(index: number) {
   const element = list.value;
   const row = rows.value[index];
   if (!element || !row) return false;
+  const expectedFocus = document.activeElement;
   scrollRowIntoView(element, index);
   onScroll();
   await nextTick();
-  if (expectedFocus && document.activeElement !== expectedFocus && document.activeElement !== document.body) return true;
+  if (document.activeElement !== expectedFocus && document.activeElement !== document.body) return true;
   if (!props.active || stale.value || rows.value[index]?.id !== row.id) return false;
   const button = element.querySelector<HTMLButtonElement>('[data-row-index="' + index + '"]');
   button?.focus({ preventScroll: true });
@@ -185,8 +216,19 @@ watch(list, (element, _, cleanup) => {
   const observer = new ResizeObserver(measure); observer.observe(element);
   measure(); cleanup(() => observer.disconnect());
 }, { flush: 'post' });
+// 手动重试或目录自行恢复时，在按钮禁用或卸载前交还键盘焦点。
+watch(() => props.searchMode && !!error.value && !loading.value, canRetry => {
+  if (!canRetry && props.active && document.activeElement === retryButton.value) {
+    searchInput.value?.focus({ preventScroll: true });
+  }
+});
 // 等待时可以滚动旧结果。新结果或重试入口出现时回到顶部，同词补页保留位置。
 watch([resetVersion, stale, () => stale.value && !!error.value], () => {
+  if (stale.value && !error.value && list.value) {
+    // 目录已为新词重置位置，旧结果仍按当前滚动窗口展示。
+    scrollTop.value = list.value.scrollTop;
+    return;
+  }
   scrollTop.value = 0;
   if (list.value) list.value.scrollTop = 0;
   // 后续快照可能先于浏览器的 scroll 事件到达。
@@ -230,7 +272,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
       <nav v-else aria-label="聊天列表" :class="{ 'results-stale': stale }" :inert="stale" :style="{ height: rows.length * rowHeight + 'px', paddingTop: start * rowHeight + 'px' }">
         <template v-for="(thread, index) in visibleRows" :key="thread?.id ?? 'pinned-heading'">
           <button v-if="!thread" type="button" class="pinned-heading" :aria-expanded="pinnedOpen !== false" @click="emit('update:pinnedOpen', pinnedOpen === false)"><span><Pin v-if="desktop" aria-hidden="true" />置顶</span><component :is="desktop ? ChevronRight : ArrowRight" :class="{ expanded: pinnedOpen !== false }" aria-hidden="true" /></button>
-          <div v-else class="catalog-row" :class="{ 'last-pin': desktop && thread.id === pins.at(-1)?.id }">
+          <div v-else class="catalog-row" :class="{ 'last-pin': desktop && pinnedOpen !== false && start + index === pinGroups?.pinned.length }">
             <button type="button" :data-row-index="start + index" :class="['thread-button', 'browser-thread', { selected: desktop && selectedId === thread.id }]" :aria-current="desktop && selectedId === thread.id ? 'true' : undefined" :aria-description="desktop && thread.isUnread ? '有未读回复' : undefined" :aria-keyshortcuts="desktop ? 'Shift+F10 ContextMenu' : undefined" :title="!compact || coarse ? thread.title : undefined" @pointermove="schedulePreview($event, thread.id)" @focus="schedulePreview($event, thread.id)" @pointerleave="hidePreview" @blur="hidePreview" @pointerdown="hidePreview" @contextmenu.prevent="manage(thread, $event)" @keydown="resultKeys($event, thread)" @click="select(thread)">
               <ChatDotRound v-if="!desktop" class="browser-thread-icon" aria-hidden="true" />
               <span class="browser-thread-copy">
@@ -249,7 +291,10 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
           </div>
         </template>
       </nav>
-      <div v-if="error" class="browser-state browser-error"><p role="alert">{{ error }}{{ stale ? '，结果尚未更新' : '' }}</p><button type="button" class="secondary-button" :disabled="loading" @click="catalog.load(catalog.retryFromStart.value)">重试</button></div>
+      <div v-if="error" class="browser-state browser-error">
+        <p role="alert">{{ error }}{{ stale ? '，结果尚未更新' : '' }}</p>
+        <button ref="retryButton" type="button" class="secondary-button" :disabled="loading" @mousedown="searchMode && $event.preventDefault()" @click="catalog.load(catalog.retryFromStart.value)">重试</button>
+      </div>
       <p v-else-if="loading && !stale" class="browser-status" role="status"><Loading class="is-spin" />{{ threads.length ? '正在加载…' : '正在读取聊天…' }}</p>
       <div v-else-if="!waitingForQuery && !stale && !threads.length && !nextCursor" class="browser-state">
         <component :is="searchMode ? Search : ChatDotRound" aria-hidden="true" />

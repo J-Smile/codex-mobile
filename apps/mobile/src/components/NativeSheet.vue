@@ -88,7 +88,12 @@ function restoreFocus() {
   if (trigger.isConnected && !trigger.closest(':disabled, [inert]') && trigger.getClientRects().length) {
     trigger.focus({ preventScroll: true });
   }
-  if (parent && document.activeElement === focused) focusPanel(parent);
+  if (!parent || document.activeElement !== focused) return;
+  return () => {
+    if (props.open || parent.inert || !parent.isConnected || !parent.closest('dialog[open]')) return;
+    const active = document.activeElement;
+    if (active === focused || active === document.body) focusPanel(parent);
+  };
 }
 
 function finishClose() {
@@ -97,8 +102,10 @@ function finishClose() {
   dialog.value?.close();
   present.value = false;
   ready.value = false;
-  restoreFocus();
+  const fallback = restoreFocus();
   emit('after-close');
+  // 嵌套入口失效时，先让调用方在本轮 DOM 更新后聚焦替代项。
+  if (fallback) void nextTick(fallback);
 }
 
 async function animateSheet(open: boolean, openingShade?: AnimationPlaybackControls) {
