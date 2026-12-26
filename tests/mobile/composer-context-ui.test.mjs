@@ -521,6 +521,67 @@ for (const change of ['query', 'threadId', 'projectId', 'sourceThreadId', 'close
     assert.equal(app.error.value, '');
     assert.equal(app.loading.value, false);
   });
+
+  test(`引用候选${change}切换后原请求才失败，保留新焦点、选中项和仍有效的聊天错误`, async t => {
+    const firstFiles = Promise.withResolvers();
+    const firstChats = Promise.withResolvers();
+    const keepChatSearch = change === 'projectId' || change === 'sourceThreadId';
+    const target = { id: 'new-chat', title: '新聊天 vue' };
+    const files = keepChatSearch ? [otherFile, file] : [otherFile];
+    const selected = keepChatSearch ? file : threadContext(target);
+    const initial = change === 'threadId' ? { threadId: 'old-chat' } : { projectId: 'project-a', sourceThreadId: 'source-a' };
+    const { app, props, calls, chatCalls, events, document, mountPanel } = fixture(t, initial,
+      async () => calls.length === 1 ? firstFiles.promise : { ...references, files },
+      async () => chatCalls.length === 1 ? firstChats.promise : { threads: [target], nextCursor: null });
+    app.query.value = 'v'; props.open = true;
+    await vue.nextTick(); t.mock.timers.tick(150); await settled();
+    const panel = mountPanel();
+
+    if (change === 'query') app.query.value = 'vue';
+    else if (change === 'close') {
+      props.open = false; await vue.nextTick();
+      props.open = true;
+    } else props[change] = 'changed-target';
+    await vue.nextTick();
+    assert.equal(calls[0].signal.aborted, true);
+    assert.equal(chatCalls[0].signal.aborted, !keepChatSearch);
+    t.mock.timers.tick(150); await settled();
+    assert.equal(calls.length, 2);
+    assert.equal(chatCalls.length, keepChatSearch ? 1 : 2);
+    assert.equal(app.loading.value, false);
+    assert.equal(app.chatLoading.value, keepChatSearch);
+    assert.deepEqual(app.entries.value, [otherFile, selected]);
+
+    const press = key => panel.search.onKeydown({ key, preventDefault() {} });
+    press('ArrowDown'); await vue.nextTick();
+    assert.equal(panel.search['aria-activedescendant'], 'context-test-option-1');
+    const otherInput = { tagName: 'INPUT' };
+    app.searchInput.value = { focus() { document.activeElement = this; } };
+    document.activeElement = otherInput;
+
+    function checkAfterFailure() {
+      assert.equal(app.error.value, '');
+      assert.equal(panel.buttons.has('重新读取上下文'), false);
+      assert.equal(app.chatError.value, keepChatSearch ? '聊天目录不可用' : '');
+      const retry = panel.buttons.get('重试聊天搜索');
+      if (keepChatSearch) assert.ok(retry && !retry.disabled);
+      else assert.equal(retry, undefined);
+      assert.equal(app.loading.value, false);
+      assert.equal(app.chatLoading.value, false);
+      assert.deepEqual(events, []);
+      assert.equal(document.activeElement, otherInput);
+      assert.equal(panel.search['aria-activedescendant'], 'context-test-option-1');
+      assert.deepEqual(app.entries.value, [otherFile, selected]);
+    }
+    firstChats.reject(new Error('聊天目录不可用')); await settled();
+    checkAfterFailure();
+    firstFiles.reject(new Error('旧文件请求失败')); await settled();
+    checkAfterFailure();
+
+    app.searchInput.value.focus();
+    press('Enter');
+    assert.deepEqual(events, [['select', selected.mention]]);
+  });
 }
 
 test('关闭搜索防抖和卸载在途读取均结束当前寿命，不额外请求或写回结果', async t => {
