@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch, type ComputedRef } from 'vue';
 import { ArrowLeft, Search, X } from '@lucide/vue';
 import type { Turn, ThreadItem } from '../../types';
 import { navigationMessages } from './itemPresentation';
+import { flushPendingMarkdown } from './preview/markdownRenderThrottle';
 
 const props = defineProps<{ turns: Turn[]; resolve: (item: ThreadItem) => ThreadItem; desktop?: boolean; readingTurn?: string; more: boolean; loading: boolean; error: string; canReturn: boolean }>();
 const emit = defineEmits<{ locate: [turnId: string, rowId: string]; back: []; older: [] }>();
@@ -15,19 +16,39 @@ const query = ref('');
 const cursor = ref(0);
 const selectedPrompt = ref('');
 const preview = ref('');
-const prompts = computed(() => props.desktop ? navigationMessages(props.turns, false, props.resolve) : []);
+type NavigationRows = ReturnType<typeof navigationMessages>;
+const includeReplies = computed(() => open.value && all.value);
+watch(includeReplies, visible => { if (visible) flushPendingMarkdown(); });
+// 流式合并保留未改轮次的引用。每轮只订阅自己的详情，查找和提问刻度共用同一次提取。
+let rowsByTurn = new WeakMap<Turn, ComputedRef<NavigationRows>>();
+const rows = computed<NavigationRows>(previous => {
+  if (!props.desktop && !open.value) return [];
+  const list = props.turns.flatMap(turn => {
+    let messages = rowsByTurn.get(turn);
+    if (!messages) {
+      messages = computed(() => navigationMessages([turn], includeReplies.value, props.resolve));
+      rowsByTurn.set(turn, messages);
+    }
+    return messages.value;
+  });
+  // 只看提问时，流式回复不应刷新桌面刻度。
+  return !includeReplies.value && previous?.length === list.length && list.every((row, index) => {
+    const before = previous[index]!;
+    return row === before || (before.own && row.turnId === before.turnId && row.rowId === before.rowId && row.text === before.text);
+  }) ? previous : list;
+});
+const prompts = computed(() => {
+  if (!props.desktop) return [];
+  return includeReplies.value ? rows.value.filter(row => row.own) : rows.value;
+});
 const current = computed(() => {
   const selected = prompts.value.find(row => row.turnId === props.readingTurn && row.rowId === selectedPrompt.value);
   return selected || prompts.value.find(row => row.turnId === props.readingTurn) || prompts.value.at(-1);
 });
-// 输入关键词时只筛选已提取的正文，轮次或已读详情变化时再重新取值。
-const searchRows = computed(() => {
-  if (!open.value) return [];
-  return !all.value && props.desktop ? prompts.value : navigationMessages(props.turns, all.value, props.resolve);
-});
 const results = computed(() => {
+  if (!rows.value.length || !open.value) return [];
   const keyword = query.value.trim().toLowerCase();
-  return searchRows.value.flatMap(row => {
+  return rows.value.flatMap(row => {
     const hit = keyword ? row.text.toLowerCase().indexOf(keyword) : 0;
     if (hit < 0) return [];
     const start = Math.max(0, hit - 18);
@@ -51,7 +72,8 @@ async function find(onlyMine = false, trigger?: HTMLElement) {
   field.value?.focus({ preventScroll: true });
   field.value?.select();
 }
-function jump(row: ReturnType<typeof navigationMessages>[number]) {
+function jump(row: NavigationRows[number]) {
+  if (!row.own) flushPendingMarkdown();
   selectedPrompt.value = row.rowId;
   if (open.value) close(true);
   else preview.value = '';
@@ -102,13 +124,26 @@ function outside(event: Event) {
 }
 watch(open, visible => {
   if (visible) document.addEventListener('pointerdown', outside);
-  else document.removeEventListener('pointerdown', outside);
+  else {
+    document.removeEventListener('pointerdown', outside);
+    if (!props.desktop) rowsByTurn = new WeakMap();
+  }
 });
 watch([open, cursor], () => {
   if (open.value) root.value?.querySelector('.match-current')?.scrollIntoView({ block: 'nearest' });
 }, { flush: 'post' });
-watch([query, all], () => { cursor.value = 0; });
-watch(results, list => { if (open.value && cursor.value >= list.length) cursor.value = 0; });
+watch([query, all, results], ([term, scope, list], [oldTerm, oldScope, previous]) => {
+  if (term !== oldTerm || scope !== oldScope) {
+    cursor.value = 0;
+    return;
+  }
+  if (!open.value) return;
+  // 迟到的详情会在当前结果前插入新命中，回车仍应跳到原来选中的消息。
+  const selected = previous[cursor.value];
+  if (selected) {
+    cursor.value = Math.max(0, list.findIndex(row => row.turnId === selected.turnId && row.rowId === selected.rowId));
+  } else if (cursor.value >= list.length) cursor.value = 0;
+});
 watch([rail, open, () => current.value?.turnId, () => current.value?.rowId, () => prompts.value.length], () => {
   if (!open.value) revealTick(rail.value?.querySelector('.current'));
 }, { flush: 'post' });
@@ -143,7 +178,7 @@ defineExpose({ find, close });
           :tabindex="i === cursor ? 0 : -1" @keydown.up.prevent="field?.focus(); keys($event)" @keydown.down.prevent="field?.focus(); keys($event)" @click="jump(row)" @focus="cursor = i">
           <small>{{ row.own ? '我' : '回复' }}</small><span>{{ row.before }}<mark v-if="row.match">{{ row.match }}</mark>{{ row.after }}</span>
         </button>
-        <p v-if="!results.length && !loading">{{ more ? '已加载的正文没有匹配项' : '没有匹配的正文' }}</p>
+        <p v-if="!results.length && !loading && !error">{{ more ? '已加载的正文没有匹配项' : '没有匹配的正文' }}</p>
       </div>
       <p v-if="error" role="alert">{{ error }}</p>
       <button v-if="more || loading || error" class="text-button find-older" type="button" :disabled="loading" @click="emit('older')">{{ loading ? '加载中…' : error ? '重试加载历史' : '加载更早的消息' }}</button>

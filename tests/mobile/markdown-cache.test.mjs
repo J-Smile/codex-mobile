@@ -36,6 +36,34 @@ test('正文续写复用未变段落，标题列表围栏、引用定义和更�
   assert.equal(md.render(corrected), reference.render(corrected));
 });
 
+test('重复段落只占一次额度，更正引用后同帧复用新结果且仍可缓存后文', () => {
+  const md = new MarkdownIt(), reference = new MarkdownIt();
+  const calls = [];
+  const parse = md.inline.parse.bind(md.inline);
+  md.inline.parse = (source, ...args) => { calls.push(source); return parse(source, ...args); };
+  cacheMarkdownInlines(md);
+  const paragraph = '甲'.repeat(1024) + '[链接][target]';
+  const tail = '乙'.repeat(256);
+  const content = Array(70).fill(paragraph).join('\n\n') + '\n\n' + tail;
+  for (const path of ['a', 'b', 'b']) {
+    const source = content + '\n\n[target]: https://example.test/' + path;
+    assert.equal(md.render(source), reference.render(source));
+  }
+  assert.deepEqual(calls, [paragraph, tail, paragraph, tail]);
+});
+
+test('不同段落占满 128 KiB 后仍复用已有条目，超额段落每次重新解析', () => {
+  const md = new MarkdownIt(), reference = new MarkdownIt();
+  const calls = [];
+  const parse = md.inline.parse.bind(md.inline);
+  md.inline.parse = (source, ...args) => { calls.push(source[0]); return parse(source, ...args); };
+  cacheMarkdownInlines(md);
+  const first = '甲'.repeat(32768), second = '乙'.repeat(32768);
+  const source = [first, second, first, '丙'.repeat(128)].join('\n\n');
+  for (let i = 0; i < 2; i++) assert.equal(md.render(source), reference.render(source));
+  assert.deepEqual(calls, ['甲', '乙', '丙', '丙']);
+});
+
 test('插件环境副作用和下游 token 修改不会从缓存丢失或串到下一帧', () => {
   const create = () => {
     const md = new MarkdownIt();

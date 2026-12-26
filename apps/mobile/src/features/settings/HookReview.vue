@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, reactive, ref, shallowRef, useId, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, useId, watch } from 'vue';
 import { ArrowRight, Close, Connection, Loading, Monitor } from '@element-plus/icons-vue';
 import { request, threadUrl } from '../../api';
 import NativeSheet from '../../components/NativeSheet.vue';
@@ -21,6 +21,10 @@ const openedDesktop = ref(false);
 const error = ref('');
 const desktopError = ref('');
 const data = shallowRef<HookReviewData | null>(null);
+const eventNames = computed(() => (data.value?.sources ?? []).map(source => {
+  const hooks = source.config.hooks;
+  return hooks && typeof hooks === 'object' ? Object.keys(hooks).join(' · ') : '';
+}));
 const formatted = reactive(new Map<HookSource, string>());
 const closeButton = ref<HTMLButtonElement>();
 const desktopButton = ref<HTMLButtonElement>();
@@ -85,10 +89,6 @@ function showConfig(source: HookSource, event: Event) {
   if (!open.value || !(event.currentTarget as HTMLDetailsElement).open || formatted.has(source)) return;
   formatted.set(source, JSON.stringify(source.config, null, 2));
 }
-function events(source: HookSource) {
-  const hooks = source.config.hooks;
-  return hooks && typeof hooks === 'object' ? Object.keys(hooks).join(' · ') : '';
-}
 async function openDesktop() {
   if (!open.value || !props.threadId || !props.desktopSupported || openingDesktop.value) return;
   const threadId = props.threadId;
@@ -120,20 +120,29 @@ async function openDesktop() {
         <p class="hook-description">这里展示本机配置，信任状态和审批请在电脑上确认。</p>
         <p v-if="loading" class="hook-description" role="status">正在读取 Hooks 配置…</p>
         <template v-else-if="data">
-          <p v-if="!data.sources.length && !data.issues.length" class="hook-description hook-empty">没有找到用户、当前项目或已启用插件的 Hooks 配置。</p>
+          <p v-if="!data.sources.length && !data.issues.length" class="hook-description hook-empty" role="status">本次读取未返回 Hooks 配置。</p>
           <div v-if="data.sources.length" class="hook-sources">
-            <details v-for="source in data.sources" :key="source.path" class="hook-source" @toggle="showConfig(source, $event)">
-              <summary><span><strong>{{ source.label }}</strong><small v-if="events(source)">{{ events(source) }}</small></span><ArrowRight /></summary>
+            <details v-for="(source, index) in data.sources" :key="source.path" class="hook-source" @toggle="showConfig(source, $event)">
+              <summary><span><strong>{{ source.label }}</strong><small v-if="eventNames[index]">{{ eventNames[index] }}</small></span><ArrowRight /></summary>
               <p class="hook-path">{{ source.path }}</p>
               <pre v-if="formatted.has(source)">{{ formatted.get(source) }}</pre>
             </details>
           </div>
           <p v-for="issue in data.issues" :key="issue.path" class="hook-error"><span>{{ issue.message }}</span><small>{{ issue.path }}</small></p>
         </template>
-        <div v-if="error" class="hook-error" role="alert"><p>{{ error }}</p><button type="button" class="hook-retry" :disabled="loading" @click="load">重新读取</button></div>
-        <p v-if="desktopError" class="hook-error" role="alert">{{ desktopError }}</p>
+        <div v-if="error" class="hook-error">
+          <p :id="titleId + '-read-error'" role="alert"><strong>读取钩子配置</strong> {{ error }}</p>
+          <button type="button" class="hook-retry" :aria-describedby="titleId + '-read-error'" :disabled="loading" @click="load">重新读取配置</button>
+        </div>
+        <p v-if="desktopError" :id="titleId + '-desktop-error'" class="hook-error" role="alert"><strong>在电脑上打开对话</strong> {{ desktopError }}</p>
         <p v-if="openedDesktop" class="hook-description" role="status">已打开电脑上的对话，请在输入框的 Review hooks 中审阅。</p>
-        <footer v-if="desktopSupported"><button ref="desktopButton" type="button" class="primary-button hook-desktop" :aria-disabled="openingDesktop" @click="openDesktop"><Loading v-if="openingDesktop" class="is-spin" /><Monitor v-else />{{ openingDesktop ? '正在打开…' : desktopError ? '重试打开' : '在电脑审阅' }}</button></footer>
+        <footer v-if="desktopSupported">
+          <button ref="desktopButton" type="button" class="primary-button hook-desktop" :aria-disabled="openingDesktop"
+            :aria-describedby="desktopError ? titleId + '-desktop-error' : undefined" @click="openDesktop">
+            <Loading v-if="openingDesktop" class="is-spin" /><Monitor v-else />
+            {{ openingDesktop ? '正在打开…' : desktopError ? '重试打开电脑上的对话' : '在电脑审阅' }}
+          </button>
+        </footer>
       </section>
   </NativeSheet>
 </template>
@@ -146,7 +155,7 @@ async function openDesktop() {
 .hook-source { min-width: 0; padding-inline: 12px; }
 .hook-source + .hook-source { border-top: 1px solid var(--border); }
 .hook-source summary { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 12px 0; list-style: none; cursor: pointer; }
-.hook-source summary, .hook-source pre { scroll-margin-block: 60px 8px; }
+.hook-source summary, .hook-source pre, .hook-retry { scroll-margin-block: 60px 8px; }
 .hook-source summary::-webkit-details-marker { display: none; }
 .hook-source summary > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .hook-source strong { display: block; font-size: 14px; line-height: 1.5; font-weight: 500; }
@@ -157,6 +166,7 @@ async function openDesktop() {
 .hook-source pre { max-height: 42dvh; margin: 0 0 12px; padding: 12px; border-radius: 10px; background: var(--terminal); color: var(--terminal-text); font-size: 12px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; overflow-y: auto; }
 .hook-error { margin: 12px 0; color: var(--error); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 .hook-error p { margin: 0; }
+.hook-error strong { display: block; color: var(--text); font-weight: 500; }
 .hook-error small { display: block; font-size: 12px; }
 .hook-retry { min-height: 44px; padding: 8px 0; border: 0; background: transparent; color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
 footer { display: flex; justify-content: flex-end; padding-top: 16px; }
@@ -165,6 +175,6 @@ footer { display: flex; justify-content: flex-end; padding-top: 16px; }
 button:disabled, .hook-desktop[aria-disabled="true"] { opacity: .5; cursor: default; }
 button:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 @media (max-height: 450px) {
-  .hook-source summary, .hook-source pre { scroll-margin-block-start: 8px; }
+  .hook-source summary, .hook-source pre, .hook-retry { scroll-margin-block-start: 8px; }
 }
 </style>

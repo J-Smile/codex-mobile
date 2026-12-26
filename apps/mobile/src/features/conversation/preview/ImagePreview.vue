@@ -47,20 +47,30 @@ function onImageKey(event: KeyboardEvent) {
   if (event.key === 'Enter' || event.key === ' ') void openImage(event);
 }
 
-function close() {
+function release() {
   dialog.value?.close();
   cancelAnimationFrame(resizeFrame);
   observer?.disconnect();
   observer = undefined;
   pointers.clear();
   image.value?.removeAttribute('src');
-  // 上传成功后缩略图会按新 ID 重建，原入口可能已移除或正在退场。
-  const current = selected.value;
-  const focused = document.activeElement;
-  if (current?.draft && (focused === current.opener || focused === document.body || dialog.value?.contains(focused))) {
-    gallery.value?.querySelector<HTMLImageElement>(`img[data-image-id="${CSS.escape(current.draft.id)}"]`)?.focus({ preventScroll: true });
-  }
   selected.value = null;
+}
+
+function close() {
+  const current = selected.value;
+  release();
+  if (!current) return;
+  const focused = document.activeElement;
+  const { opener, draft } = current;
+  if (focused !== opener && focused !== document.body && !dialog.value?.contains(focused)) return;
+  if (draft) {
+    // 上传后按草稿的新 ID 定位，兼容缩略图在原位更新或重建。
+    gallery.value?.querySelector<HTMLImageElement>(`img[data-image-id="${CSS.escape(draft.id)}"]`)?.focus({ preventScroll: true });
+  } else if (focused !== opener && opener.isConnected && (opener.currentSrc || opener.src) === current.src) {
+    // 正文图片按序号复用节点，回焦前确认仍是打开时的图片。
+    opener.focus({ preventScroll: true });
+  }
 }
 
 function reset() {
@@ -148,7 +158,7 @@ function panWithKeyboard(event: KeyboardEvent) {
   constrain();
 }
 
-onBeforeUnmount(close);
+onBeforeUnmount(release);
 </script>
 
 <template>

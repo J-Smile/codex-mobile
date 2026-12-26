@@ -41,7 +41,10 @@ test('长命令按来源首次展开才格式化，折叠和导航复用详情�
   const command = 'example ' + 'x'.repeat(4096);
   let reads = 0;
   const project = { label: '项目', path, config: { hooks: { SessionStart: [{ get command() { reads++; return command; } }] } } };
-  const plugin = { label: '插件', path: '/fixture/plugin.json', config: { hooks: { Stop: [{ command: 'plugin-only' }] } } };
+  let summaryReads = 0;
+  const plugin = { label: '插件', path: '/fixture/plugin.json', config: {
+    get hooks() { summaryReads++; return { Stop: [{ command: 'plugin-only' }] }; },
+  } };
   const { app, show, render, calls, emitted } = fixture(t, async url => url.endsWith('/hooks')
     ? { ...configuration, sources: [project, plugin] } : { ok: true });
   show();
@@ -49,7 +52,7 @@ test('长命令按来源首次展开才格式化，折叠和导航复用详情�
   const collapsed = await render();
   assert.match(collapsed, /SessionStart/);
   assert.match(collapsed, /Stop/);
-  assert.doesNotMatch(collapsed, /<pre\b/);
+  assert.doesNotMatch(collapsed, /<pre\b|hook-empty/);
   assert.equal(reads, 0);
 
   const toggle = open => app.showConfig(project, { currentTarget: { open } });
@@ -62,6 +65,7 @@ test('长命令按来源首次展开才格式化，折叠和导航复用详情�
   toggle(true);
   assert.ok((await render()).includes(command));
   assert.equal(reads, 1);
+  assert.equal(summaryReads, 1);
 
   app.open.value = false;
   await vue.nextTick();
@@ -75,6 +79,7 @@ test('长命令按来源首次展开才格式化，折叠和导航复用详情�
   show();
   await setImmediate();
   assert.doesNotMatch(await render(), /<pre\b/);
+  assert.equal(summaryReads, 2);
   assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open', 'hooks']);
 });
 
@@ -125,7 +130,7 @@ test('打开电脑失败清除旧成功提示，重试打开不会重新读取�
 
 test('读取钩子和打开电脑各自保留错误，重新读取只恢复配置', async t => {
   let reads = 0;
-  const { app, show } = fixture(t, async url => {
+  const { app, show, render, calls } = fixture(t, async url => {
     if (url.endsWith('/open')) throw new Error('无法打开电脑上的对话');
     if (++reads === 1) throw new Error('配置暂时无法读取');
     return configuration;
@@ -142,6 +147,61 @@ test('读取钩子和打开电脑各自保留错误，重新读取只恢复配�
   assert.equal(app.error.value, '');
   assert.equal(app.desktopError.value, '无法打开电脑上的对话');
   assert.deepEqual(app.data.value, configuration);
+  const html = await render();
+  assert.match(html, /aria-describedby="hooks-test-desktop-error"/);
+  assert.match(html, /重试打开电脑上的对话/);
+  assert.doesNotMatch(html, /hooks-test-read-error|重新读取配置/);
+  assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open', 'hooks']);
+});
+
+test('读取和导航同时报错时标明各自操作，重试只清除对应错误', async t => {
+  const reading = Promise.withResolvers();
+  let connected = false;
+  const { app, show, calls, render } = fixture(t, async url => {
+    if (url.endsWith('/hooks')) return connected ? configuration : reading.promise;
+    if (!connected) throw new Error('请求失败。');
+    return { ok: true };
+  });
+  show();
+  await vue.nextTick();
+  await app.openDesktop();
+  const pending = await render();
+  assert.match(pending, /正在读取 Hooks 配置/);
+  assert.match(pending, /重试打开电脑上的对话/);
+  assert.doesNotMatch(pending, /hook-empty|重新读取配置/);
+  reading.reject(new Error('请求失败。'));
+  await setImmediate();
+
+  const failed = await render();
+  assert.match(failed, /id="hooks-test-read-error"[^>]*role="alert"><strong>读取钩子配置<\/strong>\s*请求失败。/);
+  assert.match(failed, /aria-describedby="hooks-test-read-error"[^>]*>重新读取配置<\/button>/);
+  assert.match(failed, /id="hooks-test-desktop-error"[^>]*role="alert"><strong>在电脑上打开对话<\/strong>\s*请求失败。/);
+  assert.match(failed, /aria-describedby="hooks-test-desktop-error"[^>]*>.*?重试打开电脑上的对话\s*<\/button>/s);
+  assert.doesNotMatch(failed, /hook-empty/);
+
+  connected = true;
+  await app.openDesktop();
+  const opened = await render();
+  assert.match(opened, /已打开电脑上的对话/);
+  assert.match(opened, /重新读取配置/);
+  assert.doesNotMatch(opened, /hooks-test-desktop-error|重试打开电脑上的对话/);
+  await app.load();
+  const empty = await render();
+  assert.match(empty, /本次读取未返回 Hooks 配置。/);
+  assert.match(empty, /已打开电脑上的对话/);
+  assert.doesNotMatch(empty, /当前项目|请求失败|role="alert"|hooks-test-read-error/);
+  assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open', 'open', 'hooks']);
+});
+
+test('没有来源但有解析问题时保留问题和路径，不显示空态', async t => {
+  const { show, render } = fixture(t, async () => ({
+    ...configuration, issues: [{ path: '/fixture/invalid.json', message: '配置无法解析' }],
+  }));
+  show();
+  await setImmediate();
+  const html = await render();
+  assert.match(html, /配置无法解析.*invalid\.json/s);
+  assert.doesNotMatch(html, /hook-empty|重新读取配置/);
 });
 
 test('缺少桌面导航能力仍可读取钩子，不发送打开请求', async t => {

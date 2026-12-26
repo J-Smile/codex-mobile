@@ -24,6 +24,7 @@ const content = shallowRef<Preview>();
 const error = ref('');
 let controller: AbortController | undefined;
 let opener: HTMLButtonElement | undefined;
+let focusFrame = 0;
 
 function loadHtml(event: Event) {
   const frame = event.target as HTMLIFrameElement;
@@ -35,6 +36,7 @@ function loadHtml(event: Event) {
 function mediaFailed(event: Event, message: string) {
   if (event.currentTarget !== media.value) return;
   if (document.activeElement === media.value) closeButton.value?.focus({ preventScroll: true });
+  releaseMedia();
   error.value = message;
 }
 
@@ -67,6 +69,7 @@ async function load() {
 
 async function open(url: string, file: { name: string; kind: DisplayKind; line?: number; column?: number }, target: HTMLButtonElement) {
   if (selected.value) return;
+  cancelAnimationFrame(focusFrame);
   opener = target;
   target.focus({ preventScroll: true });
   selected.value = { ...file, url, title: target.textContent?.trim() || file.name };
@@ -76,19 +79,27 @@ async function open(url: string, file: { name: string; kind: DisplayKind; line?:
   void load();
 }
 
+// 错误提示也会替换媒体节点，须在模板清空引用前释放资源。
+function releaseMedia() {
+  media.value?.removeAttribute('src');
+  if (media.value instanceof HTMLMediaElement) media.value.load();
+}
+
 function close() {
   const target = opener;
+  const url = selected.value?.url;
   opener = undefined;
   dialog.value?.close();
   controller?.abort();
   controller = undefined;
-  // 移除节点后浏览器仍可能继续下载媒体，关闭时主动终止加载。
-  media.value?.removeAttribute('src');
-  if (media.value instanceof HTMLMediaElement) media.value.load();
+  releaseMedia();
   selected.value = undefined;
   content.value = undefined;
   error.value = '';
-  if (target) requestAnimationFrame(() => {
+  if (!target) return;
+  focusFrame = requestAnimationFrame(() => {
+    focusFrame = 0;
+    if (!target.isConnected || target.dataset.filePreview !== url) return;
     // WebKit 有时要等到下一帧才从 iframe 释放焦点。
     if (document.activeElement === document.body) target.focus({ preventScroll: true });
     // 较早的差异可能在预览期间加载完成，把已回焦的文件行挤出审阅面板。
@@ -98,7 +109,11 @@ function close() {
   });
 }
 
-onBeforeUnmount(() => { opener = undefined; close(); });
+onBeforeUnmount(() => {
+  cancelAnimationFrame(focusFrame);
+  opener = undefined;
+  close();
+});
 defineExpose({ open });
 </script>
 

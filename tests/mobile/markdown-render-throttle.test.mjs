@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { createMarkdownRenderScheduler, markdownStreamRenderDelay } from '../../apps/mobile/src/features/conversation/preview/markdownRenderThrottle.ts';
+import { createMarkdownRenderScheduler, flushPendingMarkdown, markdownStreamRenderDelay } from '../../apps/mobile/src/features/conversation/preview/markdownRenderThrottle.ts';
 
 test('长正文流式追加按时间窗合并，完成时立即刷新最新全文', t => {
   t.mock.timers.enable({ apis: ['setTimeout'], now: 0 });
@@ -43,12 +44,82 @@ test('连续追加只按窗口处理最新正文，避免每片都重做全文',
   scheduler.dispose();
 });
 
+test('查找立即显示窗口内的最新正文，继续追加仍限频，结束后旧回调不重排', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const values = [];
+  const scheduler = createMarkdownRenderScheduler('摘要', value => values.push(value));
+  t.after(scheduler.dispose);
+  scheduler.update('完整正文', true);
+  scheduler.update('完整正文含查找词', true);
+  t.mock.timers.tick(40);
+  flushPendingMarkdown();
+  flushPendingMarkdown();
+  assert.deepEqual(values, ['完整正文含查找词']);
+  scheduler.update('完整正文含查找词和追加', true);
+  t.mock.timers.tick(markdownStreamRenderDelay - 1);
+  assert.equal(values.length, 1, '查找前的定时器不能提前刷新下一批追加');
+  scheduler.update('更正后的最终正文', false);
+  flushPendingMarkdown();
+  t.mock.timers.tick(markdownStreamRenderDelay);
+  assert.deepEqual(values, ['完整正文含查找词', '更正后的最终正文']);
+});
+
+test('后台只保留各条最新正文，恢复可见时合并刷新并跳过已卸载或撤回的更新', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const page = Object.assign(new EventTarget(), { hidden: false });
+  const original = globalThis.document;
+  globalThis.document = page;
+  const values = [];
+  const first = createMarkdownRenderScheduler('甲', value => values.push(value));
+  const second = createMarkdownRenderScheduler('乙', value => values.push(value));
+  const removed = createMarkdownRenderScheduler('丙', value => values.push(value));
+  t.after(() => {
+    first.dispose();
+    second.dispose();
+    removed.dispose();
+    if (original === undefined) delete globalThis.document;
+    else globalThis.document = original;
+  });
+  const listeners = () => getEventListeners(page, 'visibilitychange').length;
+  assert.equal(listeners(), 0);
+  first.update('甲一', true);
+  page.hidden = true;
+  page.dispatchEvent(new Event('visibilitychange'));
+  t.mock.timers.tick(markdownStreamRenderDelay);
+  first.update('甲二', true);
+  second.update('乙一', true);
+  removed.update('丙一', true);
+  assert.equal(listeners(), 1);
+  removed.dispose();
+  flushPendingMarkdown();
+  t.mock.timers.tick(markdownStreamRenderDelay * 2);
+  assert.deepEqual(values, []);
+  page.hidden = false;
+  page.dispatchEvent(new Event('visibilitychange'));
+  assert.deepEqual(values, ['甲二', '乙一']);
+  assert.equal(listeners(), 0);
+  first.update('甲三', true);
+  first.update('甲二', true);
+  assert.equal(listeners(), 0, '恢复已显示的正文时取消本轮等待');
+  t.mock.timers.tick(markdownStreamRenderDelay);
+  assert.deepEqual(values, ['甲二', '乙一']);
+  page.hidden = true;
+  second.update('乙二', true);
+  second.update('乙完成', false);
+  assert.equal(listeners(), 0, '轮次结束无需等待页面重新可见');
+  assert.equal(values.at(-1), '乙完成');
+  page.hidden = false;
+  page.dispatchEvent(new Event('visibilitychange'));
+  assert.deepEqual(values, ['甲二', '乙一', '乙完成']);
+});
+
 test('卸载时清理待执行的正文刷新', t => {
   t.mock.timers.enable({ apis: ['setTimeout'], now: 0 });
   const values = [];
   const scheduler = createMarkdownRenderScheduler('初始', value => values.push(value));
   scheduler.update('待刷新', true);
   scheduler.dispose();
+  flushPendingMarkdown();
   t.mock.timers.tick(markdownStreamRenderDelay);
   assert.deepEqual(values, []);
 });

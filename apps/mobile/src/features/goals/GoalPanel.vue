@@ -47,6 +47,12 @@ let reader: AbortController | undefined;
 let creatingThread = false;
 let creatingThreadId = '';
 
+function formInput(): GoalInput {
+  const input: GoalInput = { objective: objective.value.trim() };
+  if (budgetNumber.value !== null || editingExisting.value) input.tokenBudget = budgetNumber.value;
+  return input;
+}
+
 async function load(preserveDraft = false, submitted?: GoalInput) {
   if (!props.open) return;
   reader?.abort();
@@ -55,6 +61,8 @@ async function load(preserveDraft = false, submitted?: GoalInput) {
   const threadId = props.threadId;
   const parentGoal = props.goal;
   const parentCompleted = props.completedGoal;
+  // 手动重读时表单仍保留本次提交值，创建聊天时的草稿可能已经过时。
+  if (preserveDraft && formOpen.value && !submitted) submitted = formInput();
   loading.value = true;
   ready.value = false;
   loadError.value = '';
@@ -70,15 +78,12 @@ async function load(preserveDraft = false, submitted?: GoalInput) {
     goal.value = threadId && props.goal !== parentGoal && props.goal !== undefined ? props.goal : state.goal;
     completedGoal.value = threadId && props.completedGoal !== parentCompleted && props.completedGoal !== undefined
       ? props.completedGoal : state.completedGoal ?? null;
-    const current = goal.value || completedGoal.value;
-    const intended = submitted || props.pendingGoal;
-    if (intended && matchesGoal(current, threadId, intended)) {
+    const intended = submitted ?? props.pendingGoal;
+    if (intended && matchesGoal(shownGoal.value, threadId, intended)) {
       formOpen.value = false;
       actionError.value = '';
       emit('changed', { threadId, goal: goal.value, completedGoal: completedGoal.value });
-    } else if (props.pendingGoal && goal.value) {
-      formOpen.value = false;
-    } else if (!preserveDraft || !formOpen.value) {
+    } else if (!submitted) {
       objective.value = goal.value?.objective || props.pendingGoal?.objective || props.initialObjective || '';
       const budget = goal.value?.tokenBudget ?? props.pendingGoal?.tokenBudget;
       tokenBudget.value = budget == null ? '' : String(budget);
@@ -108,7 +113,7 @@ watch(() => props.open ? [props.goal, props.completedGoal] : null, state => {
   const [value, completed] = state;
   if (value !== undefined) goal.value = value;
   if (completed !== undefined) completedGoal.value = completed;
-  if (value?.status === 'complete') formOpen.value = false;
+  if (value?.status === 'complete' && ready.value && busy.value !== 'saving') formOpen.value = false;
 }, { deep: true });
 watch(objectiveInput, (field, _, cleanup) => {
   if (!props.open || !field) return;
@@ -150,8 +155,7 @@ async function save() {
   const lifetime = reader;
   const creating = !threadId;
   const settingGoal = !editingExisting.value;
-  const input: GoalInput = { objective: objective.value.trim(),
-    ...(budgetNumber.value !== null ? { tokenBudget: budgetNumber.value } : editingExisting.value ? { tokenBudget: null } : {}) };
+  const input = formInput();
   busy.value = 'saving';
   creatingThread = creating;
   creatingThreadId = '';

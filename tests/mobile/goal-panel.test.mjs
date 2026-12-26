@@ -143,6 +143,87 @@ test('设置失败且回读中断时禁止重发，重新读到空目标后可�
   assert.deepEqual(f.events.map(([name]) => name), ['changed', 'close']);
 });
 
+test('修改创建草稿后写入和自动核对失败，手动读到旧目标时保留本次输入', async t => {
+  const pendingGoal = { objective: '创建时的目标', tokenBudget: 5000 };
+  const previous = goal('active', pendingGoal);
+  for (const anchor of [undefined, {}]) {
+    const read = deferred();
+    const f = fixture(t, async (_url, options, count) => {
+      if (count === 1) return { goal: null };
+      if (count === 2) throw new Error('写入未确认');
+      if (count === 3) throw new Error('自动核对失败');
+      if (options.method) return { goal: goal('active', JSON.parse(options.body)) };
+      return read.promise;
+    }, { pendingGoal, anchor });
+    await settled();
+    f.app.objective.value = '  修改后的目标  ';
+    f.app.tokenBudget.value = '7200';
+    await f.app.save();
+    assert.equal(f.app.loadError.value, '自动核对失败');
+    const checking = f.app.load(true);
+    if (anchor) f.props.goal = goal('complete', pendingGoal);
+    await settled();
+    read.resolve({ goal: previous });
+    await checking;
+    assert.equal(f.app.formOpen.value, true);
+    assert.equal(f.app.objective.value, '  修改后的目标  ');
+    assert.equal(f.app.tokenBudget.value, '7200');
+    assert.equal(f.app.actionError.value, '写入未确认');
+    assert.equal(f.app.canSave.value, true);
+    assert.deepEqual(f.events, []);
+    assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'GET', 'GET']);
+
+    await f.app.save();
+    const saved = JSON.parse(f.calls.at(-1).body);
+    assert.equal(saved.objective, '修改后的目标');
+    assert.equal(saved.tokenBudget, 7200);
+    assert.deepEqual(f.events.map(([name]) => name), ['changed', 'close']);
+    assert.equal(f.events[0][1].goal.objective, '修改后的目标');
+  }
+});
+
+test('只清空预算时，写入回执和自动核对均返回原预算不能确认保存', async t => {
+  const pendingGoal = { objective: '相同正文', tokenBudget: 5000 };
+  const f = fixture(t, async (_url, _options, count) => ({
+    goal: count === 1 ? null : goal('active', pendingGoal),
+  }), { pendingGoal });
+  await settled();
+  f.app.tokenBudget.value = '';
+  await f.app.save();
+  assert.equal(f.app.formOpen.value, true);
+  assert.equal(f.app.tokenBudget.value, '');
+  assert.match(f.app.actionError.value, /尚未确认/);
+  assert.deepEqual(f.events, []);
+  assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'GET']);
+});
+
+test('手动核对可由读取结果或读取期间的新推送确认修改后的目标，无需再次写入', async t => {
+  const pendingGoal = { objective: '原目标', tokenBudget: 5000 };
+  const confirmed = goal('active', { objective: '修改后的目标', tokenBudget: 5000 });
+  for (const pushed of [false, true]) {
+    const read = deferred();
+    const f = fixture(t, async (_url, options, count) => {
+      if (count === 1) return { goal: null };
+      if (options.method) throw new Error('写入未确认');
+      if (count === 3) throw new Error('自动核对失败');
+      return read.promise;
+    }, { pendingGoal });
+    await settled();
+    f.app.objective.value = '  修改后的目标  ';
+    await f.app.save();
+    const checking = f.app.load(true);
+    if (pushed) f.props.goal = confirmed;
+    await settled();
+    assert.equal(f.app.canSave.value, false);
+    read.resolve({ goal: pushed ? goal('active', pendingGoal) : confirmed });
+    await checking;
+    assert.equal(f.app.formOpen.value, false);
+    assert.equal(f.app.actionError.value, '');
+    assert.deepEqual(f.events, [['changed', { threadId: 'chat', goal: confirmed, completedGoal: null }]]);
+    assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'GET', 'GET']);
+  }
+});
+
 test('新建目标时切换到其他聊天或关闭后，旧回执不能关闭新面板', async t => {
   for (const leave of ['switch', 'close']) {
     const pending = deferred();
