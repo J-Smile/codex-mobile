@@ -11,7 +11,8 @@ type Tab = 'overview' | 'threads';
 const tab = ref<Tab>('overview');
 const period = ref<UsagePeriod>('7d');
 const selectedDate = ref('');
-const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const timestampFormat = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const timeZone = timestampFormat.resolvedOptions().timeZone;
 const threadId = ref('');
 const threadTitle = ref('');
 const data = shallowRef<UsageOverview | null>(null);
@@ -24,18 +25,26 @@ const loading = ref(false);
 const listLoading = ref(false);
 const error = ref('');
 const listError = ref('');
+const appendError = ref('');
 const search = ref('');
+const searchInput = ref<HTMLInputElement>();
 const scroller = ref<HTMLElement>();
+const chartScroller = ref<HTMLElement>();
 let controller: AbortController | undefined;
 let listController: AbortController | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
-let searchTimer: ReturnType<typeof setTimeout> | undefined;
 let generation = 0;
 const hasMorePages = ref(false);
 // 保存结果实际所属的筛选，失败或切换期间不会把旧数字标成新范围。
 const listFilter = ref('');
 
-type ViewState = { period: UsagePeriod; selectedDate: string; search: string; tab: Tab; scrollTop: number; data: UsageOverview | null; entries: UsageThread[]; listData: UsageThreads | null; nextCursor: string | null; listLoaded: boolean; hasMorePages: boolean; listFilter: string; listHasUpdates: boolean };
+type ViewState = {
+  period: UsagePeriod; selectedDate: string; search: string; tab: Tab;
+  scrollTop: number; chartLeft: number;
+  data: UsageOverview | null; entries: UsageThread[]; listData: UsageThreads | null;
+  nextCursor: string | null; listLoaded: boolean; hasMorePages: boolean;
+  listFilter: string; listHasUpdates: boolean; appendError: string;
+};
 const savedGlobal = shallowRef<ViewState>();
 const sessions = new Map<string, ViewState & { threadId: string; threadTitle: string; parent?: ViewState }>();
 let entryScope: string | undefined;
@@ -44,7 +53,17 @@ const backLabel = computed(() => hasParent.value ? savedGlobal.value?.tab === 't
 defineExpose({ back, hasParent });
 
 function captureView(): ViewState {
-  return { period: period.value, selectedDate: selectedDate.value, search: search.value, tab: tab.value, scrollTop: scroller.value?.scrollTop || 0, data: data.value, entries: entries.value, listData: listData.value, nextCursor: nextCursor.value, listLoaded: listLoaded.value, hasMorePages: hasMorePages.value, listFilter: listFilter.value, listHasUpdates: listHasUpdates.value };
+  return {
+    period: period.value, selectedDate: selectedDate.value, search: search.value, tab: tab.value,
+    scrollTop: scroller.value?.scrollTop || 0, chartLeft: chartScroller.value?.scrollLeft || 0,
+    data: data.value, entries: entries.value, listData: listData.value,
+    nextCursor: nextCursor.value, listLoaded: listLoaded.value, hasMorePages: hasMorePages.value,
+    listFilter: listFilter.value, listHasUpdates: listHasUpdates.value, appendError: appendError.value,
+  };
+}
+function restoreScroll(saved?: ViewState) {
+  if (scroller.value) scroller.value.scrollTop = saved?.scrollTop || 0;
+  if (chartScroller.value) chartScroller.value.scrollLeft = saved?.chartLeft || 0;
 }
 function restoreView(saved: ViewState) {
   period.value = saved.period;
@@ -59,20 +78,22 @@ function restoreView(saved: ViewState) {
   hasMorePages.value = saved.hasMorePages;
   listFilter.value = saved.listFilter;
   listHasUpdates.value = saved.listHasUpdates;
+  appendError.value = saved.appendError;
 }
 function rememberSession() {
   if (entryScope !== undefined) sessions.set(entryScope, { ...captureView(), threadId: threadId.value, threadTitle: threadTitle.value, parent: savedGlobal.value });
 }
 function back() {
   if (!hasParent.value) return false;
-  void showAll();
+  showAll();
   return true;
 }
 const numberFormat = new Intl.NumberFormat('zh-CN');
+const shareFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
 const compactFormat = new Intl.NumberFormat('en-US', { notation: 'compact', maximumSignificantDigits: 3, useGrouping: false });
 const integer = (value: number | null | undefined) => value == null ? '未记录' : numberFormat.format(value);
 const compact = (value: number | null | undefined) => value == null ? '未记录' : compactFormat.format(value);
-const timestamp = (value: string) => new Date(value).toLocaleString('zh-CN', { timeZone, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const timestamp = (value: string) => timestampFormat.format(new Date(value));
 const dayLabel = (value: string) => `${Number(value.slice(5, 7))}/${Number(value.slice(8))}`;
 const periodName = (value: UsagePeriod) => ({ today: '今天', '7d': '近 7 天', '30d': '近 30 天', all: '全部时间' })[value];
 const periodLabel = computed(() => data.value?.date ? dayLabel(data.value.date) : periodName(data.value?.period || period.value));
@@ -84,20 +105,29 @@ const failure = computed(() => isList.value ? listError.value : error.value);
 const filterKey = () => JSON.stringify([period.value, selectedDate.value, search.value.trim()]);
 const stale = computed(() => isList.value ? !!listData.value && listFilter.value !== filterKey()
   : !!data.value && (data.value.period !== period.value || (data.value.date || '') !== selectedDate.value));
-const days = computed(() => [...(data.value?.daily || [])].sort((a, b) => a.date.localeCompare(b.date)));
-const peakDay = computed(() => Math.max(1, ...days.value.map(day => day.metrics.totalTokens)));
-const chartTick = computed(() => Math.max(1, Math.ceil(days.value.length / 7)));
+const days = computed(() => (data.value?.daily || []).map(({ date, metrics }) => {
+  const { totalTokens, inputTokens, outputTokens } = metrics;
+  const split = inputTokens != null && outputTokens != null && inputTokens + outputTokens === totalTokens;
+  const outputPercent = split ? (totalTokens ? outputTokens / totalTokens * 100 : 0) : null;
+  return { date, totalTokens, outputPercent };
+}).sort((a, b) => a.date.localeCompare(b.date)));
+const focusedDay = ref('');
+const chartTabDate = computed(() => {
+  const date = focusedDay.value || data.value?.date;
+  return date && days.value.some(day => day.date === date) ? date : days.value[0]?.date;
+});
+const peakDay = computed(() => Math.max(1, ...days.value.map(day => day.totalTokens)));
+const hasUnknownDays = computed(() => days.value.some(day => day.outputPercent == null));
 const selectedMetrics = computed(() => data.value?.selected);
 const detailRows = (metrics: UsageMetrics) => [
   ['总用量', metrics.totalTokens], ['输入', metrics.inputTokens], ['输出', metrics.outputTokens],
   ['缓存命中（输入内）', metrics.cachedInputTokens], ['缓存写入（输入内）', metrics.cacheWriteInputTokens], ['推理（输出内）', metrics.reasoningOutputTokens],
 ] as const;
 const modelShare = (metrics: UsageMetrics) => data.value?.selected?.totalTokens ? metrics.totalTokens / data.value.selected.totalTokens * 100 : 0;
-const modelShareLabel = (metrics: UsageMetrics) => modelShare(metrics).toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + '%';
+const modelShareLabel = (metrics: UsageMetrics) => shareFormat.format(modelShare(metrics)) + '%';
 
 function stop() {
   clearTimeout(timer);
-  clearTimeout(searchTimer);
   timer = undefined;
   generation++;
   controller?.abort();
@@ -149,8 +179,10 @@ async function loadThreads(append = false, background = false) {
   listController = pendingRequest;
   const version = generation;
   const key = filterKey();
+  const sameFilter = listFilter.value === key;
   listLoading.value = true;
   listError.value = '';
+  if (!background || !sameFilter) appendError.value = '';
   try {
     const params = query();
     params.set('limit', '30');
@@ -158,8 +190,8 @@ async function loadThreads(append = false, background = false) {
     if (append && nextCursor.value) params.set('cursor', nextCursor.value);
     const result = await readUsage<UsageThreads>('/api/usage/threads?' + params, { signal: pendingRequest.signal });
     if (pendingRequest.signal.aborted || generation !== version) return;
-    const sameFilter = listFilter.value === key;
     const changed = !!listData.value && (listData.value.generatedAt !== result.generatedAt || listData.value.periodEnd !== result.periodEnd);
+    if (changed) appendError.value = '';
     // 多页阅读不自动重放所有页；发现新快照后由用户刷新，避免排行变化时漏项。
     if (sameFilter && ((background && hasMorePages.value) || (append && changed))) {
       if (changed) listHasUpdates.value = true;
@@ -167,7 +199,10 @@ async function loadThreads(append = false, background = false) {
       if (listData.value) listData.value = { ...listData.value, refreshing: result.refreshing };
       return;
     }
-    entries.value = append ? [...entries.value, ...result.items.filter(item => !entries.value.some(known => known.threadId === item.threadId))] : result.items;
+    if (append) {
+      const loadedIds = new Set(entries.value.map(entry => entry.threadId));
+      entries.value = [...entries.value, ...result.items.filter(item => !loadedIds.has(item.threadId))];
+    } else entries.value = result.items;
     nextCursor.value = result.nextCursor;
     listData.value = result;
     listLoaded.value = result.status !== 'indexing';
@@ -176,7 +211,8 @@ async function loadThreads(append = false, background = false) {
     listHasUpdates.value = false;
   } catch (failure) {
     if (!pendingRequest.signal.aborted && generation === version) {
-      listError.value = (failure as Error).message;
+      if (append) appendError.value = (failure as Error).message;
+      else listError.value = (failure as Error).message;
       if (failure instanceof ApiError && failure.status === 401) emit('expired');
     }
   } finally { if (listController === pendingRequest) { listController = undefined; listLoading.value = false; schedule(); } }
@@ -193,14 +229,37 @@ function resetData() {
   listFilter.value = '';
   error.value = '';
   listError.value = '';
+  appendError.value = '';
 }
 function changePeriod() { stop(); selectedDate.value = ''; void load(true); }
 function selectDate(date: string) { stop(); selectedDate.value = selectedDate.value === date ? '' : date; void load(true); }
-function changeSearch() {
+function revealDay(event: FocusEvent | KeyboardEvent) {
+  const button = event.target as HTMLButtonElement;
+  if (button.matches(':focus-visible')) button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+function moveDayFocus(event: KeyboardEvent) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const button = event.target as HTMLButtonElement;
+  const bars = event.currentTarget as HTMLElement;
+  let next: Element | null;
+  switch (event.key) {
+    case 'ArrowLeft': next = button.previousElementSibling; break;
+    case 'ArrowRight': next = button.nextElementSibling; break;
+    case 'Home': next = bars.firstElementChild; break;
+    case 'End': next = bars.lastElementChild; break;
+    default: return;
+  }
+  event.preventDefault();
+  if (!next || next === button) revealDay(event);
+  else (next as HTMLButtonElement).focus({ preventScroll: true });
+}
+function changeSearch(event: Event) {
   stop();
+  if ((event as InputEvent).isComposing) return;
   listError.value = '';
+  appendError.value = '';
   listLoaded.value = false;
-  searchTimer = setTimeout(() => void loadThreads(), 250);
+  timer = setTimeout(() => void loadThreads(), 250);
 }
 function selectTab(value: Tab) {
   if (tab.value === value) return;
@@ -218,19 +277,30 @@ function openThread(entry: UsageThread) {
   if (scroller.value) scroller.value.scrollTop = 0;
   void load();
 }
-async function showAll() {
+function showAll() {
+  const saved = savedGlobal.value;
+  const returned = data.value;
+  const savedSnapshot = saved?.tab === 'threads' ? saved.listData : saved?.data;
+  const snapshotChanged = !!savedSnapshot && !!returned
+    && (savedSnapshot.generatedAt !== returned.generatedAt || savedSnapshot.periodEnd !== returned.periodEnd);
   resetData();
   threadId.value = '';
   threadTitle.value = '';
-  const saved = savedGlobal.value;
   savedGlobal.value = undefined;
   if (saved) restoreView(saved);
   else { tab.value = 'threads'; selectedDate.value = ''; }
-  await nextTick();
-  if (scroller.value) scroller.value.scrollTop = saved?.scrollTop || 0;
-  schedule();
-  if (!saved) void load();
+  void nextTick(() => restoreScroll(saved));
+  if (!saved || stale.value || snapshotChanged) void load();
+  else schedule();
 }
+watch(searchInput, (input, _, cleanup) => {
+  if (!input || !scroller.value) return;
+  const observer = new ResizeObserver(() => {
+    if (input === document.activeElement) input.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
+  observer.observe(scroller.value);
+  cleanup(() => observer.disconnect());
+}, { flush: 'post' });
 function visibilityChanged() { if (canLoad()) void load(); else stop(); }
 watch([() => props.visible, () => props.initialThreadId], ([visible], previous) => {
   const wasVisible = previous?.[0];
@@ -257,11 +327,8 @@ watch([() => props.visible, () => props.initialThreadId], ([visible], previous) 
     threadTitle.value = saved?.threadTitle ?? props.initialTitle ?? '';
     if (saved) restoreView(saved);
     else { tab.value = 'overview'; period.value = '7d'; selectedDate.value = ''; search.value = ''; }
-    void nextTick(() => { if (scroller.value) scroller.value.scrollTop = saved?.scrollTop || 0; });
-  } else if (!wasVisible) {
-    const scrollTop = sessions.get(scope)?.scrollTop || 0;
-    void nextTick(() => { if (scroller.value) scroller.value.scrollTop = scrollTop; });
   }
+  void nextTick(() => restoreScroll(sessions.get(scope)));
   void load();
 }, { immediate: true });
 onMounted(() => document.addEventListener('visibilitychange', visibilityChanged));
@@ -287,6 +354,14 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
           <button :aria-current="tab === 'threads' ? 'page' : undefined" @click="selectTab('threads')">对话明细</button>
         </nav>
         <button v-else class="text-button usage-parent" @click="showAll"><ArrowLeft />{{ hasParent ? '返回上次用量视图' : '查看全部对话用量' }}</button>
+        <div v-if="isList" class="usage-list-tools">
+          <label class="usage-search">
+            <Search aria-hidden="true" />
+            <input ref="searchInput" v-model="search" type="search" autocomplete="off" maxlength="200"
+              placeholder="搜索对话标题" aria-label="搜索用量对话" @input="changeSearch" />
+          </label>
+          <span class="usage-caption">按用量排序</span>
+        </div>
         <div v-if="failure" class="usage-message error-text" role="alert"><span>{{ failure }}<template v-if="currentData"> 已保留上次结果。</template></span><button class="text-button" :disabled="pending" @click="load(true)">重试</button></div>
         <p v-if="stale" class="usage-message" role="status">{{ pending ? '正在读取新筛选，以下仍为上次结果。' : '新筛选未更新，以下仍为上次结果。' }}</p>
         <p v-if="pending && !currentData" class="usage-empty usage-loading" role="status"><Loading class="is-spin" />正在读取用量…</p>
@@ -307,23 +382,28 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
                   <template v-else>
                     <div class="usage-chart" :aria-busy="pending">
                       <div class="usage-axis" aria-hidden="true"><span>{{ compact(peakDay) }}</span><span>{{ compact(peakDay / 2) }}</span><span>0</span></div>
-                      <div class="usage-chart-scroll">
-                        <div class="usage-bars" :style="{ '--day-count': days.length }">
-                          <button v-for="(day, index) in days" :key="day.date" class="usage-bar-button" :aria-label="`${day.date}，${integer(day.metrics.totalTokens)} Tokens，查看当天用量`" :aria-pressed="(data.date || '') === day.date" :disabled="stale" @click="selectDate(day.date)">
-                            <span class="usage-bar-stack" :style="{ height: Math.max(1, day.metrics.totalTokens / peakDay * 140) + 'px' }">
-                              <template v-if="day.metrics.inputTokens != null && day.metrics.outputTokens != null && day.metrics.inputTokens + day.metrics.outputTokens === day.metrics.totalTokens"><span class="usage-bar-output" :style="{ height: (day.metrics.totalTokens ? day.metrics.outputTokens / day.metrics.totalTokens * 100 : 0) + '%' }"></span><span class="usage-bar-input"></span></template>
+                      <div ref="chartScroller" class="usage-chart-scroll">
+                        <div class="usage-bars" role="toolbar" aria-label="按日期筛选用量" :aria-disabled="stale"
+                          :style="{ '--day-count': days.length }" @keydown="moveDayFocus" @focusin="revealDay">
+                          <button v-for="day in days" :key="day.date" class="usage-bar-button"
+                            v-memo="[day.totalTokens, day.outputPercent, peakDay, data.date === day.date, day.date === chartTabDate]"
+                            :tabindex="day.date === chartTabDate ? 0 : -1" @focus="focusedDay = day.date" @blur="focusedDay = ''"
+                            :aria-label="`${day.date}，${integer(day.totalTokens)} Tokens，查看当天用量`"
+                            :aria-pressed="data.date === day.date" @click="!stale && selectDate(day.date)">
+                            <span class="usage-bar-stack" :style="{ height: Math.max(1, day.totalTokens / peakDay * 140) + 'px' }">
+                              <template v-if="day.outputPercent != null"><span class="usage-bar-output" :style="{ height: day.outputPercent + '%' }"></span><span class="usage-bar-input"></span></template>
                               <span v-else class="usage-bar-unknown"></span>
                             </span>
-                            <span class="usage-bar-label">{{ index % chartTick === 0 || index === days.length - 1 ? dayLabel(day.date) : '\u00a0' }}</span>
+                            <span class="usage-bar-label">{{ dayLabel(day.date) }}</span>
                           </button>
                         </div>
                       </div>
                     </div>
                     <div class="usage-chart-caption"><span>{{ data.date ? dayLabel(data.date) + ' 已选中' : '点选日期，查看当天的模型与对话' }}</span><button v-if="data.date" class="text-button" :disabled="stale" @click="selectDate(data.date)">查看整段时间</button></div>
-                    <p v-if="days.some(day => day.metrics.inputTokens == null || day.metrics.outputTokens == null)" class="usage-caption">灰柱为总量，输入与输出明细未完整记录。</p>
+                    <p v-if="hasUnknownDays" class="usage-caption">灰柱为总量，输入与输出明细缺失或合计与总量不符。</p>
                   </template>
                 </section>
-                <div class="usage-lower-grid" :class="{ 'usage-thread-scope': threadId }">
+                <div class="usage-lower-grid" :class="{ 'usage-thread-scope': threadId }" v-memo="[data, threadId]">
                   <section aria-label="模型用量">
                     <div class="usage-section-heading"><h2>模型分布</h2><span class="usage-caption">占当前用量</span></div>
                     <p v-if="!data.models.length" class="usage-caption">这段时间暂无模型用量。</p>
@@ -344,12 +424,23 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
           </template>
         </template>
         <section v-if="isList" aria-label="对话用量">
-          <div class="usage-list-tools"><label class="usage-search"><Search aria-hidden="true" /><input v-model="search" type="search" placeholder="搜索对话标题" aria-label="搜索用量对话" @input="changeSearch" /></label><span class="usage-caption">按用量排序</span></div>
           <div v-if="selectedDate" class="usage-chart-caption"><span>{{ selectedDate }}</span><button class="text-button" @click="selectDate(selectedDate)">查看整段时间</button></div>
           <div v-if="listHasUpdates" class="usage-message" role="status"><span>用量有更新，当前列表已保留。</span><button class="text-button" :disabled="listLoading" @click="load(true)">刷新列表</button></div>
-          <ul class="usage-thread-list"><li v-for="entry in entries" :key="entry.threadId"><button @click="openThread(entry)"><span class="usage-thread-name"><strong>{{ entry.title }}</strong><small>{{ entry.metrics ? entry.lastRecordedAt ? timestamp(entry.lastRecordedAt) : '已记录用量' : '历史明细不可用' }}</small></span><span class="usage-thread-value" :title="integer(entry.metrics?.totalTokens)">{{ compact(entry.metrics?.totalTokens) }}</span><ArrowRight /></button></li></ul>
+          <ul class="usage-thread-list" v-memo="[entries]">
+            <li v-for="entry in entries" :key="entry.threadId" v-memo="[entry.title, entry.lastRecordedAt, entry.metrics?.totalTokens]">
+              <button @click="openThread(entry)">
+                <span class="usage-thread-name">
+                  <strong>{{ entry.title }}</strong>
+                  <small>{{ entry.metrics ? entry.lastRecordedAt ? timestamp(entry.lastRecordedAt) : '已记录用量' : '历史明细不可用' }}</small>
+                </span>
+                <span class="usage-thread-value" :title="integer(entry.metrics?.totalTokens)">{{ compact(entry.metrics?.totalTokens) }}</span>
+                <ArrowRight />
+              </button>
+            </li>
+          </ul>
           <p v-if="listLoaded && !entries.length && !listLoading" class="usage-empty">{{ search.trim() ? '没有匹配的对话。' : '这段时间暂无对话用量。' }}</p>
-          <button v-if="nextCursor" class="usage-more" :disabled="listLoading || stale || listHasUpdates" @click="loadThreads(true)">{{ listLoading ? '正在读取…' : '加载更多对话' }}</button>
+          <div v-if="appendError" class="usage-message error-text" role="alert"><span>{{ appendError }}</span></div>
+          <button v-if="nextCursor" class="usage-more" :disabled="listLoading || stale || listHasUpdates" @click="loadThreads(true)">{{ listLoading ? '正在读取…' : appendError ? '重试加载更多对话' : '加载更多对话' }}</button>
         </section>
         <details v-if="currentData" class="usage-disclosure usage-coverage"><summary><span>统计范围与数据覆盖</span><span class="usage-caption">{{ currentData.status === 'indexing' ? '正在整理' : currentData.status === 'partial' ? '部分历史不可用' : '已记录' }}</span><ArrowRight /></summary><p class="usage-caption">仅统计当前电脑可核验的 Codex 用量，不代表账号全部设备的账单。已保存的用量会在原记录缺失后保留。每个对话只统计自身新增用量，子对话单独统计。</p><p v-if="currentData.coverage.indexUnavailable" class="usage-caption">对话索引暂时无法读取，部分标题或历史可能缺失。</p><dl class="usage-details"><div><dt>已处理记录</dt><dd>{{ integer(currentData.coverage.processedSources) }} / {{ integer(currentData.coverage.discoveredSources) }}</dd></div><div><dt>缺失记录</dt><dd>{{ integer(currentData.coverage.missingSources) }}</dd></div><div><dt>无法读取</dt><dd>{{ integer(currentData.coverage.unreadableSources) }}</dd></div><div v-if="currentData.coverage.unsupportedSources"><dt>格式暂不支持</dt><dd>{{ integer(currentData.coverage.unsupportedSources) }}</dd></div><div v-if="currentData.coverage.gapEvents"><dt>未能还原的历史段</dt><dd>{{ integer(currentData.coverage.gapEvents) }}</dd></div><div><dt>待核对用量</dt><dd>{{ integer(currentData.coverage.unassignedEvents) }}</dd></div><div v-if="currentData.coverage.unavailableThreads"><dt>历史缺失的对话</dt><dd>{{ integer(currentData.coverage.unavailableThreads) }}</dd></div></dl><p v-if="currentData.coverage.firstRecordedAt" class="usage-caption">事件记录：{{ timestamp(currentData.coverage.firstRecordedAt) }} 至 {{ timestamp(currentData.coverage.lastRecordedAt!) }}</p></details>
       </div>
@@ -394,7 +485,7 @@ h2 { font-size: 16px; font-weight: 600; margin: 0; }
 .usage-section-heading .usage-caption { margin: 0; }
 .usage-legend { display: flex; gap: 12px; color: var(--muted); font-size: 12px; }
 .usage-legend > span { display: inline-flex; align-items: center; gap: 6px; }
-.usage-chart { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 8px; }
+.usage-chart { display: grid; grid-template-columns: minmax(40px, max-content) minmax(0, 1fr); gap: 8px; }
 .usage-axis { display: flex; flex-direction: column; justify-content: space-between; height: 140px; font-size: 12px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
 .usage-chart-scroll { overflow-x: auto; min-width: 0; padding: 4px 0; margin-top: -4px; }
 .usage-bars { position: relative; display: flex; justify-content: space-around; gap: 0; min-width: calc(var(--day-count) * 44px); height: 168px; background: linear-gradient(var(--border), var(--border)) 0 0 / 100% 1px no-repeat, linear-gradient(var(--border), var(--border)) 0 70px / 100% 1px no-repeat, linear-gradient(var(--border), var(--border)) 0 140px / 100% 1px no-repeat; }
@@ -405,7 +496,8 @@ h2 { font-size: 16px; font-weight: 600; margin: 0; }
 .usage-bar-output { background: var(--usage-output); }
 .usage-bar-unknown { flex: 1; background: var(--muted); }
 .usage-bar-button[aria-pressed='true'] .usage-bar-stack { outline: 2px solid var(--text); outline-offset: 2px; }
-.usage-bar-button:hover:not(:disabled) .usage-bar-stack { opacity: .75; }
+.usage-bars[aria-disabled='true'] .usage-bar-button { cursor: default; opacity: .4; }
+.usage-bars[aria-disabled='false'] .usage-bar-button:hover .usage-bar-stack { opacity: .75; }
 .usage-bar-label { height: 20px; font-size: 12px; white-space: nowrap; }
 .usage-chart-caption { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 12px; color: var(--muted); margin-top: 8px; }
 .usage-lower-grid { display: grid; grid-template-columns: 1fr 1.3fr; gap: 40px; padding-top: 14px; border-top: 1px solid var(--border); }
@@ -443,7 +535,7 @@ h2 { font-size: 16px; font-weight: 600; margin: 0; }
 .usage-list-tools > .usage-caption { flex: none; }
 .usage-search { display: flex; align-items: center; flex: 1; min-width: 0; gap: 9px; padding: 0 12px; border: 1px solid var(--border); border-radius: 9px; }
 .usage-search svg { width: 18px; height: 18px; flex: none; color: var(--muted); }
-.usage-search input { width: 100%; min-width: 0; min-height: 44px; padding: 10px 0; border: 0; background: var(--page); color: var(--text); font-size: 16px; }
+.usage-search input { width: 100%; min-width: 0; min-height: 44px; padding: 10px 0; scroll-margin-block: 6px; border: 0; background: var(--page); color: var(--text); font-size: 16px; }
 .usage-search input::placeholder { color: var(--muted); }
 .usage-more { display: block; min-height: 44px; padding: 10px 14px; margin: 20px auto; border: 1px solid var(--border); border-radius: 9px; color: var(--text); background: transparent; font-size: 14px; }
 .usage-message { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin: 14px 0; font-size: 14px; line-height: 1.65; color: var(--muted); }
@@ -469,10 +561,10 @@ h2 { font-size: 16px; font-weight: 600; margin: 0; }
   .usage-metrics { grid-template-columns: 1fr; gap: 22px; padding-bottom: 22px; }
   .usage-total-focus dd { font-size: 42px; }
   .usage-split dd { font-size: 24px; }
-  .usage-chart { grid-template-columns: 26px minmax(0, 1fr); gap: 3px; }
+  .usage-chart { grid-template-columns: minmax(26px, max-content) minmax(0, 1fr); gap: 6px; }
   .usage-bar-stack { width: 26px; }
   .usage-lower-grid { grid-template-columns: 1fr; gap: 20px; }
-  .usage-thread-list strong { font-size: 16px; }
+  .usage-thread-list strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; font-size: 16px; }
   .usage-thread-list button { min-height: 76px; }
   .usage-trend { padding-top: 14px; }
   .usage-section-heading { margin-bottom: 8px; }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, useId, watch } from 'vue';
+import { nextTick, onBeforeUnmount, reactive, ref, shallowRef, useId, watch } from 'vue';
 import { ArrowRight, Close, Connection, Loading, Monitor } from '@element-plus/icons-vue';
 import { request, threadUrl } from '../../api';
 import NativeSheet from '../../components/NativeSheet.vue';
@@ -20,7 +20,11 @@ const openingDesktop = ref(false);
 const openedDesktop = ref(false);
 const error = ref('');
 const desktopError = ref('');
-const data = ref<HookReviewData | null>(null);
+const data = shallowRef<HookReviewData | null>(null);
+const formatted = reactive(new Map<HookSource, string>());
+const closeButton = ref<HTMLButtonElement>();
+const desktopButton = ref<HTMLButtonElement>();
+let opener: HTMLButtonElement | undefined;
 let controller: AbortController | undefined;
 let desktopController: AbortController | undefined;
 
@@ -30,6 +34,7 @@ async function load() {
   const pending = new AbortController();
   controller = pending;
   loading.value = true;
+  if (error.value) closeButton.value?.focus();
   error.value = '';
   data.value = null;
   try {
@@ -38,7 +43,18 @@ async function load() {
   } catch (failure) { if (!pending.signal.aborted) error.value = (failure as Error).message; }
   finally { if (!pending.signal.aborted) loading.value = false; }
 }
-watch(() => props.threadId, () => { open.value = false; });
+watch(() => props.threadId, () => {
+  opener = undefined;
+  open.value = false;
+});
+watch(() => props.desktopSupported, supported => {
+  if (supported || !open.value) return;
+  desktopController?.abort();
+  openingDesktop.value = false;
+  openedDesktop.value = false;
+  desktopError.value = '';
+  if (desktopButton.value?.matches(':focus')) closeButton.value?.focus();
+});
 watch(open, async (visible, _, cleanup) => {
   cleanup(() => { controller?.abort(); desktopController?.abort(); });
   openingDesktop.value = false;
@@ -49,10 +65,25 @@ watch(open, async (visible, _, cleanup) => {
 });
 onBeforeUnmount(() => { controller?.abort(); desktopController?.abort(); });
 
-function show() {
+function show(event: MouseEvent) {
   if (!props.threadId) return;
+  opener = event.currentTarget as HTMLButtonElement;
   open.value = true;
   emit('open');
+}
+function afterClose() {
+  data.value = null;
+  formatted.clear();
+  // 父组件会聚焦当前聊天输入框，换聊天或已有新焦点时保留用户的位置。
+  const trigger = opener;
+  opener = undefined;
+  if (!trigger) return;
+  const { activeElement, body } = trigger.ownerDocument;
+  if (activeElement === body || activeElement === trigger) emit('after-close');
+}
+function showConfig(source: HookSource, event: Event) {
+  if (!open.value || !(event.currentTarget as HTMLDetailsElement).open || formatted.has(source)) return;
+  formatted.set(source, JSON.stringify(source.config, null, 2));
 }
 function events(source: HookSource) {
   const hooks = source.config.hooks;
@@ -71,24 +102,30 @@ async function openDesktop() {
     if (!result.ok) throw new Error('无法打开电脑上的对话，请稍后重试。');
     if (!pending.signal.aborted && props.threadId === threadId) openedDesktop.value = true;
   } catch (failure) { if (!pending.signal.aborted && props.threadId === threadId) desktopError.value = (failure as Error).message; }
-  finally { if (!pending.signal.aborted) openingDesktop.value = false; }
+  finally {
+    if (!pending.signal.aborted) {
+      openingDesktop.value = false;
+      await nextTick();
+      if (open.value && desktopButton.value?.matches(':focus')) desktopButton.value.scrollIntoView({ block: 'nearest' });
+    }
+  }
 }
 </script>
 
 <template>
   <button type="button" role="menuitem" :disabled="!threadId" @click="show"><Connection /><span>审核钩子</span></button>
-  <NativeSheet :open="open" :labelledby="titleId" panel-class="settings-modal" style="--sheet-width: 560px" @close="open = false" @after-close="emit('after-close')">
+  <NativeSheet :open="open" :labelledby="titleId" panel-class="settings-modal" style="--sheet-width: 560px" @close="open = false" @after-close="afterClose">
       <section class="hook-sheet">
-        <header class="modal-heading"><h2 :id="titleId">审核钩子</h2><button type="button" class="icon-button" aria-label="关闭审核钩子" @click="open = false"><Close /></button></header>
+        <header class="modal-heading"><h2 :id="titleId">审核钩子</h2><button ref="closeButton" type="button" class="icon-button" aria-label="关闭审核钩子" @click="open = false"><Close /></button></header>
         <p class="hook-description">这里展示本机配置，信任状态和审批请在电脑上确认。</p>
         <p v-if="loading" class="hook-description" role="status">正在读取 Hooks 配置…</p>
         <template v-else-if="data">
           <p v-if="!data.sources.length && !data.issues.length" class="hook-description hook-empty">没有找到用户、当前项目或已启用插件的 Hooks 配置。</p>
           <div v-if="data.sources.length" class="hook-sources">
-            <details v-for="source in data.sources" :key="source.path" class="hook-source">
+            <details v-for="source in data.sources" :key="source.path" class="hook-source" @toggle="showConfig(source, $event)">
               <summary><span><strong>{{ source.label }}</strong><small v-if="events(source)">{{ events(source) }}</small></span><ArrowRight /></summary>
               <p class="hook-path">{{ source.path }}</p>
-              <pre>{{ JSON.stringify(source.config, null, 2) }}</pre>
+              <pre v-if="formatted.has(source)">{{ formatted.get(source) }}</pre>
             </details>
           </div>
           <p v-for="issue in data.issues" :key="issue.path" class="hook-error"><span>{{ issue.message }}</span><small>{{ issue.path }}</small></p>
@@ -96,7 +133,7 @@ async function openDesktop() {
         <div v-if="error" class="hook-error" role="alert"><p>{{ error }}</p><button type="button" class="hook-retry" :disabled="loading" @click="load">重新读取</button></div>
         <p v-if="desktopError" class="hook-error" role="alert">{{ desktopError }}</p>
         <p v-if="openedDesktop" class="hook-description" role="status">已打开电脑上的对话，请在输入框的 Review hooks 中审阅。</p>
-        <footer v-if="desktopSupported"><button type="button" class="primary-button hook-desktop" :disabled="openingDesktop" @click="openDesktop"><Loading v-if="openingDesktop" class="is-spin" /><Monitor v-else />{{ openingDesktop ? '正在打开…' : desktopError ? '重试打开' : '在电脑审阅' }}</button></footer>
+        <footer v-if="desktopSupported"><button ref="desktopButton" type="button" class="primary-button hook-desktop" :aria-disabled="openingDesktop" @click="openDesktop"><Loading v-if="openingDesktop" class="is-spin" /><Monitor v-else />{{ openingDesktop ? '正在打开…' : desktopError ? '重试打开' : '在电脑审阅' }}</button></footer>
       </section>
   </NativeSheet>
 </template>
@@ -109,6 +146,7 @@ async function openDesktop() {
 .hook-source { min-width: 0; padding-inline: 12px; }
 .hook-source + .hook-source { border-top: 1px solid var(--border); }
 .hook-source summary { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 12px 0; list-style: none; cursor: pointer; }
+.hook-source summary, .hook-source pre { scroll-margin-block: 60px 8px; }
 .hook-source summary::-webkit-details-marker { display: none; }
 .hook-source summary > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .hook-source strong { display: block; font-size: 14px; line-height: 1.5; font-weight: 500; }
@@ -122,8 +160,11 @@ async function openDesktop() {
 .hook-error small { display: block; font-size: 12px; }
 .hook-retry { min-height: 44px; padding: 8px 0; border: 0; background: transparent; color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
 footer { display: flex; justify-content: flex-end; padding-top: 16px; }
-.hook-desktop { margin-top: 0; }
+.hook-desktop { margin-top: 0; scroll-margin-block-end: max(24px, var(--safe-bottom-visible)); }
 .hook-desktop svg { width: 16px; height: 16px; }
-button:disabled { opacity: .5; cursor: default; }
+button:disabled, .hook-desktop[aria-disabled="true"] { opacity: .5; cursor: default; }
 button:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+@media (max-height: 450px) {
+  .hook-source summary, .hook-source pre { scroll-margin-block-start: 8px; }
+}
 </style>

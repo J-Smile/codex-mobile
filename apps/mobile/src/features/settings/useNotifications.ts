@@ -16,7 +16,12 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
   const error = ref('');
   const notice = ref('');
   const requestedThread = ref('');
+  let disposed = false;
+  let statusEpoch = 0;
+  let statusController: AbortController | undefined;
+  let statusRequest: Promise<void> | undefined;
   function onNotification(event: MessageEvent) {
+    if (disposed) return;
     if (event.data?.type !== 'codex-open-thread' || typeof event.data.threadId !== 'string' || !event.data.threadId) return;
     if ((event.data.desktop ?? '') !== desktop || (event.data.account ?? '') !== account) return;
     requestedThread.value = event.data.threadId;
@@ -55,25 +60,75 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
     return value;
   }
 
-  watch(authenticated, async (_, __, cleanup) => {
-    enabled.value = false;
-    error.value = '';
-    notice.value = '';
-    if (!supported || !authenticated()) return;
+  // 前后台切换只保留一轮状态核对，切换电脑卸载时取消在途请求。
+  function cancelStatus() {
+    statusEpoch++;
+    statusController?.abort();
+    statusController = undefined;
+    statusRequest = undefined;
+  }
+
+  function refreshStatus(reset = false) {
+    if (reset) {
+      enabled.value = false;
+      error.value = '';
+      notice.value = '';
+    }
+    if (disposed || !supported || !authenticated() || (typeof document !== 'undefined' && document.hidden)) return;
+    if (statusRequest) return statusRequest;
     const controller = new AbortController();
-    cleanup(() => controller.abort());
-    try {
-      const subscription = await (await registration())?.pushManager.getSubscription();
-      if (!subscription || controller.signal.aborted) return;
-      const result = await request<{ enabled: boolean; error: string }>('/api/notifications/status', {
-        method: 'POST', body: JSON.stringify({ subscription: subscription.toJSON() }), signal: controller.signal,
-      });
-      if (!controller.signal.aborted) { enabled.value = result.enabled; error.value = result.error; }
-    } catch (failure) { if (!controller.signal.aborted) error.value = (failure as Error).message; }
+    const epoch = statusEpoch;
+    statusController = controller;
+    let pending!: Promise<void>;
+    pending = (async () => {
+      try {
+        const subscription = await (await registration())?.pushManager.getSubscription();
+        if (!subscription || controller.signal.aborted || disposed || epoch !== statusEpoch) {
+          if (!controller.signal.aborted && !disposed && epoch === statusEpoch) enabled.value = false;
+          return;
+        }
+        const result = await request<{ enabled: boolean; error: string }>('/api/notifications/status', {
+          method: 'POST', body: JSON.stringify({ subscription: subscription.toJSON() }), signal: controller.signal,
+        });
+        if (!controller.signal.aborted && !disposed && epoch === statusEpoch) {
+          enabled.value = result.enabled;
+          error.value = result.error;
+        }
+      } catch (failure) {
+        if (!controller.signal.aborted && !disposed && epoch === statusEpoch) error.value = (failure as Error).message;
+      } finally {
+        if (statusRequest === pending) {
+          statusRequest = undefined;
+          statusController = undefined;
+        }
+      }
+    })();
+    statusRequest = pending;
+    return pending;
+  }
+
+  watch(authenticated, () => {
+    cancelStatus();
+    refreshStatus(true);
   }, { immediate: true });
+
+  if (typeof document !== 'undefined') {
+    const onVisibility = () => {
+      if (document.hidden) cancelStatus();
+      else refreshStatus();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    onScopeDispose(() => document.removeEventListener('visibilitychange', onVisibility));
+  }
+
+  onScopeDispose(() => {
+    disposed = true;
+    cancelStatus();
+  });
 
   async function toggle() {
     if (!supported || busy.value || !authenticated()) return;
+    cancelStatus();
     busy.value = true;
     error.value = '';
     notice.value = '';
@@ -85,6 +140,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
       const worker = await registration(true);
       if (!worker) throw new Error('网页 App 正在准备通知，请稍后重试。');
       let subscription = await worker.pushManager.getSubscription();
+      if (disposed) return;
       if (enabled.value) {
         if (subscription) {
           await request('/api/notifications/unsubscribe', {
@@ -101,22 +157,36 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
         await request('/api/notifications/subscribe', { method: 'POST', body: JSON.stringify({ subscription: subscription.toJSON() }) });
         if (authenticated()) enabled.value = true;
       }
-    } catch (failure) { if (authenticated()) error.value = (failure as Error).message; }
-    finally { busy.value = false; }
+    } catch (failure) { if (!disposed && authenticated()) error.value = (failure as Error).message; }
+    finally { if (!disposed) busy.value = false; }
   }
 
   async function sendTest() {
     if (busy.value || !enabled.value) return;
+    cancelStatus();
     busy.value = true;
     error.value = '';
     notice.value = '';
     try {
       const subscription = await (await registration())?.pushManager.getSubscription();
-      if (!subscription) throw new Error('订阅已失效，请重新开启通知。');
+      if (!subscription) {
+        enabled.value = false;
+        throw new Error('订阅已失效，请重新开启通知。');
+      }
       await request('/api/notifications/test', { method: 'POST', body: JSON.stringify({ endpoint: subscription.endpoint }) });
       if (authenticated()) notice.value = '测试通知已发送。';
-    } catch (failure) { if (authenticated()) error.value = (failure as Error).message; }
-    finally { busy.value = false; }
+    } catch (failure) {
+      if (!disposed && authenticated()) {
+        const message = (failure as Error).message;
+        error.value = message;
+        const epoch = statusEpoch;
+        const status = refreshStatus();
+        if (status) void status.then(() => {
+          if (!disposed && authenticated() && epoch === statusEpoch && !error.value) error.value = message;
+        });
+      }
+    }
+    finally { if (!disposed) busy.value = false; }
   }
 
   return { supported, enabled, busy, error, notice, hint, toggle, sendTest };
