@@ -21,6 +21,7 @@ const interaction = { id: 'reply-layout-request', turnId: 'reply-layout-turn', k
     options: Array.from({ length: 10 }, (_, index) => ({ label: `合成选项 ${index + 1}`,
       description: '用于验证问题正文可滚动，同时保持回复输入和操作按钮可达。' })),
   }] };
+const secondQuestion = { id: 'details', header: '补充说明', question: '还有哪些细节需要补充？', secret: false, options: [] };
 const results = [], errors = [], calls = [];
 let current;
 const server = http.createServer(async (request, response) => {
@@ -46,7 +47,7 @@ const server = http.createServer(async (request, response) => {
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       current.stream = response;
       current.snapshot = { thread, turns: [], nextCursor: null, connection: 'live', capabilities: current.capabilities,
-        firstTurnPending: false, interactions: [interaction], queue: current.queue };
+        firstTurnPending: false, interactions: [current.interaction], queue: current.queue };
       response.write('event: snapshot\ndata: ' + JSON.stringify(current.snapshot) + '\n\n');
       return;
     }
@@ -96,19 +97,40 @@ async function waitDock(page, inert) {
   }, inert);
 }
 
+// 直接检查屏幕坐标，防止自动滚动把被遮住的控件移到可点位置。
+async function checkTouchTarget(locator, viewport, label) {
+  await visibleBounds(locator, viewport, label);
+  assert.ok(await locator.evaluate(element => {
+    const { x, y, width, height } = element.getBoundingClientRect();
+    return width >= 44 && height >= 44 && [1, height / 2, height - 1].every(offset =>
+      element.contains(document.elementFromPoint(x + width / 2, y + offset)));
+  }), `${label}的触摸区不能被相邻控件覆盖`);
+}
+
+async function checkShortQuestion(page, viewport, question) {
+  const body = page.locator('.question-scroll:focus');
+  const prompt = body.getByText(question.question, { exact: true });
+  await prompt.waitFor();
+  await visibleBounds(body, viewport, '题干滚动区');
+  // 长题可以换行，切题后至少要完整显示首行。
+  assert.ok(await prompt.evaluate(element => {
+    const bounds = element.parentElement.getBoundingClientRect();
+    const { x, top, width } = element.getBoundingClientRect();
+    const lineHeight = parseFloat(getComputedStyle(element).lineHeight);
+    return top >= bounds.top - 1 && top + lineHeight <= bounds.bottom + 1
+      && element.contains(document.elementFromPoint(x + width / 2, top + lineHeight / 2));
+  }), '题干首行不能被裁剪或遮挡');
+  await checkTouchTarget(page.locator('.custom-answer textarea'), viewport, '回复输入框');
+  await checkTouchTarget(page.locator('.interaction-submit'), viewport, '答题按钮');
+}
+
 async function checkShortQueue(page, viewport, reopen) {
   await page.setViewportSize(viewport);
   await page.locator('.composer-region.short-keyboard').waitFor();
   const edit = page.getByRole('button', { name: '编辑第 1 条消息', exact: true });
   const send = page.getByRole('button', { name: '加入队列', exact: true });
-  // 直接使用屏幕坐标，防止自动滚动把被遮住的按钮移到可点位置。
   for (const [button, label] of [[send, '加入队列'], [reopen, '重新展开问题'], [edit, '队列编辑']]) {
-    await visibleBounds(button, viewport, label);
-    assert.ok(await button.evaluate(element => {
-      const { x, y, width, height } = element.getBoundingClientRect();
-      return width >= 44 && height >= 44 && [1, height / 2, height - 1].every(offset =>
-        element.contains(document.elementFromPoint(x + width / 2, y + offset)));
-    }), `${label}的触摸区不能被相邻控件覆盖`);
+    await checkTouchTarget(button, viewport, label);
   }
   const box = await edit.boundingBox();
   await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
@@ -122,16 +144,20 @@ const browser = await chromium.launch({ headless: true });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 try {
-  for (const [viewport, queueHeight] of [
+  for (const [viewport, shortHeight] of [
     [{ width: 402, height: 874 }], [{ width: 874, height: 402 }], [{ width: 1280, height: 900 }],
     [{ width: 568, height: 320 }, 168], [{ width: 667, height: 375 }, 198],
   ]) {
-   const scenarios = queueHeight ? ['reply-layout-short-queue'] : ['reply-layout-draft-and-short-viewport', 'reply-layout-new-chat-clears-view'];
+   const scenarios = shortHeight ? ['reply-layout-short-queue', 'reply-layout-short-questions']
+     : ['reply-layout-draft-and-short-viewport', 'reply-layout-new-chat-clears-view'];
    for (const scenario of scenarios) {
-    const shortened = { width: viewport.width, height: queueHeight ?? Math.min(420, viewport.height - 140) };
+    const shortened = { width: viewport.width, height: shortHeight ?? Math.min(420, viewport.height - 140) };
     const newChat = scenario === 'reply-layout-new-chat-clears-view';
-    current = { scenario, viewport, submissions: 0, capabilities: { ...capabilities, create: newChat } };
-    if (queueHeight) {
+    const shortQuestions = scenario === 'reply-layout-short-questions';
+    const scenarioPosts = () => calls.filter(call => call.scenario === scenario && call.viewport === viewport && call.method === 'POST');
+    current = { scenario, viewport, submissions: 0, capabilities: { ...capabilities, create: newChat },
+      interaction: shortQuestions ? { ...interaction, questions: [...interaction.questions, secondQuestion] } : interaction };
+    if (scenario === 'reply-layout-short-queue') {
       current.queue = queue;
       Object.assign(current.capabilities, { queue: true, queueEdit: true, queueStart: true });
     }
@@ -148,7 +174,7 @@ try {
       viewport, shortened, status: 'passed' };
     try {
       await page.goto(origin + '/?thread=' + thread.id);
-      if (queueHeight) await page.addStyleTag({ content: ':root { --safe-left: 44px; --safe-right: 44px; --safe-bottom: 21px; }' });
+      if (shortHeight) await page.addStyleTag({ content: ':root { --safe-left: 44px; --safe-right: 44px; --safe-bottom: 21px; }' });
       const dock = page.locator('.composer-dock');
       const close = page.getByRole('button', { name: '收起待回复的问题', exact: true });
       const reopen = page.getByRole('button', { name: '有问题待回复', exact: true });
@@ -157,6 +183,33 @@ try {
       const footer = page.locator('.question-footer');
       await waitDock(page, true);
       await answer.fill('收起和键盘变化后仍保留这份合成答案');
+      if (shortQuestions) {
+        await page.setViewportSize(shortened);
+        const keyboardPanel = page.locator('.pending-interactions.keyboard-open');
+        await keyboardPanel.waitFor();
+        // 从卡顶切题，避免 Playwright 自动滚动按钮掩盖外层卡片未滚动的问题。
+        const { top, max } = await page.getByRole('button', { name: '下一题', exact: true }).evaluate(async button => {
+          const panel = button.closest('.pending-interaction');
+          panel.scrollTop = 0;
+          button.click();
+          await new Promise(resolve => requestAnimationFrame(resolve));
+          return { top: panel.scrollTop, max: panel.scrollHeight - panel.clientHeight };
+        });
+        assert.ok(max > 1, '短屏下外层问题卡必须存在可滚动距离');
+        assert.ok(Math.abs(max - top) <= 1, `切题后外层问题卡应滚到卡底，实际为 ${top}/${max}`);
+        // 失焦恢复安全区后再检查实际可见范围，不依赖计时器的具体时长。
+        await keyboardPanel.waitFor({ state: 'hidden' });
+        await checkShortQuestion(page, shortened, secondQuestion);
+        const previous = page.getByRole('button', { name: '上一题', exact: true });
+        await checkTouchTarget(previous, shortened, '上一题按钮');
+        const box = await previous.boundingBox();
+        await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+        await checkShortQuestion(page, shortened, interaction.questions[0]);
+        assert.equal(await answer.inputValue(), '收起和键盘变化后仍保留这份合成答案');
+        assert.ok(await submit.isEnabled(), '切回上一题后可以继续作答');
+        assert.equal(scenarioPosts().length, 0, '切题不能提交回复或消息');
+        continue;
+      }
       if (newChat) {
         await page.getByRole('button', { name: '新建聊天', exact: true }).click();
         await page.locator('dialog[open]').getByRole('button', { name: project.label, exact: true }).click();
@@ -175,10 +228,10 @@ try {
         assert.equal(drafts['new:' + project.projectId], '问题之后继续编辑的新建草稿');
         const activity = calls.filter(call => call.scenario === scenario && call.viewport === viewport);
         assert.ok(activity.some(call => call.path === '/api/projects' && call.search === '?threadId=' + thread.id), '来源使用原正式聊天');
-        assert.equal(activity.filter(call => call.method === 'POST').length, 0, '新建草稿与视图切换不自动创建或回复');
+        assert.equal(scenarioPosts().length, 0, '新建草稿与视图切换不自动创建或回复');
         continue;
       }
-      if (!queueHeight) {
+      if (!current.queue) {
         await visibleBounds(footer, viewport, '问题回复栏');
         await visibleBounds(close, viewport, '收起问题按钮', true);
         await visibleBounds(submit, viewport, '回复发送按钮', true);
@@ -191,10 +244,10 @@ try {
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
       assert.equal(await composer.innerText(), '问题出现前的普通消息草稿');
       await composer.fill('收起问题时编辑的普通消息草稿');
-      if (queueHeight) {
+      if (current.queue) {
         await checkShortQueue(page, shortened, reopen);
         assert.equal(await page.locator('.composer-input').innerText(), '收起问题时编辑的普通消息草稿');
-        assert.ok(!calls.some(call => call.viewport === viewport && call.method === 'POST'), '打开编辑器不能提交消息或问题回复');
+        assert.equal(scenarioPosts().length, 0, '打开编辑器不能提交消息或问题回复');
         continue;
       }
       await visibleBounds(reopen, viewport, '重新展开问题按钮', true);
@@ -233,7 +286,7 @@ try {
       await waitDock(page, false);
       await page.locator('.pending-interactions.has-pending').waitFor({ state: 'hidden' });
       assert.equal(await composer.innerText(), '收起问题时编辑的普通消息草稿');
-      const writes = calls.filter(call => call.scenario === scenario && call.viewport === viewport && call.method === 'POST');
+      const writes = scenarioPosts();
       assert.equal(writes.length, 2, '仅点击回复两次；收起、展开、缩短视口不提交消息');
       for (const call of writes) {
         assert.equal(call.path, `/api/threads/${thread.id}/interactions/${interaction.id}`);
@@ -249,7 +302,7 @@ try {
       })));
       console.error(`${scenario} ${viewport.width}: ${result.error}`);
     } finally {
-      await page.screenshot({ path: path.join(output, `${newChat ? scenario : 'reply-layout-result'}-${viewport.width}.png`) });
+      await page.screenshot({ path: path.join(output, `${newChat || shortQuestions ? scenario : 'reply-layout-result'}-${viewport.width}.png`) });
       results.push(result);
       await context.close();
       console.log(`${result.status}: ${scenario} ${viewport.width}x${viewport.height}`);

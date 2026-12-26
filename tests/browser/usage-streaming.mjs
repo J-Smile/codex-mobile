@@ -464,21 +464,27 @@ try {
   turns = [];
   for (const specimen of [
     { surface: 'desktop', width: 1440, height: 900 },
-    { surface: 'desktop', width: 800, height: 600, dark: true, reduce: true },
+    { surface: 'desktop', width: 800, height: 600, dark: true, reduce: true, lateUsageFailure: true },
     { surface: 'desktop', width: 390, height: 640 },
+    { surface: 'web', width: 1280, height: 900 },
+    { surface: 'workspace', width: 1280, height: 900 },
     { surface: 'mobile', width: 402, height: 874 },
     { surface: 'mobile', width: 402, height: 874, dark: true },
     { surface: 'mobile', width: 874, height: 402, reduce: true },
   ]) {
     const { surface, width, height, dark, reduce } = specimen;
     const desktop = surface === 'desktop';
+    const mobile = surface === 'mobile';
+    const workspace = surface === 'workspace';
     const context = await browser.newContext({ viewport: { width, height }, reducedMotion: reduce ? 'reduce' : 'no-preference',
-      colorScheme: dark ? 'dark' : 'light', serviceWorkers: 'block', isMobile: !desktop, hasTouch: !desktop });
+      colorScheme: dark ? 'dark' : 'light', serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile });
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(error.message));
-    const fixture = { calls: [], fail: false, revision: 0, status: 'ready', empty: false };
+    await page.clock.install();
+    const fixture = { calls: [], readAt: 0, fail: false, revision: 0, status: 'ready', empty: false };
     const metrics = { totalTokens: 1234567, inputTokens: 1000000, outputTokens: 234567, cachedInputTokens: 50000, cacheWriteInputTokens: null, reasoningOutputTokens: 12000 };
     function readUsage(args) {
+      fixture.readAt = performance.now();
       fixture.calls.push(args);
       if (fixture.fail) { fixture.fail = false; throw Error('合成读取失败，请重试。'); }
       const zero = { totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0 };
@@ -489,7 +495,7 @@ try {
         period: args.period, periodEnd: '2026-12-05', date: args.date || null, timeZone: args.timeZone, coverage };
       if (args.threads) return { ...base, items: fixture.empty ? [] : [item], nextCursor: args.cursor || fixture.empty ? null : 'page-2' };
       return { ...base, dataState: fixture.empty ? 'empty' : 'available',
-        scope: args.threadId ? { kind: 'thread', threadId: args.threadId, title: '用量示例对话' } : { kind: 'local' },
+        scope: args.threadId ? { kind: 'thread', threadId: args.threadId, title: args.threadId === thread.id ? thread.title : item.title } : { kind: 'local' },
         lifetime: active, today: active, selected: active,
         daily: fixture.empty ? [] : Array.from({ length: args.period === '30d' ? 30 : 7 }, (_, i) => {
           const date = new Date(Date.UTC(2026, 11, 5 - i)).toISOString().slice(0, 10);
@@ -505,7 +511,14 @@ try {
           if (command === 'open_workspace' || command === 'set_workspace_panel' || command === 'set_workspace_theme') return null;
           if (command === 'status') return { version: '0.4.4', service: { running: true }, sync: { state: 'connected' }, relay: { state: 'online', name: '验收电脑', url: 'https://mobile.example', phones: [] }, update: { phase: 'idle' }, updateSettings: { mode: 'source' } };
           if (command !== 'read_usage') throw Error('未知命令 ' + command);
-          return window.readFixtureUsage(args);
+          const result = await window.readFixtureUsage(args);
+          if (window.holdUsage) {
+            window.holdUsage = false;
+            await new Promise((resolve, reject) => {
+              window.finishUsage = failed => failed ? reject(Error('关闭前的用量请求失败')) : resolve();
+            });
+          }
+          return result;
         } };
       });
     } else {
@@ -518,21 +531,67 @@ try {
         catch (error) { await route.fulfill({ status: 503, json: { message: error.message } }); }
       });
     }
-    await page.goto(origin + (desktop ? '/desktop/' : '/'));
+    const entry = workspace ? '/?workspace=desktop&client=native&thread=' + thread.id : '/';
+    await page.goto(origin + (desktop ? '/desktop/' : entry));
+    const pane = page.locator('.usage-pane');
+    const usageButton = page.getByRole('button', { name: desktop ? '本机用量' : 'Codex Token 用量', exact: true });
+    const chatRow = page.locator('.navigation-pane .browser-thread').filter({ hasText: thread.title });
+    const threadUsage = page.getByRole('menuitem', { name: /Token 用量/ });
+    const backToChat = pane.getByRole('button', { name: '返回原对话', exact: true });
+    const backToList = pane.getByRole('button', { name: '返回用量对话列表', exact: true });
+    const scope = pane.locator('.usage-scope');
+    const refresh = pane.getByRole('button', { name: '刷新用量', exact: true });
+    const refreshReady = pane.locator('button[aria-label="刷新用量"]:enabled');
+    if (workspace) {
+      await page.setViewportSize({ width: 1180, height });
+      await page.locator('.desktop-workspace.show-chat').waitFor();
+      await chatRow.waitFor();
+      await page.getByRole('textbox', { name: '消息内容', exact: true }).fill('从用量返回时保留的草稿');
+      await threadUsage.click();
+      await pane.locator('.usage-total-focus').waitFor();
+      assert.ok((await scope.innerText()).includes(thread.title));
+      await pane.getByRole('button', { name: '查看全部对话用量', exact: true }).click();
+      await pane.getByRole('button', { name: /用量示例对话/ }).click();
+      await pane.locator('.usage-total-focus').waitFor();
+      assert.ok((await scope.innerText()).includes('用量示例对话'));
+      await backToList.waitFor();
+      // 直接选择侧栏聊天，绕过用量详情的内部返回。
+      await chatRow.click();
+      await page.locator('.desktop-workspace.show-chat').waitFor();
+      assert.ok(await chatRow.evaluate(el => el === document.activeElement), '直接选聊天时用量入口不抢焦点');
+      await threadUsage.click();
+      await refreshReady.waitFor();
+      await pane.locator('.usage-total-focus').waitFor();
+      assert.deepEqual(fixture.calls.map(call => call.threads ? 'list' : call.threadId),
+        [thread.id, 'list', 'sample', thread.id], '从聊天重新直达只读当前对话，不重放其他详情');
+      assert.ok((await scope.innerText()).includes(thread.title));
+      await backToChat.click();
+      await page.locator('.desktop-workspace.show-chat').waitFor();
+      assert.ok(await page.getByRole('button', { name: '收起对话面板' }).evaluate(el => el === document.activeElement),
+        '宽屏单聊用量返回后聚焦对话面板按钮');
+      await page.setViewportSize({ width, height });
+    }
+    const openDesktopPanel = action => page.evaluate(action => window.dispatchEvent(
+      new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action } })), action);
     if (desktop) {
       await page.waitForFunction(() => window.__TAURI_INTERNALS__ && document.querySelector('#management')?.hidden);
-      await page.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
+      await openDesktopPanel('settings');
     }
-    await page.getByRole('button', { name: desktop ? '本机用量' : 'Codex Token 用量', exact: true }).click();
-    const pane = page.locator('.usage-pane');
+    await usageButton.click();
     await pane.locator('.usage-total-focus dd').getByText('1.23M', { exact: true }).waitFor();
+    if (workspace) {
+      const beforeRepeat = fixture.calls.length;
+      await usageButton.click();
+      await pane.getByRole('button', { name: '返回原对话', exact: true }).waitFor();
+      assert.equal(fixture.calls.length, beforeRepeat, '重复点侧栏用量保留返回页，不重查');
+    }
     await pane.getByLabel('模型用量').getByText('示例模型').waitFor();
     // 导航结束后再记录画面，避免把上一页的滑动过程当作用量截图。
     await page.waitForFunction(() => {
       const box = document.querySelector('.usage-pane')?.getBoundingClientRect();
       return box && box.left >= -1 && box.right <= innerWidth + 1;
     });
-    await page.screenshot({ path: path.join(output, `${surface}-usage-${width}.png`) });
+    await page.screenshot({ path: path.join(output, `${surface}-usage-${width}${mobile && dark ? '-dark' : ''}.png`) });
     assert.equal(await pane.evaluate(el => el.scrollWidth > el.clientWidth + 1), false, '用量不能撑出容器');
     assert.ok(await pane.locator('.usage-scroll').evaluate(el => el.getBoundingClientRect().bottom <= innerHeight + 1), '滚动容器不能超出窗口底部');
     if (dark) assert.equal(await pane.evaluate(el => getComputedStyle(el).getPropertyValue('--usage-input').trim()), '#b0d3c8');
@@ -581,26 +640,113 @@ try {
     await pane.getByRole('button', { name: '对话明细', exact: true }).click();
     await pane.getByRole('button', { name: /用量示例对话/ }).click();
     await pane.locator('.usage-total-focus').waitFor();
-    await pane.getByRole('button', { name: '返回用量对话列表', exact: true }).click();
+    await backToList.evaluate(button => {
+      button.focus();
+      button.click();
+      button.closest('.usage-header').querySelector('select').focus();
+    });
+    const search = pane.getByLabel('搜索用量对话');
+    await search.waitFor();
+    assert.ok(await pane.getByLabel('用量时间范围').evaluate(el => el === document.activeElement), '返回时保留主动移开的焦点');
+    const beforePaging = fixture.calls.length;
+    fixture.fail = true;
     await pane.getByRole('button', { name: '加载更多对话', exact: true }).click();
+    await pane.getByRole('alert').getByText(/合成读取失败/).waitFor();
+    await search.fill(' 　');
+    await page.clock.runFor(300);
+    assert.equal(fixture.calls.length, beforePaging + 1, '只输入空白不能重查首页或自动重试');
+    assert.equal(await pane.locator('.usage-thread-list li').count(), 1);
+    await pane.getByRole('button', { name: '重试加载更多对话', exact: true }).click();
     await page.waitForFunction(() => document.querySelectorAll('.usage-thread-list li').length === 2);
+    await search.fill('');
+    await page.clock.runFor(300);
+    const paging = fixture.calls.slice(beforePaging);
+    assert.deepEqual(paging.map(call => call.cursor), ['page-2', 'page-2'], '翻页失败后只重试同一页，清空空白不重读首页');
+    assert.ok(paging.every(call => call.threads && !call.search && call.period === '30d' && call.date === '2026-12-04'));
+    assert.equal(await pane.locator('.usage-thread-list li').count(), 2);
+    assert.equal(await pane.getByRole('alert').count(), 0);
+    const scroll = pane.locator('.usage-scroll');
+    const second = pane.locator('button[data-usage-thread="second"]');
+    await second.scrollIntoViewIfNeeded();
+    await second.focus();
+    const listPosition = await scroll.evaluate(el => el.scrollTop);
+    const beforeDetail = fixture.calls.length;
+    await page.keyboard.press('Enter');
+    await pane.locator('.usage-total-focus').waitFor();
+    await backToList.click();
+    assert.ok(await second.evaluate(el => el === document.activeElement), '同名对话返回后按 ID 聚焦第二页原行');
+    assert.ok(Math.abs(await scroll.evaluate(el => el.scrollTop) - listPosition) <= 1, '返回原行保持列表位置');
+    assert.deepEqual(fixture.calls.slice(beforeDetail).map(call => call.threadId), ['second'], '同一快照返回不重查列表');
+    if (workspace) await search.fill('　 ');
+    const beforeFailure = fixture.calls.length;
+    fixture.fail = true;
+    await refresh.click();
+    const refreshFailure = pane.getByRole('alert').getByText(/合成读取失败.*已保留上次结果/);
+    await refreshFailure.waitFor();
+    assert.equal(fixture.calls.length - beforeFailure, 1, '首次手动刷新只读一次');
+    assert.ok(await second.isVisible(), '手动刷新失败后保留第二页');
     const beforeReopen = fixture.calls.length;
     if (desktop) {
       await page.locator('[data-setting="home"]').click();
-      fixture.revision++;
-      await page.getByRole('button', { name: '本机用量', exact: true }).click();
     } else {
-      await pane.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
-      fixture.revision++;
-      await page.getByRole('button', { name: 'Codex Token 用量', exact: true }).click();
+      await pane.getByRole('button', { name: workspace ? '返回原对话' : '返回项目与聊天', exact: true }).click();
+      if (workspace) {
+        await page.locator('.desktop-workspace.show-chat').waitFor();
+        assert.equal(new URL(page.url()).searchParams.get('thread'), thread.id);
+        assert.equal(await page.getByRole('textbox', { name: '消息内容', exact: true }).innerText(), '从用量返回时保留的草稿');
+      }
+      assert.ok(await usageButton.evaluate(el => el === document.activeElement), '返回时聚焦用量入口');
     }
+    await pane.waitFor({ state: 'hidden' });
+    await page.clock.fastForward(10_000);
+    assert.equal(fixture.calls.length, beforeReopen, '离开用量后不继续核对列表');
+    let pendingThreadRefresh;
+    if (workspace) {
+      await threadUsage.click();
+      await refreshReady.waitFor();
+      assert.ok((await scope.innerText()).includes(thread.title));
+      assert.equal(await pane.getByRole('alert').count(), 0, '全局刷新失败不带入单聊');
+      assert.deepEqual(fixture.calls.slice(beforeReopen).map(call => call.threadId), [thread.id]);
+      const held = Promise.withResolvers();
+      const directUsage = url => url.pathname === '/api/threads/' + thread.id + '/usage';
+      await page.route(directUsage, route => held.resolve(route), { times: 1 });
+      await Promise.all([page.waitForRequest(request => directUsage(new URL(request.url()))), refresh.click()]);
+      pendingThreadRefresh = await held.promise;
+    }
+    const beforeGlobal = fixture.calls.length;
+    fixture.revision++;
+    await usageButton.click();
     await pane.getByText('用量有更新，当前列表已保留。', { exact: true }).waitFor();
+    assert.ok(await refreshFailure.isVisible(), '后台核对新快照不能清除手动刷新失败');
     assert.equal(await pane.locator('.usage-thread-list li').count(), 2);
-    assert.ok(fixture.calls.slice(beforeReopen).every(args => args.threads && !args.cursor), '重开不串行重放已看页');
-    await pane.getByRole('button', { name: '刷新列表', exact: true }).click();
+    const reopened = fixture.calls.slice(beforeGlobal);
+    assert.equal(reopened.length, 1, '重开多页列表只核对一次首页');
+    assert.ok(reopened[0].threads && !reopened[0].cursor && !reopened[0].search);
+    assert.equal(reopened[0].period, '30d');
+    assert.equal(reopened[0].date, '2026-12-04');
+    if (workspace) {
+      await pendingThreadRefresh.fulfill({ status: 401, json: { message: '上次单聊请求已失效' } });
+      assert.equal(await pendingThreadRefresh.request().response(), null, '切回全局列表中止单聊刷新，迟到的 401 不影响当前连接');
+      assert.equal(await search.inputValue(), '　 ', '从单聊切回全局列表保留搜索框原文');
+      await backToChat.waitFor();
+    }
+    const retryList = pane.getByRole('alert').getByRole('button', { name: '重试', exact: true });
+    const updateList = pane.getByRole('button', { name: '刷新列表', exact: true });
+    fixture.fail = true;
+    await updateList.click();
+    await refreshReady.waitFor();
+    assert.equal(fixture.calls.length - beforeGlobal, 2, '刷新列表失败只核对一次首页');
+    assert.deepEqual(fixture.calls.at(-1), reopened[0]);
+    assert.ok(await second.isVisible() && await refreshFailure.isVisible(), '更新失败后仍能阅读已载页并重试');
+    await retryList.click();
     await page.waitForFunction(() => document.querySelectorAll('.usage-thread-list li').length === 1);
-    const search = pane.getByLabel('搜索用量对话');
-    const scroll = pane.locator('.usage-scroll');
+    await refreshReady.waitFor();
+    assert.equal(await pane.getByRole('alert').count(), 0);
+    assert.equal(await updateList.count(), 0);
+    assert.ok(await pane.locator('button[data-usage-thread="sample"]').isVisible(), '新快照从首页开始');
+    assert.equal(fixture.calls.length - beforeGlobal, 3, '重开、刷新和重试各读一次');
+    assert.deepEqual(fixture.calls[beforeFailure], reopened[0], '核对与手动刷新使用同一筛选');
+    assert.deepEqual(fixture.calls.at(-1), reopened[0], '重试不重放续页或其他对话');
     await search.focus();
     await scroll.evaluate(el => { el.scrollTop = 0; el.style.maxHeight = '120px'; });
     const searchVisible = () => {
@@ -623,10 +769,24 @@ try {
     // 同一对话的缩写仍是 1.23M，精确值必须更新。
     metrics.inputTokens++;
     metrics.totalTokens++;
-    await pane.getByRole('button', { name: '刷新用量', exact: true }).click();
+    await refresh.click();
     await pane.locator('.usage-thread-value[title="1,234,568"]').waitFor();
+    // 用 Node 单调时钟计入 Playwright 操作和观察开销，避开页面的模拟时钟。
+    const refreshSamples = [];
+    for (const expected of ['2.23M', '3.23M', '4.23M']) {
+      metrics.inputTokens += 1_000_000;
+      metrics.totalTokens += 1_000_000;
+      const before = fixture.calls.length;
+      const started = performance.now();
+      await refresh.click();
+      await page.waitForFunction(value => document.querySelector('.usage-thread-value')?.textContent === value
+        && document.querySelector('.usage-pane button[aria-label="刷新用量"]:enabled'), expected);
+      const observed = performance.now();
+      assert.equal(fixture.calls.length, before + 1, '手动刷新只读取一次');
+      refreshSamples.push({ toFixtureMs: fixture.readAt - started, toUpdatedListMs: observed - started });
+    }
     fixture.fail = true;
-    await pane.getByRole('button', { name: '刷新用量', exact: true }).click();
+    await refresh.click();
     await pane.getByRole('alert').getByText(/合成读取失败/).waitFor();
     await pane.getByRole('button', { name: /匹配标题/ }).waitFor();
     await pane.getByRole('button', { name: '重试', exact: true }).click();
@@ -637,15 +797,65 @@ try {
     fixture.status = 'ready';
     await pane.locator('.usage-total-focus').waitFor({ timeout: 3000 });
     fixture.status = 'partial';
-    await pane.getByRole('button', { name: '刷新用量', exact: true }).click();
+    await refresh.click();
     await pane.getByText('部分历史记录不可用，以下显示已核验用量。详情见数据覆盖。', { exact: true }).waitFor();
     fixture.status = 'ready'; fixture.empty = true;
-    await pane.getByRole('button', { name: '刷新用量', exact: true }).click();
+    await refresh.click();
     await pane.getByText('这段时间暂无用量记录。', { exact: true }).waitFor();
     assert.ok(fixture.calls.some(args => args.threadId === 'sample' && args.date === '2026-12-04'));
     assert.ok(fixture.calls.some(args => args.cursor === 'page-2'));
     assert.ok(fixture.calls.some(args => args.period === '30d' && args.search === '匹配标题'));
-    results.push({ feature: 'usage-a', specimen, passed: true });
+    if (desktop) {
+      // 宿主调用不能随面板关闭而取消。让旧的空结果或错误在新读数显示后才到达。
+      const beforeClose = fixture.calls.length;
+      await page.evaluate(() => { window.holdUsage = true; });
+      await refresh.click();
+      await page.waitForFunction(() => !!window.finishUsage);
+      await page.keyboard.press('Escape');
+      await page.locator('#management').waitFor({ state: 'hidden' });
+      await page.clock.fastForward(10_000);
+      assert.equal(fixture.calls.length, beforeClose + 1, '关闭设置后不再轮询用量');
+      fixture.empty = false;
+      await openDesktopPanel('usage');
+      const restoredTotal = pane.locator('.usage-total-focus dd').getByText('4.23M', { exact: true });
+      await restoredTotal.waitFor();
+      await refreshReady.waitFor();
+      assert.equal(fixture.calls.length, beforeClose + 2, '直达本机用量只重读一次');
+      assert.deepEqual(fixture.calls.at(-1), fixture.calls[beforeClose], '重开沿用原概览范围和日期');
+      await page.evaluate(failed => window.finishUsage(failed), specimen.lateUsageFailure);
+      assert.ok(await restoredTotal.isVisible(), '旧空结果不能覆盖重开后的读数');
+      assert.equal(await pane.getByRole('alert').count(), 0, '旧失败不能带入重开的设置');
+      await page.clock.fastForward(10_000);
+      await refreshReady.waitFor();
+      assert.equal(fixture.calls.length, beforeClose + 3, '重开后一个周期只核对一次用量');
+    } else {
+      await pane.getByRole('button', { name: workspace ? '返回原对话' : '返回项目与聊天', exact: true }).click();
+      await pane.waitFor({ state: 'hidden' });
+      if (workspace) await page.setViewportSize({ width: 1179, height });
+      else await chatRow.click();
+      const menu = page.getByRole('button', { name: '对话更多操作', exact: true });
+      await menu.click();
+      const beforeDirect = fixture.calls.length;
+      fixture.empty = false;
+      fixture.fail = true;
+      await threadUsage.click();
+      await pane.getByRole('alert').getByText(/合成读取失败/).waitFor();
+      assert.ok((await scope.innerText()).includes(thread.title), '读取失败时仍显示当前聊天范围');
+      await pane.getByRole('button', { name: '重试', exact: true }).click();
+      await refreshReady.waitFor();
+      await pane.locator('.usage-total-focus').waitFor();
+      assert.equal(await pane.getByRole('alert').count(), 0);
+      assert.deepEqual(fixture.calls.slice(beforeDirect).map(call => call.threadId), [thread.id, thread.id],
+        '从聊天直达失败后只重试当前聊天一次，不读取全局或其他聊天');
+      assert.ok((await scope.innerText()).includes(thread.title));
+      await backToChat.click();
+      await pane.waitFor({ state: 'hidden' });
+      assert.ok(await menu.evaluate(el => el === document.activeElement), '聊天用量返回后聚焦更多操作');
+      if (workspace) assert.equal(await page.getByRole('textbox', { name: '消息内容', exact: true }).innerText(), '从用量返回时保留的草稿');
+    }
+    results.push({ feature: 'usage-a', specimen, passed: true,
+      refresh: { rows: 1, samples: refreshSamples, medianMs: refreshSamples.map(sample => sample.toUpdatedListMs).sort((a, b) => a - b)[1],
+        boundary: 'Playwright click to updated text and enabled refresh button, synthetic data without added delay' } });
     await context.close();
   }
 } finally {

@@ -18,6 +18,22 @@ const archivedRows = rows.slice(-44).map(row => ({ ...row, id: 'archive-' + row.
 let state;
 const errors = [], results = [];
 
+async function composeSearch(dialog, query) {
+  const input = dialog.getByRole('searchbox');
+  await input.focus();
+  await input.dispatchEvent('compositionstart');
+  await input.fill(query);
+  await input.dispatchEvent('keydown', { key: 'Enter', isComposing: true });
+  await input.dispatchEvent('keydown', { key: 'Escape', isComposing: true });
+  assert.equal(await dialog.locator('.browser-list').getAttribute('aria-busy'), 'false', '候选未确认时不切换查询');
+  await input.dispatchEvent('compositionend', { data: query });
+  // 部分输入法在组合结束后还会补发 input，确认键也可能只保留 229。
+  await input.dispatchEvent('input');
+  await input.dispatchEvent('keydown', { key: 'Enter', keyCode: 229 });
+  await input.dispatchEvent('keydown', { key: 'Escape', keyCode: 229 });
+  assert.ok(await input.evaluate(el => document.activeElement === el), '确认或取消候选不打开聊天、不退出搜索');
+}
+
 async function checkShortScreenSearch(page, viewport, list) {
   // 只压缩可视视口，保留布局高度，模拟软键盘升降。先测命中，避免定位器自动滚动掩盖遮挡。
   async function setVisibleHeight(height) {
@@ -77,13 +93,28 @@ async function checkShortScreenSearch(page, viewport, list) {
   const firstMatch = matches.locator('.browser-thread').first();
   await firstMatch.getByText(rows[0].title, { exact: true }).waitFor();
   await checkHit(firstMatch);
+  state.searchGate = Promise.withResolvers();
+  await search.fill('隔离聊天 45');
+  state.searchGate.resolve(false);
+  const retry = matches.getByRole('button', { name: '重试', exact: true });
+  await retry.waitFor();
+  await checkHit(retry);
   const clear = page.getByRole('button', { name: '清空聊天搜索' });
   await checkHit(clear);
+  await retry.focus();
   await clear.tap();
+  await retry.waitFor({ state: 'detached' });
   assert.equal(await search.inputValue(), '');
-  assert.ok(await search.evaluate(el => document.activeElement === el));
+  assert.ok(await search.evaluate(el => document.activeElement === el), '短横屏清空失败的搜索后回到输入框');
+  assert.equal(await matches.locator('.browser-thread').count(), 0, '清空后移除旧结果');
+  // 新查询也先失败，保留原订阅，模拟未点击重试时目录自行恢复。
   await search.fill('隔离聊天');
+  await retry.waitFor();
+  state.searchGate = undefined;
+  await retry.focus();
+  state.publishCatalog();
   await firstMatch.getByText(rows[0].title, { exact: true }).waitFor();
+  assert.ok(await search.evaluate(el => document.activeElement === el), '目录恢复撤下焦点所在的重试按钮时回到搜索框');
   await matches.evaluate(el => { el.scrollTop = 512; });
   await setVisibleHeight(0);
   assert.equal(await matches.evaluate(el => el.scrollTop), 512);
@@ -111,17 +142,23 @@ const server = http.createServer((request, response) => {
       const limit = Number(url.searchParams.get('limit') || 50);
       const projectId = url.searchParams.get('projectId');
       const query = url.searchParams.get('query') || '';
-      const catalog = url.searchParams.has('archived') ? archivedRows : rows;
+      const archived = url.searchParams.has('archived');
+      const unassigned = url.searchParams.has('unassigned');
+      const catalog = archived ? archivedRows : rows;
       const matches = catalog.filter(row => (!projectId || row.projectId === projectId) && row.title.includes(query));
-      const entries = url.searchParams.has('unassigned') ? [] : matches.slice(0, limit);
-      state.windows.push({ limit, projectId, query, rows: entries.length });
+      const entries = unassigned ? [] : matches.slice(0, limit);
+      state.windows.push({ limit, projectId, unassigned, archived, query, rows: entries.length });
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       const current = state;
       const publishCatalog = (success = true) => {
         if (response.destroyed) return;
         if (!success) return response.write('event: scope-error\ndata: {"message":"暂时无法搜索"}\n\n');
-        const threads = entries.map(row => row.id === 'fixture-2' ? { ...row, pinnedIndex: current.pinnedIndex, status: { type: 'active', activeFlags: current.waitingFlags } } : row);
-        response.write('event: scope\ndata: ' + JSON.stringify({ scope: 'catalog', epoch: 'list-fixture', revision: ++current.revision, mode: 'snapshot', data: { threads, nextCursor: matches.length > limit && entries.length ? 'next' : null, projects, capabilities } }) + '\n\n');
+        // 仅用于跨组件回焦夹具，模拟管理操作后的搜索快照移除原行。
+        const visibleEntries = query && current.removedSearchId
+          ? entries.filter(row => row.id !== current.removedSearchId)
+          : entries;
+        const threads = visibleEntries.map(row => row.id === 'fixture-2' ? { ...row, pinnedIndex: current.pinnedIndex, status: { type: 'active', activeFlags: current.waitingFlags } } : row);
+        response.write('event: scope\ndata: ' + JSON.stringify({ scope: 'catalog', epoch: 'list-fixture', revision: ++current.revision, mode: 'snapshot', data: { threads, nextCursor: matches.length > limit && visibleEntries.length ? 'next' : null, projects, capabilities } }) + '\n\n');
       };
       current.publishCatalog = publishCatalog;
       if (query && current.searchGate) current.searchGate.promise.then(publishCatalog);
@@ -186,14 +223,15 @@ try {
       assert.equal(result.firstScreen.subscriptions, 1, '空项目不引发额外订阅');
       assert.equal(result.firstScreen.cumulativeRows, 50);
       if (!desktop) assert.ok(await page.locator('.navigation-header').getByRole('heading', { name: '聊天', exact: true }).isVisible());
-      const visibleCount = await page.locator('.navigation-pane .browser-list').evaluate(el => Math.ceil(el.clientHeight / el.querySelector('.catalog-row').getBoundingClientRect().height));
+      const list = page.locator('.navigation-pane .browser-list');
+      const firstRow = list.locator('.browser-thread').first();
+      const focusedRow = list.locator('.browser-thread:focus');
+      const visibleCount = await list.evaluate(el => Math.ceil(el.clientHeight / el.querySelector('.catalog-row').getBoundingClientRect().height));
       assert.ok(result.firstScreen.renderedRows <= visibleCount + 5, '只渲染可见行和预留的五行');
       if (viewport.width === 568) {
         // 直连入口没有切换电脑，单独模拟横屏安全区。
         const safe = { left: 44, right: 44, bottom: 24 };
         await page.addStyleTag({ content: `:root { --safe-left: ${safe.left}px; --safe-right: ${safe.right}px; --safe-bottom: ${safe.bottom}px; }` });
-        const list = page.locator('.navigation-pane .browser-list');
-        const firstRow = list.locator('.browser-thread').first();
         const footer = page.locator('.navigation-footer');
         await checkShortScreenSearch(page, viewport, list);
         for (const archived of [false, true]) {
@@ -275,6 +313,10 @@ try {
         await heading.click();
         await waitingRow.waitFor();
         assert.equal(await heading.getAttribute('aria-expanded'), 'true');
+        await waitingRow.press('ArrowDown');
+        await focusedRow.getByText('隔离聊天 1', { exact: true }).waitFor();
+        await page.keyboard.press('ArrowUp');
+        await focusedRow.getByText('隔离聊天 3', { exact: true }).waitFor();
       }
       state.pinnedIndex = undefined;
       state.publishCatalog();
@@ -330,14 +372,48 @@ try {
       const dialog = page.getByRole('dialog', { name: '搜索聊天', exact: true });
       const input = dialog.getByRole('searchbox', { name: '搜索聊天', exact: true });
       const resultsList = dialog.locator('.browser-list');
+      const narrow = viewport.width === 402;
+      if (narrow) {
+        const noMatch = dialog.getByText('没有找到匹配的聊天', { exact: true });
+        await input.fill('   ');
+        await dialog.getByText('输入聊天名称', { exact: true }).waitFor();
+        await input.fill('隔离聊天 3');
+        await dialog.getByText('隔离聊天 3', { exact: true }).waitFor();
+        await composeSearch(dialog, '  隔离聊天 999  ');
+        await noMatch.waitFor();
+        assert.equal(await resultsList.locator('.browser-thread').count(), 0, '无匹配时撤下上一词的结果');
+        assert.equal(await input.inputValue(), '  隔离聊天 999  ');
+        await input.fill('隔离聊天 999');
+        assert.equal(await resultsList.getAttribute('aria-busy'), 'false', '只改首尾空白不重新搜索');
+        await page.keyboard.press('Enter');
+        assert.ok(await input.evaluate(el => el === document.activeElement), '无匹配时回车保留输入焦点');
+        await dialog.getByRole('button', { name: '清空聊天搜索' }).tap();
+        await dialog.getByText('输入聊天名称', { exact: true }).waitFor();
+        assert.equal(await input.inputValue(), '');
+        assert.ok(await input.evaluate(el => el === document.activeElement));
+        await input.fill('隔离聊天 999');
+        await noMatch.waitFor();
+      }
       await input.fill('隔离聊天');
       await dialog.getByText('隔离聊天 3', { exact: true }).waitFor();
+      if (narrow) {
+        const searches = state.windows.slice(emptyWindows);
+        assert.deepEqual(searches.map(entry => entry.query), ['隔离聊天 3', '隔离聊天 999', '隔离聊天 999', '隔离聊天'],
+          '仅改变首尾空白不订阅，清空后重新输入同词才重新订阅');
+        assert.ok(searches.every(entry => !entry.archived && !entry.projectId && !entry.unassigned), '普通搜索不带底层空项目的限制');
+      }
       const listTop = (await resultsList.boundingBox()).y;
+      await resultsList.evaluate(element => { element.scrollTop = 640; });
+      await resultsList.locator('[data-row-index="0"]').waitFor({ state: 'detached' });
+      const firstRendered = resultsList.locator('.thread-title').first();
+      const previousTitle = await firstRendered.textContent();
       state.searchGate = Promise.withResolvers();
       await input.fill('隔离聊天 2');
       await dialog.getByText('正在搜索…', { exact: true }).waitFor();
-      await resultsList.evaluate(element => { element.scrollTop = 640; });
-      await page.waitForFunction(() => document.querySelector('.search-catalog .browser-list').scrollTop > 0);
+      assert.equal(await resultsList.evaluate(element => element.scrollTop), 640, '新词等待期间保留旧结果的阅读位置');
+      assert.equal(await firstRendered.textContent(), previousTitle, '等待期间虚拟窗口与实际滚动位置保持一致');
+      await resultsList.evaluate(element => { element.scrollTop = 960; });
+      await page.waitForFunction(() => document.querySelector('.search-catalog .browser-list').scrollTop === 960);
       state.searchGate.resolve(true);
       await dialog.getByText('正在搜索…', { exact: true }).waitFor({ state: 'hidden' });
       assert.equal(await resultsList.evaluate(element => element.scrollTop), 0, '等长新结果回到首行');
@@ -351,14 +427,15 @@ try {
       await input.press('Enter');
       assert.ok(await input.evaluate(element => element === document.activeElement), '换词时键盘不会选中旧结果');
       await resultsList.evaluate(element => { element.scrollTop = 640; });
+      await resultsList.locator('[data-row-index="0"]').waitFor({ state: 'detached' });
       state.searchGate.resolve(false);
       const retry = dialog.getByRole('button', { name: '重试', exact: true });
       await retry.waitFor();
       state.searchGate = undefined;
       assert.equal(await resultsList.evaluate(element => element.scrollTop), 0, '滚动旧结果后，失败提示仍在视口内');
       assert.equal(await resultsList.getAttribute('aria-busy'), 'false');
-      if (viewport.width === 874) {
-        await page.setViewportSize({ width: 874, height: 210 });
+      if (narrow || viewport.width === 874) {
+        await page.setViewportSize(narrow ? { width: 320, height: 280 } : { width: 874, height: 210 });
         await page.waitForFunction(() => document.querySelector('.search-catalog').getBoundingClientRect().bottom <= innerHeight + 1);
       }
       assert.ok(await retry.evaluate(button => {
@@ -367,22 +444,92 @@ try {
         return rect.top >= list.top && rect.bottom <= list.bottom && rect.height >= 44
           && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
       }), '换词失败无需滚过旧结果即可重试');
-      await retry.click();
-      const match = dialog.locator('.browser-thread').first();
-      await match.getByText('隔离聊天 451', { exact: true }).waitFor();
+      if (narrow) {
+        await input.fill(' 隔离聊天 451 ');
+        assert.ok(await retry.isVisible(), '只改首尾空白保留失败提示，等待用户手动重试');
+        await input.fill('隔离聊天 451');
+        state.searchGate = Promise.withResolvers();
+        await retry.tap();
+        await retry.waitFor({ state: 'detached' });
+        assert.ok(await input.evaluate(el => el === document.activeElement), '触控重试不中断搜索输入');
+        state.searchGate.resolve(false);
+        await retry.waitFor();
+        state.searchGate = Promise.withResolvers();
+        await retry.focus();
+        await page.keyboard.press('Enter');
+        await retry.waitFor({ state: 'detached' });
+        assert.ok(await input.evaluate(el => el === document.activeElement), '键盘重试在新结果到达前回到搜索框');
+        state.searchGate.resolve(true);
+      } else if (viewport.width === 874) {
+        await dialog.locator('.search-close').focus();
+        await retry.tap();
+      } else await retry.click();
+      const searchRows = resultsList.locator('nav:not([inert]) .browser-thread');
+      const match = searchRows.filter({ hasText: '隔离聊天 451' });
+      await match.waitFor();
       assert.equal(await resultsList.locator('nav').evaluate(el => el.inert), false);
-      if (viewport.width === 874) await page.setViewportSize(viewport);
-      await input.dispatchEvent('compositionstart');
-      await input.dispatchEvent('keydown', { key: 'Escape', isComposing: true });
-      await input.dispatchEvent('compositionend');
+      if (narrow) {
+        state.searchGate = undefined;
+        await page.keyboard.press('ArrowDown');
+        assert.ok(await match.evaluate(el => el === document.activeElement), '重试成功后向下选择当前结果');
+        await page.keyboard.press('ArrowUp');
+        assert.ok(await input.evaluate(el => el === document.activeElement), '从首行向上回到搜索框');
+      } else if (viewport.width === 874) {
+        assert.ok(await dialog.locator('.search-close').evaluate(el => el === document.activeElement), '已选取消搜索时，触控重试不唤回输入焦点');
+        await input.focus();
+      }
+      if (narrow || viewport.width === 874) await page.setViewportSize(viewport);
+      if (!narrow) await composeSearch(dialog, '隔离聊天 451');
       assert.equal(await input.inputValue(), '隔离聊天 451');
       await match.click({ button: 'right' });
       const management = page.getByRole('dialog', { name: '管理聊天' });
+      // dialog 关闭后立即退出可访问树，内容卸载才能说明业务回焦已开始。
+      const managementContent = page.locator('dialog .thread-management');
       await management.waitFor();
       await page.keyboard.press('Control+k');
       await page.keyboard.press('Escape');
-      await management.waitFor({ state: 'hidden' });
+      await managementContent.waitFor({ state: 'detached' });
       assert.equal(await input.inputValue(), '隔离聊天 451');
+      if (desktop) {
+        const removeManagedSearchRow = async (query, thread) => {
+          state.removedSearchId = undefined;
+          await input.fill(query);
+          await searchRows.filter({ hasText: thread.title }).click({ button: 'right' });
+          await management.waitFor();
+          // 管理弹层打开后直接检查背景 DOM，避免把不可交互当成原行已卸载。
+          const original = page.locator('.search-catalog .browser-thread').getByText(thread.title, { exact: true });
+          await original.waitFor({ state: 'attached' });
+          const previousRevision = state.revision;
+          state.removedSearchId = thread.id;
+          state.publishCatalog();
+          assert.equal(state.revision, previousRevision + 1, '搜索管理夹具推送了新目录快照');
+          await original.waitFor({ state: 'detached' });
+        };
+
+        await removeManagedSearchRow('隔离聊天 45', rows[454]);
+        await page.keyboard.press('Escape');
+        await managementContent.waitFor({ state: 'detached' });
+        const adjacent = searchRows.filter({ hasText: '隔离聊天 456' });
+        await adjacent.waitFor();
+        assert.equal(await adjacent.evaluate(row => row === document.activeElement), true, '搜索目录移除原行后回焦相邻聊天');
+
+        await removeManagedSearchRow('隔离聊天 451', rows[450]);
+        await page.keyboard.press('Escape');
+        await managementContent.waitFor({ state: 'detached' });
+        const searchClose = dialog.locator('.search-close');
+        await searchClose.waitFor();
+        assert.equal(await searchClose.evaluate(button => button === document.activeElement), true, '搜索结果为空时回焦关闭搜索入口');
+
+        await removeManagedSearchRow('隔离聊天 45', rows[454]);
+        await management.evaluate(dialogElement => {
+          dialogElement.close();
+          document.querySelector('.search-catalog input[type="search"]').focus();
+        });
+        await managementContent.waitFor({ state: 'detached' });
+        assert.equal(await input.evaluate(element => element === document.activeElement), true, '用户主动移焦后不回抢搜索框焦点');
+        state.removedSearchId = undefined;
+        await input.fill('隔离聊天 451');
+      }
       if (viewport.width === 874) {
         await input.focus();
         await page.setViewportSize({ width: 874, height: 210 });
@@ -392,9 +539,14 @@ try {
           return rect.bottom <= innerHeight && row.contains(document.elementFromPoint(rect.x + 24, rect.bottom - 4));
         });
       }
-      await match.click();
+      if (narrow) {
+        await composeSearch(dialog, '隔离聊天 451');
+        await page.keyboard.press('Enter');
+      } else await match.click();
       if (viewport.width === 874) await page.setViewportSize(viewport);
       await page.locator('.chat-header').getByText('隔离聊天 451', { exact: true }).waitFor();
+      if (narrow) assert.equal(state.windows.filter(entry => entry.query === '隔离聊天 451').length, 3,
+        '换词和两次重试各订阅一次，重复确认同词不重订阅');
       if (!desktop) {
         await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
         await dialog.waitFor();
@@ -423,19 +575,37 @@ try {
       }
       await page.getByText('这个项目还没有聊天', { exact: true }).waitFor();
       await page.getByRole('button', { name: '查看全部项目', exact: true }).click();
-      await page.locator('.navigation-pane .browser-thread').first().waitFor();
-      await page.locator('.navigation-pane .browser-list').evaluate(element => { element.scrollTop = element.scrollHeight; });
+      await firstRow.waitFor();
+      const beforePaging = state.windows.length;
+      if (desktop) await firstRow.press('End');
+      else await list.evaluate(element => { element.scrollTop = element.scrollHeight; });
       await page.waitForFunction(() => {
         const nav = document.querySelector('.navigation-pane .browser-list nav');
         const row = nav?.querySelector('.catalog-row');
         return row && parseFloat(nav.style.paddingTop) > 0 && nav.clientHeight === 100 * row.clientHeight;
       });
-      assert.ok(state.windows.some(window => window.limit === 100), '滚动后按需扩页');
+      if (desktop) {
+        // 扩页完成后仍停在按 End 时的末行，再向下才进入新页。
+        await focusedRow.getByText('隔离聊天 50', { exact: true }).waitFor();
+        await page.keyboard.press('ArrowDown');
+        await focusedRow.getByText('隔离聊天 51', { exact: true }).waitFor();
+      }
+      assert.deepEqual(state.windows.slice(beforePaging).map(entry => entry.limit), [100], '到达末行只扩页一次');
       assert.ok(state.windows.filter(window => !window.query && !window.projectId).every(window => window.limit <= 100), '滚动未要求的历史不继续预取');
       if (desktop) {
         // UI-043 直接检查焦点和边界，避免点击目标行时浏览器自动滚动掩盖定位偏差。
         async function checkListEnds(list, first, last) {
           await list.getByText(first, { exact: true }).waitFor();
+          const { top, height, rowHeight } = await list.evaluate(element => ({
+            top: element.scrollTop, height: element.clientHeight, rowHeight: element.querySelector('.catalog-row').offsetHeight,
+          }));
+          assert.equal(top, 0, '切换项目、归档或新开搜索时从首行开始');
+          const next = Math.floor(height / rowHeight);
+          await list.locator('[data-row-index="' + (next - 1) + '"]').focus();
+          await page.keyboard.press('ArrowDown');
+          await list.locator('[data-row-index="' + next + '"]:focus').waitFor();
+          assert.equal(await list.evaluate(element => element.scrollTop), (next + 1) * rowHeight - height,
+            '向下跨过可见区只补齐下一行，保留相邻聊天');
           // 从第五行跳转，第一行触发 End 无法复现原来的四行偏差。
           await list.locator('.browser-thread').nth(4).focus();
           for (const [key, expected] of [['End', last], ['Home', first]]) {
@@ -450,24 +620,31 @@ try {
             assert.ok(inView, key + ' 后焦点行应完整可见：' + expected);
           }
         }
-        const list = page.locator('.navigation-pane .browser-list');
         await page.locator('.project-filter').click();
         await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button').filter({ hasText: '历史项目' }).click();
         await page.locator('.project-filter:focus').waitFor();
         await checkListEnds(list, '隔离聊天 451', '隔离聊天 500');
-        const row = list.locator('.browser-thread:focus');
-        await row.press('Shift+F10');
+        await focusedRow.press('Shift+F10');
         await management.waitFor();
         await page.keyboard.press('Escape');
         await management.waitFor({ state: 'hidden' });
-        await row.waitFor();
+        await focusedRow.waitFor();
+        const archiveStart = state.windows.length;
         await page.getByRole('button', { name: '已归档', exact: true }).click();
         await checkListEnds(list, '归档隔离聊天 457', '归档隔离聊天 500');
         assert.equal(await list.locator('time, .catalog-manage, small > span').count(), 0);
         await page.getByRole('button', { name: '搜索归档聊天', exact: true }).click();
-        await page.getByRole('searchbox').fill('归档隔离聊天');
+        const archiveSearch = page.getByRole('dialog', { name: '搜索归档聊天', exact: true });
+        await composeSearch(archiveSearch, '归档隔离聊天');
         await checkListEnds(page.locator('.search-catalog .browser-list'), '归档隔离聊天 457', '归档隔离聊天 500');
+        const archiveWindows = state.windows.slice(archiveStart);
+        assert.ok(archiveWindows.every(entry => entry.archived && !entry.unassigned));
+        assert.deepEqual(archiveWindows.map(entry => [entry.projectId, entry.query]), [
+          ['old', ''], [null, '归档隔离聊天'],
+        ], '归档目录继承历史项目，归档搜索只按名称订阅一次');
         await page.keyboard.press('Escape');
+        await page.locator('.navigation-search-launch:focus').waitFor();
+        assert.equal(await page.locator('.project-filter').innerText(), '历史项目');
         await page.getByRole('button', { name: '返回聊天', exact: true }).click();
         await list.getByText('隔离聊天 451', { exact: true }).waitFor();
       } else {

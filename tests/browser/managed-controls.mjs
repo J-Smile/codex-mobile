@@ -3,6 +3,7 @@ import path from 'node:path';
 import http from 'node:http';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
+import { focusedMenuItemVisible } from './menu-focus.mjs';
 
 // 真实构建页面 + 合成共享协议 HTTP/SSE；不代表 App Tools 已提供这些控制入口。
 const root = path.resolve('dist/mobile');
@@ -28,6 +29,105 @@ function snapshot(id = thread.id) {
 }
 function publish() {
   for (const [stream, id] of state.streams) stream.write('event: snapshot\ndata: ' + JSON.stringify(snapshot(id)) + '\n\n');
+}
+
+async function checkSettingsRetry(page, desktop) {
+  const fail = route => route.fulfill({ status: 503, json: { message: '合成设置请求失败' } });
+  const settings = '**/api/threads/' + thread.id + '/settings';
+  await page.route('**/api/model-options*', fail, { times: 1 });
+  await page.locator('.composer .model-button').click();
+  await page.getByRole('button', { name: '重新读取选项' }).press('Enter');
+  await page.locator('#chat-model:enabled').waitFor();
+  await page.keyboard.press('Tab');
+  await page.locator('#chat-model:focus').waitFor();
+  if (desktop) {
+    await page.locator('.effort-control button').press('Enter');
+    await page.getByTitle('沿用当前对话的模型和思考强度').press('Enter');
+    await page.locator('[aria-label="关闭模型设置"]:focus').waitFor();
+  }
+  await page.keyboard.press('Escape');
+  await page.locator('.composer .model-button:focus').waitFor();
+
+  // 只读说明打开后恢复修改能力，原面板应读取当前权限并提供重试。
+  const permissionTrigger = page.locator('.composer .permission-control');
+  const unavailable = page.locator('.permission-description').filter({ hasText: /不支持修改权限|请在官方 Codex 调整权限/ });
+  capabilities.settings = false; publish();
+  try {
+    await permissionTrigger.press('Enter');
+    await unavailable.waitFor();
+    if (desktop) {
+      await permissionTrigger.click();
+      await unavailable.waitFor({ state: 'hidden' });
+      assert.equal(await permissionTrigger.getAttribute('aria-expanded'), 'false');
+      assert.equal(await permissionTrigger.evaluate(button => button === document.activeElement), true);
+      await page.keyboard.press('Space');
+      await unavailable.waitFor();
+    }
+    await page.route(settings, fail, { times: 1 });
+  } finally { capabilities.settings = true; publish(); }
+  await page.getByRole('button', { name: '重新读取权限' }).press('Enter');
+  await page.locator('.permission-choice input:checked:enabled').waitFor();
+  await page.keyboard.press('Tab');
+  await page.locator('.permission-choice input:checked:focus').waitFor();
+  await page.keyboard.press('ArrowUp');
+  const selected = page.locator('.permission-choice input[value="read-only"]:checked');
+  await selected.waitFor();
+  await page.keyboard.press('Tab');
+  await page.locator('.permission-apply:focus:enabled').waitFor();
+  const pending = Promise.withResolvers();
+  await page.route(settings, async route => { await pending.promise; await fail(route); }, { times: 1 });
+  try {
+    await page.keyboard.press('Enter');
+    await page.getByRole('button', { name: '正在应用…', disabled: true }).waitFor();
+    if (desktop) await permissionTrigger.click();
+    await page.keyboard.press('Escape');
+    assert.equal(await permissionTrigger.getAttribute('aria-expanded'), 'true');
+    assert.equal(await page.locator('section:focus-within > form .permission-apply:disabled').count(), 1);
+  } finally { pending.resolve(); }
+  await page.getByRole('alert').filter({ hasText: '合成设置请求失败' }).waitFor();
+  await page.locator('.permission-apply:focus:enabled').waitFor();
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await selected.evaluate(input => input === document.activeElement), true);
+  capabilities.settings = false; publish();
+  try { await unavailable.waitFor(); }
+  finally { capabilities.settings = true; publish(); }
+  await page.locator('.permission-choice input:enabled').first().waitFor();
+  assert.equal(await selected.count(), 1, '面板仍打开时保留未提交的权限选择');
+  await page.keyboard.press('Escape');
+  await page.locator('.composer .permission-control:focus').waitFor();
+}
+
+async function checkGoalRetry(page) {
+  const target = '/api/threads/' + thread.id + '/goal';
+  const before = state.calls.length;
+  const pending = Promise.withResolvers();
+  const attempts = [];
+  await page.route(origin + target, async route => {
+    attempts.push(route.request().method());
+    if (attempts.length === 2) await pending.promise;
+    await route.fulfill({ status: 503, json: { message: '目标读取失败 ' + attempts.length } });
+  }, { times: 2 });
+  const panel = page.locator('.goal-content');
+  const retry = panel.getByRole('button', { name: '重新读取目标', exact: true });
+  const close = panel.getByRole('button', { name: '关闭目标', exact: true });
+  try {
+    await page.getByRole('button', { name: '更多操作', exact: true }).click();
+    await page.getByRole('menuitemradio', { name: '目标', exact: true }).click();
+    await panel.getByText('目标读取失败 1', { exact: true }).waitFor();
+    await retry.press('Enter');
+    await panel.getByText('正在读取目标…', { exact: true }).waitFor();
+    assert.ok(await close.evaluate(button => button === document.activeElement), '重试按钮移除时焦点留在目标面板');
+  } finally { pending.resolve(); }
+  await panel.locator('[role="alert"]:focus').filter({ hasText: '目标读取失败 2' }).waitFor();
+  await page.keyboard.press('Tab');
+  assert.ok(await retry.evaluate(button => button === document.activeElement), '再次失败后可直接按 Tab 重试');
+  await page.keyboard.press('Enter');
+  await panel.getByLabel('希望完成什么', { exact: true }).waitFor();
+  assert.equal(await panel.getByRole('alert').count(), 0);
+  assert.deepEqual(attempts, ['GET', 'GET']);
+  assert.deepEqual(state.calls.slice(before).filter(call => call.path === target).map(call => call.method), ['GET']);
+  await close.click();
+  await panel.waitFor({ state: 'hidden' });
 }
 
 async function checkEditingRequest(page, context, desktop, viewport) {
@@ -172,6 +272,57 @@ async function checkEditingRequest(page, context, desktop, viewport) {
   await page.locator('.remove-image').click();
 }
 
+async function checkLongApproval(page) {
+  const panel = page.locator('.pending-interaction');
+  const scroll = panel.locator('.interaction-scroll');
+  const title = '允许执行' + 'long_operation_name_'.repeat(16) + '？';
+  const detail = '示例命令 ' + 'directory/'.repeat(85) + '末尾文件';
+  for (const decision of ['decline', 'accept']) {
+    const id = 'long-approval-' + decision;
+    state.interactions = [{ id, turnId: 'question-turn', kind: 'approval', title, detail, replySupported: true,
+      message: '合成操作说明。'.repeat(50), approveLabel: '允许本次' }];
+    publish();
+    const action = panel.getByRole('button', { name: decision === 'decline' ? '拒绝' : '允许本次', exact: true });
+    await action.waitFor();
+    const heading = panel.locator('h3');
+    assert.equal(await heading.textContent(), title);
+    assert.equal(await panel.locator('.interaction-detail').textContent(), detail);
+    for (const region of [heading, scroll]) {
+      assert.ok(await region.evaluate(element => {
+        element.scrollTop = element.scrollHeight;
+        return element.clientHeight > 0 && element.scrollTop > 0 && element.scrollWidth <= element.clientWidth + 1
+          && element.scrollTop + element.clientHeight >= element.scrollHeight - 1;
+      }), '长标题和审批说明可以纵向读到末尾，无需横向滚动');
+    }
+    state.formError = '未投递，请核对操作。' + 'long_failure_reason_'.repeat(30);
+    await action.tap();
+    const error = panel.getByRole('alert');
+    await error.waitFor();
+    assert.equal(await error.textContent(), state.formError);
+    assert.ok(await scroll.evaluate(element => element.scrollTop === 0 && element.scrollWidth <= element.clientWidth + 1),
+      '失败后回到说明顶部，完整保留长错误');
+    assert.ok(await scroll.evaluate(element => {
+      element.scrollTop = element.scrollHeight;
+      const last = element.querySelector('.interaction-detail').getBoundingClientRect();
+      const area = element.getBoundingClientRect();
+      return last.bottom > area.top && last.bottom <= area.bottom + 1;
+    }), '长错误之后仍可滚到审批命令末尾');
+    await page.waitForFunction(() => {
+      const buttons = document.querySelectorAll('.pending-interaction .interaction-actions button');
+      return buttons.length === 2 && [...buttons].every(button => {
+        const rect = button.getBoundingClientRect();
+        return !button.disabled && rect.height >= 44 && rect.left >= 0 && rect.right <= innerWidth
+          && [rect.top + 1, rect.bottom - 1].every(y => button.contains(document.elementFromPoint(rect.x + rect.width / 2, y)));
+      });
+    });
+    state.formError = '';
+    await action.tap();
+    await panel.waitFor({ state: 'hidden' });
+    const writes = state.calls.filter(call => call.path.endsWith('/interactions/' + id));
+    assert.deepEqual(writes.map(call => call.input), [{ decision }, { decision }]);
+  }
+}
+
 async function checkRequestRecovery(page) {
   const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
   await composer.blur();
@@ -210,6 +361,29 @@ async function checkRequestRecovery(page) {
   assert.equal(await composer.evaluate(field => document.activeElement === field), true);
   await open.click();
   assert.equal(await answer.inputValue(), '只保留在手机中的答案');
+  const other = { ...entry, id: 'other-request', replySupported: false };
+  state.interactions = [entry, other]; publish();
+  const picker = page.getByLabel('切换请求');
+  await picker.focus();
+  state.interactions = [{ ...entry, replySupported: false, desktopMessage: '合成请求暂时只读' }, other]; publish();
+  await page.getByText('合成请求暂时只读', { exact: true }).waitFor();
+  assert.equal(await picker.evaluate(field => document.activeElement === field), true, '转只读后保留选择器焦点');
+  state.interactions = [entry, other]; publish();
+  assert.equal(await answer.inputValue(), '只保留在手机中的答案');
+  assert.equal(await picker.evaluate(field => document.activeElement === field), true, '恢复可答后保留选择器焦点');
+  const close = page.getByRole('button', { name: '收起待回复的问题', exact: true });
+  state.interactions = [entry]; publish();
+  await picker.waitFor({ state: 'hidden' });
+  assert.equal(await close.evaluate(button => document.activeElement === button), true, '持焦选择器卸载后焦点交给收起按钮');
+  for (const [id, control] of [['with-close', close], ['with-answer', answer]]) {
+    state.interactions = [entry, { ...other, id }]; publish();
+    await picker.waitFor();
+    await control.focus();
+    state.interactions = [entry]; publish();
+    await picker.waitFor({ state: 'hidden' });
+    assert.equal(await control.evaluate(field => document.activeElement === field), true, '另一请求移除时保留已有焦点 ' + id);
+    assert.equal(await answer.inputValue(), '只保留在手机中的答案');
+  }
   event('desktop-error', { message: '电脑正在处理' });
   await waiting.filter({ hasText: '等待连接后核对' }).waitFor();
   state.interactions = []; publish();
@@ -450,12 +624,17 @@ try {
       assert.equal(state.queue.messages[0].prompt, envelope + '修改队列文字');
       assert.deepEqual(state.queue.messages[0].images, ['/fixture/queued.png']);
       state.queue.messages.push({ id: 'second-row', prompt: '第二条', status: 'queued' }); state.queue.revision += '-new'; publish();
-      await page.getByRole('button', { name: '第 2 条消息更多操作', exact: true }).click();
+      const secondMore = page.getByRole('button', { name: '第 2 条消息更多操作', exact: true });
+      await secondMore.waitFor();
+      // 模拟触屏激活按钮但不先转移焦点，原生弹层记住的是另一条消息的入口。
+      await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).focus();
+      await secondMore.evaluate(button => button.click());
       const queueMenu = page.getByRole('menu', { name: '待执行消息操作', exact: true });
       assert.ok((await page.getByRole('menuitem', { name: '上移消息', exact: true }).boundingBox()).height >= 44);
       await page.keyboard.press('Escape');
       await queueMenu.waitFor({ state: 'hidden' });
-      await page.getByRole('button', { name: '第 2 条消息更多操作', exact: true }).click();
+      assert.ok(await secondMore.evaluate(button => button === document.activeElement), '退出时回到打开菜单的第二条消息');
+      await secondMore.click();
       await page.getByRole('menuitem', { name: '上移消息', exact: true }).click();
       await page.locator('.queue-row').first().getByText('第二条', { exact: true }).waitFor();
       assert.equal(state.queue.messages[0].id, 'second-row');
@@ -511,7 +690,8 @@ try {
       await page.getByRole('menuitemradio',{name:'目标',exact:true}).click();
       await page.getByLabel('希望完成什么',{exact:true}).fill('新聊天等待首轮后设置目标');
       await page.getByPlaceholder('不设预算',{exact:true}).fill('7000');
-      const retryGoal = native && viewport === phone;
+      const reviseGoal = native && viewport === landscape;
+      const retryGoal = native && (viewport === phone || viewport === landscape);
       state.rejectGoal = retryGoal;
       await page.getByRole('button',{name:'设置目标',exact:true}).click();
       if (retryGoal) {
@@ -521,8 +701,35 @@ try {
         await page.getByRole('menuitemradio',{name:'目标',exact:true}).click();
         assert.equal(await page.getByLabel('希望完成什么',{exact:true}).inputValue(), '新聊天等待首轮后设置目标');
         assert.equal(await page.getByPlaceholder('不设预算',{exact:true}).inputValue(), '7000');
-        assert.equal(state.calls.filter(call=>call.method==='PATCH'&&call.path.endsWith('/goal')).length,1);
-        await page.getByRole('button',{name:'设置目标',exact:true}).click();
+        const goalWrites = state.calls.filter(call => call.method === 'PATCH' && call.path.endsWith('/goal'));
+        assert.equal(goalWrites.length, 1);
+        if (reviseGoal) {
+          // 旧目标刚刚落到服务端，修改后的写入失败，自动核对只能读到创建时的旧值。
+          await page.getByLabel('希望完成什么', { exact: true }).fill('改为检查短屏交互');
+          await page.getByPlaceholder('不设预算', { exact: true }).fill('7200');
+          state.goal = { ...goalWrites[0].input, threadId: 'managed-created-goal', tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 2 };
+          state.rejectGoal = true;
+          const beforeEdit = state.calls.length;
+          await page.getByRole('button', { name: '设置目标', exact: true }).click();
+          const panel = page.locator('.goal-panel');
+          await panel.getByRole('button', { name: '保存目标', exact: true }).waitFor();
+          assert.equal(await panel.getByLabel('目标内容', { exact: true }).inputValue(), '改为检查短屏交互');
+          assert.equal(await panel.getByPlaceholder('不设预算', { exact: true }).inputValue(), '7200');
+          assert.equal(await panel.getByRole('alert').innerText(), '目标设置未生效，请核对原聊天。');
+          assert.ok(await panel.getByRole('alert').evaluate(element => document.activeElement === element));
+          const goalCalls = () => state.calls.slice(beforeEdit).filter(call => call.path === goalWrites[0].path);
+          assert.deepEqual(goalCalls().map(call => call.method), ['PATCH', 'GET']);
+          assert.deepEqual(goalCalls()[0].input, { objective: '改为检查短屏交互', tokenBudget: 7200, status: 'active' });
+          const storedGoal = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('codex-mobile-goal-drafts') || '{}')['managed-created-goal']?.input);
+          assert.deepEqual(await storedGoal(), { objective: '新聊天等待首轮后设置目标', tokenBudget: 7000 });
+          await panel.getByRole('button', { name: '保存目标', exact: true }).click();
+          await panel.waitFor({ state: 'hidden' });
+          assert.deepEqual(goalCalls().map(call => call.method), ['PATCH', 'GET', 'PATCH']);
+          assert.deepEqual(goalCalls().at(-1).input, { objective: '改为检查短屏交互', tokenBudget: 7200 });
+          assert.equal(await storedGoal(), undefined);
+        } else {
+          await page.getByRole('button',{name:'设置目标',exact:true}).click();
+        }
       }
       await page.locator('.goal-panel').waitFor({state:'hidden'});
       assert.equal(state.calls.filter(call=>call.method==='POST'&&call.path==='/api/threads').length,2);
@@ -624,11 +831,151 @@ try {
       await page.getByRole('radio',{name:/只读/}).check();
       await page.getByRole('button',{name:'应用权限',exact:true}).click();
       await page.getByRole('button',{name:'关闭访问权限',exact:true}).waitFor({state:'hidden'});
-      await menu(); await page.getByRole('menuitem',{name:'交给子智能体',exact:true}).click();
-      await page.getByLabel('任务内容',{exact:true}).fill('检查合成内容');
-      await page.getByRole('button',{name:'委派任务',exact:true}).click();
-      await page.locator('.delegation-sheet').waitFor({state:'hidden'});
-      assert.ok(state.calls.some(call=>call.path.endsWith('/messages') && call.input.prompt.includes('请创建一个子智能体')));
+      const delegationSheet = page.locator('.delegation-sheet');
+      const taskField = delegationSheet.getByLabel('任务内容', { exact: true });
+      const timing = delegationSheet.getByLabel('处理时间', { exact: true });
+      const executor = delegationSheet.getByLabel('执行者', { exact: true });
+      const delegateButton = delegationSheet.getByRole('button', { name: '委派任务', exact: true });
+      const parentMessages = '/api/threads/managed-created-goal/messages';
+      const queueBeforeDelegation = state.queue;
+      const delegationTurn = { id: 'delegation-turn', status: 'completed', items: ['one', 'two'].map(id => ({
+        id: 'started-' + id, type: 'subAgentActivity', kind: 'started', agentThreadId: id, agentPath: '/root/' + id + '/检查',
+      })) };
+      for (const mode of ['queue', 'now']) {
+        const start = state.calls.length;
+        const submissions = () => state.calls.slice(start).filter(call => call.method === 'POST' && call.path.endsWith('/messages'));
+        const task = mode === 'queue' ? '检查合成内容' : '改由第二位执行者检查';
+        if (mode === 'now') {
+          state.turns = [delegationTurn];
+          publish();
+        }
+        await menu();
+        await page.getByRole('menuitem', { name: '交给子智能体', exact: true }).click();
+        await taskField.fill(task);
+        if (mode === 'now') await executor.selectOption('one');
+        await timing.selectOption({ label: '当前任务之后' });
+        capabilities = { ...nativeWithSharedControls, queue: false };
+        publish();
+        await timing.locator('option[value="queue"]:disabled').waitFor({ state: 'attached' });
+        assert.equal(await timing.inputValue(), 'queue');
+        assert.equal(await taskField.inputValue(), task);
+        assert.ok(await delegateButton.isDisabled());
+        await delegationSheet.locator('form').evaluate(form => form.requestSubmit());
+        assert.equal(submissions().length, 0);
+
+        if (mode === 'queue') {
+          capabilities = nativeWithSharedControls;
+          publish();
+          await timing.locator('option[value="queue"]:enabled').waitFor({ state: 'attached' });
+        } else {
+          assert.equal(await executor.inputValue(), 'one');
+          await executor.selectOption('two');
+          assert.ok(await delegateButton.isDisabled());
+          await timing.selectOption('now');
+          const [first, second] = delegationTurn.items;
+          state.turns = [{ ...delegationTurn, items: [first] }];
+          publish();
+          await executor.locator('option[value="two"]:disabled').waitFor({ state: 'attached' });
+          assert.equal(await executor.inputValue(), 'two');
+          assert.ok(await delegateButton.isDisabled());
+          state.turns = [{ ...delegationTurn, items: [{ ...second, agentPath: '/root/restored/检查' }, first] }];
+          publish();
+          await delegationSheet.locator('#delegation-detail').filter({ hasText: '/root/restored/检查' }).waitFor();
+          assert.equal(await executor.inputValue(), 'two');
+        }
+        assert.equal(await taskField.inputValue(), task);
+        assert.equal(await timing.inputValue(), mode);
+        assert.ok(await delegateButton.isEnabled());
+        assert.equal(submissions().length, 0);
+        let rejectedInput;
+        if (mode === 'now') {
+          // 这次失败由页面路由返回，不会进入合成服务器的请求记录。
+          await page.route(origin + parentMessages, route => {
+            rejectedInput = route.request().postDataJSON();
+            return route.fulfill({ status: 409, json: { message: '合成委派未投递', outcome: 'not-dispatched' } });
+          }, { times: 1 });
+          await delegateButton.click();
+          await delegationSheet.getByRole('alert').filter({ hasText: '合成委派未投递' }).waitFor();
+          assert.equal(await taskField.inputValue(), task);
+          assert.equal(await executor.inputValue(), 'two');
+          assert.equal(await timing.inputValue(), 'now');
+          assert.ok(await delegateButton.isEnabled());
+          assert.equal(submissions().length, 0);
+        }
+        const pending = Promise.withResolvers();
+        await page.route(origin + parentMessages, async route => {
+          await pending.promise;
+          await route.continue();
+        }, { times: 1 });
+        try {
+          await Promise.all([page.waitForRequest(origin + parentMessages), delegateButton.click()]);
+          await delegationSheet.locator('button[type="submit"]:disabled').waitFor();
+          assert.ok(await taskField.isDisabled() && await executor.isDisabled() && await timing.isDisabled());
+          await delegationSheet.locator('form').evaluate(form => form.requestSubmit());
+        } finally {
+          pending.resolve();
+        }
+        await delegationSheet.waitFor({ state: 'hidden' });
+        const sent = submissions();
+        assert.deepEqual(sent.map(call => [call.path, call.input.mode]), [[parentMessages, mode]]);
+        assert.equal(sent[0].input.steer, mode === 'now' ? true : undefined);
+        assert.ok(sent[0].input.prompt.endsWith(task));
+        if (mode === 'queue') assert.match(sent[0].input.prompt, /请创建一个子智能体/);
+        else {
+          assert.notEqual(rejectedInput.requestId, sent[0].input.requestId);
+          assert.deepEqual({ ...rejectedInput, requestId: sent[0].input.requestId }, sent[0].input);
+          assert.match(sent[0].input.prompt, /子对话 ID：two/);
+          assert.ok(sent[0].input.prompt.includes('/root/restored/检查'));
+        }
+        state.queue = queueBeforeDelegation;
+      }
+      // 首次核对挂起时，实际输入事件会使旧回执失去面板归属，迟到成功不能关闭新编辑。
+      await menu();
+      await page.getByRole('menuitem', { name: '交给子智能体', exact: true }).click();
+      await taskField.fill('旧委派任务');
+      const receipt = page.locator('.composer-status').filter({ hasText: '电脑已回执，等待正文同步' });
+      const releaseDelegationLookup = Promise.withResolvers();
+      // 页面直接返回 503，按拦截到的请求计数，连意外重发和重复核对也要计入。
+      const delegationRequests = [];
+      const lookupUrl = origin + '/api/operations?ids=*';
+      const messageUrl = origin + '/api/threads/*/messages';
+      const loseReceipt = route => {
+        delegationRequests.push(route.request());
+        return route.fulfill({ status: 503, json: { message: '委派回执丢失' } });
+      };
+      const recoverReceipt = async route => {
+        delegationRequests.push(route.request());
+        const id = new URL(route.request().url()).searchParams.get('ids');
+        await releaseDelegationLookup.promise;
+        return route.fulfill({ json: { operations: [], results: [{ id, target: 'managed-created-goal', kind: 'message', phase: 'accepted' }] } });
+      };
+      try {
+        await page.route(messageUrl, loseReceipt);
+        await page.route(lookupUrl, recoverReceipt);
+        await Promise.all([page.waitForRequest(lookupUrl), delegateButton.click()]);
+        const { requestId, prompt } = delegationRequests[0].postDataJSON();
+        assert.ok(requestId && prompt.endsWith('旧委派任务'));
+        await delegationSheet.getByRole('status').filter({ hasText: '此前操作结果待确认' }).waitFor();
+        await receipt.waitFor({ state: 'detached' });
+        await taskField.fill('编辑后的委派任务');
+        assert.ok(await delegateButton.isDisabled());
+        releaseDelegationLookup.resolve();
+        await receipt.waitFor({ state: 'attached' });
+        await delegationSheet.locator('button[type="submit"]:enabled').waitFor();
+        assert.equal(await taskField.inputValue(), '编辑后的委派任务');
+        await delegationSheet.getByRole('button', { name: '关闭子智能体指派' }).click();
+        await delegationSheet.waitFor({ state: 'hidden' });
+        assert.deepEqual(delegationRequests.map(request => [request.method(), request.url()]), [
+          ['POST', origin + parentMessages], ['GET', origin + '/api/operations?ids=' + requestId],
+        ]);
+      } finally {
+        releaseDelegationLookup.resolve();
+        await page.unroute(lookupUrl, recoverReceipt);
+        await page.unroute(messageUrl, loseReceipt);
+      }
+      capabilities = nativeWithSharedControls;
+      state.turns = [{ ...delegationTurn, items: [] }];
+      publish();
       state.turns=[]; publish();
       for (const label of ['合成插件','合成标签页']) {
         await menu(); await page.getByRole('menuitem',{name:'添加上下文',exact:true}).click();
@@ -676,7 +1023,18 @@ try {
       await page.locator('.thread-management').waitFor({state:'hidden'});
       await page.getByRole('button',{name:'对话更多操作',exact:true}).click();
       await page.getByRole('menuitem',{name:'管理聊天',exact:true}).click();
-      await page.getByRole('button',{name:'删除聊天',exact:true}).click();
+      const deleteThread = page.getByRole('button', { name: '删除聊天', exact: true });
+      await deleteThread.click();
+      const cancelDelete = page.getByRole('group', { name: '确认删除聊天' }).getByRole('button', { name: '取消', exact: true });
+      assert.ok(await cancelDelete.evaluate(button => {
+        const bounds = button.getBoundingClientRect();
+        const panel = button.closest('.thread-management').getBoundingClientRect();
+        return document.activeElement === button && bounds.top >= Math.max(panel.top, 0) - 1
+          && bounds.bottom <= Math.min(panel.bottom, innerHeight) + 1;
+      }), '展开删除警告后，取消按钮应获得焦点并完整显示在面板内');
+      await cancelDelete.press('Enter');
+      assert.ok(await deleteThread.evaluate(button => document.activeElement === button), '取消后返回删除入口');
+      await deleteThread.press('Enter');
       assert.equal(state.calls.filter(call=>call.query==='?action=delete').length,0);
       await page.getByRole('button',{name:'确认删除',exact:true}).click();
       await page.locator('.thread-management').waitFor({state:'hidden'});
@@ -828,17 +1186,21 @@ try {
       assert.equal(await page.locator('.chat-pane').evaluate(element => getComputedStyle(element).borderRadius), '12px 0px 0px 12px', '聊天面板在各窗口尺寸保持相同左侧圆角');
       assert.equal(await page.locator('form.composer').evaluate(element => getComputedStyle(element).borderRadius), '16px', '桌面输入框使用紧凑圆角');
       const more = page.getByRole('button', { name: '第 2 条消息更多操作', exact: true });
-      await more.click();
+      await more.press('Enter');
       const menu = page.getByRole('menu', { name: '待执行消息操作', exact: true });
       await menu.waitFor();
       if (viewport.width === 880) for (const button of await menu.getByRole('menuitem').all()) assert.ok((await button.boundingBox()).height >= 44, '浮层菜单触摸高度达到 44px');
       await page.keyboard.press('ArrowDown');
-      assert.equal(await page.getByRole('menuitem', { name: '上移消息' }).evaluate(element => element === document.activeElement), true);
+      assert.ok(await menu.getByRole('menuitem', { name: '上移消息' }).evaluate(focusedMenuItemVisible), '下移焦点后上移消息操作完整可见');
       await page.keyboard.press('Escape');
       await menu.waitFor({ state: 'hidden' });
       await page.waitForFunction(() => document.querySelector('[aria-label="第 2 条消息更多操作"]')?.getAttribute('aria-expanded') === 'false');
       assert.equal(await more.getAttribute('aria-expanded'), 'false');
+      assert.ok(await more.evaluate(button => button === document.activeElement), '退出队列菜单后焦点回到原消息入口');
+      assert.equal(state.queue.messages[1].id, 'desktop-second', '导航不能调整队列顺序');
       await more.click();
+      assert.ok(await menu.getByRole('menuitem', { name: '编辑消息' }).evaluate(focusedMenuItemVisible),
+        '重开队列菜单时焦点回到首个可用操作');
       await page.getByRole('menuitem', { name: '上移消息' }).click();
       await rows.first().getByText('第二条待执行消息', { exact: true }).waitFor();
       assert.equal(state.queue.messages[0].id, 'desktop-second');
@@ -936,6 +1298,8 @@ try {
     try {
       await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
+      if (viewport === phone || viewport.width === 880) await checkSettingsRetry(page, desktop);
+      if (!desktop || viewport.width === 880) await checkGoalRetry(page);
       if (!desktop || viewport.width === 880) await checkEditingRequest(page, context, desktop, viewport);
       if (viewport === phone || viewport.width === 880) await checkRequestRecovery(page);
       await composer.fill('保留普通消息草稿');
@@ -974,28 +1338,36 @@ try {
       assert.equal(replies.length, 1);
       assert.deepEqual(replies[0].input.answers, { 'layout-answer': ['请保留已填写的答案。'] });
       assert.equal(await composer.innerText(), desktop ? '问题打开时仍可编辑普通草稿' : '保留普通消息草稿');
+      if (viewport === landscape) {
+        await composer.blur();
+        await page.setViewportSize({ width: 568, height: 240 });
+        await checkLongApproval(page);
+      }
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
     finally { result.calls = state.calls; results.push(result); await context.close(); }
   }
-  // 同一套共享组件覆盖窄手机、横屏、短桌面；不向真实聊天提交。
-  for (const [viewport, desktop] of [
-    [phone, false], [landscape, false], [{ width: 880, height: 580 }, true],
-    [{ width: 1440, height: 900 }, true],
+  // 同一套合成快照覆盖手机、普通 PC 网页和桌面工作区。
+  for (const [viewport, entry] of [
+    [phone, 'mobile'], [landscape, 'mobile'], [{ width: 1280, height: 800 }, 'web'],
+    [{ width: 880, height: 580 }, 'desktop'], [{ width: 1440, height: 900 }, 'desktop'],
   ]) {
+    const desktop = entry === 'desktop';
+    const mobile = entry === 'mobile';
     Object.assign(capabilities, { native: true, interactions: true, asyncReplies: true, queue: true, queueEdit: true });
     const question = id => ({ id, turnId: 'interaction-turn', kind: 'questions', title: '问题', message: '', replySupported: true,
       questions: [{ id: 'answer', question: id === 'first' ? '先处理哪个细节？' : '第二项需要补充什么？', options: [] }] });
     const reference = '[引用聊天](codex://threads/reference-chat)\n\n';
     state = { calls: [], streams: new Map(), interactions: [question('first'), question('second')], turns: [],
       queue: { revision: 'details-1', messages: [{ id: 'details-row', prompt: reference + '原队列正文', status: 'queued' }] } };
-    const context = await browser.newContext({ viewport, isMobile: !desktop, hasTouch: !desktop,
+    const context = await browser.newContext({ viewport, isMobile: mobile, hasTouch: mobile,
       colorScheme: desktop ? 'dark' : 'light', serviceWorkers: 'block', reducedMotion: 'reduce' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     const page = await context.newPage(); page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
-    const result = { viewport, desktop, ids: ['DETAIL-STATE-001'], status: 'passed' };
+    const result = { viewport, desktop, entry, ids: ['DETAIL-STATE-001'], status: 'passed' };
+    const address = origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : '');
     try {
-      await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
+      await page.goto(address);
       const picker = page.getByLabel('切换请求');
       await picker.waitFor();
       await page.getByRole('textbox', { name: '你的回复', exact: true }).fill('第一项未发送草稿');
@@ -1004,10 +1376,10 @@ try {
       await picker.selectOption('first');
       assert.equal(await picker.evaluate(element => element === document.activeElement), true, '切请求后保留选择器焦点');
       assert.equal(await page.getByRole('textbox', { name: '你的回复', exact: true }).inputValue(), '第一项未发送草稿');
-      if (!desktop) assert.ok((await picker.boundingBox()).height >= 44, '手机请求选择器保留44px触控范围');
+      if (mobile) assert.ok((await picker.boundingBox()).height >= 44, '手机请求选择器保留44px触控范围');
       assert.equal(await page.locator('.queue-toggle').count(), 0);
       assert.ok(await page.locator('.queue-row').isVisible(), '问题展开时队列消息仍可直接操作');
-      if (!desktop) {
+      if (mobile) {
         const bounds = await page.locator('.message-queue').boundingBox();
         assert.ok(bounds.height >= 44 && bounds.height <= 90, '手机作答时队列保持可操作且不挤占问题区域');
       }
@@ -1017,27 +1389,44 @@ try {
       const editor = page.getByRole('textbox', { name: '待执行内容', exact: true });
       assert.equal(await editor.inputValue(), '原队列正文', '引用保持标签，不暴露到正文编辑器');
       await editor.fill('保留当前编辑内容');
+      const save = page.getByRole('button', { name: '保存', exact: true });
+      const copy = page.getByRole('button', { name: '复制修改', exact: true });
+      const queueCalls = () => state.calls.filter(call => call.path.endsWith('/queue'));
+      const beforeEdit = queueCalls().length;
+      capabilities.queueEdit = false;
+      publish();
+      await copy.click();
+      await page.getByText(/已复制修改|请手动复制选中的文字/).waitFor();
+      assert.equal(await editor.inputValue(), '保留当前编辑内容');
+      assert.ok(await save.isDisabled(), '编辑权限撤销后只能保留或复制本地修改');
+      capabilities.queueEdit = true;
+      publish();
+      await copy.waitFor({ state: 'hidden' });
+      assert.ok(await save.isEnabled(), '同版恢复后允许手动保存');
       state.queue.messages.push({ id: 'new-row', prompt: '另一条消息', status: 'queued' });
       state.queue.revision = 'details-2'; publish();
       const recover = page.getByRole('button', { name: '保留输入，继续编辑', exact: true });
       await recover.waitFor();
       assert.equal(await editor.inputValue(), '保留当前编辑内容');
-      assert.equal(await page.getByRole('button', { name: '保存', exact: true }).isEnabled(), false);
+      assert.ok(await save.isDisabled(), '换版后需再次确认');
       await recover.click();
-      await page.getByRole('button', { name: '保存', exact: true }).click();
-      await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+      assert.equal(queueCalls().length, beforeEdit, '撤权、复制、恢复和采用新版都不额外读写队列');
+      await save.click();
+      await editor.waitFor({ state: 'hidden' });
       assert.equal(state.queue.messages[0].prompt, reference + '保留当前编辑内容');
-      const editCall = state.calls.find(call => call.input?.action === 'edit');
-      assert.equal(editCall.input.revision, 'details-2', '明确核对后使用最新修订');
+      const edits = queueCalls().slice(beforeEdit);
+      assert.equal(edits.length, 1, '手动保存只提交一次');
+      assert.equal(edits[0].method, 'POST');
+      assert.deepEqual(edits[0].input, { action: 'edit', messageId: 'details-row', prompt: reference + '保留当前编辑内容', revision: 'details-2' });
       await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).click();
       await page.getByRole('menuitem', { name: '编辑消息', exact: true }).click();
       await editor.fill('目标消失也保留可复制文字');
       state.queue.messages.shift(); state.queue.revision = 'details-3'; publish();
       await page.getByText('消息已执行或移除', { exact: true }).waitFor();
-      await page.getByRole('button', {name: '复制修改', exact:true}).click();
+      await copy.click();
       await page.getByText(/已复制修改|请手动复制选中的文字/).waitFor();
       assert.equal(await editor.inputValue(), '目标消失也保留可复制文字');
-      assert.equal(await page.getByRole('button', { name: '保存', exact: true }).isEnabled(), false);
+      assert.ok(await save.isDisabled());
       await page.getByRole('button', { name: '取消', exact: true }).click();
       await page.locator('dialog[open]').waitFor({ state: 'hidden' });
       const previousCapabilities = capabilities;
@@ -1074,8 +1463,22 @@ try {
       const field = page.getByRole('textbox', { name: '消息内容', exact: true });
       await field.fill('长按后立即发送');
       const before = state.calls.filter(call => call.path.endsWith('/messages')).length;
-      await page.getByRole('button', { name: '加入队列', exact: true }).click({ delay: 600 });
-      await page.getByRole('menuitem', { name: '立即发送', exact: true }).click();
+      const enqueue = page.getByRole('button', { name: '加入队列', exact: true, disabled: false });
+      const choices = page.getByRole('menu', { name: '发送方式', exact: true });
+      await enqueue.press('ArrowDown');
+      await choices.waitFor();
+      await page.keyboard.press('End');
+      const immediate = choices.getByRole('menuitem', { name: '立即发送', exact: true });
+      assert.ok(await immediate.evaluate(focusedMenuItemVisible), '按 End 后立即发送操作获得焦点且完整可见');
+      await page.keyboard.press('Escape');
+      await choices.waitFor({ state: 'hidden' });
+      assert.ok(await enqueue.evaluate(button => button === document.activeElement), '退出发送方式后焦点回到发送按钮');
+      assert.equal(await field.innerText(), '长按后立即发送');
+      assert.equal(state.calls.filter(call => call.path.endsWith('/messages')).length, before, '选择发送方式后退出不投递');
+      await enqueue.click({ delay: 600 });
+      assert.ok(await choices.getByRole('menuitem', { name: '加入队列' }).evaluate(focusedMenuItemVisible),
+        '长按重新打开发送方式时聚焦首项');
+      await immediate.click();
       await page.waitForFunction(() => !document.querySelector('.composer-input')?.innerText.trim());
       const sent = state.calls.filter(call => call.path.endsWith('/messages')).slice(before);
       assert.equal(sent.length, 1);
@@ -1111,13 +1514,67 @@ try {
       await page.locator('dialog[open]').waitFor({ state: 'hidden' });
       assert.equal(await menuTrigger.evaluate(element => element === document.activeElement), true);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
-      await page.screenshot({ path: path.join(output, `detail-state-${desktop ? 'desktop' : 'mobile'}-${viewport.width}.png`), animations: 'disabled' });
+      await page.screenshot({ path: path.join(output, `detail-state-${entry}-${viewport.width}.png`), animations: 'disabled' });
       if (await menuTrigger.getAttribute('aria-expanded') === 'false') await menuTrigger.press('Enter');
       await page.getByRole('menuitem', { name: '管理聊天', exact: true }).click();
       await page.getByRole('button', { name: '标为未读并返回列表', exact: true }).click();
       await page.waitForFunction(() => !new URL(location.href).searchParams.get('thread'));
       const readCalls = state.calls.filter(call => call.query === '?action=read');
       assert.deepEqual(readCalls.map(call => call.input), [{ read: false }]);
+
+      // 在同一页面往返两份草稿，保留原聊天可重试的文件和子对话的选图提示。
+      state.interactions = [];
+      state.turns = [{ id: 'attachment-turn', status: 'completed', items: [{
+        id: 'attachment-link', type: 'subAgentActivity', kind: 'started', agentThreadId: 'attachment-child', agentPath: '/root/附件核对',
+      }] }];
+      await page.goto(address);
+      const activity = page.locator('.conversation .tool-card[data-history-row="activity:attachment-link"]');
+      await activity.locator('summary').click();
+      const imagePicker = page.getByLabel('选择发送的图片', { exact: true });
+      const alert = page.locator('.image-upload-error[role="alert"]');
+      const retry = page.getByRole('button', { name: '重试上传：synthetic.png', exact: true });
+      const send = page.getByRole('button', { name: '发送消息', exact: true, disabled: false });
+      const uploadError = '有图片尚未上传，请重试或移除后发送。';
+      const selectionError = '请选择 PNG、JPEG、WebP 或 GIF 图片。';
+      const start = state.calls.length;
+      let uploads = 0;
+      await page.route(origin + '/api/images', route => {
+        uploads += 1;
+        if (uploads === 1) return route.fulfill({ status: 503, json: { message: '合成图片上传失败' } });
+        return route.continue();
+      });
+      await field.fill('原聊天附图');
+      await send.waitFor();
+      await imagePicker.setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: image });
+      await retry.waitFor();
+      assert.equal(await alert.innerText(), uploadError);
+      assert.ok(await page.getByRole('button', { name: '发送消息', exact: true }).isDisabled(), '上传失败时不能提交半份草稿');
+      await activity.getByRole('link', { name: /attachment-child/ }).click();
+      await page.waitForURL(url => url.searchParams.get('thread') === 'attachment-child');
+      await page.getByRole('heading', { name: 'Mobile 新建验收', exact: true }).waitFor();
+      assert.equal(await alert.count(), 0, '子对话不继承原聊天的上传失败');
+      await field.fill('子对话仅文字');
+      await imagePicker.setInputFiles({ name: 'invalid.bmp', mimeType: 'image/bmp', buffer: Buffer.from('BM') });
+      assert.equal(await alert.innerText(), selectionError);
+      assert.equal(await page.locator('.draft-image').count(), 0);
+      await send.waitFor();
+      await page.goBack();
+      await retry.waitFor();
+      assert.equal(await field.innerText(), '原聊天附图');
+      assert.equal(await alert.innerText(), uploadError, '子对话的格式提示不能遮住原聊天的上传失败');
+      assert.equal(uploads, 1, '切换和无效选图都不触发上传');
+      await retry.click();
+      await page.locator(`.draft-image img[data-image-id="${imageId}"]`).waitFor();
+      await send.waitFor();
+      assert.equal(await alert.count(), 0);
+      await page.goForward();
+      await alert.waitFor();
+      assert.equal(await field.innerText(), '子对话仅文字');
+      assert.equal(await alert.innerText(), selectionError, '原聊天重试成功不清除子对话的提示');
+      assert.equal(await page.locator('.draft-image').count(), 0);
+      assert.equal(uploads, 2, '手动重试只增加一次上传');
+      assert.equal(state.calls.slice(start).filter(call => call.method === 'POST' &&
+        (call.path.endsWith('/messages') || call.path.endsWith('/queue') || call.path === '/api/threads')).length, 0);
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
     finally { result.calls = state.calls; results.push(result); await context.close(); }
   }

@@ -3,6 +3,7 @@ import path from 'node:path';
 import http from 'node:http';
 import assert from 'node:assert/strict';
 import { chromium, webkit } from 'playwright-core';
+import { focusedMenuItemVisible } from './menu-focus.mjs';
 
 // 本地模拟复用真实构建页面；HTTP、SSE、存储和附件仅使用合成资料。
 const webRoot = path.resolve('dist/mobile');
@@ -58,6 +59,7 @@ const server = http.createServer(async (request, response) => {
     calls.push({ scenario: scenario.name, viewport: scenario.width, method: request.method,
       path: url.pathname, query: url.search, input, contract: request.headers['x-codex-mobile-contract'] });
     const currentCapabilities = { ...capabilities, desktopNavigation: !!scenario.desktopNavigation, contextReferences: !!scenario.references || !!scenario.desktopChat,
+      ...(scenario.composerMenu ? { settings: true } : {}),
       ...(scenario.historyOnly ? { native: false, readLive: false, send: false, create: false, images: false, modelSelection: false } : {}) };
     if (url.pathname === '/api/session') return json({ capabilities: currentCapabilities });
     if (scenario.desktopChat && url.pathname.startsWith('/api/usage')) return json({ message: '合成用量暂不可用，请重试。' }, 503);
@@ -69,6 +71,7 @@ const server = http.createServer(async (request, response) => {
     if (url.pathname === '/api/operations') {
       if (scenario.operationFailure) return json({ message: '隔离网络失败' }, 503);
       const value = { operations: [] };
+      if (scenario.closeUnknown) value.operations.push({ id: 'saved-operation-0002', target: 'other-chat', kind: 'message', phase: 'unknown' });
       if (url.searchParams.has('ids') && !scenario.oldServer) {
         value.results = url.searchParams.get('ids').split(',').map(id => scenario.terminal
           ? { id, kind: scenario.restoreCreation ? 'create' : 'message', target: scenario.restoreCreation ? 'new:' + project.projectId : scenario.other ? 'other-chat' : source.id,
@@ -80,10 +83,14 @@ const server = http.createServer(async (request, response) => {
       return json(value);
     }
     if (url.pathname === '/api/operations/' + savedId && request.method === 'POST') {
+      if (scenario.closeFailure) return json({ message: '当前聊天结束等待失败' }, 503);
       scenario.closed = true;
       return json({ closed: true });
     }
-    if (url.pathname === '/api/projects') return json({ projects: scenario.desktopChat || url.searchParams.has('threadId') ? [project, ...(scenario.desktopHistory ? [{ projectId: 'older-project', label: '较早项目', path: '/fixture/older' }] : [])] : [], capabilities: currentCapabilities });
+    if (url.pathname === '/api/projects') {
+      if (scenario.pendingCreation && !url.search) currentCapabilities.create = scenario.create;
+      return json({ projects: scenario.desktopChat || url.searchParams.has('threadId') ? [project, ...(scenario.desktopHistory ? [{ projectId: 'older-project', label: '较早项目', path: '/fixture/older' }] : [])] : [], capabilities: currentCapabilities });
+    }
     if (url.pathname === '/api/context') {
       if (scenario.contextFailure) return json({ message: '隔离文件查询暂时失败' }, 503);
       return json({ mode: 'references', plugins: [], browserTabs: [],
@@ -161,7 +168,12 @@ const server = http.createServer(async (request, response) => {
         }],
       }] : scenario.connectionRecovery ? [{ id: 'recovery-turn', status: 'completed', items: [
         { id: 'recovery-answer', type: 'agentMessage', text: '连接恢复时保留的完整正文。' },
-      ] }] : [];
+      ] }] : scenario.conversationFind ? Array.from({ length: 32 }, (_, index) => ({
+        id: 'find-turn-' + index, status: 'completed', items: [
+          { id: 'find-q-' + index, type: 'userMessage', content: [{ type: 'text', text: '查找样例 提问 ' + index }] },
+          { id: 'find-a-' + index, type: 'agentMessage', text: '查找样例 回复 ' + index },
+        ],
+      })) : [];
       const snapshot = { thread, turns, nextCursor: null, connection: scenario.historyOnly ? 'history' : 'live',
         capabilities: { ...currentCapabilities, ...(scenario.failedCreation && thread.id === 'fixture-created' ? { send: false } : {}) },
         ...(scenario.question === 'shared' ? {} : { syncMode: 'desktop-poll' }),
@@ -170,7 +182,7 @@ const server = http.createServer(async (request, response) => {
       if (scenario.messageHandoff) scenario.publishMessages = items => response.write('event: snapshot\ndata: ' + JSON.stringify({
         ...snapshot, turns: [{ id: 'handoff-turn', status: 'completed', items }],
       }) + '\n\n');
-      if (scenario.desktopChat) {
+      if (scenario.desktopChat || (scenario.conversationFind && scenario.desktopLayout)) {
         scenario.desktopStream = response;
         scenario.desktopSnapshot = snapshot;
       }
@@ -187,9 +199,16 @@ const server = http.createServer(async (request, response) => {
       }
       return;
     }
+    if (scenario.hookFailures?.delete(url.pathname)) return json({ message: '合成请求失败' }, 503);
     if (url.pathname.endsWith('/open')) return scenario.desktopNavigation ? json({ ok: true }) : json({ message: '未开放桌面导航' }, 503);
-    if (url.pathname.endsWith('/hooks')) return json({ mode: 'read-only', pendingReview: null,
-      sources: [{ label: '合成项目配置', path: '/fixture/project/.codex/hooks.json', config: { hooks: { SessionStart: [] } } }], issues: [] });
+    if (url.pathname.endsWith('/hooks')) {
+      const sources = [{ label: '合成项目配置', path: '/fixture/project/.codex/hooks.json', config: { hooks: { SessionStart: [] } } }];
+      if (scenario.lateHooks) {
+        await scenario.lateHooks.promise;
+        for (let i = 1; i <= 16; i++) sources.push({ ...sources[0], label: '合成项目的长路径配置来源 '.repeat(3) + i, path: '/fixture/' + i + '/.codex/hooks.json' });
+      }
+      return json({ mode: 'read-only', pendingReview: null, sources, issues: [] });
+    }
     if (url.pathname.endsWith('/history')) return json({ thread: source, turns: [], nextCursor: null });
     if (url.pathname.endsWith('/messages')) {
       if (scenario.messageHandoff) {
@@ -237,7 +256,7 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 
 async function pageFor(viewport, engine = browser) {
-  const context = await engine.newContext({ viewport, hasTouch: true, isMobile: viewport.width < 900,
+  const context = await engine.newContext({ viewport, hasTouch: scenario.hasTouch ?? true, isMobile: viewport.width < 900,
     serviceWorkers: scenario.webUpgrade ? 'allow' : 'block', reducedMotion: 'reduce' });
   await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   if (scenario.local) await context.addInitScript(({ target, requestId, current, once }) => {
@@ -322,6 +341,78 @@ async function verifyConnectionRecovery(page) {
   assert.deepEqual(writes, [], '所有恢复只读，不重发unknown或创建聊天');
 }
 
+async function verifyConversationFind(page) {
+  await page.goto(origin + '/?thread=' + source.id + (scenario.desktopLayout ? '&workspace=desktop' : ''));
+  await page.locator('[data-history-row="find-a-31"]').waitFor();
+  const trigger = page.getByRole('button', { name: scenario.desktopLayout ? '筛选我的提问' : '对话更多操作', exact: true });
+  await trigger.click();
+  if (scenario.desktopLayout) {
+    await page.getByRole('button', { name: '全部正文', exact: true }).click();
+  } else {
+    await page.getByRole('menuitem', { name: '查找当前对话', exact: true }).click();
+  }
+  const search = page.getByRole('searchbox', { name: '搜索对话内容' });
+  const list = page.locator('.find-results');
+  const current = list.locator('.match-current');
+  await current.filter({ hasText: '回复 31' }).waitFor();
+  for (const scope of ['全部正文', '我的提问']) {
+    assert.ok(await list.evaluate(element => {
+      element.scrollTop = element.scrollHeight;
+      return element.scrollTop > element.firstElementChild.offsetHeight;
+    }), '先将高亮行滚出视野，保持键盘选择不变');
+    if (scope === '全部正文') {
+      await search.fill('查找样例');
+      await current.locator('mark').waitFor();
+    } else {
+      await page.getByRole('button', { name: scope, exact: true }).click();
+      await current.filter({ hasText: '提问 31' }).waitFor();
+    }
+    assert.ok(await list.evaluate(element => element.scrollTop <= 1), scope + '首条命中应回到可视区');
+  }
+  await search.press('ArrowDown');
+  const selected = page.getByRole('listbox', { name: '对话查找结果' }).getByRole('option', { selected: true });
+  await selected.filter({ hasText: '提问 30' }).waitFor();
+  assert.ok(await search.evaluate(element => element === document.activeElement), '移动高亮时保留查找框焦点');
+  assert.equal(await search.getAttribute('aria-activedescendant'), await selected.getAttribute('id'));
+  assert.equal(await current.getAttribute('id'), await selected.getAttribute('id'));
+  await search.press('ArrowUp');
+  await search.press('Enter');
+  await page.locator('[data-history-row="find-q-31"].reading-hit').waitFor();
+  assert.ok(await trigger.evaluate(element => element === document.activeElement), '定位后回到原查找入口');
+  const back = page.getByRole('button', { name: '回到刚才' });
+  if (scenario.desktopLayout) {
+    const snapshot = scenario.desktopSnapshot;
+    scenario.desktopStream.write('event: snapshot\ndata: ' + JSON.stringify({ ...snapshot, turns: [...snapshot.turns, {
+      id: 'find-turn-32', status: 'completed', items: [
+        { id: 'find-q-32', type: 'userMessage', content: [{ type: 'text', text: '查找样例 提问 32' }] },
+      ],
+    }] }) + '\n\n');
+    await page.getByRole('button', { name: '定位提问 查找样例 提问 32', exact: true }).waitFor();
+    await page.keyboard.press('Enter');
+    await selected.filter({ hasText: '提问 30' }).waitFor();
+    assert.equal(await search.getAttribute('aria-activedescendant'), await selected.getAttribute('id'));
+    await search.press('Escape');
+    assert.ok(await trigger.evaluate(element => element === document.activeElement), '重开后退出仍回到提问导航');
+    await page.locator('[data-history-row="find-q-31"].reading-hit').waitFor();
+    const tick = page.getByRole('button', { name: '定位提问 查找样例 提问 30', exact: true });
+    await tick.click();
+    await page.locator('[data-history-row="find-q-30"].reading-hit').waitFor();
+    assert.equal(await tick.getAttribute('aria-current'), 'location');
+    const scroller = page.locator('.conversation-scroll');
+    const position = await scroller.evaluate(element => element.scrollTop);
+    await back.press('Control+f');
+    await search.waitFor();
+    assert.equal(await back.count(), 0, '查找期间隐藏返回按钮');
+    await search.press('Escape');
+    assert.ok(await back.evaluate(element => document.activeElement === element), '从回到刚才打开查找，退出后仍能用键盘返回');
+    assert.equal(await scroller.evaluate(element => element.scrollTop), position);
+    assert.equal(await tick.getAttribute('aria-current'), 'location');
+    await page.keyboard.press('Enter');
+    await page.locator('.rail-tick[aria-current="location"][aria-label="定位提问 查找样例 提问 32"]').waitFor();
+  } else await back.click();
+  await page.locator('.reading-hit').waitFor({ state: 'detached' });
+}
+
 async function verifyHistoryReturn(page) {
   await page.goto(origin);
   await page.getByRole('button', { name: '搜索聊天', exact: true }).click();
@@ -353,8 +444,11 @@ async function verifyComposerMenu(page) {
   await page.goto(origin + '/?thread=' + source.id);
   const input = page.getByRole('textbox', { name: '消息内容' });
   await input.fill('打开菜单时保留草稿');
-  await page.getByRole('button', { name: '更多操作', exact: true }).click();
+  const trigger = page.getByRole('button', { name: '更多操作', exact: true });
+  await trigger.click();
   const addPhoto = page.getByRole('menuitem', { name: '添加照片' });
+  const menu = page.locator('#composer-menu');
+  const mouseOnly = scenario.hasTouch === false;
   const codeHeader = page.locator('.md-editor-code-head');
   await codeHeader.waitFor({ state: 'attached' });
   const photoBounds = await addPhoto.boundingBox();
@@ -371,9 +465,67 @@ async function verifyComposerMenu(page) {
   }, point);
   assert.ok(layers.includesHeader, '测试点必须实际与代码块标题重叠');
   assert.ok(layers.menuOnTop, '重叠处的点击必须由添加内容菜单接收');
-  await page.screenshot({ path: path.join(output, 'composer-menu-open-' + scenario.width + '.png') });
-  const [picker] = await Promise.all([page.waitForEvent('filechooser'), addPhoto.click()]);
-  await picker.setFiles([]);
+  if (!mouseOnly) await page.screenshot({ path: path.join(output, 'composer-menu-open-' + scenario.width + '.png') });
+  const plan = menu.getByRole('menuitemradio', { name: '规划', disabled: false });
+  await plan.waitFor();
+  assert.ok(await addPhoto.evaluate(focusedMenuItemVisible), '打开菜单后首个操作须聚焦在完整可见、可点击的菜单项上');
+  if (scenario.width === 874) {
+    assert.ok(await plan.evaluate(button => button.getBoundingClientRect().bottom >
+      button.closest('[role="menu"]').getBoundingClientRect().bottom), '短横屏应有需要滚动才能看到的可用项');
+  }
+  for (const [key, item] of [['End', plan], ['ArrowDown', addPhoto], ['ArrowUp', plan], ['Home', addPhoto]]) {
+    await page.keyboard.press(key);
+    assert.ok(await item.evaluate(focusedMenuItemVisible), key + ' 后焦点须落在完整可见、可点击的菜单项上');
+    if (key === 'End' && (scenario.width === 402 || mouseOnly)) {
+      const initial = page.viewportSize();
+      assert.equal(await menu.evaluate(element => element.scrollTop), 0, '缩窗前完整显示菜单');
+      await page.setViewportSize(mouseOnly ? { width: 1024, height: 320 } : { width: 874, height: 402 });
+      await page.waitForFunction(() => document.querySelector('#composer-menu')?.scrollTop > 0);
+      assert.ok(await plan.evaluate(focusedMenuItemVisible), '缩窗或转横屏后原焦点项仍完整可见且中心可点击');
+      await page.setViewportSize(initial);
+      await page.waitForFunction(() => document.querySelector('#composer-menu')?.scrollTop === 0);
+      assert.ok(await plan.evaluate(focusedMenuItemVisible), '恢复高度后保留同一焦点项');
+    }
+  }
+  await page.keyboard.press('Escape');
+  await menu.waitFor({ state: 'detached' });
+  assert.ok(await trigger.evaluate(button => button === document.activeElement), '退出后焦点回到原入口');
+  await page.keyboard.press('Enter');
+  await addPhoto.waitFor();
+  if (mouseOnly) {
+    const backdrop = page.locator('.composer-menu-backdrop');
+    assert.equal(await page.evaluate(() => matchMedia('(any-pointer: coarse)').matches), false, '使用纯键鼠环境');
+    assert.equal(await page.locator('.desktop-workspace').count(), 0, '普通 PC 网页不启用桌面工作区');
+    assert.ok(await addPhoto.evaluate(focusedMenuItemVisible), '键盘重开后首项聚焦且可点击');
+    await backdrop.click();
+    await menu.waitFor({ state: 'detached' });
+    await backdrop.waitFor({ state: 'detached' });
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+    assert.equal(await input.innerText(), '打开菜单时保留草稿');
+
+    await trigger.click();
+    await addPhoto.waitFor();
+    // 点击输入框会冒泡关闭菜单，单独移焦才能验证菜单外的 Escape。
+    await input.focus();
+    await page.setViewportSize({ width: 1024, height: 320 });
+    await page.waitForFunction(() => {
+      const panel = document.querySelector('#composer-menu');
+      return panel && panel.scrollHeight > panel.clientHeight;
+    });
+    assert.ok(await input.evaluate(field => field === document.activeElement), '菜单高度变化不抢回已移走的焦点');
+    assert.ok(await page.getByRole('button', { name: '收起更多操作', exact: true }).isVisible());
+    await page.keyboard.press('Escape');
+    await menu.waitFor({ state: 'detached' });
+    await backdrop.waitFor({ state: 'detached' });
+    assert.ok(await input.evaluate(field => field === document.activeElement), '菜单外退出不抢走输入焦点');
+    await page.setViewportSize({ width: 1024, height: 480 });
+    await page.waitForFunction(() => document.querySelector('.app-shell').clientHeight === 480);
+    assert.ok(await input.evaluate(field => field === document.activeElement), '菜单外退出后调整窗口仍保留输入焦点');
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+  } else {
+    const [picker] = await Promise.all([page.waitForEvent('filechooser'), addPhoto.click()]);
+    await picker.setFiles([]);
+  }
   assert.equal(await input.innerText(), '打开菜单时保留草稿');
 }
 
@@ -615,13 +767,27 @@ async function verifySubmission(page) {
     page.once('dialog', dialog => dialog.dismiss());
     await composer.getByRole('button', { name: '已核对，结束等待', exact: true }).click();
     assert.equal(calls.filter(call => call.scenario === scenario.name && call.viewport === scenario.width && call.method === 'POST').length, 0);
+    scenario.closeFailure = true;
     page.once('dialog', dialog => dialog.accept());
-    await composer.getByRole('button', { name: '已核对，结束等待', exact: true }).click();
+    await close.click();
+    await composer.getByText('当前聊天结束等待失败', { exact: true }).waitFor();
+    const rows = page.locator('[aria-label="待确认的操作"] > div');
+    const current = rows.filter({ hasText: savedId.slice(-8) });
+    assert.equal(await rows.count(), 2);
+    assert.match(await current.textContent(), /当前聊天结束等待失败/);
+    assert.doesNotMatch(await rows.filter({ hasNotText: savedId.slice(-8) }).textContent(), /结束等待失败/);
+    assert.equal(await page.locator('.navigation-notice').filter({ hasText: '当前聊天结束等待失败' }).count(), 0);
+    assert.equal(await send.isDisabled(), true);
+    assert.equal(await input.innerText(), '固定回归测试文字');
+    scenario.closeFailure = false;
+    page.once('dialog', dialog => dialog.accept());
+    await close.click();
     await page.waitForFunction(() => !document.querySelector('[aria-label="发送消息"]').disabled);
+    assert.equal(await current.count(), 0);
+    assert.equal(await rows.count(), 1);
     assert.equal(await input.innerText(), '固定回归测试文字');
     const beforeSend = calls.filter(call => call.scenario === scenario.name && call.viewport === scenario.width && call.method === 'POST');
-    assert.equal(beforeSend.length, 1);
-    assert.deepEqual(beforeSend[0].input, { confirm: 'close-unknown' });
+    assert.deepEqual(beforeSend.map(call => [call.path, call.input]), Array(2).fill(['/api/operations/' + savedId, { confirm: 'close-unknown' }]));
     await send.click();
     await page.waitForFunction(() => document.querySelector('[aria-label="消息内容"]').textContent === '');
     const afterSend = calls.filter(call => call.scenario === scenario.name && call.viewport === scenario.width && call.path.endsWith('/messages'));
@@ -747,11 +913,8 @@ async function verifyUpgrade(page) {
   assert.equal(writes[0].contract, '2');
 }
 
-async function verifyRecoveredCreation(page) {
-  await page.goto(origin);
-  await page.locator('[aria-label="已创建的聊天"]').getByRole('button', { name: '查看原聊天' }).waitFor();
-  assert.equal(await page.getByRole('heading', { name: '已创建隔离聊天', exact: true }).count(), 0, '恢复回执不能抢导航');
-  await page.getByRole('button', { name: '新聊天', exact: true }).click();
+async function openSavedCreationDraft(page) {
+  await page.locator('.navigation-pane').getByRole('button', { name: '新聊天', exact: true }).click();
   await page.locator('dialog[open]').getByRole('button', { name: source.title }).click();
   await page.locator('dialog[open]').getByRole('button', { name: project.label }).click();
   await page.locator('dialog[open]').waitFor({ state: 'hidden' });
@@ -759,6 +922,112 @@ async function verifyRecoveredCreation(page) {
   await input.waitFor();
   assert.equal(await input.innerText(), '恢复时保留的新草稿');
   assert.equal(await page.getByRole('button', { name: '创建对话并发送' }).isDisabled(), true);
+  return input;
+}
+
+async function verifyRevokedCreation(page) {
+  const start = calls.length;
+  await page.goto(scenario.desktopLayout ? origin + '/?workspace=desktop' : origin);
+  await page.getByRole('region', { name: '待确认的操作' }).waitFor();
+  const input = await openSavedCreationDraft(page);
+  const composer = page.locator('.composer-region');
+  const draft = '撤回创建权限后继续编辑';
+  const pending = () => page.evaluate(() => JSON.parse(localStorage.getItem('codex-mobile-pending-v2')));
+  const original = [['new:' + project.projectId, { requestId: savedId }]];
+  // 选来源时的带参请求不更新能力。每次都等目录刷新后再检查原草稿。
+  async function refreshCreationCapability(create) {
+    if (scenario.desktopLayout) await page.getByRole('button', { name: '收起对话列表' }).click();
+    scenario.create = create;
+    await page.getByRole('button', { name: scenario.desktopLayout ? '展开对话列表' : '返回项目与聊天' }).click();
+    await page.locator(create ? '.navigation-create:enabled' : '.navigation-create:disabled').waitFor();
+    if (scenario.desktopLayout) return;
+    if (scenario.width >= 900) {
+      if (scenario.terminal === 'unknown') {
+        // 浏览器前进要再次检查创建权限。返回列表后横滚才会复用内存中的草稿。
+        await page.goForward();
+        await page.locator('.navigation-pane').getByText('请先在桌面新建聊天。', { exact: true }).waitFor();
+        assert.ok(await page.locator('.chat-pane').evaluate(pane => pane.inert));
+        assert.equal(await page.locator('dialog[open]').count(), 0);
+        assert.deepEqual(await pending(), original);
+        await page.goBack();
+        assert.equal(new URL(page.url()).searchParams.has('new'), false);
+      }
+      await page.locator('.navigation-toolbar').hover();
+      await page.mouse.wheel(await page.locator('.app-shell').evaluate(shell => shell.clientWidth), 0);
+    } else await page.locator('.chat-pane').scrollIntoViewIfNeeded();
+    await page.locator('.chat-pane:not([inert])').waitFor();
+    const params = new URL(page.url()).searchParams;
+    assert.equal(params.get('new'), '1');
+    assert.equal(params.get('project'), project.projectId);
+  }
+  await refreshCreationCapability(false);
+  const readOnly = composer.getByText('当前仅供阅读，草稿会保留。', { exact: true });
+  await readOnly.waitFor();
+  const waiting = composer.getByText('本聊天有一笔操作等待确认，草稿已保留。', { exact: true });
+  await waiting.waitFor();
+  assert.equal(await input.innerText(), '恢复时保留的新草稿');
+  await input.fill(draft);
+  if (scenario.width >= 900) await input.press('Enter');
+  const create = composer.getByRole('button', { name: '创建对话并发送' });
+  assert.equal(await create.isDisabled(), true);
+
+  const retry = composer.getByRole('button', { name: '重新核对', exact: true });
+  const close = composer.getByRole('button', { name: '已核对，结束等待', exact: true });
+  async function recheck() {
+    const checkpoint = calls.length;
+    await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === '/api/operations'),
+      retry.click(),
+    ]);
+    if (scenario.operationFailure) await composer.getByText(/操作状态暂时无法核对/).waitFor();
+    else await waiting.waitFor();
+    const reads = calls.slice(checkpoint).filter(call => call.path === '/api/operations');
+    assert.deepEqual(reads.map(call => [call.method, call.query]), [['GET', '?ids=' + savedId]]);
+    assert.deepEqual(await pending(), original);
+    assert.equal(await input.innerText(), draft);
+    assert.equal(await create.isDisabled(), true);
+  }
+  await recheck();
+  const writes = () => calls.slice(start).filter(call => call.method === 'POST').map(call => [call.path, call.input]);
+  if (scenario.terminal === 'dispatching') {
+    // 恢复创建能力不能释放原操作。能力尚未返回时仍可核对，但不应提示只读。
+    await refreshCreationCapability(true);
+    assert.equal(await readOnly.count(), 0);
+    assert.equal(await create.isDisabled(), true);
+    if (scenario.width >= 900) await input.press('Enter');
+    await refreshCreationCapability(undefined);
+    assert.equal(await readOnly.count(), 0);
+    scenario.operationFailure = true;
+    await recheck();
+    scenario.operationFailure = false;
+    await recheck();
+    assert.equal(await close.count(), 0);
+    assert.equal(await retry.isVisible(), true);
+  } else {
+    page.once('dialog', dialog => dialog.dismiss());
+    await close.click();
+    assert.deepEqual(await pending(), original);
+    assert.deepEqual(writes(), []);
+    page.once('dialog', dialog => dialog.accept());
+    await Promise.all([
+      page.waitForResponse(origin + '/api/operations'),
+      close.click(),
+    ]);
+    await retry.waitFor({ state: 'hidden' });
+    assert.deepEqual(await pending(), []);
+  }
+  assert.deepEqual(writes(), scenario.terminal === 'unknown'
+    ? [['/api/operations/' + savedId, { confirm: 'close-unknown' }]] : []);
+  assert.equal(await create.isDisabled(), true);
+  assert.equal(await input.innerText(), draft);
+  assert.equal(await page.evaluate(key => JSON.parse(sessionStorage.getItem('codex-mobile-drafts'))[key], 'new:' + project.projectId), draft);
+}
+
+async function verifyRecoveredCreation(page) {
+  await page.goto(origin);
+  await page.locator('[aria-label="已创建的聊天"]').getByRole('button', { name: '查看原聊天' }).waitFor();
+  assert.equal(await page.getByRole('heading', { name: '已创建隔离聊天', exact: true }).count(), 0, '恢复回执不能抢导航');
+  const input = await openSavedCreationDraft(page);
   await page.locator('.composer-region').getByRole('button', { name: '查看原聊天', exact: true }).click();
   await page.getByRole('heading', { name: '已创建隔离聊天', exact: true }).waitFor();
   await input.fill('首轮确认后的新意图');
@@ -804,12 +1073,48 @@ async function verifyHooks(page) {
   await page.getByRole('button', { name: '对话更多操作' }).click();
   await page.getByRole('menuitem', { name: '审核钩子', exact: true }).click();
   const sheet = page.getByRole('dialog', { name: '审核钩子', exact: true });
+  const open = sheet.getByRole('button', { name: '在电脑审阅', exact: true });
+  const navigate = scenario.hookFailures ? sheet.getByRole('button', { name: '重试打开电脑上的对话', exact: true }) : open;
+  if (scenario.lateHooks) {
+    const close = sheet.getByRole('button', { name: '关闭审核钩子' });
+    try {
+      await sheet.getByText('正在读取 Hooks 配置…', { exact: true }).waitFor();
+      await open.press('Enter');
+      await sheet.getByRole('status').filter({ hasText: '已打开电脑上的对话' }).waitFor();
+      if (scenario.moveFocus) await close.focus();
+    } finally { scenario.lateHooks.resolve(); }
+    await sheet.locator('summary').nth(16).waitFor();
+    // 先读边界，再点击其他控件，以免 Playwright 自动滚动掩盖被挤出视口的按钮。
+    const target = scenario.moveFocus ? close : open;
+    assert.ok(await target.evaluate(button => {
+      const container = button.closest('.native-sheet-content');
+      const bounds = container.getBoundingClientRect();
+      const rect = button.getBoundingClientRect();
+      return container.scrollHeight > container.clientHeight && button === document.activeElement
+        && rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1;
+    }), '长配置迟到后保留当前焦点，按钮完整可见');
+  }
+  if (scenario.hookFailures) {
+    const read = sheet.getByRole('button', { name: '重新读取配置', exact: true });
+    await read.waitFor();
+    await open.click();
+    await navigate.waitFor();
+    for (const [control, action] of [[read, '读取钩子配置'], [navigate, '在电脑上打开对话']]) {
+      const alert = sheet.getByRole('alert').filter({ hasText: action });
+      assert.ok((await alert.innerText()).includes('合成请求失败'));
+      assert.equal(await control.getAttribute('aria-describedby'), await alert.getAttribute('id'));
+    }
+    if (scenario.hasTouch) await read.click();
+    else await read.press('Enter');
+    await read.waitFor({ state: 'detached' });
+    assert.ok(await sheet.getByRole('button', { name: '关闭审核钩子' }).evaluate(button => button === document.activeElement));
+  }
   await sheet.getByText('合成项目配置', { exact: true }).waitFor();
-  await sheet.locator('summary').click();
+  assert.equal(await sheet.getByRole('alert').count(), scenario.hookFailures ? 1 : 0);
+  await sheet.locator('summary').first().click();
   await sheet.getByText('/fixture/project/.codex/hooks.json', { exact: true }).waitFor();
-  const navigate = sheet.getByRole('button', { name: '在电脑审阅', exact: true });
   assert.equal(await navigate.count(), scenario.desktopNavigation ? 1 : 0);
-  if (scenario.desktopNavigation) {
+  if (scenario.desktopNavigation && !scenario.lateHooks) {
     await navigate.scrollIntoViewIfNeeded();
     await navigate.click({ trial: true });
     const before = await navigate.boundingBox();
@@ -824,9 +1129,11 @@ async function verifyHooks(page) {
     }
     await navigate.click();
     await sheet.getByRole('status').filter({ hasText: '已打开电脑上的对话' }).waitFor();
-    await navigate.scrollIntoViewIfNeeded();
-    await navigate.click({ trial: true });
-    const after = await navigate.boundingBox();
+    assert.equal(await sheet.getByRole('alert').count(), 0);
+    assert.ok(await sheet.locator('details').evaluate(source => source.open), '重试打开电脑不应折叠已展开的配置');
+    await open.scrollIntoViewIfNeeded();
+    await open.click({ trial: true });
+    const after = await open.boundingBox();
     assert.ok(after.y >= 0 && after.y + after.height <= viewport.height, '导航成功提示出现后按钮仍可滚动到达');
   }
   await page.screenshot({ path: path.join(output, `${scenario.name}-panel-${scenario.width}.png`), animations: 'disabled' });
@@ -834,12 +1141,13 @@ async function verifyHooks(page) {
   await sheet.waitFor({ state: 'hidden' });
   assert.equal(await input.innerText(), '查看钩子保留原草稿');
   const actual = calls.filter(call => call.scenario === scenario.name && call.viewport === scenario.width);
-  assert.equal(actual.filter(call => call.path.endsWith('/hooks')).length, 1);
+  const expected = scenario.hookFailures ? ['hooks', 'open', 'hooks', 'open'] : scenario.desktopNavigation ? ['hooks', 'open'] : ['hooks'];
+  assert.deepEqual(actual.filter(call => /\/(hooks|open)$/.test(call.path)).map(call => call.path.split('/').pop()), expected);
   const writes = actual.filter(call => call.method === 'POST');
-  assert.equal(writes.length, scenario.desktopNavigation ? 1 : 0);
-  if (scenario.desktopNavigation) {
-    assert.equal(writes[0].path, '/api/threads/' + source.id + '/open');
-    assert.equal(writes[0].contract, '2');
+  assert.equal(writes.length, expected.filter(action => action === 'open').length);
+  for (const write of writes) {
+    assert.equal(write.path, '/api/threads/' + source.id + '/open');
+    assert.equal(write.contract, '2');
   }
 }
 
@@ -1169,6 +1477,13 @@ try {
     page.on('pageerror', error => pageErrors.push({ scenario: scenario.name, width: viewport.width, message: error.message }));
     const result = { scenario: scenario.name, ids: ['UI-009', 'UI-010', 'UI-035', 'UI-037', 'UI-042', 'UI-047', 'UI-048', 'SEND-003'], viewport, status: 'passed' };
     try {
+      if (viewport.width === 880) {
+        const images = [imageId, 'c'.repeat(32) + '.png'].map((id, index) => ({
+          id, name: index ? 'second.png' : 'first.png', url: '/api/images/' + id, size: syntheticImage.length, type: 'image/png',
+        }));
+        await page.addInitScript(drafts => localStorage.setItem('codex-mobile-image-drafts', JSON.stringify(drafts)),
+          { [source.id]: images });
+      }
       await page.goto(origin + '/?workspace=desktop');
       const welcome = page.locator('.desktop-empty');
       await welcome.getByRole('heading', { name: 'Codex Mobile', exact: true }).waitFor();
@@ -1188,6 +1503,96 @@ try {
       const projectLabel = await page.locator('.chat-header .cwd-label').boundingBox();
       assert.ok(projectLabel.x + projectLabel.width < title.x && Math.abs(projectLabel.y - title.y) <= 1, '项目与标题同一行');
       assert.ok(await page.locator('.composer .permission-control svg').isVisible(), '窄窗隐藏权限文字时仍有图标');
+      for (const selector of ['.chat-header', '.composer-toolbar']) {
+        const bounds = await page.locator(selector).boundingBox();
+        assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= viewport.height + 1, selector + ' 完整留在工作区内');
+      }
+      if (viewport.width === 880) {
+        const attachments = page.locator('.composer-attachments');
+        const images = attachments.locator('img');
+        await images.nth(1).waitFor();
+        const longDraft = '短窗多图草稿'.repeat(80);
+        await input.fill(longDraft);
+        assert.ok(await images.evaluateAll(elements => elements.every(image => {
+          const box = image.getBoundingClientRect();
+          return box.left >= 0 && box.top >= 0 && box.right <= innerWidth + 1 && box.bottom <= innerHeight + 1;
+        })), '长草稿下两张图片都在窗口内');
+        const trigger = page.getByRole('button', { name: '更多操作', exact: true });
+        await trigger.click();
+        const menu = page.locator('#composer-menu');
+        await menu.waitFor();
+        const geometry = await menu.evaluate(panel => {
+          const rect = panel.getBoundingClientRect();
+          const toolbar = document.querySelector('.composer-toolbar').getBoundingClientRect();
+          const topbar = document.querySelector('.chat-topbar').getBoundingClientRect();
+          const visible = [...panel.querySelectorAll('button:not(:disabled)')].filter(button => {
+            const box = button.getBoundingClientRect();
+            return box.top >= rect.top - 1 && box.bottom <= rect.bottom + 1
+              && button.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+          });
+          return { top: rect.top, topbarBottom: topbar.bottom, gap: toolbar.top - rect.bottom,
+            toolbarBottom: toolbar.bottom, visible: visible.length };
+        });
+        assert.ok(geometry.top >= geometry.topbarBottom - 1 && geometry.toolbarBottom <= viewport.height + 1,
+          '多图和长草稿下菜单避开顶栏，工具栏留在工作区');
+        assert.ok(geometry.gap >= -1 && geometry.gap <= 12, '短窗菜单贴近工具栏上缘');
+        assert.ok(geometry.visible >= 2, '至少两个可用操作完整可见且中心可点击');
+        const enabled = menu.locator('button:enabled');
+        assert.ok(await enabled.first().evaluate(focusedMenuItemVisible), '短窗打开菜单后首个可用操作聚焦且完整可见');
+        await page.keyboard.press('End');
+        assert.ok(await enabled.last().evaluate(focusedMenuItemVisible), '短窗按 End 后最后一个可用操作聚焦且完整可见');
+        const focusedAction = await enabled.last().elementHandle();
+        await page.setViewportSize({ width: viewport.width, height: 210 });
+        await page.waitForFunction(() => document.querySelector('#composer-menu')?.scrollTop > 0);
+        await page.waitForFunction(focusedMenuItemVisible, focusedAction);
+        // 只模拟顶栏错误占位，避免断线重连改变菜单的可用操作。
+        const banner = await page.locator('.chat-topbar').evaluateHandle(topbar => {
+          const error = document.createElement('div');
+          error.className = 'error-banner';
+          error.appendChild(document.createElement('span')).textContent = '合成错误提示'.repeat(30);
+          return topbar.appendChild(error);
+        });
+        await page.waitForFunction(() => document.querySelector('#composer-menu')?.clientHeight === 60);
+        await page.waitForFunction(focusedMenuItemVisible, focusedAction);
+        assert.ok(await menu.evaluate(panel => {
+          const rect = panel.getBoundingClientRect();
+          return rect.top >= document.querySelector('.chat-topbar').getBoundingClientRect().bottom
+            && rect.bottom <= document.querySelector('.composer-toolbar').getBoundingClientRect().top;
+        }), '缩到 210px 高时末项随菜单滚动，菜单避开错误顶栏和工具行');
+        await page.keyboard.press('Escape');
+        await menu.waitFor({ state: 'detached' });
+        assert.ok(await trigger.evaluate(button => button === document.activeElement), '缩窗后关闭加号菜单回到原入口');
+        await page.keyboard.press('Enter');
+        await page.waitForFunction(focusedMenuItemVisible, await enabled.first().elementHandle());
+        assert.ok(await menu.evaluate(panel => panel.scrollTop > 0 && panel.clientHeight === 60),
+          '极短窗重新打开时分组标题随菜单滚动，为首项留出完整高度');
+        for (const [key, item] of [['End', enabled.last()], ['Home', enabled.first()]]) {
+          await page.keyboard.press(key);
+          assert.ok(await item.evaluate(focusedMenuItemVisible), key + ' 后极短窗加号菜单焦点项完整可见且中心可点击');
+        }
+        const collapse = page.getByRole('button', { name: '收起更多操作', exact: true });
+        await collapse.focus();
+        await banner.evaluate(element => element.remove());
+        await page.waitForFunction(() => document.querySelector('#composer-menu')?.clientHeight > 60);
+        assert.ok(await collapse.evaluate(button => button === document.activeElement), '移焦后顶栏恢复不能把焦点抢回菜单');
+        await enabled.last().focus();
+        await page.setViewportSize(viewport);
+        assert.ok(await enabled.last().evaluate(focusedMenuItemVisible), '还原窗口后保留用户选择的焦点项');
+        await page.keyboard.press('Escape');
+        await menu.waitFor({ state: 'detached' });
+        assert.ok(await trigger.evaluate(button => button === document.activeElement));
+        assert.equal(await input.innerText(), longDraft, '关闭菜单保留长草稿');
+        assert.equal(await images.count(), 2, '关闭菜单保留两张图片');
+        const first = attachments.getByRole('button', { name: '移除图片：first.png', exact: true });
+        await first.click();
+        await first.waitFor({ state: 'detached' });
+        assert.equal(await images.count(), 1);
+        await attachments.getByRole('button', { name: '移除图片：second.png', exact: true }).click();
+        await attachments.waitFor({ state: 'hidden' });
+        assert.equal(await page.evaluate(threadId => JSON.parse(localStorage.getItem('codex-mobile-image-drafts') || '{}')[threadId], source.id),
+          undefined, '清理图片后删除当前聊天的草稿附件记录');
+        await input.fill('');
+      }
       const permissions = page.locator('.composer .permission-control');
       await permissions.click();
       const permissionPanel = page.locator('.composer-popover').filter({ hasText: '访问权限' });
@@ -1261,11 +1666,13 @@ try {
         await actions.waitFor();
       }
       if (viewport.width === 1440) {
+        await input.focus();
         await page.keyboard.press('Control+f');
         const search = page.getByRole('searchbox', {name:'搜索对话内容'});
         await search.fill('项目首页');
         await search.press('Enter');
         await page.locator('[data-history-row="desktop-user"].reading-hit').waitFor();
+        assert.ok(await input.evaluate(element => element === document.activeElement), '快捷键定位后回到原输入框');
         await page.getByRole('button', {name:'回到刚才'}).click();
         await page.locator('.reading-hit').waitFor({state:'detached'});
         await input.fill('已有草稿');
@@ -1273,26 +1680,74 @@ try {
         assert.match(await input.innerText(), /已有草稿[\s\S]*检查项目首页/);
         await page.getByRole('button', {name:'查看来源 · 消息'}).click();
         await page.getByRole('button', {name:'回到刚才'}).click();
-        await input.fill('缩放窗口后仍保留这份草稿');
+        const draft = '缩放窗口后仍保留这份草稿';
+        await input.fill(draft);
         await actions.getByRole('menuitem', { name: '对话设置' }).focus();
         await page.setViewportSize({ width: 1179, height: viewport.height });
         await actions.waitFor({ state: 'hidden' });
         const trigger = page.getByRole('button', { name: '对话更多操作' });
+        const manageChat = actions.getByRole('menuitem', { name: '管理聊天' });
         assert.equal(await trigger.evaluate(el => document.activeElement === el), true);
         await trigger.press('Enter');
         await actions.waitFor();
         await page.keyboard.press('ArrowDown');
-        assert.equal(await actions.getByRole('menuitem', { name: '管理聊天' }).evaluate(el => document.activeElement === el), true);
+        assert.equal(await manageChat.evaluate(el => document.activeElement === el), true);
         await page.keyboard.press('Escape');
         await actions.waitFor({ state: 'hidden' });
         await page.setViewportSize(viewport);
         await actions.waitFor();
-        assert.equal(await input.evaluate(element => element.textContent?.replace(/\n$/, '')), '缩放窗口后仍保留这份草稿');
+        assert.equal(await input.evaluate(element => element.textContent?.replace(/\n$/, '')), draft);
+        await page.setViewportSize({ width: 1179, height: 210 });
+        await actions.waitFor({ state: 'hidden' });
+        await trigger.press('Enter');
+        await actions.waitFor();
+        const enabled = actions.getByRole('menuitem', { disabled: false });
+        assert.ok(await enabled.first().evaluate(focusedMenuItemVisible), '短窗键盘打开对话菜单后首个可用项聚焦、完整可见且中心可点击');
+        assert.ok(await enabled.last().evaluate(button => {
+          const panel = button.closest('#chat-options').getBoundingClientRect();
+          return button.getBoundingClientRect().bottom > panel.bottom + 1;
+        }), '短窗对话菜单的最后一个可用项需要滚动才能完整显示');
+        for (const [key, item] of [['End', enabled.last()], ['Home', enabled.first()]]) {
+          await page.keyboard.press(key);
+          assert.ok(await item.evaluate(focusedMenuItemVisible), key + ' 后对话菜单目标项聚焦、完整可见且中心可点击');
+        }
+        await page.keyboard.press('Escape');
+        await actions.waitFor({ state: 'hidden' });
+        assert.ok(await trigger.evaluate(button => button === document.activeElement), '短窗 Escape 后焦点回到对话更多操作');
+        assert.equal(await input.innerText(), draft, '关闭短窗对话菜单后保留草稿');
+
+        // 用当前焦点重开菜单，避免 locator.press 自动回焦掩盖缩放时的焦点丢失。
+        const backdrop = page.locator('.composer-menu-backdrop');
+        await page.keyboard.press('Enter');
+        await backdrop.waitFor();
+        await page.keyboard.press('ArrowDown');
+        assert.ok(await manageChat.evaluate(focusedMenuItemVisible), '短窗重开后管理聊天可用');
         await page.setViewportSize({ width: 1180, height: viewport.height });
-        await page.getByRole('button', { name: '收起对话面板' }).click();
+        const collapsePanel = page.getByRole('button', { name: '收起对话面板' });
+        await collapsePanel.waitFor();
+        await backdrop.waitFor({ state: 'detached' });
+        assert.ok(await manageChat.evaluate(focusedMenuItemVisible), '菜单转为常驻面板时保留当前操作焦点且无遮挡');
+        assert.equal(await collapsePanel.getAttribute('aria-expanded'), 'true');
+
+        await collapsePanel.click();
+        await actions.waitFor({ state: 'hidden' });
+        await page.setViewportSize({ width: 1179, height: viewport.height });
+        await trigger.waitFor();
+        assert.ok(await trigger.evaluate(button => button === document.activeElement), '收起状态缩窄后焦点留在同一入口');
+        await page.keyboard.press('Enter');
+        await backdrop.waitFor();
+        assert.ok(await enabled.first().evaluate(focusedMenuItemVisible), '常驻面板已收起时仍能打开窄窗菜单');
+        await page.setViewportSize({ width: 1180, height: viewport.height });
+        const expandPanel = page.getByRole('button', { name: '展开对话面板' });
+        await expandPanel.waitFor();
+        await actions.waitFor({ state: 'hidden' });
+        await backdrop.waitFor({ state: 'detached' });
+        assert.ok(await expandPanel.evaluate(button => button === document.activeElement), '恢复已收起的宽窗布局时回焦到可用入口');
+        assert.equal(await expandPanel.getAttribute('aria-expanded'), 'false');
+        assert.equal(await input.innerText(), draft, '来回跨过分栏宽度时保留输入');
         const multiline = '检查'.repeat(49);
         await input.fill(multiline);
-        await page.getByRole('button', { name: '展开对话面板' }).click();
+        await expandPanel.click();
         await page.waitForFunction(() => {
           const editor = document.querySelector('.composer-input');
           return editor.clientHeight + 1 >= Math.min(editor.scrollHeight, parseFloat(getComputedStyle(editor).maxHeight));
@@ -1630,20 +2085,34 @@ try {
     } finally { results.push(result); await context.close(); }
   }
   for (const viewport of viewports) {
+    const pendingCreations = ['unknown', 'dispatching', 'missing'].flatMap(phase =>
+      (viewport.width >= 900 ? [false, true] : [false]).map(desktopLayout => ({
+        name: 'creation-revoked-' + phase + (desktopLayout ? '-desktop' : ''), ids: ['SEND-002', 'OPS-004', 'OPS-005', 'OPS-006'],
+        local: true, restoreCreation: true, pendingCreation: true, create: true, desktopLayout, hasTouch: viewport.width < 900,
+        terminal: phase === 'missing' ? undefined : phase,
+      })));
     for (const item of [...cases,
+      ...pendingCreations,
       { name: 'create-image-model-retry', ids: ['SEND-001', 'SEND-002', 'SEND-004', 'SEND-009', 'CONTROL-004'], creation: true },
       { name: 'upgrade-progress-keeps-draft', ids: ['UPDATE-002', 'UPDATE-003', 'UPDATE-006'], upgrade: true },
       { name: 'recovered-creation-in-chat', ids: ['OPS-002', 'SEND-002'], restoreCreation: true, terminal: 'accepted', local: true },
       { name: 'native-hooks-read-only', ids: ['CONTROL-008'], hooks: true },
       { name: 'history-hooks-read-only', ids: ['CONTROL-008', 'UI-048'], hooks: true, historyOnly: true },
       { name: 'native-hooks-open-desktop', ids: ['CONTROL-007', 'CONTROL-008'], hooks: true, desktopNavigation: true },
+      { name: 'native-hooks-late-config', ids: ['CONTROL-007', 'CONTROL-008'], hooks: true, desktopNavigation: true,
+        lateHooks: Promise.withResolvers(), moveFocus: viewport.width === 402 },
+      { name: 'native-hooks-retry-separately', ids: ['CONTROL-007', 'CONTROL-008'], hooks: true, desktopNavigation: true,
+        hasTouch: viewport.width < 900, hookFailures: new Set(['/api/threads/' + source.id + '/hooks', '/api/threads/' + source.id + '/open']) },
       { name: 'created-first-turn-failed-explicit-model', ids: ['SEND-002', 'SEND-007', 'SEND-009', 'SEND-010', 'CONTROL-002'], failedCreation: true },
       { name: 'web-upgrade-keeps-unknown-and-readonly-question', ids: ['UPDATE-007', 'UPDATE-009', 'OPS-004', 'INTERACT-005'], webUpgrade: true, local: true, terminal: 'unknown', question: 'async-message', readonlyQuestion: true },
       { name: 'context-references-existing-chat', ids: ['CONTROL-009', 'CONTROL-010', 'SEND-003', 'SEND-004', 'SEND-009'], references: true, contextFailure: true },
       { name: 'context-references-new-chat', ids: ['CONTROL-009', 'CONTROL-010', 'SEND-002', 'SEND-004', 'SEND-009'], references: true, referenceCreation: true },
+      { name: 'conversation-find-return', ids: [], conversationFind: true, hasTouch: viewport.width < 900 },
+      ...(viewport.width >= 900 ? [{ name: 'desktop-conversation-rail', ids: [], conversationFind: true, desktopLayout: true, hasTouch: false }] : []),
       { name: 'history-back-to-filtered-list', ids: ['RELAY-008'], historyReturn: true },
       { name: 'connection-recovery-preserves-unknown', ids: ['READ-003', 'READ-006', 'OPS-004'], connectionRecovery: true, historyReturn: true, local: true, terminal: 'unknown' },
       { name: 'composer-menu-over-markdown', ids: ['UI-005'], composerMenu: true },
+      ...(viewport.width >= 900 ? [{ name: 'composer-menu-pc-focus', ids: ['UI-005'], composerMenu: true, hasTouch: false }] : []),
       { name: 'sticky-code-webkit', ids: ['UI-008'], stickyCode: true },
       { name: 'current-model-in-settings', ids: ['SEND-009', 'UI-006'], currentModel: true },
       { name: 'official-model-without-routing', ids: ['CONTROL-033'], officialModel: true },
@@ -1653,6 +2122,7 @@ try {
       const result = { scenario: item.name, ids: [...item.ids, 'UI-001'], viewport, status: 'passed' };
       try {
         if (item.connectionRecovery) await verifyConnectionRecovery(page);
+        else if (item.conversationFind) await verifyConversationFind(page);
         else if (item.historyReturn) await verifyHistoryReturn(page);
         else if (item.composerMenu) await verifyComposerMenu(page);
         else if (item.stickyCode) await verifyStickyCode(page);
@@ -1662,6 +2132,7 @@ try {
         else if (item.references) await verifyContextReferences(page);
         else if (item.creation) await verifyCreation(page);
         else if (item.upgrade) await verifyUpgrade(page);
+        else if (item.pendingCreation) await verifyRevokedCreation(page);
         else if (item.restoreCreation) await verifyRecoveredCreation(page);
         else if (item.hooks) await verifyHooks(page);
         else if (item.failedCreation) await verifyFailedFirstTurn(page);
