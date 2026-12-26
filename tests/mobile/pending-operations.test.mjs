@@ -561,6 +561,59 @@ for (const queryFails of [false, true]) {
   });
 }
 
+for (const dispose of [false, true]) {
+  for (const lateFailure of [false, true]) {
+    test(`结案在途时${dispose ? '卸载' : '注销'}，迟到${lateFailure ? '失败' : '成功'}不追加核对或恢复旧错误`, async t => {
+      const previous = globalThis.window;
+      const confirm = t.mock.fn(() => true);
+      globalThis.window = { confirm };
+      t.after(() => { globalThis.window = previous; });
+      const unknown = { id: id(1), target: 'chat', kind: 'message', phase: 'unknown' };
+      const closePost = Promise.withResolvers();
+      const messagePost = Promise.withResolvers();
+      const reads = [];
+      const respond = call => {
+        if (call.method === 'POST') return call.body.confirm ? closePost.promise : messagePost.promise;
+        reads.push(call.url);
+        return reads.length === 1
+          ? { operations: [unknown], results: [unknown] }
+          : { operations: [], results: [{ ...unknown, closed: true }] };
+      };
+      const old = submissionFixture(t, respond, [saved()]);
+      await old.loadOperations();
+      const closing = old.closeOperation(old.unresolvedOperations.value[0]);
+      t.after(() => closePost.resolve({ closed: true }));
+      assert.equal(confirm.mock.callCount(), 1);
+      assert.deepEqual(old.calls[1], { method: 'POST', url: '/api/operations/' + unknown.id, body: { confirm: 'close-unknown' } });
+      if (dispose) old.scope.stop();
+      else old.invalidate();
+      assert.deepEqual(stored(old), [saved()]);
+
+      await t.test('同编号聊天的新请求仍在发送', async currentTest => {
+        const current = dispose ? submissionFixture(currentTest, respond, stored(old)) : old;
+        await current.loadOperations();
+        const sending = send(current, 'chat', { prompt: '新消息', images: [] });
+        try {
+          const requestId = current.calls.at(-1).body.requestId;
+          assert.notEqual(requestId, unknown.id);
+          if (lateFailure) closePost.reject(new ApiError('旧结案失败', 503));
+          else closePost.resolve({ closed: true });
+          await closing;
+          assert.deepEqual(reads, Array(2).fill('/api/operations?ids=' + unknown.id));
+          assert.equal(old.operationsError.value, '');
+          assert.equal(current.operationsError.value, '');
+          assert.deepEqual(stored(current), [['chat', { requestId }]]);
+          assert.ok(current.pendingSends.has('chat'));
+        } finally {
+          messagePost.resolve({ accepted: true });
+          await sending;
+        }
+        assert.deepEqual(stored(current), []);
+      });
+    });
+  }
+}
+
 test('卸载撤销等待，迟到回执不清持久身份或写入其他电脑', async t => {
   let finish;
   const f = submissionFixture(t, () => new Promise(resolve => { finish = resolve; }));
