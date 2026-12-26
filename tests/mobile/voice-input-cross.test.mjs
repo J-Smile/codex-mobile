@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import { effectScope } from 'vue';
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
 
@@ -135,6 +137,55 @@ test('切换到另一草稿再回原聊天时，旧会话回调不能重复插�
   lateResult({ results: [[{ transcript: '旧会话再次重复' }]] });
   assert.equal(voice.phase.value, 'listening');
   assert.equal(draft(), 'A 返回后的新输入');
+});
+
+test('主动结束等待中隐藏页面，回前台编辑不受迟到结果和超时影响', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // 只复用主页面的可见性回调和事件注册，连接重试用模拟函数替代。
+  const app = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8');
+  const visibility = app.match(/^function onPageVisibility\(\) \{[\s\S]*?^\}/m)[0];
+  const listeners = app.match(/^[ \t]*(?:document|window)\.addEventListener\('(?:visibilitychange|pagehide|pageshow)', .+\);/gm);
+
+  for (const [hide, show] of [['visibilitychange', 'visibilitychange'], ['pagehide', 'pageshow']]) {
+    const { voice, instances, writes, draft, setDraft } = fixture(t);
+    const document = new EventTarget();
+    const window = new EventTarget();
+    const retryDesktopConnection = t.mock.fn();
+    vm.runInNewContext([visibility, ...listeners].join('\n'), {
+      document, window, voice, retryDesktopConnection, operationCheck: undefined, previewRefresh: { value: 0 },
+    });
+    const target = hide === 'pagehide' ? window : document;
+    voice.start();
+    const recognition = instances[0];
+    recognition.onstart();
+    recognition.result(0, { transcript: '已有片段', isFinal: false });
+    voice.stop();
+    assert.equal(recognition.stopped, true);
+    assert.equal(voice.phase.value, 'stopping');
+    const { onresult: lateResult, onerror: lateError, onend: lateEnd } = recognition;
+    const spoken = 'A 初始草稿 已有片段';
+
+    document.hidden = hide === 'visibilitychange';
+    target.dispatchEvent(new Event(hide));
+    assert.equal(voice.busy.value, false, hide);
+    assert.equal(recognition.aborts, 1, hide);
+    lateResult({ results: [[{ transcript: '后台补全' }]] });
+    assert.equal(draft(), spoken);
+
+    document.hidden = false;
+    target.dispatchEvent(new Event(show));
+    assert.equal(retryDesktopConnection.mock.callCount(), 1, show);
+    assert.equal(instances.length, 1);
+    setDraft(draft() + '，回来继续写');
+    lateResult({ results: [[{ transcript: '前台补全' }]] });
+    lateError({ error: 'network' });
+    lateEnd();
+    t.mock.timers.tick(5_001);
+    assert.equal(voice.busy.value, false);
+    assert.equal(voice.error.value, '');
+    assert.equal(draft(), spoken + '，回来继续写');
+    assert.deepEqual(writes, [spoken]);
+  }
 });
 
 test('听写中撤销权限后保留已写草稿，迟到 end 和结果只清理旧状态', t => {
