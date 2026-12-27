@@ -571,10 +571,20 @@ try {
         state.pinAll = true;
         await page.goto(origin + '/');
         const heading = list.locator('.pinned-heading');
-        await heading.press('Enter');
+        await heading.focus();
+        await page.keyboard.down('Enter');
+        await page.keyboard.down('Enter');
+        await page.keyboard.up('Enter');
+        assert.equal(await heading.getAttribute('aria-expanded'), 'false', '按住 Enter 只折叠一次');
+        assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('codex-mobile-sidebar')).pinned), false);
         await applyOrder.waitFor();
         await firstRow.getByText(rows[50].title, { exact: true }).waitFor();
         assert.equal(await heading.getAttribute('aria-expanded'), 'false');
+        assert.ok(await heading.evaluate(el => document.activeElement === el));
+        await page.keyboard.press('Enter');
+        assert.equal(await heading.getAttribute('aria-expanded'), 'true', '松开再按可以展开');
+        await page.keyboard.press('Space');
+        assert.equal(await heading.getAttribute('aria-expanded'), 'false', '空格仍能折叠');
         assert.ok(await heading.evaluate(el => document.activeElement === el));
         assert.deepEqual(state.windows.slice(beforePins).map(entry => entry.limit), [50, 100]);
 
