@@ -692,6 +692,7 @@ try {
       const base = { status: fixture.status, generatedAt: `2026-12-05T00:00:0${fixture.revision}Z`, refreshing: false,
         period: args.period, periodEnd: '2026-12-05', date: args.date || null, timeZone: args.timeZone, coverage };
       if (args.threads) {
+        if (fixture.ranking) return fixture.ranking(base, args.cursor);
         if (fixture.status === 'indexing') return { ...base, refreshing: true, items: [], nextCursor: null };
         if (fixture.empty || args.cursor === 'page-3') return { ...base, items: [], nextCursor: null };
         return { ...base, items: [item], nextCursor: args.cursor ? 'page-3' : 'page-2' };
@@ -729,7 +730,7 @@ try {
         const args = Object.fromEntries(url.searchParams);
         args.threads = url.pathname === '/api/usage/threads';
         if (url.pathname.startsWith('/api/threads/')) args.threadId = url.pathname.split('/')[3];
-        try { await route.fulfill({ json: readUsage(args) }); }
+        try { await route.fulfill({ json: await readUsage(args) }); }
         catch (error) { await route.fulfill({ status: 503, json: { message: error.message } }); }
       });
     }
@@ -1121,6 +1122,91 @@ try {
       assert.deepEqual(fixture.calls.slice(beforeEscape), [reopened[0]], '重开保留范围和日期，不重放旧标题或续页');
       await page.clock.resume();
     }
+    // 仅有首页时从详情返回，先保留旧行供观察，再交付同日重排后的首页。
+    await refreshReady.waitFor();
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 2_000));
+    const rows = Array.from({ length: 30 }, (_, index) => ({
+      threadId: 'T' + String(index + 1).padStart(2, '0'), title: longTitle, metrics,
+    }));
+    const promoted = {
+      threadId: 'T31', title: longTitle,
+      metrics: { ...metrics, inputTokens: metrics.inputTokens + 1, totalTokens: metrics.totalTokens + 1 },
+    };
+    fixture.revision++;
+    const originalRevision = fixture.revision;
+    const pendingHome = Promise.withResolvers();
+    fixture.ranking = (base, cursor) => {
+      if (fixture.revision === originalRevision) return { ...base, items: rows, nextCursor: 'after-T30' };
+      if (cursor) return { ...base, items: cursor === 'after-T29' ? [rows.at(-1)] : [], nextCursor: null };
+      return pendingHome.promise.then(() => ({ ...base, items: [promoted, ...rows.slice(0, 29)], nextCursor: 'after-T29' }));
+    };
+    const beforeRanking = fixture.calls.length;
+    await search.fill('用量示例');
+    await page.clock.runFor(300);
+    const originalRow = pane.locator('button[data-usage-thread="T30"]');
+    const rowIds = () => scroll.locator('[data-usage-thread]').evaluateAll(buttons => buttons.map(button => button.dataset.usageThread));
+    await originalRow.scrollIntoViewIfNeeded();
+    await originalRow.focus();
+    assert.deepEqual(await rowIds(), rows.map(row => row.threadId));
+    const observeList = async () => {
+      await page.clock.runFor(32);
+      return scroll.evaluate(list => {
+        const bounds = list.getBoundingClientRect();
+        const visible = button => {
+          const rect = button.getBoundingClientRect();
+          return rect.top < Math.min(bounds.bottom, innerHeight) && rect.bottom > Math.max(bounds.top, 0);
+        };
+        const active = document.activeElement;
+        const more = list.querySelector('.usage-more');
+        const target = list.querySelector('[data-usage-thread="T30"]');
+        return {
+          scrollTop: list.scrollTop,
+          targetOffset: target ? target.getBoundingClientRect().top - bounds.top : null,
+          focused: active.dataset.usageThread || active.getAttribute('aria-label') || active.tagName,
+          visibleRows: [...list.querySelectorAll('[data-usage-thread]')].filter(visible).map(button => button.dataset.usageThread),
+          moreVisible: !!more && visible(more),
+        };
+      });
+    };
+    const original = await observeList();
+    fixture.revision++;
+    await page.keyboard.press('Enter');
+    await pane.locator('.usage-total-focus').waitFor();
+    // 同名行可能短暂得到焦点。记录整个返回过程，不预设节点被移除后浏览器的焦点落点。
+    const focusTrace = await scroll.evaluateHandle(list => {
+      const ids = [];
+      const record = event => { if (event.target.dataset.usageThread) ids.push(event.target.dataset.usageThread); };
+      list.addEventListener('focusin', record);
+      return () => { list.removeEventListener('focusin', record); return ids; };
+    });
+    await backToList.click();
+    await originalRow.waitFor();
+    await pane.locator('.usage-more:disabled').waitFor();
+    const returning = await observeList();
+    pendingHome.resolve();
+    await pane.locator('button[data-usage-thread="T31"]').waitFor();
+    await refreshReady.waitFor();
+    const updated = await observeList();
+    const reorderedIds = ['T31', ...rows.map(row => row.threadId)];
+    assert.deepEqual(await rowIds(), reorderedIds.slice(0, 30), '重排后 T30 已离开首页');
+    assert.ok(await loadMore.isEnabled(), '新首页可从 T29 之后继续读');
+    await loadMore.click();
+    await originalRow.waitFor();
+    const continued = await observeList();
+    const focusedRows = await focusTrace.evaluate(stop => stop());
+    await focusTrace.dispose();
+    assert.deepEqual(await rowIds(), reorderedIds, '第二页补回 T30，保留重排后的完整顺序');
+    assert.equal(await pane.locator('.usage-more').count(), 0);
+    const [first, detail, home, continuation] = fixture.calls.slice(beforeRanking);
+    assert.equal(fixture.calls.length - beforeRanking, 4);
+    assert.ok(first.threads && !first.cursor && first.search === '用量示例');
+    assert.equal(detail.threadId, 'T30');
+    assert.deepEqual(home, first);
+    assert.deepEqual(continuation, { ...first, cursor: 'after-T29' });
+    results.push({ feature: 'usage-detail-reorder', specimen, passed: true,
+      observations: { original, returning, updated, continued, focusedRows } });
+    delete fixture.ranking;
+    await page.clock.resume();
     fixture.status = 'indexing';
     await pane.getByRole('button', { name: '概览', exact: true }).click();
     await pane.getByText('正在整理用量记录', { exact: true }).waitFor();
