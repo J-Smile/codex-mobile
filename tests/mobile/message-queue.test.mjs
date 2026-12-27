@@ -171,6 +171,65 @@ test('删除过程中切换聊天，旧聊天返回结果不会改写新聊天�
   assert.equal(queue.busy.value, false);
 });
 
+for (const status of [200, 503]) {
+  test(`编辑冲突自动重读时切换聊天，旧读取迟到返回 ${status} 不影响新聊天同号行的编辑`, async t => {
+    const first = '/api/threads/first/queue';
+    const second = '/api/threads/second/queue';
+    const recheck = deferred();
+    const saving = deferred();
+    const calls = [];
+    let recheckSignal;
+    const { queue, threadId } = fixture(t, (url, { method = 'GET', body, signal }) => {
+      calls.push([url, method, body ? JSON.parse(body) : null]);
+      if (url === second) return method === 'POST' ? saving.promise : response(snapshot('b1', ['same']));
+      if (method === 'POST') return response({ message: 'A 编辑冲突' }, 409);
+      if (calls.length === 1) return response(snapshot('a1', ['same']));
+      recheckSignal = signal;
+      return recheck.promise;
+    });
+    await setImmediate();
+    const firstEdit = queue.edit('same', 'A 修改', 'a1');
+    await setImmediate();
+    assert.equal(queue.busy.value, true);
+    assert.equal(queue.loading.value, true);
+    assert.equal(recheckSignal.aborted, false);
+
+    threadId.value = 'second';
+    await setImmediate();
+    assert.equal(recheckSignal.aborted, true);
+    assert.deepEqual(queue.queue.value, snapshot('b1', ['same']));
+    assert.equal(queue.busy.value, false);
+    assert.equal(queue.error.value, '');
+    const live = snapshot('b2', ['same', 'other']);
+    queue.acceptSnapshot(live, 'second');
+    const secondEdit = queue.edit('same', 'B 修改', 'b2');
+    assert.equal(queue.busy.value, true);
+    queue.acceptError('B 队列提示', 'second');
+
+    // 即使传输层在取消后仍交付旧响应，也不能清掉 B 的提示或释放 B 的写入锁。
+    recheck.resolve(status === 200 ? response(snapshot('a2', ['same'])) : response({ message: 'A 重读失败' }, status));
+    assert.equal(await firstEdit, false);
+    assert.deepEqual(queue.queue.value, live);
+    assert.equal(queue.error.value, 'B 队列提示');
+    assert.equal(queue.loading.value, false);
+    assert.equal(queue.busy.value, true);
+    const saved = snapshot('b3', ['same', 'other']);
+    saved.messages[0].prompt = 'B 修改';
+    saving.resolve(response(saved));
+    assert.equal(await secondEdit, true);
+    assert.deepEqual(queue.queue.value, saved);
+    assert.equal(queue.busy.value, false);
+    assert.equal(queue.error.value, '');
+    assert.deepEqual(calls, [
+      [first, 'GET', null],
+      [first, 'POST', { action: 'edit', messageId: 'same', prompt: 'A 修改', revision: 'a1' }],
+      [first, 'GET', null],
+      [second, 'GET', null],
+      [second, 'POST', { action: 'edit', messageId: 'same', prompt: 'B 修改', revision: 'b2' }],
+    ]);
+  });
+}
+
 for (const status of [200, 409]) {
   test(`同一聊天撤销再恢复队列能力，迟到的排序回执 ${status} 不覆盖新快照或解除新写入锁`, async t => {
     const oldWrite = deferred();
