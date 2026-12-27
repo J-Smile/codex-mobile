@@ -590,43 +590,52 @@ for (const [label, title, shouldRemain] of [
   });
 }
 
-for (const [label, title, shouldRemain] of [
-  ['匹配查询', '新词 A', true],
-  ['不匹配查询', '旧词 A', false],
+for (const [label, title, expectedIds] of [
+  ['匹配新词', '新词 A', ['A', 'B']],
+  ['不匹配新词', '旧词 A', ['B']],
 ]) {
-  test(`通知打断后 B 在搜索中管理，A 迟到${label}仍只保留 B 的面板和回焦`, async t => {
+  test(`通知打断后换词搜索并管理 B，A 迟到的改名结果${label}时只保留 B 的面板和回焦`, async t => {
     const app = fixture(t, assert.fail);
     const a = { id: 'A', title: '旧词 新词 A' };
     const b = { id: 'B', title: '新词 B' };
     app.threads.value = [a, b];
-    app.searchOpen.value = true;
-    app.search.value = '新词';
-    app.searchCatalog.threads.value = [a, b];
+    app.toggleSearch();
+    app.search.value = '旧词';
+    app.searchCatalog.threads.value = [a];
     const oldRestores = [];
     app.manageFromList(a, async () => { oldRestores.push('A'); return true; });
     app.openNotifiedThread(b.id);
     await nextTick();
+    assert.equal(app.managementOpen.value, false);
+    app.document.activeElement = app.document.body;
+    app.finishManagementClose();
+    assert.deepEqual(oldRestores, []);
+    assert.equal(app.selectedId.value, 'child');
     app.finishSearchClose();
     await nextTick();
     assert.equal(app.selectedId.value, b.id);
+    assert.equal(app.selectedThread.value.title, b.title);
 
     app.toggleSearch();
+    assert.equal(app.searchOpen.value, true);
     app.search.value = '新词';
     app.searchCatalog.threads.value = [a, b];
     const newRestores = [];
-    app.manageFromList(b, async () => { newRestores.push(app.searchCatalog.threads.value.map(thread => thread.id)); return true; });
+    app.manageFromList(b, async () => {
+      newRestores.push(ids(app.searchCatalog.threads.value));
+      return true;
+    });
     app.managedThread({ threadId: a.id, title });
     assert.equal(app.managementOpen.value, true);
     assert.equal(app.managementThread.value.id, b.id);
     assert.equal(app.managementThread.value.title, b.title);
-    assert.deepEqual(app.searchCatalog.threads.value.map(thread => thread.id), shouldRemain ? ['A', 'B'] : ['B']);
-    assert.deepEqual(oldRestores, []);
+    assert.deepEqual(ids(app.searchCatalog.threads.value), expectedIds);
+    assert.deepEqual(newRestores, []);
 
-    app.document.activeElement = app.document.body;
     app.closeManagement();
     app.finishManagementClose();
     await nextTick();
-    assert.deepEqual(newRestores, [['B']]);
+    assert.deepEqual(newRestores, [expectedIds]);
     assert.equal(app.managementThread.value, null);
   });
 }
