@@ -274,6 +274,10 @@ function finishSearchClose() {
   else if (typeof navigate === 'object') {
     returnToSearch.value = !props.desktopWorkspace;
     openThread(navigate);
+  } else if (navigate === 'cancel' && !searchAutofocus.value && !searchOpen.value
+    && view.value === 'projects' && canRestorePanelFocus()) {
+    // 从聊天返回搜索时，原返回按钮已随聊天页停用。
+    searchToggle.value?.focus({ preventScroll: true });
   }
 }
 const managementTarget = shallowRef<DesktopThread | null>(null);

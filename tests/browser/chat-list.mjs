@@ -1149,8 +1149,10 @@ try {
         result.searchReturn = { query: await input.inputValue(), before: searchTop, after: await searchList.evaluate(element => element.scrollTop) };
         await dialog.locator('.search-close:focus').waitFor();
         await dialog.getByRole('button', { name: '取消搜索', exact: true }).click();
-        await dialog.waitFor({ state: 'hidden' });
+        // 退场时面板先变为 inert，等 after-close 后标题卸载再取焦点。
+        await page.locator('#global-search-title').waitFor({ state: 'detached' });
         result.searchReturn.focusAfterCancel = await page.evaluate(() => document.activeElement.matches('.navigation-search-launch') ? '搜索入口' : document.activeElement.tagName);
+        assert.equal(result.searchReturn.focusAfterCancel, '搜索入口', '从聊天返回搜索再取消，焦点回到搜索入口');
       }
       await page.getByText('这个项目还没有聊天', { exact: true }).waitFor();
       await page.getByRole('button', { name: '查看全部项目', exact: true }).click();
