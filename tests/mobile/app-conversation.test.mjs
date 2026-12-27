@@ -1490,21 +1490,69 @@ test('即时委派改排队后再次未送达，只显示本次错误，重开�
 
 test('仅凭拒绝文本不能重发结果未知的委派，其他聊天仍可操作', async t => {
   const app = fixture(t, () => Response.json({ message: directRejection }, { status: 503 }));
+  const { calls, unresolvedOperations } = app.submissions;
+  const draft = app.draft.value;
   app.capabilities.value.delegation = true;
   app.openDelegation();
   const task = { prompt: delegationPrompt('原任务'), mode: 'queue' };
   await app.delegate(task);
-  assert.equal(app.submissions.unresolvedOperations.value[0].phase, 'unknown');
+  const requestId = calls[0].body.requestId;
+  assert.equal(unresolvedOperations.value[0].phase, 'unknown');
   assert.equal(app.delegationOpen.value, true);
   assert.equal(app.subagentInputRejected.value, false);
-  assert.match(app.delegationUnavailable.value, /尚未确认/);
+  const reason = app.delegationUnavailable.value;
+  assert.match(reason, /尚未确认/);
   await app.delegate(task);
-  assert.equal(app.submissions.calls.filter(call => call.method === 'POST').length, 1);
+  assert.equal(calls.filter(call => call.method === 'POST').length, 1);
+  assert.deepEqual(unresolvedOperations.value.map(item => [item.id, item.phase]), [[requestId, 'unknown']]);
+  assert.equal(app.delegationUnavailable.value, reason);
+  assert.equal(app.delegationError.value, reason);
+  assert.equal(app.delegationOpen.value, true);
+  assert.equal(app.delegationSource.value, draft);
+  assert.equal(app.draft.value, draft);
   app.selectedId.value = 'other';
   await nextTick();
   assert.equal(app.delegationOpen.value, false);
   assert.equal(app.delegationUnavailable.value, '');
-  assert.equal(app.drafts.child, '未发送的草稿');
+  assert.equal(app.drafts.child, draft);
+});
+
+test('连接核对时直接提交委派仍被拦截，恢复后只在手动重试时投递一次原稿和引用', async t => {
+  const app = fixture(t, () => ({ queued: false }));
+  const { calls } = app.submissions;
+  app.capabilities.value.delegation = true;
+  const text = app.draft.value;
+  app.insertContext(fileMention);
+  const original = fileMention + '\n\n' + text;
+  app.openDelegation();
+  const task = { prompt: delegationPrompt(text), mode: 'now' };
+
+  app.streamStatus.value = 'checking';
+  assert.match(app.delegationUnavailable.value, /连接恢复后可委派/);
+  await app.delegate(task);
+  assert.match(app.delegationError.value, /连接恢复后可发送/);
+  assert.deepEqual(calls, []);
+  assert.equal(app.delegationOpen.value, true);
+  assert.equal(app.draft.value, original);
+
+  app.streamStatus.value = 'connected';
+  await settled();
+  assert.equal(app.delegationUnavailable.value, '');
+  assert.deepEqual(calls, []);
+  assert.equal(app.delegationOpen.value, true);
+  assert.equal(app.delegationSource.value, original);
+  assert.equal(app.draft.value, original);
+
+  await app.delegate(task);
+  assert.equal(calls.length, 1);
+  const [{ method, url, body }] = calls;
+  assert.equal(method, 'POST');
+  assert.equal(url, '/api/threads/child/messages');
+  assert.equal(body.mode, task.mode);
+  assert.equal(body.prompt, fileMention + '\n\n' + task.prompt);
+  assert.equal(app.delegationError.value, '');
+  assert.equal(app.delegationOpen.value, false);
+  assert.equal(app.draft.value, '');
 });
 
 test('委派按本次图片和模型投递，保留后来输入，入队不显示重复提示', async t => {
