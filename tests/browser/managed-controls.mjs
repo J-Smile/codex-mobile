@@ -1987,14 +1987,37 @@ try {
       state.turns = [{ ...delegationTurn, items: [] }];
       publish();
       state.turns=[]; publish();
-      for (const label of ['合成插件','合成标签页']) {
-        await menu(); await page.getByRole('menuitem',{name:'添加上下文',exact:true}).click();
-        await page.waitForFunction(() => {
-          const expected = matchMedia('(pointer: coarse)').matches ? 'BUTTON' : 'INPUT';
-          return document.activeElement?.tagName === expected && !!document.activeElement.closest('.context-sheet');
-        });
-        await page.locator('.context-result').filter({hasText:label}).click();
-        await page.getByRole('button',{name:'移除 '+label,exact:true}).waitFor();
+      for (const label of ['合成插件', '合成标签页']) {
+        await menu();
+        const add = page.getByRole('menuitem', { name: '添加上下文', exact: true });
+        const keyboard = label === '合成插件';
+        const sheet = page.locator('dialog[open] .context-sheet');
+        const candidate = sheet.locator('.context-results[aria-busy="false"] .context-result').filter({ hasText: label });
+        const search = sheet.locator('.context-search input:focus');
+        const coarse = await page.evaluate(() => matchMedia('(pointer: coarse)').matches);
+        const firstFocus = coarse ? sheet.locator('button[aria-label="关闭上下文选择"]:focus') : search;
+        try {
+          if (keyboard) {
+            await add.focus();
+            await page.keyboard.down('Enter');
+          } else await add.click();
+          await candidate.waitFor();
+          await firstFocus.waitFor();
+          if (keyboard && coarse) {
+            await page.keyboard.down('Enter');
+            assert.ok(await firstFocus.isVisible(), '按住 Enter 不误关上下文面板');
+            await page.keyboard.press('Tab');
+            await search.waitFor();
+          }
+          if (keyboard) await page.keyboard.down('Enter');
+        } finally { if (keyboard) await page.keyboard.up('Enter'); }
+        if (keyboard) {
+          assert.ok(await search.isVisible(), '重复 Enter 后搜索框仍持焦');
+          assert.ok(await candidate.evaluate(button => button.classList.contains('highlighted')), '保留首项高亮');
+          assert.equal(await page.locator('.composer-context').count(), 0, '按住 Enter 不提前添加上下文');
+        }
+        await candidate.click();
+        await page.getByRole('button', { name: '移除 ' + label, exact: true }).waitFor();
       }
       assert.equal(await page.locator('.composer-context').count(),2);
       await page.locator('dialog[open]').waitFor({ state: 'hidden' });
