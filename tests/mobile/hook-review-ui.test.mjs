@@ -731,6 +731,53 @@ for (const failed of [false, true]) {
   });
 }
 
+test('关闭并卸载来源 A 后，来源 B 使用相同聊天 ID 和配置路径，A 迟到的导航成功不覆盖 B 的失败', async t => {
+  const config = command => ({
+    ...configuration,
+    sources: [{ label: '项目配置', path: '/fixture/.codex/hooks.json', config: { hooks: { Stop: [{ command }] } } }],
+  });
+  const navigation = Promise.withResolvers();
+  let navigationSignal;
+  const previous = fixture(t, (url, { signal }) => {
+    if (url.endsWith('/hooks')) return config('command-from-A');
+    navigationSignal = signal;
+    return navigation.promise;
+  });
+  previous.show();
+  await setImmediate();
+  previous.app.showConfig(previous.app.data.value.sources[0].source, { currentTarget: { open: true } });
+  assert.match(await previous.render(), /command-from-A/);
+  const opening = previous.app.openDesktop();
+  assert.equal(navigationSignal.aborted, false);
+  previous.app.open.value = false;
+  await vue.nextTick();
+  assert.equal(navigationSignal.aborted, true);
+  previous.app.afterClose();
+  previous.dispose();
+
+  // 独立请求回调模拟旧工作区卸载后换来源，保留相同的聊天 URL。
+  const current = fixture(t, url => {
+    if (url.endsWith('/hooks')) return config('command-from-B');
+    throw new Error('来源 B 导航失败');
+  }, { threadId: previous.props.threadId });
+  current.show();
+  await setImmediate();
+  assert.deepEqual(current.calls, ['/api/threads/isolated-chat/hooks']);
+  current.app.showConfig(current.app.data.value.sources[0].source, { currentTarget: { open: true } });
+  await current.app.openDesktop();
+  assert.match(await current.render(), /来源 B 导航失败/);
+
+  navigation.resolve({ ok: true });
+  await opening;
+  assert.equal(previous.app.openedDesktop.value, false);
+  const html = await current.render();
+  assert.match(html, /command-from-B.*来源 B 导航失败.*重试打开电脑上的对话/s);
+  assert.doesNotMatch(html, /command-from-A|已打开电脑上的对话/);
+  const expected = ['/api/threads/isolated-chat/hooks', '/api/threads/isolated-chat/open'];
+  assert.deepEqual(previous.calls, expected);
+  assert.deepEqual(current.calls, expected);
+});
+
 test('读取与导航同时重试时关闭，两路取消不在退场时误报失败或重复回焦', async t => {
   const signals = [];
   let retrying = false;
