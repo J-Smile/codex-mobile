@@ -1176,7 +1176,7 @@ test('长回复重试时引用当前预览，全文返回不追加引用，再�
   const prefix = '预'.repeat(2048);
   const full = prefix + '正'.repeat(4000) + '末尾🙂';
   const item = deferredAnswer('text:quote', full);
-  const { render } = app.runWithContext(() => fixture(t, 'ItemView', { item }, requestItem));
+  const { render, setup } = app.runWithContext(() => fixture(t, 'ItemView', { item }, requestItem));
   const previous = globalThis.window;
   let selection = null;
   globalThis.window = { getSelection: () => selection };
@@ -1202,6 +1202,25 @@ test('长回复重试时引用当前预览，全文返回不追加引用，再�
   selection.focusNode = {};
   quote();
   assert.deepEqual(quotes[2], ['isolated-chat', 'answer', '回复', full], '跨消息的选区不能带入本条引用');
+
+  const user = app.runWithContext(() => setup({ item: userMessage('问题') }));
+  selection.focusNode = textNode;
+  for (const [button, id, label] of [
+    [replyAction(render, '引用到草稿').props, 'answer', '回复'],
+    [userBubble(user).quote.props, 'user', '消息'],
+  ]) {
+    assert.equal(keydown(button, { isComposing: true }), false);
+    assert.equal(keydown(button, { keyCode: 229 }), false);
+    assert.equal(keydown(button, { key: ' ' }), false);
+    const before = quotes.length;
+    for (const repeat of [false, true, true, false]) {
+      const prevented = keydown(button, { repeat });
+      assert.equal(prevented, repeat);
+      if (!prevented) button.onClick(event);
+    }
+    const expected = ['isolated-chat', id, label, '末尾🙂'];
+    assert.deepEqual(quotes.slice(before), [expected, expected]);
+  }
   t.mock.timers.tick(0);
   assert.deepEqual(requests.map(request => request.version), ['text:quote', 'text:quote']);
 });
@@ -1231,6 +1250,7 @@ function userBubble(view) {
       };
     }),
     copy: nodes.find(node => node?.props?.['aria-label'] === '复制消息'),
+    quote: nodes.find(node => node?.props?.['aria-label'] === '引用到草稿'),
     retry: retryButton(children),
   };
 }
