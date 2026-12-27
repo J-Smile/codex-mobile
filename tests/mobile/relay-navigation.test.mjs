@@ -2051,3 +2051,31 @@ test('未完成操作阻止切换电脑，不改变选择缓存或地址', async
   assert.equal(new URL(f.location.href).searchParams.get('client'), 'native');
   assert.equal(new URL(f.location.href).searchParams.get('desktop'), 'previous');
 });
+
+test('普通网页切换已配对电脑被拦时保留原地址，重选只跳转一次且不带原聊天或通知片段', async t => {
+  for (const hash of ['#thread=same-id&project=work', '#thread=same-id&account=account']) {
+    const url = 'https://mobile.example/?desktop=A' + hash;
+    const app = fixture(url, ['A', 'B']);
+    const target = { id: 'B', name: '电脑 B', online: true };
+    await app.initialize(Promise.resolve({
+      id: 'account', desktops: [{ id: 'A', name: '电脑 A', online: true }, target],
+    }));
+    const paired = app.desktops.value.find(desktop => desktop.id === target.id);
+    const replace = t.mock.method(app.location, 'replace');
+    app.openPicker();
+    app.workspaceApp.value.prepareDeviceSwitch = () => false;
+    app.selectDesktop(target, paired);
+    assert.equal(app.pickerOpen.value, false);
+    assert.equal(replace.mock.callCount(), 0);
+    assert.equal(app.location.href, url);
+    assert.equal(app.saved.get('active:account'), 'A');
+
+    app.openPicker();
+    app.workspaceApp.value.prepareDeviceSwitch = () => true;
+    app.selectDesktop(target, paired);
+    assert.deepEqual(replace.mock.calls.map(call => call.arguments), [['https://mobile.example/?desktop=B']]);
+    assert.equal(app.saved.get('active:account'), 'B');
+    assert.equal(app.active.value.id, 'A');
+    assert.deepEqual(app.sessions, [['A', '/api/session']]);
+  }
+});
