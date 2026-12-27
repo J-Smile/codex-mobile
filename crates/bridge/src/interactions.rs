@@ -265,14 +265,24 @@ pub fn async_pending(turns: &[Value]) -> Vec<Value> {
             } else {
                 &item["input"]
             };
-            let body = content
+            let mut parts = content
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter(|p| p["type"] == "text" || p["type"] == "inputText")
-                .map(|p| text(&p["text"]))
-                .collect::<Vec<_>>()
-                .join("\n");
+                .map(|p| text(&p["text"]));
+            let first = parts.next().unwrap_or("");
+            let joined;
+            let body = if let Some(second) = parts.next() {
+                joined = [first, second]
+                    .into_iter()
+                    .chain(parts)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                joined.as_str()
+            } else {
+                first
+            };
             let body = body
                 .rsplit("\n## My request:\n")
                 .next()

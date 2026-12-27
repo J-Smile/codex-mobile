@@ -453,6 +453,30 @@ fn historical_delivery_rejects_other_sources_summaries_and_answers_before_the_qu
     let item = pending["questions"][0]["id"].as_str().unwrap();
     let body =
         interactions::async_reply(&turns, request, &json!({"answers":{item:["测试"]}})).unwrap();
+    // 用户答案允许早于同轮题目，投递回执仍须出现在题目之后。
+    let input = json!([{"type":"image","text":"忽略"},{"type":"inputText","text":body}]);
+    let answered = |message: Value| {
+        interactions::async_pending(&[json!({"id":"turn","items":[message,question]})]).is_empty()
+    };
+    assert!(answered(
+        json!({"type":"userMessage","content":[{"type":"text","text":body}]})
+    ));
+    assert!(!answered(
+        json!({"type":"userMessage","content":[{"type":"image","text":body}]})
+    ));
+    assert!(answered(json!({"type":"userMessage","content":[
+        {"type":"text","text":"附件\n## My request:\n旧内容"},
+        {"type":"inputText","text":"## My request:"},{"type":"image"},{"type":"text","text":body}
+    ]})));
+    assert!(!answered(
+        json!({"type":"steeringUserMessage","input":input})
+    ));
+    assert!(answered(
+        json!({"type":"steeringUserMessage","status":"accepted","input":input})
+    ));
+    assert!(answered(
+        json!({"type":"steeringUserMessage","steerAcknowledged":true,"input":input})
+    ));
     let saved = json!({"id":"answer","type":"functionCallOutput","namespace":"codex_app","name":"send_message_to_thread",
         "output":format!("<codex_delegation><source_thread_id>origin</source_thread_id><input>{body}</input></codex_delegation>")});
     for change in [
