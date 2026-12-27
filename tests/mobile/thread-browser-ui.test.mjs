@@ -701,7 +701,7 @@ test('只剩置顶标题时，键盘继续查看和重试补页都把焦点交�
   assert.equal(document.activeElement, heading);
 });
 
-test('目录键盘重试首页回到状态区、补页回到原末行，点击和已移焦时不抢焦点', async t => {
+test('普通和归档目录键盘重试首页回到状态区、补页回到原末行，点击和已移焦时不抢焦点', async t => {
   const f = fixture(t);
   await vue.nextTick();
   const last = f.app.rows.value.length - 1;
@@ -735,7 +735,27 @@ test('目录键盘重试首页回到状态区、补页回到原末行，点击�
       assert.equal(f.element.scrollTop, last * 64, '只滚回被错误区挤出视口的原末行');
     }
   }
-  assert.deepEqual(requests, [false, false, true, true, true, false], '回焦不重复加载');
+  f.props.archived = true;
+  f.catalog.loading.value = false;
+  f.catalog.error.value = '读取失败';
+  f.catalog.retryFromStart.value = true;
+  document.activeElement = retry;
+  f.app.retry({ detail: 0, currentTarget: retry });
+  document.activeElement = document.body;
+  await vue.nextTick();
+  assert.equal(document.activeElement, label, '归档首页重试也回到归档状态区');
+
+  f.catalog.loading.value = false;
+  f.catalog.error.value = '读取失败';
+  document.activeElement = retry;
+  f.props.active = true;
+  f.app.retry({ detail: 0, currentTarget: retry });
+  f.props.active = false;
+  document.activeElement = document.body;
+  await vue.nextTick();
+  assert.equal(document.activeElement, document.body, '目录停用后不回焦');
+
+  assert.deepEqual(requests, [false, false, true, true, true, false, true, true], '回焦不重复加载');
 });
 
 test('桌面补页重试收短错误区，浏览器调整滚动位置后仍显示末行键盘预览', async t => {

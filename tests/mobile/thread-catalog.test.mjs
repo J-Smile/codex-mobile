@@ -178,6 +178,81 @@ test('补页失败停止扩窗，手动重试仍是同一页并保留已读内�
   assert.equal(new URL(f.streams.at(-1).url, 'http://fixture').searchParams.get('limit'), '100', '补页成功后重试只核对当前窗口');
 });
 
+test('实时扩窗在可见时断网再联网，保留50行并等待手动重试', async t => {
+  const f = fixture(t); await f.catalog.refresh(); await settle(); f.send(); await settle();
+  await f.catalog.load(); await settle();
+  assert.equal(new URL(f.streams.at(-1).url, 'http://fixture').searchParams.get('limit'), '100');
+
+  f.window.dispatchEvent(new Event('offline')); await settle();
+  assert.equal(f.streams.length, 2);
+  assert.equal(f.streams.at(-1).closed, true);
+  assert.equal(f.catalog.threads.value.length, 50);
+  assert.equal(f.catalog.threads.value[0].id, 'chat-0');
+  assert.equal(f.catalog.threads.value.at(-1).id, 'chat-49');
+  assert.equal(f.catalog.retryFromStart.value, false);
+  assert.match(f.catalog.error.value, /离线/);
+
+  f.window.dispatchEvent(new Event('online')); await settle();
+  assert.equal(f.streams.length, 2, '联网不能自动重开失败的扩窗');
+  assert.match(f.catalog.error.value, /请重试/);
+  await f.catalog.load(f.catalog.retryFromStart.value); await settle();
+  assert.equal(f.streams.length, 3);
+  assert.equal(new URL(f.streams.at(-1).url, 'http://fixture').searchParams.get('limit'), '100');
+  await f.catalog.load();
+  assert.equal(f.streams.length, 3, '同一扩窗在途时不能重复订阅');
+  f.send(rows(0, 100), 2); await settle();
+  assert.equal(f.catalog.threads.value.length, 100);
+  assert.equal(f.catalog.threads.value[0].id, 'chat-0');
+  assert.equal(f.catalog.threads.value.at(-1).id, 'chat-99');
+});
+
+test('实时扩窗收到scope-error后隐藏再显示，保留50行并等待手动重试', async t => {
+  const f = fixture(t); await f.catalog.refresh(); await settle(); f.send(); await settle();
+  await f.catalog.load(); await settle();
+  f.streams.at(-1).send('scope-error', { message: '扩窗暂时失败' });
+  f.streams.at(-1).end(); await settle();
+  assert.equal(f.streams.length, 2);
+  assert.equal(f.catalog.threads.value.length, 50);
+  assert.equal(f.catalog.retryFromStart.value, false);
+  assert.equal(f.catalog.error.value, '扩窗暂时失败');
+
+  f.document.hidden = true; f.document.dispatchEvent(new Event('visibilitychange')); await settle();
+  f.document.hidden = false; f.document.dispatchEvent(new Event('visibilitychange')); await settle();
+  assert.equal(f.streams.length, 2, '显示恢复不能绕过扩窗错误的手动重试');
+  assert.equal(f.catalog.threads.value.length, 50);
+  assert.equal(f.catalog.threads.value[0].id, 'chat-0');
+  assert.equal(f.catalog.threads.value.at(-1).id, 'chat-49');
+  await f.catalog.load(f.catalog.retryFromStart.value); await settle();
+  assert.equal(f.streams.length, 3);
+  assert.equal(new URL(f.streams.at(-1).url, 'http://fixture').searchParams.get('limit'), '100');
+  f.send(rows(0, 100), 2); await settle();
+  assert.equal(f.catalog.threads.value.length, 100);
+});
+
+test('实时扩窗首个响应前隐藏并经历断网联网，显示后恢复100行订阅', async t => {
+  const f = fixture(t); await f.catalog.refresh(); await settle(); f.send(); await settle();
+  await f.catalog.load(); await settle();
+  assert.equal(f.streams.length, 2);
+  assert.equal(new URL(f.streams.at(-1).url, 'http://fixture').searchParams.get('limit'), '100');
+
+  f.document.hidden = true; f.document.dispatchEvent(new Event('visibilitychange')); await settle();
+  assert.equal(f.streams.at(-1).closed, true);
+  f.window.dispatchEvent(new Event('offline')); await settle();
+  f.window.dispatchEvent(new Event('online')); await settle();
+  assert.equal(f.streams.length, 2, '隐藏期间断网和联网都不能重开扩窗');
+  assert.equal(f.catalog.threads.value.length, 50);
+  assert.equal(f.catalog.threads.value[0].id, 'chat-0');
+  assert.equal(f.catalog.threads.value.at(-1).id, 'chat-49');
+
+  f.document.hidden = false; f.document.dispatchEvent(new Event('visibilitychange')); await settle();
+  assert.equal(f.streams.length, 3);
+  assert.equal(new URL(f.streams.at(-1).url, 'http://fixture').searchParams.get('limit'), '100');
+  assert.equal(f.catalog.loading.value, true);
+  f.send(rows(0, 100), 2); await settle();
+  assert.equal(f.catalog.threads.value.length, 100);
+  assert.equal(f.catalog.error.value, '');
+});
+
 test('隐藏列表停止订阅，恢复带基线核对，权限变更切换同步通道', async t => {
   const f = fixture(t); await f.catalog.refresh(); await settle(); f.send(); await settle();
   f.active.value = false; await settle();
@@ -295,6 +370,57 @@ test('归档项目和未分配范围各自查询，切换后不能接受旧目�
   params = new URL(f.streams[1].url, 'http://fixture').searchParams;
   assert.equal(params.get('unassigned'), 'true'); assert.equal(params.has('projectId'), false);
   assert.equal(f.catalog.threads.value.length, 0);
+});
+
+test('GET补页收到明确失效游标后改为首页重试并保留原位置', async t => {
+  const f = fixture(t, { realtime: false }); await f.catalog.refresh();
+  f.respond(url => {
+    const params = new URL(url, 'http://fixture').searchParams;
+    if (params.get('cursor') === 'next') return { threads: rows(50), nextCursor: 'next-2' };
+    if (params.get('cursor') === 'next-2') {
+      return Response.json({ message: '聊天分页位置无效，请返回第一页。' }, { status: 400 });
+    }
+    return { threads: rows(100, 50), nextCursor: 'fresh' };
+  });
+  await f.catalog.load();
+  f.catalog.position.value = 1200;
+  await f.catalog.load();
+  assert.equal(f.catalog.threads.value.length, 100);
+  assert.equal(f.catalog.nextCursor.value, null);
+  assert.equal(f.catalog.retryFromStart.value, true);
+  assert.equal(f.catalog.error.value, '聊天分页位置无效，请返回第一页。');
+  assert.equal(f.catalog.position.value, 1200);
+  assert.equal(f.calls.filter(call => new URL(call.url, 'http://fixture').searchParams.get('cursor') === 'next-2').length, 1);
+
+  await f.catalog.load(f.catalog.retryFromStart.value);
+  const retry = new URL(f.calls.filter(call => call.url.startsWith('/api/threads')).at(-1).url, 'http://fixture');
+  assert.equal(retry.pathname, '/api/threads');
+  assert.equal(retry.searchParams.has('cursor'), false);
+  assert.equal(f.catalog.threads.value[0].id, 'chat-100');
+  assert.equal(f.catalog.threads.value.length, 50);
+  assert.equal(f.catalog.nextCursor.value, 'fresh');
+  assert.equal(f.catalog.position.value, 1200);
+});
+
+test('GET补页的其他400保留游标并继续按原页重试', async t => {
+  const f = fixture(t, { realtime: false }); await f.catalog.refresh();
+  let attempts = 0;
+  f.respond(url => {
+    const params = new URL(url, 'http://fixture').searchParams;
+    if (params.has('cursor')) {
+      attempts++;
+      return Response.json({ message: '其他参数错误。' }, { status: 400 });
+    }
+    return { threads: rows(50), nextCursor: 'fresh' };
+  });
+  await f.catalog.load();
+  assert.equal(f.catalog.error.value, '其他参数错误。');
+  assert.equal(f.catalog.retryFromStart.value, false);
+  assert.equal(f.catalog.nextCursor.value, 'next');
+  await f.catalog.load(f.catalog.retryFromStart.value);
+  assert.equal(attempts, 2);
+  assert.equal(new URL(f.calls.at(-1).url, 'http://fixture').searchParams.get('cursor'), 'next');
+  assert.equal(f.catalog.nextCursor.value, 'next');
 });
 
 test('GET补页失败保留游标，重试不跳顶部，后台及失败时不继续轮询', async t => {

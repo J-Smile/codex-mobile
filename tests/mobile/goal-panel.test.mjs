@@ -502,6 +502,29 @@ for (const anchor of [undefined, {}]) {
     }
   });
 
+  test(container + '重读或重连期间主动关闭会中止请求且只触发一次关闭', async t => {
+    for (const threadId of ['chat', '']) {
+      const retry = deferred();
+      let f;
+      f = fixture(t, async (_url, _options, count) => {
+        if (count === 1) throw new Error('读取失败');
+        return retry.promise;
+      }, { anchor, threadId }, { close: () => { f.props.open = false; } });
+      await settled();
+      const error = f.renderPanel().children.flatMap(panelElements).at(-1);
+      const reading = error.children.at(-1).props.onClick();
+      const header = f.renderPanel().children.find(node => node.type === 'header');
+      header.children.at(-1).props.onClick();
+      await settled();
+      assert.equal(f.calls[1].signal.aborted, true);
+      assert.deepEqual(f.events, [['close']]);
+      retry.resolve(threadId ? { goal: null, completedGoal: null } : { ready: true });
+      await reading;
+      assert.equal(f.calls.length, 2);
+      assert.deepEqual(f.events, [['close']]);
+    }
+  });
+
   test(container + '读取失败只允许显式重读，成功后暂停和结束仍由用户触发', async t => {
     for (const operation of ['pause', 'end']) {
       const retry = deferred();

@@ -633,10 +633,11 @@ test('鼠标立即发送不主动移焦', async t => {
   assert.deepEqual(events, []);
 });
 
-for (const { name, desktop = false, remaining = false, error = '', conflict = false, composer = false } of [
+for (const { name, desktop = false, remaining = false, error = '', conflict = false, failure, composer = false } of [
   { name: '行内删除后还有消息', desktop: true, remaining: true },
   { name: '菜单删除末条后队列仍有提示', error: '请核对队列' },
-  { name: '菜单删除冲突，补读空队列后显示错误', conflict: true },
+  { name: '菜单删除冲突，补读后保留替补行', conflict: true, remaining: true },
+  { name: '菜单删除服务失败，实时清空后保留替补行', failure: 503, remaining: true },
   { name: '行内删除末条后回到普通输入区', desktop: true, composer: true },
   { name: '菜单删除末条后回到普通输入区', composer: true },
 ]) {
@@ -665,11 +666,13 @@ for (const { name, desktop = false, remaining = false, error = '', conflict = fa
     await vue.nextTick();
     assert.equal(app.showQueue.value, true, '实时快照先清空列表时仍保留焦点所在区域');
     assert.deepEqual(events, []);
-    pending.resolve(conflict ? Response.json({ message: '删除失败' }, { status: 409 }) : Response.json(updated));
-    assert.equal(await deleting, !conflict);
+    const failed = conflict || failure !== undefined;
+    pending.resolve(failed ? Response.json({ message: '删除失败' }, { status: conflict ? 409 : failure }) : Response.json(updated));
+    assert.equal(await deleting, !failed);
     assert.equal(app.showQueue.value, !composer);
     assert.deepEqual(writes, [{ action: 'delete', messageId: 'a', revision: 'r1' }]);
-    assert.equal(props.error, conflict ? '删除失败' : '');
+    assert.equal(props.error, failed ? '删除失败' : '');
+    if (remaining) assert.deepEqual(props.queue.messages.map(message => message.id), ['b']);
     assert.deepEqual(events, composer ? ['edited'] : []);
     if (!composer) assert.equal(ownerDocument.activeElement, viewport);
   });

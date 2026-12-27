@@ -30,6 +30,17 @@ async function checkFocusedRow(list, expected) {
   assert.ok(inView, '焦点行应完整可见且中心能点中 ' + expected);
 }
 
+async function checkFocusedProjectFilter(page, message) {
+  assert.ok(await page.locator('.project-filter').evaluate(button => {
+    const rect = button.getBoundingClientRect();
+    const pane = button.closest('.navigation-content')?.getBoundingClientRect();
+    return !!pane && button === document.activeElement
+      && rect.top >= Math.max(0, pane.top) && rect.bottom <= Math.min(innerHeight, pane.bottom)
+      && rect.left >= Math.max(0, pane.left) && rect.right <= Math.min(innerWidth, pane.right)
+      && button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+  }), message);
+}
+
 async function composeSearch(dialog, query) {
   const input = dialog.getByRole('searchbox');
   await input.focus();
@@ -799,6 +810,20 @@ try {
         for (const archived of [false, true]) {
           if (archived) await page.getByRole('button', { name: '已归档', exact: true }).tap();
           await firstRow.getByText((archived ? archivedRows : rows)[0].title, { exact: true }).waitFor();
+          if (archived) {
+            const archiveProjectFilter = page.locator('.project-filter');
+            await archiveProjectFilter.press('Enter');
+            await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button', { name: '空项目', exact: true }).click();
+            await page.locator('.project-filter:focus').waitFor();
+            await list.getByText('没有已归档聊天', { exact: true }).waitFor();
+            const emptyArchiveStart = state.windows.length;
+            await page.getByRole('button', { name: '查看全部项目', exact: true }).press('Enter');
+            await firstRow.getByText(archivedRows[0].title, { exact: true }).waitFor();
+            await checkFocusedProjectFilter(page, '横屏归档空项目键盘返回后项目筛选持焦且完整可见');
+            assert.deepEqual(state.windows.slice(emptyArchiveStart).map(entry => [entry.projectId, entry.archived, entry.query, entry.unassigned]), [
+              [null, true, '', false],
+            ], '横屏归档空项目返回全部项目只订阅一次归档范围');
+          }
           const bounds = await checkDirectoryTargets(safe);
           if (!archived) {
             result.shortLandscape = bounds;
@@ -1272,11 +1297,42 @@ try {
       assert.equal(await projectFilter.evaluate(button => button === document.activeElement), !narrow,
         '键盘查看全部项目后回到项目筛选，点按不主动移焦');
       if (!narrow) {
-        assert.ok(await projectFilter.evaluate(button => {
-          const rect = button.getBoundingClientRect();
-          return button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
-        }), '回焦后的项目筛选能在原位点中');
+        await checkFocusedProjectFilter(page, '回焦后的项目筛选能在原位点点中且完整可见');
       }
+      // 主动移焦后再次从空列表恢复，不能抢回用户已经选择的搜索入口。
+      await projectFilter.press('Enter');
+      await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button', { name: '空项目', exact: true }).click();
+      await page.getByText('这个项目还没有聊天', { exact: true }).waitFor();
+      const defocusStart = state.windows.length;
+      const defocusAll = page.getByRole('button', { name: '查看全部项目', exact: true });
+      await defocusAll.focus();
+      await page.evaluate(() => {
+        (document.activeElement instanceof HTMLButtonElement ? document.activeElement : null)?.click();
+        document.querySelector('.navigation-search-launch')?.focus();
+      });
+      await firstRow.getByText(rows[0].title, { exact: true }).waitFor();
+      assert.ok(await page.locator('.navigation-search-launch').evaluate(button => button === document.activeElement), '主动移焦后不抢回项目筛选');
+      assert.equal(state.windows.length, defocusStart + 1, '主动移焦后查看全部项目只新增一次目录订阅');
+
+      // 项目元数据移除后显示失效提示，键盘返回全部项目仍回焦筛选并保留范围。
+      await projectFilter.press('Enter');
+      await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button', { name: '历史项目', exact: true }).click();
+      await firstRow.getByText(rows[450].title, { exact: true }).waitFor();
+      const oldProjectIndex = projects.findIndex(project => project.projectId === 'old');
+      const [oldProject] = projects.splice(oldProjectIndex, 1);
+      state.publishCatalog();
+      const invalidProject = page.getByRole('button', { name: '返回全部项目', exact: true });
+      await invalidProject.waitFor();
+      const invalidStart = state.windows.length;
+      await invalidProject.press('Enter');
+      await firstRow.getByText(rows[0].title, { exact: true }).waitFor();
+      await checkFocusedProjectFilter(page, '失效项目键盘返回后项目筛选持焦且完整可见');
+      assert.equal(await projectFilter.innerText(), '全部项目');
+      assert.deepEqual(state.windows.slice(invalidStart).map(entry => [entry.projectId, entry.archived, entry.query, entry.unassigned]), [
+        [undefined, false, '', false],
+      ], '失效项目返回全部项目只订阅一次普通范围');
+      projects.splice(oldProjectIndex, 0, oldProject);
+      state.publishCatalog();
       const beforePaging = state.windows.length;
       if (desktop) await firstRow.press('End');
       else await list.evaluate(element => { element.scrollTop = element.scrollHeight; });
@@ -1457,10 +1513,7 @@ try {
         try {
           await page.keyboard.down('Enter');
           await firstRow.getByText(archivedRows[0].title, { exact: true }).waitFor();
-          assert.ok(await projectFilter.evaluate(button => {
-            const box = button.getBoundingClientRect();
-            return button === document.activeElement && button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
-          }), '键盘查看全部归档后回焦项目筛选且原位能点中');
+          await checkFocusedProjectFilter(page, '键盘查看全部归档后回焦项目筛选且原位能点中');
           await page.keyboard.down('Enter');
         } finally { await page.keyboard.up('Enter'); }
         assert.equal(await projectFilter.getAttribute('aria-expanded'), 'false', '按住 Enter 不重开归档项目筛选');

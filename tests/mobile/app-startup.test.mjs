@@ -9,7 +9,7 @@ import { bindRelayDesktop } from '../../apps/mobile/src/transport.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
-const methods = new Set(['initializeConnection', 'enterApp', 'login', 'takeConnectionKey', 'connectScanned', 'catalogMetadata']);
+const methods = new Set(['initializeConnection', 'enterApp', 'login', 'takeConnectionKey', 'connectScanned', 'catalogMetadata', 'tryApplyStartupProjectLink', 'chooseFilter']);
 const compiled = ts.transpileModule(ast.statements.filter(node => ts.isFunctionDeclaration(node) && methods.has(node.name?.text))
   .map(node => node.getText(ast)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 const mainAst = ts.createSourceFile('main.ts', readFileSync(new URL('../../apps/mobile/src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
@@ -47,9 +47,11 @@ function fixture(url = 'https://fixture.invalid/', respond = async () => ({ ok: 
   const state = {
     capabilities: ref({}), error: ref(''), operationsReady: ref(false),
     authenticated: ref(false), booting: ref(true), loggingIn: ref(false), loginKey: ref(''),
-    loginError: ref(''), loginFailureStatus: ref(null), scanOpen: ref(true),
+    loginError: ref(''), loginFailureStatus: ref(null), scanOpen: ref(true), startupProjectLink: ref(),
     selectedId: ref(''), selectedProjectId: ref(''), selectedThread: ref(null), projects: ref([]), navigationOpen: ref(true),
+    filterProjectId: ref(''), filterOpen: ref(false),
   };
+  const openProjects = [], newChats = [];
   const bindings = {
     loadOperations: async () => { await operations; state.operationsReady.value = true; },
     ...state, location, ApiError, props: {}, readConversationLink, showConversationLinkError: message => linkErrors.push(message),
@@ -60,10 +62,11 @@ function fixture(url = 'https://fixture.invalid/', respond = async () => ({ ok: 
       calls.push(call); return respond(call);
     },
     refreshCatalog: async () => { refreshes++; }, threadProjectId: thread => thread.projectId,
-    updateAddress() {}, startNewChat() {}, openProject() {},
+    updateAddress() {}, startNewChat: (...args) => newChats.push(args),
+    openProject: projectId => { openProjects.push(projectId); state.selectedProjectId.value = projectId; },
   };
-  const actions = new Function(...Object.keys(bindings), compiled + '\nreturn { initializeConnection, enterApp, login, takeConnectionKey, connectScanned, catalogMetadata };')(...Object.values(bindings));
-  return { ...state, ...actions, calls, addresses, location, linkErrors, get refreshes() { return refreshes; } };
+  const actions = new Function(...Object.keys(bindings), compiled + '\nreturn { initializeConnection, enterApp, login, takeConnectionKey, connectScanned, catalogMetadata, chooseFilter };')(...Object.values(bindings));
+  return { ...state, ...actions, calls, addresses, location, linkErrors, openProjects, newChats, get refreshes() { return refreshes; } };
 }
 
 test('云网页并行读取一次账号和页面，不在配对前访问桌面 API', async () => {
@@ -182,6 +185,94 @@ test('打开目录但尚未接收项目时，聊天快照和地址变化不影�
   f.catalogMetadata([{ projectId: 'next' }], { create: false });
   assert.deepEqual(f.projects.value, [{ projectId: 'next' }]);
   assert.equal(f.capabilities.value.create, false);
+});
+
+test('项目链接在目录首帧早于操作账本时保留目标，待两者就绪后进入项目', async () => {
+  const operations = Promise.withResolvers();
+  const f = fixture('https://fixture.invalid/?project=P');
+  const entering = f.enterApp(Promise.resolve({ capabilities: { catalogEvents: true } }), operations.promise);
+  await Promise.resolve();
+  f.catalogMetadata([{ projectId: 'P' }], { catalogEvents: true });
+  assert.deepEqual(f.openProjects, []);
+  operations.resolve();
+  await entering;
+  assert.deepEqual(f.openProjects, ['P']);
+  assert.equal(f.selectedProjectId.value, 'P');
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.newChats, []);
+});
+
+test('项目链接在操作账本早于目录首帧时等待项目元数据后进入目标', async () => {
+  const operations = Promise.withResolvers();
+  const f = fixture('https://fixture.invalid/?project=P');
+  const entering = f.enterApp(Promise.resolve({ capabilities: { catalogEvents: true } }), operations.promise);
+  await Promise.resolve();
+  operations.resolve();
+  await entering;
+  assert.deepEqual(f.openProjects, []);
+  f.catalogMetadata([{ projectId: 'P' }], { catalogEvents: true });
+  assert.deepEqual(f.openProjects, ['P']);
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.newChats, []);
+});
+
+test('用户主动改选项目后，迟到的链接目标不抢回筛选范围', async () => {
+  const operations = Promise.withResolvers();
+  const f = fixture('https://fixture.invalid/?project=P');
+  const entering = f.enterApp(Promise.resolve({ capabilities: { catalogEvents: true } }), operations.promise);
+  await Promise.resolve();
+  f.chooseFilter('Q');
+  f.catalogMetadata([{ projectId: 'P' }, { projectId: 'Q' }], { catalogEvents: true });
+  operations.resolve();
+  await entering;
+  assert.deepEqual(f.openProjects, []);
+  assert.equal(f.filterProjectId.value, 'Q');
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.newChats, []);
+});
+
+test('启动地址改变后取消待处理项目链接，不再进入原项目', async () => {
+  const operations = Promise.withResolvers();
+  const f = fixture('https://fixture.invalid/?project=P');
+  const entering = f.enterApp(Promise.resolve({ capabilities: { catalogEvents: true } }), operations.promise);
+  await Promise.resolve();
+  f.location.href = 'https://fixture.invalid/';
+  f.catalogMetadata([{ projectId: 'P' }], { catalogEvents: true });
+  operations.resolve();
+  await entering;
+  assert.deepEqual(f.openProjects, []);
+  assert.deepEqual(f.newChats, []);
+  assert.deepEqual(f.calls, []);
+});
+
+test('无效项目链接在目录确认后不伪造筛选，也不触发创建或发送', async () => {
+  const f = fixture('https://fixture.invalid/?project=missing');
+  await f.enterApp(Promise.resolve({ capabilities: { catalogEvents: true } }));
+  f.catalogMetadata([{ projectId: 'P' }], { catalogEvents: true });
+  assert.deepEqual(f.openProjects, []);
+  f.catalogMetadata([{ projectId: 'missing' }], { catalogEvents: true });
+  assert.deepEqual(f.openProjects, []);
+  assert.equal(f.filterProjectId.value, '');
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.newChats, []);
+});
+
+test('未分配项目链接在操作账本完成后进入未分配范围', async () => {
+  const f = fixture('https://fixture.invalid/?project=other');
+  await f.enterApp(Promise.resolve({ capabilities: { catalogEvents: true } }));
+  assert.deepEqual(f.openProjects, ['other']);
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.newChats, []);
+});
+
+test('新建项目链接只进入既有选择流程，目录回包不会额外创建或发送', async () => {
+  const f = fixture('https://fixture.invalid/?project=P&new=1');
+  await f.enterApp(Promise.resolve({ capabilities: { create: true, catalogEvents: true } }));
+  assert.deepEqual(f.newChats, [['P', true]]);
+  f.catalogMetadata([{ projectId: 'P' }], { create: true, catalogEvents: true });
+  assert.deepEqual(f.newChats, [['P', true]]);
+  assert.deepEqual(f.openProjects, []);
+  assert.deepEqual(f.calls, []);
 });
 
 test('启动项目读取失败只提示给仍有效的会话', async () => {

@@ -13,6 +13,12 @@ const syntheticImage = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC
 const imageId = 'b'.repeat(32) + '.png';
 const savedId = 'saved-operation-0001';
 const source = { id: 'fixture-chat', title: '隔离来源聊天', status: 'idle' };
+const batchTarget = { id: 'fixture-second-chat', title: '隔离第二目标聊天', status: 'idle' };
+const batchOperationIds = {
+  unknown: 'saved-operation-1001',
+  dispatching: 'saved-operation-1002',
+  missing: 'saved-operation-1003',
+};
 const longHookCommand = 'fixture-1 ' + 'x'.repeat(4096);
 const project = { projectId: 'fixture-project', label: '隔离项目', path: '/fixture/project' };
 const referencedChat = { id: 'fixture-reference-chat', title: '参考 [聊天]', cwd: project.path, status: 'idle' };
@@ -79,6 +85,15 @@ const server = http.createServer(async (request, response) => {
     if (url.pathname === '/api/update') return json({ accepted: true });
     if (url.pathname === '/api/operations') {
       if (scenario.operationFailure) return json({ message: '隔离网络失败' }, 503);
+      if (scenario.pendingBatch && url.searchParams.has('ids')) {
+        const entries = scenario.pendingBatch.entries;
+        const ids = url.searchParams.get('ids').split(',');
+        return json({ results: ids.map(id => {
+          const entry = entries.find(value => value.id === id);
+          if (!entry || entry.phase === 'missing') return { id, phase: 'missing' };
+          return { id, kind: entry.kind, target: entry.target, phase: entry.phase, closed: scenario.closedOperationIds?.includes(id) || false };
+        }) });
+      }
       const value = { operations: [] };
       if (scenario.closeUnknown) value.operations.push({ id: 'saved-operation-0002', target: 'other-chat', kind: 'message', phase: 'unknown' });
       if (url.searchParams.has('ids') && !scenario.oldServer) {
@@ -91,7 +106,14 @@ const server = http.createServer(async (request, response) => {
       }
       return json(value);
     }
-    if (url.pathname === '/api/operations/' + savedId && request.method === 'POST') {
+    if (request.method === 'POST' && url.pathname.startsWith('/api/operations/')) {
+      const operationId = decodeURIComponent(url.pathname.slice('/api/operations/'.length));
+      if (scenario.pendingBatch) {
+        if (operationId !== batchOperationIds.unknown) return json({ message: '合成测试中仅允许结束服务端 unknown' }, 404);
+        scenario.closedOperationIds.push(operationId);
+        return json({ closed: true });
+      }
+      if (operationId !== savedId) return json({ message: '未找到待确认操作' }, 404);
       if (scenario.closeFailure) return json({ message: '当前聊天结束等待失败' }, 503);
       scenario.closed = true;
       return json({ closed: true });
@@ -107,10 +129,10 @@ const server = http.createServer(async (request, response) => {
         pluginMessage: '当前连接未开放插件上下文。', browserMessage: '当前连接未开放浏览器上下文。' });
     }
     if (url.pathname === '/api/thread-catalog' && url.searchParams.get('projectId') === 'older-project') return json({ threads: Array.from({ length: 6 }, (_, index) => ({ id: 'past-' + index, title: '较早项目聊天 ' + index, projectId: 'older-project', updatedAt: 100 - index })), nextCursor: null });
-    if (url.pathname === '/api/thread-catalog') return json({ threads: scenario.references ? [source, referencedChat] : [source], nextCursor: null });
+    if (url.pathname === '/api/thread-catalog') return json({ threads: scenario.pendingBatch ? [source, batchTarget] : scenario.references ? [source, referencedChat] : [source], nextCursor: null });
     if (url.pathname === '/api/threads') {
       if (request.method === 'GET' && scenario.desktopHistory && url.searchParams.get('cursor') === 'desktop-history') return json({ threads: Array.from({ length: 6 }, (_, index) => ({ id: 'past-' + index, title: '较早项目聊天 ' + index, projectId: 'older-project', updatedAt: 100 - index })), nextCursor: null });
-      if (request.method === 'GET') return json({ threads: scenario.desktopChat ? [
+      if (request.method === 'GET') return json({ threads: scenario.pendingBatch ? [source, batchTarget] : scenario.desktopChat ? [
         { ...source, projectId: project.projectId, cwd: project.path },
         { ...referencedChat, projectId: project.projectId, pinnedIndex: 1, status: scenario.catalogStatus || 'idle', isUnread: !!scenario.catalogUnread },
       ] : scenario.references ? [source, referencedChat] : [source], nextCursor: scenario.desktopHistory ? 'desktop-history' : null });
@@ -278,7 +300,11 @@ async function pageFor(viewport, engine = browser) {
   const context = await engine.newContext({ viewport, hasTouch: scenario.hasTouch ?? true, isMobile: viewport.width < 900,
     serviceWorkers: scenario.webUpgrade ? 'allow' : 'block', reducedMotion: 'reduce' });
   await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-  if (scenario.local) await context.addInitScript(({ target, requestId, current, once }) => {
+  if (scenario.pendingBatch) await context.addInitScript(({ entries, current }) => {
+    localStorage.setItem('codex-mobile-pending-v2', JSON.stringify(entries.map(({ target, id }) => [target, { requestId: id }])));
+    sessionStorage.setItem('codex-mobile-drafts', JSON.stringify({ [current]: '恢复时保留的新草稿' }));
+  }, { entries: scenario.pendingBatch.entries, current: 'new:' + project.projectId });
+  else if (scenario.local) await context.addInitScript(({ target, requestId, current, once }) => {
     if (once && sessionStorage.getItem('fixture-initialized')) return;
     if (once) sessionStorage.setItem('fixture-initialized', 'true');
     localStorage.setItem('codex-mobile-pending-v2', JSON.stringify([[target, { requestId }]]));
@@ -1040,18 +1066,31 @@ async function verifySubmission(page) {
       await retry.focus();
       await Promise.all([page.waitForResponse(checkUrl), page.keyboard.down('Enter')]);
       await failure.waitFor();
+      assert.ok(await retry.isEnabled(), '核对失败后原入口恢复可用');
       assert.ok(await retry.evaluate(button => button === document.activeElement), '核对失败后原入口保持焦点');
       await page.keyboard.down('Enter');
       await page.keyboard.up('Enter');
 
-      // 松开再按可重试。回执到达前移焦，失败不能把用户拉回按钮。
+      // 松开再按可重试。等待时再按或点击都不能多读，主动移焦后不抢回焦点。
       const next = area === '.composer-region' ? input : region.locator('.navigation-search-launch');
+      const resume = Promise.withResolvers();
       await page.route(checkUrl, async route => {
-        await next.focus();
+        await resume.promise;
         await route.continue();
       }, { times: 1 });
-      await Promise.all([page.waitForResponse(checkUrl), page.keyboard.press('Enter')]);
+      const [pending] = await Promise.all([page.waitForRequest(checkUrl), page.keyboard.press('Enter')]);
+      try {
+        assert.equal(await retry.getAttribute('aria-disabled'), 'true');
+        assert.ok(await retry.evaluate(button => button === document.activeElement));
+        await page.keyboard.press('Enter');
+        await retry.evaluate(button => button.click());
+        await next.focus();
+      } finally {
+        resume.resolve();
+      }
+      await pending.response();
       await failure.waitFor();
+      assert.ok(await retry.isEnabled(), '主动移焦后再次失败仍可重试');
       assert.ok(await next.evaluate(element => element === document.activeElement));
       if (area === '.composer-region') {
         assert.equal(await input.innerText(), '固定回归测试文字');
@@ -1588,6 +1627,126 @@ async function verifyRevokedCreation(page) {
   assert.equal(await page.evaluate(key => JSON.parse(sessionStorage.getItem('codex-mobile-drafts'))[key], 'new:' + project.projectId), draft);
 }
 
+async function verifyRevokedCreationBatch(page) {
+  const start = calls.length;
+  await page.goto(scenario.desktopLayout ? origin + '/?workspace=desktop' : origin);
+  const region = page.getByRole('region', { name: '待确认的操作' });
+  await region.waitFor();
+  const rows = region.locator(':scope > div');
+  await page.waitForFunction(() => document.querySelectorAll('[aria-label="待确认的操作"] > div').length === 3);
+  const entries = scenario.pendingBatch.entries;
+  const ids = entries.map(entry => entry.id);
+  const rowTexts = await rows.allTextContents();
+  assert.equal(rowTexts.length, 3);
+  for (const id of ids) assert.ok(rowTexts.some(text => text.includes(id.slice(-8))), '列表逐一显示操作编号 ' + id);
+  assert.ok(rowTexts.some(text => text.includes('新建聊天') && text.includes(batchOperationIds.unknown.slice(-8))), '列表显示 new:项目目标');
+  assert.ok(rowTexts.some(text => text.includes(source.title) && text.includes(batchOperationIds.dispatching.slice(-8))), '列表显示第一个聊天目标');
+  assert.ok(rowTexts.some(text => text.includes(batchTarget.title) && text.includes(batchOperationIds.missing.slice(-8))), '列表显示第二个聊天目标');
+  const firstBatchRead = calls.slice(start).find(call => call.method === 'GET' && call.path === '/api/operations' && call.query.includes('ids='));
+  assert.ok(firstBatchRead, '启动核对使用带编号的批量查询');
+  assert.equal(new URLSearchParams(firstBatchRead.query).get('ids'), ids.join(','));
+
+  const input = await openSavedCreationDraft(page);
+  const composer = page.locator('.composer-region');
+  const draft = '三个目标撤回后继续编辑';
+  const pending = () => page.evaluate(() => JSON.parse(localStorage.getItem('codex-mobile-pending-v2')));
+  const original = [['new:' + project.projectId, { requestId: batchOperationIds.unknown }],
+    [source.id, { requestId: batchOperationIds.dispatching }],
+    [batchTarget.id, { requestId: batchOperationIds.missing }]];
+  assert.deepEqual(await pending(), original);
+
+  async function refreshCreationCapability(create) {
+    if (scenario.desktopLayout) await page.getByRole('button', { name: '收起对话列表' }).click();
+    scenario.create = create;
+    await page.getByRole('button', { name: scenario.desktopLayout ? '展开对话列表' : '返回项目与聊天' }).click();
+    await page.locator(create ? '.navigation-create:enabled' : '.navigation-create:disabled').waitFor();
+    if (scenario.desktopLayout) return;
+    if (scenario.width >= 900) {
+      if (scenario.terminal === 'unknown') {
+        await page.goForward();
+        await page.locator('.navigation-pane').getByText('请先在桌面新建聊天。', { exact: true }).waitFor();
+        assert.ok(await page.locator('.chat-pane').evaluate(pane => pane.inert));
+        assert.equal(await page.locator('dialog[open]').count(), 0);
+        assert.deepEqual(await pending(), original);
+        await page.goBack();
+        assert.equal(new URL(page.url()).searchParams.has('new'), false);
+      }
+      await page.locator('.navigation-toolbar').hover();
+      await page.mouse.wheel(await page.locator('.app-shell').evaluate(shell => shell.clientWidth), 0);
+    } else await page.locator('.chat-pane').scrollIntoViewIfNeeded();
+    await page.locator('.chat-pane:not([inert])').waitFor();
+    assert.equal(new URL(page.url()).searchParams.get('new'), '1');
+    assert.equal(new URL(page.url()).searchParams.get('project'), project.projectId);
+  }
+
+  await refreshCreationCapability(false);
+  const readOnly = composer.getByText('当前仅供阅读，草稿会保留。', { exact: true });
+  await readOnly.waitFor();
+  const waiting = composer.getByText('本聊天有一笔操作等待确认，草稿已保留。', { exact: true });
+  await waiting.waitFor();
+  await input.fill(draft);
+  if (scenario.width >= 900) await input.press('Enter');
+  const create = composer.getByRole('button', { name: '创建对话并发送' });
+  assert.equal(await create.isDisabled(), true);
+  const composerText = await composer.innerText();
+  assert.doesNotMatch(composerText, new RegExp(ids.slice(1).map(id => id.slice(-8)).join('|')),
+    '输入区只显示当前新建目标，不混入其他操作编号');
+
+  const retry = composer.getByRole('button', { name: '重新核对', exact: true });
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/api/operations'),
+    retry.click(),
+  ]);
+  const retryRead = calls.slice(start).filter(call => call.method === 'GET' && call.path === '/api/operations' && call.query.includes('ids=')).at(-1);
+  assert.equal(new URLSearchParams(retryRead.query).get('ids'), ids.join(','), '手动核对仍携带固定三条编号');
+  await waiting.waitFor();
+  assert.deepEqual(await pending(), original);
+  assert.equal(await input.innerText(), draft);
+
+  const dispatchingRow = rows.filter({ hasText: batchOperationIds.dispatching.slice(-8) });
+  assert.equal(await dispatchingRow.getByRole('button').isDisabled(), true, 'dispatching 不允许结案');
+  const unknownRow = rows.filter({ hasText: batchOperationIds.unknown.slice(-8) });
+  const missingRow = rows.filter({ hasText: batchOperationIds.missing.slice(-8) });
+
+  page.once('dialog', dialog => dialog.dismiss());
+  await unknownRow.getByRole('button', { name: '已核对，结束等待', exact: true }).click();
+  assert.equal(calls.filter(call => call.method === 'POST' && call.path === '/api/operations/' + batchOperationIds.unknown).length, 0,
+    '取消结案不写服务端');
+
+  page.once('dialog', dialog => dialog.accept());
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/api/operations'),
+    missingRow.getByRole('button', { name: '已核对，结束等待', exact: true }).click(),
+  ]);
+  await missingRow.waitFor({ state: 'detached' });
+  assert.equal(calls.filter(call => call.method === 'POST' && call.path === '/api/operations/' + batchOperationIds.missing).length, 0,
+    '本地 missing 只清理本地编号');
+  assert.deepEqual(await pending(), [
+    ['new:' + project.projectId, { requestId: batchOperationIds.unknown }],
+    [source.id, { requestId: batchOperationIds.dispatching }],
+  ]);
+  const remainingBatchRead = calls.filter(call => call.method === 'GET' && call.path === '/api/operations' && call.query.includes('ids=')).at(-1);
+  assert.equal(new URLSearchParams(remainingBatchRead.query).get('ids'), [batchOperationIds.unknown, batchOperationIds.dispatching].join(','),
+    '清理本地 missing 后只核对剩余两个原编号');
+
+  page.once('dialog', dialog => dialog.accept());
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/api/operations/' + batchOperationIds.unknown),
+    unknownRow.getByRole('button', { name: '已核对，结束等待', exact: true }).click(),
+  ]);
+  await unknownRow.waitFor({ state: 'detached' });
+  assert.equal(calls.filter(call => call.method === 'POST' && call.path === '/api/operations/' + batchOperationIds.unknown).length, 1,
+    '服务端 unknown 只按原编号结案一次');
+  assert.deepEqual(await pending(), [[source.id, { requestId: batchOperationIds.dispatching }]]);
+  assert.equal(await rows.count(), 1);
+  const remainingText = await rows.first().innerText();
+  assert.match(remainingText, /ion-1002/);
+  assert.doesNotMatch(remainingText, /ion-1001|ion-1003/);
+  assert.deepEqual(scenario.createdInputs, [], '剩余目标不自动创建');
+  assert.equal(calls.filter(call => call.method === 'POST' && call.path.endsWith('/messages')).length, 0, '剩余目标不自动发消息');
+  assert.equal(await input.innerText(), draft, '结案操作不串改当前输入');
+}
+
 async function verifyRecoveredCreation(page) {
   await page.goto(origin);
   await page.locator('[aria-label="已创建的聊天"]').getByRole('button', { name: '查看原聊天' }).waitFor();
@@ -1712,6 +1871,27 @@ async function verifyHooks(page) {
     assert.equal(await sheet.locator('details pre').count(), 2, '重复展开和导航变化不额外渲染其余来源');
     assert.equal(await reopened.evaluate(el => el.scrollTop), readingPosition, '能力变化不重置展开的命令');
     assert.equal(await sheet.getByText(/电脑已接受打开对话的请求/).count(), 0, '恢复导航不沿用旧成功提示');
+    const shortcutUrl = page.url();
+    const retainedConfiguration = await reopened.innerText();
+    const shortcutStart = calls.length;
+    for (const [target, label] of [[reopened, '配置正文'], [open, '在电脑审阅按钮']]) {
+      for (const shortcut of ['Control+k', 'Meta+k']) {
+        await target.focus();
+        await page.keyboard.press(shortcut);
+        assert.equal(await page.locator('dialog[open][aria-labelledby="global-search-title"]').count(), 0,
+          `${label}持焦时 ${shortcut} 不打开聊天搜索`);
+        assert.ok(await sheet.isVisible(), `${label}持焦时 ${shortcut} 保持审核打开`);
+        assert.ok(await target.evaluate(element => element === document.activeElement),
+          `${label}持焦时 ${shortcut} 保留焦点`);
+        assert.equal(await firstSource.getAttribute('open'), '', `${label}持焦时 ${shortcut} 保留配置展开`);
+        assert.equal(await reopened.innerText(), retainedConfiguration, `${label}持焦时 ${shortcut} 保留配置内容`);
+        assert.equal(await reopened.evaluate(element => element.scrollTop), readingPosition,
+          `${label}持焦时 ${shortcut} 保留配置阅读位置`);
+        assert.equal(page.url(), shortcutUrl, `${label}持焦时 ${shortcut} 不发生导航`);
+      }
+    }
+    assert.equal(calls.slice(shortcutStart).filter(call => /\/(hooks|open)$/.test(call.path)).length, 0,
+      '审核详情内快捷键不重复读取配置或发起桌面导航');
     await firstSource.locator('summary').press('Space');
     await reopened.waitFor({ state: 'hidden' });
   }
@@ -2978,8 +3158,20 @@ try {
         local: true, restoreCreation: true, pendingCreation: true, create: true, desktopLayout, hasTouch: viewport.width < 900,
         terminal: phase === 'missing' ? undefined : phase,
       })));
+    const pendingBatchCreations = (viewport.width >= 900 ? [false, true] : [false]).map(desktopLayout => ({
+      name: 'creation-revoked-batch' + (desktopLayout ? '-desktop' : ''),
+      ids: ['SEND-002', 'OPS-004', 'OPS-005', 'OPS-006'],
+      restoreCreation: true, pendingCreation: true, create: true, desktopLayout, hasTouch: viewport.width < 900,
+      terminal: 'unknown',
+      pendingBatch: { entries: [
+        { id: batchOperationIds.unknown, kind: 'create', target: 'new:' + project.projectId, phase: 'unknown' },
+        { id: batchOperationIds.dispatching, kind: 'message', target: source.id, phase: 'dispatching' },
+        { id: batchOperationIds.missing, kind: 'message', target: batchTarget.id, phase: 'missing' },
+      ] },
+    }));
     for (const item of [...cases,
       ...pendingCreations,
+      ...pendingBatchCreations,
       { name: 'project-picker-keyboard', ids: ['SEND-001', 'UI-005'], projectPicker: true },
       { name: 'create-image-model-retry', ids: ['SEND-001', 'SEND-002', 'SEND-004', 'SEND-009', 'CONTROL-004'], creation: true },
       { name: 'upgrade-progress-keeps-draft', ids: ['UPDATE-002', 'UPDATE-003', 'UPDATE-006'], upgrade: true },
@@ -3013,7 +3205,7 @@ try {
       { name: 'current-model-in-settings', ids: ['SEND-009', 'UI-006'], currentModel: true },
       { name: 'official-model-without-routing', ids: ['CONTROL-033'], officialModel: true },
     ]) {
-      scenario = { ...item, width: viewport.width, rejectCreation: !item.failedCreation && !item.referenceCreation, createdInputs: [] };
+      scenario = { ...item, width: viewport.width, rejectCreation: !item.failedCreation && !item.referenceCreation, createdInputs: [], closedOperationIds: [] };
       const { context, page } = await pageFor(viewport, item.stickyCode ? webkitBrowser : browser);
       const result = { scenario: item.name, ids: [...item.ids, 'UI-001'], viewport, status: 'passed' };
       try {
@@ -3031,6 +3223,7 @@ try {
         else if (item.creation) await verifyCreation(page);
         else if (item.upgradeTimeout) await verifyUpgradeTimeout(page, result);
         else if (item.upgrade) await verifyUpgrade(page);
+        else if (item.pendingBatch) await verifyRevokedCreationBatch(page);
         else if (item.pendingCreation) await verifyRevokedCreation(page);
         else if (item.restoreCreation) await verifyRecoveredCreation(page);
         else if (item.hooks) await verifyHooks(page);

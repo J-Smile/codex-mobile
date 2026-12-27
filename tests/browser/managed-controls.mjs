@@ -1450,6 +1450,25 @@ try {
       assert.equal(await page.locator('.queue-toggle').count(), 0, '清空后新消息也直接展示');
       assert.ok(await page.locator('.message-queue').evaluate(element => element.scrollWidth <= element.clientWidth + 1), '手机紧凑队列无横向溢出');
       const beforeDelete = state.calls.length;
+      const deleteRevision = state.queue.revision;
+      const failedDeletes = [];
+      await page.route(origin + '/api/threads/' + thread.id + '/queue', async route => {
+        const request = route.request();
+        if (request.method() === 'POST' && request.postDataJSON()?.action === 'delete') {
+          failedDeletes.push(request.postDataJSON());
+          await route.fulfill({ status: 409, json: { message: '合成删除失败' } });
+          return;
+        }
+        await route.continue();
+      }, { times: 1 });
+      await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).and(page.locator(':enabled')).press('Enter');
+      await queueMenu.waitFor();
+      await page.keyboard.press('End');
+      await queueMenu.getByRole('menuitem', { name: '删除消息', exact: true }).and(page.locator(':focus')).waitFor();
+      await page.keyboard.press('Enter');
+      await page.getByRole('alert').filter({ hasText: '合成删除失败' }).waitFor();
+      assert.ok(await queueRegion.evaluate(region => region === document.activeElement), '删除失败后队列区域继续持焦');
+      assert.equal(await page.locator('.queued-content').getByText('1 张图像', { exact: true }).count(), 1, '删除失败不移除图片队列');
       await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).and(page.locator(':enabled')).press('Enter');
       await queueMenu.waitFor();
       await page.keyboard.press('End');
@@ -1458,7 +1477,8 @@ try {
       await page.locator('.message-queue').waitFor({ state: 'hidden' });
       await composer.and(page.locator(':focus')).waitFor();
       const queueWrites = state.calls.slice(beforeDelete).filter(call => call.method === 'POST' && call.path.endsWith('/queue'));
-      assert.deepEqual(queueWrites.map(call => [call.input.action, call.input.messageId]), [['delete', 'image-only-row']]);
+      assert.deepEqual(failedDeletes, [{ action: 'delete', messageId: 'image-only-row', revision: deleteRevision }], '失败重试沿用同一队列版本');
+      assert.deepEqual(queueWrites.map(call => [call.input.action, call.input.messageId, call.input.revision]), [['delete', 'image-only-row', deleteRevision]], '重试只成功删除一次');
       await page.getByRole('button', { name: '新建聊天', exact: true }).click();
       await page.locator('dialog[open]').getByRole('button', { name: project.label, exact: true }).click();
       await page.locator('dialog[open]').waitFor({ state: 'hidden' });

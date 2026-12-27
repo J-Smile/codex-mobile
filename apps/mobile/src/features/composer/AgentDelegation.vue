@@ -13,7 +13,8 @@ const props = withDefaults(defineProps<{
   error?: string;
   unavailable?: string;
   queueSupported?: boolean;
-}>(), { initialTask: '', busy: false, error: '', unavailable: '', queueSupported: true });
+  delegationEnabled?: boolean;
+}>(), { initialTask: '', busy: false, error: '', unavailable: '', queueSupported: true, delegationEnabled: true });
 const emit = defineEmits<{ edit: [taskEdited?: boolean]; submit: [request: DelegationRequest]; close: []; 'after-close': [] }>();
 const title = '交给子智能体';
 const task = ref(props.initialTask);
@@ -25,10 +26,11 @@ const mode = ref<'now' | 'queue'>('now');
 const target = computed(() => targetId.value ? props.targets.find(agent => agent.id === targetId.value) : undefined);
 const unavailableReason = computed(() => {
   if (props.unavailable) return props.unavailable;
+  if (!props.delegationEnabled) return '当前连接暂不支持委派，草稿已保留。';
   if (mode.value === 'queue' && props.queueSupported === false) return '暂时无法排队。请等待恢复或选择“现在”。';
   return '';
 });
-const canSubmit = computed(() => !props.busy && !unavailableReason.value && !!task.value.trim() && (!targetId.value || !!target.value));
+const canSubmit = computed(() => props.delegationEnabled && !props.busy && !unavailableReason.value && !!task.value.trim() && (!targetId.value || !!target.value));
 
 const targetPathsByName = computed(() => {
   const groups = new Map<string, Map<string, number>>();

@@ -1,4 +1,6 @@
 import { InteractionReplyState } from '../../apps/mobile/src/features/conversation/interactions.ts';
+import { bindRelayDesktop } from '../../apps/mobile/src/transport.ts';
+import { useImageAttachments } from '../../apps/mobile/src/features/composer/useImageAttachments.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -16,7 +18,12 @@ const script = stripTypeScriptTypes(ast.statements.filter(node =>
     : ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => ['runningTurn', 'draftWatcher', 'desktopOpenRequests', 'openingDesktop'].includes(entry.name.getText(ast))))
   .map(node => node.getText(ast)).join('\n'));
 
-function fixture(t, request) {
+const imageKey = 'codex-mobile-image-drafts';
+const imageId = 'a'.repeat(32) + '.png';
+const image = { id: imageId, name: '草稿.png', size: 12, type: 'image/png', url: '/api/images/' + imageId };
+const imageDrafts = { 'fixture-chat': [image] };
+
+function fixture(t, request, initialImages) {
   const state = {
     loggingIn: ref(false), loginKey: ref('fixture-key'), loginError: ref(''), loginFailureStatus: ref(null),
     disconnecting: ref(false), disconnectError: ref(''), disconnectFailure: ref({ scrollIntoView() {} }), authenticated: ref(true), settingsOpen: ref(true),
@@ -33,12 +40,17 @@ function fixture(t, request) {
   let entries = 0;
   const submissions = submissionFixture(t, call => emptyOperations(call.url));
   submissions.operationsReady.value = true;
-  const bindings = { ...state, computed, reactive, InteractionReplyState, submissions, request, ApiError, threadUrl, nextTick, enterApp: async () => { entries++; },
+  if (initialImages) submissions.data.set(imageKey, JSON.stringify(initialImages));
+  const openImages = () => submissions.scope.run(() => useImageAttachments({ draftKey: () => state.selectedId.value }));
+  const attachments = openImages();
+  const bindings = { ...state, computed, reactive, InteractionReplyState, submissions, request, ApiError, threadUrl, nextTick,
+    enterApp: async () => { state.authenticated.value = true; entries++; },
     watch, toRaw, draftsStorageKey: 'fixture-drafts', sessionStorage: { setItem: (_, value) => draftWrites.push(JSON.parse(value)) },
     voice: { clear: () => cleared.push('voice') }, conversationHistory: { clear: () => cleared.push('history') },
-    goalDrafts: { clear() {} }, createdDrafts: new Map(), draftEdits: new Map(), attachments: { clearAll: () => cleared.push('attachments') } };
+    goalDrafts: { clear() {} }, createdDrafts: new Map(), draftEdits: new Map(),
+    attachments: { clearAll() { cleared.push('attachments'); return attachments.clearAll(); } } };
   const actions = new Function(...Object.keys(bindings), script + '\nreturn { login, disconnectBrowser, stopTurn, openDesktop, openingDesktop };')(...Object.values(bindings));
-  return { ...state, ...actions, submissions, cleared, draftWrites, get entries() { return entries; } };
+  return { ...state, ...actions, submissions, attachments, openImages, cleared, draftWrites, get entries() { return entries; } };
 }
 
 test('连接请求等待时显示忙碌，重复提交不重发，失败保留密钥并可再次连接', async t => {
@@ -69,7 +81,7 @@ test('连接请求等待时显示忙碌，重复提交不重发，失败保留�
 test('断开失败在设置内保留错误与草稿，重试成功后才清理会话', async t => {
   let reject;
   let calls = 0;
-  const f = fixture(t, () => ++calls === 1 ? new Promise((_, fail) => { reject = fail; }) : Promise.resolve({ ok: true }));
+  const f = fixture(t, () => ++calls === 1 ? new Promise((_, fail) => { reject = fail; }) : Promise.resolve({ ok: true }), imageDrafts);
   const first = f.disconnectBrowser();
   assert.equal(f.disconnecting.value, true);
   const referenced = '[讨论](codex://threads/review)\n\n引用稿';
@@ -89,6 +101,8 @@ test('断开失败在设置内保留错误与草稿，重试成功后才清理�
   assert.deepEqual(f.draftWrites, []);
   assert.deepEqual(f.interactionState.value, { expanded: true, pending: true });
   assert.deepEqual(f.cleared, ['voice']);
+  assert.deepEqual(f.attachments.readyImages(), [image]);
+  assert.deepEqual(f.openImages().readyImages(), [image]);
   assert.equal(f.submissions.operationsReady.value, true);
   await f.disconnectBrowser();
   assert.equal(f.disconnectError.value, '');
@@ -102,7 +116,77 @@ test('断开失败在设置内保留错误与草稿，重试成功后才清理�
   f.drafts['another-chat'] = '新草稿';
   assert.deepEqual(f.draftWrites, [{}, { 'another-chat': '新草稿' }]);
   assert.deepEqual(f.cleared, ['voice', 'voice', 'history', 'attachments']);
+  assert.equal(f.loginError.value, '');
+  assert.deepEqual(f.attachments.readyImages('fixture-chat'), []);
+  assert.equal(f.submissions.data.get(imageKey), '{}');
   assert.equal(f.submissions.operationsReady.value, false);
+});
+
+for (const removeFirst of [false, true]) {
+  const when = removeFirst ? '移除最后一张图片时' : '直连断开时';
+  test(when + '写空失败，退出只移除本机直连图片，重登与重开不恢复旧图', async t => {
+    const requests = [];
+    const f = fixture(t, async url => { requests.push(url); }, imageDrafts);
+    const otherKey = imageKey + ':account:desktop';
+    const saved = f.submissions.data;
+    saved.set(otherKey, JSON.stringify(imageDrafts));
+    const write = t.mock.method(localStorage, 'setItem', () => { throw new Error('写入失败'); });
+    localStorage.removeItem = t.mock.fn(key => saved.delete(key));
+    if (removeFirst) {
+      f.attachments.remove(imageId);
+      assert.match(f.attachments.error.value, /保存图片草稿/);
+      assert.deepEqual(f.openImages().readyImages(), [image]);
+      assert.equal(localStorage.removeItem.mock.callCount(), 0);
+    }
+    await f.disconnectBrowser();
+    assert.equal(f.authenticated.value, false);
+    assert.equal(f.loginError.value, '');
+    assert.deepEqual(write.mock.calls.map(call => call.arguments), [[imageKey, '{}']]);
+    assert.deepEqual(localStorage.removeItem.mock.calls.map(call => call.arguments), [[imageKey]]);
+    assert.equal(saved.has(imageKey), false);
+    assert.equal(saved.get(otherKey), JSON.stringify(imageDrafts));
+    await f.login('fixture-key');
+    assert.equal(f.authenticated.value, true);
+    f.selectedId.value = 'fixture-chat';
+    assert.deepEqual(f.attachments.readyImages(), []);
+    assert.deepEqual(f.openImages().readyImages(), []);
+    assert.equal(f.attachments.error.value, '');
+    assert.deepEqual(requests, ['/api/logout', '/api/login']);
+  });
+}
+
+test('退出回执返回时连接已变，图片写空失败后不移除任何连接的记录', async t => {
+  const f = fixture(t, async () => {
+    t.after(bindRelayDesktop('account', 'desktop', async () => {}));
+  }, imageDrafts);
+  t.mock.method(localStorage, 'setItem', () => { throw new Error('写入失败'); });
+  localStorage.removeItem = t.mock.fn();
+  await f.disconnectBrowser();
+  assert.equal(f.authenticated.value, false);
+  assert.match(f.loginError.value, /图片草稿未清除/);
+  assert.equal(localStorage.removeItem.mock.callCount(), 0);
+  assert.equal(f.submissions.data.get(imageKey), JSON.stringify(imageDrafts));
+});
+
+test('图片写空与移除都失败时仍断开，登录页提示旧图可能恢复，同页再次退出可以重试清理', async t => {
+  const f = fixture(t, async () => {}, imageDrafts);
+  t.mock.method(localStorage, 'setItem', () => { throw new Error('写入失败'); });
+  localStorage.removeItem = () => { throw new Error('移除失败'); };
+  await f.disconnectBrowser();
+  assert.equal(f.authenticated.value, false);
+  assert.equal(f.settingsOpen.value, false);
+  assert.equal(f.disconnectError.value, '');
+  assert.equal(f.loginError.value, '已断开连接，但本机图片草稿未清除。重新登录后可能再次出现。');
+  await f.login('fixture-key');
+  assert.equal(f.loginError.value, '');
+  f.selectedId.value = 'fixture-chat';
+  assert.deepEqual(f.attachments.readyImages(), []);
+  assert.equal(f.attachments.error.value, '');
+  assert.deepEqual(f.openImages().readyImages(), [image]);
+  localStorage.removeItem = key => f.submissions.data.delete(key);
+  await f.disconnectBrowser();
+  assert.equal(f.loginError.value, '');
+  assert.deepEqual(f.openImages().readyImages('fixture-chat'), []);
 });
 
 test('只读模式提示在桌面停止，不提交中断或清空草稿', async t => {

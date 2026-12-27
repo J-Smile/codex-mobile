@@ -48,8 +48,10 @@ export function useImageAttachments(options: { draftKey: () => string }) {
   const scopedStorageKey = desktopStorageKey(storageKey);
   const drafts = reactive(readDrafts());
   const selectionErrors = reactive(new Map<string, string>());
-  const storageError = ref('');
-  const error = computed(() => storageError.value || selectionErrors.get(options.draftKey()) || '');
+  const storageFailure = ref<'save' | 'clear'>();
+  const error = computed(() => storageFailure.value === 'save'
+    ? '图片已上传，但浏览器未能保存图片草稿。'
+    : selectionErrors.get(options.draftKey()) || '');
   const controllers = new Map<string, AbortController>();
   const files = new Map<string, File>();
   let disposed = false;
@@ -72,10 +74,10 @@ export function useImageAttachments(options: { draftKey: () => string }) {
   function saveDrafts() {
     try {
       localStorage.setItem(scopedStorageKey, serializedDrafts.value);
-      storageError.value = '';
+      storageFailure.value = undefined;
       return true;
     } catch {
-      storageError.value = '图片已上传，但浏览器未能保存图片草稿。';
+      storageFailure.value = 'save';
       return false;
     }
   }
@@ -157,7 +159,15 @@ export function useImageAttachments(options: { draftKey: () => string }) {
     for (const key of Object.keys(drafts)) clear(key);
     draftWatcher.resume();
     selectionErrors.clear();
-    storageError.value = '';
+    // 最后一张移除时若已写空失败，退出时空表没有变化，监听不会再触发。
+    if (!storageFailure.value) return true;
+    storageFailure.value = 'clear';
+    if (scopedStorageKey !== storageKey || desktopStorageKey(storageKey) !== scopedStorageKey) return false;
+    try {
+      localStorage.removeItem(scopedStorageKey);
+      storageFailure.value = undefined;
+      return true;
+    } catch { return false; }
   }
 
   async function retry(id: string) {

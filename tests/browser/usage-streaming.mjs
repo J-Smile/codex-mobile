@@ -932,6 +932,112 @@ try {
       assert.ok(await page.getByRole('button', { name: '收起对话面板' }).evaluate(el => el === document.activeElement),
         '宽屏单聊用量返回后聚焦对话面板按钮');
       await page.setViewportSize({ width, height });
+
+      async function checkLateSidebarUsage(failed) {
+        const lateContext = await browser.newContext({ viewport: { width: 1180, height }, reducedMotion: 'reduce', serviceWorkers: 'block' });
+        const latePage = await lateContext.newPage();
+        latePage.on('pageerror', error => errors.push(error.message));
+        const calls = [];
+        const t1Metrics = { totalTokens: 1111111, inputTokens: 700000, outputTokens: 411111, cachedInputTokens: 10000, cacheWriteInputTokens: null, reasoningOutputTokens: 11000 };
+        const t2Metrics = { totalTokens: 2222222, inputTokens: 1400000, outputTokens: 822222, cachedInputTokens: 20000, cacheWriteInputTokens: null, reasoningOutputTokens: 22000 };
+        const t2Title = '迟到 T2 用量标题';
+        let pending;
+        let handled;
+        const result = args => {
+          const active = args.threadId === 'sample' ? t2Metrics : t1Metrics;
+          const title = args.threadId === 'sample' ? t2Title : thread.title;
+          const base = { status: 'ready', generatedAt: '2026-12-05T00:00:00Z', refreshing: false,
+            period: args.period, periodEnd: '2026-12-05', date: args.date || null, timeZone: args.timeZone,
+            coverage: { discoveredSources: 1, processedSources: 1, missingSources: 0, unreadableSources: 0, unassignedEvents: 0 } };
+          if (args.threads) return { ...base, items: [{ threadId: 'sample', title: t2Title, metrics: t2Metrics }], nextCursor: null };
+          return { ...base, dataState: 'available',
+            scope: args.threadId ? { kind: 'thread', threadId: args.threadId, title } : { kind: 'local' },
+            lifetime: active, today: active, selected: active,
+            daily: [{ date: '2026-12-04', metrics: active }],
+            models: [{ model: title, metrics: active }], topThreads: [{ threadId: args.threadId || 'sample', title, metrics: active }] };
+        };
+        const readLateUsage = async args => {
+          calls.push(args);
+          const gate = args.threadId === 'sample' ? pending : undefined;
+          if (gate) {
+            pending = undefined;
+            await gate.promise;
+            if (gate.failed) throw Error('迟到 T2 用量读取失败');
+          }
+          return result(args);
+        };
+        await latePage.route(/\/api\/(?:usage(?:\/threads)?|threads\/[^/]+\/usage)(?:\?|$)/, async route => {
+          const url = new URL(route.request().url());
+          const args = Object.fromEntries(url.searchParams);
+          args.threads = url.pathname === '/api/usage/threads';
+          if (url.pathname.startsWith('/api/threads/')) args.threadId = url.pathname.split('/')[3];
+          try {
+            await route.fulfill({ json: await readLateUsage(args) });
+          } catch (error) {
+            try { await route.fulfill({ status: 503, json: { message: error.message } }); } catch { /* 已由切聊中止时仍需让迟到分支收束。 */ }
+          } finally {
+            handled?.resolve();
+          }
+        });
+        try {
+          await latePage.goto(origin + entry);
+          await latePage.locator('.desktop-workspace.show-chat').waitFor();
+          const composer = latePage.getByRole('textbox', { name: '消息内容', exact: true });
+          const lateChatRow = latePage.locator('.navigation-pane .browser-thread').filter({ hasText: thread.title });
+          const lateThreadUsage = latePage.getByRole('menuitem', { name: /Token 用量/ });
+          const latePane = latePage.locator('.usage-pane');
+          const lateScope = latePane.locator('.usage-scope');
+          await lateChatRow.waitFor();
+          await composer.fill('侧栏切聊时保留的 T1 草稿');
+          await lateThreadUsage.click();
+          await latePane.locator('.usage-total-focus dd').getByText('1.11M', { exact: true }).waitFor();
+          assert.ok((await lateScope.innerText()).includes(thread.title), '迟到分支先展示 T1 标题');
+          const viewAll = latePane.getByRole('button', { name: '查看全部对话用量', exact: true });
+          await viewAll.click();
+          const t2Row = latePane.locator('button[data-usage-thread="sample"]');
+          await t2Row.getByText(t2Title, { exact: true }).waitFor();
+          const beforeT2 = calls.length;
+          const gate = Promise.withResolvers();
+          gate.failed = failed;
+          pending = gate;
+          handled = Promise.withResolvers();
+          await t2Row.click();
+          for (let attempt = 0; calls.length < beforeT2 + 1 && attempt < 100; attempt++) await new Promise(resolve => setImmediate(resolve));
+          assert.equal(calls.length, beforeT2 + 1, 'T2 详情请求已发出并保持挂起');
+          await latePane.getByText('正在读取用量…', { exact: true }).waitFor();
+          await lateChatRow.click();
+          await latePane.waitFor({ state: 'hidden' });
+          await latePage.locator('.desktop-workspace.show-chat').waitFor();
+          assert.ok(await lateChatRow.evaluate(el => el === document.activeElement), '侧栏切回 T1 后焦点仍在原聊天行');
+          assert.equal(await composer.innerText(), '侧栏切聊时保留的 T1 草稿', '侧栏切回 T1 不改写原稿');
+          await lateThreadUsage.click();
+          await latePane.locator('.usage-total-focus dd').getByText('1.11M', { exact: true }).waitFor();
+          const t1Period = latePane.getByLabel('用量时间范围');
+          await t1Period.focus();
+          assert.ok(await t1Period.evaluate(el => el === document.activeElement), '重开 T1 用量后焦点落在当前控件');
+          assert.deepEqual(calls.map(call => call.threads ? 'list' : call.threadId),
+            [thread.id, 'list', 'sample', thread.id], '迟到 T2 不重复读取或改写 T1 请求归属');
+          gate.resolve();
+          await handled.promise;
+          await nextFrame(latePage);
+          assert.deepEqual(calls.map(call => call.threads ? 'list' : call.threadId),
+            [thread.id, 'list', 'sample', thread.id], '放行迟到回包后请求次数仍保持隔离');
+          assert.ok(await t1Period.evaluate(el => el === document.activeElement), '迟到回包不抢走 T1 当前焦点');
+          assert.ok((await lateScope.innerText()).includes(thread.title), '迟到回包后仍显示 T1 标题');
+          assert.equal(await latePane.locator('.usage-total-focus dd').getByText('1.11M', { exact: true }).count(), 1,
+            '迟到回包后仍显示 T1 用量内容');
+          assert.doesNotMatch(await latePane.innerText(), /迟到 T2 用量标题|2\.22M|迟到 T2 用量读取失败/, '迟到 T2 成功或失败都不能污染 T1 内容或错误');
+          assert.equal(await latePane.getByRole('alert').count(), 0, '迟到 T2 失败不能留下旧错误');
+          await latePane.getByRole('button', { name: '返回原对话', exact: true }).click();
+          await latePane.waitFor({ state: 'hidden' });
+          assert.equal(await composer.innerText(), '侧栏切聊时保留的 T1 草稿', '迟到回包后返回聊天仍保留原稿');
+          results.push({ feature: 'workspace-late-usage-isolation', failed, calls: calls.length, passed: true });
+        } finally {
+          await lateContext.close();
+        }
+      }
+      await checkLateSidebarUsage(false);
+      await checkLateSidebarUsage(true);
     }
     const openDesktopPanel = action => page.evaluate(action => window.dispatchEvent(
       new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action } })), action);
@@ -972,6 +1078,8 @@ try {
     await bars.nth(29).waitFor();
     assert.equal(await bars.evaluateAll(items => items.filter(item => item.tabIndex === 0).length), 1);
     const beforeKeys = fixture.calls.length;
+    const fullOverview = fixture.calls.at(-1);
+    assert.ok(fullOverview.period === '30d' && !fullOverview.date && !fullOverview.threads);
     const chart = pane.locator('.usage-chart-scroll');
     const threadsTab = pane.getByRole('button', { name: '对话明细', exact: true });
     await threadsTab.focus();
@@ -1008,44 +1116,43 @@ try {
     assert.equal(fixture.calls.length, beforeChartRefresh + 1, '图柱回焦不重复查询');
     fixture.missingDay = undefined;
     await page.keyboard.press('Tab');
-    const overviewClearDate = pane.getByRole('button', { name: '查看整段时间', exact: true });
-    assert.ok(await overviewClearDate.evaluate(el => el === document.activeElement));
+    const clearDate = pane.getByRole('button', { name: '查看整段时间', exact: true });
+    assert.ok(await clearDate.evaluate(el => el === document.activeElement));
     await page.keyboard.press('Shift+Tab');
+    assert.ok(await selectedDay.evaluate(el => el === document.activeElement));
+    await page.keyboard.press('Tab');
+    assert.ok(await clearDate.evaluate(el => el === document.activeElement), '空格应激活清除按钮');
     const beforeSpaceClear = fixture.calls.length;
     await page.keyboard.press('Space');
     await pane.getByText('点选日期，查看当天的模型与对话', { exact: true }).waitFor();
-    await waitForUsageCall(beforeSpaceClear + 1);
-    assert.equal(fixture.calls.length, beforeSpaceClear + 1, '空格清除日期只读取一次概览');
-    assert.ok(!fixture.calls.at(-1).date && !fixture.calls.at(-1).threads, '空格清除日期不携带旧选日查询');
-    const selectedDayAfterSpace = pane.getByRole('button', { name: /2026-12-04，/ });
-    assert.ok(await selectedDayAfterSpace.evaluate(el => el === document.activeElement && el.tabIndex === 0),
+    assert.deepEqual(fixture.calls.slice(beforeSpaceClear), [fullOverview], '空格清除日期只读取一次整段概览');
+    assert.ok(await selectedDay.evaluate(el => el === document.activeElement && el.tabIndex === 0 && el.matches(':focus-visible')),
       '空格清除日期后焦点回到原图柱');
-    const selectedDayBeforeHold = pane.getByRole('button', { name: /2026-12-04，/ });
     const beforeHeldDay = fixture.calls.length;
-    await selectedDayBeforeHold.focus();
     await page.keyboard.down('Enter');
     await pane.getByText('12/4 已选中', { exact: true }).waitFor();
     await page.keyboard.down('Enter');
     await page.keyboard.up('Enter');
     assert.equal(fixture.calls.length, beforeHeldDay + 1, '选中日期的长按只读取一次');
-    assert.ok(await selectedDayBeforeHold.evaluate(el => el === document.activeElement && el.getAttribute('aria-pressed') === 'true'));
+    assert.ok(await selectedDay.evaluate(el => el === document.activeElement && el.getAttribute('aria-pressed') === 'true'));
     await page.keyboard.press('Enter');
     await pane.getByText('点选日期，查看当天的模型与对话', { exact: true }).waitFor();
-    await page.keyboard.press('Enter');
+    await page.keyboard.press('Space');
     await pane.getByText('12/4 已选中', { exact: true }).waitFor();
-    await overviewClearDate.focus();
+    await clearDate.focus();
     const beforeHeldOverviewClear = fixture.calls.length;
     await page.keyboard.down('Enter');
     await page.keyboard.down('Enter');
-    await page.keyboard.up('Enter');
     await pane.getByText('点选日期，查看当天的模型与对话', { exact: true }).waitFor();
-    await waitForUsageCall(beforeHeldOverviewClear + 1);
-    assert.equal(fixture.calls.length, beforeHeldOverviewClear + 1, '按住 Enter 清除日期只读取一次概览');
-    assert.ok(!fixture.calls.at(-1).date && !fixture.calls.at(-1).threads, '按住 Enter 清除日期不重新选中日期');
-    assert.ok(await selectedDayBeforeHold.evaluate(el => el === document.activeElement && el.tabIndex === 0),
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    await refreshReady.waitFor();
+    assert.deepEqual(fixture.calls.slice(beforeHeldOverviewClear), [fullOverview], '长按 Enter 跨过回包只读取一次整段概览');
+    assert.ok(await selectedDay.evaluate(el => el === document.activeElement && el.tabIndex === 0
+      && el.matches(':focus-visible') && el.getAttribute('aria-pressed') === 'false'),
       '按住 Enter 清除日期后焦点回到当前图柱');
     assert.equal(await bars.evaluateAll(items => items.filter(item => item.tabIndex === 0).length), 1);
-    await selectedDayBeforeHold.press('Enter');
+    await page.keyboard.press('Enter');
     await pane.getByText('12/4 已选中', { exact: true }).waitFor();
     await refreshReady.waitFor();
     const retryUsage = pane.getByRole('alert').getByRole('button', { name: '重试', exact: true });
@@ -1186,34 +1293,32 @@ try {
       assert.deepEqual(fixture.calls.slice(beforeReturn), [overviewRequest, firstList], '返回概览再点按查看全部只各读一次，保留原选日');
       results.push({ feature: 'usage-ranking-pointer', specimen, passed: true, entry: mobile ? 'tap' : 'click' });
     }
-    const listClearDate = pane.getByRole('button', { name: '查看整段时间', exact: true });
-    await listClearDate.focus();
+    await clearDate.focus();
     const beforeHeldListClear = fixture.calls.length;
     await page.keyboard.down('Enter');
     await page.keyboard.down('Enter');
+    await clearDate.waitFor({ state: 'detached' });
+    await refreshReady.waitFor();
+    await page.keyboard.down('Enter');
     await page.keyboard.up('Enter');
-    await listClearDate.waitFor({ state: 'detached' });
-    await waitForUsageCall(beforeHeldListClear + 1);
+    await refreshReady.waitFor();
     assert.equal(fixture.calls.length, beforeHeldListClear + 1, '按住 Enter 清除日期只读取一次明细');
     const clearedList = fixture.calls.at(-1);
     assert.ok(clearedList.threads && clearedList.period === firstList.period && !clearedList.date
       && !clearedList.cursor && !clearedList.search, '明细清除日期不重放旧选日或分页查询');
-    assert.ok(await threadsTab.evaluate(button => button === document.activeElement && button.getAttribute('aria-current') === 'page'),
+    assert.ok(await threadsTab.evaluate(button => button === document.activeElement && button.matches(':focus-visible')
+      && button.getAttribute('aria-current') === 'page'),
       '明细清除日期后焦点回到对话明细页签');
     await pane.getByRole('button', { name: '概览', exact: true }).click();
     await pane.getByText('点选日期，查看当天的模型与对话', { exact: true }).waitFor();
-    const restoreDay = pane.getByRole('button', { name: /2026-12-04，/ });
-    await restoreDay.click();
+    await selectedDay.click();
     await pane.getByText('12/4 已选中', { exact: true }).waitFor();
     await refreshReady.waitFor();
-    const beforeRestoreList = fixture.calls.length;
     await threadsTab.click();
-    await waitForUsageCall(beforeRestoreList + 1);
     await refreshReady.waitFor();
     await sample.waitFor();
-    const restoredList = fixture.calls.at(-1);
-    assert.ok(restoredList.threads && restoredList.period === firstList.period && restoredList.date === firstList.date,
-      '恢复明细后保留原时间范围和选中日期');
+    assert.deepEqual(fixture.calls.slice(beforeHeldListClear), [clearedList, fullOverview, overviewRequest, firstList],
+      '清除明细、回到整段概览、选回原日和恢复原日明细各读取一次');
     await page.clock.resume();
     await checkLongTitle();
     await sample.click();
@@ -1297,9 +1402,7 @@ try {
       });
       catalogTop = await page.locator('.navigation-content .browser-list').evaluate(list => list.scrollTop);
     }
-    if (desktop) {
-      await page.locator('[data-setting="home"]').click();
-    } else {
+    async function returnWithEnter() {
       const backFromUsage = pane.getByRole('button', { name: workspace ? '返回原对话' : '返回项目与聊天', exact: true });
       await backFromUsage.focus();
       await page.keyboard.down('Enter');
@@ -1313,25 +1416,50 @@ try {
       await page.keyboard.up('Enter');
       assert.ok(await pane.evaluate(el => el.inert), '按住 Enter 返回不会再次打开用量');
     }
+    if (desktop) await page.locator('[data-setting="home"]').click();
+    else await returnWithEnter();
     await pane.waitFor({ state: 'hidden' });
     if (shortReturn) {
-      assert.ok(await usageButton.evaluate((button, inset) => {
+      const readFooter = () => usageButton.evaluate((button, inset) => {
         const box = button.getBoundingClientRect();
         const navigation = button.closest('.navigation-content');
         const area = navigation.getBoundingClientRect();
-        return document.activeElement === button && box.top >= area.top && box.bottom <= area.bottom - inset
-          && navigation.scrollTop > 0 && area.bottom - inset - box.bottom < 1
-          && button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
-      }, mobile ? 21 : 0), '缩窗后键盘返回，目录外层只补足缺口，用量入口仍持焦、位于安全区内且能点中');
-      assert.ok(await chatRow.evaluate((row, top) => {
-        const list = row.closest('.browser-list');
-        return list.scrollHeight > list.clientHeight && list.scrollTop === top;
-      }, catalogTop), '目录外层滚动时，可滚动的聊天列表保留原阅读位置');
+        const list = navigation.querySelector('.browser-list');
+        return {
+          navigationTop: navigation.scrollTop,
+          catalogTop: list.scrollTop,
+          scrollable: list.scrollHeight > list.clientHeight,
+          bottomGap: area.bottom - inset - box.bottom,
+          visible: box.top >= area.top && box.bottom <= area.bottom - inset,
+          focused: document.activeElement === button,
+          hit: button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)),
+        };
+      }, mobile ? 21 : 0);
+      const restored = await readFooter();
+      assert.ok(restored.navigationTop > 0 && restored.bottomGap < 1 && restored.visible && restored.focused && restored.hit,
+        '缩窗后键盘返回，目录外层只补足缺口，用量入口仍持焦、位于安全区内且能点中');
+      assert.ok(restored.scrollable && restored.catalogTop === catalogTop, '目录外层滚动时，可滚动的聊天列表保留原阅读位置');
+      await page.clock.fastForward(10_000);
+      assert.equal(fixture.calls.length, beforeReopen, '首次返回后按住 Enter 和离开期间均不重读用量');
+
+      // 目录恢复后再滚动内层，让用量打开时保存真实的非零阅读位置。
+      await chatRow.evaluate(row => { row.closest('.browser-list').scrollTop = 16; });
+      const beforeOpen = await readFooter();
+      assert.ok(beforeOpen.navigationTop > 0 && beforeOpen.catalogTop > 0 && beforeOpen.visible && beforeOpen.focused && beforeOpen.hit,
+        '重开前目录两层均已滚离顶部，用量入口完整可见、持焦且能点中');
+      await page.keyboard.press('Enter');
+      await refreshReady.waitFor();
+      await page.waitForFunction(() => Math.abs(document.querySelector('.usage-pane').getBoundingClientRect().left) <= 2);
+      assert.deepEqual(fixture.calls.slice(beforeReopen), [firstList], '松开后再按 Enter 重开用量，只核对一次原筛选首页');
+      await returnWithEnter();
+      await pane.waitFor({ state: 'hidden' });
+      assert.deepEqual(await readFooter(), beforeOpen,
+        '入口已完整可见时再次返回，保留外层和内层非零位置、入口焦点与中心命中');
       await safeArea?.evaluate(element => element.remove());
       await page.setViewportSize({ width, height });
     }
     await page.clock.fastForward(10_000);
-    assert.equal(fixture.calls.length, beforeReopen, '离开用量后不继续核对列表');
+    assert.equal(fixture.calls.length, shortReturn ? beforeReopen + 1 : beforeReopen, '重复按键和离开期间不读用量');
     let pendingThreadRefresh;
     if (workspace) {
       await threadUsage.click();

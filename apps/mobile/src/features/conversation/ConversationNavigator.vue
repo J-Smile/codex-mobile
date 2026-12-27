@@ -6,7 +6,7 @@ import { navigationMessages } from './itemPresentation';
 import { flushPendingMarkdown } from './preview/markdownRenderThrottle';
 
 const props = defineProps<{ turns: Turn[]; resolve: (item: ThreadItem) => ThreadItem; desktop?: boolean; readingTurn?: string; more: boolean; loading: boolean; error: string; canReturn: boolean }>();
-const emit = defineEmits<{ locate: [turnId: string, rowId: string]; back: []; older: [] }>();
+const emit = defineEmits<{ locate: [turnId: string, rowId: string]; back: [trigger?: HTMLElement]; older: [] }>();
 const root = ref<HTMLElement>();
 const rail = ref<HTMLElement>();
 const field = ref<HTMLInputElement>();
@@ -131,6 +131,9 @@ function jump(row: NavigationRows[number]) {
   else preview.value = '';
   emit('locate', row.turnId, row.rowId);
 }
+function back(event: MouseEvent) {
+  emit('back', (event.currentTarget as HTMLElement | null) ?? undefined);
+}
 function escape(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229) return;
   event.preventDefault();
@@ -222,7 +225,7 @@ defineExpose({ find, close });
 
 <template>
   <div ref="root" class="conversation-navigation" @keydown.enter="$event.repeat && $event.target !== field && $event.preventDefault()">
-    <button v-if="canReturn" v-show="!open" class="read-return" type="button" @click="emit('back')"><ArrowLeft />回到刚才</button>
+    <button v-if="canReturn" v-show="!open" class="read-return" type="button" @click="back"><ArrowLeft />回到刚才</button>
     <nav v-if="desktop && prompts.length > 1" v-show="!open" v-memo="[open, prompts, current]"
       ref="rail" @keydown="railKeys" aria-label="提问导航" class="prompt-rail" @keydown.esc.stop="preview = ''">
       <button type="button" class="rail-search" aria-label="筛选我的提问" @click="find(true, $event.currentTarget as HTMLElement)"><Search /></button>

@@ -111,6 +111,8 @@ const loginFailureStatus = ref<number | null>(null);
 const serviceUnavailable = computed(() => loginFailureStatus.value === 0);
 const projects = ref<Project[]>([]);
 const selectedProjectId = ref('');
+type StartupProjectLink = { projectId: string; startupAddress: string; catalogReady: boolean; operationsReady: boolean };
+const startupProjectLink = ref<StartupProjectLink>();
 const newChat = ref(false);
 const creationSource = ref('');
 const pickerSource = ref('');
@@ -181,8 +183,27 @@ watch(pinnedOpen, value => {
   try { localStorage.setItem(sidebarStateKey, JSON.stringify({ pinned: value })); } catch { /* 存储不可用不阻止列表操作。 */ }
 });
 const listVisible = computed(() => !usagePresented.value && !searchOpen.value && (view.value === 'projects' || !!props.desktopWorkspace && !desktopSidebarCollapsed.value));
+function tryApplyStartupProjectLink() {
+  const startup = startupProjectLink.value;
+  if (!startup || !startup.operationsReady || !authenticated.value || location.href !== startup.startupAddress) return;
+  if (startup.projectId !== 'other') {
+    if (!startup.catalogReady) return;
+    if (!projects.value.some(project => project.projectId === startup.projectId)) {
+      startupProjectLink.value = undefined;
+      return;
+    }
+  }
+  startupProjectLink.value = undefined;
+  openProject(startup.projectId);
+}
 function catalogMetadata(value?: Project[], features?: Record<string, boolean>) {
-  if (value) projects.value = value;
+  if (value) {
+    projects.value = value;
+    if (startupProjectLink.value) {
+      startupProjectLink.value.catalogReady = true;
+      tryApplyStartupProjectLink();
+    }
+  }
   if (features) capabilities.value = selectedId.value ? { ...capabilities.value, create: features.create, native: features.native, modelSelection: features.modelSelection, catalogEvents: features.catalogEvents } : features;
 }
 const catalogOptions = { authenticated: () => authenticated.value, expired: expireConnection,
@@ -226,7 +247,11 @@ watch(authenticated, value => {
 });
 const markThreadRead = normalCatalog.markThreadRead;
 function refreshCatalog(reorder = false) { return currentCatalog.value.refresh(reorder); }
-function chooseFilter(id: string) { filterProjectId.value = id; filterOpen.value = false; }
+function chooseFilter(id: string) {
+  startupProjectLink.value = undefined;
+  filterProjectId.value = id;
+  filterOpen.value = false;
+}
 const projectFilterButton = ref<HTMLButtonElement>();
 async function showAllProjects(event: MouseEvent) {
   const button = event.currentTarget;
@@ -450,6 +475,8 @@ const delegationParts = shallowRef<ReturnType<typeof splitDraftContext> & { prom
   prompt: '', text: '', contexts: [], editVersion: 0,
 });
 let delegationRevision = 0;
+let delegationCapabilityState = capabilities.value.send === true && capabilities.value.delegation === true;
+let delegationSuspendedKey = '';
 const delegationEditVersions = new Map<string, number>();
 const interactions = ref<PendingInteraction[]>([]);
 const interactionReplies = ref(new InteractionReplyState());
@@ -509,6 +536,19 @@ function clearReadingHit(restoredTurn = '') {
   returnPlace.value = undefined;
   readingTurn.value = restoredTurn;
   if (notice.value === readingPendingNotice) notice.value = '';
+}
+type ReadingFocusTarget = { trigger: HTMLElement; threadId: string };
+function readingFocusTarget(trigger?: HTMLElement): ReadingFocusTarget | undefined {
+  if (!trigger || document.activeElement !== trigger || !selectedId.value) return;
+  return { trigger, threadId: selectedId.value };
+}
+function restoreReadingFocus(target?: ReadingFocusTarget) {
+  if (!target) return;
+  void nextTick(() => {
+    if (target.threadId !== selectedId.value || view.value !== 'chat' || usagePresented.value
+      || target.trigger.isConnected || (document.activeElement && document.activeElement !== document.body)) return;
+    scroller.value?.focus({ preventScroll: true });
+  });
 }
 const historyLayoutWidth = ref(0);
 const chatPane = ref<HTMLElement>();
@@ -641,7 +681,38 @@ const managementPending = computed(() => {
   if (pendingSends.has(id) || unresolvedOperations.value.some(operation => operation.target === id)) items.push('投递待确认');
   return items.join('、');
 });
-const reviewTarget = ref<{ turnId: string; path: string; source?: { itemId: string; number: number; text: string } }>();
+type ReviewLineDraft = { threadId: string; turnId: string; path: string; itemId: string; number: number; text: string; removed: boolean; comment: string };
+const reviewTarget = ref<{ turnId: string; path: string; source?: { itemId: string; number: number; text: string; pending?: boolean } }>();
+const reviewDrafts = reactive(new Map<string, ReviewLineDraft>());
+function reviewDraftKey(threadId: string, turnId: string, path: string, itemId: string) {
+  return [threadId, turnId, path, itemId].join('\u0000');
+}
+function reviewDraftFor(itemId: string) {
+  const target = reviewTarget.value;
+  return target && reviewDrafts.get(reviewDraftKey(selectedId.value, target.turnId, target.path, itemId));
+}
+function reviewSourceFor(itemId: string) {
+  const draft = reviewDraftFor(itemId);
+  if (draft) return { itemId, number: draft.number, text: draft.text, pending: true };
+  const source = reviewTarget.value?.source;
+  return source?.itemId === itemId && !source.pending ? source : undefined;
+}
+function openReview(turnId: string, path: string) {
+  const pending = [...reviewDrafts.values()].reverse().find(draft => draft.threadId === selectedId.value
+    && draft.turnId === turnId && draft.path === path);
+  reviewTarget.value = { turnId, path, source: pending ? { itemId: pending.itemId, number: pending.number, text: pending.text, pending: true } : undefined };
+}
+function updateReviewDraft(itemId: string, draft?: { number: number; text: string; removed: boolean; comment: string }) {
+  const target = reviewTarget.value;
+  if (!target || !selectedId.value) return;
+  const key = reviewDraftKey(selectedId.value, target.turnId, target.path, itemId);
+  if (!draft) {
+    reviewDrafts.delete(key);
+    if (target.source?.itemId === itemId && target.source.pending) target.source = undefined;
+    return;
+  }
+  reviewDrafts.set(key, { threadId: selectedId.value, turnId: target.turnId, path: target.path, itemId, ...draft });
+}
 // 其他轮次追加正文时，目标轮的条目引用不变，无需重新筛选编辑。
 const reviewTurnItems = computed(() => {
   const target = reviewTarget.value;
@@ -1043,6 +1114,7 @@ function retryDesktopConnection() {
 function expireConnection() {
   submissions.invalidate();
   interactionReplies.value = new InteractionReplyState();
+  reviewDrafts.clear();
   authenticated.value = false;
   conversationHistory.clear();
   clearConversation();
@@ -1138,6 +1210,25 @@ const delegationTargets = computed<SubagentTarget[]>(previous => {
     return target.id === before.id && target.name === before.name && target.path === before.path && target.status === before.status;
   }) ? previous : targets;
 });
+const desktopDelegationTargets = computed(() => {
+  const pathsByName = new Map<string, Map<string, number>>();
+  for (const { name, path } of delegationTargets.value) {
+    const paths = pathsByName.get(name) ?? new Map<string, number>();
+    paths.set(path, (paths.get(path) ?? 0) + 1);
+    pathsByName.set(name, paths);
+  }
+  return delegationTargets.value.map(target => {
+    const paths = pathsByName.get(target.name)!;
+    const sharedPath = (paths.get(target.path) ?? 0) > 1;
+    let label = target.name;
+    if (paths.size === 1 && !sharedPath) return {
+      ...target, label, title: target.path || label, accessibleLabel: label + ' · ' + target.status,
+    };
+    if (!target.path || sharedPath) label += ' · ' + target.id;
+    else label += ' · ' + target.path;
+    return { ...target, label, title: label, accessibleLabel: label + ' · ' + target.status };
+  });
+});
 const visiblePending = computed(() => pendingMessages.value.filter((message) => message.threadId === selectedId.value));
 const pendingBubbles = computed(() => visiblePending.value.filter(message => !message.receiptOnly));
 const sendingNativeText = computed(() => visiblePending.value.some(message => message.receiptOnly));
@@ -1160,7 +1251,8 @@ async function disconnectBrowser() {
     interactionReplies.value = new InteractionReplyState();
     goalDrafts.clear();
     createdDrafts.clear();
-    attachments.clearAll();
+    reviewDrafts.clear();
+    loginError.value = attachments.clearAll() ? '' : '已断开连接，但本机图片草稿未清除。重新登录后可能再次出现。';
     projectPickerOpen.value = false;
     clearConversation();
     threads.value = [];
@@ -1649,10 +1741,15 @@ function resolveReadingPlace(
   return { turn, row };
 }
 
-function returnToReading() {
+function returnToReading(trigger?: HTMLElement) {
   const place = returnPlace.value;
   if (!place || !scroller.value) return;
-  if (place === 'latest') { scrollBottom(true); return; }
+  const focusTarget = readingFocusTarget(trigger);
+  if (place === 'latest') {
+    scrollBottom(true);
+    restoreReadingFocus(focusTarget);
+    return;
+  }
   const target = resolveReadingPlace(findHistoryTurn(scroller.value, place.turnId), place);
   if (target === 'pending') {
     notice.value = readingPendingNotice;
@@ -1661,6 +1758,7 @@ function returnToReading() {
   if (target === 'missing') {
     clearReadingHit();
     notice.value = '原位置已变化，请重新定位。';
+    restoreReadingFocus(focusTarget);
     return;
   }
   releaseHistoryAnchor();
@@ -1668,6 +1766,7 @@ function returnToReading() {
   restoreReadingPlace(scroller.value, place, target);
   clearReadingHit(place.turnId);
   onScroll();
+  restoreReadingFocus(focusTarget);
 }
 
 function currentReadingPlace() {
@@ -2061,6 +2160,7 @@ function applySnapshot(snapshot: StreamSnapshot, initial = false) {
   if (snapshot.changedFileCount !== undefined) changedFileCount.value = snapshot.changedFileCount;
   interactions.value = snapshot.interactions || [];
   capabilities.value = snapshot.capabilities || {};
+  syncDelegationCapability();
   if (snapshot.connection === 'live') void readVisibleThread(snapshot.thread);
   createdThread.observe(snapshot);
   if (snapshot.firstTurnPending === false) {
@@ -2104,6 +2204,7 @@ watch(selectedId, (threadId) => {
   voice.clear();
   interactions.value = [];
   delegationOpen.value = false;
+  delegationSuspendedKey = '';
   contextOpen.value = false;
   chatMenu.value = false;
   notice.value = '';
@@ -2264,8 +2365,11 @@ function pickImages() {
 
 function addImages(event: Event) {
   const input = event.target as HTMLInputElement;
-  void attachments.add(Array.from(input.files || []));
+  const files = event.type === 'cancel' ? [] : Array.from(input.files || []);
   input.value = '';
+  voice.clear();
+  if (!files.length) return;
+  void attachments.add(files);
 }
 
 function retryImage(event: MouseEvent, id: string) {
@@ -2380,6 +2484,29 @@ function markDelegationEdited(taskEdited = true) {
   }
 }
 
+function syncDelegationCapability() {
+  const available = capabilities.value.send === true && capabilities.value.delegation === true;
+  if (available === delegationCapabilityState) return;
+  delegationCapabilityState = available;
+  if (!available) {
+    if (delegationOpen.value && selectedId.value) {
+      delegationRevision++;
+      delegationSuspendedKey = draftKey.value;
+    }
+    return;
+  }
+  if (delegationSuspendedKey !== draftKey.value || !delegationOpen.value) {
+    delegationSuspendedKey = '';
+    return;
+  }
+  // 面板仍保留用户编辑的任务、执行者和处理时间，只刷新主稿引用。
+  // 主稿基线 prompt 不变，用于判断成功回执是否可以清理原稿。
+  delegationParts.value = { ...delegationParts.value, contexts: draftParts.value.contexts };
+  delegationSuspendedKey = '';
+}
+
+watch(() => capabilities.value.send === true && capabilities.value.delegation === true, syncDelegationCapability, { flush: 'sync' });
+
 function openDelegation() {
   if (!capabilities.value.send || !capabilities.value.delegation) return;
   delegationRevision++;
@@ -2394,6 +2521,7 @@ function openDelegation() {
 const canSwitchMode = computed(() => !!capabilities.value.settings && !!selectedId.value && !sending.value && !modeBusy.value && streamStatus.value === 'connected');
 const canDelegate = computed(() => !!selectedId.value && !!capabilities.value.delegation && !!capabilities.value.send && !sending.value && !imagesUploading.value && !imageErrors.value && streamStatus.value === 'connected');
 const delegationUnavailable = computed(() => {
+  if (!capabilities.value.send || !capabilities.value.delegation) return '当前连接暂不支持委派，草稿已保留。';
   if (streamStatus.value !== 'connected') return '连接恢复后可委派任务';
   if (imagesUploading.value) return '图片上传完成后可委派任务';
   if (imageErrors.value) return '请先重试或移除上传失败的图片';
@@ -2420,15 +2548,67 @@ const shortcuts = useComposerShortcuts({
 });
 const { inline, commands } = shortcuts;
 
-let contextCaret: { key: string; text: string; offset: number } | undefined;
+let contextCaret: { key: string; text: string; offset?: number; restore?: () => void; opener?: Element } | undefined;
+function captureContextSelection() {
+  const field = composer.value?.element;
+  const restore = composer.value?.captureFocus?.();
+  if (restore) return { key: draftKey.value, text: draftText.value, restore };
+  const selection = field?.ownerDocument.getSelection();
+  const range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
+  if (!field || !selection || !range || !field.contains(range.commonAncestorContainer)) {
+    return { key: draftKey.value, text: draftText.value, offset: composer.value?.selectionStart?.(draftText.value.length) };
+  }
+  const snapshot = range.cloneRange();
+  const backward = selection.anchorNode !== snapshot.startContainer || selection.anchorOffset !== snapshot.startOffset;
+  return {
+    key: draftKey.value,
+    text: draftText.value,
+    restore: () => {
+      if (!field.isConnected || !field.contains(snapshot.commonAncestorContainer)) return;
+      field.focus({ preventScroll: true });
+      if (backward) selection.setBaseAndExtent(snapshot.endContainer, snapshot.endOffset, snapshot.startContainer, snapshot.startOffset);
+      else { selection.removeAllRanges(); selection.addRange(snapshot); }
+    },
+  };
+}
 function openContext(fromEditor = false, offset?: number) {
   if (!capabilities.value.contextReferences && !capabilities.value.catalog) return;
-  contextCaret = offset === undefined ? undefined : { key: draftKey.value, text: draftText.value, offset };
+  const key = draftKey.value;
+  const text = draftText.value;
+  let commandOffset: number | undefined;
+  if (fromEditor && offset === undefined) {
+    const fieldText = composer.value?.element?.textContent?.replace(/\r\n?/g, '\n');
+    if (fieldText && fieldText !== text) {
+      let start = 0;
+      while (start < fieldText.length && start < text.length && fieldText[start] === text[start]) start++;
+      let oldEnd = fieldText.length;
+      let newEnd = text.length;
+      while (oldEnd > start && newEnd > start && fieldText[oldEnd - 1] === text[newEnd - 1]) {
+        oldEnd--;
+        newEnd--;
+      }
+      if (newEnd === start && oldEnd > start) commandOffset = start;
+    }
+  }
+  contextCaret = offset === undefined
+    ? fromEditor ? { key, text, offset: commandOffset } : captureContextSelection()
+    : { key, text, offset };
   const canBrowse = capabilities.value.contextPlugins || capabilities.value.catalog;
   contextSearchFirst.value = fromEditor || !canBrowse || !!props.desktopWorkspace || !matchMedia('(pointer: coarse)').matches;
   if (!contextSearchFirst.value) composerPlus.value?.focus({ preventScroll: true });
+  if (offset === undefined && !fromEditor && contextCaret) {
+    contextCaret.opener = contextSearchFirst.value
+      ? (typeof document === 'undefined' ? undefined : document.activeElement || undefined)
+      : composerPlus.value;
+  }
   composerMenu.value = false;
   contextOpen.value = true;
+  if (fromEditor && offset === undefined) {
+    void nextTick(() => {
+      if (!contextOpen.value || key !== draftKey.value || text !== draftText.value || !contextCaret) return;
+      if (contextCaret.offset === undefined) contextCaret.offset = composer.value?.selectionStart?.(text.length);
+    });
+  }
 }
 
 function closeContext() {
@@ -2439,12 +2619,22 @@ function finishContextClose() {
   if (contextOpen.value) return;
   const caret = contextCaret;
   contextCaret = undefined;
-  if (!contextSearchFirst.value) return;
+  if (!caret) {
+    if (contextSearchFirst.value) restoreComposerFocus();
+    return;
+  }
   // 消费 @ 会重写正文节点。等面板归还焦点后再恢复原稿的插入点。
   if (caret && (caret.key !== draftKey.value || caret.text !== draftText.value
-    || !canRestorePanelFocus(composer.value?.element))) return;
+    || !canRestorePanelFocus(caret.opener || (contextSearchFirst.value ? composer.value?.element : composerPlus.value)))) return;
+  if (caret.restore) {
+    caret.restore();
+    return;
+  }
+  if (caret.offset === undefined) {
+    if (contextSearchFirst.value) restoreComposerFocus();
+    return;
+  }
   restoreComposerFocus();
-  if (!caret) return;
   composer.value?.setCaret(caret.offset);
   // 选引用时转到横屏，原来的滚动位置可能看不到插入行。末尾由 resizeComposer 跟随。
   const field = composer.value?.element;
@@ -2524,7 +2714,10 @@ function closeDelegation() {
 }
 
 async function delegate(request: DelegationRequest) {
-  if (!capabilities.value.delegation) return;
+  if (!capabilities.value.send || !capabilities.value.delegation) {
+    delegationError.value = delegationUnavailable.value || '当前连接暂不支持委派，草稿已保留。';
+    return;
+  }
   const threadId = selectedId.value;
   // 丢失回执后核对仍可能在途，此时用户已经能重开面板或继续编辑。
   const revision = delegationRevision;
@@ -2714,6 +2907,7 @@ async function login(key = loginKey.value.trim()) {
 }
 
 async function enterApp(session = request('/api/session')) {
+  startupProjectLink.value = undefined;
   const state = await session as { capabilities?: Record<string, boolean> };
   capabilities.value = state?.capabilities || {};
   operationsReady.value = false;
@@ -2724,6 +2918,9 @@ async function enterApp(session = request('/api/session')) {
   const params = readConversationLink(new URL(startupAddress), showConversationLinkError);
   const requested = params?.get('thread');
   const project = params?.get('project');
+  if (!requested && project && params?.get('new') !== '1') {
+    startupProjectLink.value = { projectId: project, startupAddress, catalogReady: false, operationsReady: false };
+  }
   if (requested) {
     selectedProjectId.value = project || '';
     selectedId.value = requested;
@@ -2746,13 +2943,17 @@ async function enterApp(session = request('/api/session')) {
         if (canApplyStartupProjects()) error.value = (failure as Error).message;
       }),
   ]);
-  if (!authenticated.value) return;
-  if (location.href !== startupAddress) return;
+  if (startupProjectLink.value) startupProjectLink.value.operationsReady = true;
+  if (!authenticated.value) { startupProjectLink.value = undefined; return; }
+  if (location.href !== startupAddress) { startupProjectLink.value = undefined; return; }
   if (selectedThread.value && !navigationOpen.value) {
+    startupProjectLink.value = undefined;
     selectedProjectId.value = threadProjectId(selectedThread.value);
     updateAddress(selectedId.value);
-  } else if (!requested && project && params?.get('new') === '1') startNewChat(project, true);
-  else if (!requested && project && (project === 'other' || projects.value.some((entry) => entry.projectId === project))) openProject(project);
+  } else if (!requested && project && params?.get('new') === '1') {
+    startupProjectLink.value = undefined;
+    startNewChat(project, true);
+  } else if (!requested && project) tryApplyStartupProjectLink();
 }
 
 async function connectScanned(key: string) {
@@ -3015,13 +3216,13 @@ onUnmounted(() => {
             <KeepAlive v-if="desktopWorkspace && selectedId" :key="selectedId">
               <WorkspaceReview v-if="dockedChatPanel || chatMenu" :turns="turns" :cwd="threadCwd"
                 :live="livePresentation" :pending="reviewRequests"
-                @request="chatMenu = false; pendingPanel?.showRequest($event)" @locate="locateMessage" @file="(turnId, path) => reviewTarget = { turnId, path }" />
+                @request="chatMenu = false; pendingPanel?.showRequest($event)" @locate="locateMessage" @file="openReview" />
             </KeepAlive>
-            <nav v-if="desktopWorkspace && selectedId && (dockedChatPanel || chatMenu) && delegationTargets.length"
-              v-memo="[delegationTargets]" class="chat-panel-threads" aria-label="子对话" @click="openConversationLink">
+            <nav v-if="desktopWorkspace && selectedId && (dockedChatPanel || chatMenu) && desktopDelegationTargets.length"
+              v-memo="[desktopDelegationTargets]" class="chat-panel-threads" aria-label="子对话" @click="openConversationLink">
               <h2>子对话</h2>
-              <a v-for="agent in delegationTargets" :key="agent.id" :href="conversationLink(agent.id)" :title="agent.path || agent.name">
-                <MessageSquare aria-hidden="true" /><span>{{ agent.name }}</span><small>{{ agent.status }}</small>
+              <a v-for="agent in desktopDelegationTargets" :key="agent.id" :href="conversationLink(agent.id)" :title="agent.title" :aria-label="agent.accessibleLabel">
+                <MessageSquare aria-hidden="true" /><span>{{ agent.label }}</span><small>{{ agent.status }}</small>
               </a>
             </nav>
             <h2 v-if="desktopWorkspace && selectedId" class="chat-panel-more">更多操作</h2>
@@ -3122,7 +3323,7 @@ onUnmounted(() => {
             :inline-query="inline?.query" :commands="inline ? commands : undefined" :search-first="contextSearchFirst"
             :thread-id="selectedId" :project-id="selectedProjectId" :source-thread-id="creationSource"
             @close="closeContext" @select="insertContext" @command="shortcuts.command" @after-close="finishContextClose" />
-          <input ref="imagePicker" class="hidden-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple aria-label="选择发送的图片" @change="addImages" />
+          <input ref="imagePicker" class="hidden-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple aria-label="选择发送的图片" @change="addImages" @cancel.stop="addImages" />
           <ImageNotes v-if="annotatedImage" :key="annotatedImage.id" :src="annotatedImage.previewUrl || mediaUrl(annotatedImage.url)" :image="annotatedImage"
             @save="annotatedImage.notes = $event; markDraftEdited()" @closed="annotatedId = ''" />
           <div class="composer-content" @input="($event as InputEvent).isComposing && resizeComposer()">
@@ -3197,14 +3398,14 @@ onUnmounted(() => {
         </div></div>
       </div>
     </section>
-    <AgentDelegation :anchor="desktopAnchor" v-if="selectedId && capabilities.send && capabilities.delegation" :open="delegationOpen" :targets="delegationTargets" :queue-supported="!!capabilities.queue" :initial-task="delegationParts.text" :busy="sending" :error="delegationError" :unavailable="delegationUnavailable" @edit="markDelegationEdited" @submit="delegate" @close="closeDelegation" @after-close="restoreComposerFocus" />
+    <AgentDelegation :anchor="desktopAnchor" v-if="selectedId && (delegationOpen || (capabilities.send && capabilities.delegation))" :open="delegationOpen" :targets="delegationTargets" :queue-supported="!!capabilities.queue" :delegation-enabled="!!capabilities.send && !!capabilities.delegation" :initial-task="delegationParts.text" :busy="sending" :error="delegationError" :unavailable="delegationUnavailable" @edit="markDelegationEdited" @submit="delegate" @close="closeDelegation" @after-close="restoreComposerFocus" />
     <NativeSheet :open="!!reviewedFile" labelledby="review-file-heading" style="--sheet-width: 860px"
       @keydown.enter="preventRepeatedReviewEnter" @close="reviewTarget = undefined" @after-close="reviewClosed">
       <section v-if="reviewedFile" class="review-file" @click="openConversationLink">
         <header class="modal-heading"><h2 id="review-file-heading">本轮编辑记录</h2><button class="icon-button" aria-label="返回审阅摘要" type="button" @keydown.enter="preventRepeatedReviewEnter" @click="reviewTarget = undefined"><Close /></button></header>
         <p>{{ reviewedFile.path }}</p>
         <ItemView v-for="item in reviewedFile.items" :key="item.id" :item="item" :thread-id="selectedId" :theme="theme" :change-path="reviewedFile.path"
-          :source-line="reviewTarget?.source?.itemId === item.id ? reviewTarget.source : undefined" initially-expanded />
+          :source-line="reviewSourceFor(item.id)" :quote-draft="reviewDraftFor(item.id)" :on-quote-draft="draft => updateReviewDraft(item.id, draft)" initially-expanded />
       </section>
     </NativeSheet>
     <NativeSheet :open="searchOpen" labelledby="global-search-title" panel-class="search-modal" style="--sheet-width: 760px" @close="closeSearch" @after-close="finishSearchClose">

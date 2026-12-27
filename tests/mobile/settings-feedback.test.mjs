@@ -49,6 +49,31 @@ test('unavailable delegation keeps the task and target editable, then submits af
   assert.deepEqual(f.events[0][1], { prompt: delegationPrompt('继续检查手机页面', target), mode: 'queue', target });
 });
 
+test('send or delegation capability withdrawal disables submission without resetting task, target, or mode', async t => {
+  const target = { id: 'child', name: '检查', path: '/root/check', status: '已完成' };
+  const f = fixture(t, 'composer/AgentDelegation.vue', {
+    open: true, targets: [target], initialTask: '保留的任务',
+    busy: false, unavailable: '', delegationEnabled: false,
+  });
+  f.app.targetId.value = target.id;
+  f.app.mode.value = 'queue';
+  assert.equal(f.app.task.value, '保留的任务');
+  assert.equal(f.app.targetId.value, target.id);
+  assert.equal(f.app.mode.value, 'queue');
+  assert.equal(f.app.canSubmit.value, false);
+  f.app.submit();
+  assert.deepEqual(f.events, []);
+
+  f.props.delegationEnabled = true;
+  await vue.nextTick();
+  assert.equal(f.app.task.value, '保留的任务');
+  assert.equal(f.app.targetId.value, target.id);
+  assert.equal(f.app.mode.value, 'queue');
+  assert.equal(f.app.canSubmit.value, true);
+  f.app.submit();
+  assert.deepEqual(f.events, [['submit', { prompt: delegationPrompt('保留的任务', target), mode: 'queue', target }]]);
+});
+
 function delegationImage(id) {
   return Response.json({ id, name: '同名.png', url: '/api/images/' + id, size: 3, type: 'image/png' });
 }

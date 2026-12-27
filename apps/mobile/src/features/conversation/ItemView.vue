@@ -16,7 +16,8 @@ import { quoteKey, useConversationDisclosure, useConversationItemDetail } from '
 import { TextQuote } from '@lucide/vue';
 import { ArrowDown, CopyDocument, Warning } from '@element-plus/icons-vue';
 
-const props = withDefaults(defineProps<{ item: ThreadItem; changePath?: string; sourceLine?: { number: number; text: string }; threadId: string; theme: 'dark' | 'light'; streaming?: boolean; live?: boolean; arrive?: boolean; initiallyExpanded?: boolean; panelHidden?: boolean; active?: boolean }>(), { live: true });
+type QuoteDraft = { number: number; text: string; removed: boolean; comment: string };
+const props = withDefaults(defineProps<{ item: ThreadItem; changePath?: string; sourceLine?: { number: number; text: string }; quoteDraft?: QuoteDraft; onQuoteDraft?: (draft: QuoteDraft | undefined) => void; threadId: string; theme: 'dark' | 'light'; streaming?: boolean; live?: boolean; arrive?: boolean; initiallyExpanded?: boolean; panelHidden?: boolean; active?: boolean }>(), { live: true });
 const emit = defineEmits<{ rendered: [] }>();
 const quote = inject(quoteKey, undefined);
 function quoteMessage(event: MouseEvent, fallback: string) {
@@ -282,7 +283,7 @@ async function copy(value: string) {
               <button type="button" class="text-button copy-button" aria-label="复制文件改动" @keydown.enter="preventRepeatedEnter" @click="copy((typeof entry.diff === 'string' ? entry.diff : entry.diff?.text) || pretty(entry.kind))"><CopyDocument /><span v-if="copied">已复制</span></button>
             </div>
             <p v-if="copyError" class="error-text" role="alert">{{ copyError }}</p>
-            <FileDiff :source-line="sourceLine" :add-quote="quote && item.status === 'completed' ? (number, line, removed, comment) => quoteLine(entry.path, number, line, removed, comment) : undefined" :text="(typeof entry.diff === 'string' ? entry.diff : entry.diff?.text) || pretty(entry.kind)" />
+            <FileDiff :source-line="sourceLine" :draft="quoteDraft" :on-draft-change="onQuoteDraft" :add-quote="quote && item.status === 'completed' ? (number, line, removed, comment) => quoteLine(entry.path, number, line, removed, comment) : undefined" :text="(typeof entry.diff === 'string' ? entry.diff : entry.diff?.text) || pretty(entry.kind)" />
           </section>
         </template>
         <SubagentActivity v-else-if="isSubagentItem(item)" :item="item" />

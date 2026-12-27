@@ -1072,6 +1072,53 @@ test('选行及加入草稿失败后按住 Enter 均保留批注，松开再按�
   assert.equal(app.line.value, undefined);
 });
 
+test('受控审阅批注在加入失败后关闭重开仍保留，换版禁用，取消或成功只清对应草稿', async t => {
+  const panel = disclosure('DETAILS');
+  panel.toggle(true);
+  const calls = [];
+  let draft;
+  const f = fixture(t, {
+    text: '@@ -7 +7 @@\n-old\n+new',
+    draft,
+    onDraftChange(value) { draft = value; f.props.draft = value; },
+    addQuote(...args) { calls.push(args); return false; },
+  }, panel);
+  const buttons = lineButtons(f.render());
+  buttons[0].props.onClick();
+  f.app.comment.value = '保留这条意见';
+  await vue.nextTick();
+  assert.deepEqual(draft, { number: 7, text: '-old', removed: true, comment: '保留这条意见' });
+
+  panel.toggle(false);
+  panel.toggle(true);
+  await vue.nextTick();
+  assert.equal(f.app.line.value.text, '-old');
+  assert.equal(f.app.comment.value, '保留这条意见');
+
+  f.props.text = '@@ -8 +8 @@\n-other\n+new';
+  f.render();
+  await vue.nextTick();
+  assert.equal(f.app.selectedIndex.value, -1, '换版失配时不误加旧行');
+  f.app.add();
+  assert.deepEqual(calls, []);
+
+  f.props.text = '@@ -7 +7 @@\n-old\n+new';
+  panel.toggle(false);
+  panel.toggle(true);
+  f.props.addQuote = (...args) => { calls.push(args); return true; };
+  await vue.nextTick();
+  f.app.add();
+  assert.deepEqual(calls, [[7, '-old', true, '保留这条意见']]);
+  assert.equal(draft, undefined, '成功后清理父级审阅草稿');
+  f.app.add();
+  assert.equal(calls.length, 1, '成功后重复点击不重复加入');
+
+  f.props.draft = { number: 7, text: '-old', removed: true, comment: '取消这条意见' };
+  await vue.nextTick();
+  f.app.cancel();
+  assert.equal(draft, undefined, '取消后清理父级审阅草稿');
+});
+
 test('批注按钮只放行首次 Enter 的默认点击，取消回焦不重开，成功后旧回调不重复加入', t => {
   const calls = [];
   const { app, render, active, children } = fixture(t, {

@@ -13,7 +13,7 @@ import { emptyOperations, submissionFixture } from '../fixtures/submission.mjs';
 
 const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
-const methods = new Set(['createGoal', 'changeMode', 'stopTurn', 'delegate', 'openDelegation', 'openGoal', 'openContext', 'finishContextClose', 'openDesktop', 'onComposerInput', 'submissionReason']);
+const methods = new Set(['createGoal', 'changeMode', 'stopTurn', 'delegate', 'openDelegation', 'openGoal', 'openContext', 'captureContextSelection', 'finishContextClose', 'openDesktop', 'onComposerInput', 'submissionReason']);
 const compiled = ts.transpileModule(ast.statements.filter(node => ts.isFunctionDeclaration(node) && methods.has(node.name?.text))
   .map(node => node.getText(ast)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 
@@ -148,6 +148,43 @@ test('句中 @ 选择期间切换草稿、改写正文或移焦后不恢复旧�
     assert.equal(mobile.restoreComposerFocus.mock.callCount(), 0, change);
     assert.equal(setCaret.mock.callCount(), 0, change);
   }
+});
+
+test('加号上下文关闭后恢复原选区，主动移焦时保留新焦点', async t => {
+  const restored = t.mock.fn();
+  const setCaret = t.mock.fn();
+  const f = fixture(t);
+  f.capabilities.value = { contextReferences: true, contextPlugins: true };
+  f.composer.value = { captureFocus: () => restored, selectionStart: () => 3, setCaret };
+  f.openContext();
+  assert.equal(f.contextSearchFirst.value, false);
+  f.contextOpen.value = false;
+  f.finishContextClose();
+  assert.equal(restored.mock.callCount(), 1, '折叠光标或正反选区沿用编辑器快照恢复');
+  assert.equal(setCaret.mock.callCount(), 0, '已有选区不改成新的折叠光标');
+
+  const moved = fixture(t);
+  const movedRestore = t.mock.fn();
+  moved.capabilities.value = { contextReferences: true, contextPlugins: true };
+  moved.composer.value = { captureFocus: () => movedRestore, selectionStart: () => 3, setCaret: t.mock.fn() };
+  moved.openContext();
+  moved.canRestorePanelFocus.mock.mockImplementation(() => false);
+  moved.contextOpen.value = false;
+  moved.finishContextClose();
+  assert.equal(movedRestore.mock.callCount(), 0, '主动移焦后不抢回正文选区');
+});
+
+test('/context 关闭后使用消费命令后的正文偏移，引用前缀不计入落点', async t => {
+  const f = fixture(t);
+  const setCaret = t.mock.fn();
+  f.capabilities.value = { contextReferences: true };
+  f.composer.value = { selectionStart: () => 5, setCaret };
+  f.openContext(true);
+  await nextTick();
+  f.contextOpen.value = false;
+  f.finishContextClose();
+  assert.equal(f.restoreComposerFocus.mock.callCount(), 1);
+  assert.deepEqual(setCaret.mock.calls.map(call => call.arguments), [[5]]);
 });
 
 test('执行和规划切换不再清除已有目标或修改设置', async t => {

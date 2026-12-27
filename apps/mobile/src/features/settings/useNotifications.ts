@@ -28,6 +28,8 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
   let cancelActivation: (() => void) | undefined;
   let statusEpoch = 0;
   let knownSubscription: PushSubscriptionJSON | undefined;
+  // 开启登记回执丢失后跨隐藏恢复保留待确认订阅，避免复查期间再次登记。
+  let pendingOpenSubscription: PushSubscriptionJSON | undefined;
   let statusRequest: { controller: AbortController; pending: Promise<void>; confirmingOpen?: boolean } | undefined;
   function onNotification(event: MessageEvent) {
     if (disposed) return;
@@ -100,6 +102,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
   function refreshStatus(reset = false, observed?: { manager: PushManager; subscription: PushSubscriptionJSON | undefined }) {
     if (reset) {
       knownSubscription = undefined;
+      pendingOpenSubscription = undefined;
       busy.value = false;
       enabled.value = supported && authenticated() ? undefined : false;
       error.value = '';
@@ -116,7 +119,12 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
     const controller = new AbortController();
     const epoch = statusEpoch;
     const isCurrent = () => !controller.signal.aborted && !disposed && epoch === statusEpoch;
-    const pending = (async () => {
+    const requestState = {
+      controller,
+      pending: Promise.resolve(),
+      confirmingOpen: Boolean(pendingOpenSubscription && sameSubscription(pendingOpenSubscription, knownSubscription)),
+    };
+    const pending = requestState.pending = (async () => {
       try {
         // 手动操作刚发现订阅变化时复用本次读数，电脑回执后仍要复查。
         const manager = observed?.manager ?? (await registration())?.pushManager;
@@ -124,6 +132,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
         let subscription = observed?.subscription ?? (await manager?.getSubscription())?.toJSON();
         for (let attempt = 0; isCurrent(); attempt++) {
           if (!subscription) {
+            pendingOpenSubscription = undefined;
             if (enabled.value === undefined || knownSubscription) error.value = '';
             knownSubscription = undefined;
             enabled.value = false;
@@ -131,6 +140,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
             return;
           }
           if (!sameSubscription(knownSubscription, subscription)) {
+            if (pendingOpenSubscription && !sameSubscription(pendingOpenSubscription, subscription)) pendingOpenSubscription = undefined;
             knownSubscription = subscription;
             enabled.value = undefined;
             busy.value = true;
@@ -169,17 +179,19 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
       } finally {
         if (isCurrent()) {
           busy.value = false;
+          if (requestState.confirmingOpen) pendingOpenSubscription = undefined;
           statusRequest = undefined;
         }
       }
     })();
-    statusRequest = { controller, pending };
+    statusRequest = requestState;
     return pending;
   }
 
   function reconcileFailure(message: string, expectedEnabled?: boolean) {
     const epoch = statusEpoch;
     const subscription = knownSubscription;
+    if (expectedEnabled && subscription) pendingOpenSubscription = subscription;
     const status = refreshStatus();
     if (expectedEnabled && statusRequest) statusRequest.confirmingOpen = true;
     if (status) void status.then(() => {
@@ -249,7 +261,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
   async function toggle() {
     const closing = enabled.value;
     // 开启回执未确认时，连续点击沿用本轮补查，避免重复登记。
-    if (statusRequest?.confirmingOpen) return;
+    if (statusRequest?.confirmingOpen || pendingOpenSubscription) return;
     if (closing === undefined) {
       if (!busy.value) await refreshStatus();
       return;

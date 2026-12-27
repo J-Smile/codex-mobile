@@ -37,6 +37,7 @@ export type ThreadCatalog = ReturnType<typeof useThreadCatalog>;
 
 const offlineMessage = '网络已离线，聊天列表暂停更新。';
 const reconnectMessage = '聊天列表正在重新连接，状态可能不是最新。';
+const invalidCatalogCursorMessage = '聊天分页位置无效，请返回第一页。';
 
 export function useThreadCatalog(options: {
   authenticated: () => boolean;
@@ -275,7 +276,17 @@ export function useThreadCatalog(options: {
       if (reset) getReadLive = metadata?.capabilities?.readLive !== false && page.capabilities?.readLive !== false;
       accept(page, !reset, getReadLive);
       if (metadata) options.metadata(metadata.projects, metadata.capabilities);
-    } catch (failure) { if (!current.signal.aborted && controller === current) fail(failure); }
+    } catch (failure) {
+      if (!current.signal.aborted && controller === current) {
+        if (!reset && nextCursor.value && failure instanceof ApiError
+          && failure.status === 400 && failure.message === invalidCatalogCursorMessage) {
+          nextCursor.value = null;
+          paged = false;
+          retryFromStart.value = true;
+        }
+        fail(failure);
+      }
+    }
     finally {
       if (controller === current) {
         controller = undefined; loading.value = false;

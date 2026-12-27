@@ -65,7 +65,8 @@ function fixture(t, desktop = false) {
     for (const button of buttons) button.el ??= {};
     return buttons;
   }
-  return { nav, props, details, reads, events, document, press, resultButtons, olderButton, render: () => renderToString(vue.createSSRApp(view, props)) };
+  return { nav, props, details, reads, events, document, press, resultButtons, olderButton, renderTree,
+    render: () => renderToString(vue.createSSRApp(view, props)) };
 }
 
 function message(id, type = 'agentMessage') {
@@ -685,6 +686,15 @@ test('关闭查找只在焦点空闲时返回入口，立即重开或卸载不�
   nav.root.value = null;
   await vue.nextTick();
   assert.deepEqual(focused, []);
+});
+
+test('点击回到刚才时把按钮作为回焦凭据交给页面', t => {
+  const { props, events, renderTree } = fixture(t);
+  props.canReturn = true;
+  const trigger = {};
+  const button = renderTree().children.find(node => node?.props?.class === 'read-return');
+  button.props.onClick({ currentTarget: trigger });
+  assert.deepEqual(events, [['back', trigger]]);
 });
 
 test('加载历史失败时显示错误和重试，末页无命中时回到已选范围', async t => {

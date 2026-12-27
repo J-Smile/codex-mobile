@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import { diffRows } from './itemPresentation';
+type QuoteDraft = { number: number; text: string; removed: boolean; comment: string };
 const props = defineProps<{
   text: string;
   sourceLine?: { number: number; text: string };
   addQuote?: (number: number, text: string, removed: boolean, comment: string) => boolean;
+  draft?: QuoteDraft;
+  onDraftChange?: (draft: QuoteDraft | undefined) => void;
 }>();
 const code = ref<HTMLElement>();
 const visible = ref(false);
@@ -52,6 +55,37 @@ const selectedIndex = computed(() => {
 const field = ref<HTMLInputElement>();
 const note = ref<HTMLElement>();
 const comment = ref('');
+let restoringDraft = false;
+function notifyDraft() {
+  if (restoringDraft || !props.onDraftChange) return;
+  const entry = line.value;
+  props.onDraftChange(entry?.number == null ? undefined : {
+    number: entry.number,
+    text: entry.text,
+    removed: entry.kind === 'removed',
+    comment: comment.value,
+  });
+}
+watch(comment, notifyDraft);
+watch([visible, rows, () => props.draft], ([shown]) => {
+  if (!shown || !props.onDraftChange) return;
+  const draft = props.draft;
+  restoringDraft = true;
+  if (!draft) {
+    line.value = undefined;
+    comment.value = '';
+    restoringDraft = false;
+    return;
+  }
+  const matches = rows.value.filter(row => row.number === draft.number && row.text === draft.text);
+  line.value = matches.length === 1 ? matches[0] : {
+    number: draft.number,
+    text: draft.text,
+    kind: draft.removed ? 'removed' : 'added',
+  } as ReturnType<typeof diffRows>[number];
+  comment.value = draft.comment;
+  restoringDraft = false;
+}, { flush: 'post' });
 watch([code, sourceIndex, visible], ([element, index, shown], _, cleanup) => {
   if (!element || !shown || index < 0) return;
   // NativeSheet 挂载内容后才打开 dialog，隐藏时滚动定位不会生效。
@@ -78,6 +112,7 @@ function move(event: KeyboardEvent) {
 function select(index: number) {
   const selected = rows.value[index];
   line.value = selected;
+  notifyDraft();
   const origin = code.value?.children[index]?.querySelector('button');
   void nextTick(() => {
     if (line.value !== selected || !visible.value || code.value?.closest('[inert]')) return;
@@ -94,6 +129,7 @@ function cancel() {
   }
   line.value = undefined;
   comment.value = '';
+  notifyDraft();
 }
 function keys(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229 || !['Enter', 'Escape'].includes(event.key)) return;
@@ -110,6 +146,7 @@ function add() {
   if (!props.addQuote?.(entry.number, entry.text, entry.kind === 'removed', comment.value.trim())) return;
   line.value = undefined;
   comment.value = '';
+  notifyDraft();
 }
 </script>
 

@@ -151,6 +151,40 @@ test('空稿和以换行结尾的原稿在听写修订和停止补全时都不�
   }
 });
 
+test('系统选图取消且页面仍可见时清理听写，迟到结果不改同键或新会话草稿', t => {
+  const imageInput = app.match(/<input ref="imagePicker"[^>]+>/)[0];
+  assert.match(imageInput, /@change="addImages"/);
+  assert.match(imageInput, /@cancel\.stop="addImages"/);
+  const addImagesSource = selectScript(appScript, [], ['addImages']);
+  const initial = composeDraftContext([{ mention: '[引用](plugin://source)' }], '已有文字');
+  const { voice, instances, fullDraft, draftKey, draftText } = contextFixture(t, initial);
+  const add = t.mock.fn();
+  const input = { files: [], value: 'stale-selection' };
+  const page = vm.runInNewContext(addImagesSource + '\n({ addImages })', {
+    voice,
+    attachments: { add },
+  });
+
+  voice.start();
+  const recognition = instances[0];
+  recognition.onstart();
+  recognition.result(0, { transcript: '临时文字', isFinal: false });
+  const lateResult = recognition.onresult;
+  page.addImages({ type: 'cancel', target: input });
+  assert.equal(input.value, '');
+  assert.equal(voice.phase.value, 'idle');
+  assert.equal(recognition.aborts, 1);
+  assert.equal(draftKey.value, 'chat-a');
+  assert.equal(fullDraft.value, composeDraftContext([{ mention: '[引用](plugin://source)' }], '已有文字 临时文字'));
+  assert.equal(add.mock.callCount(), 0);
+
+  draftKey.value = 'new:project';
+  draftText.value = '新会话正文';
+  lateResult({ results: [[{ transcript: '迟到改写' }]] });
+  assert.equal(draftKey.value, 'new:project');
+  assert.equal(fullDraft.value, '新会话正文');
+});
+
 test('听写中插入或移除上下文，重复结果不重写，修订终稿替换临时文字并保留最新引用', t => {
   const added = '[新引用](plugin://new-context)';
   const removed = '[旧引用](plugin://old-context)';

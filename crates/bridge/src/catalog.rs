@@ -1340,6 +1340,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_archived_status_keeps_regular_catalog_independent() {
+        use crate::{
+            control_regression::desktop,
+            test_support::{official_thread, Fixture, MockDesktop},
+        };
+        use std::sync::atomic::Ordering;
+
+        let fixture = Fixture::new();
+        insert_catalog_batches(&fixture);
+        let mock = MockDesktop::start_control_fixture(&fixture).await;
+        mock.catalog_events.store(true, Ordering::Release);
+        mock.set_thread("batch-0", official_thread("batch-0", true))
+            .await;
+        mock.set_thread("batch-100", official_thread("batch-100", false))
+            .await;
+        // 历史仍将该行放在归档页，模拟状态行暂不标归档，才能被归档窗口的
+        // archived:false 状态批查命中并注入格式错误。
+        let mut malformed = official_thread("archived", false);
+        malformed["thread"]["status"] = Value::Null;
+        mock.set_thread("archived", malformed).await;
+        let desktop = desktop(&fixture).await;
+        let window = CatalogWindow {
+            query: "状态批查".into(),
+            limit: 150,
+            ..Default::default()
+        };
+
+        let mut regular = desktop.subscribe_catalog(window.clone()).unwrap();
+        let initial_regular = wait_for_page(&mut regular, |_| true).await;
+        let regular_data = initial_regular.data.clone().unwrap();
+        assert_eq!(regular_data["threads"].as_array().unwrap().len(), 101);
+        assert!(find_row(&regular_data, "archived").is_none());
+        assert_eq!(
+            find_row(&regular_data, "batch-0").unwrap()["status"]["type"],
+            "active"
+        );
+
+        let mut archived = desktop
+            .subscribe_catalog(CatalogWindow {
+                archived: true,
+                ..window.clone()
+            })
+            .unwrap();
+        let failed = wait_for_initial_failure(&mut archived).await;
+        let regular_after_failure = regular.borrow().clone();
+        assert!(regular_after_failure.error.is_none());
+        assert_eq!(regular_after_failure.revision, initial_regular.revision);
+        assert_eq!(
+            regular_after_failure.data,
+            Some(std::sync::Arc::new(regular_data.clone()))
+        );
+        assert!(failed.data.is_none());
+
+        mock.broadcasts
+            .send(json!({
+                "method":"codexMobile/catalog/changed",
+                "params":{"threadId":"batch-0","title":"普通目录已更新"}
+            }))
+            .unwrap();
+        let regular_updated = wait_for_page(&mut regular, |page| {
+            find_row(page, "batch-0").is_some_and(|row| row["title"] == "普通目录已更新")
+        })
+        .await;
+        assert_eq!(regular_updated.revision, initial_regular.revision + 1);
+        assert!(regular_updated.error.is_none());
+        assert!(regular_updated.data.as_deref().unwrap()["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != "archived"));
+        let archived_after_regular_update = archived.borrow().clone();
+        assert_eq!(archived_after_regular_update.revision, failed.revision);
+        assert_eq!(archived_after_regular_update.error, failed.error);
+        assert!(archived_after_regular_update.data.is_none());
+
+        mock.broadcasts
+            .send(json!({
+                "method":"codexMobile/catalog/changed",
+                "params":{"threadId":"archived","title":"归档目录已更新"}
+            }))
+            .unwrap();
+        mock.set_thread("archived", official_thread("archived", false))
+            .await;
+        let recovered = wait_for_recovery(&mut archived).await;
+        assert_eq!(recovered.epoch, failed.epoch);
+        assert_eq!(recovered.revision, 1);
+        let recovered_page = recovered.data.as_deref().unwrap();
+        let recovered_archived = recovered_page["threads"].as_array().unwrap();
+        assert_eq!(recovered_archived.len(), 1);
+        assert_eq!(recovered_archived[0]["id"], "archived");
+        assert_eq!(recovered_archived[0]["archived"], true);
+        assert_eq!(recovered_archived[0]["title"], "归档目录已更新");
+        assert_eq!(recovered_archived[0]["status"]["type"], "idle");
+
+        let regular_final = regular.borrow().clone();
+        assert!(regular_final.error.is_none());
+        assert_eq!(regular_final.revision, regular_updated.revision);
+        assert_eq!(
+            regular_final.data.as_deref().unwrap()["threads"],
+            regular_updated.data.as_deref().unwrap()["threads"]
+        );
+        drop((regular, archived));
+        desktop.close().await;
+        desktop.session.close().await;
+    }
+
+    #[tokio::test]
     async fn recent_catalog_keeps_its_baseline_while_the_expanded_window_recovers() {
         use crate::{
             control_regression::desktop,

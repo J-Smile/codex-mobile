@@ -63,7 +63,7 @@ function fixture(t, respond, initialProps = {}) {
   }
   const scope = effectScope();
   const view = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { tab, period, selectedDate, search, searchInput, threadsTab, sessions, scroller, chartScroller, days, focusedDay, chartTabDate, moveDayFocus, hasUnknownDays, entries, nextCursor, canLoadMore, moreLoading, threadId, backButton, backLabel, scopeLabel, showAll, listError, appendError, failure, pending, checkingUsage, listLoading, listLoaded, data, listData, stale, error, listHasUpdates, compact, integer, selectDate, selectTab, openThread, back, changePeriod, changeSearch, loadThreads, load, refreshUsage, visibilityChanged };')(...Object.values(bindings)));
+    + '\nreturn { tab, period, selectedDate, search, searchInput, threadsTab, sessions, scroller, chartScroller, days, focusedDay, chartTabDate, moveDayFocus, hasUnknownDays, entries, nextCursor, canLoadMore, moreLoading, threadId, backButton, backLabel, scopeLabel, showAll, listError, appendError, failure, pending, checkingUsage, listLoading, listLoaded, data, listData, stale, error, listHasUpdates, compact, integer, selectDate, clearDateFilter, selectTab, openThread, back, changePeriod, changeSearch, loadThreads, load, refreshUsage, visibilityChanged };')(...Object.values(bindings)));
   view.scroller.value = { scrollTop: 0, querySelector: () => null };
   view.chartScroller.value = { scrollLeft: 0 };
   const unmount = () => { cleanup.splice(0).forEach(fn => fn()); scope.stop(); };
@@ -609,6 +609,90 @@ test('从排行和续页详情返回时按原 ID 回焦并保留位置，焦点�
   await settle();
   assert.equal(f.document.activeElement, other);
   assert.equal(focused.length, 2);
+});
+
+for (const scenario of [
+  { name: '整行在下方', start: 20, positions: [20, 121] },
+  { name: '下沿部分被裁切', start: 110, positions: [110, 121] },
+  { name: '上沿部分被裁切', start: 280, positions: [280, 274] },
+  { name: '整行可见', start: 150, positions: [150] },
+  { name: '点按返回', start: 20, pointer: true, positions: [20] },
+  { name: '原行消失', start: 20, missing: true, positions: [20] },
+  { name: '主动移焦', start: 20, moved: true, positions: [20] },
+]) {
+  test(`用量从 1280×520 缩至 1280×280 返回同名第二行，${scenario.name}时只补键盘回焦缺口`, async t => {
+    const f = fixture(t);
+    f.props.visible = true; await settle();
+    f.period.value = '30d';
+    f.selectedDate.value = '2026-12-04';
+    f.search.value = '测试';
+    f.selectTab('threads'); await settle();
+    await f.loadThreads(true);
+    const entries = f.entries.value;
+    assert.equal(entries[0].title, entries[1].title);
+    const page = f.listData.value;
+    const positions = [scenario.start];
+    let bounds = { top: 76, bottom: 520 };
+    const container = {
+      get scrollTop() { return positions.at(-1); },
+      set scrollTop(value) { positions.push(value); },
+      getBoundingClientRect: () => bounds,
+      querySelector(selector) {
+        assert.equal(selector, 'button[data-usage-thread="T2"]');
+        return scenario.missing ? null : row;
+      },
+    };
+    const row = {
+      focus(options) {
+        assert.equal(container.scrollTop, scenario.start, '先恢复原位再回焦');
+        assert.deepEqual(options, { preventScroll: true });
+        f.document.activeElement = row;
+      },
+      matches: selector => selector === ':focus-visible' && !scenario.pointer,
+      getBoundingClientRect() {
+        const top = bounds.top + (bounds.bottom === 520 ? 286.5 : 274.5) - container.scrollTop;
+        return { top, bottom: top + 68 };
+      },
+    };
+    f.scroller.value = container;
+    const original = row.getBoundingClientRect();
+    assert.ok(original.top >= bounds.top && original.bottom <= bounds.bottom);
+    f.document.activeElement = row;
+    f.openThread(entries[1], { detail: 0, currentTarget: row });
+    f.document.activeElement = f.document.body;
+    await settle();
+    bounds = { top: 58, bottom: 280 };
+    const before = f.calls.length;
+    const writes = positions.length;
+    assert.equal(f.back(), true);
+    if (scenario.moved) f.document.activeElement = {};
+    const previousFocus = f.document.activeElement;
+    await settle();
+    const refocus = !scenario.moved && !scenario.missing;
+    assert.equal(f.document.activeElement, refocus ? row : previousFocus);
+    assert.deepEqual(positions.slice(writes), scenario.positions);
+    if (refocus && !scenario.pointer) {
+      const restored = row.getBoundingClientRect();
+      assert.ok(restored.top >= bounds.top && restored.bottom <= bounds.bottom, '键盘回焦后整行可见');
+    }
+    assert.equal(f.calls.length, before);
+    assert.equal(f.entries.value, entries);
+    assert.equal(f.listData.value, page);
+    assert.deepEqual([f.tab.value, f.period.value, f.selectedDate.value, f.search.value], ['threads', '30d', '2026-12-04', '测试']);
+  });
+}
+
+test('明细回焦前已切换到概览时，保留概览位置且不聚焦排行中的同一对话', async t => {
+  const f = fixture(t);
+  const focused = recordRowFocus(f);
+  f.props.visible = true; await settle();
+  f.selectTab('threads'); await settle();
+  f.scroller.value.scrollTop = 20;
+  f.openThread(f.entries.value[0]); await settle();
+  assert.equal(f.back(), true);
+  f.selectTab('overview'); await settle();
+  assert.equal(f.scroller.value.scrollTop, 0);
+  assert.deepEqual(focused, []);
 });
 
 test('对话用量读取失败后停止加载，新搜索清理旧错误并恢复结果', async t => {
@@ -1528,6 +1612,70 @@ test('切换范围保留已读结果，失败和迟到响应不会冒充新筛�
   assert.equal(f.data.value.period, 'today');
   assert.equal(f.stale.value, false);
 });
+
+for (const [tab, label] of [['overview', '概览'], ['threads', '明细']]) {
+  for (const scenario of [
+    { name: '键盘清除选日成功', detail: 0, transfer: true },
+    { name: '键盘清除选日失败', detail: 0, transfer: true, fail: true },
+    { name: '点按清除选日', detail: 1 },
+    { name: '原按钮已失焦时清除选日', detail: 0, moved: true },
+  ]) {
+    test(`${label}${scenario.name}只读一次整段，原日期迟到不覆盖结果或抢焦点`, async t => {
+      const date = '2026-11-10';
+      let pending;
+      const f = fixture(t, url => pending?.promise ?? rankedResponse(url));
+      f.props.visible = true; await settle();
+      f.selectDate(date); await settle();
+      if (tab === 'threads') {
+        f.search.value = '对话';
+        f.selectTab(tab); await settle();
+      }
+      const snapshot = tab === 'threads' ? f.listData : f.data;
+      const original = snapshot.value;
+      const selected = new URL(f.calls.at(-1).url, 'http://fixture');
+      assert.equal(selected.searchParams.get('date'), date);
+      selected.searchParams.delete('date');
+      const wholePeriod = selected.pathname + selected.search;
+
+      const focused = [];
+      f.chartScroller.value.querySelector = () => ({ focus() { focused.push(['overview', f.selectedDate.value]); } });
+      f.threadsTab.value = { focus() { focused.push(['threads', f.selectedDate.value]); } };
+      const button = {}, other = {};
+      f.document.activeElement = scenario.moved ? other : button;
+      const oldRead = Promise.withResolvers();
+      pending = oldRead;
+      const refresh = f.load();
+      const previous = f.calls.at(-1);
+      const before = f.calls.length;
+      const read = Promise.withResolvers();
+      pending = read;
+      f.clearDateFilter({ detail: scenario.detail, currentTarget: button });
+      const expectedFocus = scenario.transfer ? [[tab, date]] : [];
+      assert.deepEqual(focused, expectedFocus, '只在键盘持焦时、日期清除前交接焦点');
+      assert.equal(f.selectedDate.value, '');
+      assert.equal(previous.signal.aborted, true);
+      assert.equal(f.stale.value, true);
+      f.document.activeElement = other;
+
+      if (scenario.fail) read.reject(new Error('整段读取失败'));
+      else read.resolve(rankedResponse(wholePeriod));
+      await settle();
+      assert.equal(f.pending.value, false);
+      assert.equal(f.document.activeElement, other);
+      assert.deepEqual(focused, expectedFocus);
+      oldRead.resolve(rankedResponse(previous.url));
+      await refresh; await settle();
+      assert.deepEqual(f.calls.slice(before).map(call => call.url), [wholePeriod]);
+      assert.equal(f.failure.value, scenario.fail ? '整段读取失败' : '');
+      assert.equal(f.stale.value, !!scenario.fail);
+      if (scenario.fail) assert.equal(snapshot.value, original);
+      else assert.equal(snapshot.value.date, null);
+      assert.equal(f.selectedDate.value, '');
+      assert.equal(f.document.activeElement, other);
+      assert.deepEqual(focused, expectedFocus);
+    });
+  }
+}
 
 test('日期筛选贯通概览、列表和单对话，返回时恢复父视图', async t => {
   const f = fixture(t);

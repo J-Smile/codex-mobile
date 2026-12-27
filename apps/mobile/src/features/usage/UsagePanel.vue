@@ -415,7 +415,9 @@ function showAll(event?: MouseEvent) {
     }
   } else { tab.value = 'threads'; selectedDate.value = ''; }
   void nextTick(() => {
-    if (!canLoad() || threadId.value || !scroller.value) return;
+    const container = scroller.value;
+    if (!canLoad() || threadId.value || !container) return;
+    if (saved?.tab === 'threads' && !isList.value) return;
     restoreScroll(saved);
     if (!saved) {
       if (focusThreadsTab && document.activeElement === document.body) {
@@ -424,8 +426,15 @@ function showAll(event?: MouseEvent) {
       return;
     }
     const focused = document.activeElement;
-    if (focused !== document.body && (focused !== expectedFocus || !scroller.value.parentElement?.contains(focused))) return;
-    scroller.value.querySelector<HTMLButtonElement>(`button[data-usage-thread="${CSS.escape(originId)}"]`)?.focus({ preventScroll: true });
+    if (focused !== document.body && (focused !== expectedFocus || !container.parentElement?.contains(focused))) return;
+    const row = container.querySelector<HTMLButtonElement>(`button[data-usage-thread="${CSS.escape(originId)}"]`);
+    if (!row) return;
+    row.focus({ preventScroll: true });
+    if (saved.tab !== 'threads' || document.activeElement !== row || !row.matches(':focus-visible')) return;
+    const bounds = container.getBoundingClientRect();
+    const rect = row.getBoundingClientRect();
+    if (rect.top < bounds.top) container.scrollTop -= Math.ceil(bounds.top - rect.top);
+    else if (rect.bottom > bounds.bottom) container.scrollTop += Math.ceil(rect.bottom - bounds.bottom);
   });
   if (!saved || stale.value || snapshotChanged) void load();
   else schedule();
