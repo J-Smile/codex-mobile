@@ -391,6 +391,49 @@ test('直达后进入另一详情时切走，迟到结果不能覆盖重开的�
   assert.equal(f.back(), false);
 });
 
+test('全局搜索切聊时暂停用量，回前台也不重读，撤销点选仍在临时浏览的多页明细', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let finish;
+  const f = fixture(t, url => {
+    if (f.calls.length === 5) return new Promise(resolve => { finish = () => resolve(response(url, { refreshing: true })); });
+    return response(url);
+  }, { initialThreadId: 'T1', returnToChat: true });
+  f.props.visible = true; await settle();
+  f.showAll(); await settle();
+  f.inputSearch('测试');
+  t.mock.timers.tick(250); await settle();
+  await f.loadThreads(true);
+  f.scroller.value.scrollTop = 270;
+  t.mock.timers.tick(10_000); await settle();
+  const check = f.calls.at(-1);
+  assert.equal(f.calls.length, 5);
+
+  f.props.paused = true; await settle();
+  assert.equal(check.signal.aborted, true);
+  f.document.visibilityState = 'hidden'; f.visibilityChanged();
+  f.document.visibilityState = 'visible'; f.visibilityChanged();
+  finish(); await settle();
+  t.mock.timers.tick(10_000); await settle();
+  assert.equal(f.calls.length, 5);
+
+  f.props.paused = false; await settle();
+  assert.equal(f.calls.length, 6);
+  assert.equal(f.calls.at(-1).url, f.calls[2].url);
+  assert.equal(f.search.value, '测试');
+  assert.deepEqual(f.entries.value.map(entry => entry.threadId), ['T1', 'T2']);
+  assert.equal(f.scroller.value.scrollTop, 270);
+
+  f.props.paused = true; await settle();
+  t.mock.timers.tick(10_000); await settle();
+  f.props.visible = false;
+  f.props.paused = false;
+  await settle();
+  assert.equal(f.calls.length, 6);
+  f.props.visible = true; await settle();
+  assert.equal(f.calls.length, 7);
+  assert.equal(f.calls.at(-1).url, f.calls[0].url);
+});
+
 function recordRowFocus(f) {
   const focused = [];
   f.scroller.value.querySelector = selector => ({

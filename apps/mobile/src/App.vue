@@ -168,7 +168,9 @@ const searchArchived = ref(false);
 const returnToSearch = ref(false);
 const searchAutofocus = ref(true);
 type SearchNavigation = DesktopThread | (() => void);
-let afterSearchClosed: SearchNavigation | 'cancel' | undefined;
+const afterSearchClosed = shallowRef<SearchNavigation | 'cancel'>();
+// 切聊仍等搜索面板释放焦点，已确定离开用量时先停查询。
+const usagePaused = computed(() => usageOpen.value && !!afterSearchClosed.value && afterSearchClosed.value !== 'cancel');
 const sidebarStateKey = desktopStorageKey('codex-mobile-sidebar');
 let savedSidebar: { pinned?: boolean } = {};
 try { savedSidebar = JSON.parse(localStorage.getItem(sidebarStateKey) || '{}'); } catch { /* 无可用偏好时使用默认展开。 */ }
@@ -217,7 +219,7 @@ function removeCatalogThread(id: string) {
 watch(authenticated, value => {
   if (!value) {
     projects.value = []; creationSources.value = []; filterOpen.value = false;
-    searchOpen.value = false; returnToSearch.value = false; afterSearchClosed = undefined;
+    searchOpen.value = false; returnToSearch.value = false; afterSearchClosed.value = undefined;
   }
 });
 const markThreadRead = normalCatalog.markThreadRead;
@@ -236,21 +238,21 @@ function toggleSearch(event?: MouseEvent) {
   if (!authenticated.value) return;
   if (searchOpen.value) { closeSearch(); return; }
   // 重开搜索取消上次点选的结果，保留浏览器历史和通知发起的导航。
-  if (typeof afterSearchClosed !== 'function') afterSearchClosed = undefined;
+  if (typeof afterSearchClosed.value !== 'function') afterSearchClosed.value = undefined;
   if (event) searchToggle.value?.focus({ preventScroll: true });
   search.value = ''; searchArchived.value = archivedCatalog.value; returnToSearch.value = false; searchAutofocus.value = true; searchOpen.value = true;
 }
 function closeSearch() {
   // 直接取消时面板还在退场，后到的通知或历史导航也要等它释放焦点。
-  if (searchOpen.value) afterSearchClosed ??= 'cancel';
+  if (searchOpen.value) afterSearchClosed.value ??= 'cancel';
   searchOpen.value = false;
   returnToSearch.value = false;
   search.value = '';
 }
 function deferUntilSearchCloses(navigate: SearchNavigation) {
-  if (!searchOpen.value && !afterSearchClosed) return false;
+  if (!searchOpen.value && !afterSearchClosed.value) return false;
   // 关闭动画只消费最后一次导航，选中的目标确定后再记入浏览历史。
-  afterSearchClosed = navigate;
+  afterSearchClosed.value = navigate;
   searchOpen.value = false;
   return true;
 }
@@ -259,8 +261,8 @@ function selectSearchThread(thread: DesktopThread) {
   if (props.desktopWorkspace) search.value = '';
 }
 function finishSearchClose() {
-  const navigate = afterSearchClosed;
-  afterSearchClosed = undefined;
+  const navigate = afterSearchClosed.value;
+  afterSearchClosed.value = undefined;
   if (typeof navigate === 'function') navigate();
   else if (typeof navigate === 'object') {
     returnToSearch.value = !props.desktopWorkspace;
@@ -1168,7 +1170,7 @@ function backToPrevious() {
 async function activateConversation(threadId: string, projectId: string, saved?: ConversationFrame, thread?: DesktopThread) {
   if (!authenticated.value) return;
   if (!threadId) {
-    afterSearchClosed = undefined;
+    afterSearchClosed.value = undefined;
     openProjects(projectId);
     return;
   }
@@ -2645,7 +2647,7 @@ onUnmounted(() => {
     </section>
   </main>
   <div v-else ref="shell" :class="['app-shell', { 'desktop-workspace': desktopWorkspace, 'desktop-sidebar-collapsed': desktopWorkspace && desktopSidebarCollapsed, 'show-chat': view === 'chat', 'usage-visible': usagePresented, 'usage-from-projects': usagePresented && !usageReturnToChat, 'has-conversation': selectedId || newChat }]" @scroll.passive="onNavigationScroll" @scrollend.passive="onNavigationScrollEnd" @pointerdown.passive="onNavigationPointerDown" @touchstart.passive="onBackSwipeStart" @touchend="onBackSwipeEnd" @touchcancel.passive="onNavigationTouchEnd" @keydown.esc="composerMenu = false; chatMenu = false">
-    <UsagePanel ref="usagePanel" :visible="usageOpen" :initial-thread-id="usageThreadId" :initial-title="usageThreadTitle" :return-to-chat="usageReturnToChat" @back="closeUsage" @expired="expireConnection" />
+    <UsagePanel ref="usagePanel" :visible="usageOpen" :paused="usagePaused" :initial-thread-id="usageThreadId" :initial-title="usageThreadTitle" :return-to-chat="usageReturnToChat" @back="closeUsage" @expired="expireConnection" />
     <aside id="conversation-navigation" class="navigation-pane" :aria-label="desktopWorkspace ? '聊天列表' : undefined" :inert="desktopWorkspace ? desktopSidebarCollapsed : view !== 'projects'">
       <div class="navigation-content">
       <header class="navigation-header">

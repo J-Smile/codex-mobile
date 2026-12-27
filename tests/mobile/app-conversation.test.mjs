@@ -71,7 +71,7 @@ declarations.add('markingRead');
 methods.add('captureHistoryAnchor');
 methods.add('onViewportResize');
 for (const name of ['openUsage', 'closeUsage', 'finishUsageExit', 'measureNavigation', 'onNavigationScrollEnd']) methods.add(name);
-for (const name of ['usageThreadId', 'usageThreadTitle', 'usageReturnToChat', 'usagePanel', 'usageNavigationButton',
+for (const name of ['usagePaused', 'usageThreadId', 'usageThreadTitle', 'usageReturnToChat', 'usagePanel', 'usageNavigationButton',
   'navigationStart', 'chatStart', 'usageStart', 'navigationTarget', 'navigationTimer', 'navigationTouching']) declarations.add(name);
 for (const name of ['cancelHistoryLoad', 'historyBeforeGap', 'historyBoundary', 'syncHistoryGap']) methods.add(name);
 methods.add('currentReadingPlace');
@@ -229,7 +229,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   bindings.submissions = submissions;
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), script
-    + '\nreturn { ' + [...methods].join(', ') + ', view, managementThread, managementPending, canReplyToInteraction, reviewRequests, reviewTarget, reviewedFile, quoteSources, normalCatalog, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, draftText, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, currentOperation, conversationHistory, capture: conversationHistory.capture };')(...Object.values(bindings)));
+    + '\nreturn { ' + [...methods].join(', ') + ', view, usagePaused, managementThread, managementPending, canReplyToInteraction, reviewRequests, reviewTarget, reviewedFile, quoteSources, normalCatalog, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, draftText, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, currentOperation, conversationHistory, capture: conversationHistory.capture };')(...Object.values(bindings)));
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
@@ -4549,6 +4549,49 @@ for (const desktop of [false, true]) {
     if (!desktop) assert.equal(app.searchAutofocus.value, false);
   });
 }
+
+test('取消搜索保留用量，退场中收到原聊天通知先暂停，重开搜索不撤销通知', async t => {
+  const app = fixture(t, assert.fail);
+  app.openUsage(true);
+  const states = [];
+  t.after(watch([app.view, app.usagePaused], state => states.push(state), { immediate: true }));
+  app.toggleSearch();
+  app.closeSearch();
+  await nextTick();
+  assert.deepEqual(states, [['usage', false]]);
+
+  app.openNotifiedThread('child');
+  await nextTick();
+  assert.deepEqual(states.at(-1), ['usage', true]);
+  app.toggleSearch();
+  await nextTick();
+  app.closeSearch();
+  app.finishSearchClose();
+  await nextTick();
+  assert.equal(app.selectedId.value, 'child');
+  assert.deepEqual(states, [['usage', false], ['usage', true], ['chat', false]]);
+  app.openUsage(true);
+  await nextTick();
+  assert.deepEqual(states.at(-1), ['usage', false]);
+});
+
+test('桌面用量点选后重开搜索恢复查询，历史跳转接管后等退场再切聊', async t => {
+  const app = fixture(t, assert.fail);
+  app.props.desktopWorkspace = true;
+  app.openUsage();
+  app.toggleSearch();
+  app.selectSearchThread({ id: 'discarded', title: '原选择' });
+  assert.equal(app.usagePaused.value, true);
+  app.toggleSearch();
+  assert.equal(app.usagePaused.value, false);
+  await app.activateConversation('parent', 'project');
+  assert.equal(app.usagePaused.value, true);
+  assert.equal(app.selectedId.value, 'child');
+  app.finishSearchClose();
+  await nextTick();
+  assert.equal(app.selectedId.value, 'parent');
+  assert.equal(app.view.value, 'chat');
+});
 
 test('搜索退场期间退出登录，面板卸载后新会话的通知无需等待旧关闭回调', async t => {
   const app = fixture(t, assert.fail);

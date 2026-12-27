@@ -4,7 +4,7 @@ import { ArrowLeft, ArrowRight, Loading, Refresh, Search } from '@element-plus/i
 import { ApiError, request, threadUrl } from '../../api';
 import type { UsageMetrics, UsageOverview, UsagePeriod, UsageThread, UsageThreads } from './usage';
 
-const props = defineProps<{ visible: boolean; initialThreadId?: string; initialTitle?: string; returnToChat?: boolean; embedded?: boolean; request?: typeof request }>();
+const props = defineProps<{ visible: boolean; paused?: boolean; initialThreadId?: string; initialTitle?: string; returnToChat?: boolean; embedded?: boolean; request?: typeof request }>();
 const emit = defineEmits<{ back: []; expired: [] }>();
 const readUsage = props.request || request;
 type Tab = 'overview' | 'threads';
@@ -161,7 +161,7 @@ function stop() {
   loadingFilter.value = '';
   searchPending.value = false;
 }
-function canLoad() { return props.visible && document.visibilityState !== 'hidden'; }
+function canLoad() { return props.visible && !props.paused && document.visibilityState !== 'hidden'; }
 function schedule() {
   clearTimeout(timer);
   if (canLoad() && !searchPending.value) timer = setTimeout(() => void load(), currentData.value?.status === 'indexing' || currentData.value?.refreshing ? 1_000 : 10_000);
@@ -384,6 +384,8 @@ watch([searchInput, () => props.visible], ([input, visible], _, cleanup) => {
   cleanup(() => observer.disconnect());
 }, { flush: 'post' });
 function visibilityChanged() { if (canLoad()) void load(); else stop(); }
+// 暂停时保留当前视图，取消切聊不走关闭后重开入口的恢复逻辑。
+watch(() => props.paused, () => { if (props.visible) visibilityChanged(); });
 watch([() => props.visible, () => props.initialThreadId], ([visible], previous) => {
   const wasVisible = previous?.[0];
   if (!visible) {
