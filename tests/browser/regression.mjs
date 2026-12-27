@@ -1107,6 +1107,88 @@ async function verifySubmission(page) {
   }
 }
 
+async function verifyProjectPickerFocus(page) {
+  await page.goto(origin);
+  await page.getByRole('button', { name: '新聊天', exact: true }).click();
+  const picker = page.locator('dialog[open][aria-labelledby="project-picker-title"]');
+  const title = picker.getByRole('heading');
+  const button = name => picker.getByRole('button', { name, exact: true });
+  const close = button('关闭新建选择');
+  const search = picker.getByRole('searchbox', { name: '查找项目' });
+  const sourceButton = button(source.title);
+  const projectButton = button(project.label);
+  const change = button('改选来源聊天');
+  const reload = button('重新读取');
+  const fail = route => route.fulfill({ status: 503, json: { message: '隔离读取失败' } });
+  const focused = async target => assert.ok(await target.evaluate(el => el === document.activeElement), String(target));
+  async function tabTo(...targets) {
+    for (const target of targets) {
+      await page.keyboard.press('Tab');
+      await focused(target);
+    }
+  }
+
+  const projectsUrl = origin + '/api/projects?threadId=' + source.id;
+  await sourceButton.waitFor();
+  await page.route(projectsUrl, fail, { times: 1 });
+  await sourceButton.focus();
+  await page.keyboard.down('Enter');
+  await reload.waitFor();
+  await focused(title);
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  await focused(title);
+  await tabTo(close, reload);
+  await page.keyboard.press('Enter');
+  await projectButton.waitFor();
+  await focused(title);
+  await tabTo(close, search, projectButton, change);
+
+  await page.route(origin + '/api/threads', fail, { times: 1 });
+  await page.keyboard.press('Enter');
+  const retry = button('重试');
+  await retry.waitFor();
+  await focused(title);
+  await tabTo(close, retry);
+
+  // 重试期间用户已移焦，来源列表返回时不再抢回。
+  const ready = Promise.withResolvers();
+  await page.route(origin + '/api/threads', async route => {
+    await ready.promise;
+    await route.continue();
+  }, { times: 1 });
+  try {
+    await page.keyboard.press('Enter');
+    await picker.getByText('正在读取来源聊天…').waitFor();
+    await focused(title);
+    await tabTo(close);
+  } finally {
+    ready.resolve();
+  }
+  const availableSource = picker.getByRole('button', { name: source.title, disabled: false });
+  await availableSource.waitFor();
+  await focused(close);
+
+  // 来源按钮没有持焦时，保留原焦点，并从项目错误页改选。
+  await page.route(projectsUrl, fail, { times: 1 });
+  await sourceButton.evaluate(el => el.click());
+  await reload.waitFor();
+  await focused(close);
+  await tabTo(reload, change);
+  await page.keyboard.press('Enter');
+  await availableSource.waitFor();
+  await focused(title);
+  await tabTo(close, sourceButton);
+  await page.keyboard.press('Enter');
+  await projectButton.waitFor();
+  await focused(title);
+  await tabTo(close, search, projectButton);
+  await page.keyboard.press('Enter');
+  await picker.waitFor({ state: 'hidden' });
+  await page.locator('.composer-input:focus').waitFor();
+  assert.equal(scenario.createdInputs.length, 0);
+}
+
 async function verifyCreation(page) {
   if (page.viewportSize().width === 402) await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.goto(origin);
@@ -2666,6 +2748,7 @@ try {
       })));
     for (const item of [...cases,
       ...pendingCreations,
+      { name: 'project-picker-keyboard', ids: ['SEND-001', 'UI-005'], projectPicker: true },
       { name: 'create-image-model-retry', ids: ['SEND-001', 'SEND-002', 'SEND-004', 'SEND-009', 'CONTROL-004'], creation: true },
       { name: 'upgrade-progress-keeps-draft', ids: ['UPDATE-002', 'UPDATE-003', 'UPDATE-006'], upgrade: true },
       { name: 'upgrade-timeout-reopen-before-idle', ids: ['UPDATE-006'], upgradeTimeout: 'before-idle' },
@@ -2712,6 +2795,7 @@ try {
         else if (item.officialModel) await verifyOfficialModel(page);
         else if (item.webUpgrade) await verifyWebUpgrade(page);
         else if (item.references) await verifyContextReferences(page);
+        else if (item.projectPicker) await verifyProjectPickerFocus(page);
         else if (item.creation) await verifyCreation(page);
         else if (item.upgradeTimeout) await verifyUpgradeTimeout(page, result);
         else if (item.upgrade) await verifyUpgrade(page);

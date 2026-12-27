@@ -139,6 +139,7 @@ async function toggleDesktopSidebar() {
   (desktopSidebarCollapsed.value ? desktopSidebarExpand : desktopSidebarCollapse).value?.focus({ preventScroll: true });
 }
 const projectPickerOpen = ref(false);
+const projectPickerTitle = ref<HTMLElement>();
 const navigationKey = desktopStorageKey('codex-mobile-navigation');
 const previousNavigation = navigationVisits.get(navigationKey);
 navigationVisits.delete(navigationKey);
@@ -1448,6 +1449,14 @@ function startNewChat(projectId = '', restoring = false) {
   navigationOpen.value = false;
   updateAddress();
   void nextTick(resizeComposer);
+}
+
+function readPickerOptions(event: MouseEvent, source?: string) {
+  // 当前按钮即将移除。标题不会响应连续的 Enter，也不会唤起软键盘。
+  if (event.currentTarget === document.activeElement) projectPickerTitle.value?.focus();
+  if (source !== undefined) return chooseCreationSource(source);
+  pickerSource.value = '';
+  return loadCreationSources();
 }
 
 async function loadCreationSources() {
@@ -3025,15 +3034,15 @@ onUnmounted(() => {
       :create-goal="createGoal" @close="goalOpen = false" @changed="applyGoal"
       @status-changed="syncGoalSummary" @after-close="finishGoalClose" />
     <NativeSheet :open="projectPickerOpen" labelledby="project-picker-title" panel-class="settings-modal workspace-sheet" @close="projectPickerOpen = false" @after-close="newChat && restoreComposerFocus()">
-      <div class="modal-heading"><h2 id="project-picker-title">{{ pickerSource ? '选择项目' : '选择来源聊天' }}</h2><button type="button" class="icon-button" aria-label="关闭新建选择" @click="projectPickerOpen = false"><Close aria-hidden="true" /></button></div>
+      <div class="modal-heading"><h2 id="project-picker-title" ref="projectPickerTitle" tabindex="-1">{{ pickerSource ? '选择项目' : '选择来源聊天' }}</h2><button type="button" class="icon-button" aria-label="关闭新建选择" @click="projectPickerOpen = false"><Close aria-hidden="true" /></button></div>
       <div v-if="!pickerSource" class="settings-cluster">
         <p v-if="creationLoading" class="settings-empty muted" role="status">正在读取来源聊天…</p>
-        <p v-if="creationError" role="alert">{{ creationError }} <button type="button" class="text-button" @click="loadCreationSources">重试</button></p>
-        <button v-for="thread in creationSources" :key="thread.id" type="button" class="settings-row settings-action" :disabled="creationLoading" @click="chooseCreationSource(thread.id)"><span><strong>{{ thread.title || '未命名聊天' }}</strong></span><ArrowRight aria-hidden="true" /></button>
+        <p v-if="creationError" role="alert">{{ creationError }} <button type="button" class="text-button" @click="readPickerOptions">重试</button></p>
+        <button v-for="thread in creationSources" :key="thread.id" type="button" class="settings-row settings-action" :disabled="creationLoading" @click="readPickerOptions($event, thread.id)"><span><strong>{{ thread.title || '未命名聊天' }}</strong></span><ArrowRight aria-hidden="true" /></button>
         <p v-if="!creationSources.length && !creationLoading && !creationError" class="settings-empty muted">暂无来源聊天，请先在官方桌面新建。</p>
       </div>
       <p v-else-if="creationLoading" class="settings-empty navigation-list-state muted" role="status"><Loading class="is-spin" aria-hidden="true" />正在读取官方项目…</p>
-      <div v-else-if="creationError" class="settings-empty"><p class="error-text" role="alert">{{ creationError }}</p><button type="button" class="secondary-button" @click="chooseCreationSource(pickerSource)">重新读取</button><button type="button" class="text-button" @click="pickerSource = ''; loadCreationSources()">改选来源聊天</button></div>
+      <div v-else-if="creationError" class="settings-empty"><p class="error-text" role="alert">{{ creationError }}</p><button type="button" class="secondary-button" @click="readPickerOptions($event, pickerSource)">重新读取</button><button type="button" class="text-button" @click="readPickerOptions">改选来源聊天</button></div>
       <template v-else>
         <p v-if="!creationProjects.length" class="settings-empty muted">暂无官方本机项目，请先在桌面添加项目。</p>
         <template v-else>
@@ -3046,7 +3055,7 @@ onUnmounted(() => {
             <p v-if="!filterProjects.length" class="settings-empty muted">没有匹配的项目</p>
           </div>
         </template>
-        <button type="button" class="text-button" @click="pickerSource = ''; loadCreationSources()">改选来源聊天</button>
+        <button type="button" class="text-button" @click="readPickerOptions">改选来源聊天</button>
       </template>
     </NativeSheet>
     <NativeSheet :open="settingsOpen" labelledby="settings-title" panel-class="settings-modal workspace-sheet app-settings" @close="settingsOpen = false">
