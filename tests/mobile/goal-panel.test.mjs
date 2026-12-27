@@ -52,6 +52,25 @@ function retryWithHeldEnter(f, retry) {
   return reading;
 }
 
+function checkObjectiveEnter(f) {
+  const form = f.renderPanel().children.flatMap(panelElements).at(-1);
+  const textarea = form.children.find(node => node.type === 'textarea');
+  function enter(repeat, extra = {}) {
+    const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat, ...extra });
+    textarea.props.onKeydown(event);
+    return event.defaultPrevented;
+  }
+  textarea.props.onFocus();
+  assert.equal(enter(true), true, '从入口带入的重复键不改预填正文');
+  assert.equal(enter(true, { isComposing: true }), false);
+  assert.equal(enter(true, { keyCode: 229 }), false);
+  textarea.props.onKeyup(Object.assign(new Event('keyup'), { key: 'Enter' }));
+  assert.equal(enter(false), false, '松开再按可换行');
+  assert.equal(enter(true), false, '正文内按住 Enter 可连续换行');
+  textarea.props.onFocus();
+  assert.equal(enter(true), true, '焦点离开再回来，不沿用上次长按');
+}
+
 function mountObjective(f, doc) {
   const form = f.renderPanel().children.flatMap(panelElements).at(-1);
   assert.equal(form.type, 'form');
@@ -230,10 +249,10 @@ for (const anchor of [undefined, {}]) {
   });
 }
 
-test('桌面首次展示空表单时保留浮层的自动聚焦入口，先显示关闭按钮时接续聚焦', async t => {
-  for (const loadingFirst of [false, true]) {
+test('桌面空目标和新聊天首次聚焦正文时，按住菜单的 Enter 不改预填内容', async t => {
+  for (const threadId of ['chat', '']) for (const loadingFirst of [false, true]) {
     const response = deferred();
-    const f = fixture(t, () => response.promise, { anchor: {} });
+    const f = fixture(t, () => response.promise, { anchor: {}, threadId, initialObjective: '普通草稿' });
     const trigger = { matches: () => false };
     const doc = { activeElement: trigger, body: {} };
     if (loadingFirst) {
@@ -241,12 +260,16 @@ test('桌面首次展示空表单时保留浮层的自动聚焦入口，先显�
       f.app.closeButton.value = close;
       doc.activeElement = close;
     }
-    response.resolve({ goal: null });
+    response.resolve(threadId ? { goal: null } : { ready: true });
     await settled();
     const field = mountObjective(f, doc);
     await vue.nextTick();
     // 触发器仍持有焦点时，后续由浮层的 open-auto-focus 选择带 autofocus 的输入框。
     assert.equal(doc.activeElement, loadingFirst ? field : trigger);
+    checkObjectiveEnter(f);
+    assert.equal(f.app.objective.value, '普通草稿');
+    assert.deepEqual(f.calls.map(call => call.url), [threadId ? '/api/threads/chat/goal' : '/api/goal-service']);
+    assert.deepEqual(f.events, []);
   }
 });
 
@@ -286,20 +309,7 @@ for (const anchor of [undefined, {}]) {
       assert.equal(first.defaultPrevented, false);
       const editing = button.props.onClick();
       await vue.nextTick();
-      const form = elements().at(-1);
-      const textarea = form.children.find(node => node.type === 'textarea');
-      const repeated = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat: true });
-      textarea.props.onKeydown(repeated);
-      assert.equal(repeated.defaultPrevented, true);
-      const composing = Object.assign(new Event('keydown', { cancelable: true }), {
-        key: 'Enter', repeat: true, isComposing: true, keyCode: 229,
-      });
-      textarea.props.onKeydown(composing);
-      assert.equal(composing.defaultPrevented, false);
-      f.renderPanel().props.onKeyup(Object.assign(new Event('keyup'), { key: 'Enter' }));
-      const nextEnter = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat: false });
-      textarea.props.onKeydown(nextEnter);
-      assert.equal(nextEnter.defaultPrevented, false);
+      checkObjectiveEnter(f);
       await editing;
       assert.equal(f.app.formOpen.value, true);
     });
@@ -462,13 +472,13 @@ for (const anchor of [undefined, {}]) {
     }
   });
 
-  test(container + '重读成功显示新目标表单时只在桌面接管临时焦点，保留用户另选的控件', async t => {
-    for (const position of ['close', 'body', 'other']) {
+  test(container + '重读或重连成功后只在桌面接管临时焦点，保留用户另选的控件和预填正文', async t => {
+    for (const threadId of ['chat', '']) for (const position of ['close', 'body', 'other']) {
       const retry = deferred();
       const f = fixture(t, async (_url, _options, count) => {
         if (count === 1) throw new Error('读取失败');
         return retry.promise;
-      }, { anchor, initialObjective: '待设置目标' });
+      }, { anchor, threadId, initialObjective: '待设置目标' });
       await settled();
       const doc = { body: {}, activeElement: null };
       const close = focusControl(doc);
@@ -479,13 +489,15 @@ for (const anchor of [undefined, {}]) {
       if (position === 'body') doc.activeElement = doc.body;
       if (position === 'other') doc.activeElement = { matches: () => false };
       const selected = doc.activeElement;
-      retry.resolve({ goal: null, completedGoal: null });
+      retry.resolve(threadId ? { goal: null, completedGoal: null } : { ready: true });
       await reading;
       const field = mountObjective(f, doc);
       assert.equal(f.app.objective.value, '待设置目标');
       await vue.nextTick();
       assert.equal(doc.activeElement, anchor && position !== 'other' ? field : selected, position);
-      assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'GET']);
+      if (doc.activeElement === field) checkObjectiveEnter(f);
+      const url = threadId ? '/api/threads/chat/goal' : '/api/goal-service';
+      assert.deepEqual(f.calls.map(call => [call.method || 'GET', call.url]), [['GET', url], ['GET', url]]);
       assert.deepEqual(f.events, []);
     }
   });

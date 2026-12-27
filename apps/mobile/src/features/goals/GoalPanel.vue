@@ -63,7 +63,7 @@ let lastClosedThreadId: string | undefined;
 let checkingAction: GoalAction | undefined;
 let creatingThread = false;
 let creatingThreadId = '';
-let editingEnterHeld = false;
+let objectiveEnterHeld = false;
 
 function sameGoal(left: ThreadGoal | null, right: ThreadGoal | null) {
   if (!left || !right) return left === right;
@@ -247,18 +247,15 @@ function preventRepeatedEnter(event: KeyboardEvent) {
   if (event.repeat && !event.isComposing && event.keyCode !== 229) event.preventDefault();
 }
 
-function beginEditingFromEnter(event: KeyboardEvent) {
+function onObjectiveEnter(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229) return;
-  if (event.repeat) event.preventDefault();
-  else editingEnterHeld = true;
+  // 菜单或重试按钮可能已卸载，只有在正文获焦后按下的 Enter 才能连续换行。
+  if (!event.repeat) objectiveEnterHeld = true;
+  else if (!objectiveEnterHeld) event.preventDefault();
 }
 
-function preventHeldEditingEnter(event: KeyboardEvent) {
-  if (editingEnterHeld && event.repeat && !event.isComposing && event.keyCode !== 229) event.preventDefault();
-}
-
-function releaseEditingEnter() {
-  editingEnterHeld = false;
+function resetObjectiveEnter() {
+  objectiveEnterHeld = false;
 }
 
 async function edit(newGoal = false) {
@@ -372,7 +369,7 @@ async function changeGoal(action: GoalAction, options: RequestInit) {
   <component :is="anchor ? DesktopComposerPopover : NativeSheet" :anchor="anchor" :open="open" :labelledby="titleId" :dismissible="!busy"
     :panel-class="anchor ? 'goal-panel' : 'settings-modal goal-panel'" :label="anchor ? '目标' : undefined"
     @close="emit('close')" @after-close="emit('after-close')">
-    <section ref="goalContent" class="goal-content" :class="{ 'settings-modal': anchor }" @focusin="revealFocus" @keyup.enter="releaseEditingEnter">
+    <section ref="goalContent" class="goal-content" :class="{ 'settings-modal': anchor }" @focusin="revealFocus">
     <header class="modal-heading"><h2 :id="titleId">目标</h2><button ref="closeButton" type="button" class="icon-button" aria-label="关闭目标" :disabled="!!busy" @keydown.enter="preventRepeatedEnter" @click="emit('close')"><Close /></button></header>
     <p v-if="loading" class="goal-description" role="status">{{ threadId ? '正在读取目标…' : '正在连接目标服务…' }}</p>
     <div v-else-if="!ready" class="goal-read-error">
@@ -401,14 +398,15 @@ async function changeGoal(action: GoalAction, options: RequestInit) {
       <div v-if="!formOpen && editingExisting" class="goal-actions" :aria-busy="!!busy">
         <button v-if="goal?.status === 'active'" type="button" class="primary-button" :disabled="!!busy" @click="setStatus('paused')"><Loading v-if="busy === 'pausing'" class="is-spin" /><VideoPause v-else />{{ busy === 'pausing' ? '正在暂停…' : '暂停目标' }}</button>
         <button v-else-if="canResume" type="button" class="primary-button" :disabled="!!busy" @click="setStatus('active')"><Loading v-if="busy === 'resuming'" class="is-spin" /><VideoPlay v-else />{{ busy === 'resuming' ? '正在继续…' : '继续目标' }}</button>
-        <button ref="editButton" type="button" class="secondary-button" :disabled="!!busy" @keydown.enter="beginEditingFromEnter" @click="edit()"><EditPen />编辑目标</button>
+        <button ref="editButton" type="button" class="secondary-button" :disabled="!!busy" @keydown.enter="preventRepeatedEnter" @click="edit()"><EditPen />编辑目标</button>
         <button type="button" class="text-button goal-end" :disabled="!!busy" @click="endGoal">{{ busy === 'ending' ? '正在结束…' : '结束目标' }}</button>
       </div>
-      <button v-if="showStartGoal" ref="editButton" type="button" class="primary-button goal-new" :disabled="!!busy" @keydown.enter="beginEditingFromEnter" @click="edit(true)">开始新目标</button>
+      <button v-if="showStartGoal" ref="editButton" type="button" class="primary-button goal-new" :disabled="!!busy" @keydown.enter="preventRepeatedEnter" @click="edit(true)">开始新目标</button>
       <form v-if="formOpen" :aria-busy="busy === 'saving'" @submit.prevent="save">
         <p v-if="waitingForTurn" class="goal-description" role="status">聊天已创建，正在确认首条消息。</p>
         <label :for="titleId + '-objective'">{{ editingExisting ? '目标内容' : '希望完成什么' }}</label>
-        <textarea :id="titleId + '-objective'" ref="objectiveInput" :autofocus="!!anchor" v-model="objective" rows="4" :disabled="!!busy" required placeholder="描述希望达成的结果" @keydown.enter="preventHeldEditingEnter" />
+        <textarea :id="titleId + '-objective'" ref="objectiveInput" :autofocus="!!anchor" v-model="objective" rows="4" :disabled="!!busy" required placeholder="描述希望达成的结果"
+          @focus="resetObjectiveEnter" @keydown.enter="onObjectiveEnter" @keyup.enter="resetObjectiveEnter" />
         <label :for="titleId + '-budget'">Token 预算<span class="goal-optional">选填</span></label>
         <input :id="titleId + '-budget'" v-model="tokenBudget" type="number" min="1" :max="MAX_TOKEN_BUDGET" step="1" inputmode="numeric" :disabled="!!busy" :aria-invalid="!budgetValid" :aria-describedby="titleId + '-budget-hint'" placeholder="不设预算" />
         <p :id="titleId + '-budget-hint'" class="goal-description">{{ budgetValid ? editingExisting ? '留空会取消当前预算。' : '留空不设置 Token 预算。' : invalidBudgetHint }}</p>

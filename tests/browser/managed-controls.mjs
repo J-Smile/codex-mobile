@@ -497,13 +497,23 @@ async function checkGoalRetry(page, desktop) {
   await panel.locator('[role="alert"]:focus').filter({ hasText: '目标读取失败 2' }).waitFor();
   await page.keyboard.press('Tab');
   assert.ok(await retry.evaluate(button => button === document.activeElement), '再次失败后可直接按 Tab 重试');
-  await page.keyboard.press('Enter');
   const objective = panel.getByLabel('希望完成什么', { exact: true });
-  await objective.waitFor();
-  assert.equal(await objective.inputValue(), draft);
+  await page.keyboard.down('Enter');
+  try {
+    await objective.waitFor();
+    assert.ok(await (desktop ? objective : close).evaluate(el => el === document.activeElement),
+      '重读成功后桌面浮层直接编辑目标，原生面板保留关闭按钮焦点');
+    await page.keyboard.down('Enter');
+  } finally { await page.keyboard.up('Enter'); }
+  assert.equal(await objective.inputValue(), draft, '按住重读的 Enter 不改预填目标');
   assert.equal(await objective.evaluate(el => !!el.closest('dialog[open]')), !desktop, '普通网页与手机使用原生面板，桌面工作区使用浮层');
-  assert.ok(await (desktop ? objective : close).evaluate(el => el === document.activeElement),
-    '重读成功后桌面浮层直接编辑目标，原生面板保留关闭按钮焦点');
+  if (desktop) {
+    await page.keyboard.press('End');
+    await page.keyboard.down('Enter');
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    assert.equal(await objective.inputValue(), draft + '\n\n', '正文中松开再按可连续换行');
+  }
   assert.equal(await panel.getByRole('alert').count(), 0);
   assert.deepEqual(attempts, ['GET', 'GET']);
   assert.deepEqual(state.calls.slice(before).filter(call => call.path === target).map(call => call.method), ['GET']);
