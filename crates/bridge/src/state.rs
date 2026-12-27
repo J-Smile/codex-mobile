@@ -1,8 +1,28 @@
 use crate::{BridgeError, Result};
 use serde_json::{json, Value};
+use std::io;
 
 pub(crate) const WINDOW_ITEMS: usize = 40;
 pub(crate) const WINDOW_BYTES: usize = 128 * 1024;
+
+pub(crate) fn json_byte_len(value: &Value) -> usize {
+    struct ByteCount(usize);
+
+    impl io::Write for ByteCount {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, value).unwrap();
+    count.0
+}
 
 // 长正文通过原条目接口读取。版本绑定前缀，正常追加不会使在途全文失效。
 pub(crate) fn defer_snapshot(snapshot: &mut Value, previous: Option<&Value>) {
@@ -51,8 +71,7 @@ pub(crate) fn defer_snapshot(snapshot: &mut Value, previous: Option<&Value>) {
                 item["deferredText"] = json!({"version":version,"length":length,"tail":tail});
                 item["detailsAvailable"] = json!(true);
                 item["detailVersion"] = json!(version);
-            } else if item["type"] == "userMessage" && item["content"].to_string().len() > 16 * 1024
-            {
+            } else if item["type"] == "userMessage" && json_byte_len(&item["content"]) > 16 * 1024 {
                 let version = format!("body:{}", crate::digest(item.to_string()));
                 for part in item["content"].as_array_mut().into_iter().flatten() {
                     if let Some(text) = part["text"].as_str() {
@@ -241,7 +260,7 @@ impl ItemWindow {
                 start = (turn_index, 0);
             }
             for (item_index, item) in items.iter().enumerate().rev() {
-                let size = item.to_string().len();
+                let size = json_byte_len(item);
                 // 单个超大条目仍完整可读；软预算不能静默截断正文。
                 if count == WINDOW_ITEMS || (bytes > 0 && bytes + size > WINDOW_BYTES) {
                     break 'window;
@@ -573,6 +592,39 @@ pub fn text_append(previous: &Value, item: &Value, min_offset: usize) -> Option<
 #[cfg(test)]
 mod window_tests {
     use super::*;
+
+    #[test]
+    fn user_message_defers_only_above_the_encoded_content_limit() {
+        let text = "中文🙂\"\\\n\t\u{0001}";
+        let mut content = json!([{"type":"text","text":text}]);
+        let padding = 16 * 1024 - content.to_string().len();
+        for extra in 0..=1 {
+            content[0]["text"] = json!(format!("{text}{}", "x".repeat(padding + extra)));
+            assert_eq!(json_byte_len(&content), content.to_string().len());
+            let item = json!({"id":"user","type":"userMessage","content":content});
+            let mut page = json!({"turns":[{"id":"turn","items":[item]}]});
+            defer_snapshot(&mut page, None);
+            let message = &page["turns"][0]["items"][0];
+            assert_eq!(message["deferredBody"] == true, extra == 1);
+        }
+    }
+
+    #[test]
+    fn item_window_counts_escaped_json_and_utf8_at_the_byte_limit() {
+        let older = json!({"id":"older","type":"agentMessage","text":"旧🙂\n\"\\"});
+        let mut latest = json!({"id":"latest","type":"agentMessage","text":""});
+        let padding = WINDOW_BYTES - older.to_string().len() - latest.to_string().len();
+        for extra in 0..=1 {
+            latest["text"] = json!("x".repeat(padding + extra));
+            let source =
+                json!({"thread":{"id":"chat"},"turns":[{"id":"turn","items":[older,latest]}]});
+            let page = ItemWindow::default().snapshot(source, None);
+            let items = page["turns"][0]["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2 - extra);
+            assert_eq!(items.last().unwrap()["id"], "latest");
+            assert_eq!(page["nextCursor"].is_string(), extra == 1);
+        }
+    }
 
     #[test]
     fn deferred_megabyte_body_keeps_appends_and_rejects_corrected_versions() {

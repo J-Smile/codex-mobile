@@ -810,7 +810,7 @@ impl History {
         turn_limit: usize,
         source: Option<&Value>,
     ) -> Result<Value> {
-        use crate::state::{WINDOW_BYTES, WINDOW_ITEMS};
+        use crate::state::{json_byte_len, WINDOW_BYTES, WINDOW_ITEMS};
         let mut last_turn = i64::MAX;
         let mut boundary_item = None;
         if let Some(cursor) = cursor {
@@ -891,7 +891,7 @@ impl History {
                     break;
                 }
                 let value = item_summary(&item.get::<_, String>(2)?, item.get(1)?)?;
-                let size = value.to_string().len();
+                let size = json_byte_len(&value);
                 if bytes > 0 && bytes + size > WINDOW_BYTES {
                     more = true;
                     break;
