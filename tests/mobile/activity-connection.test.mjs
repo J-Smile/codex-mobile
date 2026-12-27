@@ -19,10 +19,10 @@ const compiled = Object.fromEntries(['ActivityGroup', 'ItemView', 'TurnView', 'F
   const { descriptor } = parse(source);
   const id = name + '-connection-test';
   const script = compileScript(descriptor, { id });
-  const template = ['ActivityGroup', 'ItemView', 'TurnView'].includes(name) ? compileTemplate({
+  const template = compileTemplate({
     id, filename: name + '.vue', source: descriptor.template.content,
-    compilerOptions: { bindingMetadata: script.bindings },
-  }).code : '';
+    compilerOptions: { bindingMetadata: script.bindings, expressionPlugins: ['typescript'] },
+  }).code;
   return [name, ts.transpileModule(script.content + '\n' + template, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText];
 }));
 
@@ -38,7 +38,7 @@ function loadView(t, component, {
     return { ...module.exports.default, render: module.exports.render };
   }
   function dependency(name) {
-    if (component === 'TurnView') {
+    if (component === 'TurnView' || component === 'FileChangeSummary') {
       if (name === './ActivityGroup.vue') return { __esModule: true, default: load('ActivityGroup') };
       if (name === './ItemView.vue') return { __esModule: true, default: load('ItemView') };
       if (name === './ActivityIcon.vue') return { __esModule: true, default: 'activity-icon' };
@@ -146,6 +146,52 @@ test('文件摘要同轮保留路径展开，切换轮次清理同路径旧展�
   props.turnId = 'turn-two';
   await vue.nextTick();
   assert.equal(app.expandedFiles.has('same.ts'), false, '跨轮同路径不得沿用旧展开');
+});
+
+test('执行中的文件摘要按更正后的条目顺序展开，同路径新编辑不沿用已撤下的差异', async t => {
+  const path = 'src/shared.ts';
+  const edit = (id, additions, file = path) => ({
+    id, type: 'fileChange', status: 'completed', changes: [{ path: file, additions, deletions: 1, diff: '+' + id }],
+  });
+  const turn = { id: 'live', status: 'inProgress' };
+  const items = [edit('first', 2), edit('second', 3), edit('other', 1, 'src/other.ts')];
+  const { app, props, render } = fixture(t, 'FileChangeSummary', { items, compact: true, turnId: turn.id });
+  app.expandedFiles.add(path);
+  function expandedItems() {
+    const nodes = [render()];
+    for (const node of nodes) if (Array.isArray(node?.children)) nodes.push(...node.children);
+    return nodes.filter(node => node?.props?.item).map(({ key, props }) =>
+      [key, props['change-path'], props.item.id, props.item.changes[0].diff]);
+  }
+  async function update(itemOrder, item) {
+    const [next] = mergeStreamUpdate([{ ...turn, items: props.items }], {
+      turns: [{ ...turn, itemOrder }], updates: item ? [{ turnId: turn.id, item }] : [],
+    });
+    props.items = next.items;
+    await vue.nextTick();
+  }
+
+  const first = ['first', path, 'first', '+first'];
+  const second = ['second', path, 'second', '+second'];
+  assert.deepEqual(expandedItems(), [first, second]);
+  await update(['other', 'second', 'first']);
+  assert.deepEqual(expandedItems(), [second, first]);
+  assert.deepEqual(app.files.value.map(file => [file.path, file.additions, file.deletions]), [
+    ['src/other.ts', 1, 1], [path, 5, 2],
+  ]);
+  await update(['other', 'second']);
+  assert.deepEqual(expandedItems(), [second]);
+  assert.deepEqual(app.counts.value, { additions: 4, deletions: 2 });
+  await update(['other', 'new'], edit('new', 7));
+  assert.deepEqual(expandedItems(), [['new', path, 'new', '+new']]);
+  assert.deepEqual(app.counts.value, { additions: 8, deletions: 2 });
+
+  await update(['other']);
+  assert.deepEqual(app.files.value.map(file => file.path), ['src/other.ts']);
+  await update(['other', 'later'], edit('later', 4));
+  assert.deepEqual(expandedItems(), [], '路径中断后再次出现应保持收起');
+  app.expandedFiles.add(path);
+  assert.deepEqual(expandedItems(), [['later', path, 'later', '+later']]);
 });
 
 test('文件摘要同轮清空先复位浮层、展开和焦点，恢复路径不读取隐藏旧详情', async t => {
