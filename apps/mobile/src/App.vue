@@ -1846,32 +1846,47 @@ function syncHistoryGap(snapshot: StreamSnapshot, overlap: Map<string, Turn>, al
 }
 
 function reconcilePending(source: Turn[] | StreamUpdate | HistoryPage = turns.value) {
-  const threadId = selectedId.value;
-  const receipt = submissions.messageReceipts.get(threadId);
-  if (!receipt?.visible && !pendingMessages.value.some(message => message.threadId === threadId)) return;
-  const acknowledged = new Set<string>();
-  function collect(item: ThreadItem) {
-    if (item.contentSource === 'desktop-summary' || (item.type !== 'userMessage'
-      && (item.name !== 'send_message_to_thread' || chatCreationRequestText(item) === undefined))) return;
-    acknowledged.add(item.id);
-    if (item.type === 'userMessage' && item.clientId) acknowledged.add(item.clientId);
+  const pending = visiblePending.value;
+  const receipt = currentMessageReceipt.value;
+  if (!receipt && !pending.length) return;
+  const remaining = new Set<string>();
+  for (const message of pending) remaining.add(message.requestId);
+  if (receipt) remaining.add(receipt.requestId);
+  const total = remaining.size;
+
+  function matchItem(item: ThreadItem) {
+    if (item.contentSource === 'desktop-summary') return;
+    if (item.type === 'userMessage') {
+      remaining.delete(item.id);
+      if (item.clientId) remaining.delete(item.clientId);
+    } else if (item.name === 'send_message_to_thread' && remaining.has(item.id) && chatCreationRequestText(item) !== undefined) {
+      remaining.delete(item.id);
+    }
+  }
+  function matchTurn(turn: Turn) {
+    const items = turn.items;
+    for (let i = items.length - 1; i >= 0 && remaining.size; i--) matchItem(items[i]!);
   }
   if (Array.isArray(source)) {
-    for (const turn of source) turn.items.forEach(collect);
+    // 回执可能迟于正文，先从最新消息核对，找齐本聊天的编号就不再读旧历史。
+    for (let i = source.length - 1; i >= 0 && remaining.size; i--) matchTurn(source[i]!);
   } else if ('nextCursor' in source) {
     // 重叠页中的旧条目可能已被实时正文替换，只检查这页涉及且合并后仍可见的轮次。
-    const remaining = new Set<string>();
-    for (const turn of source.turns) remaining.add(turn.id);
+    const pageIds = new Set<string>();
+    for (const turn of source.turns) pageIds.add(turn.id);
     for (const turn of turns.value) {
-      if (!remaining.size) break;
-      if (remaining.delete(turn.id)) turn.items.forEach(collect);
+      if (!remaining.size || !pageIds.size) break;
+      if (pageIds.delete(turn.id)) matchTurn(turn);
     }
-  } else {
-    source.updates?.forEach(update => collect(update.item));
+  } else if (source.updates) {
+    for (let i = source.updates.length - 1; i >= 0 && remaining.size; i--) matchItem(source.updates[i]!.item);
   }
-  if (!acknowledged.size) return;
-  if (receipt && acknowledged.has(receipt.requestId)) receipt.visible = false;
-  pendingMessages.value = pendingMessages.value.filter(message => message.threadId !== threadId || !acknowledged.has(message.requestId));
+  if (remaining.size === total) return;
+  if (receipt && !remaining.has(receipt.requestId)) receipt.visible = false;
+  if (pending.length) {
+    const threadId = selectedId.value;
+    pendingMessages.value = pendingMessages.value.filter(message => message.threadId !== threadId || remaining.has(message.requestId));
+  }
 }
 
 function applySnapshot(snapshot: StreamSnapshot, initial = false) {

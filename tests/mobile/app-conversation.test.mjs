@@ -2629,14 +2629,15 @@ test('补页只用合并后保留的消息核对回执，不扫描无关历史�
   app.pendingMessages.value = [
     { threadId: 'parent', requestId: 'pending', accepted: true },
     { threadId: 'parent', requestId: 'forwarded', accepted: true },
+    { threadId: 'parent', requestId: 'still-waiting', accepted: true },
     { threadId: 'other', requestId: 'pending', accepted: true },
   ];
   await app.loadOlder();
-  assert.equal(app.pendingBubbles.value.length, 2, '桌面摘要和被替换的旧条目都不能确认投递');
+  assert.equal(app.pendingBubbles.value.length, 3, '桌面摘要和被替换的旧条目都不能确认投递');
   assert.deepEqual(app.turns.value[1].items, []);
   await app.loadOlder();
-  assert.equal(app.pendingBubbles.value.length, 0);
-  assert.deepEqual(app.pendingMessages.value.map(message => message.threadId), ['other']);
+  assert.deepEqual(app.pendingBubbles.value.map(message => message.requestId), ['still-waiting']);
+  assert.deepEqual(app.pendingMessages.value.map(message => message.threadId), ['parent', 'other']);
   assert.equal(app.turns.value[0].items[0], confirmed);
   assert.equal(reads, 0);
 });
@@ -3497,6 +3498,29 @@ test('A 丢回执后切到 B，核对失败和重试期间不覆盖 B 错误，�
   assert.equal(app.drafts.child, 'A 的原稿');
   assert.deepEqual(ids, [id, id]);
   assert.deepEqual(writes, [['/api/threads/child/messages', id]]);
+});
+
+test('切回聊天时从最新正文找齐迟到回执与较早的待确认消息，不再读取旧轮次和同轮前缀', async t => {
+  const app = fixture(t, assert.fail);
+  app.submissions.messageReceipts.set('parent', { requestId: 'late', queued: false, visible: true });
+  app.pendingMessages.value = [
+    { threadId: 'parent', requestId: 'earlier', accepted: true },
+    { threadId: 'child', requestId: 'earlier', accepted: true },
+  ];
+  let reads = 0;
+  const frame = saved();
+  frame.turns = [
+    { id: 'old', status: 'completed', get items() { reads++; return []; } },
+    { id: 'long', status: 'completed', items: [
+      ...Array.from({ length: 1000 }, (_, i) => ({ id: 'old-' + i, get type() { reads++; return 'userMessage'; } })),
+      { id: 'earlier', type: 'userMessage' },
+    ] },
+    { id: 'latest', status: 'completed', items: [{ id: 'official', clientId: 'late', type: 'userMessage' }] },
+  ];
+  await app.activateConversation('parent', 'project', frame);
+  assert.equal(app.currentMessageReceipt.value, undefined);
+  assert.deepEqual(app.pendingMessages.value.map(message => message.threadId), ['child']);
+  assert.equal(reads, 0);
 });
 
 test('A 的迟到成功回执不清同文新编辑，也不改写 B 的正文阅读位置', async t => {
