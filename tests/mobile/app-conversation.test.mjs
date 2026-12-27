@@ -1096,20 +1096,25 @@ test('部分历史轮从缓存首条开始时不扫描后续条目 ID，仍接�
   assert.equal(app.changedFileCount.value, 2);
 });
 
-test('同轮大窗口重连缺口判断只扫描一次旧条目，保留历史并启动原补页', t => {
+test('同轮大窗口重连只扫描一次新旧条目，保留历史并启动原补页', t => {
   let oldIdReads = 0;
+  let newIdReads = 0;
   const cached = Array.from({ length: 1000 }, (_, index) => ({
     get id() { oldIdReads++; return 'old-' + index; }, type: 'agentMessage', text: '已读正文',
   }));
-  const incoming = Array.from({ length: 1000 }, (_, index) => ({ id: 'new-' + index, type: 'agentMessage', text: '重连正文' }));
+  const incoming = Array.from({ length: 1000 }, (_, index) => ({
+    get id() { newIdReads++; return 'new-' + index; }, type: 'agentMessage', text: '重连正文',
+  }));
   const requests = [];
   const app = fixture(t, url => { requests.push(url); return new Promise(() => {}); });
   app.turns.value = [{ id: 'long', status: 'inProgress', items: cached }];
   app.applySnapshot({ thread: { id: 'child' }, connection: 'live', nextCursor: 'before-new',
     turns: [{ id: 'long', status: 'inProgress', itemsPartial: true, items: incoming }],
   }, true);
-  assert.ok(oldIdReads <= 4000, `缺口判断不能让每个新条目重扫全部已读内容，实际读取 ${oldIdReads} 次`);
-  t.diagnostic(`1000条已读内容与1000条重连窗口：旧条目ID读取 ${oldIdReads} 次`);
+  // 除首尾边界外，两段条目只在合并时读取 ID。
+  assert.ok(oldIdReads <= cached.length + 8, `旧窗口重复扫描，读取 ${oldIdReads} 次`);
+  assert.ok(newIdReads <= incoming.length + 8, `新窗口重复扫描，读取 ${newIdReads} 次`);
+  t.diagnostic(`1000 条已读与 1000 条重连正文，旧 ID 读取 ${oldIdReads} 次，新 ID 读取 ${newIdReads} 次`);
   assert.equal(requests.length, 1);
   assert.match(requests[0], /cursor=before-new$/);
   assert.equal(app.turns.value[0].items.length, 2000);

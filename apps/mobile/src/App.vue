@@ -1808,7 +1808,7 @@ function historyBoundary(page: Turn[], gap: HistoryGap) {
   return page.findIndex(turn => turn.id === gap.olderId && (!gap.olderItemId || turn.items.some(item => item.id === gap.olderItemId)));
 }
 
-function syncHistoryGap(snapshot: StreamSnapshot, overlap: Map<string, Turn>) {
+function syncHistoryGap(snapshot: StreamSnapshot, overlap: Map<string, Turn>, alignedFirst?: Turn) {
   const gap = historyGap;
   const coversNewer = gap && overlap.has(gap.newerId);
   // 缺口两端的轮次都已缓存。新窗口同时包含两端时，仍要核对旧轮的已读条目。
@@ -1821,8 +1821,13 @@ function syncHistoryGap(snapshot: StreamSnapshot, overlap: Map<string, Turn>) {
   const cached = overlap.get(first.id);
   if (cached) {
     if (!first.itemsPartial || !needsItemOverlapSearch(cached, first)) return;
-    const cachedIds = new Set(cached.items.map(item => item.id));
-    if (first.items.some(item => cachedIds.has(item.id))) return;
+    if (alignedFirst) {
+      // 对齐时 mergeTurn 只拼接旧前缀与新窗口，长度之和不变才说明两段完全错开。
+      if (alignedFirst.items.length < cached.items.length + first.items.length) return;
+    } else {
+      const cachedIds = new Set(cached.items.map(item => item.id));
+      if (first.items.some(item => cachedIds.has(item.id))) return;
+    }
   } else if (!coversNewer && overlap.size) return;
 
   // 连续重连只移动新窗口，已读轮次和条目必须来自同一边界，空轮也保留。
@@ -1886,7 +1891,7 @@ function applySnapshot(snapshot: StreamSnapshot, initial = false) {
       const id = turn.id;
       if (missing.delete(id)) overlap.set(id, turn);
     }
-    if (checkGap) syncHistoryGap(snapshot, overlap);
+    if (checkGap) syncHistoryGap(snapshot, overlap, aligned ? merged[start] : undefined);
     if (markArrivals) {
       for (const id of missing) arrivingTurns.add(id);
     }
