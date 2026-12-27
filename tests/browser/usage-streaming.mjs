@@ -11,15 +11,16 @@ fs.mkdirSync(output, { recursive: true });
 const thread = { id: 'stream-chat', title: '渐进正文验收', status: 'inProgress' };
 const historical = '这是已读历史，重新打开时应完整显示。';
 const capabilities = { readLive: true, send: true, create: false, queue: false };
-let stream, turns;
+let stream, turns, usageCheckpoint;
 let nextCursor = null, historyPage;
 let catalogEnabled = false, catalogStream, catalogRows = [], catalogRevision = 0;
 let catalogReads = 0;
 let itemResponder;
 const pushCatalog = () => catalogStream.write('event: scope\ndata: ' + JSON.stringify({ scope: 'catalog', epoch: 'fixture', revision: ++catalogRevision, mode: 'snapshot',
   data: { threads: catalogRows, nextCursor: null, projects: [], capabilities: { ...capabilities, catalogEvents: true } } }) + '\n\n');
-const publishSnapshot = (connection = 'live') => stream.write('event: snapshot\ndata: ' + JSON.stringify({ thread, turns, nextCursor, connection, capabilities, interactions: [] }) + '\n\n');
+const publishSnapshot = (connection = 'live') => stream.write('event: snapshot\ndata: ' + JSON.stringify({ thread, turns, nextCursor, connection, capabilities, interactions: [], checkpoint: usageCheckpoint }) + '\n\n');
 const publish = () => publishSnapshot();
+const nextFrame = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 const errors = [], results = [];
 async function sampleReveal(page, message, reducedMotion) {
   await message.locator('p').first().waitFor();
@@ -61,6 +62,10 @@ const server = http.createServer((request, response) => {
   }
   if (url.pathname.endsWith('/events')) {
     response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    if (usageCheckpoint && url.searchParams.get('threadId') === thread.id && url.searchParams.get('checkpoint') === usageCheckpoint) {
+      response.write('event: ready\ndata: ' + JSON.stringify({ connection: 'live', checkpoint: usageCheckpoint }) + '\n\n');
+      return;
+    }
     stream = response; publish(); return;
   }
   if (url.pathname.endsWith('/history')) return json(historyPage || { thread, turns, nextCursor: null });
@@ -250,7 +255,6 @@ try {
     assert.deepEqual(await page.locator('.turn').evaluateAll(rows => rows.slice(12).map(row => getComputedStyle(row).contentVisibility)),
       Array(12).fill('visible'), '最近轮次以及当前活动轮保持正常排版');
     await page.waitForFunction(() => { const list = document.querySelector('.conversation-scroll'); return list.scrollHeight - list.scrollTop - list.clientHeight <= 2; });
-    const nextFrame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const beforeFind = await scroller.evaluate(list => list.scrollHeight);
     const found = await page.evaluate(needle => {
       const selection = getSelection();
@@ -259,7 +263,7 @@ try {
       return { match, selected: selection.toString(), row: selection.anchorNode?.parentElement?.closest('[data-history-row]')?.dataset.historyRow };
     }, needle);
     assert.deepEqual(found, { match: true, selected: needle, row: 'layout-row-0' }, '浏览器页内查找可揭示并选取屏外原文');
-    await nextFrame();
+    await nextFrame(page);
     assert.ok(Math.abs(await scroller.evaluate(list => list.scrollHeight) - beforeFind) <= 2, '首批历史消息进入视口时不再修正纯文字占位高度');
     await page.locator('.turn').first().locator('.activity-toggle').click();
     const tool = page.locator('[data-history-row="layout-tool"]');
@@ -282,16 +286,16 @@ try {
       return top();
     }, move);
     await readingOffset(true);
-    await nextFrame();
+    await nextFrame(page);
     const beforeReturn = await readingOffset(false);
     await page.getByRole('button', { name: '返回项目与聊天' }).click();
     await page.setViewportSize({ width: 874, height: 402 });
     await page.locator('.navigation-pane .browser-thread').filter({ hasText: thread.title }).first().click();
-    await nextFrame();
+    await nextFrame(page);
     const afterReturn = await readingOffset(false);
     assert.ok(beforeReturn > 0 && Math.abs(afterReturn - beforeReturn) <= 30, '返回旋转后的聊天，原句仍在同一行附近');
     const moved = await scroller.evaluate(list => list.scrollTop += 100);
-    await nextFrame();
+    await nextFrame(page);
     assert.ok(Math.abs(await scroller.evaluate(list => list.scrollTop) - moved) <= 1, '恢复阅读后继续滚动不回跳');
     // 触屏在惯性滚动中点按时，浏览器可能只发指针事件。
     const latest = page.getByRole('button', { name: '回到最新消息', exact: true });
@@ -468,7 +472,7 @@ try {
     { surface: 'desktop', width: 390, height: 640 },
     { surface: 'web', width: 1280, height: 900 },
     { surface: 'workspace', width: 1280, height: 900 },
-    { surface: 'mobile', width: 402, height: 874 },
+    { surface: 'mobile', width: 402, height: 874, checkReading: true },
     { surface: 'mobile', width: 402, height: 874, dark: true },
     { surface: 'mobile', width: 874, height: 402, reduce: true },
   ]) {
@@ -1007,6 +1011,63 @@ try {
       await pane.waitFor({ state: 'hidden' });
       assert.ok(await menu.evaluate(el => el === document.activeElement), '聊天用量返回后聚焦更多操作');
       if (workspace) assert.equal(await page.getByRole('textbox', { name: '消息内容', exact: true }).innerText(), '从用量返回时保留的草稿');
+      if (specimen.checkReading) {
+        usageCheckpoint = 'usage-reading';
+        turns = Array.from({ length: 12 }, (_, index) => ({
+          id: 'reading-turn-' + index, status: index === 11 ? 'inProgress' : 'completed',
+          items: [{ id: 'reading-row-' + index, type: 'agentMessage', text: '第 ' + index + ' 轮。' + '改变聊天宽度后仍要读到这一行。'.repeat(10) }],
+        }));
+        const events = [];
+        const cdp = await context.newCDPSession(page);
+        await cdp.send('Network.enable');
+        cdp.on('Network.eventSourceMessageReceived', ({ eventName, data }) => events.push([eventName, JSON.parse(data).checkpoint]));
+        await page.goto(origin + '/?thread=' + thread.id);
+        const chat = page.locator('.conversation-scroll');
+        await chat.locator('#md-reading-row-11').waitFor();
+        await page.waitForFunction(() => {
+          const list = document.querySelector('.conversation-scroll');
+          return list.scrollHeight > 2 * list.clientHeight && list.scrollHeight - list.clientHeight - list.scrollTop <= 1;
+        });
+        assert.deepEqual(events.splice(0), [['snapshot', usageCheckpoint]]);
+        // 排除浏览器自身的滚动锚定，确保改宽后确实需要恢复原聊天行。
+        await chat.evaluate(list => { list.style.overflowAnchor = 'none'; });
+        const row = page.locator('.conversation-scroll [data-history-row="reading-row-5"]');
+        const readingOffset = () => row.evaluate(el => el.getBoundingClientRect().top - el.closest('.conversation-scroll').getBoundingClientRect().top);
+        const bottomGap = () => chat.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+        for (const following of [true, false]) {
+          if (!following) {
+            await row.evaluate(el => {
+              const list = el.closest('.conversation-scroll');
+              list.dispatchEvent(new WheelEvent('wheel', { deltaY: -120 }));
+              list.scrollTop += el.getBoundingClientRect().top - list.getBoundingClientRect().top - 8;
+            });
+            await page.getByRole('button', { name: '回到最新消息' }).waitFor();
+          }
+          const before = following ? await bottomGap() : await readingOffset();
+          assert.ok(Math.abs(before - (following ? 0 : 8)) <= 1);
+          await menu.click();
+          await threadUsage.click();
+          await pane.locator('.usage-total-focus').waitFor();
+          await page.waitForFunction(() => Math.abs(document.querySelector('.usage-pane').getBoundingClientRect().left) <= 2);
+          await page.setViewportSize({ width: following ? width : 340, height: 620 });
+          await nextFrame(page);
+          const displaced = following ? await bottomGap() : await readingOffset();
+          assert.ok(Math.abs(displaced - before) > 10, '用量页仍打开时，聊天排版已变化');
+          const resumed = page.waitForResponse(response => new URL(response.url()).searchParams.get('checkpoint') === usageCheckpoint);
+          await backToChat.click();
+          await resumed;
+          await pane.waitFor({ state: 'hidden' });
+          await page.locator('.app-shell.show-chat:not(.usage-visible)').waitFor();
+          await nextFrame(page);
+          assert.equal(new URL(page.url()).searchParams.get('thread'), thread.id);
+          assert.deepEqual(events.splice(0), [['ready', usageCheckpoint]], '同一检查点返回后仅收到 ready');
+          if (following) assert.ok(Math.abs(await bottomGap()) <= 1, '仅收到 ready 时继续跟底');
+          else assert.ok(Math.abs(await readingOffset() - before) <= 1, '仅收到 ready 时恢复原聊天行及其偏移');
+        }
+        results.push({ feature: 'usage-return-ready', passed: true });
+        usageCheckpoint = undefined;
+        turns = [];
+      }
     }
     results.push({ feature: 'usage-a', specimen, passed: true,
       refresh: { rows: 1, samples: refreshSamples, medianMs: refreshSamples.map(sample => sample.toUpdatedListMs).sort((a, b) => a - b)[1],
