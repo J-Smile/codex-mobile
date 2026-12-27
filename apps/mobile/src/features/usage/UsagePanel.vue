@@ -308,6 +308,13 @@ function resetData() {
 }
 function changePeriod() { stop(); error.value = ''; selectedDate.value = ''; void load(true); }
 function selectDate(date: string) { stop(); error.value = ''; selectedDate.value = selectedDate.value === date ? '' : date; void load(true); }
+function clearDateFilter(event: MouseEvent) {
+  if (event.detail === 0 && event.currentTarget === document.activeElement) {
+    const target = isList.value ? threadsTab.value : chartScroller.value?.querySelector<HTMLButtonElement>('button[tabindex="0"]');
+    target?.focus();
+  }
+  selectDate(selectedDate.value);
+}
 function preventRepeatedEnter(event: KeyboardEvent) {
   if (event.repeat && !event.isComposing && event.keyCode !== 229) event.preventDefault();
 }
@@ -518,7 +525,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
                         </div>
                       </div>
                     </div>
-                    <div class="usage-chart-caption"><span>{{ data.date ? dayLabel(data.date) + ' 已选中' : '点选日期，查看当天的模型与对话' }}</span><button v-if="data.date" class="text-button" :disabled="stale" @click="selectDate(data.date)">查看整段时间</button></div>
+                    <div class="usage-chart-caption"><span>{{ data.date ? dayLabel(data.date) + ' 已选中' : '点选日期，查看当天的模型与对话' }}</span><button v-if="data.date" class="text-button" :disabled="stale" @keydown.enter="preventRepeatedEnter" @click="clearDateFilter">查看整段时间</button></div>
                     <p v-if="hasUnknownDays" class="usage-caption">灰柱为总量，输入与输出明细缺失或合计与总量不符。</p>
                   </template>
                 </section>
@@ -543,7 +550,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
           </template>
         </template>
         <section v-if="isList" aria-label="对话用量">
-          <div v-if="selectedDate" class="usage-chart-caption"><span>{{ selectedDate }}</span><button class="text-button" @click="selectDate(selectedDate)">查看整段时间</button></div>
+          <div v-if="selectedDate" class="usage-chart-caption"><span>{{ selectedDate }}</span><button class="text-button" @keydown.enter="preventRepeatedEnter" @click="clearDateFilter">查看整段时间</button></div>
           <div v-if="listHasUpdates && !stale && (hasMultiplePages || !listLoading)" class="usage-message" role="status">
             <span>用量有更新，当前列表已保留。</span>
             <button class="text-button" :disabled="pending && !checkingUsage" :aria-disabled="checkingUsage || undefined"
