@@ -31,7 +31,7 @@ const reveal = props.assistant ? useTextReveal(() => !!props.streaming, () => pr
   });
 }, !!props.arrive) : undefined;
 if (!markdownPreview.value && !markdownPreviewFailed.value) void preloadMarkdownPreview().catch(() => {});
-watch(markdownPreviewFailed, failed => { if (failed) rendered(); });
+watch(markdownPreviewFailed, failed => { if (failed) rendered(); }, { immediate: true });
 function reopen() { window.dispatchEvent(new Event('codex-reload-requested')); }
 function rendered() { void nextTick(() => emit('rendered')); }
 
