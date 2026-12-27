@@ -6,7 +6,7 @@ import { copyText } from './clipboard';
 import { requestItem, threadUrl } from '../../api';
 import { mediaUrl } from '../../relayMedia';
 import { previewFile } from './preview/filePreview';
-import { activityIconKind, activityPrefix as itemActivityPrefix, assistantMessageText, browserCompletionTitle, chatCreationRequestText, fileChangeLabel, itemDeclined, itemFailed, itemLabel, itemRunning, presentedItem, questionReplyParts, questionReplyText, userMessageText } from './itemPresentation';
+import { activityIconKind, activityPrefix as itemActivityPrefix, assistantMessageText, browserCompletionTitle, chatCreationRequestText, fileChangeLabel, fileChangesForPath, type FileChange, itemDeclined, itemFailed, itemLabel, itemRunning, presentedItem, questionReplyParts, questionReplyText, userMessageText } from './itemPresentation';
 import { isSubagentItem } from './subagentPresentation';
 import SubagentActivity from './SubagentActivity.vue';
 import FileDiff from './FileDiff.vue';
@@ -55,13 +55,17 @@ const item = computed(() => props.item.detailsAvailable
 const detailReady = computed(() => !props.item.detailsAvailable
   || (!!detail.value && savedDetail.version.value === props.item.detailVersion));
 const creationRequest = computed(() => chatCreationRequestText(item.value));
-const change = computed(() => props.item.changes?.find((entry: { path: string }) => entry.path === props.changePath));
+const change = computed(() => fileChangesForPath(props.item.changes, props.changePath)[0]);
 const inactiveFile = computed(() => change.value && previewFile(change.value.path)?.kind === 'disabled' ? change.value : undefined);
 const canReadDetails = () => props.item.detailsAvailable && !inactiveFile.value;
-const changes = computed(() => (item.value.changes || [])
-  .filter((entry: { path: string }) => !props.changePath || entry.path === props.changePath)
-  .map((entry: { path: string; kind?: string | { type?: string }; diff?: string | { text?: string }; additions?: number; deletions?: number }) => ({ ...entry,
-    file: (typeof entry.kind === 'string' ? entry.kind : entry.kind?.type) === 'delete' ? undefined : previewFile(entry.path) })));
+const changes = computed(() => {
+  const entries: FileChange[] = item.value.changes || [];
+  const selected = props.changePath ? fileChangesForPath(entries, props.changePath) : entries;
+  return selected.map(entry => ({
+    ...entry,
+    file: (typeof entry.kind === 'string' ? entry.kind : entry.kind?.type) === 'delete' ? undefined : previewFile(entry.path),
+  }));
+});
 const label = computed(() => props.changePath ? props.changePath.split(/[\\/]/).at(-1) || props.changePath : itemLabel(props.item));
 let detailTimer: ReturnType<typeof setTimeout> | undefined;
 let lastRequestAt = 0;

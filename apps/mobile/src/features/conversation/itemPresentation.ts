@@ -222,6 +222,34 @@ export function activitySummary(items: ThreadItem[]) {
   return parts.join(' · ') || (items.length === 1 ? itemLabel(items[0]!) : '执行了 ' + items.length + ' 项操作');
 }
 
+export interface FileChange {
+  path: string;
+  kind?: string | { type?: string };
+  diff?: string | { text?: string };
+  additions?: number;
+  deletions?: number;
+}
+
+// 同一编辑的各行共享路径索引。摘要和详情各有自己的数组，换版时随数组一起替换。
+const changesByPath = new WeakMap<FileChange[], Map<string, FileChange[]>>();
+
+export function fileChangesForPath(changes: FileChange[] | undefined, path: string | undefined) {
+  if (!changes?.length || path === undefined) return [];
+  if (changes.length === 1) return changes[0].path === path ? changes : [];
+  let index = changesByPath.get(changes);
+  if (!index) {
+    index = new Map<string, FileChange[]>();
+    for (const change of changes) {
+      const key = change.path;
+      const entries = index.get(key);
+      if (entries) entries.push(change);
+      else index.set(key, [change]);
+    }
+    changesByPath.set(changes, index);
+  }
+  return index.get(path) || [];
+}
+
 export function fileChangeLabel(change: { kind?: { type?: string } | string }) {
   const kind = typeof change.kind === 'string' ? change.kind : change.kind?.type;
   return kind === 'add' ? '已创建' : kind === 'delete' ? '已删除' : '已编辑';

@@ -1548,6 +1548,39 @@ test('工具运行时合并读取，同一版本完成立即补取，失败重�
   assert.equal(app.commandOutput.value, 'v2');
 });
 
+test('同一编辑多行共用路径查找，摘要取首项，详情按原顺序保留同路径各段', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const paths = Array.from({ length: 19 }, (_, i) => 'src/' + i + '.ts');
+  let summaryReads = 0, detailReads = 0;
+  const item = {
+    id: 'batch', type: 'fileChange', status: 'completed', detailsAvailable: true, detailVersion: 'v1',
+    changes: [
+      { get path() { summaryReads++; return 'other/0.ts'; } },
+      ...paths.map((path, additions) => ({ path, additions })),
+    ],
+  };
+  const detail = { changes: [
+    { get path() { detailReads++; return 'other/0.ts'; }, diff: '+同名文件' },
+    ...paths.map(path => ({ path, diff: '+' + path })),
+    { path: paths[0], diff: '+第二段' },
+  ] };
+  const input = changePath => ({ item, changePath, initiallyExpanded: true });
+  const first = fixture(t, 'ItemView', input(paths[0]), async () => detail);
+  t.mock.timers.tick(0);
+  await setImmediate();
+  for (const [i, path] of paths.entries()) {
+    const { app } = i === 0 ? first : first.setup(input(path));
+    assert.equal(app.change.value.additions, i);
+    assert.deepEqual(app.changes.value.map(entry => entry.diff), i === 0 ? ['+' + path, '+第二段'] : ['+' + path]);
+  }
+  assert.equal(summaryReads, 1, '其他目录的同名文件不随每一行重复查找');
+  assert.equal(detailReads, 1, '共享详情只按路径分组一次');
+
+  first.props.item = { ...item, changes: [{ path: paths[0], additions: 8 }, ...item.changes.slice(1)] };
+  assert.equal(first.app.change.value.additions, 8);
+  assert.deepEqual(first.app.changes.value.map(entry => entry.diff), ['+src/0.ts', '+第二段']);
+});
+
 test('同一编辑只显示文件名的路径不读详情，可展开的路径仍按需读取并复用', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const requests = mockItemRequests(t);
