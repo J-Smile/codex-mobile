@@ -556,6 +556,8 @@ const projectTitle = computed(() => activeProject.value?.label || (selectedProje
 const draftKey = computed(() => newChat.value ? 'new:' + selectedProjectId.value : selectedId.value);
 const sending = computed(() => pendingSends.has(draftKey.value) || resuming.value);
 const currentOperation = computed(() => unresolvedOperations.value.find(operation => operation.target === draftKey.value));
+const operationRetryFocus = ref<'chat' | 'catalog'>();
+const showChatOperationRetry = computed(() => !!currentOperation.value || !!operationsError.value || operationRetryFocus.value === 'chat');
 const currentCreation = computed(() => recoveredCreations.value.find(operation => operation.target === draftKey.value));
 const ImageNotes = defineAsyncComponent(() => import('./features/composer/ImageNotes.vue'));
 const annotatedId = ref('');
@@ -997,8 +999,18 @@ function loadOperations() {
   const check = submissions.loadOperations();
   operationCheck = check;
   return check.finally(() => {
-    if (operationCheck === check) operationCheck = undefined;
+    if (operationCheck !== check) return;
+    operationCheck = undefined;
+    operationRetryFocus.value = undefined;
   });
+}
+
+function retryOperations(event: MouseEvent, source: 'chat' | 'catalog') {
+  if (source === 'chat' && currentOperation.value) return loadOperations();
+  if (!operationsError.value) return;
+  // 核对开始会清空错误。只保留键盘触发的原按钮，移焦后不再主动回焦。
+  if (event.detail === 0 && event.currentTarget === document.activeElement) operationRetryFocus.value = source;
+  return loadOperations();
 }
 
 function onPageVisibility() {
@@ -2872,7 +2884,11 @@ onUnmounted(() => {
           <button type="button" class="text-button" :aria-describedby="'pending-' + operation.id" :disabled="operation.phase !== 'unknown'" @click="closeOperation(operation)">{{ operation.phase === 'unknown' ? '已核对，结束等待' : '正在确认结果…' }}</button>
         </div>
       </section>
-      <p v-if="operationsError" class="navigation-notice muted" role="status">{{ operationsError }} <button type="button" class="text-button" @click="loadOperations">重新核对</button></p>
+      <p v-if="operationsError || operationRetryFocus === 'catalog'" class="navigation-notice muted" role="status">
+        {{ operationsError || '正在核对发送状态。' }}
+        <button type="button" class="text-button" :aria-disabled="!operationsError" @blur="operationRetryFocus = undefined"
+          @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="retryOperations($event, 'catalog')">重新核对</button>
+      </p>
       <p v-if="navigationNotice && view === 'projects'" class="navigation-notice muted" role="status">{{ navigationNotice }}</p>
       <div v-if="filterProjectId && filterProjectId !== '__unassigned__' && projects.length && !filterProject" class="navigation-notice">该项目已不可用。<button type="button" class="text-button" @click="showAllProjects">返回全部项目</button></div>
       <ThreadBrowser v-if="!archivedCatalog" key="normal" :catalog="normalCatalog" :recent-question="recentQuestion" :active="listVisible" :project="filterProject" :unassigned="filterProjectId === '__unassigned__'" :selected-id="view === 'chat' ? selectedId : ''" :desktop="desktopWorkspace" :projects="projects" :can-create="!!capabilities.create" v-model:pinned-open="pinnedOpen" @select="returnToSearch = false; openThread($event)" @manage="manageFromList" @create="startNewChat()" @all="showAllProjects" />
@@ -3016,11 +3032,12 @@ onUnmounted(() => {
         <button v-if="goalSummary" v-show="!interactionState.expanded && !editingQueue" type="button" class="goal-summary" :disabled="!capabilities.goals" :aria-label="'查看目标：' + goalSummary.objective" @click="openGoal"><Aim /><span><strong>{{ goalSummary.objective }}</strong><small>{{ goalSummary.detail }}</small></span><ArrowRight /></button>
         <p v-if="firstTurnPending" class="muted small" role="status">聊天已创建，等待官方首轮确认；不会重复创建。</p>
         <p v-else-if="composerReadOnly" class="muted small" role="status">当前仅供阅读，草稿会保留。</p>
-        <div v-if="currentOperation || operationsError || ((newChat || streamStatus === 'connected') && (hasMessage || resumableTurn) && sendDisabledReason && composerCapability === true)" class="composer-status muted small" role="status">
+        <div v-if="showChatOperationRetry || ((newChat || streamStatus === 'connected') && (hasMessage || resumableTurn) && sendDisabledReason && composerCapability === true)" class="composer-status muted small" role="status">
           <span>{{ operationsError || currentOperation?.actionError || (currentOperation ? '本聊天有一笔操作等待确认，草稿已保留。' : sendDisabledReason) }}</span>
-          <div v-if="currentOperation || operationsError" class="composer-status-actions">
-          <button type="button" class="text-button" @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="loadOperations">重新核对</button>
-          <button v-if="currentOperation?.phase === 'unknown'" type="button" class="text-button" @click="closeOperation(currentOperation)">已核对，结束等待</button>
+          <div v-if="showChatOperationRetry" class="composer-status-actions">
+            <button type="button" class="text-button" :aria-disabled="!currentOperation && !operationsError" @blur="operationRetryFocus = undefined"
+              @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="retryOperations($event, 'chat')">重新核对</button>
+            <button v-if="currentOperation?.phase === 'unknown'" type="button" class="text-button" @click="closeOperation(currentOperation)">已核对，结束等待</button>
           </div>
         </div>
         <div v-if="currentMessageReceipt || (sendingNativeText && !hasMessage && !resumableTurn)" class="composer-status muted small" role="status">

@@ -1029,6 +1029,39 @@ async function verifySubmission(page) {
   }
   if (scenario.local) assert.ok(calls.some(call => call.scenario === scenario.name && call.viewport === scenario.width
     && call.path === '/api/operations' && new URLSearchParams(call.query).get('ids') === savedId));
+  if (scenario.operationFailure) {
+    const checkUrl = origin + '/api/operations';
+    const checkpoint = calls.length;
+    for (const area of ['.composer-region', '.navigation-pane']) {
+      const region = page.locator(area);
+      const retry = region.getByRole('button', { name: '重新核对', exact: true });
+      const failure = region.getByText(/操作状态暂时无法核对/);
+      await failure.waitFor();
+      await retry.focus();
+      await Promise.all([page.waitForResponse(checkUrl), page.keyboard.down('Enter')]);
+      await failure.waitFor();
+      assert.ok(await retry.evaluate(button => button === document.activeElement), '核对失败后原入口保持焦点');
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+
+      // 松开再按可重试。回执到达前移焦，失败不能把用户拉回按钮。
+      const next = area === '.composer-region' ? input : region.locator('.navigation-search-launch');
+      await page.route(checkUrl, async route => {
+        await next.focus();
+        await route.continue();
+      }, { times: 1 });
+      await Promise.all([page.waitForResponse(checkUrl), page.keyboard.press('Enter')]);
+      await failure.waitFor();
+      assert.ok(await next.evaluate(element => element === document.activeElement));
+      if (area === '.composer-region') {
+        assert.equal(await input.innerText(), '固定回归测试文字');
+        assert.equal(await send.isDisabled(), true);
+        await page.getByRole('button', { name: '返回项目与聊天' }).click();
+      }
+    }
+    const checks = calls.slice(checkpoint).filter(call => call.path.startsWith('/api/operations') || call.path.endsWith('/messages'));
+    assert.deepEqual(checks.map(call => [call.method, call.path, call.query]), Array(4).fill(['GET', '/api/operations', '']));
+  }
   if (scenario.restoredImage) {
     assert.equal(calls.filter(call => call.scenario === scenario.name && call.viewport === scenario.width && call.method === 'HEAD').length, 1);
     await page.getByRole('button', { name: '移除图片：expired.png' }).click();
