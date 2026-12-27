@@ -144,6 +144,11 @@ async function copyEdits() {
     manualCopy.value?.select();
   }
 }
+function preserveCopySelection(event: KeyboardEvent) {
+  if (copyResult.value !== 'selectEditor' || !event.repeat || event.isComposing || event.keyCode === 229) return;
+  const field = event.currentTarget as HTMLTextAreaElement;
+  if (field.selectionStart === 0 && field.selectionEnd === field.value.length) event.preventDefault();
+}
 async function keepEditing(event?: MouseEvent) {
   if (!editing.value || !editingChanged.value || !props.queue || !props.capabilities?.queueEdit || locked.value || !latestContent.value) return;
   const { id, prompt } = editing.value;
@@ -265,7 +270,8 @@ function onMenuToggle() {
     <form v-if="editing" class="queue-edit-form" :class="{ 'desktop-editor': desktop }" tabindex="-1" aria-labelledby="queue-edit-title" :aria-busy="busy" @keydown.esc="desktop && !$event.isComposing && closeEditor()" @submit.prevent="save">
       <header class="modal-heading"><h2 id="queue-edit-title">编辑待执行消息</h2><button type="button" class="icon-button" aria-label="关闭队列编辑" :disabled="busy" @click="closeEditor"><Close /></button></header>
       <div v-if="editing.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in editing.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
-      <textarea ref="editor" v-model="editing.prompt" aria-label="待执行内容" class="queue-editor" :disabled="disabled || busy" autofocus />
+      <textarea ref="editor" v-model="editing.prompt" aria-label="待执行内容" class="queue-editor" :disabled="disabled || busy" autofocus
+        @keydown.enter="preserveCopySelection" />
       <div v-if="editingImageUrls.length" class="queued-images"><img v-for="(url, index) in editingImageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" /></div>
       <div v-if="showRecovery" class="queue-edit-recovery">
         <p v-if="recoveryNotice" role="status">{{ recoveryNotice }}</p>

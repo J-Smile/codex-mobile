@@ -1616,6 +1616,47 @@ test('队列原稿复制失败时选中正文，提示手动复制', async t => 
   assert.equal(select.mock.callCount(), 1);
 });
 
+test('纯正文复制失败后按住 Enter 不覆盖全选稿，松开再按或调整选区后可换行', async t => {
+  const props = vue.reactive({
+    capabilities: { queueEdit: true }, queue: { revision: 'r1', messages: [{ id: 'a', prompt: '原稿' }] },
+  });
+  const app = openEditor(t, props, () => {}, async () => { throw new Error('复制被拒'); });
+  app.editing.value.prompt = '本地修改\n第二行';
+  props.queue.revision = 'r2';
+  const field = {
+    get value() { return app.editing.value.prompt; },
+    select() { this.selectionStart = 0; this.selectionEnd = this.value.length; },
+  };
+  app.editor.value = field;
+  assert.match(source, /<textarea ref="editor"[^>]*@keydown\.enter="preserveCopySelection"/);
+  function enter(options = {}) {
+    const event = { key: 'Enter', currentTarget: field, repeat: true, ...options, defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; } };
+    app.preserveCopySelection(event);
+    return event.defaultPrevented;
+  }
+
+  field.select();
+  assert.equal(enter(), false, '普通编辑时允许连续换行');
+  field.selectionEnd = 0;
+  await app.copyEdits();
+  assert.equal(app.copyStatus.value, '请手动复制选中的文字');
+  assert.equal(enter(), true);
+  assert.equal(enter({ shiftKey: true }), true);
+  assert.equal(field.value, '本地修改\n第二行');
+  assert.deepEqual([field.selectionStart, field.selectionEnd], [0, field.value.length]);
+  assert.equal(enter({ isComposing: true }), false);
+  assert.equal(enter({ keyCode: 229 }), false);
+  assert.equal(enter({ repeat: false }), false);
+  field.selectionEnd = 1;
+  assert.equal(enter(), false);
+  field.selectionStart = field.selectionEnd;
+  assert.equal(enter(), false);
+  app.editing.value.prompt += '继续输入';
+  field.select();
+  assert.equal(enter(), false, '修改后重新全选不沿用手动复制保护');
+});
+
 test('带引用的修改复制失败时选中完整文字，删空正文仍能手动复制引用，保存才带附件包装', async t => {
   const prefix = '# Files mentioned by the user:\n## 图.png: /图.png\n\n## My request:\n';
   const references = '[原对话](codex://threads/source)\n[文件](</目录/带 空格.md>)\n\n';
