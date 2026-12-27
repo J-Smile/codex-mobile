@@ -235,9 +235,12 @@ async fn rejected_queue_cleanup_retry_does_not_steer_the_message_twice() {
         .update_queue(THREAD, send_change(&before))
         .await
         .unwrap_err();
+    assert_eq!(error.status, 503);
     assert!(error.message.contains("消息已发送"));
     assert!(error.message.contains("fixture queue delete rejected"));
     assert!(error.rpc_error.is_none());
+    assert_eq!(mock.count("turn/steer").await, 1);
+    assert_eq!(mock.count("thread/queue/delete").await, 1);
     assert_eq!(client.queue(THREAD).await.unwrap(), before);
     assert_eq!(mock.queues.lock().await[THREAD], original);
 
