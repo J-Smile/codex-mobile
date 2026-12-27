@@ -1136,13 +1136,18 @@ try {
     if (desktop) {
       await page.locator('[data-setting="home"]').click();
     } else {
-      await pane.getByRole('button', { name: workspace ? '返回原对话' : '返回项目与聊天', exact: true }).click();
+      const backFromUsage = pane.getByRole('button', { name: workspace ? '返回原对话' : '返回项目与聊天', exact: true });
+      await backFromUsage.focus();
+      await page.keyboard.down('Enter');
       if (workspace) {
         await page.locator('.desktop-workspace.show-chat').waitFor();
         assert.equal(new URL(page.url()).searchParams.get('thread'), thread.id);
         assert.equal(await page.getByRole('textbox', { name: '消息内容', exact: true }).innerText(), '从用量返回时保留的草稿');
       }
       assert.ok(await usageButton.evaluate(el => el === document.activeElement), '返回时聚焦用量入口');
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      assert.ok(await pane.evaluate(el => el.inert), '按住 Enter 返回不会再次打开用量');
     }
     await pane.waitFor({ state: 'hidden' });
     await page.clock.fastForward(10_000);
@@ -1165,7 +1170,8 @@ try {
     }
     const beforeGlobal = fixture.calls.length;
     fixture.revision++;
-    await usageButton.click();
+    if (desktop) await usageButton.click();
+    else await usageButton.press('Enter');
     await pane.getByText('用量有更新，当前列表已保留。', { exact: true }).waitFor();
     assert.ok(await loadMore.isDisabled(), '发现新快照后停用旧列表的第三页游标');
     assert.ok(await refreshFailure.isVisible(), '后台核对新快照不能清除手动刷新失败');
