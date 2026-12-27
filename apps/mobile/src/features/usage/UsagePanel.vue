@@ -559,7 +559,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
           <p v-if="listLoaded && !entries.length && !listLoading" class="usage-empty">{{ searchTerm ? '没有匹配的对话。' : '这段时间暂无对话用量。' }}</p>
           <div v-if="appendError" class="usage-message error-text" role="alert"><span>{{ appendError }}</span></div>
           <button v-if="nextCursor" class="usage-more" :disabled="!validCursor || moreLoading"
-            :aria-disabled="checkingFirstPage || undefined" @click="loadThreads(true)">
+            :aria-disabled="checkingFirstPage || undefined" @keydown.enter="preventRepeatedEnter" @click="loadThreads(true)">
             {{ moreLoading ? '正在读取…' : appendError ? '重试加载更多对话' : '加载更多对话' }}
           </button>
         </section>

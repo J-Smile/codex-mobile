@@ -986,7 +986,10 @@ try {
     await pane.getByText('12/4 已选中', { exact: true }).waitFor();
     await refreshReady.waitFor();
     const retryUsage = pane.getByRole('alert').getByRole('button', { name: '重试', exact: true });
+    const loadMore = pane.getByRole('button', { name: '加载更多对话', exact: true });
+    const retryMore = pane.getByRole('button', { name: '重试加载更多对话', exact: true });
     async function checkPollingFocus(button, interval, expected, refreshing = false, focusedAfter = button) {
+      const holdEnter = button === loadMore || button === retryMore;
       const before = fixture.calls.length;
       fixture.pendingRead = Promise.withResolvers();
       await button.focus();
@@ -997,10 +1000,16 @@ try {
       await page.keyboard.press('Enter');
       await page.keyboard.press('Space');
       await button.evaluate(el => el.click());
+      if (holdEnter) await page.keyboard.down('Enter');
       fixture.pendingRead.resolve(refreshing);
       await refreshReady.waitFor();
       delete fixture.pendingRead;
       assert.deepEqual(fixture.calls.slice(before), [expected], '核对期间点击和按键都不能抢占请求或续页');
+      if (holdEnter) {
+        await page.keyboard.down('Enter');
+        await page.keyboard.up('Enter');
+        assert.equal(fixture.calls.length, before + 1, '按住 Enter 跨过首页核对不能自动续页或重试');
+      }
       assert.ok(await focusedAfter.isEnabled() && await focusedAfter.evaluate(el => el === document.activeElement), '核对后焦点停在可操作的入口');
     }
     // 停住页面时钟，逐次检查概览和首次整理的轮询。
@@ -1024,7 +1033,6 @@ try {
     fixture.status = 'indexing';
     await pane.getByRole('button', { name: '对话明细', exact: true }).click();
     const progress = pane.getByRole('progressbar', { name: '用量记录整理进度' });
-    const loadMore = pane.getByRole('button', { name: '加载更多对话', exact: true });
     await progress.waitFor();
     assert.equal(await progress.evaluate(bar => bar.position), 0.5);
     assert.equal(await pane.getByText('这段时间暂无对话用量。', { exact: true }).count(), 0);
@@ -1072,16 +1080,15 @@ try {
     await checkPollingFocus(loadMore, 10_000, firstList, true);
     const beforePaging = fixture.calls.length;
     fixture.fail = true;
-    await loadMore.click();
+    await page.keyboard.press('Enter');
     await pane.getByRole('alert').getByText(/合成读取失败/).waitFor();
     await search.fill(' 　');
     await page.clock.runFor(300);
     assert.equal(fixture.calls.length, beforePaging + 1, '只输入空白不能重查首页或自动重试');
     assert.equal(await pane.locator('.usage-thread-list li').count(), 1);
-    const retryMore = pane.getByRole('button', { name: '重试加载更多对话', exact: true });
     await checkPollingFocus(retryMore, 1_000, firstList);
     fixture.pendingRead = Promise.withResolvers();
-    await retryMore.click();
+    await page.keyboard.press('Enter');
     await pane.locator('.usage-more:disabled').filter({ hasText: '正在读取…' }).waitFor();
     fixture.pendingRead.resolve(false);
     await page.clock.resume();
