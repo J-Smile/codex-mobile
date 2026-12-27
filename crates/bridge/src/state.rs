@@ -262,7 +262,7 @@ impl ItemWindow {
                 start = (turn_index, 0);
             }
             for (item_index, item) in items.iter().enumerate().rev() {
-                if count == WINDOW_ITEMS || (bytes > 0 && bytes >= WINDOW_BYTES) {
+                if count == WINDOW_ITEMS || bytes >= WINDOW_BYTES {
                     break 'window;
                 }
                 let size = json_byte_len(item);
