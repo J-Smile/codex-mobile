@@ -295,8 +295,12 @@ test('部分配置解析失败时仍按路径区分同名来源，导航重试�
   const restored = await render();
   assert.match(restored, desktopReceipt);
   for (const html of [initial, failed, waiting, restored]) {
-    assert.match(html, /配置无法解析.*\/fixture\/broken\.json/s);
-    assert.doesNotMatch(html, /hook-empty|hooks-test-read-error|重新读取配置/);
+    assert.match(html, /<div id="hooks-test-issues">.*?配置无法解析.*?\/fixture\/broken\.json.*?<\/div>/s);
+    assert.doesNotMatch(html, /hook-empty|hooks-test-read-error/);
+    const reload = html.match(/<button\b[^>]*>重新读取配置<\/button>/g) || [];
+    assert.equal(reload.length, 1);
+    assert.match(reload[0], /aria-describedby="hooks-test-issues"/);
+    assert.doesNotMatch(reload[0], /\sdisabled\b|aria-disabled="true"/);
   }
   for (const html of [failed, waiting, restored]) assert.deepEqual(sourceDetails(html), expanded);
   assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open', 'open', 'open']);
