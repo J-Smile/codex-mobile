@@ -304,7 +304,8 @@ const sendSource = selectScript(appScript, ['hasMessage', 'shouldQueue', 'sendin
   ['submissionContext', 'submissionReason', 'send', 'sendMessage', 'toggleVoice', 'loadOperations']);
 
 function sendFixture(t, mode, respond, createQueue) {
-  const { voice, instances, draftKey, fullDraft, draftText, captureDraft, clearSubmittedDraft } = contextFixture(t, '已有文字');
+  const { voice, instances, draftKey, fullDraft, draftText, captureDraft, clearSubmittedDraft,
+    insertContext, removeContext } = contextFixture(t, '已有文字');
   const submissions = submissionFixture(t, respond, [], target => page.submissionContext(target));
   submissions.operationsReady.value = true;
   const authenticated = ref(true);
@@ -323,7 +324,7 @@ function sendFixture(t, mode, respond, createQueue) {
     draftImages: ref([]), imagesUploading: ref(false), imageErrors: ref(false), attachments: { readyImages: () => [] },
     pendingMessages: ref([]), error, notice: ref(''), scrollBottom() {}, resizeComposer() {},
   });
-  return { page, voice, instances, fullDraft, submissions, submit, error, messageQueue };
+  return { page, voice, instances, fullDraft, submissions, submit, error, messageQueue, insertContext, removeContext };
 }
 
 for (const [mode, label] of [['now', '发送消息'], ['queue', '加入队列']]) {
@@ -623,6 +624,48 @@ for (const manual of [false, true]) {
     for (const call of calls.slice(1)) assert.deepEqual(call, { url: query, method: 'GET' });
   });
 }
+
+test('听写首词前只换同名聊天引用，首次核对找回旧回执后保留新地址和正文', async t => {
+  const checking = Promise.withResolvers();
+  const lookup = Promise.withResolvers();
+  t.after(() => lookup.resolve({ operations: [], results: [] }));
+  const { page, instances, fullDraft, submissions, error, insertContext, removeContext } = sendFixture(t, 'now', call => {
+    if (call.method === 'POST') throw new Error('回执丢失');
+    checking.resolve();
+    return lookup.promise;
+  });
+  const previous = '[检查](codex://threads/source-a)';
+  const replacement = '[检查](codex://threads/source-b)';
+  const body = '\n\n已有文字';
+  fullDraft.value = previous + body;
+  const sending = page.send();
+  await Promise.race([checking.promise, sending]);
+  const { calls } = submissions;
+  assert.equal(calls[0].body.prompt, previous + body);
+  const id = calls[0].body.requestId;
+  assert.equal(page.sending.value, false);
+  page.toggleVoice();
+  const recognition = instances[0];
+  recognition.onstart();
+
+  // 触屏从加号浏览聊天，关闭后回到加号，未触发正文输入或回焦。
+  insertContext(replacement);
+  assert.equal(fullDraft.value, previous + '\n' + replacement + body);
+  removeContext(previous);
+  assert.equal(fullDraft.value, replacement + body);
+  lookup.resolve({ operations: [], results: [{ id, target: 'chat-a', kind: 'message', phase: 'accepted' }] });
+  await sending;
+  assert.equal(error.value, '');
+  assert.equal(submissions.messageReceipts.get('chat-a').requestId, id);
+  assert.equal(fullDraft.value, replacement + body);
+  recognition.result(0, { transcript: '补充', isFinal: true });
+  recognition.onend();
+  assert.equal(fullDraft.value, replacement + body + ' 补充');
+  assert.deepEqual(calls.map(call => [call.method, call.url]), [
+    ['POST', '/api/threads/chat-a/messages'],
+    ['GET', '/api/operations?ids=' + id],
+  ]);
+});
 
 test('听写终稿明确未投递后再补一句，手动重发保留原引用和两轮终稿', async t => {
   const replies = [
