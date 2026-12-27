@@ -27,7 +27,7 @@ export function useComposerShortcuts(options: {
     if (!entry || entry.source !== text.value) return;
     if (entry.trigger === '@' ? options.canReference() : commands.value?.length) return entry;
   });
-  let history: { messages: string[]; index: number } | undefined;
+  let history: { pending: string[][]; messages: string[]; index: number } | undefined;
 
   function dismiss() {
     token.value = undefined;
@@ -95,29 +95,37 @@ export function useComposerShortcuts(options: {
     if (history && text.value !== history.messages[history.index]) return dismiss();
     if (!history) {
       if (text.value || event.key !== 'ArrowUp') return;
-      // 只回填本次聊天中已加载的正文，不复制图片、引用或工具记录。
-      const messages: string[] = [];
+      // 只快照已加载的文字片段，避免历史换版影响本次翻阅，也不保留整轮和图片。
+      const pending: string[][] = [];
       for (const turn of options.turns()) {
         for (const item of turn.items) {
           if (item.contentSource === 'desktop-summary') continue;
-          let message: string;
           if (item.type === 'userMessage') {
-            message = userMessageText(item).map(questionReplyText).join('\n');
+            const parts = userMessageText(item);
+            if (parts.length) pending.push(parts);
           } else if (item.type === 'functionCallOutput') {
             const request = chatCreationRequestText(item);
-            if (!request) continue;
-            message = questionReplyText(request);
-          } else continue;
-          const body = splitDraftContext(message).text;
-          if (body.trim()) messages.push(body);
+            if (request) pending.push([request]);
+          }
         }
       }
-      if (!messages.length) return;
-      history = { messages, index: messages.length };
+      history = { pending, messages: [], index: -1 };
+    }
+    const { pending, messages } = history;
+    const next = history.index + (event.key === 'ArrowUp' ? 1 : -1);
+    // 从最近一条开始，只有越过已读边界才解析更早的问答和引用。
+    while (next === messages.length && pending.length) {
+      const message = pending.pop()!.map(questionReplyText).join('\n');
+      const body = splitDraftContext(message).text;
+      if (body.trim()) messages.push(body);
+    }
+    if (!messages.length) {
+      history = undefined;
+      return;
     }
     event.preventDefault();
-    history.index = Math.max(0, history.index + (event.key === 'ArrowUp' ? -1 : 1));
-    const value = history.messages[history.index] || '';
+    history.index = Math.min(next, messages.length - 1);
+    const value = messages[history.index] || '';
     if (!value) history = undefined;
     replaceText(value, value.length);
   }

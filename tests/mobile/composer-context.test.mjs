@@ -264,6 +264,8 @@ test('桌面快捷操作保留正文、引用与光标，历史只取当前聊�
   t.after(() => { delete globalThis.window; });
   const text = ref(''), draftKey = ref('first'), carets = [], actions = [];
   const user = text => ({ type: 'userMessage', content: [{ type: 'text', text }] });
+  const answers = JSON.stringify([{ answer: '较早消息' }]);
+  const earlier = user('<send_user_message_question_reply>' + answers + '</send_user_message_question_reply>');
   const request = {
     type: 'functionCallOutput', namespace: 'codex_app', name: 'send_message_to_thread',
     output: '<codex_delegation><source_thread_id>parent</source_thread_id><input>[文件](</tmp/b>)\n\n追加 &amp; 说明</input></codex_delegation>',
@@ -273,9 +275,10 @@ test('桌面快捷操作保留正文、引用与光标，历史只取当前聊�
     canReference: () => true, canRecall: () => draftKey.value === 'first',
     commands: () => [{ id: 'plan', label: '规划', enabled: true, run: () => actions.push(text.value) },
       { id: 'goal', label: '目标', enabled: false, run: () => assert.fail('未开放的目标不能调用') }],
-    turns: () => [{ items: [user('较早消息'), { type: 'agentMessage', text: '回复' }, request,
+    turns: () => [{ items: [earlier, { type: 'agentMessage', text: '回复' }, request,
       { ...request, name: 'other_tool' }, { ...request, output: '普通工具输出' },
-      user('[文件](</tmp/a>)\n\n已发送\n多行'), { ...user('摘要'), contentSource: 'desktop-summary' }] }],
+      user('[文件](</tmp/a>)\n\n已发送\n多行'), user('[文件](</tmp/a>)\n\n '),
+      { type: 'userMessage', content: [{ type: 'image' }] }, { ...user('摘要'), contentSource: 'desktop-summary' }] }],
   });
   const type = (value, offset = value.length) => { text.value = value; keys.input(offset); };
   const press = (key, opts) => keys.keydown({ key, preventDefault() {}, ...opts });
@@ -311,14 +314,25 @@ test('桌面快捷操作保留正文、引用与光标，历史只取当前聊�
   press('ArrowUp', { isComposing: true });
   press('ArrowUp', { shiftKey: true });
   assert.equal(text.value, '');
+  const parse = t.mock.method(JSON, 'parse');
+  const answerReads = () => parse.mock.calls.filter(call => call.arguments[0] === answers).length;
   press('ArrowUp'); assert.equal(text.value, '已发送\n多行');
+  assert.equal(answerReads(), 0);
+  earlier.content[0].text = '更正消息';
   request.output = '历史回包已变化';
   press('ArrowUp'); assert.equal(text.value, '追加 & 说明');
+  assert.equal(answerReads(), 0);
   press('ArrowUp'); assert.equal(text.value, '较早消息');
+  assert.equal(answerReads(), 1);
+  press('ArrowUp'); assert.equal(text.value, '较早消息');
+  press('ArrowDown'); assert.equal(text.value, '追加 & 说明');
+  press('ArrowUp'); assert.equal(text.value, '较早消息');
+  assert.equal(answerReads(), 1, '翻回已读正文不重复解析问答');
+  parse.mock.restore();
   press('ArrowDown'); assert.equal(text.value, '追加 & 说明');
   press('ArrowDown'); assert.equal(text.value, '已发送\n多行');
   press('ArrowDown'); assert.equal(text.value, '');
-  press('ArrowUp'); press('ArrowUp'); assert.equal(text.value, '较早消息');
+  press('ArrowUp'); press('ArrowUp'); assert.equal(text.value, '更正消息');
   type('已经编辑'); press('ArrowUp'); assert.equal(text.value, '已经编辑');
   type('/pl'); draftKey.value = 'other';
   await nextTick();
