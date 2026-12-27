@@ -6,6 +6,7 @@ import { compileScript, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
 import { renderToString } from 'vue/server-renderer';
+import { request as apiRequest } from '../../apps/mobile/src/api.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/settings/HookReview.vue', import.meta.url), 'utf8');
 const { descriptor } = parse(source);
@@ -730,6 +731,41 @@ for (const failed of [false, true]) {
     assert.doesNotMatch(html, /role="alert"|已打开电脑上的对话|正在打开…/);
   });
 }
+
+test('直连导航先收到 401，随后卸载审核时丢弃迟到的配置，不重发导航', async t => {
+  const reading = Promise.withResolvers();
+  const requests = [];
+  let readSignal;
+  t.mock.method(globalThis, 'fetch', async (url, { method = 'GET', signal }) => {
+    requests.push([method, url]);
+    if (url.endsWith('/hooks')) {
+      readSignal = signal;
+      return reading.promise;
+    }
+    return Response.json({ message: '请先连接你的电脑。', outcome: 'not-dispatched' }, { status: 401 });
+  });
+  const { app, show, render, dispose, emitted } = fixture(t, apiRequest);
+  show();
+  await vue.nextTick();
+  await app.openDesktop();
+  const denied = await render();
+
+  // 模拟父级另行确认会话过期后卸载。配置读取在会话过期前已受理。
+  dispose();
+  reading.resolve(Response.json(configuration));
+  await setImmediate();
+
+  assert.match(denied, /role="alert"><strong>在电脑上打开对话<\/strong>\s*请先连接你的电脑。/);
+  assert.doesNotMatch(denied, /已打开电脑上的对话|hooks-test-read-error/);
+  assert.equal(readSignal.aborted, true);
+  assert.equal(app.data.value, null);
+  assert.equal(app.error.value, '');
+  assert.deepEqual(emitted, ['open']);
+  assert.deepEqual(requests, [
+    ['GET', '/api/threads/isolated-chat/hooks'],
+    ['POST', '/api/threads/isolated-chat/open'],
+  ]);
+});
 
 test('关闭并卸载来源 A 后，来源 B 使用相同聊天 ID 和配置路径，A 迟到的导航成功不覆盖 B 的失败', async t => {
   const config = command => ({
