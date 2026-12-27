@@ -12,6 +12,9 @@ test('纯文本编辑保留中文、空格、换行与原始符号', () => {
 
 test('浏览器生成的空行占位不多出换行，连续空行仍保留', () => {
   assert.equal(editorText(element('DIV', br())), '');
+  assert.equal(editorText(element('DIV', br(), br())), '\n');
+  assert.equal(editorText(element('DIV', '\n', br())), '\n');
+  assert.equal(editorText(element('DIV', '引用\n\n', br())), '引用\n\n');
   assert.equal(editorText(element('DIV', '第一行', element('DIV', br()))), '第一行\n');
   assert.equal(editorText(element('DIV', '第一行', element('DIV', br()), element('DIV', br()))), '第一行\n\n');
 });

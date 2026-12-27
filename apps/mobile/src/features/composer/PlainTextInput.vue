@@ -20,7 +20,11 @@ function text() {
 
 function sync() {
   empty.value = !props.modelValue;
-  if (element.value && !composing && text() !== props.modelValue) element.value.textContent = props.modelValue;
+  const field = element.value;
+  if (!field || composing || text() === props.modelValue) return;
+  field.textContent = props.modelValue;
+  // 末尾空行另放光标占位，让全选覆盖最后一个真实换行。editorText 会忽略末尾的 BR。
+  if (props.multiline && props.modelValue.endsWith('\n')) field.append(field.ownerDocument.createElement('br'));
 }
 
 function onInput(event: Event) {
