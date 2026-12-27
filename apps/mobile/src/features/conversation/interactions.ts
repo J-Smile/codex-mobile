@@ -163,8 +163,9 @@ export class InteractionReplyState {
     return this.entries.filter(entry => !this.settled.has(interactionRequestKey(this.threadId, entry)) && this.drafts[entry.id]?.deliveryStatus !== 'accepted');
   }
 
-  get active() {
-    const visible = this.visible;
+  get active() { return this.activeFrom(this.visible); }
+
+  activeFrom(visible: readonly PendingInteraction[]) {
     return visible.find(entry => entry.id === this.current.selectedId)
       || visible.find(entry => this.confirmed(entry) && entry.replySupported && !this.drafts[entry.id]?.deliveryStatus && !this.drafts[entry.id]?.busy)
       || visible[0];

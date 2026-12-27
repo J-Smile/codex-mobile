@@ -1214,7 +1214,7 @@ const noticeSource = selectScript(appScript, ['voiceNotice'], []) + `
 
 test('问题展开中止旧听写，收起回焦保留独立的语音和附件错误', async t => {
   const panelScript = selectScript(pendingScript,
-    ['entry', 'draft', 'active', 'checking', 'minimized', 'inactive', 'returnToEditor', 'panel', 'responseBody', 'replying', 'requestPicker'],
+    ['entry', 'draft', 'visibleRequests', 'active', 'checking', 'minimized', 'inactive', 'returnToEditor', 'panel', 'responseBody', 'replying', 'requestPicker'],
     ['expand', 'canRefocusRequest', 'minimize', 'returnFocus', 'selectRequest'],
     ['watch([active, () => replies.threadId]', 'watch([active, minimized,']);
   const expansionWatch = selectScript(appScript, [], [], ['watch(() => interactionState.value.expanded,', 'watch([draftKey, draftText,']);
