@@ -719,9 +719,18 @@ try {
   assert.match(await retryAutostart.locator('#startup-hint').innerText(), /合成自启状态读取失败/);
   assert.equal(await retryAutostart.locator('#retry-autostart').isVisible(), true, '再次读取失败后原重试入口仍可操作');
   assert.equal(await retryAutostart.evaluate(() => document.activeElement?.id), 'retry-autostart', '再次失败且用户未移焦时回到重试入口');
+  await retryAutostart.evaluate(() => { window.updateFixture.failure = 'get_autostart'; });
+  try {
+    await retryAutostart.keyboard.down('Enter');
+    await retryAutostart.waitForFunction(() => window.updateFixture.calls.filter(value => value === 'get_autostart').length === 3 && !document.querySelector('#retry-autostart').disabled);
+    assert.equal(await retryAutostart.evaluate(() => document.activeElement?.id), 'retry-autostart', '重试读取失败后焦点仍回到重试入口');
+    await retryAutostart.keyboard.down('Enter');
+    assert.equal(await retryAutostart.evaluate(() => window.updateFixture.calls.filter(value => value === 'get_autostart').length), 3, '按住 Enter 不重复读取自启状态');
+    assert.equal(await retryAutostart.evaluate(() => window.updateFixture.calls.filter(value => value === 'set_autostart').length), 0, '读取失败期间不触发自启写入');
+  } finally { await retryAutostart.keyboard.up('Enter'); }
   await retryAutostart.evaluate(() => { window.updateFixture.hold = 'get_autostart'; });
   await retryAutostart.keyboard.press('Enter');
-  await retryAutostart.waitForFunction(() => document.querySelector('#retry-autostart').disabled && window.updateFixture.calls.filter(value => value === 'get_autostart').length === 3);
+  await retryAutostart.waitForFunction(() => document.querySelector('#retry-autostart').disabled && window.updateFixture.calls.filter(value => value === 'get_autostart').length === 4);
   await retryAutostart.locator('[data-setting="appearance"]').click();
   assert.equal(await retryAutostart.evaluate(() => document.activeElement?.dataset.setting), 'appearance', '切换分类后焦点归属新分类');
   await retryAutostart.evaluate(() => window.updateFixture.finish());

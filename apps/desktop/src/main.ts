@@ -660,6 +660,7 @@ function preventHeldRelayEnter(event: KeyboardEvent) {
 element('relay-form').addEventListener('keydown', preventHeldRelayEnter);
 element('relay-phones').addEventListener('keydown', preventHeldRelayEnter);
 button('link-phone').addEventListener('keydown', preventHeldRelayEnter);
+button('retry-autostart').addEventListener('keydown', preventHeldRelayEnter);
 button('link-phone').addEventListener('click', () => {
   if (relayPairing?.confirmation === 'pending') return;
   const relay = state?.relay;
