@@ -23,8 +23,8 @@ const listData = shallowRef<UsageThreads | null>(null);
 const nextCursor = computed(() => listData.value?.nextCursor ?? null);
 const listHasUpdates = ref(false);
 const loading = ref(false);
-const loadingFilter = ref('');
-const listLoading = computed(() => !!loadingFilter.value);
+const listRequest = shallowRef<{ controller: AbortController; filter: string; checkingFirstPage: boolean }>();
+const listLoading = computed(() => !!listRequest.value);
 const error = ref('');
 const filterFailure = shallowRef<FilterFailure>();
 const refreshFailure = shallowRef<RefreshFailure>();
@@ -36,7 +36,6 @@ const searchInput = ref<HTMLInputElement>();
 const scroller = ref<HTMLElement>();
 const chartScroller = ref<HTMLElement>();
 let controller: AbortController | undefined;
-let listController: AbortController | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let generation = 0;
 const hasMultiplePages = ref(false);
@@ -119,7 +118,10 @@ const filterKey = computed(() => JSON.stringify([period.value, selectedDate.valu
 const stale = computed(() => isList.value ? !!listData.value && listFilter.value !== filterKey.value
   : !!data.value && (data.value.period !== period.value || (data.value.date || '') !== selectedDate.value));
 const listLoaded = computed(() => !!listData.value && !stale.value && listData.value.status !== 'indexing');
-const canLoadMore = computed(() => !!nextCursor.value && !listLoading.value && !stale.value && !listHasUpdates.value);
+const validCursor = computed(() => !!nextCursor.value && !stale.value && !listHasUpdates.value);
+const canLoadMore = computed(() => validCursor.value && !listLoading.value);
+// 同筛选自动核对首页时保留按钮名称与焦点，续页仍由 canLoadMore 拦截。
+const moreLoading = computed(() => listLoading.value && !listRequest.value?.checkingFirstPage);
 const listError = computed(() => {
   if (listFilter.value === filterKey.value) return refreshFailure.value?.message || '';
   return filterFailure.value?.filter === filterKey.value ? filterFailure.value.message : '';
@@ -154,11 +156,10 @@ function stop() {
   timer = undefined;
   generation++;
   controller?.abort();
-  listController?.abort();
+  listRequest.value?.controller.abort();
   controller = undefined;
-  listController = undefined;
+  listRequest.value = undefined;
   loading.value = false;
-  loadingFilter.value = '';
   searchPending.value = false;
 }
 function canLoad() { return props.visible && !props.paused && document.visibilityState !== 'hidden'; }
@@ -204,15 +205,15 @@ async function load(manual = false) {
 async function loadThreads(append = false, background = false) {
   if (!canLoad() || threadId.value || (append && !canLoadMore.value)) return;
   clearTimeout(timer);
-  listController?.abort();
+  listRequest.value?.controller.abort();
   const pendingRequest = new AbortController();
-  listController = pendingRequest;
   const version = generation;
   const key = filterKey.value;
   const sameFilter = listFilter.value === key;
-  loadingFilter.value = key;
+  const checkingFirstPage = sameFilter && background;
+  listRequest.value = { controller: pendingRequest, filter: key, checkingFirstPage };
   searchPending.value = false;
-  const checkingPages = sameFilter && background && hasMultiplePages.value;
+  const checkingPages = checkingFirstPage && hasMultiplePages.value;
   // 新筛选失败不能覆盖已读列表的重试入口。
   filterFailure.value = undefined;
   if (sameFilter && !refreshFailure.value?.manual) refreshFailure.value = undefined;
@@ -260,9 +261,8 @@ async function loadThreads(append = false, background = false) {
       if (failure instanceof ApiError && failure.status === 401) emit('expired');
     }
   } finally {
-    if (listController === pendingRequest) {
-      listController = undefined;
-      loadingFilter.value = '';
+    if (listRequest.value?.controller === pendingRequest) {
+      listRequest.value = undefined;
       schedule();
     }
   }
@@ -307,7 +307,7 @@ function changeSearch(event: Event) {
   const key = filterKey.value;
   const composing = (event as InputEvent).isComposing === true;
   // 组合输入时 v-model 仍是上次提交的词，保留同条件请求，等输入法确认后再轮询。
-  if (loadingFilter.value === key) {
+  if (listRequest.value?.filter === key) {
     searchPending.value = composing;
     return;
   }
@@ -520,7 +520,10 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
           </ul>
           <p v-if="listLoaded && !entries.length && !listLoading" class="usage-empty">{{ searchTerm ? '没有匹配的对话。' : '这段时间暂无对话用量。' }}</p>
           <div v-if="appendError" class="usage-message error-text" role="alert"><span>{{ appendError }}</span></div>
-          <button v-if="nextCursor" class="usage-more" :disabled="!canLoadMore" @click="loadThreads(true)">{{ listLoading ? '正在读取…' : appendError ? '重试加载更多对话' : '加载更多对话' }}</button>
+          <button v-if="nextCursor" class="usage-more" :disabled="!validCursor || moreLoading"
+            :aria-disabled="listRequest?.checkingFirstPage || undefined" @click="loadThreads(true)">
+            {{ moreLoading ? '正在读取…' : appendError ? '重试加载更多对话' : '加载更多对话' }}
+          </button>
         </section>
         <details v-if="currentData" class="usage-disclosure usage-coverage" v-memo="[currentData.status, currentData.coverage]"><summary><span>统计范围与数据覆盖</span><span class="usage-caption">{{ currentData.status === 'indexing' ? '正在整理' : currentData.status === 'partial' ? '部分历史不可用' : '已记录' }}</span><ArrowRight /></summary><p class="usage-caption">仅统计当前电脑可核验的 Codex 用量，不代表账号全部设备的账单。已保存的用量会在原记录缺失后保留。每个对话只统计自身新增用量，子对话单独统计。</p><p v-if="currentData.coverage.indexUnavailable" class="usage-caption">对话索引暂时无法读取，部分标题或历史可能缺失。</p><dl class="usage-details"><div><dt>已处理记录</dt><dd>{{ integer(currentData.coverage.processedSources) }} / {{ integer(currentData.coverage.discoveredSources) }}</dd></div><div><dt>缺失记录</dt><dd>{{ integer(currentData.coverage.missingSources) }}</dd></div><div><dt>无法读取</dt><dd>{{ integer(currentData.coverage.unreadableSources) }}</dd></div><div v-if="currentData.coverage.unsupportedSources"><dt>格式暂不支持</dt><dd>{{ integer(currentData.coverage.unsupportedSources) }}</dd></div><div v-if="currentData.coverage.gapEvents"><dt>未能还原的历史段</dt><dd>{{ integer(currentData.coverage.gapEvents) }}</dd></div><div><dt>待核对用量</dt><dd>{{ integer(currentData.coverage.unassignedEvents) }}</dd></div><div v-if="currentData.coverage.unavailableThreads"><dt>历史缺失的对话</dt><dd>{{ integer(currentData.coverage.unavailableThreads) }}</dd></div></dl><p v-if="currentData.coverage.firstRecordedAt" class="usage-caption">事件记录：{{ timestamp(currentData.coverage.firstRecordedAt) }} 至 {{ timestamp(currentData.coverage.lastRecordedAt!) }}</p></details>
       </div>
@@ -617,6 +620,7 @@ h2 { font-size: 16px; font-weight: 600; margin: 0; }
 .usage-search svg { width: 18px; height: 18px; flex: none; color: var(--muted); }
 .usage-search input { width: 100%; min-width: 0; min-height: 44px; padding: 10px 0; scroll-margin-block: 6px; border: 0; background: var(--page); color: var(--text); font-size: 16px; }
 .usage-search input::placeholder { color: var(--muted); }
+.usage-more[aria-disabled="true"] { cursor: default; }
 .usage-more { display: block; min-height: 44px; padding: 10px 14px; margin: 20px auto; border: 1px solid var(--border); border-radius: 9px; color: var(--text); background: transparent; font-size: 14px; }
 .usage-message { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin: 14px 0; font-size: 14px; line-height: 1.65; color: var(--muted); }
 .usage-message.error-text { color: var(--error); }

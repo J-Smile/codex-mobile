@@ -727,7 +727,9 @@ try {
         if (fixture.ranking) return fixture.ranking(base, args.cursor);
         if (fixture.status === 'indexing') return { ...base, refreshing: true, items: [], nextCursor: null };
         if (fixture.empty || args.cursor === 'page-3') return { ...base, items: [], nextCursor: null };
-        return { ...base, items: [item], nextCursor: args.cursor ? 'page-3' : 'page-2' };
+        const result = { ...base, items: [item], nextCursor: args.cursor ? 'page-3' : 'page-2' };
+        if (fixture.pendingList) return fixture.pendingList.promise.then(refreshing => ({ ...result, refreshing }));
+        return result;
       }
       return { ...base, dataState: fixture.empty ? 'empty' : 'available',
         scope: args.threadId ? { kind: 'thread', threadId: args.threadId, title: args.threadId === thread.id ? thread.title : item.title } : { kind: 'local' },
@@ -944,6 +946,24 @@ try {
     const search = pane.getByLabel('搜索用量对话');
     await search.waitFor();
     assert.ok(await pane.getByLabel('用量时间范围').evaluate(el => el === document.activeElement), '返回时保留主动移开的焦点');
+    async function checkPagingFocus(button, interval, refreshing) {
+      const before = fixture.calls.length;
+      fixture.pendingList = Promise.withResolvers();
+      await button.focus();
+      await page.clock.fastForward(interval);
+      await pane.locator('.usage-more[aria-disabled="true"]').waitFor();
+      assert.ok(await button.evaluate(el => el === document.activeElement && !el.disabled), '核对首页时保留分页按钮名称和焦点');
+      await page.keyboard.press('Enter');
+      await page.keyboard.press('Space');
+      await button.evaluate(el => el.click());
+      fixture.pendingList.resolve(refreshing);
+      await refreshReady.waitFor();
+      delete fixture.pendingList;
+      assert.deepEqual(fixture.calls.slice(before), [firstList], '核对期间点击和按键都不能抢占首页请求或续页');
+      assert.ok(await button.isEnabled() && await button.evaluate(el => el === document.activeElement), '同快照核对后原位恢复操作');
+    }
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 2_000));
+    await checkPagingFocus(loadMore, 10_000, true);
     const beforePaging = fixture.calls.length;
     fixture.fail = true;
     await loadMore.click();
@@ -953,12 +973,19 @@ try {
     assert.equal(fixture.calls.length, beforePaging + 1, '只输入空白不能重查首页或自动重试');
     assert.equal(await pane.locator('.usage-thread-list li').count(), 1);
     const retryMore = pane.getByRole('button', { name: '重试加载更多对话', exact: true });
+    await checkPagingFocus(retryMore, 1_000, false);
+    fixture.pendingList = Promise.withResolvers();
     await retryMore.click();
+    await pane.locator('.usage-more:disabled').filter({ hasText: '正在读取…' }).waitFor();
+    fixture.pendingList.resolve(false);
+    await page.clock.resume();
     await page.waitForFunction(() => document.querySelectorAll('.usage-thread-list li').length === 2);
+    delete fixture.pendingList;
     await search.fill('');
     await page.clock.runFor(300);
     const paging = fixture.calls.slice(beforePaging);
-    assert.deepEqual(paging.map(call => call.cursor), ['page-2', 'page-2'], '翻页失败后只重试同一页，清空空白不重读首页');
+    const secondPage = { ...firstList, cursor: 'page-2' };
+    assert.deepEqual(paging, [secondPage, firstList, secondPage], '翻页失败后仅自动核对首页，重试只读原游标，清空空白不重读首页');
     assert.ok(paging.every(call => call.threads && !call.search && call.period === '30d' && call.date === '2026-12-04'));
     assert.equal(await pane.locator('.usage-thread-list li').count(), 2);
     assert.ok(await loadMore.isEnabled(), '当前快照的第二页仍可续读');

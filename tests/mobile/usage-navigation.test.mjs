@@ -63,7 +63,7 @@ function fixture(t, respond, initialProps = {}) {
   }
   const scope = effectScope();
   const view = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { tab, period, selectedDate, search, searchInput, sessions, scroller, chartScroller, days, focusedDay, chartTabDate, moveDayFocus, hasUnknownDays, entries, nextCursor, canLoadMore, threadId, backLabel, scopeLabel, showAll, listError, appendError, failure, pending, listLoading, listLoaded, data, listData, stale, error, listHasUpdates, compact, integer, selectDate, selectTab, openThread, back, changePeriod, changeSearch, loadThreads, load, visibilityChanged };')(...Object.values(bindings)));
+    + '\nreturn { tab, period, selectedDate, search, searchInput, sessions, scroller, chartScroller, days, focusedDay, chartTabDate, moveDayFocus, hasUnknownDays, entries, nextCursor, canLoadMore, moreLoading, threadId, backLabel, scopeLabel, showAll, listError, appendError, failure, pending, listLoading, listLoaded, data, listData, stale, error, listHasUpdates, compact, integer, selectDate, selectTab, openThread, back, changePeriod, changeSearch, loadThreads, load, visibilityChanged };')(...Object.values(bindings)));
   view.scroller.value = { scrollTop: 0, querySelector: () => null };
   view.chartScroller.value = { scrollLeft: 0 };
   const unmount = () => { cleanup.splice(0).forEach(fn => fn()); scope.stop(); };
@@ -666,6 +666,7 @@ for (const [entry, props] of [
     assert.deepEqual(f.calls.slice(before).map(call => call.url), [failedUrl]);
     assert.equal(request.signal.aborted, false);
     assert.equal(f.listLoading.value, true);
+    assert.equal(f.moreLoading.value, true);
     finishRetry(); await retry;
     assert.deepEqual(f.entries.value.map(row => row.threadId), ['T1', 'T2', 'T3']);
     assert.equal(f.appendError.value, '');
@@ -1794,7 +1795,13 @@ test('多页定时检查遇到后台整理，同一快照完成后恢复十秒�
   refreshing = true;
   t.mock.timers.tick(9999); await settle();
   assert.equal(f.calls.length, before);
-  t.mock.timers.tick(1); await settle();
+  t.mock.timers.tick(1);
+  assert.equal(f.listLoading.value, true);
+  assert.equal(f.moreLoading.value, false);
+  assert.equal(f.canLoadMore.value, false);
+  await f.loadThreads(true);
+  await settle();
+  assert.deepEqual(f.calls.slice(before).map(call => call.url), [home]);
   assert.equal(f.listData.value.refreshing, true);
   assert.equal(f.listHasUpdates.value, false);
   assert.equal(f.entries.value, rows);
@@ -2170,8 +2177,10 @@ test('翻页失败后同一快照整理完成，保留原错误、已读页和�
   refreshing = false;
   t.mock.timers.tick(1000);
   assert.equal(f.listLoading.value, true);
+  assert.equal(f.moreLoading.value, false);
   assert.equal(f.canLoadMore.value, false);
   assert.equal(f.appendError.value, '第三页读取失败');
+  await f.loadThreads(true);
   await settle();
   assert.deepEqual(f.calls.slice(afterFailure).map(call => call.url), [home]);
   assert.equal(f.listData.value.refreshing, false);
