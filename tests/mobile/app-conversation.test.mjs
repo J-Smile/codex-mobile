@@ -94,6 +94,7 @@ declarations.add('readingTurn');
 declarations.add('readingPendingNotice');
 declarations.add('returnPlace');
 declarations.add('reviewTarget');
+declarations.add('reviewTurnItems');
 declarations.add('reviewedFile');
 declarations.add('quoteSources');
 methods.add('showSource');
@@ -1096,16 +1097,20 @@ test('目标面板关闭后仅在焦点空闲或回到原入口时聚焦输入�
   assert.match(pageSource, /<GoalPanel\b[^>]*@after-close="finishGoalClose"/);
 });
 
-test('文件行引用只定位原轮的原记录，改路径或撤下后保留摘录和续写，不打开同路径的其他编辑', async t => {
+test('文件行引用在新轮输出时复用原轮审阅，更正时更新，改路径或撤下后保留摘录和续写', async t => {
   const app = fixture(t, assert.fail);
   app.props.desktopWorkspace = true;
   const path = 'src/shared.ts';
   const edit = (id, file = path) => ({
     id, type: 'fileChange', status: 'completed', changes: [{ path: file, diff: '@@ -7 +7 @@\n-' + id + '\n+新' + id }],
   });
+  let earlierReads = 0;
+  let changeReads = 0;
+  const first = edit('B');
   app.turns.value = [
-    { id: 'earlier', status: 'completed', items: [edit('other')] },
-    { id: 'current', status: 'completed', items: [edit('B'), edit('A')] },
+    { get id() { earlierReads++; return 'earlier'; }, status: 'completed', items: [edit('other')] },
+    { id: 'current', status: 'completed', items: [{ ...first, get changes() { changeReads++; return first.changes; } }, edit('A')] },
+    { id: 'next', status: 'inProgress', items: [{ id: 'reply', type: 'agentMessage', text: '' }] },
   ];
   const quote = '> src/shared.ts · 原第 7 行 · 轮次 current · 记录 A\n> -A\n\n请保留原始值';
   app.draft.value = quote;
@@ -1113,8 +1118,30 @@ test('文件行引用只定位原轮的原记录，改路径或撤下后保留�
   assert.deepEqual(app.reviewTarget.value, {
     turnId: 'current', path, source: { itemId: 'A', number: 7, text: '-A' },
   });
-  assert.equal(app.reviewedFile.value.path, path);
-  assert.deepEqual(ids(app.reviewedFile.value.items), ['B', 'A']);
+  const reviewed = app.reviewedFile.value;
+  assert.equal(reviewed.path, path);
+  assert.deepEqual(ids(reviewed.items), ['B', 'A']);
+  assert.ok(changeReads > 0);
+  changeReads = 0;
+  for (let offset = 0; offset < 3; offset++) {
+    app.applyUpdate({ connection: 'live', textAppends: [{ turnId: 'next', itemId: 'reply', offset, text: '字' }] });
+    earlierReads = 0;
+    assert.equal(app.reviewedFile.value, reviewed);
+    assert.equal(earlierReads, 0, '紧凑增量已建索引，读取审阅时不再从头查轮次');
+  }
+  assert.equal(changeReads, 0, '新轮连续追加不重新汇总旧轮文件');
+
+  const corrected = edit('A');
+  corrected.changes[0].diff = '@@ -7 +7 @@\n-A\n+更正';
+  app.applyUpdate({ connection: 'live', updates: [{ turnId: 'current', item: corrected }] });
+  assert.equal(app.reviewedFile.value.items[1], corrected);
+  assert.deepEqual(app.reviewTarget.value.source, { itemId: 'A', number: 7, text: '-A' });
+  app.applyUpdate({ connection: 'live', updates: [{ turnId: 'current', item: edit('A', 'src/moved.ts') }] });
+  assert.deepEqual(ids(app.reviewedFile.value.items), ['B']);
+  app.reviewTarget.value = { turnId: 'current', path: 'src/moved.ts' };
+  assert.deepEqual(ids(app.reviewedFile.value.items), ['A']);
+  app.reviewTarget.value = { turnId: 'earlier', path };
+  assert.deepEqual(ids(app.reviewedFile.value.items), ['other']);
 
   app.reviewTarget.value = undefined;
   const continuation = '\n再检查调用方';
@@ -1127,12 +1154,15 @@ test('文件行引用只定位原轮的原记录，改路径或撤下后保留�
     assert.equal(app.draft.value, quote + continuation);
   }
 
-  app.applyUpdate({ connection: 'live', updates: [{ turnId: 'current', item: edit('A', 'src/moved.ts') }] });
   await nextTick();
   checkUnavailable('未找到原文件记录，草稿保留了原摘录。');
+  app.reviewTarget.value = { turnId: 'current', path: 'src/moved.ts' };
+  assert.deepEqual(ids(app.reviewedFile.value.items), ['A']);
   app.applyUpdate({ connection: 'live', thread: { id: 'child' },
     turns: [{ id: 'current', status: 'completed', itemOrder: ['B'] }], updates: [] });
   await nextTick();
+  assert.equal(app.reviewedFile.value, undefined);
+  app.reviewTarget.value = undefined;
   checkUnavailable('原记录已变化或尚未加载，草稿保留了原摘录。');
 });
 
