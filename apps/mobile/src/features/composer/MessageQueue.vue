@@ -132,6 +132,12 @@ function keepEditing() {
   // 确认新版会替换引用，即使正文相同，旧稿的复制结果也不再适用。
   editing.value = { id, prompt, prefix, contexts, revision: props.queue.revision };
 }
+function remove(messageId: string) {
+  if (locked.value) return;
+  const message = props.queue?.messages.find(row => row.id === messageId);
+  if (!message || message.sending) return;
+  return props.actions.remove(messageId);
+}
 function move(offset: -1 | 1) {
   const index = menuIndex.value;
   const target = index + offset;
@@ -203,7 +209,7 @@ function onMenuToggle() {
         <div class="queue-actions">
           <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="!canSend(message.id)" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="send(message)"><Send aria-hidden="true" /><span>立即发送</span></button>
           <button v-if="capabilities?.queueEdit" type="button" class="icon-button" :disabled="!canEdit" title="编辑消息" :aria-label="'编辑第 ' + (index + 1) + ' 条消息'" @click="edit(message)"><Pencil /></button>
-          <button v-if="desktop || !capabilities?.queueEdit" type="button" class="icon-button" :disabled="locked || message.sending" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="actions.remove(message.id)"><Trash2 /></button>
+          <button v-if="desktop || !capabilities?.queueEdit" type="button" class="icon-button" :disabled="locked || message.sending" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="remove(message.id)"><Trash2 /></button>
           <button v-if="capabilities?.queueEdit || capabilities?.queueReorder && rows.length > 1" type="button" class="icon-button" :disabled="capabilities.queueEdit ? locked || message.sending : !canReorder" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><Ellipsis /></button>
         </div>
       </li>
@@ -216,7 +222,7 @@ function onMenuToggle() {
         <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="!canEdit" @click="edit(menuRow)"><Pencil />编辑消息</button>
         <button v-if="capabilities?.queueReorder && menuIndex > 0" type="button" role="menuitem" :disabled="!canReorder" @click="move(-1)"><ArrowUp />上移消息</button>
         <button v-if="capabilities?.queueReorder && menuIndex < rows.length - 1" type="button" role="menuitem" :disabled="!canReorder" @click="move(1)"><ArrowDown />下移消息</button>
-        <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="menuRow.sending" @click="actions.remove(menuRow.id); closeMenu()"><Trash2 />删除消息</button>
+        <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="locked || menuRow.sending" @click="remove(menuMessage); closeMenu()"><Trash2 />删除消息</button>
       </template>
     </div>
   </Teleport>

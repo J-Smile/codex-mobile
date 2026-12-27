@@ -470,6 +470,33 @@ test('只有排序能力时，读取、写入、连接禁用、其他消息发�
   assert.deepEqual(reorder.mock.calls.map(call => call.arguments), [[['b', 'a'], 'r1']]);
 });
 
+test('更多菜单已打开时删除仍受读取、写入、外部禁用和原行发送状态约束', async t => {
+  const remove = t.mock.fn(async () => true);
+  const props = vue.reactive({
+    capabilities: { queueEdit: true }, actions: { remove },
+    queue: { revision: 'r1', messages: [{ id: 'target', prompt: '相同正文' }, { id: 'other', prompt: '相同正文' }] },
+  });
+  const app = setupQueue(t, props);
+  app.openMenu('target', { currentTarget: {} });
+  await vue.nextTick();
+  for (const lock of ['loading', 'busy', 'disabled']) {
+    props[lock] = true;
+    assert.equal(app.locked.value, true);
+    await app.remove(app.menuMessage.value);
+    props[lock] = false;
+  }
+  props.queue.messages[0].sending = true;
+  await app.remove(app.menuMessage.value);
+  props.queue = { revision: 'r2', messages: [{ id: 'other', prompt: '相同正文' }] };
+  await app.remove(app.menuMessage.value);
+  assert.equal(remove.mock.callCount(), 0);
+  app.openMenu('other', { currentTarget: {} });
+  await vue.nextTick();
+  assert.equal(remove.mock.callCount(), 0, '恢复后不自动删除');
+  await app.remove(app.menuMessage.value);
+  assert.deepEqual(remove.mock.calls.map(call => call.arguments), [['other']]);
+});
+
 for (const status of [503, 409]) {
   test(`发送中的消息不锁住另一条删除，目标消失后 ${status} 失败不误删替补行`, async t => {
     const initial = {
@@ -497,10 +524,10 @@ for (const status of [503, 409]) {
     assert.equal(app.canEdit.value, false);
     assert.equal(app.canReorder.value, false);
     assert.equal(app.locked.value, false);
-    assert.match(source, /:disabled="locked \|\| message\.sending"[^>]*@click="actions\.remove\(message\.id\)"/);
-    assert.match(source, /:disabled="menuRow\.sending"[^>]*@click="actions\.remove\(menuRow\.id\); closeMenu\(\)"/);
+    assert.match(source, /:disabled="locked \|\| message\.sending"[^>]*@click="remove\(message\.id\)"/);
+    assert.match(source, /:disabled="locked \|\| menuRow\.sending"[^>]*@click="remove\(menuMessage\); closeMenu\(\)"/);
 
-    const deleting = props.actions.remove('target');
+    const deleting = app.remove('target');
     assert.equal(props.busy, true);
     props.actions.acceptSnapshot(live, 'first');
     assert.deepEqual(props.queue.messages.map(message => message.id), ['sending', 'replacement']);
