@@ -46,7 +46,11 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
     openThread(threadId);
     requestedThread.value = '';
   }, { flush: 'post' });
-  const hint = supported ? '本机主对话的任务完成或失败时发送系统通知，自动包含新对话；子智能体任务不单独通知。' : '请在 Safari 中添加到主屏幕，再从网页 App 开启通知（iOS 16.4 或更新版本）。';
+  const hint = !window.isSecureContext
+    ? '开启通知需要安全连接，请通过 HTTPS 打开此页。'
+    : supported
+      ? '本机主对话的任务完成或失败时发送系统通知，自动包含新对话；子智能体任务不单独通知。'
+      : '当前环境不支持网页推送。若使用 iOS 16.4 或更新版本，请在 Safari 中将此页添加到主屏幕，再从网页 App 开启通知。';
 
   function isCurrentLogin(epoch: number) {
     return !disposed && epoch === loginEpoch;

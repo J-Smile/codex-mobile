@@ -90,12 +90,24 @@ function fixture(t, desktop = '', account = '', options = {}) {
     receive: (data, ports = []) => listeners.get('message')?.({ data, ports }) };
 }
 
+test('非安全页面同时缺少 Service Worker 时优先提示 HTTPS', t => {
+  const f = fixture(t, '', '', { secure: false, missing: 'serviceWorker' });
+  assert.match(f.hint, /HTTPS/);
+});
+
 for (const options of [{ secure: false }, { missing: 'serviceWorker' }, { missing: 'PushManager' }, { missing: 'Notification' }]) {
   test(`${options.missing ? '缺少 ' + options.missing : '非安全上下文'} 时，首次连接、重登和回前台都不申请权限或注册通知`, async t => {
     const f = fixture(t, '', '', { ...options, authenticated: false });
     f.authenticated.value = true;
     await setImmediate();
     assert.equal(f.supported, false);
+    if (options.secure === false) {
+      assert.match(f.hint, /HTTPS/);
+      assert.doesNotMatch(f.hint, /iOS|Safari|主屏幕/);
+    } else {
+      assert.match(f.hint, /^当前环境不支持网页推送。/);
+      assert.match(f.hint, /若使用 iOS 16\.4 或更新版本，.*Safari.*添加到主屏幕.*网页 App 开启通知/);
+    }
     assert.equal(f.enabled.value, false);
     assert.equal(f.busy.value, false);
     assert.equal(f.listeners.has('message'), options.missing !== 'serviceWorker');
