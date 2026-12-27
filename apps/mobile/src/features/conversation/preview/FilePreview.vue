@@ -174,7 +174,7 @@ defineExpose({ open });
       </header>
       <iframe v-if="!error && content?.kind === 'html'" ref="htmlFrame" class="file-preview-body" title="HTML 预览" sandbox="allow-scripts" referrerpolicy="no-referrer" src="/preview-sandbox.html" @load="loadHtml" />
       <div v-else-if="!error && content?.kind === 'markdown'" class="file-preview-body file-preview-text"><MarkdownPreview :model-value="content.text" :theme="theme" document-preview preview-theme="github" no-img-zoom-in /></div>
-      <pre v-else-if="!error && content?.kind === 'text'" class="file-preview-body file-preview-text"><template v-if="selected.line"><span v-for="(line, index) in content.text.split('\n')" :key="index" class="source-line" :data-target-line="index + 1 === selected.line || undefined"><span class="source-number" aria-hidden="true">{{ index + 1 }}</span>{{ line || ' ' }}</span></template><template v-else>{{ content.text }}</template></pre>
+      <pre v-else-if="!error && content?.kind === 'text'" class="file-preview-body file-preview-text"><template v-if="selected.line"><span v-for="(line, index) in content.text.split('\n')" :key="index" class="source-line" :data-target-line="index + 1 === selected.line || undefined"><span class="source-number" aria-hidden="true"></span>{{ line || ' ' }}</span></template><template v-else>{{ content.text }}</template></pre>
       <div v-else-if="!error && content && 'url' in content" class="file-preview-body file-preview-media">
         <video v-if="content.kind === 'video'" ref="media" :src="content.url" controls playsinline preload="metadata" @error="mediaFailed($event, '无法播放此视频。')" />
         <audio v-else-if="content.kind === 'audio'" ref="media" :src="content.url" controls preload="metadata" @error="mediaFailed($event, '无法播放此音频。')" />
@@ -190,8 +190,10 @@ defineExpose({ open });
 </template>
 
 <style scoped>
-.source-line { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+pre.file-preview-text { counter-reset: source-line; }
+.source-line { display: block; white-space: pre-wrap; overflow-wrap: anywhere; counter-increment: source-line; }
 .source-line[data-target-line] { background: var(--signal-soft); outline: 1px solid var(--signal); }
+.source-number::before { content: counter(source-line); }
 .source-number { display: inline-block; min-width: 4ch; margin-inline-end: 2ch; text-align: end; color: var(--muted); user-select: none; }
 .file-preview { padding: 0 var(--safe-right) var(--safe-bottom-visible) var(--safe-left); }
 .file-preview-toolbar { gap: 10px; padding: max(8px, var(--safe-top-visible)) clamp(12px, 4vw, 24px) 8px; background: var(--sidebar); }

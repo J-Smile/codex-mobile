@@ -187,6 +187,7 @@ function chatFixture(t, name, api) {
     setElementText(element, text) { element.text = text; },
     insert(node, parent) {
       node.parent = parent;
+      if (node.class === 'source-number') parent.lineNumber = node;
       if (node.text) renderedText.push(node);
     },
     remove(node) {
@@ -614,8 +615,9 @@ test('普通文本保留原文，越界行号保留行列提示但不高亮或�
       assert.ok(renderedText.some(node => node.text === text));
     } else {
       assert.equal(location.text, '第 9 行，第 3 列');
-      // 模板按 LF 拆分，CR 留在文本节点中，空串由一个空格占位。
-      assert.deepEqual(rows.map(node => node.text), ['1', '首行\r', '2', '\r', '3', ' ', '4', '末行', '5', ' ']);
+      // 行号不进入正文。按 LF 拆分，CR 保留，空串由一个空格占位。
+      assert.deepEqual(rows.map(node => node.text), ['首行\r', '\r', ' ', '末行', ' ']);
+      assert.ok(rows.every(node => node.parent.lineNumber?.['aria-hidden'] === 'true'));
       assert.ok(rows.every(node => !node.parent['data-target-line']));
     }
   }
@@ -679,10 +681,11 @@ test('正文重试期间原按钮改指另一行，旧结果不滚动，重开�
   await setImmediate();
   assert.deepEqual(requests.map(request => request.url), [first, first, next]);
   assert.equal(preview.content.kind, 'text');
-  const target = renderedText.filter(node => node.parent['data-target-line']);
-  assert.deepEqual(target.map(node => node.text), ['3', ' ']);
+  const rows = renderedText.filter(node => node.parent.class === 'source-line');
+  assert.deepEqual(rows.map(node => node.text), ['标题\r', '正文\r', ' ', '末行']);
+  assert.deepEqual(rows.map(node => !!node.parent['data-target-line']), [false, false, true, false]);
   assert.equal(scrolls.length, 1);
-  assert.equal(scrolls[0], target[0].parent.parent);
+  assert.equal(scrolls[0], rows[2].parent.parent);
 });
 
 test('同名 HTML 换聊天后旧沙箱加载完成，只有新沙箱收到 B 的正文', async t => {
