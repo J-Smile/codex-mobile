@@ -345,17 +345,30 @@ test('快照长度和首尾轮次一样，中间重复或换序仍按已有顺�
   assert.equal(app.arrivingTurns.size, 0);
 });
 
-test('重连窗口完全错开时不逐轮重扫历史，只补一次缺页且不重播旧回复', async t => {
+test('重连窗口完全错开时逐页只建一次历史索引，重叠页保留新回复且不重播', async t => {
   const requests = [];
-  const app = fixture(t, async url => { requests.push(url); return page(1000, 1001, null); });
+  const app = fixture(t, async url => {
+    requests.push(url);
+    return requests.length === 1 ? page(1002, 1004, 'before-1002') : page(1000, 1001, null);
+  });
   app.selectedId.value = 'parent';
   let reads = 0;
-  app.turns.value = turns(1, 1000).map(({ id, ...turn }) => ({ ...turn, get id() { reads++; return id; } }));
-  app.applySnapshot(snapshot(1002, 1027, 'before-1002'), true);
+  const history = turns(1, 1000).map(({ id, ...turn }) => ({ ...turn, get id() { reads++; return id; } }));
+  app.turns.value = history;
+  const frame = snapshot(1004, 1027, 'before-1004');
+  frame.turns[0].items = [{ id: 'answer', type: 'agentMessage', text: '实时回复' }];
+  app.applySnapshot(frame, true);
   assert.ok(reads < 5000, `无重叠窗口读取了 ${reads} 次历史轮次 ID`);
+  reads = 0;
   await settled();
-  assert.deepEqual(requests, ['/api/threads/parent/history?items=1&parts=1&cursor=before-1002']);
+  assert.deepEqual(requests, [
+    '/api/threads/parent/history?items=1&parts=1&cursor=before-1004',
+    '/api/threads/parent/history?items=1&parts=1&cursor=before-1002',
+  ]);
+  // 每页定位缺口两端各读一次，建立索引时查找和插入各读一次。
+  assert.ok(reads <= requests.length * history.length * 4, `连续补页读取了 ${reads} 次历史轮次 ID`);
   assert.deepEqual(ids(app.turns.value), ids(turns(1, 1027)));
+  assert.equal(app.turns.value[1003].items[0].text, '实时回复');
   assert.equal(app.arrivingTurns.size, 0);
 });
 

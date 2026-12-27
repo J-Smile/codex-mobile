@@ -1746,7 +1746,7 @@ function mergeTurn(current: Turn, turn: Turn): Turn {
   return turn;
 }
 
-function mergeTurns(earlier: Turn[], later: Turn[]) {
+function mergeTurns(earlier: Turn[], later: Turn[], afterGap?: Turn[]) {
   // 补页可能跨过多个已知轮次。按后邻插入，避免每插一轮都查找并搬移整段历史。
   type Entry = { turn: Turn; previous?: Entry };
   const entries = new Map<string, Entry>();
@@ -1762,17 +1762,22 @@ function mergeTurns(earlier: Turn[], later: Turn[]) {
     if (entry) entry.turn = turn;
     else insert(turn);
   }
-  let next = end;
-  for (let i = later.length - 1; i >= 0; i--) {
-    const turn = later[i]!;
-    const entry = entries.get(turn.id);
-    if (!entry) {
-      next = insert(turn, next);
-      continue;
+  // 补页和缺口后的实时内容共用索引，每段重新从尾部定位，同轮仍按先后顺序合并。
+  function mergeSegment(segment: Turn[]) {
+    let next = end;
+    for (let i = segment.length - 1; i >= 0; i--) {
+      const turn = segment[i]!;
+      const entry = entries.get(turn.id);
+      if (!entry) {
+        next = insert(turn, next);
+        continue;
+      }
+      next = entry;
+      entry.turn = mergeTurn(entry.turn, turn);
     }
-    next = entry;
-    entry.turn = mergeTurn(entry.turn, turn);
   }
+  mergeSegment(later);
+  if (afterGap) mergeSegment(afterGap);
   const result: Turn[] = [];
   for (let entry = end.previous; entry; entry = entry.previous) result.push(entry.turn);
   return result.reverse();
@@ -1988,7 +1993,7 @@ async function loadOlder() {
           const start = first.items.findIndex(item => item.id === gap.prefixEndId) + 1;
           if (start > 0) afterGap[0] = { ...first, itemsPartial: true, items: first.items.slice(start) };
         }
-        turns.value = mergeTurns(mergeTurns(historyBeforeGap(gap), additions), afterGap);
+        turns.value = mergeTurns(historyBeforeGap(gap), additions, afterGap);
         if (boundary >= 0 || !page.nextCursor) historyGap = undefined;
         else {
           gap.cursor = page.nextCursor;
