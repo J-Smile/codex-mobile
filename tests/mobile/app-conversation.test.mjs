@@ -1628,6 +1628,7 @@ for (const crossTurn of [false, true]) {
     });
     app.applySnapshot(initial, true);
     app.applySnapshot(partialTurnSnapshot(['d', 'e'], 'before-d'), true);
+    app.applyUpdate({ connection: 'live', textAppends: [{ turnId: 'long', itemId: 'e', offset: 1, text: '续写' }] });
     app.applySnapshot(partialTurnSnapshot(['g', 'h'], 'before-g'), true);
     assert.equal(requests[0].signal.aborted, true);
     stale.resolve(structuredClone(earlier));
@@ -1641,6 +1642,8 @@ for (const crossTurn of [false, true]) {
     await settled();
     assert.equal(app.historyError.value, '补页失败');
     assert.deepEqual(ids(app.turns.value.flatMap(turn => turn.items)), ['a', 'd', 'e', 'f', 'g', 'h']);
+    assert.deepEqual(app.turns.value.flatMap(turn => turn.items.map(item => item.text)),
+      ['a', 'd', 'e续写', 'f', 'g', 'h继续'], '旧页迟到、补页失败后，重试前仍保留两窗的实时正文');
     assert.deepEqual(app.capture().turns, initial.turns);
     const retry = app.loadOlder();
     await settled();
