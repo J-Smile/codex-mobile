@@ -195,7 +195,13 @@ try {
           throw new DOMException('模拟拒绝取景', 'NotAllowedError');
         };
       });
-      await switcher.click();
+      await switcher.focus();
+      await page.keyboard.down('Enter');
+      await sheet.locator('.native-sheet-handle:focus').waitFor();
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      assert.ok(await sheet.locator('.native-sheet-panel').evaluate(panel =>
+        !panel.inert && !!panel.querySelector('.native-sheet-handle:focus')), '按住 Enter 打开远程设备列表后，抓手不会误关面板');
       await choice.getByText('待配对').waitFor();
       // 静态资源经 Service Worker 转发，在上下文拦住首次组件导入，保留真实扫码库。
       const pending = Promise.withResolvers();
@@ -207,8 +213,13 @@ try {
       const scanTarget = sheet.getByRole('button', { name: `扫码配对「${target.name}」` });
       await scanTarget.waitFor();
       assert.equal(await page.locator('.scanner-backdrop').count(), 0);
-      await sheet.getByRole('button', { name: '关闭设备列表' }).click();
+      await sheet.getByRole('button', { name: viewport.width === 402 ? '关闭面板' : '关闭设备列表', exact: true }).focus();
+      await page.keyboard.down('Enter');
       await sheet.waitFor({ state: 'hidden' });
+      assert.ok(await switcher.evaluate(button => button === document.activeElement), '关闭设备列表后回到切换电脑');
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      assert.equal(await sheet.count(), 0, '回焦时仍按住 Enter 不会重开设备列表');
       await script.continue();
       // 等同一模块完成求值和 Vue 更新，避免在下载刚放行时就断言没有弹窗。
       await page.evaluate(async url => {
@@ -223,7 +234,9 @@ try {
       assert.equal(await page.evaluate(() => window.cameraStarts), 0);
       assert.deepEqual(pairingRequests, []);
 
-      await switcher.click();
+      assert.ok(await switcher.evaluate(button => button === document.activeElement), '迟到的扫码组件不抢走入口焦点');
+      await page.keyboard.press('Enter');
+      await sheet.locator('.native-sheet-handle:focus').waitFor();
       await choice.click();
       const scanner = page.getByRole('dialog', { name: '扫码连接' });
       const retryCamera = scanner.getByRole('button', { name: '重试相机' });

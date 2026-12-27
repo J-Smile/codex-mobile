@@ -52,7 +52,7 @@ import { findStreamEntry, mergeStreamUpdate, useThreadStream } from './core/useT
 import { threadActive, useThreadCatalog, type ThreadCatalog } from './features/threads/useThreadCatalog';
 import { useAppUpdate } from './useAppUpdate';
 import { navigateDesktopHost } from './desktopHost';
-import DesktopPicker from './features/relay/DesktopPicker.vue';
+import DesktopPicker, { preventRepeatedPickerEnter } from './features/relay/DesktopPicker.vue';
 import { useDesktopUpgrade } from './features/settings/useDesktopUpgrade';
 import { Aim, ArrowDown, ArrowLeft, ArrowRight, Bell, ChatLineRound, Check, Close, Connection, DocumentAdd, EditPen, FolderOpened, FullScreen, Histogram, Loading, Microphone, Monitor, Moon, MoreFilled, Picture, Plus, Refresh, Search, Setting, Sunny, SwitchButton, VideoPause } from '@element-plus/icons-vue';
 import { ArrowLeft as DesktopArrowLeft, ArrowUpRight, ChartNoAxesColumn, ChevronDown, FolderOpen, MessageSquare, Mic, Monitor as DesktopMonitor, PanelLeft, PanelRight, Plus as DesktopPlus, Search as DesktopSearch, Settings, SlidersHorizontal, SquarePen } from '@lucide/vue';
@@ -2865,7 +2865,7 @@ onUnmounted(() => {
         <div v-if="desktopName" class="service-offline">
           <p v-if="loginFailureStatus === 401 || (loginError && desktopStatus !== 'offline')" class="login-failure" role="alert">{{ loginError }}</p>
           <p v-else-if="desktopStatus === 'offline'" class="offline-help">打开这台电脑上的 Codex Mobile，即可恢复连接。</p>
-          <button type="button" class="primary-button" aria-haspopup="dialog" :aria-expanded="!!devicePickerOpen" @click="emit('chooseDesktop')">切换电脑</button>
+          <button type="button" class="primary-button" aria-haspopup="dialog" :aria-expanded="!!devicePickerOpen" @keydown.enter="preventRepeatedPickerEnter" @click="emit('chooseDesktop')">切换电脑</button>
           <button v-if="loginFailureStatus !== 401 && (!booting || desktopStatus === 'offline')" type="button" class="secondary-button" :disabled="booting" @click="initializeConnection()">{{ booting ? '正在重试…' : '重试连接' }}</button>
         </div>
         <p v-else-if="booting" class="desktop-login-status" role="status"><Loading class="is-spin" aria-hidden="true" />正在连接…</p>
@@ -2895,7 +2895,7 @@ onUnmounted(() => {
           <button v-if="archivedCatalog" ref="archiveToggle" type="button" class="icon-button" aria-label="返回聊天" :title="desktopWorkspace ? '返回聊天' : undefined" @keydown.enter="$event.repeat && $event.preventDefault()" @click="switchCatalog(false)"><component :is="desktopWorkspace ? DesktopArrowLeft : ArrowLeft" aria-hidden="true" /></button>
           <button v-else :disabled="!capabilities.create" title="新建聊天" type="button" class="navigation-create" @keydown.enter="preventRepeatedFilterEnter" @click="startNewChat()"><SquarePen v-if="desktopWorkspace" aria-hidden="true" /><Plus v-else aria-hidden="true" /><span>新聊天</span></button>
         </div>
-        <button v-if="desktopName && !desktopWorkspace" type="button" class="desktop-switch" :title="desktopName" :aria-expanded="!!devicePickerOpen" @click="emit('chooseDesktop')" aria-haspopup="dialog" aria-label="切换电脑">
+        <button v-if="desktopName && !desktopWorkspace" type="button" class="desktop-switch" :title="desktopName" :aria-expanded="!!devicePickerOpen" @keydown.enter="preventRepeatedPickerEnter" @click="emit('chooseDesktop')" aria-haspopup="dialog" aria-label="切换电脑">
           <Monitor aria-hidden="true" />
           <span>{{ desktopName }}</span>
           <ArrowDown class="desktop-switch-chevron" aria-hidden="true" />
@@ -2926,7 +2926,7 @@ onUnmounted(() => {
       <ThreadBrowser v-if="!archivedCatalog" key="normal" :catalog="normalCatalog" :recent-question="recentQuestion" :active="listVisible" :project="filterProject" :unassigned="filterProjectId === '__unassigned__'" :selected-id="view === 'chat' ? selectedId : ''" :desktop="desktopWorkspace" :projects="projects" :can-create="!!capabilities.create" v-model:pinned-open="pinnedOpen" @select="returnToSearch = false; openThread($event)" @manage="manageFromList" @create="startNewChat()" @all="showAllProjects" />
       <ThreadBrowser v-else key="archived" :catalog="archiveCatalog" :active="listVisible" archived :project="filterProject" :unassigned="filterProjectId === '__unassigned__'" :selected-id="view === 'chat' ? selectedId : ''" :desktop="desktopWorkspace" :projects="projects" @select="returnToSearch = false; openThread($event)" @manage="manageFromList" @all="showAllProjects" />
       <footer class="navigation-footer">
-        <button v-if="desktopClient && view !== 'chat'" class="navigation-connection desktop-switch" type="button" aria-haspopup="dialog" :aria-expanded="localPickerOpen || !!devicePickerOpen" aria-label="切换电脑" @click="openDesktopPicker">
+        <button v-if="desktopClient && view !== 'chat'" class="navigation-connection desktop-switch" type="button" aria-haspopup="dialog" :aria-expanded="localPickerOpen || !!devicePickerOpen" aria-label="切换电脑" @keydown.enter="preventRepeatedPickerEnter" @click="openDesktopPicker">
           <span class="connection-dot" :class="{ online: !catalogError }" aria-hidden="true"></span><span class="navigation-device" :title="navigationConnectionLabel">{{ desktopName || '本机' }}</span><ChevronDown class="desktop-switch-chevron" aria-hidden="true" />
         </button>
         <span v-else class="navigation-connection" role="status"><span :class="['connection-dot', { online: !catalogError && (view !== 'chat' || !selectedId || streamStatus === 'connected') }]" aria-hidden="true"></span><span v-if="desktopWorkspace" class="navigation-device" :title="navigationConnectionLabel">{{ desktopName || '本机' }}</span><span :class="{ 'sr-only': desktopWorkspace }">{{ navigationConnectionLabel }}</span></span>
@@ -2968,7 +2968,7 @@ onUnmounted(() => {
             </div>
           </div>
           <button v-if="desktopWorkspace" type="button" class="desktop-switch chat-host" :title="desktopName || '本机'" :aria-label="desktopClient || desktopName ? '切换电脑' : '本机连接设置'" aria-haspopup="dialog" :aria-expanded="desktopClient || desktopName ? localPickerOpen || !!devicePickerOpen : settingsOpen"
-            @keydown.enter="!desktopClient && !desktopName && $event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()"
+            @keydown.enter="preventRepeatedPickerEnter"
             @click="desktopClient || desktopName ? openDesktopPicker() : openSettings($event)"><DesktopMonitor aria-hidden="true" /><span>{{ desktopName || '本机' }}</span><ChevronDown class="desktop-switch-chevron" aria-hidden="true" /></button>
           <div class="header-actions glass-control">
             <button v-if="newOutput && latestInHeader" ref="latestButton" type="button" class="icon-button" aria-label="回到最新消息" @mousedown.prevent @pointerup="jumpToLatest" @click="jumpToLatest"><ArrowDown /></button>

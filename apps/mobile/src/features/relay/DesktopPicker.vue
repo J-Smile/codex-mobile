@@ -1,3 +1,13 @@
+<script lang="ts">
+export function preventRepeatedPickerEnter(event: KeyboardEvent) {
+  if (!event.repeat || event.isComposing || event.keyCode === 229) return;
+  const button = event.target;
+  if (button instanceof HTMLButtonElement && (button === event.currentTarget || button.classList.contains('native-sheet-handle'))) {
+    event.preventDefault();
+  }
+}
+</script>
+
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue';
 import { Close, Refresh } from '@element-plus/icons-vue';
@@ -83,12 +93,13 @@ function choose(computer: Computer) {
 </script>
 
 <template>
-  <NativeSheet :open="open" labelledby="desktop-picker-title" panel-class="settings-modal app-settings" @close="emit('close')">
+  <NativeSheet :open="open" labelledby="desktop-picker-title" panel-class="settings-modal app-settings"
+    @keydown.enter="preventRepeatedPickerEnter" @close="emit('close')">
     <div class="modal-heading">
       <h2 id="desktop-picker-title">切换电脑</h2>
       <button v-if="!computers" type="button" class="icon-button refresh" :aria-disabled="loading || undefined"
         aria-label="刷新电脑列表" @click="refresh"><Refresh :class="{ 'is-spin': loading }" /></button>
-      <button class="icon-button" type="button" aria-label="关闭设备列表" @click="emit('close')"><Close /></button>
+      <button class="icon-button" type="button" aria-label="关闭设备列表" @keydown.enter="preventRepeatedPickerEnter" @click="emit('close')"><Close /></button>
     </div>
     <p v-if="error || message" class="note error-text" role="alert">{{ error || message }}</p>
     <p v-else-if="pending" class="note muted" role="status">在已配对的手机上打开 Codex Mobile，保持「{{ pending.name }}」在线即可同步。</p>

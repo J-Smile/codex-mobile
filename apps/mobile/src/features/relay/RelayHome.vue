@@ -11,7 +11,7 @@ import { useBrowserTheme } from '../../browserChrome';
 import { createPhoneIdentity, RelayConnection } from './connection';
 import DesktopApprovalStatus from './DesktopApprovalStatus.vue';
 import RelayDeviceRow from './RelayDeviceRow.vue';
-import DesktopPicker from './DesktopPicker.vue';
+import DesktopPicker, { preventRepeatedPickerEnter } from './DesktopPicker.vue';
 import RelayServerLatency from './RelayServerLatency.vue';
 import RelayWelcomePreview from './RelayWelcomePreview.vue';
 import { requestDesktopApproval } from './desktopApproval';
@@ -761,7 +761,8 @@ onUnmounted(() => {
     :computers="pickerComputers"
     :server-latency="serverLatency" :current="active?.id" :message="desktopPickerMessage"
     @select="switchRemote" @local="returnToLocal" @close="active ? closePicker() : returnToLocal()" />
-  <NativeSheet v-else-if="account || binding" :open="pickerOpen || !!binding" :labelledby="binding ? 'binding-title' : 'desktop-picker-title'" panel-class="settings-modal app-settings" @close="closePicker">
+  <NativeSheet v-else-if="account || binding" :open="pickerOpen || !!binding" :labelledby="binding ? 'binding-title' : 'desktop-picker-title'" panel-class="settings-modal app-settings"
+    @keydown.enter="active && !binding && preventRepeatedPickerEnter($event)" @close="closePicker">
     <template v-if="binding">
       <div class="modal-heading"><h2 id="binding-title">绑定「{{ binding?.name }}」</h2><button class="icon-button" type="button" aria-label="取消绑定" @click="closePicker"><Close /></button></div>
       <p class="relay-binding-description">绑定到{{ accountLabel || '你的账号' }}后，手机可以访问这台电脑，账号中的电脑也可以互相访问对话和文件。</p>
@@ -771,7 +772,7 @@ onUnmounted(() => {
     <template v-else>
       <div class="modal-heading relay-sheet-heading">
         <h2 id="desktop-picker-title">{{ active ? '切换电脑' : '电脑' }}</h2>
-        <button class="icon-button" type="button" aria-label="关闭设备列表" @click="closePicker"><Close /></button>
+        <button class="icon-button" type="button" aria-label="关闭设备列表" @keydown.enter="active && preventRepeatedPickerEnter($event)" @click="closePicker"><Close /></button>
       </div>
       <p v-if="error" ref="pickerFeedback" class="relay-feedback relay-picker-feedback error-text" tabindex="-1" autofocus role="alert">{{ error }}</p>
       <RelayServerLatency class="relay-picker-latency" :sample="serverLatency" />

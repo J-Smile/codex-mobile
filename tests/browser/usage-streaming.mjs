@@ -453,9 +453,14 @@ try {
     if (viewport.width >= 1000) {
       const entry = page.url();
       const switcher = page.getByRole('button', { name: '切换电脑', exact: true });
-      await switcher.click();
       const sheet = page.getByRole('dialog', { name: '切换电脑' });
-      await sheet.waitFor();
+      await switcher.focus();
+      await page.keyboard.down('Enter');
+      await sheet.locator('.native-sheet-handle:focus').waitFor();
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      assert.ok(await sheet.locator('.native-sheet-panel').evaluate(panel =>
+        !panel.inert && !!panel.querySelector('.native-sheet-handle:focus')), '按住 Enter 打开本机设备列表后，抓手不会误关面板');
       const directory = { desktops: [
         { id: 'b'.repeat(64), name: '工作电脑', online: true, paired: true },
         { id: 'c'.repeat(64), name: '家里电脑', online: false, paired: false },
@@ -489,6 +494,7 @@ try {
       await page.screenshot({ path: path.join(output, 'chat-switch-computers.png') });
       await page.keyboard.press('Escape');
       await sheet.waitFor({ state: 'hidden' });
+      assert.ok(await switcher.evaluate(button => button === document.activeElement), 'Escape 关闭设备列表后回到切换电脑');
       await reply({ error: '迟到的目录响应' });
       assert.equal(await sheet.isVisible(), false);
       assert.equal(page.url(), entry);
