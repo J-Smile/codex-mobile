@@ -2129,7 +2129,8 @@ try {
   ]) {
     const desktop = entry === 'desktop';
     const mobile = entry === 'mobile';
-    Object.assign(capabilities, { native: true, interactions: true, asyncReplies: true, queue: true, queueEdit: true });
+    // 每个尺寸从官方队列开始，避免上一组在撤权或代排时失败后影响下一组。
+    capabilities = { ...sharedCapabilities, native: true, asyncReplies: true };
     const question = id => ({ id, turnId: 'interaction-turn', kind: 'questions', title: '问题', message: '', replySupported: true,
       questions: [{ id: 'answer', question: id === 'first' ? '先处理哪个细节？' : '第二项需要补充什么？', options: [] }] });
     const reference = '[引用聊天](codex://threads/reference-chat)\n\n';
@@ -2294,8 +2295,10 @@ try {
       await page.getByRole('menuitem', { name: '下移消息', exact: true }).click();
       await page.locator('.queue-row').first().getByText('保留队列顺序').waitFor();
       const sendNow = page.getByRole('button', { name: '立即发送第 2 条消息', exact: true });
+      // 从首次点击前连续计数，避免漏掉原行移除、换版或切换发送方式之间的请求。
       const beforeSend = queueCalls().length;
-      const sendCalls = start => queueCalls().slice(start).map(call => [call.method, call.input]);
+      const beforeDraft = state.calls.length;
+      const sendCalls = () => queueCalls().slice(beforeSend).map(call => [call.method, call.input]);
       const write = ['POST', { action: 'send', messageId: 'new-row', revision: state.queue.revision }];
       state.timeoutQueueSend = true;
       await sendNow.click();
@@ -2306,6 +2309,7 @@ try {
       assert.ok(await firstSend.isEnabled(), '其他消息仍可发送');
       // 跳过 Playwright 的可用性等待，让浏览器处理对禁用按钮的再次点击。
       await sendNow.click({ force: true });
+      assert.deepEqual(sendCalls(), [write], '手动重读前不自动读取或重复发送');
       const queueReload = timeout.getByRole('button', { name: '重新读取', exact: true });
       if (mobile) await queueReload.click();
       else {
@@ -2319,11 +2323,13 @@ try {
       }
       await page.locator('.queue-row').nth(1).locator('.queue-send:enabled').waitFor();
       if (!mobile) await page.setViewportSize(viewport);
-      assert.deepEqual(sendCalls(beforeSend), [write, ['GET', null]], '再次点击未重发，手动重读只取一次同版快照');
+      const expected = [write, ['GET', null]];
+      assert.deepEqual(sendCalls(), expected, '再次点击未重发，手动重读只取一次同版快照');
       state.timeoutQueueSend = false;
       await sendNow.click();
       await page.waitForFunction(() => document.querySelectorAll('.queue-row').length === 1);
-      assert.deepEqual(sendCalls(beforeSend), [write, ['GET', null], write], '同版快照恢复后手动重试才追加一次写入');
+      expected.push(write);
+      assert.deepEqual(sendCalls(), expected, '同版快照恢复后手动重试才追加一次写入');
       assert.equal(state.turns.at(-1).items.at(-1).id, 'new-row');
       assert.equal(state.queue.messages[0].id, 'bridge-next');
 
@@ -2339,7 +2345,6 @@ try {
         publish();
         await rows.first().getByText(original.prompt, { exact: true }).waitFor();
         const originalButton = await rows.first().locator('.queue-send').elementHandle();
-        const start = queueCalls().length;
         state.timeoutQueueSend = true;
         await originalButton.click();
         await timeout.waitFor();
@@ -2361,8 +2366,8 @@ try {
         await rows.first().getByText(other.prompt, { exact: true }).waitFor();
         await read.fulfill({ response });
         assert.equal(await read.request().response(), null, '实时快照中止旧版重读');
-        const expected = [['POST', { action: 'send', messageId, revision }], ['GET', null]];
-        assert.deepEqual(sendCalls(start), expected, '旧操作与迟到读取不能追加写入');
+        expected.push(['POST', { action: 'send', messageId, revision }], ['GET', null]);
+        assert.deepEqual(sendCalls(), expected, '旧操作与迟到读取不能追加写入');
         assert.ok(await rows.first().locator('.queue-send').evaluate((button, previous) => button !== previous && !button.disabled,
           originalButton), '替补到首位的是另一条消息的可用入口');
         if (removed) {
@@ -2374,7 +2379,8 @@ try {
           assert.ok(await current.evaluate((button, previous) => button === previous, originalButton));
           await current.click();
           await current.waitFor({ state: 'detached' });
-          assert.deepEqual(sendCalls(start), [...expected, ['POST', { action: 'send', messageId, revision: liveRevision }]]);
+          expected.push(['POST', { action: 'send', messageId, revision: liveRevision }]);
+          assert.deepEqual(sendCalls(), expected);
           assert.equal(state.turns.at(-1).items.at(-1).content[0].text, updated.prompt);
         }
         await originalButton.dispose();
@@ -2390,8 +2396,6 @@ try {
       state.removalFailure = { message: '消息已发送，移除队列失败；再次操作只会重试移除。' };
       publish();
       await rows.getByText(delivered.prompt, { exact: true }).waitFor();
-      const startRemoval = queueCalls().length;
-      const beforeDraft = state.calls.length;
       const removalWrite = ['POST', { action: 'send', messageId: delivered.id, revision: state.queue.revision }];
       await field.fill('另写的草稿');
       if (mobile) await firstSend.tap();
@@ -2404,7 +2408,8 @@ try {
       await page.keyboard.press('End');
       await page.keyboard.insertText('继续编辑');
       assert.equal(await field.innerText(), '另写的草稿继续编辑');
-      assert.deepEqual(sendCalls(startRemoval), [removalWrite], '移除失败和改稿不自动重试');
+      expected.push(removalWrite);
+      assert.deepEqual(sendCalls(), expected, '移除失败和改稿不自动重试');
       if (mobile) await firstSend.tap();
       else {
         await removalError.getByRole('button', { name: '重新读取' }).focus();
@@ -2413,8 +2418,10 @@ try {
         await page.keyboard.press('Enter');
       }
       await page.locator('.message-queue').waitFor({ state: 'hidden' });
-      assert.deepEqual(sendCalls(startRemoval), [removalWrite, removalWrite]);
-      assert.equal(state.calls.slice(beforeDraft).some(call => call.path.endsWith('/messages')), false, '重试移除不投递普通草稿');
+      expected.push(removalWrite);
+      assert.deepEqual(sendCalls(), expected, '重试移除只增加一次同体写入');
+      assert.equal(state.calls.slice(beforeDraft).filter(call => call.path.endsWith('/messages')).length, 1,
+        '全程只有发送方式菜单明确提交一次普通草稿，队列重读和重试均不投递草稿');
       assert.equal(await field.innerText(), '另写的草稿继续编辑', '手动重试移除不清空普通草稿');
       state.removalFailure = null;
       // 结束编辑，继续验证空闲时新请求会自动展开。
