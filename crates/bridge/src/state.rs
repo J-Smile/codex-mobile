@@ -58,31 +58,31 @@ pub(crate) fn defer_snapshot(snapshot: &mut Value, previous: Option<&Value>) {
                     Some((
                         version.to_owned(),
                         prefix.encode_utf16().count(),
-                        text[prefix.len()..].to_owned(),
+                        &text[prefix.len()..],
                     ))
                 });
                 let (version, length, tail) = retained.unwrap_or_else(|| {
                     (
                         format!("text:{}:{}", text.len(), crate::digest(text)),
                         text.encode_utf16().count(),
-                        String::new(),
+                        "",
                     )
                 });
-                let preview = text.chars().take(2048).collect::<String>();
-                item["text"] = json!(preview);
-                item["deferredText"] = json!({"version":version,"length":length,"tail":tail});
+                let deferred_text = json!({"version":version,"length":length,"tail":tail});
+                item["text"] = Value::String(text.chars().take(2048).collect());
+                item["deferredText"] = deferred_text;
                 item["detailsAvailable"] = json!(true);
-                item["detailVersion"] = json!(version);
+                item["detailVersion"] = Value::String(version);
             } else if item["type"] == "userMessage" && json_byte_len(&item["content"]) > 16 * 1024 {
                 let version = format!("body:{}", crate::digest(item.to_string()));
                 for part in item["content"].as_array_mut().into_iter().flatten() {
                     if let Some(text) = part["text"].as_str() {
-                        part["text"] = json!(text.chars().take(2048).collect::<String>());
+                        part["text"] = Value::String(text.chars().take(2048).collect());
                     }
                 }
                 item["deferredBody"] = json!(true);
                 item["detailsAvailable"] = json!(true);
-                item["detailVersion"] = json!(version);
+                item["detailVersion"] = Value::String(version);
             }
         }
     }
