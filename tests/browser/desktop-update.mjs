@@ -1840,6 +1840,57 @@ try {
   assert.equal(await statusCount(), beforeRelease + 2, '两轮状态读取已带回说明，展开和折叠不额外查询');
   results.push({ id: 'UPDATE-012', scenario: 'collapsed-release-refreshes-same-version-notes-and-clears-date', status: 'passed' });
 
+  await releaseSummary.click();
+  const checkUpdate = settings.locator('#check-update');
+  const install = settings.locator('#apply-update');
+  const installError = '合成切换版本失败';
+  const beforeInstall = await settings.evaluate(() => window.updateFixture.calls.length);
+  const prepareUpdate = async () => {
+    await checkUpdate.click();
+    await settings.evaluate(() => {
+      const fixture = window.updateFixture;
+      fixture.status.update = { phase: 'ready', version: '0.3.29', message: '更新已下载并通过校验。' };
+      fixture.resolve(structuredClone(fixture.status));
+    });
+    await install.waitFor();
+    assert.equal(await install.isEnabled(), true);
+  };
+  await prepareUpdate();
+  const beforeApply = await statusCount();
+  await settings.evaluate(message => {
+    const fixture = window.updateFixture;
+    fixture.hold = 'apply_update';
+    fixture.failure = 'apply_update';
+    fixture.failureMessage = message;
+  }, installError);
+  await install.click();
+  assert.equal(await install.getAttribute('aria-busy'), 'true');
+  assert.equal(await install.isDisabled(), true);
+  assert.equal(await checkUpdate.isDisabled(), true);
+  await install.evaluate(button => button.click());
+  await settings.clock.runFor(5000);
+  assert.equal(await statusCount(), beforeApply, '安装命令在途时暂停状态轮询');
+  await settings.evaluate(message => {
+    const fixture = window.updateFixture;
+    fixture.status.update = { phase: 'error', message };
+    fixture.finish();
+  }, installError);
+  const installNotice = settings.locator('#settings-updates #notice.error-text');
+  await installNotice.waitFor();
+  assert.equal(await installNotice.innerText(), installError);
+  assert.equal(await install.getAttribute('aria-busy'), null);
+  // 记录下一次宿主回读前能否再次安装，不把旧版本按钮仍可点击定为要求。
+  const retryEnabledBeforeRead = await install.isVisible() && await install.isEnabled();
+  await settings.clock.runFor(2500);
+  assert.equal(await settings.locator('#update-status.error-text').innerText(), installError);
+  assert.equal(await install.isVisible(), false);
+  assert.equal(await checkUpdate.isEnabled(), true);
+  await prepareUpdate();
+  assert.equal(await installNotice.isVisible(), false);
+  assert.deepEqual(await settings.evaluate(start => window.updateFixture.calls.slice(start), beforeInstall),
+    ['check_update', 'apply_update', 'status', 'check_update'], '一次安装失败后手动检查只恢复安装入口，不自动安装');
+  results.push({ id: 'UPDATE-004', scenario: 'install-failure-refresh-and-manual-recheck', retryEnabledBeforeRead, status: 'passed' });
+
   await settings.goto(origin);
   await settings.locator('.boot').waitFor({ state: 'detached' });
   await openSettings();
