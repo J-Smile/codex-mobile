@@ -523,6 +523,33 @@ try {
         await checkPagingFromFooter();
         await checkSearchShortcut();
 
+        // 同一普通网页调宽，滚轮只移动视口，管理仍跟随键盘选中的聊天。
+        const beforeResize = state.windows.length;
+        for (const width of [1280, 1440]) {
+          const index = Number(await focusedRow.getAttribute('data-row-index'));
+          await page.setViewportSize({ width, height: 900 });
+          assert.ok(await page.evaluate(() => location.pathname === '/' && !location.search
+            && !document.documentElement.matches('[data-desktop-workspace], [data-desktop-client]')
+            && !navigator.maxTouchPoints && matchMedia('(hover: hover) and (pointer: fine)').matches));
+          await checkFocusedRow(list, rows[index].title);
+          await focusedRow.hover();
+          await list.locator('.browser-thread:hover').getByText(rows[index].title, { exact: true }).waitFor();
+          const top = await list.evaluate(el => el.scrollTop);
+          await page.mouse.wheel(0, await focusedRow.evaluate(row => row.offsetHeight * 2));
+          await page.waitForFunction(previous => document.querySelector('.navigation-pane .browser-list').scrollTop > previous, top);
+          await checkFocusedRow(list, rows[index].title);
+          await page.keyboard.press('ArrowDown');
+          const next = rows[index + 1];
+          await checkFocusedRow(list, next.title);
+          await openManagement(next, 'Shift+F10');
+          await closeManagement(next);
+          assert.ok(await list.evaluate(el => [document.documentElement, el.closest('.navigation-pane'), el]
+            .every(area => area.scrollWidth <= area.clientWidth + 1)), width + 'px 的网页和聊天目录不横向溢出');
+          assert.equal(state.windows.length, beforeResize, '调宽、滚轮和键盘管理不增加目录订阅');
+          assert.equal(state.threadStreams, 0, '从悬停切回键盘管理不打开正文');
+        }
+        await page.setViewportSize(viewport);
+
         // 选择第二条，确保关闭嵌套管理后没有回到搜索框或第一条结果。
         const beforeSearch = state.windows.length;
         await page.getByRole('button', { name: '搜索聊天', exact: true }).press('Enter');
