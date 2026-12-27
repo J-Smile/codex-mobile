@@ -6,14 +6,14 @@ import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { setImmediate } from 'node:timers/promises';
 import ts from 'typescript';
-import { computed, effectScope, isReactive, nextTick, reactive, ref, shallowRef, toRaw, watch } from 'vue';
+import { computed, createRenderer, effectScope, h, isReactive, nextTick, onScopeDispose, reactive, ref, shallowRef, toRaw, watch } from 'vue';
 import { threadUrl } from '../../apps/mobile/src/api.ts';
 import { mergeStreamUpdate, useThreadStream } from '../../apps/mobile/src/core/useThreadStream.ts';
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
 import { threadActive } from '../../apps/mobile/src/features/threads/useThreadCatalog.ts';
 import { InteractionReplyState } from '../../apps/mobile/src/features/conversation/interactions.ts';
-import { chatCreationRequestText, isVisibleConversationItem } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
-import { captureReadingPlace, restoreReadingPlace, useConversationHistory } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
+import { chatCreationRequestText, isVisibleConversationItem, navigationMessages } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { captureReadingPlace, restoreReadingPlace, useConversationHistory, useConversationItemDetail } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 import { delegationPrompt, subagentTargets } from '../../apps/mobile/src/features/composer/subagentDelegation.ts';
 
@@ -47,6 +47,7 @@ declarations.add('canReplyToInteraction');
 declarations.add('reviewRequests');
 for (const name of ['threadCwd', 'livePresentation', 'turnPresentation', 'deferredTurnCount']) declarations.add(name);
 methods.add('knownThread');
+methods.add('recentQuestion');
 methods.add('operationLabel');
 for (const name of ['onPageVisibility', 'retryDesktopConnection', 'loadOperations']) methods.add(name);
 for (const name of ['previewRefresh', 'operationCheck', 'operationsReady', 'unresolvedOperations']) declarations.add(name);
@@ -198,7 +199,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
       observe(element) { element.resize = this.notify; }
       disconnect() {}
     },
-    composeDraftContext, splitDraftContext, chatCreationRequestText, isVisibleConversationItem,
+    composeDraftContext, splitDraftContext, chatCreationRequestText, isVisibleConversationItem, navigationMessages,
     location: { origin: 'https://example.test' },
     getComputedStyle: () => ({ paddingLeft: '0px' }),
     messageQueue: { acceptSnapshot: (...args) => queueSnapshots.push(args) },
@@ -486,6 +487,90 @@ test('手机收起委派面板后不扫描历史，重开和桌面面板显示�
   assert.deepEqual(app.delegationTargets.value, []);
   app.chatMenu.value = true;
   assert.deepEqual(ids(app.delegationTargets.value), ['agent-chat']);
+});
+
+test('桌面普通目录倒查最后一个可显示的提问，切聊天后同编号详情按聊天和版本取用', async t => {
+  const { app, scope } = conversationStreamFixture(t);
+  app.props.desktopWorkspace = true;
+  window.location = new URL('https://example.test/');
+  window.history = { replaceState(state) { this.state = state; } };
+
+  // 让 openThread 保存实际阅读帧，详情从子组件按 ItemView 的键写入同一份缓存。
+  let detail;
+  const Question = {
+    setup() {
+      detail = useConversationItemDetail(() => JSON.stringify([app.selectedId.value, 'last']));
+      return () => null;
+    },
+  };
+  const page = createRenderer({ createComment: () => ({}), insert() {}, remove() {} }).createApp({
+    setup() {
+      Object.assign(app.conversationHistory, useConversationHistory(app.conversationHistory));
+      return () => h(Question);
+    },
+  });
+  scope.run(() => onScopeDispose(() => page.unmount()));
+  page.mount({});
+
+  const recent = t.mock.method(app.conversationHistory, 'recentTurns');
+  const loaded = t.mock.method(app.conversationHistory, 'loadedItem');
+  const question = (id, text) => ({ id, type: 'userMessage', content: [{ type: 'text', text }] });
+  const earlier = [question('old', '更早的长提问'.repeat(2000))];
+  let earlierReads = 0;
+  function questionHistory(preview, detailVersion = 'v1') {
+    const deferred = { detailsAvailable: true, detailVersion, deferredBody: true };
+    return [
+      { id: 'older', status: 'completed', get items() { earlierReads++; return earlier; } },
+      { id: 'questions', status: 'completed', items: [
+        { ...question('first', '同轮第一问'), ...deferred },
+        { ...question('last', preview), ...deferred },
+        question('blank', '   '),
+      ] },
+      { id: 'latest', status: 'completed', items: [{ id: 'reply', type: 'agentMessage', text: '末轮仅有回复',
+        detailsAvailable: true, detailVersion, deferredText: { version: detailVersion, tail: '' } }] },
+    ];
+  }
+  function check(threadId, expected) {
+    earlierReads = 0;
+    recent.mock.resetCalls();
+    loaded.mock.resetCalls();
+    assert.equal(app.recentQuestion(threadId), expected);
+    assert.equal(earlierReads, 0, '命中后不再访问更早的长提问');
+    assert.ok(recent.mock.callCount() <= (threadId === app.selectedId.value ? 0 : 1), '仅离开的聊天需要查询阅读帧');
+    assert.ok(loaded.mock.callCount() <= (expected === undefined ? 0 : 2), '最多读取命中轮的两个延迟提问');
+    for (const { arguments: [owner, item] } of loaded.mock.calls) {
+      assert.equal(owner, threadId);
+      assert.equal(item.type, 'userMessage');
+    }
+  }
+
+  app.turns.value = questionHistory('甲预览');
+  check('unopened', undefined);
+  check('child', '甲预览');
+  const firstLine = '长提问'.repeat(39);
+  detail.save({ id: 'last', type: 'userMessage', content: [
+    { type: 'text', text: firstLine }, { type: 'inputText', text: '📌后面的正文'.repeat(500) },
+  ] }, 'v1');
+  const excerpt = firstLine + '\n📌';
+  check('child', excerpt);
+
+  app.openThread({ id: 'parent', title: '乙' });
+  await nextTick();
+  assert.equal(app.selectedId.value, 'parent');
+  app.turns.value = questionHistory('乙预览');
+  check('parent', '乙预览');
+  detail.save(question('last', '乙全文'), 'v1');
+  check('parent', '乙全文');
+  check('child', excerpt);
+
+  app.turns.value = questionHistory('乙新版预览', 'v2');
+  check('parent', '乙新版预览');
+  app.openThread({ id: 'child', title: '甲' });
+  await settled();
+  assert.equal(app.selectedId.value, 'child');
+  check('parent', '乙新版预览');
+  check('child', excerpt);
+  assert.deepEqual(app.submissions.calls, [], '预览最近提问不请求详情');
 });
 
 test('切聊天沿用搜索、归档和普通目录的优先顺序', t => {
