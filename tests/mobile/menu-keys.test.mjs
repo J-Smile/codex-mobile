@@ -14,21 +14,23 @@ test.beforeEach(t => {
 });
 
 function menuFixture(t, disabled, onKeydown = menuKeys) {
-  const buttons = disabled.map(value => ({
-    disabled: value,
-    focus() { document.activeElement = this; },
-    click() { assert.fail('键盘导航不应触发菜单操作'); },
-  }));
   const menu = {
     querySelectorAll(selector) {
       assert.equal(selector, 'button:not(:disabled)');
       return buttons.filter(button => !button.disabled);
     },
   };
+  const buttons = disabled.map(value => ({
+    tagName: 'BUTTON',
+    parentElement: menu,
+    disabled: value,
+    focus() { document.activeElement = this; },
+    click() { assert.fail('键盘导航不应触发菜单操作'); },
+  }));
   document.activeElement = menu;
   function press(key, expected, handled = true) {
     const preventDefault = t.mock.fn();
-    onKeydown({ key, currentTarget: menu, preventDefault });
+    onKeydown({ key, currentTarget: menu, target: document.activeElement, preventDefault });
     assert.equal(document.activeElement, expected, key);
     assert.equal(preventDefault.mock.callCount(), handled ? 1 : 0, key);
   }
@@ -156,6 +158,23 @@ test('关闭、激活、切换焦点和普通输入按键留给菜单调用方�
   buttons[1].focus();
   for (const key of ['Escape', 'Enter', ' ', 'Tab', 'ArrowLeft', 'ArrowRight', 'a']) {
     press(key, buttons[1], false);
+  }
+});
+
+test('按住 Enter 打开菜单后只阻止菜单按钮重复激活，方向键仍可连按', t => {
+  const { menu, buttons, press } = menuFixture(t, [false, true, false], event => menuKeys({ ...event, repeat: true }));
+  const [edit, , move] = buttons;
+  edit.focus();
+  press('Enter', edit);
+  press('ArrowDown', move);
+  press('Enter', move);
+  press(' ', move, false);
+  press('Escape', move, false);
+  const input = { tagName: 'INPUT', parentElement: menu };
+  const nestedButton = { tagName: 'BUTTON', parentElement: { parentElement: menu } };
+  for (const target of [menu, input, nestedButton]) {
+    document.activeElement = target;
+    press('Enter', target, false);
   }
 });
 

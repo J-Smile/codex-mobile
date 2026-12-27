@@ -37,6 +37,15 @@ function focusedAndReachable(element) {
     && element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
 }
 
+async function openMenuWithHeldEnter(page, trigger, firstItem) {
+  await trigger.focus();
+  await page.keyboard.down('Enter');
+  assert.ok(await firstItem.evaluate(button => button === document.activeElement), '菜单打开后首个操作已持焦');
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  assert.ok(await firstItem.evaluate(focusedMenuItemVisible), '按住 Enter 不触发刚聚焦的菜单操作');
+}
+
 async function checkSendChoiceRecovery(page, field, hasTouch) {
   const draft = await field.innerText();
   const messageCalls = () => state.calls.filter(call => call.path.endsWith('/messages'));
@@ -2046,9 +2055,8 @@ try {
       assert.equal(await page.locator('.chat-pane').evaluate(element => getComputedStyle(element).borderRadius), '12px 0px 0px 12px', '聊天面板在各窗口尺寸保持相同左侧圆角');
       assert.equal(await page.locator('form.composer').evaluate(element => getComputedStyle(element).borderRadius), '16px', '桌面输入框使用紧凑圆角');
       const more = page.getByRole('button', { name: '第 2 条消息更多操作', exact: true });
-      await more.press('Enter');
       const menu = page.getByRole('menu', { name: '待执行消息操作', exact: true });
-      await menu.waitFor();
+      await openMenuWithHeldEnter(page, more, menu.getByRole('menuitem', { name: '编辑消息' }));
       if (viewport.width === 880) for (const button of await menu.getByRole('menuitem').all()) assert.ok((await button.boundingBox()).height >= 44, '浮层菜单触摸高度达到 44px');
       await page.keyboard.press('ArrowDown');
       assert.ok(await menu.getByRole('menuitem', { name: '上移消息' }).evaluate(focusedMenuItemVisible), '下移焦点后上移消息操作完整可见');
@@ -2292,7 +2300,8 @@ try {
         ] }] };
       const panel = page.locator('.pending-interaction');
       if (nextThread) {
-        await page.getByRole('button', { name: '更多操作', exact: true }).press('Enter');
+        await openMenuWithHeldEnter(page, page.getByRole('button', { name: '更多操作', exact: true }),
+          page.getByRole('menuitem', { name: '添加照片', exact: true }));
         await page.getByRole('menuitemradio', { name: '目标', exact: true }).press('Enter');
         const goal = page.locator('.composer-popover .goal-content');
         await goal.locator('textarea:focus').waitFor();

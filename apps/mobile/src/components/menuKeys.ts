@@ -1,6 +1,12 @@
 export function menuKeys(event: KeyboardEvent) {
-  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
   const menu = event.currentTarget as HTMLElement;
+  if (event.key === 'Enter' && event.repeat) {
+    // 打开菜单的回车还没松开时，焦点已移到首个可用操作。
+    const item = event.target as HTMLElement;
+    if (item.parentElement === menu && item.tagName === 'BUTTON') event.preventDefault();
+    return;
+  }
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
   const buttons = [...menu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
   if (!buttons.length) return;
   const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
