@@ -227,16 +227,16 @@ test('Tab 滚到补页重试后先停用再收到滚动通知，返回保留位�
   const f = fixture(t, { desktop: true });
   await vue.nextTick();
   const height = f.element.clientHeight;
-  const bottom = f.element.scrollHeight - height;
-  f.element.scrollTop = bottom;
+  const retryTop = f.element.scrollHeight - height;
+  const previousTop = retryTop - 134;
+  f.element.scrollTop = previousTop;
   f.app.onScroll();
   assert.equal(f.loaded(), 1);
   f.catalog.error.value = '补页失败';
   await vue.nextTick();
-  assert.equal(f.catalog.position.value, bottom);
+  assert.equal(f.catalog.position.value, previousTop);
 
   // 首次 Tab 滚到错误区，通知还没到就打开搜索。再次打开时列表已隐藏，读到的高度和位置都为零。
-  const retryTop = bottom + 134;
   for (const [clientHeight, scrollTop] of [[height, retryTop], [0, 0]]) {
     f.element.clientHeight = clientHeight;
     f.element.scrollTop = scrollTop;
