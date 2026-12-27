@@ -80,6 +80,42 @@ test('UPDATE-003 旧桌面checking仍可等待，失败释放状态后允许用�
   assert.equal(f.upgrade.upgrading.value, false);
 });
 
+test('UPDATE-006 提交超时后首次同版空闲只报未确认，手动重试才再次提交', async t => {
+  const version = '0.3.28';
+  const f = fixture(t, call => {
+    if (call.method === 'GET') return Response.json({ version, update: { phase: 'idle', message: '' } });
+    if (f.calls.length > 1) return Response.json({ ok: true }, { status: 202 });
+    return new Promise((_, reject) => {
+      call.signal.addEventListener('abort', () => reject(call.signal.reason), { once: true });
+    });
+  });
+  const requests = () => f.calls.map(call => [call.method, call.url]);
+  const submission = ['POST', '/api/update'];
+  const read = ['GET', '/api/update-settings'];
+  const pending = f.upgrade.start(version);
+  t.mock.timers.tick(9_999);
+  await f.upgrade.start(version);
+  assert.deepEqual(requests(), [submission]);
+  assert.equal(f.calls[0].signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(f.calls[0].signal.aborted, true);
+  await pending;
+  await settle();
+  assert.deepEqual(requests(), [submission, read]);
+  assert.deepEqual(f.finished, [{ message: '未能确认电脑已收到升级请求，请重试。', failed: true, updated: false }]);
+  assert.equal(f.upgrade.upgrading.value, false);
+  assert.equal(f.upgrade.reconnecting.value, false);
+  assert.equal(f.upgrade.progress.value, undefined);
+
+  await f.poll();
+  assert.deepEqual(requests(), [submission, read], '首次空闲结束本轮，不再轮询或自动重发');
+  await f.upgrade.start(version);
+  await settle();
+  assert.deepEqual(requests(), [submission, read, submission, read]);
+  assert.equal(f.finished.length, 2);
+  assert.deepEqual(f.finished[1], { message: '升级已中断，请重试。', failed: true, updated: false });
+});
+
 test('UPDATE-006 丢失升级提交回执只查状态，卸载后迟到查询不更新页面也不重发', async t => {
   let finish;
   const f = fixture(t, call => {

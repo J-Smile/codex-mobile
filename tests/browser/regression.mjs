@@ -64,10 +64,14 @@ const server = http.createServer(async (request, response) => {
       ...(scenario.historyOnly ? { native: false, readLive: false, send: false, create: false, images: false, modelSelection: false } : {}) };
     if (url.pathname === '/api/session') return json({ capabilities: currentCapabilities });
     if (scenario.desktopChat && url.pathname.startsWith('/api/usage')) return json({ message: '合成用量暂不可用，请重试。' }, 503);
-    if (url.pathname === '/api/update-settings') return json({
-      version: scenario.version || '0.3.28', mode: 'automatic',
-      update: scenario.update || { phase: 'idle', message: '' },
-    });
+    if (url.pathname === '/api/update-settings') {
+      if (scenario.idleRead) await scenario.idleRead.promise;
+      return json({
+        version: scenario.version || '0.3.28', mode: 'automatic',
+        update: scenario.update || { phase: 'idle', message: '' },
+      });
+    }
+    if (url.pathname === '/api/update' && scenario.idleRead) return json({ message: '等待提交回执超时' }, 408);
     if (url.pathname === '/api/update') return json({ accepted: true });
     if (url.pathname === '/api/operations') {
       if (scenario.operationFailure) return json({ message: '隔离网络失败' }, 503);
@@ -1161,27 +1165,97 @@ async function verifyCreation(page) {
   assert.ok(writes.every(call => call.contract === '2'));
 }
 
+async function openUpgrade(page) {
+  const settings = page.getByRole('dialog', { name: '设置', exact: true });
+  if (!await settings.isVisible()) {
+    await page.getByRole('button', { name: '打开设置' }).click();
+    await settings.waitFor();
+  }
+  await settings.getByRole('button', { name: /在线升级/ }).click();
+  const sheet = page.getByRole('dialog', { name: '在线升级', exact: true });
+  await sheet.getByRole('heading', { name: '在线升级', exact: true }).waitFor();
+  await settings.waitFor({ state: 'hidden' });
+  return sheet;
+}
+
+async function verifyUpgradeTimeout(page, result) {
+  const reopenBeforeIdle = scenario.upgradeTimeout === 'before-idle';
+  await page.goto(reopenBeforeIdle ? origin + '/?thread=' + source.id : origin);
+  if (reopenBeforeIdle) await page.getByRole('button', { name: '返回项目与聊天' }).click();
+  const start = calls.length;
+  const requests = () => calls.slice(start).filter(call => call.path === '/api/update' || call.path === '/api/update-settings')
+    .map(call => call.method + ' ' + call.path);
+  const read = 'GET /api/update-settings';
+  const submit = 'POST /api/update';
+  const sheet = await openUpgrade(page);
+  const upgrade = sheet.getByRole('button', { name: '立即升级', exact: true });
+  const waiting = page.locator('.navigation-notice').filter({ hasText: '正在请求电脑准备升级…' });
+  const unconfirmed = '未能确认电脑已收到升级请求，请重试。';
+  await upgrade.waitFor();
+  // 计时器和中止信号由 desktop-upgrade.test.mjs 验证。这里控制 408 后首次回读与重开面板的顺序。
+  scenario.idleRead = Promise.withResolvers();
+  try {
+    await Promise.all([
+      page.waitForRequest(origin + '/api/update-settings'),
+      upgrade.evaluate(button => { button.click(); button.click(); }),
+    ]);
+    await sheet.waitFor({ state: 'hidden' });
+    await waiting.waitFor();
+    if (reopenBeforeIdle) {
+      await openUpgrade(page);
+      assert.equal(await sheet.getByRole('button', { name: '正在后台升级…' }).isDisabled(), true);
+    }
+  } finally {
+    scenario.idleRead.resolve();
+    delete scenario.idleRead;
+  }
+  const beforeRetry = [read, submit, read];
+  if (reopenBeforeIdle) {
+    await sheet.getByRole('alert').filter({ hasText: unconfirmed }).waitFor();
+  } else {
+    await waiting.waitFor({ state: 'hidden' });
+    result.listUnconfirmedVisible = await page.getByText(unconfirmed, { exact: true }).isVisible();
+    if (scenario.upgradeTimeout === 'late-progress') {
+      // 原请求迟到时只记录重开后的真实反馈，避免把允许再次提交定为验收要求。
+      result.lateProgress = [];
+      for (const update of [
+        { phase: 'queued', message: '电脑正在准备升级。' },
+        { phase: 'checking', message: '正在检查版本并准备更新…' },
+      ]) {
+        scenario.update = update;
+        await openUpgrade(page);
+        await sheet.getByText('v0.3.28', { exact: true }).waitFor();
+        result.lateProgress.push({
+          phase: update.phase, progressVisible: await sheet.getByText(update.message, { exact: true }).isVisible(),
+          retryEnabled: await upgrade.isVisible() && await upgrade.isEnabled(),
+        });
+        await sheet.getByRole('button', { name: '关闭在线升级' }).click();
+        await sheet.waitFor({ state: 'hidden' });
+      }
+      assert.deepEqual(requests(), [read, submit, read, read, read], '迟到进度下两次重开只读，不能自动重发');
+      return;
+    }
+    await openUpgrade(page);
+    await sheet.getByText('v0.3.28', { exact: true }).waitFor();
+    result.reopenedUnconfirmedVisible = await sheet.getByText(unconfirmed, { exact: true }).isVisible();
+    beforeRetry.push(read);
+  }
+  assert.equal(await sheet.getByText('升级已中断，请重试。', { exact: true }).count(), 0);
+  assert.equal(await upgrade.isEnabled(), true);
+  assert.deepEqual(requests(), beforeRetry, '在途重开复用回读，结束后重开只重新读取版本');
+  scenario.update = { phase: 'current', message: '当前已是最新正式版本。' };
+  await upgrade.click();
+  await sheet.waitFor({ state: 'hidden' });
+  await page.locator('.navigation-notice').filter({ hasText: scenario.update.message }).waitFor();
+  assert.deepEqual(requests(), [...beforeRetry, submit, read], '手动重试只增加一次提交和一次回读');
+}
+
 async function verifyUpgrade(page) {
   await page.goto(origin + '/?thread=' + source.id);
   const input = page.getByRole('textbox', { name: '消息内容' });
   await input.fill('升级期间保留的合成草稿');
-  let workspaceSettingsPageVisited = false;
-  async function openUpgrade() {
-    const settings = page.getByRole('dialog', { name: '设置', exact: true });
-    if (!await settings.isVisible()) {
-      if (!workspaceSettingsPageVisited) {
-        await page.getByRole('button', { name: '返回项目与聊天' }).click();
-        workspaceSettingsPageVisited = true;
-      }
-      await page.getByRole('button', { name: '打开设置' }).click();
-      await settings.waitFor();
-    }
-    await settings.getByRole('button', { name: /在线升级/ }).click();
-    await page.getByRole('heading', { name: '在线升级', exact: true }).waitFor();
-    await page.getByRole('dialog', { name: '设置', exact: true }).waitFor({ state: 'hidden' });
-  }
-  await openUpgrade();
-  const initialSheet = page.getByRole('dialog', { name: '在线升级', exact: true });
+  await page.getByRole('button', { name: '返回项目与聊天' }).click();
+  const initialSheet = await openUpgrade(page);
   assert.equal(await initialSheet.locator('input, form, #update-source-content').count(), 0);
   assert.doesNotMatch(await initialSheet.innerText(), /token|更新来源|Repository/);
   await page.screenshot({ path: path.join(output, 'mobile-public-update-' + scenario.width + '.png') });
@@ -1190,7 +1264,7 @@ async function verifyUpgrade(page) {
   await page.getByRole('button', { name: '立即升级', exact: true }).click();
   await page.getByRole('dialog', { name: '在线升级', exact: true }).waitFor({ state: 'hidden' });
   await page.getByText(scenario.update.message, { exact: true }).first().waitFor();
-  await openUpgrade();
+  await openUpgrade(page);
   const background = page.getByRole('button', { name: '正在后台升级…', exact: true });
   assert.equal(await background.isDisabled(), true, '升级期间不能重复提交');
   const sheet = page.getByRole('dialog', { name: '在线升级', exact: true });
@@ -2540,6 +2614,9 @@ try {
       ...pendingCreations,
       { name: 'create-image-model-retry', ids: ['SEND-001', 'SEND-002', 'SEND-004', 'SEND-009', 'CONTROL-004'], creation: true },
       { name: 'upgrade-progress-keeps-draft', ids: ['UPDATE-002', 'UPDATE-003', 'UPDATE-006'], upgrade: true },
+      { name: 'upgrade-timeout-reopen-before-idle', ids: ['UPDATE-006'], upgradeTimeout: 'before-idle' },
+      { name: 'upgrade-timeout-reopen-after-idle', ids: ['UPDATE-006'], upgradeTimeout: 'after-idle' },
+      { name: 'upgrade-timeout-late-progress', ids: ['UPDATE-006'], upgradeTimeout: 'late-progress' },
       { name: 'recovered-creation-in-chat', ids: ['OPS-002', 'SEND-002'], restoreCreation: true, terminal: 'accepted', local: true },
       { name: 'native-hooks-read-only', ids: ['CONTROL-008'], hooks: true },
       { name: 'history-hooks-read-only', ids: ['CONTROL-008', 'UI-048'], hooks: true, historyOnly: true },
@@ -2582,6 +2659,7 @@ try {
         else if (item.webUpgrade) await verifyWebUpgrade(page);
         else if (item.references) await verifyContextReferences(page);
         else if (item.creation) await verifyCreation(page);
+        else if (item.upgradeTimeout) await verifyUpgradeTimeout(page, result);
         else if (item.upgrade) await verifyUpgrade(page);
         else if (item.pendingCreation) await verifyRevokedCreation(page);
         else if (item.restoreCreation) await verifyRecoveredCreation(page);
