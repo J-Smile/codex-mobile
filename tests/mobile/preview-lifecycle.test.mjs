@@ -7,6 +7,8 @@ import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
 import { threadUrl } from '../../apps/mobile/src/api.ts';
+import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
+import { turnFileChanges } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import { previewFile } from '../../apps/mobile/src/features/conversation/preview/filePreview.ts';
 import * as imageZoom from '../../apps/mobile/src/features/conversation/preview/imageZoom.ts';
 
@@ -208,17 +210,18 @@ function cancelDialog(dialog) {
   assert.equal(prevented, true);
 }
 
-test('正文链接保留编码井号和行列，换聊天后只接受当前入口并按记录回焦同路径改动', async t => {
-  // 与页面隔离用例一样提取实际函数，保留 ItemView 生成地址和 App 分派点击的逻辑。
-  const methods = ['features/conversation/ItemView.vue', 'App.vue'].flatMap(path => {
-    const source = readFileSync(new URL('../../apps/mobile/src/' + path, import.meta.url), 'utf8');
-    const ast = ts.createSourceFile(path + '.ts', parse(source).descriptor.scriptSetup.content, ts.ScriptTarget.Latest, true);
-    return ast.statements.filter(node => ts.isFunctionDeclaration(node)
-      && ['assetUrl', 'markdown', 'openConversationLink'].includes(node.name?.text)).map(node => node.getText(ast));
-  });
-  const { enter, fileButton, requests, scrolls, document, nextFrame } = chatFixture(t, 'FilePreview');
+// 共用 ItemView 和 App 的实际方法，每个用例单独绑定当前聊天和预览实例。
+const linkMethods = ['features/conversation/ItemView.vue', 'App.vue'].flatMap(path => {
+  const source = readFileSync(new URL('../../apps/mobile/src/' + path, import.meta.url), 'utf8');
+  const ast = ts.createSourceFile(path + '.ts', parse(source).descriptor.scriptSetup.content, ts.ScriptTarget.Latest, true);
+  return ast.statements.filter(node => ts.isFunctionDeclaration(node)
+    && ['assetUrl', 'markdown', 'openConversationLink'].includes(node.name?.text)).map(node => node.getText(ast));
+});
+
+function conversationLinkFixture(t) {
+  const chat = chatFixture(t, 'FilePreview');
   class Element {
-    constructor(url, heading) { this.button = fileButton(url, heading); }
+    constructor(url, heading) { this.button = chat.fileButton(url, heading); }
     closest(selector) {
       assert.equal(selector, 'button.file-preview-link');
       return this.button;
@@ -226,12 +229,28 @@ test('正文链接保留编码井号和行列，换聊天后只接受当前入�
   }
   const props = { threadId: 'a', item: { id: '正文 1', type: 'agentMessage' } };
   const selectedId = vue.ref('a');
-  const filePreview = vue.shallowRef(enter('a'));
+  const filePreview = vue.shallowRef(chat.enter('a'));
   const location = { origin: 'https://example.test' };
   const bindings = { props, threadUrl, previewFile, selectedId, filePreview, Element, location };
   const { assetUrl, markdown, openConversationLink } = new Function(...Object.keys(bindings),
-    stripTypeScriptTypes(methods.join('\n')) + '\nreturn { assetUrl, markdown, openConversationLink };')(...Object.values(bindings));
+    stripTypeScriptTypes(linkMethods.join('\n')) + '\nreturn { assetUrl, markdown, openConversationLink };')(...Object.values(bindings));
+  function fileEntry(item, path, headings) {
+    props.item = item;
+    const heading = headings ? { scrollIntoView() { headings.push(item.id); } } : null;
+    return new Element(assetUrl(path) + '&preview=file', heading);
+  }
+  function requestedFiles() {
+    return chat.requests.map(({ url }) => {
+      const query = new URL(url, location.origin).searchParams;
+      return [query.get('itemId'), query.get('path')];
+    });
+  }
+  return { ...chat, props, selectedId, filePreview, location, Element, markdown, openConversationLink, fileEntry, requestedFiles };
+}
 
+test('正文链接保留编码井号和行列，换聊天后只接受当前入口并按记录回焦同路径改动', async t => {
+  const { enter, requests, scrolls, document, nextFrame, props, selectedId, filePreview, location,
+    Element, markdown, openConversationLink, fileEntry } = conversationLinkFixture(t);
   const reference = '资料/报告 %23L7.ts#L2C4';
   const link = markdown('[定位](<' + reference + '>)');
   const target = new Element(/^\[定位\]\((.+)\)$/.exec(link)[1]);
@@ -259,8 +278,7 @@ test('正文链接保留编码井号和行列，换聊天后只接受当前入�
   const headings = [];
   // 审阅详情按 item.id 挂载，同一路径的两笔编辑各有自己的预览按钮。
   for (const id of ['改动 2', '改动 3']) {
-    props.item = { id, type: 'fileChange' };
-    const entry = new Element(assetUrl(path) + '&preview=file', { scrollIntoView() { headings.push(id); } });
+    const entry = fileEntry({ id, type: 'fileChange' }, path, headings);
     openConversationLink({ target: entry });
     await vue.nextTick();
     const request = requests.at(-1);
@@ -281,6 +299,91 @@ test('正文链接保留编码井号和行列，换聊天后只接受当前入�
   assert.equal(requests.length, 3);
   assert.deepEqual(headings, ['改动 2', '改动 3']);
   assert.equal(scrolls.length, 1);
+});
+
+test('固定轮截短撤下末笔编辑，迟到正文不交付，主动打开同路径保留项后才回焦该行', async t => {
+  const { filePreview, fileEntry, openConversationLink, requests, requestedFiles, nextFrame, document } = conversationLinkFixture(t);
+  const preview = filePreview.value;
+  const path = '/fixture/src/shared.ts';
+  const turn = { id: 'partial', status: 'completed', itemsPartial: true };
+  const items = ['keep', 'tail'].map(id => ({ id, type: 'fileChange', status: 'completed', changes: [{ path }] }));
+  const headings = [];
+  const [keep, tail] = items.map(item => fileEntry(item, path, headings));
+  openConversationLink({ target: tail });
+  await vue.nextTick();
+  const [old] = requests;
+  assert.equal(old.signal.aborted, false);
+
+  const [updated] = mergeStreamUpdate([{ ...turn, items }], { turns: [{ ...turn, itemOrder: ['keep'] }] });
+  const [file] = turnFileChanges(updated.items);
+  assert.equal(file.path, path);
+  assert.deepEqual(file.items, [items[0]]);
+  // 审阅详情按 item.id 挂载，保留原按钮，只移除被截去的末笔。
+  tail.button.isConnected = false;
+  const received = [];
+  const stop = vue.watch(() => preview.content, value => received.push(value), { flush: 'sync' });
+  old.resolve('已撤下的正文');
+  await setImmediate();
+  stop();
+  assert.deepEqual(received, [], '不可短暂显示已撤下的正文');
+  assert.equal(old.signal.aborted, true);
+  assert.equal(preview.dialog, null);
+  assert.equal(preview.content, undefined);
+  assert.equal(preview.error, '');
+  assert.equal(requests.length, 1);
+  nextFrame();
+  assert.equal(document.activeElement, document.body);
+  assert.deepEqual(headings, []);
+
+  openConversationLink({ target: keep });
+  await vue.nextTick();
+  assert.deepEqual(requestedFiles(), [['tail', path], ['keep', path]]);
+  requests[1].resolve('保留项正文');
+  await setImmediate();
+  assert.deepEqual(preview.content, { kind: 'text', text: '保留项正文' });
+  cancelDialog(preview.dialog);
+  await vue.nextTick();
+  assert.equal(nextFrame(), 1);
+  assert.equal(document.activeElement, keep.button);
+  assert.deepEqual(headings, ['keep']);
+});
+
+test('执行中摘要同路径替换编辑，关闭旧预览后迟到错误不污染新记录或抢回焦点', async t => {
+  const { filePreview, fileEntry, openConversationLink, requests, requestedFiles, nextFrame, document } = conversationLinkFixture(t);
+  const preview = filePreview.value;
+  const path = 'src/shared.ts';
+  const edit = (id, file = path) => ({ id, type: 'fileChange', status: 'completed', changes: [{ path: file }] });
+  const turn = { id: 'live', status: 'inProgress' };
+  const items = [edit('other', 'src/other.ts'), edit('second')];
+  const previous = fileEntry(items[1], path);
+  openConversationLink({ target: previous });
+  await vue.nextTick();
+  const [old] = requests;
+  const [updated] = mergeStreamUpdate([{ ...turn, items }], {
+    turns: [{ ...turn, itemOrder: ['other', 'new'] }], updates: [{ turnId: turn.id, item: edit('new') }],
+  });
+  const file = turnFileChanges(updated.items).find(file => file.path === path);
+  assert.deepEqual(file.items.map(item => item.id), ['new']);
+  previous.button.isConnected = false;
+  const current = fileEntry(file.items[0], file.path);
+  cancelDialog(preview.dialog);
+  await vue.nextTick();
+  assert.equal(old.signal.aborted, true);
+  openConversationLink({ target: current });
+  await vue.nextTick();
+  assert.deepEqual(requestedFiles(), [['second', path], ['new', path]]);
+  requests[1].resolve('新编辑正文');
+  await setImmediate();
+  old.reject(new Error('已撤下的读取失败'));
+  await setImmediate();
+  assert.deepEqual(preview.content, { kind: 'text', text: '新编辑正文' });
+  assert.equal(preview.error, '');
+  assert.equal(nextFrame(), 0);
+  assert.equal(document.activeElement, preview.dialog);
+  cancelDialog(preview.dialog);
+  await vue.nextTick();
+  assert.equal(nextFrame(), 1);
+  assert.equal(document.activeElement, current.button);
 });
 
 test('首次渲染前入口移除或改指时不读取旧文件，下一次打开只读取并回焦当前入口', async t => {
