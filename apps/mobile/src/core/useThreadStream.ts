@@ -63,33 +63,48 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
     return result;
   }
   const values = new Map(turns.map((turn) => [turn.id, turn]));
-  const changes = new Map<string, ThreadItem[]>();
-  for (const { turnId, item } of update.updates ?? []) {
-    const items = changes.get(turnId) || [];
-    items.push(item);
-    changes.set(turnId, items);
+  const changes = new Map<string, Map<string, ThreadItem>>();
+  function changesFor(turnId: string) {
+    let items = changes.get(turnId);
+    if (!items) {
+      items = new Map();
+      changes.set(turnId, items);
+    }
+    return items;
   }
+  for (const { turnId, item } of update.updates || []) changesFor(turnId).set(item.id, item);
   for (const append of update.textAppends || []) {
-    const original = values.get(append.turnId)?.items.find(item => item.id === append.itemId);
-    const items = changes.get(append.turnId) || [];
-    items.push(appendText(items.slice().reverse().find(item => item.id === append.itemId) || original, append.offset, append.text));
-    changes.set(append.turnId, items);
+    const items = changesFor(append.turnId);
+    const turn = values.get(append.turnId);
+    const base = items.get(append.itemId) ?? (turn && findStreamEntry(turn.items, append.itemId));
+    items.set(append.itemId, appendText(base, append.offset, append.text));
   }
   for (const { itemOrder, ...meta } of update.turns) {
     const current = values.get(meta.id);
     const sameMeta = current && Object.entries(meta).every(([key, value]) => current[key as keyof Turn] === value);
-    // 紧凑增量已记录条目位置。仅状态变化时，完整顺序须逐项相同，部分窗口须恰好对齐末尾。
-    if (current && !changes.has(meta.id) && itemOrder.length) {
+    const replacements = changes.get(meta.id);
+    // 轮次结束可能同时带来最后一段正文。顺序对齐后只替换窗口内的条目，保留已读前缀。
+    if (current && itemOrder.length) {
       const positions = positionsByList.get(toRaw(current.items));
       const start = current.items.length - itemOrder.length;
       if (positions?.size === current.items.length && (start === 0 || (meta.itemsPartial && start > 0))
         && itemOrder.every((id, index) => positions.get(id) === start + index)) {
-        if (!sameMeta) values.set(meta.id, { ...current, ...meta });
+        let items = current.items;
+        for (const item of replacements?.values() ?? []) {
+          const index = positions.get(item.id);
+          if (index === undefined || index < start || items[index] === item) continue;
+          if (items === current.items) {
+            items = items.slice();
+            positionsByList.set(items, positions);
+          }
+          items[index] = item;
+        }
+        if (!sameMeta || items !== current.items) values.set(meta.id, { ...current, ...meta, items });
         continue;
       }
     }
     const items = new Map((current?.items || []).map((item) => [item.id, item]));
-    for (const item of changes.get(meta.id) || []) items.set(item.id, item);
+    for (const item of replacements?.values() ?? []) items.set(item.id, item);
     const ordered = itemOrder.map((id) => items.get(id)).filter((item): item is ThreadItem => !!item);
     if (meta.itemsPartial && current) {
       const incomingIds = new Set(itemOrder);

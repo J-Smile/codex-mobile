@@ -70,7 +70,7 @@ test('连续紧凑正文复用条目索引，保留历史引用并在坏基线�
   assert.equal(turns[0].items.at(-1).text, '🙂'.repeat(100));
 });
 
-test('紧凑追加后仅轮次状态变化时复用已读前缀，窗口换序、截尾和更正仍按新内容合并', () => {
+test('紧凑追加后轮末状态和最后一段正文复用已读前缀，窗口换序、截尾和更正仍按新内容合并', () => {
   let reads = 0;
   const history = Array.from({ length: 1000 }, (_, index) => ({ get id() { reads++; return 'old-' + index; }, type: 'agentMessage', text: '历史' }));
   const tool = { id: 'tool', type: 'commandExecution' };
@@ -88,15 +88,32 @@ test('紧凑追加后仅轮次状态变化时复用已读前缀，窗口换序�
   assert.equal(mergeStreamUpdate(finished, update)[0], finished[0]);
   assert.equal(reads, 0, '状态变化和重复通知均无需重读窗口之前的条目');
 
+  const completedTool = { ...tool, status: 'completed' };
+  const last = { ...update, updates: [{ turnId: 'turn', item: completedTool }],
+    textAppends: [{ ...append, offset: 2, text: '🙂' }, { ...append, offset: 4, text: '完' }] };
+  const final = mergeStreamUpdate(active, last);
+  assert.equal(final[0].status, 'completed');
+  assert.equal(final[0].items[0], history[0]);
+  assert.equal(final[0].items.at(-2), completedTool);
+  assert.equal(final[0].items.at(-1).text, '甲乙🙂完');
+  assert.equal(active[0].items.at(-2), tool);
+  assert.equal(active[0].items.at(-1).text, '甲乙');
+  assert.throws(() => mergeStreamUpdate(final, last), StreamBaselineError);
+  const revision = mergeStreamUpdate(final, { ...update, updates: [
+    { turnId: 'turn', item: { ...answer, text: '更正' } },
+    { turnId: 'turn', item: { id: 'old-0', type: 'agentMessage', text: '窗口之外' } },
+  ], textAppends: [{ ...append, offset: 2, text: '后' }] });
+  assert.equal(revision[0].items[0], history[0]);
+  assert.equal(revision[0].items.at(-1).text, '更正后');
+  assert.equal(final[0].items.at(-1).text, '甲乙🙂完');
+  assert.equal(reads, 0, '最后一段、无效重发和后续更正都不重读旧条目 ID');
+
   const reordered = mergeStreamUpdate(active, { ...update, turns: [{ ...window, itemOrder: ['answer', 'tool'] }] });
   assert.deepEqual(reordered[0].items.slice(-2), [{ ...answer, text: '甲乙' }, tool]);
   const trimmed = mergeStreamUpdate(active, { ...update, turns: [{ ...window, itemOrder: ['tool'] }] });
   assert.equal(trimmed[0].items.at(-1), tool);
   const complete = mergeStreamUpdate(active, { ...update, turns: [{ ...window, itemsPartial: false }] });
   assert.deepEqual(complete[0].items, [tool, { ...answer, text: '甲乙' }]);
-  const corrected = mergeStreamUpdate(active, { ...update, updates: [{ turnId: 'turn', item: { ...answer, text: '更正' } }] });
-  assert.equal(corrected[0].items.at(-1).text, '更正');
-  assert.equal(active[0].items.at(-1).text, '甲乙');
 });
 
 test('连续工具输出和正文混合更新复用索引，完成与坏基线保留既有条目', () => {
