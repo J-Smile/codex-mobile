@@ -2998,7 +2998,9 @@ onUnmounted(() => {
               <!-- 上传完成会换 ID，保留缩略图和标注按钮的位置，避免移除按钮随之失焦。 -->
               <div v-for="image in draftImages" :key="image.previewUrl || image.id" class="draft-image" :class="{ 'image-failed': image.status === 'error' }">
                 <img :data-image-id="image.id" :src="image.previewUrl || mediaUrl(image.url)" :alt="image.name" role="button" tabindex="0" :aria-label="'查看待发送图片：' + image.name" aria-haspopup="dialog" @error="attachments.checkPreview(image.id, draftKey)" />
-                <button v-show="image.status === 'ready'" type="button" class="note-image" :disabled="sending || image.status !== 'ready'" :aria-label="'标注图片：' + image.name" aria-haspopup="dialog" @click="annotatedId = image.id"><SquarePen />{{ image.notes?.length || '' }}</button>
+                <button v-show="image.status === 'ready'" type="button" class="note-image" :disabled="sending || image.status !== 'ready'" :aria-label="'标注图片：' + image.name" aria-haspopup="dialog"
+                  @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()"
+                  @click="annotatedId = image.id"><SquarePen />{{ image.notes?.length || '' }}</button>
                 <button type="button" class="remove-image" :aria-label="'移除图片：' + image.name" @click="removeImage($event, image.id)"><Close /></button>
                 <span v-if="image.status === 'uploading'" class="image-state" role="status"><Loading class="is-spin" />上传中</span>
                 <span v-else-if="image.unavailable" class="image-state" role="status" :title="image.error || '请移除后重新选择图片'">已失效</span>

@@ -688,7 +688,8 @@ async function checkEditingRequest(page, context, desktop, viewport) {
     }
   }
   assert.equal(await page.locator('.draft-image').count(), 1);
-  await activate(page.getByRole('button', { name: '标注图片：synthetic.png' }));
+  const annotate = page.getByRole('button', { name: '标注图片：synthetic.png' });
+  await activate(annotate);
   const edit = page.getByRole('dialog', { name: '标注图片' });
   const canvas = edit.getByRole('button', { name: '在图片上添加标注', disabled: false });
   const firstNote = edit.getByRole('textbox', { name: '标注 1 短评' });
@@ -743,7 +744,26 @@ async function checkEditingRequest(page, context, desktop, viewport) {
     });
     assert.ok(await cancel.evaluate(focusedAndReachable), '删除后主动移到取消按钮时不抢回画布焦点');
     await cancel.click();
-    await edit.waitFor({ state: 'hidden' });
+    const notesDialog = page.locator('dialog[aria-labelledby="image-notes-title"]');
+    await notesDialog.waitFor({ state: 'detached' });
+
+    await annotate.press('Enter');
+    await canvas.press('Enter');
+    await firstNote.fill('保留键盘标注');
+    for (const action of ['保存到草稿', '取消标注']) {
+      await edit.getByRole('button', { name: action, exact: true }).focus();
+      await page.keyboard.down('Enter');
+      await notesDialog.waitFor({ state: 'detached' });
+      await page.locator('.note-image:focus').waitFor();
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      assert.equal(await notesDialog.count(), 0, action + '后按住 Enter 不会重开标注');
+      await page.keyboard.press('Enter');
+      assert.equal(await firstNote.inputValue(), '保留键盘标注', '松开重按可打开已保存的短评');
+      if (action === '保存到草稿') await firstNote.fill('取消这次修改');
+    }
+    await page.keyboard.press('Escape');
+    await notesDialog.waitFor({ state: 'detached' });
   }
   await composer.fill('第一行草稿');
   for (const line of ['第二行', '第三行', '第四行']) {
