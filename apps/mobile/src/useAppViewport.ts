@@ -97,7 +97,7 @@ export function useAppViewport(options: {
       if (window.scrollY && options.hasFixedShell()) window.scrollTo({ top: 0, behavior: 'instant' });
     }
     keyboardOpen.value = open;
-    shortKeyboardViewport.value = open && visibleHeight < 320 && (options.composerFocused() || shortKeyboardViewport.value);
+    shortKeyboardViewport.value = open && visibleHeight < 320 && (shortKeyboardViewport.value || options.composerFocused());
     const nextHeight = open ? visibleHeight : layoutHeight;
     if (widthChanged || nextHeight !== height) {
       width = nextWidth;
@@ -107,14 +107,18 @@ export function useAppViewport(options: {
   }
 
   function schedule() {
-    if (!document.hidden && !frame) frame = window.requestAnimationFrame(measure);
+    if (!frame && !document.hidden) frame = window.requestAnimationFrame(measure);
   }
 
   function recover(event: Event) {
     window.clearTimeout(settleTimer);
-    window.cancelAnimationFrame(frame);
-    frame = 0;
-    if (document.hidden) return;
+    const hidden = document.hidden;
+    // 连续换焦时，待执行帧会读取最新焦点和视口尺寸。
+    if (frame && (hidden || event.type !== 'focusout')) {
+      window.cancelAnimationFrame(frame);
+      frame = 0;
+    }
+    if (hidden) return;
     // 旋转可能发生在失焦后的收键盘动画中，保留过渡状态直到高度恢复或稳定帧。
     if (event.type !== 'orientationchange') {
       closingKeyboard = event.type === 'focusout' && keyboardOpen.value;

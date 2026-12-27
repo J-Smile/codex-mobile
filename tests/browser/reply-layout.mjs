@@ -47,7 +47,7 @@ const server = http.createServer(async (request, response) => {
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       current.stream = response;
       current.snapshot = { thread, turns: [], nextCursor: null, connection: 'live', capabilities: current.capabilities,
-        firstTurnPending: false, interactions: [current.interaction], queue: current.queue };
+        firstTurnPending: false, interactions: current.interaction ? [current.interaction] : [], queue: current.queue };
       response.write('event: snapshot\ndata: ' + JSON.stringify(current.snapshot) + '\n\n');
       return;
     }
@@ -124,7 +124,12 @@ async function checkShortQuestion(page, viewport, question) {
   await checkTouchTarget(page.locator('.interaction-submit'), viewport, '答题按钮');
 }
 
-async function checkShortQueue(page, viewport, reopen) {
+async function restoreFullHeight(page, viewport) {
+  await page.setViewportSize(viewport);
+  await page.locator('.composer-region:not(.keyboard-open)').waitFor();
+}
+
+async function checkShortQueue(page, viewport, reopen, restoredViewport) {
   await page.setViewportSize(viewport);
   await page.locator('.composer-region.short-keyboard').waitFor();
   const edit = page.getByRole('button', { name: '编辑第 1 条消息', exact: true });
@@ -135,33 +140,102 @@ async function checkShortQueue(page, viewport, reopen) {
   const box = await edit.boundingBox();
   await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
   const editor = page.getByRole('textbox', { name: '待执行内容', exact: true });
+  if (restoredViewport) {
+    // 手机弹层先等原键盘收起，入场后才聚焦队列输入框。
+    await page.locator('dialog[open] .queue-editor').waitFor({ state: 'attached' });
+    await restoreFullHeight(page, restoredViewport);
+    await page.locator('.queue-editor:focus').waitFor();
+    await page.setViewportSize(viewport);
+    await page.locator('.composer-region.keyboard-open:not(.short-keyboard)').waitFor();
+  }
   await editor.waitFor();
   assert.equal(await editor.inputValue(), queue.messages[0].prompt);
   assert.equal(await page.locator('.composer-region.question-mode').count(), 0, '编辑队列不能展开待回复问题');
+}
+
+async function checkToolbarBoundary(page, viewport, { keyboardExpected = true, compactExpected = keyboardExpected } = {}) {
+  const region = page.locator('.composer-region');
+  const width = viewport.width === 844 ? 800 : Math.max(640, viewport.width - 256);
+  const sizes = [
+    viewport,
+    { width: viewport.width, height: 319 },
+    { width, height: 319 },
+    { width: viewport.width, height: 319 },
+    { width: viewport.width, height: 320 },
+    { width: viewport.width, height: 321 },
+    { width: viewport.width, height: 319 },
+    viewport,
+  ];
+  const send = page.locator('.composer-toolbar .send-button');
+  const plus = page.locator('.composer-toolbar .composer-plus');
+  for (const size of sizes) {
+    const height = size.height;
+    await page.setViewportSize(size);
+    const expectedKeyboard = keyboardExpected && height < viewport.height;
+    const expectedCompact = compactExpected && height === 319;
+    await page.waitForFunction(({ keyboard, compact }) => {
+      const region = document.querySelector('.composer-region');
+      return !!region && region.classList.contains('keyboard-open') === keyboard
+        && region.classList.contains('short-keyboard') === compact;
+    }, { keyboard: expectedKeyboard, compact: expectedCompact });
+    assert.equal(await page.locator('.composer-input:focus').count(), 1,
+      `${size.width}x${height}px 时主输入应保留焦点`);
+    assert.equal(await page.locator('.composer-region.keyboard-open').count(), expectedKeyboard ? 1 : 0,
+      `${size.width}x${height}px 的键盘状态应与视口类型一致`);
+    const input = await region.locator('.composer-content').boundingBox();
+    const tools = await region.locator('.composer-toolbar').boundingBox();
+    assert.ok(input && tools, `${height}px 时输入区和工具行均可见`);
+    const composer = await region.locator('.composer').boundingBox();
+    assert.ok(composer && tools.x >= composer.x - 1 && tools.y >= composer.y - 1
+      && tools.x + tools.width <= composer.x + composer.width + 1
+      && tools.y + tools.height <= composer.y + composer.height + 1,
+    `${size.width}x${height}px 时工具行不能越出输入容器`);
+    if (expectedCompact) {
+      const center = input.y + input.height / 2;
+      assert.ok(input.x + input.width <= tools.x + 1 && tools.y <= center && center <= tools.y + tools.height,
+        '319px 时工具行与输入区并排且不重叠');
+    } else {
+      assert.ok(tools.y >= input.y + input.height - 1, `${height}px 时工具行回到输入区下方`);
+    }
+    await checkTouchTarget(plus, size, '更多操作按钮');
+    await checkTouchTarget(send, size, '加入队列');
+  }
 }
 
 const browser = await chromium.launch({ headless: true });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 try {
-  for (const [viewport, shortHeight] of [
-    [{ width: 402, height: 874 }], [{ width: 874, height: 402 }], [{ width: 1280, height: 900 }],
-    [{ width: 568, height: 320 }, 168], [{ width: 667, height: 375 }, 198],
+  const regular = ['reply-layout-draft-and-short-viewport', 'reply-layout-new-chat-clears-view'];
+  const short = ['reply-layout-short-queue', 'reply-layout-short-questions'];
+  for (const { viewport, scenarios, shortHeight, query = '', hasTouch = true, isMobile = viewport.width < 900,
+    toolbarOnly = false, toolbarOptions } of [
+    { viewport: { width: 402, height: 874 }, scenarios: regular },
+    { viewport: { width: 874, height: 402 }, scenarios: regular },
+    { viewport: { width: 1280, height: 900 }, scenarios: regular },
+    { viewport: { width: 568, height: 320 }, scenarios: short, shortHeight: 168 },
+    { viewport: { width: 667, height: 375 }, scenarios: short, shortHeight: 198 },
+    { viewport: { width: 844, height: 430 }, scenarios: ['reply-layout-keyboard-boundary'], shortHeight: 319 },
+    { viewport: { width: 1280, height: 900 }, scenarios: ['reply-layout-toolbar-pc-touch'], shortHeight: 319,
+      hasTouch: true, isMobile: false, toolbarOnly: true, toolbarOptions: { keyboardExpected: true, compactExpected: true } },
+    { viewport: { width: 1280, height: 900 }, scenarios: ['reply-layout-toolbar-desktop'], shortHeight: 319,
+      query: 'workspace=desktop&client=native&', hasTouch: false, isMobile: false, toolbarOnly: true,
+      toolbarOptions: { keyboardExpected: false, compactExpected: false } },
   ]) {
-   const scenarios = shortHeight ? ['reply-layout-short-queue', 'reply-layout-short-questions']
-     : ['reply-layout-draft-and-short-viewport', 'reply-layout-new-chat-clears-view'];
    for (const scenario of scenarios) {
     const shortened = { width: viewport.width, height: shortHeight ?? Math.min(420, viewport.height - 140) };
     const newChat = scenario === 'reply-layout-new-chat-clears-view';
     const shortQuestions = scenario === 'reply-layout-short-questions';
+    const keyboardBoundary = scenario === 'reply-layout-keyboard-boundary';
     const scenarioPosts = () => calls.filter(call => call.scenario === scenario && call.viewport === viewport && call.method === 'POST');
     current = { scenario, viewport, submissions: 0, capabilities: { ...capabilities, create: newChat },
-      interaction: shortQuestions ? { ...interaction, questions: [...interaction.questions, secondQuestion] } : interaction };
-    if (scenario === 'reply-layout-short-queue') {
+      interaction: toolbarOnly ? undefined
+        : shortQuestions ? { ...interaction, questions: [...interaction.questions, secondQuestion] } : interaction };
+    if (scenario === 'reply-layout-short-queue' || keyboardBoundary || toolbarOnly && toolbarOptions?.compactExpected) {
       current.queue = queue;
       Object.assign(current.capabilities, { queue: true, queueEdit: true, queueStart: true });
     }
-    const context = await browser.newContext({ viewport, hasTouch: true, isMobile: viewport.width < 900,
+    const context = await browser.newContext({ viewport, hasTouch, isMobile,
       serviceWorkers: 'block', reducedMotion: 'reduce' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     await context.addInitScript(({ id, projectId }) => sessionStorage.setItem('codex-mobile-drafts', JSON.stringify({
@@ -173,7 +247,7 @@ try {
     const result = { scenario, ids: ['UI-001', 'INTERACT-001', 'INTERACT-004', 'INTERACT-005', ...(newChat ? ['SEND-001'] : [])],
       viewport, shortened, status: 'passed' };
     try {
-      await page.goto(origin + '/?thread=' + thread.id);
+      await page.goto(origin + '/?' + query + 'thread=' + thread.id);
       if (shortHeight) await page.addStyleTag({ content: ':root { --safe-left: 44px; --safe-right: 44px; --safe-bottom: 21px; }' });
       const dock = page.locator('.composer-dock');
       const close = page.getByRole('button', { name: '收起待回复的问题', exact: true });
@@ -181,6 +255,16 @@ try {
       const answer = page.getByRole('textbox', { name: '自行撰写回复', exact: true });
       const submit = page.locator('.interaction-submit');
       const footer = page.locator('.question-footer');
+      if (toolbarOnly) {
+        await waitDock(page, false);
+        const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
+        await composer.waitFor();
+        await composer.fill('持焦缩高后改宽仍保留工具行可达性');
+        await composer.focus();
+        await checkToolbarBoundary(page, viewport, toolbarOptions);
+        assert.equal(scenarioPosts().length, 0, '视口调整不能提交消息');
+        continue;
+      }
       await waitDock(page, true);
       await answer.fill('收起和键盘变化后仍保留这份合成答案');
       if (shortQuestions) {
@@ -245,9 +329,25 @@ try {
       assert.equal(await composer.innerText(), '问题出现前的普通消息草稿');
       await composer.fill('收起问题时编辑的普通消息草稿');
       if (current.queue) {
-        await checkShortQueue(page, shortened, reopen);
+        await checkShortQueue(page, shortened, reopen, keyboardBoundary ? viewport : undefined);
+        if (keyboardBoundary) {
+          await restoreFullHeight(page, viewport);
+          await page.getByRole('button', { name: '关闭队列编辑' }).click();
+          await page.locator('dialog[open] .queue-editor').waitFor({ state: 'hidden' });
+          await reopen.click();
+          await waitDock(page, true);
+          await answer.focus();
+          await page.setViewportSize(shortened);
+          await page.locator('.composer-region.question-mode.keyboard-open:not(.short-keyboard) textarea:focus').waitFor();
+          assert.equal(await answer.inputValue(), '收起和键盘变化后仍保留这份合成答案');
+          await restoreFullHeight(page, viewport);
+          await close.click();
+          await waitDock(page, false);
+          await composer.focus();
+          await checkToolbarBoundary(page, viewport, { keyboardExpected: true, compactExpected: true });
+        }
         assert.equal(await page.locator('.composer-input').innerText(), '收起问题时编辑的普通消息草稿');
-        assert.equal(scenarioPosts().length, 0, '打开编辑器不能提交消息或问题回复');
+        assert.equal(scenarioPosts().length, 0, '切换输入框和键盘高度不能提交消息或问题回复');
         continue;
       }
       await visibleBounds(reopen, viewport, '重新展开问题按钮', true);

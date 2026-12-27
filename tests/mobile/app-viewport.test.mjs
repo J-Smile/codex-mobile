@@ -21,7 +21,7 @@ function fixture(t, touch = true) {
       removeProperty: key => { styles.delete(key); styleRemovals.push(key); },
     } },
   });
-  let frame;
+  const pendingFrames = new Map();
   let rafRequests = 0;
   let nextTimer = 1;
   const pendingTimers = new Map(), canceledTimers = [];
@@ -37,8 +37,12 @@ function fixture(t, touch = true) {
       pendingTimers.set(timer, { callback, delay });
       return timer;
     },
-    requestAnimationFrame(callback) { frame = callback; return ++rafRequests; },
-    cancelAnimationFrame() { frame = undefined; },
+    requestAnimationFrame(callback) {
+      const id = ++rafRequests;
+      pendingFrames.set(id, callback);
+      return id;
+    },
+    cancelAnimationFrame(id) { pendingFrames.delete(id); },
   });
   const useViewport = mount(window, document, () => ({ matches: touch }), ref, callback => callback(), cleanup => {
     dispose = cleanup;
@@ -59,8 +63,9 @@ function fixture(t, touch = true) {
     if (flushNow) flush();
   }
   function flush() {
-    const measure = frame;
-    frame = undefined;
+    assert.equal(pendingFrames.size, 1, '每帧只应保留一次视口测量');
+    const [id, measure] = pendingFrames.entries().next().value;
+    pendingFrames.delete(id);
     measure();
   }
   function setViewportOffset(offsetTop) {
@@ -83,6 +88,11 @@ function fixture(t, touch = true) {
     shell,
     documentScrolls,
     viewport,
+    moveFocus(target) {
+      document.dispatchEvent(new Event('focusout'));
+      document.activeElement = target;
+      document.dispatchEvent(new Event('focusin'));
+    },
     setHidden(hidden) {
       document.hidden = hidden;
       document.dispatchEvent(new Event('visibilitychange'));
@@ -92,7 +102,7 @@ function fixture(t, touch = true) {
     flush,
     fireTimer,
     dispose,
-    hasPendingFrame: () => frame !== undefined,
+    hasPendingFrame: () => pendingFrames.size > 0,
     pendingTimerCount: () => pendingTimers.size,
     rafRequests: () => rafRequests,
     canceledTimers,
@@ -133,6 +143,70 @@ test('问题输入框旋转后键盘仍在，恢复完整横屏高度时退出�
   app.resize(844, 390);
   assert.equal(app.keyboardOpen.value, false);
   assert.equal(app.styles.size, 0);
+});
+
+test('横屏连续切换主输入、队列和问题时，320px 只退出紧凑布局，回到主输入才重新启用', t => {
+  const app = fixture(t);
+  const composer = { isContentEditable: true };
+  const queueEditor = { matches: selector => selector.includes('textarea') };
+  const answer = { matches: selector => selector.includes('textarea') };
+
+  function checkViewport(height, compact) {
+    assert.equal(app.keyboardOpen.value, true, `${height}px 时键盘仍展开`);
+    assert.equal(app.shortKeyboardViewport.value, compact);
+    assert.equal(app.styles.get('--app-height'), `${height}px`);
+    assert.equal(app.styles.get('--safe-bottom-visible'), '0px');
+  }
+
+  function moveFocus(field) {
+    app.document.dispatchEvent(new Event('focusout'));
+    app.document.activeElement = field;
+    app.document.dispatchEvent(new Event('focusin'));
+    app.flush();
+    checkViewport(319, true);
+    app.fireTimer(350);
+    app.flush();
+    assert.equal(app.document.activeElement, field);
+    checkViewport(319, true);
+  }
+
+  app.resize(844, 430, 'landscape-primary');
+  app.document.activeElement = composer;
+  app.resize(844, 430, 'landscape-primary', 319);
+  checkViewport(319, true);
+  moveFocus(queueEditor);
+  moveFocus(answer);
+
+  // 问题输入可以沿用已激活的短屏标记，越过界线后不能自行重新激活。
+  for (const height of [320, 321, 319]) {
+    app.resize(844, 430, 'landscape-primary', height);
+    checkViewport(height, false);
+  }
+  moveFocus(composer);
+  assert.deepEqual(app.styleRemovals, []);
+  assert.deepEqual(app.resizes, [true, false, false, false, false], '等高切焦与稳定帧不触发尺寸回调');
+});
+
+test('首次只聚焦问题或队列输入时不启用短屏标记，主输入接焦后才沿用', t => {
+  const app = fixture(t);
+  const answer = { matches: selector => selector.includes('textarea') };
+  const composer = { isContentEditable: true };
+
+  app.resize(844, 430, 'landscape-primary');
+  app.document.activeElement = answer;
+  app.resize(844, 430, 'landscape-primary', 319);
+  assert.equal(app.keyboardOpen.value, true);
+  assert.equal(app.shortKeyboardViewport.value, false, '首次聚焦问题或队列输入不能自行启用短屏布局');
+
+  app.moveFocus(composer);
+  app.flush();
+  assert.equal(app.shortKeyboardViewport.value, true, '主输入接焦后才启用短屏布局');
+  app.fireTimer(350);
+  app.flush();
+
+  app.moveFocus(answer);
+  app.flush();
+  assert.equal(app.shortKeyboardViewport.value, true, '已激活的短屏标记可延续到问题或队列输入');
 });
 
 test('同方向宽度变化保留键盘基线，随后旋转仍按旋转路径测量', t => {
@@ -562,28 +636,32 @@ test('连接密钥页没有固定外壳，键盘收起和稳定帧都保留文�
   assert.deepEqual(app.documentScrolls, []);
 });
 
+function openPlusMenuWithKeyboard(t) {
+  const app = fixture(t);
+  const composer = { isContentEditable: true };
+  app.resize(844, 390, 'landscape-primary');
+  app.document.activeElement = composer;
+  app.viewport.offsetTop = 24;
+  app.resize(844, 390, 'landscape-primary', 198);
+
+  app.moveFocus({ matches: () => false });
+  app.flush();
+  assert.equal(app.shortKeyboardViewport.value, true);
+  assert.equal(app.styles.get('--viewport-top'), '24px');
+
+  app.viewport.height = 294;
+  app.viewport.dispatchEvent(new Event('resize'));
+  app.setViewportOffset(8);
+  assert.equal(app.styles.get('--app-height'), '294px');
+  assert.equal(app.styles.get('--viewport-top'), '8px');
+  assert.equal(app.styles.get('--safe-bottom-visible'), '0px');
+  assert.deepEqual(app.styleRemovals, []);
+  return { app, composer };
+}
+
 test('加号菜单接焦后随键盘收起恢复视口，Escape 回到入口时不重复清理', t => {
   for (const finalResize of [true, false]) {
-    const app = fixture(t);
-    app.resize(844, 390, 'landscape-primary');
-    app.document.activeElement = { isContentEditable: true };
-    app.viewport.offsetTop = 24;
-    app.resize(844, 390, 'landscape-primary', 198);
-
-    app.document.dispatchEvent(new Event('focusout'));
-    app.document.activeElement = { matches: () => false };
-    app.document.dispatchEvent(new Event('focusin'));
-    app.flush();
-    assert.equal(app.shortKeyboardViewport.value, true);
-    assert.equal(app.styles.get('--viewport-top'), '24px');
-
-    app.viewport.height = 294;
-    app.viewport.dispatchEvent(new Event('resize'));
-    app.setViewportOffset(8);
-    assert.equal(app.styles.get('--app-height'), '294px');
-    assert.equal(app.styles.get('--viewport-top'), '8px');
-    assert.equal(app.styles.get('--safe-bottom-visible'), '0px');
-    assert.deepEqual(app.styleRemovals, []);
+    const { app } = openPlusMenuWithKeyboard(t);
     const writes = app.styleWrites.length;
 
     app.viewport.height = 390;
@@ -601,9 +679,7 @@ test('加号菜单接焦后随键盘收起恢复视口，Escape 回到入口时�
 
     // 菜单处理 Escape，视口只接收菜单项失焦和加号按钮回焦事件。
     const trigger = { matches: () => false };
-    app.document.dispatchEvent(new Event('focusout'));
-    app.document.activeElement = trigger;
-    app.document.dispatchEvent(new Event('focusin'));
+    app.moveFocus(trigger);
     app.flush();
     app.fireTimer(350);
     app.flush();
@@ -611,6 +687,167 @@ test('加号菜单接焦后随键盘收起恢复视口，Escape 回到入口时�
     assert.equal(app.pendingTimerCount(), 0);
     assert.equal(app.styleWrites.length, writes);
     assert.deepEqual(app.styleRemovals, ['--app-height', '--viewport-top', '--safe-bottom-visible']);
+    assert.deepEqual(app.resizes, [true, false, false, false]);
+  }
+});
+
+test('收键盘途中切到顶部对话菜单再回主输入，旧计时器或已排队的稳定帧不重复处理布局', t => {
+  for (const frameQueued of [false, true]) {
+    const { app, composer } = openPlusMenuWithKeyboard(t);
+    const trigger = { matches: () => false, focus: () => assert.fail('视口测量不能主动聚焦菜单入口') };
+    const action = { matches: () => false, focus: () => assert.fail('视口测量不能抢回菜单项焦点') };
+    const writes = app.styleWrites.length;
+    app.window.scrollY = 8;
+    app.moveFocus(trigger);
+    app.moveFocus(action);
+    app.flush();
+    assert.equal(app.document.activeElement, action);
+    assert.equal(app.keyboardOpen.value, true);
+    assert.equal(app.pendingTimerCount(), 1);
+
+    // 旧失焦计时器可能刚到期，但浏览器尚未执行它请求的测量帧。
+    if (frameQueued) app.fireTimer(350);
+    assert.equal(app.hasPendingFrame(), frameQueued);
+    app.moveFocus(trigger);
+    app.moveFocus(composer);
+    app.flush();
+    assert.equal(app.document.activeElement, composer);
+    assert.equal(app.shortKeyboardViewport.value, true);
+    assert.equal(app.pendingTimerCount(), 1);
+    assert.equal(app.styleWrites.length, writes, '等高切换菜单与回焦不重写几何或安全区');
+
+    app.viewport.height = 198;
+    app.viewport.dispatchEvent(new Event('resize'));
+    app.setViewportOffset(24);
+    app.fireTimer(350);
+    app.flush();
+    assert.equal(app.document.activeElement, composer);
+    assert.equal(app.keyboardOpen.value, true);
+    assert.equal(app.shortKeyboardViewport.value, true);
+    assert.equal(app.styles.get('--safe-bottom-visible'), '0px');
+    assert.deepEqual(app.styleWrites.slice(writes), [['--app-height', '198px'], ['--viewport-top', '24px']]);
+    assert.deepEqual(app.styleRemovals, []);
+    assert.deepEqual(app.documentScrolls, []);
+    assert.deepEqual(app.resizes, [true, false, false, false], '只有初次布局与 198 → 294 → 198px 各回调一次');
+    assert.equal(app.pendingTimerCount(), 0);
+    assert.equal(app.hasPendingFrame(), false);
+  }
+});
+
+test('横屏菜单收键盘途中切后台，恢复首帧和稳定帧按菜单或主输入焦点更新一次布局', t => {
+  for (const pageShowFirst of [true, false]) {
+    for (const backToComposer of [true, false]) {
+      const { app, composer } = openPlusMenuWithKeyboard(t);
+      const menuItem = app.document.activeElement;
+      const writes = app.styleWrites.length;
+      app.window.scrollY = 8;
+      app.viewport.dispatchEvent(new Event('resize'));
+      assert.equal(app.pendingTimerCount(), 1);
+      app.setHidden(true);
+      assert.equal(app.pendingTimerCount(), 0, '进入后台取消主输入失焦后的稳定计时器');
+      assert.equal(app.hasPendingFrame(), false);
+
+      if (backToComposer) app.moveFocus(composer);
+      if (pageShowFirst) app.window.dispatchEvent(new Event('pageshow'));
+      assert.equal(app.hasPendingFrame(), false);
+      assert.equal(app.pendingTimerCount(), 0);
+      assert.equal(app.shortKeyboardViewport.value, true);
+      assert.deepEqual(app.styleRemovals, []);
+
+      // 返回首帧仍停在 294px，迟到的 pageshow 不能重复清理或回调。
+      app.setHidden(false);
+      app.flush();
+      assert.equal(app.keyboardOpen.value, backToComposer);
+      assert.equal(app.shortKeyboardViewport.value, backToComposer);
+      assert.equal(app.styles.get('--safe-bottom-visible'), backToComposer ? '0px' : undefined);
+      assert.deepEqual(app.resizes, backToComposer ? [true, false, false] : [true, false, false, false]);
+      if (!pageShowFirst) {
+        app.window.dispatchEvent(new Event('pageshow'));
+        app.flush();
+      }
+      assert.equal(app.pendingTimerCount(), 1);
+      assert.equal(app.styleWrites.length, writes);
+
+      // 系统没有再发 resize，只有稳定帧能读到键盘重新展开或完全收起的高度。
+      app.viewport.height = backToComposer ? 198 : 390;
+      app.viewport.offsetTop = backToComposer ? 24 : 0;
+      app.fireTimer(350);
+      app.flush();
+      assert.equal(app.document.activeElement, backToComposer ? composer : menuItem);
+      assert.equal(app.keyboardOpen.value, backToComposer);
+      assert.equal(app.shortKeyboardViewport.value, backToComposer);
+      if (backToComposer) {
+        assert.equal(app.styles.get('--safe-bottom-visible'), '0px');
+        assert.deepEqual(app.styleWrites.slice(writes), [['--app-height', '198px'], ['--viewport-top', '24px']]);
+        assert.deepEqual(app.styleRemovals, []);
+        assert.deepEqual(app.documentScrolls, []);
+      } else {
+        assert.equal(app.styles.size, 0);
+        assert.equal(app.styleWrites.length, writes);
+        assert.deepEqual(app.styleRemovals, ['--app-height', '--viewport-top', '--safe-bottom-visible']);
+        assert.deepEqual(app.documentScrolls, [{ top: 0, behavior: 'instant' }]);
+      }
+      assert.deepEqual(app.resizes, [true, false, false, false], '整个恢复过程只追加一次高度回调');
+      assert.equal(app.pendingTimerCount(), 0);
+      assert.equal(app.hasPendingFrame(), false);
+    }
+  }
+});
+
+test('横屏移焦到请求选择器，完整高度无 resize 到达后再回主输入', t => {
+  const composer = { isContentEditable: true };
+  const answer = { matches: selector => selector.includes('textarea') };
+  for (const [initialField, measuredOn] of [
+    [composer, 'timer'],
+    [answer, 'focus'],
+    [composer, 'scroll'],
+  ]) {
+    const app = fixture(t);
+    const request = { matches: selector => selector.split(/,\s*/).includes('select') };
+    const heightBeforeTimer = measuredOn === 'timer';
+    app.resize(844, 390, 'landscape-primary');
+    app.document.activeElement = initialField;
+    app.viewport.offsetTop = 12;
+    app.resize(844, 390, 'landscape-primary', 198);
+    app.moveFocus(request);
+    app.flush();
+    assert.equal(app.shortKeyboardViewport.value, initialField === composer, '选择器只沿用主输入已开启的短屏标记');
+    assert.deepEqual(app.resizes, [true, false]);
+
+    // 失焦过渡结束后，只有选择器仍被识别为输入控件才会保留未恢复的几何。
+    if (heightBeforeTimer) app.viewport.height = 390;
+    app.fireTimer(350);
+    app.flush();
+    assert.equal(app.document.activeElement, request);
+    assert.equal(app.keyboardOpen.value, !heightBeforeTimer);
+    assert.equal(app.shortKeyboardViewport.value, initialField === composer && !heightBeforeTimer);
+    assert.equal(app.styles.get('--viewport-top'), heightBeforeTimer ? undefined : '12px');
+    assert.deepEqual(app.resizes, heightBeforeTimer ? [true, false, false] : [true, false]);
+
+    app.viewport.height = 390;
+    assert.equal(app.hasPendingFrame(), false);
+    assert.equal(app.pendingTimerCount(), 0);
+    if (measuredOn === 'scroll') {
+      // 选择器仍持焦，只有可视视口的滚动事件能通知这次高度恢复。
+      app.setViewportOffset(0);
+      assert.equal(app.document.activeElement, request);
+      assert.equal(app.keyboardOpen.value, false);
+      assert.equal(app.shortKeyboardViewport.value, false);
+      assert.equal(app.styles.size, 0);
+      assert.deepEqual(app.resizes, [true, false, false]);
+    } else {
+      app.viewport.offsetTop = 0;
+    }
+    app.moveFocus(composer);
+    app.flush();
+    assert.equal(app.styles.size, 0);
+    assert.deepEqual(app.styleRemovals, ['--app-height', '--viewport-top', '--safe-bottom-visible']);
+    app.resize(844, 390, 'landscape-primary', 294);
+    app.fireTimer(350);
+    app.flush();
+    assert.equal(app.shortKeyboardViewport.value, true);
+    assert.equal(app.styles.get('--app-height'), '294px');
+    assert.equal(app.styles.get('--safe-bottom-visible'), '0px');
     assert.deepEqual(app.resizes, [true, false, false, false]);
   }
 });
@@ -842,4 +1079,39 @@ test('无触屏桌面聚焦时单独调低窗口高度不触发软键盘', t => 
   assert.equal(app.shortKeyboardViewport.value, false);
   assert.equal(app.styles.size, 0);
   assert.deepEqual(app.resizes, [true, false, false]);
+});
+
+test('主输入持焦时同步缩短布局和可视高度，改宽再还原保留各自的键盘状态', t => {
+  // 触屏窗口一次缩高与手机 resizes-content 给视口的信号相同，分帧缩窗则逐次更新基准。
+  for (const { touch, heights, keyboard } of [
+    { touch: false, heights: [280], keyboard: false },
+    { touch: true, heights: [400, 320, 280], keyboard: false },
+    { touch: true, heights: [280], keyboard: true },
+  ]) {
+    const app = fixture(t, touch);
+    const composer = { isContentEditable: true };
+    app.resize(1024, 480, 'landscape-primary');
+    app.document.activeElement = composer;
+    for (const height of heights) app.resize(1024, height);
+    const writes = app.styleWrites.length;
+    const callbacks = app.resizes.length;
+    assert.equal(app.keyboardOpen.value, keyboard);
+    assert.equal(app.shortKeyboardViewport.value, keyboard);
+    for (const width of [800, 1024]) {
+      app.resize(width, 280);
+      assert.equal(app.keyboardOpen.value, keyboard);
+      assert.equal(app.shortKeyboardViewport.value, keyboard);
+      assert.equal(app.styles.get('--safe-bottom-visible'), keyboard ? '0px' : undefined);
+    }
+    assert.equal(app.styleWrites.length, writes, '只改宽度不重写高度和安全区');
+    assert.deepEqual(app.styleRemovals, []);
+
+    app.resize(1024, 480);
+    assert.equal(app.document.activeElement, composer);
+    assert.equal(app.keyboardOpen.value, false);
+    assert.equal(app.shortKeyboardViewport.value, false);
+    assert.equal(app.styles.size, 0);
+    assert.deepEqual(app.styleRemovals, keyboard ? ['--app-height', '--viewport-top', '--safe-bottom-visible'] : []);
+    assert.deepEqual(app.resizes.slice(callbacks), [true, true, false]);
+  }
 });
