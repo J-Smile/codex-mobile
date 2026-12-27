@@ -1654,10 +1654,7 @@ impl Bridge {
                 if view.error!=previous_error{if let Some(error)=&view.error{if sender.send(Ok(event("desktop-error",&json!({"message":error})))).await.is_err(){break;}}previous_error=view.error.clone();}
                 if queue_only {
                     if resumable {
-                        let mut metadata = crate::state::select(&previous, &["thread", "connection", "interactions", "syncError", "capabilities", "firstTurnPending", "itemWindow"]);
-                        metadata["queue"] = json!(view.queue);
-                        metadata["queueError"] = json!(view.queue_error);
-                        checkpoint_context = self::checkpoint_context(&metadata);
+                        checkpoint_context = queue_checkpoint_context(&previous, &view);
                         let ready = json!({"connection":"live","syncError":null,"checkpoint":format!("{epoch}:{}:{checkpoint_context}", view.revision)});
                         if sender.send(Ok(event("ready", &ready))).await.is_err() { break; }
                     }
@@ -2054,24 +2051,36 @@ fn snapshot_metadata(snapshot: &Value) -> Value {
     )
 }
 
+const CHECKPOINT_FIELDS: &[&str] = &[
+    "thread",
+    "connection",
+    "interactions",
+    "queue",
+    "queueError",
+    "syncError",
+    "capabilities",
+    "firstTurnPending",
+    "itemWindow",
+];
+
 fn checkpoint_context(snapshot: &Value) -> String {
-    crate::digest(
-        crate::state::select(
-            snapshot,
-            &[
-                "thread",
-                "connection",
-                "interactions",
-                "queue",
-                "queueError",
-                "syncError",
-                "capabilities",
-                "firstTurnPending",
-                "itemWindow",
-            ],
-        )
-        .to_string(),
-    )
+    crate::digest(crate::state::select(snapshot, CHECKPOINT_FIELDS).to_string())
+}
+
+fn queue_checkpoint_context(previous: &Value, view: &LiveView) -> String {
+    // 检查点按字段顺序计算，队列和错误必须在原位置写入，缺省时也要保留 null。
+    let metadata = CHECKPOINT_FIELDS
+        .iter()
+        .filter_map(|&key| {
+            let value = match key {
+                "queue" => json!(view.queue),
+                "queueError" => json!(view.queue_error),
+                _ => previous.get(key)?.clone(),
+            };
+            Some((key.to_owned(), value))
+        })
+        .collect();
+    crate::digest(Value::Object(metadata).to_string())
 }
 
 fn text_positions_for_snapshot(snapshot: &Value) -> TextPositions {
@@ -2285,6 +2294,33 @@ fn stream_update(
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[test]
+    fn queue_checkpoint_preserves_field_order_missing_keys_and_explicit_nulls() {
+        let previous = json!({
+            "itemWindow":true, "turns":[{"id":"ignored"}], "queue":["old"],
+            "syncError":null, "queueError":"old", "checkpoint":"ignored", "thread":{"id":"t"}
+        });
+        assert_eq!(
+            queue_checkpoint_context(&previous, &LiveView::default()),
+            crate::digest(
+                r#"{"thread":{"id":"t"},"queue":null,"queueError":null,"syncError":null,"itemWindow":true}"#
+            )
+        );
+        let view = LiveView {
+            queue: Some(json!([{"id":"新"}])),
+            queue_error: Some("重试".into()),
+            ..LiveView::default()
+        };
+        let snapshot = json!({
+            "thread":{"id":"t"}, "queue":[{"id":"新"}], "queueError":"重试",
+            "syncError":null, "itemWindow":true
+        });
+        assert_eq!(
+            queue_checkpoint_context(&previous, &view),
+            checkpoint_context(&snapshot)
+        );
+    }
 
     #[test]
     fn catalog_stream_sends_data_only_for_a_new_snapshot() {
