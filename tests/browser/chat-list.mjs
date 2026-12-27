@@ -1102,7 +1102,15 @@ try {
         await management.waitFor({ state: 'hidden' });
         await focusedRow.waitFor();
         const archiveStart = state.windows.length;
-        await page.getByRole('button', { name: '已归档', exact: true }).click();
+        const normalArchiveToggle = page.getByRole('button', { name: '已归档', exact: true });
+        const returnArchive = page.getByRole('button', { name: '返回聊天', exact: true });
+        await normalArchiveToggle.focus();
+        await page.keyboard.down('Enter');
+        await returnArchive.waitFor();
+        assert.ok(await returnArchive.evaluate(button => button === document.activeElement), '进入归档后焦点移到返回聊天');
+        await page.keyboard.down('Enter');
+        await page.keyboard.up('Enter');
+        assert.ok(await returnArchive.isVisible(), '按住 Enter 不会从归档切回普通目录');
         await checkListEnds(list, '归档隔离聊天 457', '归档隔离聊天 500');
         assert.equal(await list.locator('time, .catalog-manage, small > span').count(), 0);
         await preview.getByText('归档隔离聊天 457', { exact: true }).waitFor();
@@ -1162,13 +1170,14 @@ try {
         assert.equal(await page.locator('.project-filter').innerText(), '历史项目');
         await list.getByText('归档隔离聊天 457', { exact: true }).waitFor();
         const normalReturnStart = state.windows.length;
-        const returnArchive = page.getByRole('button', { name: '返回聊天', exact: true });
         await returnArchive.focus();
-        await page.keyboard.press('Enter');
-        const normalArchiveToggle = page.getByRole('button', { name: '已归档', exact: true });
+        await page.keyboard.down('Enter');
         await normalArchiveToggle.waitFor();
         assert.equal(await normalArchiveToggle.evaluate(button => button === document.activeElement), true,
           '键盘返回普通列表后焦点回到已归档入口');
+        await page.keyboard.down('Enter');
+        await page.keyboard.up('Enter');
+        assert.ok(await normalArchiveToggle.isVisible(), '按住 Enter 不会再次进入归档');
         assert.equal(await page.locator('.project-filter').innerText(), '历史项目');
         await list.getByText('隔离聊天 451', { exact: true }).waitFor();
         assert.deepEqual(state.windows.slice(normalReturnStart).map(entry => [entry.projectId, entry.archived, entry.query, entry.unassigned]), [
