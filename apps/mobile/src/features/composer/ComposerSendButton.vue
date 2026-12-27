@@ -64,7 +64,8 @@ onBeforeUnmount(cancelTimer);
     :disabled="action.disabled" :aria-label="action.label" :aria-haspopup="choice ? 'menu' : undefined"
     :popovertarget="choice ? menuId : undefined" :aria-expanded="choice ? !!anchor : undefined" :title="choice ? '长按选择发送方式' : undefined"
     @pointerdown="startPress" @pointermove="movePress" @pointerup="cancelTimer" @pointercancel="cancelTimer"
-    @contextmenu.prevent="openChoices" @keydown.down.prevent="openChoices" @click.prevent="click">
+    @contextmenu.prevent="openChoices" @keydown.down.prevent="openChoices"
+    @keydown.enter="$event.repeat && $event.preventDefault()" @click.prevent="click">
     <Transition name="action-symbol" mode="out-in">
       <span :key="action.busy ? 'busy' : action.kind" class="action-symbol">
         <Loading v-if="action.busy" class="is-spin" />

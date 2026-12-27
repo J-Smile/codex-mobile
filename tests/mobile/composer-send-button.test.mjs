@@ -32,6 +32,37 @@ function setupButton(t) {
   return { button, props, events, closeMenu };
 }
 
+test('主按钮按住 Enter 不会重发或误停，松开再按执行当前操作，方向下键仍打开菜单', t => {
+  const { button, props, events } = setupButton(t);
+  const tag = source.match(/<button\b[^>]*ref="trigger"[^>]*>/)[0];
+  const control = vue.compile(tag + '</button>')(vue.proxyRefs({ ...button, ...props }), []).props;
+  function press(key, repeat = false) {
+    const event = Object.assign(new Event('keydown', { cancelable: true }), { key, repeat });
+    for (const handler of [control.onKeydown].flat()) handler(event);
+    // 模拟原生按钮在 Enter 未被拦截时触发点击。
+    if (key === 'Enter' && !event.defaultPrevented) control.onClick(Object.assign(new Event('click'), { detail: 0 }));
+  }
+
+  press('Enter');
+  press('Enter', true);
+  assert.deepEqual(events, [['send', false]]);
+  props.choice = false;
+  props.action.kind = 'stop';
+  press('Enter', true);
+  assert.deepEqual(events, [['send', false]]);
+  press('Enter');
+  press('Enter', true);
+  assert.deepEqual(events, [['send', false], ['stop']]);
+
+  props.action.kind = 'send';
+  props.choice = true;
+  press('Enter', true);
+  press('Enter');
+  press('ArrowDown');
+  control.onClick(Object.assign(new Event('click'), { detail: 0 }));
+  assert.deepEqual(events, [['send', false], ['stop'], ['send', false], ['open'], ['send', false]]);
+});
+
 test('发送菜单打开后失去选择，旧的立即发送不改发普通消息，恢复后主动重选才发送', async t => {
   const { button, props, events, closeMenu } = setupButton(t);
   button.openChoices();
