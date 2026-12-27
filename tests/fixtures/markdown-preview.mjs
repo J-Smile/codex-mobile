@@ -24,13 +24,20 @@ const imports = {
 };
 const loadPreview = new Function('require', 'module', 'exports', compiled);
 
-export function preview(t, modelValue, attributes, loader = { markdownPreview: vue.shallowRef({}) }) {
+export function preview(t, modelValue, attributes, loader = { markdownPreview: vue.shallowRef({}) }, onEmit) {
   const previewModule = { exports: {} };
   loadPreview(name => name === './markdownPreview' ? loader : imports[name] || {}, previewModule, previewModule.exports);
   const props = vue.shallowReactive({ modelValue, ...attributes });
   const scope = vue.effectScope();
   t.after(() => scope.stop());
-  const app = scope.run(() => previewModule.exports.default.setup(props, { expose() {}, emit() {} }));
+  const emitted = [];
+  const app = scope.run(() => previewModule.exports.default.setup(props, {
+    expose() {},
+    emit(name, ...args) {
+      emitted.push([name, ...args]);
+      onEmit?.(name, ...args);
+    },
+  }));
   const render = () => previewModule.exports.render({ $attrs: {} }, [], props, vue.proxyRefs(app));
-  return { props, renderedValue: app.renderedValue, scope, render };
+  return { props, renderedValue: app.renderedValue, emitted, scope, render };
 }

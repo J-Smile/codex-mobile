@@ -312,7 +312,8 @@ function replyPreviewProps(render) {
 function bindReplyPreview(t, view) {
   const input = () => replyPreviewProps(view.render);
   const initial = input();
-  const current = preview(t, initial['model-value'], { assistant: true, formatLinks: initial['format-links'] });
+  const current = preview(t, initial['model-value'], { assistant: true, formatLinks: initial['format-links'] }, undefined,
+    (name, ...args) => name === 'rendered' && input().onRendered?.(...args));
   view.scope.run(() => vue.watch(input, props => {
     Object.assign(current.props, {
       deferred: props.deferred, modelValue: props['model-value'], streaming: props.streaming, live: props.live,
@@ -416,6 +417,12 @@ function historyTurn(t, items, readItem = requestItem, copyText) {
   }
   const render = async (live, layoutWidth = 402, turn = initialTurn) => {
     turnProps.value = { turn, threadId: 'history', live, theme: 'light', deferLayout: true, layoutWidth };
+    await vue.nextTick();
+    for (const preview of elements['md-preview']) {
+      if (!preview.parent) continue;
+      assert.equal(typeof preview.onRendered, 'function', 'Markdown 预览夹具必须提供排版完成通知');
+      preview.onRendered();
+    }
     await vue.nextTick();
   };
   const unmount = async () => {
