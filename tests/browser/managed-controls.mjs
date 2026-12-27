@@ -710,18 +710,40 @@ async function checkEditingRequest(page, context, desktop, viewport) {
   const preview = page.locator('dialog.image-preview');
   const retry = page.getByRole('button', { name: '重试上传：synthetic.png', exact: true });
   for (const scenario of ['preview', 'retry', 'move']) {
+    let uploads = 0;
+    const countUpload = request => {
+      if (request.method() === 'POST' && request.url() === upload && request.headers()['x-file-name'] === 'synthetic.png') uploads++;
+    };
+    if (scenario === 'retry') page.on('request', countUpload);
     if (scenario !== 'preview') {
-      await page.route(upload, route => route.fulfill({ status: 503, json: { message: '合成图片上传失败' } }), { times: 1 });
+      await page.route(upload, route => route.fulfill({ status: 503, json: { message: '合成图片上传失败' } }),
+        { times: scenario === 'retry' ? 2 : 1 });
       await pickImage();
       await retry.focus();
     }
+    let original;
+    if (scenario === 'retry') {
+      assert.equal(uploads, 1, '选图仅发起一次上传');
+      original = await thumbnail.elementHandle();
+      const temporaryId = await original.getAttribute('data-image-id');
+      await Promise.all([page.waitForRequest(upload), page.keyboard.down('Enter')]);
+      await retry.waitFor();
+      assert.equal(uploads, 2, '键盘重试再次失败只多上传一次');
+      assert.equal(await thumbnail.getAttribute('data-image-id'), temporaryId, '再次失败保留原图临时编号');
+      assert.ok(await original.evaluate(img => img === document.activeElement), '再次失败后原缩略图仍持焦');
+      assert.equal(await preview.count(), 0, '重试失败不自动打开预览');
+      await page.keyboard.down('Enter');
+      assert.equal(await preview.count(), 0, '按住重试键不打开失败图片');
+      await page.keyboard.up('Enter');
+      await retry.focus();
+      assert.equal(uploads, 2, '持键和移回重试按钮不再次上传');
+    }
     const pending = Promise.withResolvers();
     await page.route(upload, async route => { await pending.promise; await route.continue(); }, { times: 1 });
-    let original;
     try {
       await Promise.all([page.waitForRequest(upload), scenario === 'preview' ? pickImage() : page.keyboard.down('Enter')]);
       await page.locator('.draft-image .image-state').waitFor();
-      original = await thumbnail.elementHandle();
+      if (!original) original = await thumbnail.elementHandle();
       assert.match(await original.getAttribute('data-image-id'), /^upload-/);
       if (scenario === 'preview') {
         await thumbnail.press('Enter');
@@ -751,6 +773,7 @@ async function checkEditingRequest(page, context, desktop, viewport) {
       if (scenario === 'retry') {
         await page.keyboard.down('Enter');
         assert.equal(await preview.count(), 0, '上传换 ID 后仍不响应重试键的重复按下');
+        assert.equal(uploads, 3, '手动再试复用原文件，成功后持键不重复上传');
         await page.keyboard.up('Enter');
       }
       await page.keyboard.down('Enter');
@@ -770,6 +793,10 @@ async function checkEditingRequest(page, context, desktop, viewport) {
       await preview.locator('img').waitFor();
       await page.keyboard.press('Escape');
       await preview.waitFor({ state: 'detached' });
+      if (scenario === 'retry') {
+        page.off('request', countUpload);
+        assert.equal(uploads, 3, '持键和两次开关预览均不增加上传');
+      }
       await page.getByRole('button', { name: '移除图片：synthetic.png', exact: true }).press('Enter');
       await page.locator('.draft-image').waitFor({ state: 'detached' });
     }
