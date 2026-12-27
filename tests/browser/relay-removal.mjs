@@ -204,7 +204,8 @@ try {
       const timeout = AbortSignal.timeout(10_000);
       timeout.addEventListener('abort', () => pending.reject(new Error('未拦到首次 QrConnect 脚本请求')));
       const script = await pending.promise;
-      await sheet.getByRole('button', { name: `扫码配对「${target.name}」` }).waitFor();
+      const scanTarget = sheet.getByRole('button', { name: `扫码配对「${target.name}」` });
+      await scanTarget.waitFor();
       assert.equal(await page.locator('.scanner-backdrop').count(), 0);
       await sheet.getByRole('button', { name: '关闭设备列表' }).click();
       await sheet.waitFor({ state: 'hidden' });
@@ -225,7 +226,8 @@ try {
       await switcher.click();
       await choice.click();
       const scanner = page.getByRole('dialog', { name: '扫码连接' });
-      await scanner.getByRole('button', { name: '重试相机' }).waitFor();
+      const retryCamera = scanner.getByRole('button', { name: '重试相机' });
+      await retryCamera.waitFor();
       assert.ok(await page.evaluate(() => window.cameraStarts > 0));
       const other = { ...invitation, name: '其他电脑 C', expiresAt: Date.now() + 180_000 };
       const payload = Buffer.from(JSON.stringify(other)).toString('base64url');
@@ -236,6 +238,41 @@ try {
       assert.equal(await page.locator('#binding-title').count(), 0);
       assert.deepEqual(pairingRequests, []);
       results.push({ viewport, pairingImportCancelled: true, wrongDesktopRejected: true, passed: true });
+
+      // 只替换取流入口，由实际扫码库负责播放、停轨和解绑视频。
+      await page.evaluate(() => {
+        navigator.mediaDevices.getUserMedia = async () => {
+          const canvas = document.createElement('canvas');
+          const context = canvas.getContext('2d');
+          const stream = canvas.captureStream(5);
+          const [track] = stream.getVideoTracks();
+          function draw() {
+            if (track.readyState === 'ended') return;
+            context.fillRect(0, 0, canvas.width, canvas.height);
+            requestAnimationFrame(draw);
+          }
+          draw();
+          return stream;
+        };
+      });
+      for (const start of [retryCamera, scanTarget]) {
+        await start.click();
+        // 停止时库会从流中移除轨道，须在取景中保留原轨道才能核实它已结束。
+        const preview = await scanner.locator('.scanner-preview.is-ready video').evaluateHandle(video => ({
+          video, track: video.srcObject.getVideoTracks()[0],
+        }));
+        assert.ok(await preview.evaluate(({ video }) => !video.paused && video.videoWidth > 0));
+        assert.equal(await preview.evaluate(({ track }) => track.readyState), 'live');
+        await scanner.getByRole('button', { name: '关闭扫码' }).click();
+        await scanner.waitFor({ state: 'detached' });
+        assert.equal(await preview.evaluate(({ track }) => track.readyState), 'ended');
+        assert.ok(await preview.evaluate(({ video }) => video.srcObject === null));
+        await preview.dispose();
+        await scanTarget.waitFor();
+        assert.equal(await page.locator('#binding-title').count(), 0);
+        assert.deepEqual(pairingRequests, []);
+      }
+      results.push({ viewport, scannerTracksStopped: true, passed: true });
     } finally { await page.close(); }
   }
 
