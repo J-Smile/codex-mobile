@@ -155,6 +155,7 @@ pub struct MockDesktop {
     pub pending_requests: Mutex<HashMap<String, Value>>,
     pub unsubscribe_gate: Mutex<Option<Arc<Semaphore>>>,
     pub queue_read_gate: Mutex<Option<Arc<Semaphore>>>,
+    pub thread_list_gate: Mutex<Option<Arc<Semaphore>>>,
     codex_home: PathBuf,
     other_home: PathBuf,
     next_turn: AtomicU64,
@@ -222,6 +223,7 @@ impl MockDesktop {
             pending_requests: Mutex::new(HashMap::new()),
             unsubscribe_gate: Mutex::new(None),
             queue_read_gate: Mutex::new(None),
+            thread_list_gate: Mutex::new(None),
             codex_home: fixture.paths.codex_home.clone(),
             other_home,
             next_turn: AtomicU64::new(1),
@@ -447,6 +449,10 @@ impl MockDesktop {
             "thread/list" => {
                 if self.reject_thread_list.load(Ordering::Acquire) {
                     return Err("fixture thread list rejected".into());
+                }
+                let gate = self.thread_list_gate.lock().await.clone();
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
                 }
                 let threads = self.threads.lock().await;
                 let data: Vec<_> = threads

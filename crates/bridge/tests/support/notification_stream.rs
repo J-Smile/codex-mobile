@@ -395,10 +395,11 @@ async fn item_window_stream_and_live_history_preserve_unpersisted_items_and_comp
 
 #[tokio::test]
 async fn catalog_reconnect_requires_matching_epoch_and_revision_for_ready() {
+    use std::sync::atomic::Ordering;
+
     let f = Fixture::new();
     let mock = MockDesktop::start_control_fixture(&f).await;
-    mock.catalog_events
-        .store(true, std::sync::atomic::Ordering::Release);
+    mock.catalog_events.store(true, Ordering::Release);
     let app = Bridge::open(
         f.paths.clone(),
         ServiceConfig {
@@ -550,11 +551,54 @@ async fn catalog_reconnect_requires_matching_epoch_and_revision_for_ready() {
     tokio::time::timeout(Duration::from_secs(3), app.session.connections.closed())
         .await
         .expect("旧目录流未退出");
-    let fresh = reconnect().await;
+    let mut retained = subscribe(&resume_url).await.unwrap();
+    assert_eq!(retained.status(), StatusCode::OK);
+    let mut retained_pending = String::new();
+    let (kind, fresh) = next_event(&mut retained, &mut retained_pending).await;
+    assert_eq!(kind, "scope");
+    assert_eq!(fresh["scope"], "catalog");
     assert_ne!(fresh["epoch"].as_str().unwrap(), epoch);
     assert_eq!(fresh["revision"], revision);
     assert_eq!(fresh["mode"], "snapshot");
     assert!(!fresh["data"]["threads"].as_array().unwrap().is_empty());
+
+    // 小窗已有首帧。扩窗批查失败后，先排除同一数据块中的残留帧，再确认响应体正常结束。
+    mock.reject_thread_list.store(true, Ordering::Release);
+    let mut failed = subscribe(&format!("{catalog_url}&window=recent&limit=100"))
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), StatusCode::OK);
+    let mut failed_pending = String::new();
+    let (kind, error) = next_event(&mut failed, &mut failed_pending).await;
+    assert_eq!(kind, "scope-error");
+    assert_eq!(error["scope"], "catalog");
+    assert_eq!(error["message"], "fixture thread list rejected");
+    assert!(failed_pending.is_empty());
+    let next = tokio::time::timeout(Duration::from_secs(2), failed.chunk())
+        .await
+        .expect("扩窗报错后未结束事件流")
+        .expect("扩窗事件流异常中断");
+    assert!(next.is_none(), "扩窗报错后仍有数据");
+    mock.reject_thread_list.store(false, Ordering::Release);
+
+    mock.broadcasts
+        .send(json!({
+            "method":"codexMobile/catalog/changed",
+            "params":{"threadId":"chat","status":"active"}
+        }))
+        .unwrap();
+    let (kind, updated) = next_event(&mut retained, &mut retained_pending).await;
+    assert_eq!(kind, "scope");
+    let mut expected = fresh;
+    expected["revision"] = json!(revision + 1);
+    expected["data"]["threads"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["id"] == "chat")
+        .unwrap()["status"] = json!("active");
+    assert_eq!(updated, expected);
+    drop(retained);
     server.stop().await.unwrap();
 }
 

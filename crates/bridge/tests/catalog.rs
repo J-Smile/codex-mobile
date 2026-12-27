@@ -327,17 +327,18 @@ async fn history_catalog_groups_by_latest_saved_desktop_projects_without_runtime
     let client = reqwest::Client::new();
     let url = format!("http://{}", server.address);
     let cookie = login(&server, &client).await;
+    let get = |path: &str| {
+        client
+            .get(format!("{url}/api/{path}"))
+            .header("cookie", &cookie)
+            .send()
+    };
     for (path, ids) in [
         ("projects", vec!["desktop-project"]),
         ("threads", vec!["other", "chat"]),
         ("thread-catalog?projectId=desktop-project", vec!["chat"]),
     ] {
-        let response = client
-            .get(format!("{url}/api/{path}"))
-            .header("cookie", &cookie)
-            .send()
-            .await
-            .unwrap();
+        let response = get(path).await.unwrap();
         assert_eq!(response.status(), 200);
         let page: Value = response.json().await.unwrap();
         assert_eq!(page["historyOnly"], true);
@@ -374,6 +375,33 @@ async fn history_catalog_groups_by_latest_saved_desktop_projects_without_runtime
             }
         }
     }
+    // 最近目录只需末轮状态，聊天首帧还需要条目正文。
+    let history = Connection::open(root.join("thread_history_1.sqlite")).unwrap();
+    history
+        .execute_batch(
+            "DROP TABLE thread_items;
+             INSERT INTO thread_turns VALUES ('chat','latest',40,'inProgress',NULL,4,NULL);",
+        )
+        .unwrap();
+    let events_path =
+        "threads/chat/events?textAppends=1&compactTextAppends=1&resume=1&items=1&parts=1";
+    let (events, recent) = tokio::join!(get(events_path), get("threads"));
+    assert_eq!(events.unwrap().status(), 503);
+    let recent = recent.unwrap();
+    assert_eq!(recent.status(), 200);
+    let page: Value = recent.json().await.unwrap();
+    assert_eq!(page["threads"][1]["id"], "chat");
+    assert_eq!(page["threads"][1]["status"], "active");
+
+    // 直达聊天时，索引和正文不可用仍应能独立读取已保存的项目。
+    state.execute_batch("DROP TABLE threads").unwrap();
+    history.execute_batch("DROP TABLE thread_turns").unwrap();
+    let (events, projects) = tokio::join!(get(events_path), get("projects"));
+    assert_eq!(events.unwrap().status(), 503);
+    let projects = projects.unwrap();
+    assert_eq!(projects.status(), 200);
+    let page: Value = projects.json().await.unwrap();
+    assert_eq!(page["projects"][0]["projectId"], "desktop-project");
     assert!(mock.calls.lock().await.is_empty());
     server.stop().await.unwrap();
 }
