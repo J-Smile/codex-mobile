@@ -16,27 +16,39 @@ test('委派目标从原生事件去重，保留名称并采用最新生命周�
   assert.deepEqual(subagentTargets([{ items: [{ id: 'other', type: 'agentMessage', text: '回复' }] }]), []);
 });
 
-test('正文连续更新时不重复解析未变化的执行者，替换同 ID 的协作条目后立即采用新状态', () => {
-  let pathReads = 0, stateReads = 0;
+test('正文增量不重扫历史条目，当前轮仍更新同 ID 执行者的状态', () => {
+  let historyReads = 0, pathReads = 0, stateReads = 0;
   const history = Array.from({ length: 128 }, (_, index) => ({
-    id: 'activity-' + index, type: 'subAgentActivity', kind: 'started', agentThreadId: 'child',
+    id: 'activity-' + index, kind: 'started', agentThreadId: 'child',
+    get type() { historyReads++; return 'subAgentActivity'; },
     get agentPath() { pathReads++; return '/root/check'; },
   }));
   const wait = {
     id: 'wait', type: 'collabAgentToolCall', receiverThreadIds: ['child'],
     get agentsStates() { stateReads++; return { child: { status: 'running' } }; },
   };
-  for (let i = 0; i < 10; i++) {
-    const message = { id: 'reply', type: 'agentMessage', text: '进度 ' + i };
-    assert.deepEqual(subagentTargets([{ items: history }, { items: [wait, message] }]), [
-      { id: 'child', name: 'check', path: '/root/check', status: '执行中' },
-    ]);
+  let turns = [
+    { id: 'history', items: history },
+    { id: 'current', items: [wait, { id: 'reply', type: 'agentMessage', text: '' }] },
+  ];
+  const expected = [{ id: 'child', name: 'check', path: '/root/check', status: '执行中' }];
+  assert.deepEqual(subagentTargets(turns), expected);
+  const firstReads = historyReads;
+  assert.ok(firstReads > 0);
+  for (let offset = 0; offset < 9; offset++) {
+    turns = mergeStreamUpdate(turns, {
+      connection: 'live', textAppends: [{ turnId: 'current', itemId: 'reply', offset, text: '字' }],
+    });
+    assert.deepEqual(subagentTargets(turns), expected);
   }
+  assert.equal(historyReads, firstReads);
   assert.equal(pathReads, history.length);
   assert.equal(stateReads, 1);
 
   const finished = { id: wait.id, type: wait.type, agentsStates: { child: { status: 'completed' } } };
   assert.equal(subagentTargets([{ items: history }, { items: [finished] }])[0].status, '已完成');
+  assert.equal(subagentTargets([{ items: history }, { items: [] }])[0].status, '已启动');
+  assert.equal(historyReads, firstReads);
   assert.equal(subagentTargets([{ items: history }])[0].status, '已启动');
   assert.equal(pathReads, history.length);
 });
@@ -50,7 +62,7 @@ test('流快照替换同 ID 条目时重新解析新对象，未变化对象继�
       return { child: { status: 'running' } };
     },
   };
-  const initial = [{ id: 'parent', status: 'inProgress', items: [waiting] }];
+  const initial = [{ id: 'parent', status: 'inProgress', items: [waiting] }, { id: 'next', items: [] }];
   assert.equal(subagentTargets(initial)[0].status, '执行中');
   assert.equal(stateReads, 1);
 
@@ -61,12 +73,12 @@ test('流快照替换同 ID 条目时重新解析新对象，未变化对象继�
       return { child: { status: 'completed' } };
     },
   };
-  const [updated] = mergeStreamUpdate(initial, {
+  const updated = mergeStreamUpdate(initial, {
     turns: [{ id: 'parent', status: 'completed', itemOrder: [waiting.id] }],
     updates: [{ turnId: 'parent', item: completed }],
   });
-  assert.notEqual(updated.items[0], waiting);
-  assert.equal(subagentTargets([updated])[0].status, '已完成');
+  assert.notEqual(updated[0].items[0], waiting);
+  assert.equal(subagentTargets(updated)[0].status, '已完成');
   assert.equal(stateReads, 2);
 
   assert.equal(subagentTargets(initial)[0].status, '执行中');
