@@ -375,7 +375,7 @@ try {
     turns[0].items.push({ id: 'layout-tool', type: 'commandExecution', command: 'echo example', status: 'completed', exitCode: 0, aggregatedOutput: '历史工具输出仍可回看' },
       { id: 'layout-tool-next', type: 'commandExecution', command: 'echo another', status: 'completed', exitCode: 0 });
     const numberedText = Array.from({ length: 90 }, (_, index) => '这是第 ' + index + ' 句，横竖屏切换后应当能继续读到这里。').join('');
-    turns[4].items[0].text = numberedText;
+    turns[4].items[0].text += numberedText;
     await page.reload();
     await page.locator('#md-layout-row-23').waitFor();
     await page.waitForFunction(() => {
@@ -406,16 +406,17 @@ try {
     assert.equal(await tool.evaluate(element => element.open), true, '历史工具离屏后回看仍展开');
     assert.equal(await tool.locator('.command-output').innerText(), '历史工具输出仍可回看');
     results.push({ feature: 'mobile-completed-turn-layout-and-find', measured: 12, fullLayout: 12, found, toolExpanded: true });
-    const middle = page.locator('#md-layout-row-4 .md-editor-preview p');
-    const readingOffset = move => middle.evaluate((paragraph, move) => {
+    const sentence = '这是第 45 句';
+    const middle = page.locator('#md-layout-row-4 .md-editor-preview p ~ p').filter({ hasText: sentence });
+    const readingOffset = move => middle.evaluate((paragraph, { move, sentence }) => {
       const list = paragraph.closest('.conversation-scroll');
-      const offset = paragraph.textContent.indexOf('这是第 45 句');
+      const offset = paragraph.textContent.indexOf(sentence);
       const range = document.createRange();
       range.setStart(paragraph.firstChild, offset); range.setEnd(paragraph.firstChild, offset + 1);
       const top = () => range.getBoundingClientRect().top - list.getBoundingClientRect().top;
       if (move) { list.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); list.scrollTop += top() - 50; }
       return top();
-    }, move);
+    }, { move, sentence });
     await readingOffset(true);
     await nextFrame(page);
     const beforeReturn = await readingOffset(false);
