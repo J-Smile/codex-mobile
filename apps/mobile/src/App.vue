@@ -2853,7 +2853,8 @@ onUnmounted(() => {
       <div ref="chatTopbar" class="chat-topbar">
         <header class="chat-header">
           <button v-if="desktopWorkspace && desktopSidebarCollapsed" ref="desktopSidebarExpand" type="button" class="icon-button desktop-sidebar-toggle" aria-label="展开对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @keydown.enter="$event.repeat && $event.preventDefault()" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
-          <button v-if="!desktopWorkspace || conversationHistory.canGoBack.value" type="button" class="icon-button back-project" :aria-label="conversationHistory.canGoBack.value ? '返回上级对话：' + conversationHistory.parentTitle.value : '返回项目与聊天'" @click="backToPrevious"><ArrowLeft aria-hidden="true" /></button>
+          <button v-if="!desktopWorkspace || conversationHistory.canGoBack.value" type="button" class="icon-button back-project" :aria-label="conversationHistory.canGoBack.value ? '返回上级对话：' + conversationHistory.parentTitle.value : '返回项目与聊天'"
+            @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="backToPrevious"><ArrowLeft aria-hidden="true" /></button>
           <div class="header-title">
             <div class="header-name">
               <h1 :title="selectedThread?.title">{{ newChat ? '新对话' : selectedThread?.title || 'Codex' }}</h1>
@@ -2986,7 +2987,8 @@ onUnmounted(() => {
         <Transition name="composer-notice">
           <div v-if="(visibleNotice || subagentInputRejected) && !interactionState.expanded" class="composer-notice" role="status">
             <template v-if="subagentInputRejected">
-              <button v-if="conversationHistory.canGoBack.value" type="button" class="text-button composer-parent-link" @click="backToPrevious">在上级对话继续<ArrowRight aria-hidden="true" /></button>
+              <button v-if="conversationHistory.canGoBack.value" type="button" class="text-button composer-parent-link"
+                @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="backToPrevious">在上级对话继续<ArrowRight aria-hidden="true" /></button>
               <span v-else>请在发起任务的对话继续。</span>
             </template>
             <span v-else>{{ visibleNotice }}</span>

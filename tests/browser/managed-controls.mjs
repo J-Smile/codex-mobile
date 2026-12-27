@@ -2834,6 +2834,9 @@ try {
       state.turns = [{ id: 'attachment-turn', status: 'completed', items: [{
         id: 'attachment-link', type: 'subAgentActivity', kind: 'started', agentThreadId: 'attachment-child', agentPath: '/root/附件核对',
       }] }];
+      if (desktop) state.turns.push({ id: 'nested-turn', status: 'completed', items: [{
+        id: 'nested-link', type: 'subAgentActivity', kind: 'started', agentThreadId: 'attachment-grandchild', agentPath: '/root/附件核对/复查',
+      }] });
       await page.goto(address);
       const activity = page.locator('.conversation .tool-card[data-history-row="activity:attachment-link"]');
       const activitySummary = activity.locator('summary');
@@ -2910,6 +2913,31 @@ try {
         await page.keyboard.insertText('继续');
         assert.equal(await field.innerText(), '子对话仅文字继续');
       }
+      // 桌面回到顶层后会移除返回键，需再进一层才能复现持焦。
+      if (desktop) {
+        const nested = page.locator('.conversation .tool-card[data-history-row="activity:nested-link"]');
+        await nested.locator('summary').click();
+        await nested.getByRole('link', { name: /attachment-grandchild/ }).click();
+        await page.waitForURL(url => url.searchParams.get('thread') === 'attachment-grandchild');
+      }
+      const back = page.locator('.chat-header .back-project');
+      const activations = await back.evaluateHandle(button => {
+        const count = { clicks: 0 };
+        button.addEventListener('click', () => count.clicks++);
+        return count;
+      });
+      await back.focus();
+      await page.keyboard.down('Enter');
+      const parentId = desktop ? 'attachment-child' : thread.id;
+      await page.waitForURL(url => url.searchParams.get('thread') === parentId);
+      await field.filter({ hasText: desktop ? '子对话仅文字' : '原聊天附图' }).waitFor();
+      assert.ok(await back.evaluate(button => button === document.activeElement), '返回上级后顶栏返回键仍持焦');
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      assert.equal(await activations.evaluate(count => count.clicks), 1, '按住 Enter 只触发一次返回');
+      assert.equal(new URL(page.url()).searchParams.get('thread'), parentId);
+      await page.keyboard.press('Enter');
+      await page.waitForURL(url => url.searchParams.get('thread') === (desktop ? thread.id : null));
       assert.equal(state.calls.slice(start).filter(call => call.method === 'POST' &&
         (call.path.endsWith('/messages') || call.path.endsWith('/queue') || call.path === '/api/threads')).length, 0);
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
