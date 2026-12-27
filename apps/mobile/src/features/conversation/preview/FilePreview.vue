@@ -170,7 +170,8 @@ defineExpose({ open });
           </component>
           <span v-if="selected.line" class="file-preview-location">第 {{ selected.line }} 行{{ selected.column ? '，第 ' + selected.column + ' 列' : '' }}</span>
         </div>
-        <button ref="closeButton" type="button" class="icon-button image-preview-close" aria-label="关闭预览" title="关闭预览" autofocus @click="close"><Close /></button>
+        <button ref="closeButton" type="button" class="icon-button image-preview-close" aria-label="关闭预览" title="关闭预览" autofocus
+          @keydown.enter="$event.repeat && $event.preventDefault()" @click="close"><Close /></button>
       </header>
       <iframe v-if="!error && content?.kind === 'html'" ref="htmlFrame" class="file-preview-body" title="HTML 预览" sandbox="allow-scripts" referrerpolicy="no-referrer" src="/preview-sandbox.html" @load="loadHtml" />
       <div v-else-if="!error && content?.kind === 'markdown'" class="file-preview-body file-preview-text"><MarkdownPreview :model-value="content.text" :theme="theme" document-preview preview-theme="github" no-img-zoom-in /></div>
@@ -182,7 +183,7 @@ defineExpose({ open });
       </div>
       <div v-else class="file-preview-state">
         <p v-if="error" class="error-text" role="alert">{{ error }}</p>
-        <button v-if="error" type="button" class="secondary-button" @click="load">重试</button>
+        <button v-if="error" type="button" class="secondary-button" @keydown.enter="$event.repeat && $event.preventDefault()" @click="load">重试</button>
         <p v-else class="muted" role="status"><Loading class="is-spin" />正在加载预览…</p>
       </div>
     </dialog>

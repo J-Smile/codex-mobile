@@ -65,6 +65,9 @@ function sanitize(html: string) {
       button.className = 'file-preview-link';
       button.dataset.filePreview = href;
       button.setAttribute('aria-haspopup', 'dialog');
+      button.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && event.repeat) event.preventDefault();
+      });
       button.append(...link.childNodes);
       link.replaceWith(button);
     }

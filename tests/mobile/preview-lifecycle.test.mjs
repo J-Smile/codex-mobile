@@ -1792,3 +1792,32 @@ test('音频重试后按 Escape 再打开视频，旧媒体错误和关闭事件
   assert.equal(nextFrame(), 1);
   assert.equal(document.activeElement, opener);
 });
+
+test('文件预览按住 Enter 不重复关闭或重读，松开后仍可操作', async t => {
+  const { enter, fileButton, buttons, requests, document, nextFrame } = chatFixture(t, 'FilePreview');
+  const preview = enter('a');
+  const opener = fileButton('/fixture/main.ts');
+  await preview.open('/fixture/main.ts', { name: 'main.ts', kind: 'text' }, opener);
+  const closeButton = buttons[0];
+  assert.equal(typeof closeButton.onKeydown, 'function');
+  let prevented = false;
+  closeButton.onKeydown({ key: 'Enter', repeat: true, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(preview.selected.url, '/fixture/main.ts');
+
+  requests[0].reject(new Error('读取失败'));
+  await setImmediate();
+  const retryButton = buttons.find(button => button.text === '重试');
+  assert.ok(retryButton);
+  prevented = false;
+  retryButton.onKeydown({ key: 'Enter', repeat: true, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  const beforeRetry = requests.length;
+  retryButton.onClick();
+  assert.equal(requests.length, beforeRetry + 1);
+  assert.equal(document.activeElement, closeButton);
+
+  preview.close();
+  assert.equal(nextFrame(), 1);
+  assert.equal(document.activeElement, opener);
+});

@@ -269,7 +269,8 @@ async function copy(value: string) {
         <template v-else-if="item.type === 'fileChange'">
           <section v-for="(entry, index) in changes" :key="index" class="file-change">
             <div class="file-diff-heading">
-              <button v-if="entry.file && entry.file.kind !== 'disabled'" type="button" class="file-path file-preview-link" :data-file-preview="assetUrl(entry.path) + '&preview=file'" aria-haspopup="dialog" :title="entry.path">{{ entry.path.split(/[\\/]/).at(-1) }}</button>
+              <button v-if="entry.file && entry.file.kind !== 'disabled'" type="button" class="file-path file-preview-link" :data-file-preview="assetUrl(entry.path) + '&preview=file'" aria-haspopup="dialog" :title="entry.path"
+                @keydown.enter="$event.repeat && $event.preventDefault()">{{ entry.path.split(/[\\/]/).at(-1) }}</button>
               <span v-else class="file-path" :title="entry.path">{{ entry.path.split(/[\\/]/).at(-1) }}</span>
               <span v-if="entry.additions != null && entry.deletions != null" class="file-counts"><span class="lines-added">+{{ entry.additions }}</span><span class="lines-removed">−{{ entry.deletions }}</span></span>
               <button type="button" class="text-button copy-button" aria-label="复制文件改动" @click="copy((typeof entry.diff === 'string' ? entry.diff : entry.diff?.text) || pretty(entry.kind))"><CopyDocument /><span v-if="copied">已复制</span></button>
