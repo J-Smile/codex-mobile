@@ -48,6 +48,7 @@ function activateTrigger(event: MouseEvent) {
   if (!props.desktop) open.value = true;
 }
 let settingsRequest: AbortController | undefined;
+let refreshSettingsOnReconnect = false;
 async function readSettings() {
   if (!open.value || props.newThread || !props.thread || props.editable === false) return;
   settingsRequest?.abort();
@@ -70,16 +71,22 @@ async function readSettings() {
   } catch (failure) { if (!controller.signal.aborted) error.value = (failure as Error).message; }
 }
 watch([open, readOnly, () => props.connected], ([visible, unavailable, connected], [wasVisible]) => {
-  if (!visible) { settingsRequest?.abort(); saving.value = false; return; }
+  if (!visible) { settingsRequest?.abort(); saving.value = false; refreshSettingsOnReconnect = false; return; }
   if (!wasVisible) {
     presented.value = props.newThread ? 'defaults' : 'thread';
     selected.value = '';
     error.value = '';
   }
-  if (props.newThread || saving.value) return;
+  if (props.newThread || saving.value) {
+    if (saving.value && !connected) refreshSettingsOnReconnect = true;
+    return;
+  }
   if (wasVisible && panel.value?.matches(':focus-within')) closeButton.value?.focus();
   if (!connected || unavailable) settingsRequest?.abort();
-  else if (!settingsRequest || settingsRequest.signal.aborted) void readSettings();
+  else if (refreshSettingsOnReconnect || !settingsRequest || settingsRequest.signal.aborted) {
+    refreshSettingsOnReconnect = false;
+    void readSettings();
+  }
 });
 onBeforeUnmount(() => settingsRequest?.abort());
 

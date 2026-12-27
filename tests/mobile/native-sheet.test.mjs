@@ -1195,6 +1195,35 @@ for (const draft of ['', 'read-only']) {
   });
 }
 
+test('已有聊天保存失败时断连，恢复后只重读一次权限且不自动保存', async t => {
+  const f = permissionFixture(t);
+  await f.open();
+  f.requests[0].resolve({ permissions: { mode: 'workspace-write' } });
+  await settled();
+  f.state.selected.value = 'read-only';
+  const saving = f.state.apply();
+  assert.equal(f.requests[1].method, 'POST');
+  f.props.connected = false;
+  await settled();
+  assert.equal(f.state.saving.value, true);
+  assert.equal(f.requests.length, 2, '保存期间断连不取消或重发 POST');
+  f.requests[1].reject(new Error('保存期间连接中断'));
+  await saving;
+  await settled();
+  assert.equal(f.state.saving.value, false);
+  assert.equal(f.state.error.value, '保存期间连接中断');
+  assert.equal(f.state.selected.value, 'read-only');
+  f.props.connected = true;
+  await settled();
+  assert.equal(f.requests.length, 3, '恢复连接后只发起一次权限读取');
+  assert.equal(f.requests[2].method ?? 'GET', 'GET');
+  f.requests[2].resolve({ permissions: { mode: 'read-only', profile: ':read-only' } });
+  await settled();
+  assert.equal(f.state.selected.value, 'read-only', '恢复读取保留未提交选择');
+  assert.equal(f.state.canApply.value, false, '当前权限匹配时不重复提交');
+  assert.deepEqual(f.requests.map(request => request.method ?? 'GET'), ['GET', 'POST', 'GET']);
+});
+
 test('切换对话会取消读取并保持退场内容，旧响应不能选中重开后的权限', async t => {
   const f = permissionFixture(t);
   await f.open();
