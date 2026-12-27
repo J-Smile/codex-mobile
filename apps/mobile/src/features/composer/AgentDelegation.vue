@@ -18,6 +18,8 @@ const emit = defineEmits<{ edit: []; submit: [request: DelegationRequest]; close
 const title = '交给子智能体';
 const task = ref(props.initialTask);
 const taskField = ref<HTMLTextAreaElement>();
+const sheet = ref<HTMLElement>();
+const submitButton = ref<HTMLButtonElement>();
 const targetId = ref('');
 const mode = ref<'now' | 'queue'>('now');
 const target = computed(() => targetId.value ? props.targets.find(agent => agent.id === targetId.value) : undefined);
@@ -66,8 +68,14 @@ function close() {
 
 function submit() {
   if (!canSubmit.value) return;
+  if (sheet.value?.matches(':focus-within')) sheet.value.focus({ preventScroll: true });
   emit('submit', { prompt: delegationPrompt(task.value, target.value), mode: mode.value, target: target.value });
 }
+
+// 发送结束后可能仍在核对回执，只有明确失败才恢复重试入口。
+watch(() => props.error, error => {
+  if (error && props.open && canSubmit.value && sheet.value?.matches(':focus')) submitButton.value?.focus();
+}, { flush: 'post' });
 
 watch(() => props.open, (open) => {
   if (!open) return;
@@ -81,7 +89,7 @@ watch(() => props.open, (open) => {
   <component :is="anchor ? DesktopComposerPopover : NativeSheet" :anchor="anchor" :open="open" labelledby="delegation-title"
     :label="anchor ? title : undefined" :dismissible="!busy" :panel-class="anchor ? undefined : 'settings-modal'"
     @close="close" @after-close="emit('after-close')">
-      <section class="delegation-sheet" :class="{ 'settings-modal': anchor }">
+      <section ref="sheet" :tabindex="busy ? 0 : -1" class="delegation-sheet" :class="{ 'settings-modal': anchor }">
         <div class="modal-heading">
           <h2 id="delegation-title">{{ title }}</h2>
           <button type="button" class="icon-button" aria-label="关闭子智能体指派" :disabled="busy" @click="close"><Close /></button>
@@ -112,7 +120,8 @@ watch(() => props.open, (open) => {
           <p v-if="target" id="delegation-detail" class="muted small delegation-detail">{{ targetLabel(target, 'detail') }} · {{ target.status }}</p>
           <p id="delegation-hint" class="muted small delegation-hint" role="status">{{ unavailableReason || '结果会汇总到当前对话。' }}</p>
           <p v-if="error" class="error-text" role="alert">{{ error }}</p>
-          <button type="submit" class="primary-button" :disabled="!canSubmit">
+          <button ref="submitButton" type="submit" class="primary-button" :disabled="!canSubmit"
+            @keydown.enter="$event.repeat && $event.preventDefault()">
             <Loading v-if="busy" class="is-spin" />{{ busy ? '正在提交…' : '委派任务' }}
           </button>
         </form>

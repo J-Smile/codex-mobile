@@ -1558,9 +1558,13 @@ try {
             rejectedInput = route.request().postDataJSON();
             return route.fulfill({ status: 409, json: { message: '合成委派未投递', outcome: 'not-dispatched' } });
           }, { times: 1 });
-          await page.keyboard.press('Enter');
+          await page.keyboard.down('Enter');
           const rejectedAlert = panelError.filter({ hasText: '合成委派未投递' });
           await rejectedAlert.waitFor();
+          assert.ok(await delegateButton.evaluate(focusedAndReachable), '明确未投递后回到可见的委派按钮');
+          await page.keyboard.down('Enter');
+          await page.keyboard.up('Enter');
+          assert.ok(await rejectedAlert.isVisible(), '按住 Enter 不自动重试');
           assert.equal(await taskField.inputValue(), task);
           assert.equal(await executor.inputValue(), 'two');
           assert.equal(await timing.inputValue(), 'now');
@@ -1589,9 +1593,13 @@ try {
           await route.continue();
         }, { times: 1 });
         try {
-          await Promise.all([page.waitForRequest(origin + parentMessages), delegateButton.click()]);
+          await Promise.all([
+            page.waitForRequest(origin + parentMessages),
+            mode === 'now' ? delegateButton.press('Enter') : delegateButton.click(),
+          ]);
           await delegationSheet.locator('button[type="submit"]:disabled').waitFor();
           if (mode === 'now') {
+            assert.ok(await delegationSheet.evaluate(panel => panel === document.activeElement), '控件全部禁用时键盘焦点留在委派面板');
             assert.equal(await panelError.count(), 0, '手动重试在途时应已清除上次错误');
             assert.equal(await notDispatched.count(), 0, '新请求开始后主输入区不再提示上次未送达');
           }
@@ -1605,6 +1613,7 @@ try {
           pending.resolve();
         }
         await delegationSheet.waitFor({ state: 'hidden' });
+        await page.waitForFunction(() => document.activeElement?.matches('.composer-input'));
         const sent = submissions();
         assert.deepEqual(sent.map(call => [call.path, call.input.mode]), [[parentMessages, mode]]);
         assert.equal(sent[0].input.steer, mode === 'now' ? true : undefined);
@@ -1683,6 +1692,8 @@ try {
               executorName + ' · two · 已启动', executorName + ' · one · 已完成',
             ]);
             assert.equal(await executorDetail.textContent(), movedTarget.agentPath + ' · one · 已完成');
+          } else if (change === '保持原面板') {
+            await timing.focus();
           } else if (change === '执行者') {
             await executor.selectOption('two');
           } else if (change === '处理时间') {
@@ -1708,8 +1719,10 @@ try {
           await receipt.waitFor({ state: 'attached' });
           if (change !== '仅刷新列表') {
             await delegationSheet.locator('button[type="submit"]:enabled').waitFor();
-            if (change === '保持原面板') await panelError.filter({ hasText: '委派回执丢失' }).waitFor();
-            else assert.equal(await panelError.count(), 0, '迟到的回执不应给编辑或重开后的面板写入错误');
+            if (change === '保持原面板') {
+              await panelError.filter({ hasText: '委派回执丢失' }).waitFor();
+              assert.ok(await timing.evaluate(field => field === document.activeElement), '核对失败不抢走用户移到处理时间的焦点');
+            } else assert.equal(await panelError.count(), 0, '迟到的回执不应给编辑或重开后的面板写入错误');
             assert.equal(await delegationSheet.getByRole('status').textContent(), '结果会汇总到当前对话。');
             if (change === '执行者') assert.equal(await executorDetail.textContent(), delegationTurn.items[1].agentPath + ' · 已启动');
             if (change === '关闭重开') {
