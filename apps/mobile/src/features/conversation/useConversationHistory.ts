@@ -54,7 +54,8 @@ function visibleCharacter(row: HTMLElement, bounds: DOMRect, viewport: DOMRect):
   let character = index;
   const walker = doc.createTreeWalker(block, NodeFilter.SHOW_TEXT);
   for (let text = walker.nextNode(); text && text !== node; text = walker.nextNode()) character += (text as Text).length;
-  return { block: [...row.querySelectorAll(readingBlocks)].indexOf(block), character, offset: glyph.top - viewport.top };
+  const blockIndex = Array.prototype.indexOf.call(row.querySelectorAll(readingBlocks), block);
+  return { block: blockIndex, character, offset: glyph.top - viewport.top };
 }
 
 export function captureReadingPlace(element: HTMLElement): ConversationReadingPlace | undefined {
