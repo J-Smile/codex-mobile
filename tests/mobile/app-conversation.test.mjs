@@ -11,6 +11,7 @@ import { threadUrl } from '../../apps/mobile/src/api.ts';
 import { mergeStreamUpdate, useThreadStream } from '../../apps/mobile/src/core/useThreadStream.ts';
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
 import { threadActive } from '../../apps/mobile/src/features/threads/useThreadCatalog.ts';
+import { InteractionReplyState } from '../../apps/mobile/src/features/conversation/interactions.ts';
 import { chatCreationRequestText, conversationBlocks } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import { captureReadingPlace, restoreReadingPlace } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
@@ -38,6 +39,8 @@ declarations.add('creationSources');
 declarations.add('arrivingTurns');
 declarations.add('runningTurn');
 declarations.add('delegationTargets');
+declarations.add('canReplyToInteraction');
+declarations.add('reviewRequests');
 for (const name of ['threadCwd', 'livePresentation', 'turnPresentation', 'deferredTurnCount']) declarations.add(name);
 methods.add('knownThread');
 methods.add('operationLabel');
@@ -198,7 +201,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   bindings.submissions = submissions;
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), script
-    + '\nreturn { ' + [...methods].join(', ') + ', managementThread, managementPending, normalCatalog, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, draftText, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, currentOperation, capture: conversationHistory.capture };')(...Object.values(bindings)));
+    + '\nreturn { ' + [...methods].join(', ') + ', managementThread, managementPending, canReplyToInteraction, reviewRequests, normalCatalog, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, draftText, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, currentOperation, capture: conversationHistory.capture };')(...Object.values(bindings)));
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
@@ -505,6 +508,29 @@ test('迟到的恢复回执保留正文管理来源，后续正文更新仍能�
   app.applyUpdate({ connection: 'live', thread: { id: 'child', title: '恢复后新名称' }, turns: [], updates: [] });
   assert.equal(app.managementThread.value.title, '恢复后新名称');
   assert.equal(app.managementThread.value, app.selectedThread.value);
+});
+
+test('切换菜单复用审阅请求，换卡、撤权与聊天切换按当前状态更新', t => {
+  const app = fixture(t, assert.fail);
+  app.capabilities.value = { native: true, asyncReplies: true, interactions: false };
+  app.interactionReplies.value = new InteractionReplyState();
+  const replies = app.interactionReplies.value;
+  const question = { id: 'q', source: 'async-message', kind: 'questions', replySupported: true };
+  const approval = { id: 'a', kind: 'approval', replySupported: true };
+  replies.sync('child', [question, approval]);
+  const requests = app.reviewRequests.value;
+  assert.deepEqual(ids(requests), ['q', 'a']);
+  assert.equal(app.canReplyToInteraction.value, true);
+  app.chatMenu.value = true;
+  replies.select('a');
+  assert.equal(app.reviewRequests.value, requests);
+  assert.equal(app.canReplyToInteraction.value, false);
+  replies.ready = 'async';
+  assert.deepEqual(ids(app.reviewRequests.value), ['q']);
+  replies.drafts.q.deliveryStatus = 'accepted';
+  assert.deepEqual(app.reviewRequests.value, []);
+  replies.sync('other', [approval]);
+  assert.deepEqual(app.reviewRequests.value, []);
 });
 
 test('管理已返回列表的聊天以当前目录为准，仍在聊天内时保留任务和待回复提示', t => {

@@ -1069,15 +1069,19 @@ test('问题展开中止旧听写，收起回焦保留独立的语音和附件�
     ['entry', 'draft', 'active', 'checking', 'minimized', 'inactive', 'returnToEditor', 'panel', 'responseBody', 'replying', 'requestPicker'],
     ['expand', 'canRefocusRequest', 'minimize', 'returnFocus', 'selectRequest'],
     ['watch([active, () => replies.threadId]', 'watch([active, minimized,']);
-  const expansionWatch = selectScript(appScript, [], [], ['watch(() => interactionState.value.expanded,']);
+  const expansionWatch = selectScript(appScript, [], [], ['watch(() => interactionState.value.expanded,', 'watch([draftKey, draftText,']);
   assert.match(app, /<PendingInteractions\b[^>]*@state="interactionState = \$event"/);
 
-  const { voice, instances, writes, draft } = fixture(t);
+  const draftKey = ref('chat-a');
+  const draftText = ref('A 初始草稿');
+  const { voice, instances, writes, draft } = fixture(t, draftText, draftKey);
   const scope = effectScope();
   t.after(() => scope.stop());
   const interactionState = ref({ expanded: false, pending: false });
   const attachments = { error: ref('图片过大') };
-  const bindings = { computed, watch, nextTick, voice, interactionState, composerMenu: ref(true), attachments, imageErrors: false, resizeComposer() {} };
+  const resizeComposer = t.mock.fn();
+  const bindings = { computed, watch, nextTick, voice, interactionState, composerMenu: ref(true), attachments, imageErrors: false,
+    draftKey, draftText, view: ref('chat'), resizeComposer };
   const { notice, imageNotice } = scope.run(() => vm.runInNewContext(expansionWatch + '\n' + noticeSource, bindings));
   const replies = reactive(new InteractionReplyState());
   replies.sync('chat-a', ['first', 'second'].map(id => ({
@@ -1103,11 +1107,15 @@ test('问题展开中止旧听写，收起回焦保留独立的语音和附件�
   assert.equal(first.aborts, 1);
   assert.equal(notice.value, '');
   assert.equal(imageNotice(), '图片过大');
+  await nextTick();
+  resizeComposer.mock.resetCalls();
   minimize();
   lateResult({ results: [[{ transcript: '收起时迟到' }]] });
   lateError({ error: 'network' });
   await nextTick();
+  await nextTick();
   assert.equal(interactionState.value.expanded, false);
+  assert.equal(resizeComposer.mock.callCount(), 1, '收起问题恢复普通输入时只测高一次');
   assert.equal(reopen.mock.callCount(), 1);
   assert.equal(restore.mock.callCount(), 0);
   assert.equal(notice.value, '');

@@ -400,6 +400,15 @@ let delegationRevision = 0;
 const interactions = ref<PendingInteraction[]>([]);
 const interactionReplies = ref(new InteractionReplyState());
 const interactionState = ref({ expanded: false, pending: false });
+const canReplyToInteraction = computed(() => {
+  const support = capabilities.value;
+  return support.native && interactionReplies.value.active?.source === 'async-message'
+    ? support.asyncReplies : support.interactions;
+});
+const reviewRequests = computed(() => {
+  const replies = interactionReplies.value;
+  return replies.threadId === selectedId.value ? replies.visible.filter(entry => replies.confirmed(entry)) : [];
+});
 const notice = ref('');
 watch(notice, (value, _, cleanup) => {
   if (!value) return;
@@ -705,7 +714,6 @@ watch(selectedId, (id) => {
 });
 watch(() => interactionState.value.expanded, (expanded) => {
   if (expanded) { composerMenu.value = false; voice.clear(); }
-  else void nextTick(resizeComposer);
 });
 
 let goalOpener: Element | null = null;
@@ -2571,7 +2579,7 @@ onUnmounted(() => {
             </div>
             <KeepAlive v-if="desktopWorkspace && selectedId" :key="selectedId">
               <WorkspaceReview v-if="dockedChatPanel || chatMenu" :turns="turns" :cwd="threadCwd"
-                :live="livePresentation" :pending="interactionReplies.threadId === selectedId ? interactionReplies.visible.filter(entry => interactionReplies.confirmed(entry)) : []"
+                :live="livePresentation" :pending="reviewRequests"
                 @request="chatMenu = false; pendingPanel?.showRequest($event)" @locate="locateMessage" @file="(turnId, path) => reviewTarget = { turnId, path }" />
             </KeepAlive>
             <nav v-if="desktopWorkspace && selectedId && (dockedChatPanel || chatMenu) && delegationTargets.length"
@@ -2655,7 +2663,7 @@ onUnmounted(() => {
         </div>
         <p v-if="currentCreation" class="muted small" role="status">{{ currentCreation.actionError || '聊天已创建，草稿已保留。' }} <button type="button" class="text-button" @click="restoreCreation(currentCreation)">查看原聊天</button></p>
         <MessageQueue ref="queuePanel" :editor-host="desktopWorkspace ? composerDock : undefined" @edited="restoreComposerFocus" v-if="selectedId && capabilities.queue" :key="selectedId" :thread-id="selectedId" :desktop="desktopWorkspace" :queue="queueState" :loading="queueLoading" :busy="queueBusy" :error="queueError" :actions="messageQueue" :capabilities="capabilities" :active="active" :disabled="!capabilities.queue || sending || streamStatus !== 'connected'" @reload="messageQueue.reload" />
-        <PendingInteractions ref="pendingPanel" v-if="selectedId" :state="interactionReplies" :ready="interactionAuthority" :composer="composer" :keyboard-open="keyboardOpen" :thread-id="selectedId" :interactions="interactions" :desktop-supported="!!capabilities.desktopNavigation" :disabled="!(capabilities.native && interactionReplies.active?.source === 'async-message' ? capabilities.asyncReplies : capabilities.interactions)" :checking-label="streamStatus === 'disconnected' || streamStatus === 'history' ? '等待连接后核对' : undefined" unavailable-reason="当前连接不支持回复此请求，请在电脑上的 Codex 处理。" @state="interactionState = $event" @desktop="openDesktop" />
+        <PendingInteractions ref="pendingPanel" v-if="selectedId" :state="interactionReplies" :ready="interactionAuthority" :composer="composer" :keyboard-open="keyboardOpen" :thread-id="selectedId" :interactions="interactions" :desktop-supported="!!capabilities.desktopNavigation" :disabled="!canReplyToInteraction" :checking-label="streamStatus === 'disconnected' || streamStatus === 'history' ? '等待连接后核对' : undefined" unavailable-reason="当前连接不支持回复此请求，请在电脑上的 Codex 处理。" @state="interactionState = $event" @desktop="openDesktop" />
         <Transition name="composer-notice">
           <div v-if="(visibleNotice || subagentInputRejected) && !interactionState.expanded" class="composer-notice" role="status">
             <template v-if="subagentInputRejected">
