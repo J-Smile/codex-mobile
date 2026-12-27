@@ -274,7 +274,9 @@ test('部分配置解析失败时仍按路径区分同名来源，导航重试�
   assert.equal(collapsed.length, 2);
   for (const [index, source] of sources.entries()) {
     const summary = collapsed[index].match(/<summary\b.*?<\/summary>/s)[0];
-    assert.ok(summary.includes(`id="hooks-test-path-${index}"`) && summary.includes(source.path));
+    assert.ok(summary.includes(`id="hooks-test-path-${index}"`)
+      && summary.includes(`aria-describedby="hooks-test-path-${index}"`)
+      && summary.includes(source.path));
     assert.match(summary, /合成插件.*>Start<\/small>/s);
     assert.doesNotMatch(collapsed[index], /<pre\b|broken\.json/);
   }
