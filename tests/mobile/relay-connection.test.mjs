@@ -8,6 +8,8 @@ import { bindRelayDesktop, RelayError } from '../../apps/mobile/src/transport.ts
 import { request } from '../../apps/mobile/src/api.ts';
 import { desktopEvents } from '../../apps/mobile/src/desktopEvents.ts';
 
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
 test('SSE 自动重连传递最后事件版本，心跳不抹掉版本，重试沿原退避', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const originalDocument = globalThis.document;
@@ -24,7 +26,6 @@ test('SSE 自动重连传递最后事件版本，心跳不抹掉版本，重试�
   const stream = desktopEvents(() => '/api/events?scope=thread&threadId=fixture&checkpoint=old');
   t.after(() => stream.close());
   stream.addEventListener('update', event => received.push(JSON.parse(event.data)));
-  const settle = () => new Promise(resolve => setImmediate(resolve));
   await settle();
   sources[0].enqueue(Buffer.from('id: epoch:2\nevent: update\ndata: {"checkpoint":"epoch:2"}\n\nevent: heartbeat\ndata: {}\n\n'));
   sources[0].close();
@@ -52,14 +53,17 @@ const packetTypes = {
 };
 const networkReset = () => new TypeError('fixture network reset');
 
-function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, responseGate, responseCredit, firstFrame, authorization, native } = {}) {
+function relay(t, {
+  startup, sessionStatus, accountExpired, disconnect, uploadGate, uploadStarted, cancelled,
+  responseGate, responseCredit, eventHeaders, firstFrame, authorization, native,
+} = {}) {
   const desktop = new Noise('IK', false).s;
   const identity = createPhoneIdentity();
   const sessionHeaders = [];
   const connection = new RelayConnection({
     authorization,
     id: 'a'.repeat(64), publicKey: desktop.publicKey.toString('hex'), name: '隔离电脑', phone: identity,
-  }, origin);
+  }, origin, accountExpired);
   const requests = [], requestHeads = [], packets = [], batches = [], batchPackets = [], uploads = new Map();
   let attempts = 0;
   let session;
@@ -76,11 +80,11 @@ function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, r
           error: () => this.onerror(),
           close: () => this.onerror(),
         };
-        queueMicrotask(() => {
-          if (startup === 'waiting') return;
-          this.dispatchEvent(new MessageEvent('ready', { data: 'c'.repeat(32) }));
-          this.dispatchEvent(new MessageEvent('heartbeat', { data: '0' }));
-        });
+        if (startup !== 'waiting') queueMicrotask(() => this.ready());
+      }
+      ready() {
+        this.dispatchEvent(new MessageEvent('ready', { data: 'c'.repeat(32) }));
+        this.dispatchEvent(new MessageEvent('heartbeat', { data: '0' }));
       }
       close() { this.closed = true; }
     };
@@ -95,6 +99,7 @@ function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, r
     if (url.pathname.endsWith('/session')) {
       sessionHeaders.push(new Headers(options.headers));
       const attempt = ++attempts;
+      if (attempt === 1 && sessionStatus) return new Response(null, { status: sessionStatus });
       if (attempt === 1 && startup === 'fetch-rejection') throw networkReset();
       if (attempt === 1 && startup === 'html-response') {
         return new Response('<p>Proxy response</p>', { headers: { 'content-type': 'text/html' } });
@@ -206,7 +211,8 @@ function relay(t, { startup, disconnect, uploadGate, uploadStarted, cancelled, r
       } else if (path === '/api/download' && responseGate) {
         send(packetTypes.response, id, JSON.stringify({ status: 200, headers: {} }));
         for (let index = 0; index < 8; index++) send(packetTypes.responseData, id, 'initial');
-      } else if (path.endsWith('/events')) {
+      } else if (path.split('?')[0].endsWith('/events')) {
+        if (eventHeaders) await eventHeaders;
         send(packetTypes.response, id, JSON.stringify({ status: 200, headers: { 'content-type': 'text/event-stream' } }));
         if (firstFrame) await firstFrame;
         if (native) {
@@ -294,6 +300,29 @@ test('回前台保留已收到响应头但仍在等待第一帧的聊天订阅',
   frame.resolve();
   assert.equal((await events.next()).value.type, 'snapshot');
   assert.equal(f.attempts(), 1);
+});
+
+test('聊天已有快照但下载未读完时保留连接，取消下载后才重建静默隧道', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const { connection, requests } = relay(t, { responseGate: Promise.resolve() });
+  const events = readSse(await connection.request('/api/threads/fixture/events'));
+  assert.equal((await events.next()).value.type, 'snapshot');
+  const reader = (await connection.request('/api/download')).body.getReader();
+  assert.equal((await reader.read()).done, false);
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(16_000);
+  connection.resume();
+  assert.equal(connection.hasTunnel, true);
+  assert.equal((await reader.read()).done, false);
+
+  await reader.cancel();
+  connection.resume();
+  assert.equal(connection.hasTunnel, false);
+  await assert.rejects(events.next(), SseReadError);
+  assert.equal((await connection.request('/api/session')).status, 200);
+  assert.deepEqual(requests.map(({ attempt, path }) => [attempt, path]), [
+    [1, '/api/threads/fixture/events'], [1, '/api/download'], [2, '/api/session'],
+  ]);
 });
 
 test('新版网页直接消费旧中转返回的 SSE，不另开连接', async t => {
@@ -487,6 +516,32 @@ test('上行回执失败只拒绝在途和排队请求，新隧道不重放旧�
   assert.deepEqual(requests.map(item => [item.attempt, item.path]), [[1, '/api/images'], [2, '/api/session']]);
 });
 
+for (const [status, message] of [
+  [401, /登录已过期/],
+  [403, /同步电脑互访权限/],
+  [404, /不在当前账号中，或暂时离线/],
+  [409, /更新目标电脑/],
+]) {
+  test(`桌面互访并发读取共用一次建连拒绝（${status}），只有登录失效才通知账号过期`, async t => {
+    useRelayPage(t);
+    const accountExpired = t.mock.fn();
+    const { connection, attempts, requests } = relay(t, { authorization: 'account', sessionStatus: status, accountExpired });
+    t.after(bindRelayDesktop('account', 'fixture-desktop', connection.request.bind(connection)));
+    await Promise.all([
+      assert.rejects(request('/api/session'), { status, message }),
+      assert.rejects(request('/api/projects'), { status, message }),
+    ]);
+    assert.equal(attempts(), 1);
+    assert.equal(connection.hasTunnel, false);
+    assert.equal(accountExpired.mock.callCount(), status === 401 ? 1 : 0);
+    assert.deepEqual(requests, []);
+    if (status === 401) return;
+
+    assert.deepEqual(await request('/api/session'), { connected: true });
+    assert.deepEqual(requests, [{ attempt: 2, method: 'GET', path: '/api/session' }]);
+  });
+}
+
 test('切换电脑后旧会话迟到的 401 不触发新页面退出，当前会话仍报告过期', async t => {
   const sessions = [], expired = [];
   t.mock.method(globalThis, 'fetch', (url, { signal }) => {
@@ -544,11 +599,226 @@ test('实时订阅期间两片上传与窗口确认共用16KiB批次，不增加
   assert.equal(attempts(), 1);
 });
 
-test('新建和追加消息同批发送请求头与短正文，保留 API 协议版本', async t => {
-  const { connection, requestHeads, batchPackets } = relay(t);
+function useRelayPage(t) {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
   globalThis.document = { querySelector: () => ({}) };
   t.after(() => { if (previous) Object.defineProperty(globalThis, 'document', previous); else delete globalThis.document; });
+}
+
+function nativeSubscription(t, startup) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  useRelayPage(t);
+  const transport = relay(t, { native: true, startup });
+  t.after(bindRelayDesktop('account', 'fixture-desktop', transport.connection.request.bind(transport.connection)));
+  const path = '/api/threads/fixture/events?resume=1&parts=1';
+  const stream = desktopEvents(path);
+  t.after(() => stream.close());
+  const snapshot = t.mock.fn();
+  stream.addEventListener('snapshot', snapshot);
+  stream.onerror = t.mock.fn(() => request('/api/session', { timeoutMs: 10_000 }));
+  return { transport, path, stream, snapshot };
+}
+
+async function reconnectingSubscription(t) {
+  const { transport, path, stream, snapshot } = nativeSubscription(t, 'waiting');
+  await settle();
+  transport.sources[0].ready();
+  await settle();
+  assert.equal(snapshot.mock.callCount(), 1);
+
+  transport.sources[0].onerror();
+  await settle();
+  assert.equal(transport.sources[0].closed, true);
+  assert.equal(transport.sources.length, 2);
+  assert.equal(stream.onerror.mock.callCount(), 1);
+  t.mock.timers.tick(800);
+  await settle();
+  assert.equal(stream.retrying, true);
+  assert.equal(transport.attempts(), 2);
+  assert.deepEqual(transport.requests.map(entry => entry.path), [path]);
+
+  return { transport, path, stream, snapshot };
+}
+
+test('原生下行断开后会话检查仍在等待 ready，订阅到期重试共用这次重连', async t => {
+  const { transport, path, stream, snapshot } = await reconnectingSubscription(t);
+  transport.sources[1].ready();
+  await settle();
+  assert.deepEqual(await stream.onerror.mock.calls[0].result, { connected: true });
+  assert.equal(stream.retrying, false);
+  assert.equal(snapshot.mock.callCount(), 2);
+  assert.equal(transport.attempts(), 2);
+  assert.deepEqual(transport.requests.filter(entry => entry.attempt === 2).map(entry => entry.path).sort(), ['/api/session', path]);
+});
+
+test('共享重连中的会话检查超时只撤回自身，隧道就绪后仍恢复订阅', async t => {
+  const { transport, path, stream, snapshot } = await reconnectingSubscription(t);
+  const expired = assert.rejects(stream.onerror.mock.calls[0].result, { status: 408 });
+  // 订阅已等过 800 毫秒退避，会话检查先到十秒时限，隧道仍在等 ready。
+  t.mock.timers.tick(10_000 - 800);
+  await expired;
+  assert.equal(transport.connection.hasTunnel, true);
+  assert.equal(stream.retrying, true);
+  transport.sources[1].ready();
+  await settle();
+  assert.equal(transport.attempts(), 2);
+  assert.deepEqual(transport.requests.map(entry => [entry.attempt, entry.path]), [[1, path], [2, path]]);
+  assert.equal(snapshot.mock.callCount(), 2);
+  assert.equal(stream.onerror.mock.callCount(), 1);
+  assert.equal(stream.retrying, false);
+});
+
+test('共享隧道等到建连超时才释放，下一次订阅按加倍退避复用新会话连接', async t => {
+  const { transport, path, stream, snapshot } = await reconnectingSubscription(t);
+  const expired = assert.rejects(stream.onerror.mock.calls[0].result, { status: 408 });
+  t.mock.timers.tick(10_000 - 800);
+  await expired;
+  t.mock.timers.tick(4_999);
+  await settle();
+  assert.equal(transport.attempts(), 2);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(transport.sources[1].closed, true);
+  assert.equal(stream.onerror.mock.callCount(), 2);
+  transport.sources[2].ready();
+  await settle();
+  assert.deepEqual(await stream.onerror.mock.calls[1].result, { connected: true });
+
+  t.mock.timers.tick(1_599);
+  await settle();
+  assert.equal(stream.retrying, true);
+  assert.equal(snapshot.mock.callCount(), 1);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(snapshot.mock.callCount(), 2);
+  assert.equal(stream.retrying, false);
+  assert.equal(transport.attempts(), 3);
+  assert.deepEqual(transport.requests.map(entry => [entry.attempt, entry.path]), [
+    [1, path], [3, '/api/session'], [3, path],
+  ]);
+});
+
+test('中转心跳不能替代订阅事件，聊天静默超时后只在原隧道重试一次', async t => {
+  const { transport, path, stream, snapshot } = nativeSubscription(t);
+  await settle();
+  assert.equal(snapshot.mock.callCount(), 1);
+
+  t.mock.timers.tick(30_000);
+  transport.sources[0].dispatchEvent(new MessageEvent('heartbeat', { data: '0' }));
+  await settle();
+  t.mock.timers.tick(14_999);
+  await settle();
+  assert.equal(stream.onerror.mock.callCount(), 0);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(stream.retrying, true);
+  assert.deepEqual(transport.packets.filter(packet => packet.kind === packetTypes.cancel).map(packet => packet.id), [1]);
+  assert.deepEqual(await stream.onerror.mock.calls[0].result, { connected: true });
+  t.mock.timers.tick(799);
+  await settle();
+  assert.equal(transport.requests.length, 2);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(stream.onerror.mock.callCount(), 1);
+  assert.equal(stream.retrying, false);
+  assert.equal(snapshot.mock.callCount(), 2);
+  assert.equal(transport.attempts(), 1);
+  assert.deepEqual(transport.requests.map(entry => entry.path), [path, '/api/session', path]);
+});
+
+async function formerSnapshot() {
+  return new Response('id: former:2\nevent: snapshot\ndata: {"old":true}\n\n', {
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+test('旧订阅退避中换号，同编号电脑只收到新订阅且不带旧事件位置', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  useRelayPage(t);
+  const { connection, requestHeads } = relay(t);
+  const path = '/api/threads/fixture/events';
+  const received = [];
+  const release = bindRelayDesktop('former', 'fixture-desktop', formerSnapshot);
+  t.after(release);
+  const old = desktopEvents(path);
+  old.addEventListener('snapshot', event => received.push(JSON.parse(event.data)));
+  await settle();
+  assert.equal(old.retrying, true);
+  old.close();
+  release();
+
+  t.after(bindRelayDesktop('current', 'fixture-desktop', connection.request.bind(connection)));
+  const current = desktopEvents(path);
+  t.after(() => current.close());
+  current.addEventListener('snapshot', event => received.push(JSON.parse(event.data)));
+  t.mock.timers.tick(800);
+  await settle();
+  assert.deepEqual(received, [{ old: true }, { ok: true }]);
+  assert.deepEqual(requestHeads.map(head => [head.path, head.lastEventId]), [[path, null]]);
+});
+
+for (const [gate, stage] of [['eventHeaders', '响应头'], ['firstFrame', '首帧']]) {
+  test(`旧订阅重连等待${stage}时换号，迟到的响应不触发旧回调或跨账号重试`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    useRelayPage(t);
+    const delayed = Promise.withResolvers();
+    t.after(delayed.resolve);
+    const { connection, requestHeads, packets } = relay(t, { [gate]: delayed.promise });
+    const path = '/api/threads/fixture/events?textAppends=1&compactTextAppends=1&resume=1&items=1&parts=1';
+    const former = t.mock.fn(connection.request.bind(connection));
+    former.mock.mockImplementationOnce(formerSnapshot);
+    const release = bindRelayDesktop('former', 'fixture-desktop', former);
+    t.after(release);
+    const old = desktopEvents(path);
+    t.after(() => old.close());
+    const received = [];
+    old.addEventListener('snapshot', event => received.push(JSON.parse(event.data)));
+    old.onerror = t.mock.fn();
+    await settle();
+    t.mock.timers.tick(800);
+    await settle();
+    assert.deepEqual(requestHeads.map(head => [head.path, head.lastEventId]), [[path, 'former:2']]);
+    assert.equal(old.onerror.mock.callCount(), 1);
+    const retry = former.mock.calls[1];
+    old.close();
+    assert.equal(retry.arguments[1].signal.aborted, true);
+    release();
+
+    const requests = [];
+    t.after(bindRelayDesktop('current', 'fixture-desktop', async (url, { headers, signal }) => {
+      requests.push([url, new Headers(headers).get('last-event-id')]);
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(Buffer.from('event: snapshot\ndata: {"current":true}\n\n'));
+          signal.addEventListener('abort', () => controller.close(), { once: true });
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } });
+    }));
+    const current = desktopEvents(path);
+    t.after(() => current.close());
+    current.addEventListener('snapshot', event => received.push(JSON.parse(event.data)));
+    await settle();
+    assert.deepEqual(received, [{ old: true }, { current: true }]);
+    // 保持旧隧道可用，单独验证订阅取消，避免整条隧道断开掩盖迟到帧。
+    delayed.resolve();
+    await settle();
+    t.mock.timers.tick(1_600);
+    await settle();
+    if (gate === 'eventHeaders') await assert.rejects(retry.result, { name: 'AbortError' });
+    else assert.equal((await retry.result).bodyUsed, true);
+    assert.equal(connection.hasTunnel, true);
+    assert.deepEqual(packets.filter(packet => packet.id === 1).map(packet => packet.kind), [
+      packetTypes.request, packetTypes.cancel,
+    ]);
+    assert.deepEqual(received, [{ old: true }, { current: true }]);
+    assert.equal(old.onerror.mock.callCount(), 1);
+    assert.deepEqual(requests, [[path, null]]);
+  });
+}
+
+test('新建和追加消息同批发送请求头与短正文，保留 API 协议版本', async t => {
+  const { connection, requestHeads, batchPackets } = relay(t);
+  useRelayPage(t);
   const unbind = bindRelayDesktop('fixture-account', 'fixture-desktop', connection.request.bind(connection));
   t.after(unbind);
   for (const path of ['/api/threads', '/api/threads/fixture/messages']) {
