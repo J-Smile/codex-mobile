@@ -1352,9 +1352,16 @@ try {
       await page.locator('.queued-content').getByText('1 张图像', { exact: true }).waitFor();
       assert.equal(await page.locator('.queue-toggle').count(), 0, '清空后新消息也直接展示');
       assert.ok(await page.locator('.message-queue').evaluate(element => element.scrollWidth <= element.clientWidth + 1), '手机紧凑队列无横向溢出');
-      await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).click();
-      await page.getByRole('menuitem', { name: '删除消息', exact: true }).click();
+      const beforeDelete = state.calls.length;
+      await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).and(page.locator(':enabled')).press('Enter');
+      await queueMenu.waitFor();
+      await page.keyboard.press('End');
+      await queueMenu.getByRole('menuitem', { name: '删除消息', exact: true }).and(page.locator(':focus')).waitFor();
+      await page.keyboard.press('Enter');
       await page.locator('.message-queue').waitFor({ state: 'hidden' });
+      await composer.and(page.locator(':focus')).waitFor();
+      const queueWrites = state.calls.slice(beforeDelete).filter(call => call.method === 'POST' && call.path.endsWith('/queue'));
+      assert.deepEqual(queueWrites.map(call => [call.input.action, call.input.messageId]), [['delete', 'image-only-row']]);
       await page.getByRole('button', { name: '新建聊天', exact: true }).click();
       await page.locator('dialog[open]').getByRole('button', { name: project.label, exact: true }).click();
       await page.locator('dialog[open]').waitFor({ state: 'hidden' });
