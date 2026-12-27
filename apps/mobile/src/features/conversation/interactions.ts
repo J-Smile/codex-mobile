@@ -182,9 +182,13 @@ export class InteractionReplyState {
   }
 
   begin(entry: PendingInteraction): InteractionSubmission | undefined {
-    const draft = this.drafts[entry.id];
+    const id = entry.id;
+    const draft = this.drafts[id];
     const requestKey = interactionRequestKey(this.threadId, entry);
-    if (!entry.replySupported || !draft || draft.busy || draft.deliveryStatus || draft.requestKey !== requestKey || !this.pending.some((pending) => pending.replySupported && interactionRequestKey(this.threadId, pending) === requestKey)) return;
+    if (!entry.replySupported || !draft || draft.busy || draft.deliveryStatus || draft.requestKey !== requestKey
+      || this.settled.has(requestKey)) return;
+    if (!this.entries.some(pending => pending.id === id && pending.replySupported
+      && this.confirmed(pending) && interactionRequestKey(this.threadId, pending) === requestKey)) return;
     this.current.selectedId = '';
     draft.busy = true;
     draft.error = '';

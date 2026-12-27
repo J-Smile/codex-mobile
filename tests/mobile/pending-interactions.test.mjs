@@ -1697,8 +1697,10 @@ test('审批在途自动展示下一项，开始作答后旧审批失败不切�
   await settled();
   assert.ok(readTurn.mock.callCount() <= 2, '刷新时同步和可见列表各算一次身份，当前卡片沿用列表');
 
+  readTurn.mock.resetCalls();
   const sending = f.app.submit();
-  // 提交入口已核对待处理请求，只统计随后 busy 触发的面板更新。
+  assert.equal(f.calls.length, 1);
+  assert.equal(readTurn.mock.callCount(), 0, '提交审批时不构造下一项问题的请求键');
   readTurn.mock.resetCalls();
   await settled();
   assert.equal(readTurn.mock.callCount(), 0, '审批在途让位时不再计算下一项的身份');
