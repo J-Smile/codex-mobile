@@ -457,7 +457,28 @@ try {
         { id: 'c'.repeat(64), name: '家里电脑', online: false, paired: false },
       ] };
       const reply = detail => page.evaluate(data => window.dispatchEvent(new CustomEvent('codex-workspace-computers', { detail: data })), detail);
+      const refresh = sheet.getByRole('button', { name: '刷新电脑列表' });
+      const checkRefresh = async disabled => {
+        assert.ok(await refresh.evaluate(button => button === document.activeElement && !button.disabled), '刷新电脑列表保留键盘焦点');
+        assert.equal(await refresh.getAttribute('aria-disabled'), disabled);
+      };
+      await reply({ desktops: [] });
+      await refresh.focus();
+      await page.keyboard.press('Enter');
+      await checkRefresh('true');
+      await reply({ error: '读取电脑列表失败' });
+      await sheet.getByRole('alert').waitFor();
+      await checkRefresh(null);
+      await page.keyboard.press('Space');
+      await checkRefresh('true');
       await reply(directory);
+      await checkRefresh(null);
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      await checkRefresh('true');
+      await page.keyboard.press('Tab');
+      await reply(directory);
+      assert.ok(await sheet.getByRole('button', { name: '关闭设备列表' }).evaluate(button => button === document.activeElement),
+        '回到前台自动补读后不抢回已移走的焦点');
       await sheet.getByRole('button', { name: '家里电脑' }).click();
       await sheet.getByText(/在已配对的手机上打开/).waitFor();
       assert.equal(await sheet.getByRole('button', { name: '本机' }).getAttribute('aria-current'), 'true');

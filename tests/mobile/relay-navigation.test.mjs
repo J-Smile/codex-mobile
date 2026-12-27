@@ -528,6 +528,8 @@ test('电脑列表收到已配对结果后清理待同步刷新，不再向宿�
   assert.deepEqual(f.requests, ['computers']);
   t.mock.timers.tick(1);
   assert.equal(f.requests.length, 2);
+  f.refresh();
+  assert.equal(f.requests.length, 2, '自动刷新尚未回包时手动操作不重复读取');
   f.reply({ desktops: [{ id: 'remote', paired: false }] });
   f.reply({ desktops: [{ id: 'remote', paired: true }] });
   t.mock.timers.tick(5_000);
@@ -575,7 +577,8 @@ test('本机目录为空或读取失败时保留手动刷新', t => {
     t.mock.timers.tick(10_000);
     assert.equal(f.requests.length, count);
     f.refresh();
-    assert.equal(f.requests.length, count + 1);
+    f.refresh();
+    assert.equal(f.requests.length, count + 1, '空列表或失败后可重试，连续操作只发一次');
   }
 });
 
