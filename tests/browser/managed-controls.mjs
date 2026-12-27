@@ -587,22 +587,31 @@ async function checkEditingRequest(page, context, desktop, viewport) {
   const firstNote = edit.getByRole('textbox', { name: '标注 1 短评' });
   const secondNote = edit.getByRole('textbox', { name: '标注 2 短评' });
   const removeNote = edit.getByRole('button', { name: '删除当前标注' });
+  const markers = edit.locator('.image-marker');
   await canvas.press('Enter');
   await firstNote.fill('第一条');
   await canvas.press('Enter');
   await secondNote.fill('第二条');
   await canvas.press('Enter');
+  await edit.getByRole('textbox', { name: '标注 3 短评' }).fill('第三条');
   await secondNote.focus();
   await removeNote.press('Enter');
   assert.ok(await firstNote.evaluate(focusedAndReachable), '删除中间标注后回到前一条短评');
   assert.equal(await firstNote.inputValue(), '第一条');
   await page.keyboard.press('Tab');
-  await page.keyboard.press('Enter');
+  await page.keyboard.down('Enter');
   assert.ok(await removeNote.evaluate(focusedAndReachable), '删除首条后仍在原按钮上继续操作');
-  await page.keyboard.press('Enter');
+  await page.keyboard.down('Enter');
+  assert.equal(await markers.count(), 1, '按住 Enter 不连删下一条标注');
+  assert.equal(await firstNote.inputValue(), '第三条');
+  await page.keyboard.up('Enter');
+  await page.keyboard.down('Enter');
   assert.ok(await canvas.evaluate(button => button === document.activeElement), '删完后回到画布');
+  await page.keyboard.down('Enter');
+  assert.equal(await markers.count(), 0, '按住 Enter 不在回焦的画布上误加标注');
+  await page.keyboard.up('Enter');
   await page.keyboard.press('Enter');
-  assert.ok(await firstNote.evaluate(focusedAndReachable), '直接按 Enter 可重新标注');
+  assert.ok(await firstNote.evaluate(focusedAndReachable), '松开再按 Enter 可重新标注');
 
   if (viewport === phone) {
     await firstNote.fill('保留原始截图');

@@ -50,7 +50,8 @@ function save() {
     <section class="notes">
       <header class="modal-heading"><h2 id="image-notes-title">标注图片</h2><button class="icon-button" type="button" aria-label="取消标注" @click="open = false"><X /></button></header>
       <p v-if="!notes.length">轻点图片，标出想讨论的位置。</p>
-      <button ref="canvas" class="canvas" type="button" :disabled="!loaded" aria-label="在图片上添加标注" @click="mark">
+      <button ref="canvas" class="canvas" type="button" :disabled="!loaded" aria-label="在图片上添加标注"
+        @keydown.enter="$event.repeat && $event.preventDefault()" @click="mark">
         <img :src="src" :alt="image.name" draggable="false" @load="loaded = true" @error="failed = true" />
         <span v-for="(note, i) in notes" :key="i" class="image-marker" aria-hidden="true" :class="{ current: i === index, reverse: note.x > 50 }"
           :data-number="i + 1" :style="{ left: note.x + '%', top: note.y + '%' }" />
@@ -60,7 +61,8 @@ function save() {
         <div v-for="(note, i) in notes" :key="i" class="note" :class="{ current: index === i }">
           <span>{{ i + 1 }}</span>
           <input v-model="note.text" maxlength="300" placeholder="输入短评" :aria-label="'标注 ' + (i + 1) + ' 短评'" @focus="index = i" @keydown.enter="!$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" />
-          <button v-if="index === i" class="icon-button" type="button" aria-label="删除当前标注" @click="removeNote"><Trash2 /></button>
+          <button v-if="index === i" class="icon-button" type="button" aria-label="删除当前标注"
+            @keydown.enter="$event.repeat && $event.preventDefault()" @click="removeNote"><Trash2 /></button>
         </div>
       </div>
       <details v-if="active">
