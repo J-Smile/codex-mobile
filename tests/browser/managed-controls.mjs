@@ -2173,6 +2173,7 @@ try {
   ]) {
     const desktop = entry === 'desktop';
     const mobile = entry === 'mobile';
+    const web = entry === 'web';
     // 每个尺寸从官方队列开始，避免上一组在撤权或代排时失败后影响下一组。
     capabilities = { ...sharedCapabilities, native: true, asyncReplies: true };
     const question = id => ({ id, turnId: 'interaction-turn', kind: 'questions', title: '问题', message: '', replySupported: true,
@@ -2188,7 +2189,17 @@ try {
     const result = { viewport, desktop, entry, ids: ['DETAIL-STATE-001'], status: 'passed' };
     const address = origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : '');
     try {
-      await page.goto(address);
+      if (web) {
+        await page.goto(origin + '/');
+        const row = page.locator('.thread-browser .browser-thread').filter({ hasText: thread.title });
+        await row.waitFor();
+        assert.ok(await page.evaluate(() => location.pathname === '/' && !location.search && !location.hash
+          && !document.documentElement.matches('[data-desktop-workspace], [data-desktop-client]')
+          && !navigator.maxTouchPoints && matchMedia('(hover: hover) and (pointer: fine)').matches),
+          '普通 PC 从无参数目录进入，使用鼠标和键盘');
+        await row.click();
+        await page.waitForURL(url => url.searchParams.get('thread') === thread.id);
+      } else await page.goto(address);
       const picker = page.getByLabel('切换请求');
       await picker.waitFor();
       await page.getByRole('textbox', { name: '你的回复', exact: true }).fill('第一项未发送草稿');
@@ -2205,7 +2216,8 @@ try {
         assert.ok(bounds.height >= 44 && bounds.height <= 90, '手机作答时队列保持可操作且不挤占问题区域');
       }
       await page.locator('.queue-row').getByText('引用聊天', { exact: true }).waitFor();
-      await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).click();
+      const firstMore = page.getByRole('button', { name: '第 1 条消息更多操作', exact: true });
+      await firstMore.click();
       await page.getByRole('menuitem', { name: '编辑消息', exact: true }).click();
       const editor = page.getByRole('textbox', { name: '待执行内容', exact: true });
       assert.equal(await editor.inputValue(), '原队列正文', '引用保持标签，不暴露到正文编辑器');
@@ -2297,7 +2309,7 @@ try {
       assert.equal(edits.length, 1, '手动保存只提交一次');
       assert.equal(edits[0].method, 'POST');
       assert.deepEqual(edits[0].input, { action: 'edit', messageId: 'details-row', prompt: reference + '保留当前编辑内容', revision: 'details-2' });
-      await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).click();
+      await firstMore.click();
       await page.getByRole('menuitem', { name: '编辑消息', exact: true }).click();
       await editor.fill('目标消失也保留可复制文字');
       state.queue.messages.shift(); state.queue.revision = 'details-3'; publish();
@@ -2335,9 +2347,33 @@ try {
       assert.equal(await editor.inputValue(), '保留队列顺序');
       await page.getByRole('button', { name: '取消', exact: true }).click();
       await page.locator('dialog[open]').waitFor({ state: 'hidden' });
-      await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).click();
+      const beforeMenu = queueCalls().length;
+      await firstMore.click();
+      if (web) {
+        const queueMenu = page.getByRole('menu', { name: '待执行消息操作', exact: true });
+        assert.ok(await queueMenu.getByRole('menuitem', { name: '编辑消息' }).evaluate(focusedMenuItemVisible),
+          '鼠标打开队列菜单后首项持焦且可点击');
+        // 窗宽变化会收起菜单，只调整高度以核对菜单是否跟随原行。
+        await page.setViewportSize({ width: viewport.width, height: 480 });
+        await page.waitForFunction(() => {
+          const trigger = document.querySelector('.queue-row [aria-expanded="true"]')?.getBoundingClientRect();
+          const menu = document.querySelector('.queue-menu:popover-open')?.getBoundingClientRect();
+          return trigger && menu && trigger.bottom <= innerHeight && menu.top >= 0 && menu.left >= 0 && menu.right <= innerWidth
+            && Math.abs(menu.right - trigger.right) <= 1 && menu.bottom <= trigger.top && trigger.top - menu.bottom <= 8;
+        });
+        await page.keyboard.press('ArrowDown');
+        assert.ok(await queueMenu.getByRole('menuitem', { name: '下移消息' }).evaluate(focusedMenuItemVisible),
+          '短窗键盘选中下移消息，整项可见且未被遮挡');
+        await page.keyboard.press('Escape');
+        await queueMenu.waitFor({ state: 'hidden' });
+        await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true, expanded: false }).waitFor();
+        assert.ok(await firstMore.evaluate(focusedAndReachable), '退出后焦点回到第一条消息的可点击入口');
+        assert.equal(queueCalls().length, beforeMenu, '缩窗、键盘导航和退出不读写队列');
+        await page.keyboard.press('Enter');
+      }
       await page.getByRole('menuitem', { name: '下移消息', exact: true }).click();
       await page.locator('.queue-row').first().getByText('保留队列顺序').waitFor();
+      if (web) await page.setViewportSize(viewport);
       const sendNow = page.getByRole('button', { name: '立即发送第 2 条消息', exact: true });
       // 从首次点击前连续计数，避免漏掉原行移除、换版或切换发送方式之间的请求。
       const beforeSend = queueCalls().length;
