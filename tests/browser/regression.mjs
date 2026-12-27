@@ -1987,6 +1987,36 @@ try {
       await input.press('Tab');
       await page.locator('.composer-context').getByText(referencedFile.label, { exact: true }).waitFor();
       assert.equal(await input.innerText(), '');
+      if (viewport.width === 880) {
+        await page.setViewportSize({ width: 320, height: 270 });
+        scenario.references = true;
+        await page.keyboard.insertText('请检查 。');
+        await page.keyboard.press('ArrowLeft');
+        await page.keyboard.insertText('@参考');
+        const option = results.getByRole('option', { selected: true }).filter({ hasText: referencedChat.title });
+        await option.waitFor();
+        assert.ok(await option.evaluate(item => {
+          const box = item.getBoundingClientRect();
+          const list = item.closest('[role="listbox"]').getBoundingClientRect();
+          return box.top >= Math.max(list.top, document.querySelector('.chat-topbar').getBoundingClientRect().bottom) - 1
+            && box.bottom <= list.bottom + 1 && item.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+        }), '窄短窗已有引用时，键盘高亮的候选完整露在顶栏下方且中心可点击');
+        await page.keyboard.press('Enter');
+        await results.waitFor({ state: 'detached' });
+        scenario.references = false;
+        const removeChat = page.getByRole('button', { name: '移除 ' + referencedChat.title, exact: true });
+        await removeChat.waitFor();
+        assert.ok(await input.evaluate(field => {
+          const box = field.getBoundingClientRect();
+          return field === document.activeElement && !field.hasAttribute('aria-activedescendant')
+            && field.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+        }), '确认引用后候选消失，正文仍持焦且未被标签遮挡');
+        await page.keyboard.insertText('原稿');
+        assert.equal(await input.innerText(), '请检查 原稿。', '从触发词起点继续输入，保留光标后的正文');
+        await removeChat.click();
+        await input.fill('');
+        await page.setViewportSize(viewport);
+      }
       await page.locator('.composer-context button').click();
       await input.pressSequentially('/model');
       await page.getByRole('listbox', { name: '输入命令' }).waitFor();

@@ -303,6 +303,12 @@
 @media (width < 880px), (height <= 580px) {
   .desktop-workspace .chat-pane { container: desktop-chat / size; }
   .desktop-workspace .chat-topbar .error-banner > span { max-height: clamp(44px, 100cqh - 300px, 120px); overflow-y: auto; }
+  /* 列表在聊天上方时按聊天区计算。引用挤满上方空间时下移，给双行候选和内边距留出 68px。 */
+  .desktop-workspace .composer .inline-candidates {
+    --candidate-space: calc(min(100cqh, 100dvh) - var(--chat-top, 53px) - var(--composer-bottom));
+    bottom: clamp(50px, 100% + 8px, var(--candidate-space) - 68px);
+    max-height: max(68px, var(--candidate-space) - 100% - 8px);
+  }
   .desktop-workspace #composer-menu { max-height: max(60px, calc(100cqh - var(--chat-top, 53px) - 100% - 30px)); }
   .desktop-workspace .chat-menu { max-height: calc(100cqh - var(--chat-top, 53px) - 20px); }
 }
@@ -319,7 +325,7 @@
 @container desktop-chat (max-height: 360px) {
   .desktop-workspace .chat-header { min-height: 44px; padding-block: 0; }
   .desktop-workspace .chat-topbar .error-banner { padding-block: 0; }
-  .desktop-workspace .composer-region { --composer-min-height: 88px; padding-block: 0; }
+  .desktop-workspace .composer-region { --composer-min-height: 88px; --composer-bottom: 0px; padding-top: 0; }
   .desktop-workspace .composer { min-height: var(--composer-min-height); --desktop-composer-padding: 2px 12px 48px; }
   .desktop-workspace .composer-input { min-height: 36px; padding-block: 6px; }
   .desktop-workspace .composer-toolbar { bottom: 2px; }
