@@ -35,6 +35,13 @@ function setupQueue(t, props, { emit = () => {}, copyText, resolveMedia = mediaU
   return scope.run(() => module.exports.default.setup(props, { expose() {}, emit }));
 }
 
+function editRequests(edit) {
+  return edit.mock.calls.map(({ arguments: [id, prompt, revision, onConflict] }) => {
+    assert.equal(typeof onConflict, 'function');
+    return [id, prompt, revision];
+  });
+}
+
 function openEditor(t, props, emit, copyText) {
   const app = setupQueue(t, props, { emit, copyText });
   app.edit(app.rows.value[0]);
@@ -109,7 +116,7 @@ test('菜单打开后队列换序，移动和编辑按原消息与当前版本�
   assert.equal(app.editing.value.prompt, 'b-r5');
   app.editing.value.prompt = '本地修改';
   await app.save();
-  assert.deepEqual(edit.mock.calls[0].arguments, ['b', '本地修改', 'r5']);
+  assert.deepEqual(editRequests(edit)[0], ['b', '本地修改', 'r5']);
 });
 
 test('更多菜单按当前首尾限制方向，撤回排序不影响编辑，恢复后仅按最新顺序移动一次', async t => {
@@ -608,16 +615,17 @@ async function startCopy(t) {
   return { app, clipboard, copying, copyText, select };
 }
 
-test('立即发送超时后编辑已追加的消息，409 自动重读同版仍保留引用和改稿，不重发或投递主稿', async t => {
+test('立即发送超时后编辑已追加的消息，409 重读同版可复制引用和改稿，无需确认新版也不自动重发', async t => {
   const reference = '[引用](codex://threads/source)\n\n';
   const initial = { revision: 'r1', messages: [{ id: 'b', prompt: reference + '原稿' }] };
   const conflict = '这条消息已经提交，请先刷新并移除队列项。';
   const calls = [];
-  const { app, props } = await setupQueueWithRequests(t, (url, { method = 'GET', body }) => {
+  const { app, props, copyText } = await setupQueueWithRequests(t, (url, { method = 'GET', body }) => {
     const input = body ? JSON.parse(body) : null;
     calls.push([url, method, input]);
     if (method === 'GET') return Response.json(initial);
     if (input.action === 'send') return Response.json({ message: '超时' }, { status: 408 });
+    if (calls.length > 4) return Response.json({ message: conflict }, { status: 408 });
     return Response.json({ message: conflict }, { status: 409 });
   });
   props.capabilities.queueStart = true;
@@ -626,6 +634,7 @@ test('立即发送超时后编辑已追加的消息，409 自动重读同版仍�
   assert.equal(app.canSend('b'), false);
   app.edit(selected);
   app.editing.value.prompt = '本地改稿';
+  assert.equal(app.showRecovery.value, false, '前一次发送超时不代表编辑被拒');
   await app.save();
   await setImmediate();
 
@@ -634,6 +643,13 @@ test('立即发送超时后编辑已追加的消息，409 自动重读同版仍�
   assert.equal(app.editingOpen.value, true);
   assert.equal(app.editing.value.prompt, '本地改稿');
   assert.equal(app.draftText.value, reference + '本地改稿');
+  assert.equal(app.editingChanged.value, false);
+  assert.equal(app.recoveryNotice.value, '');
+  assert.equal(app.canEdit.value, true);
+  await app.copyEdits();
+  assert.deepEqual(copyText.mock.calls[0].arguments, [reference + '本地改稿']);
+  app.keepEditing();
+  assert.equal(app.copyStatus.value, '已复制修改', '同版不需要重新确认');
   const url = '/api/threads/first/queue';
   assert.deepEqual(calls, [
     [url, 'GET', null],
@@ -641,6 +657,13 @@ test('立即发送超时后编辑已追加的消息，409 自动重读同版仍�
     [url, 'POST', { action: 'edit', messageId: 'b', revision: 'r1', prompt: reference + '本地改稿' }],
     [url, 'GET', null],
   ]);
+  await app.save();
+  assert.equal(calls.length, 5);
+  assert.deepEqual(calls[4], calls[2], '手动重试仍只编辑原行');
+  assert.equal(app.editingOpen.value, true);
+  assert.equal(app.showRecovery.value, false, '重试超时不沿用上次拒绝');
+  assert.equal(app.copyStatus.value, '');
+  assert.equal(app.draftText.value, reference + '本地改稿');
 });
 
 test('编辑冲突后重读失败保稿，再次读取新版须确认后才能保存', async t => {
@@ -649,7 +672,7 @@ test('编辑冲突后重读失败保稿，再次读取新版须确认后才能�
   const recovery = Promise.withResolvers();
   const writes = [];
   let reads = 0;
-  const { app, props, reloadQueue } = await openEditorWithQueue(t, async (_, options) => {
+  const { app, props, copyText, reloadQueue } = await openEditorWithQueue(t, async (_, options) => {
     if (options.method === 'POST') {
       writes.push(JSON.parse(options.body));
       return writes.length === 1
@@ -665,6 +688,9 @@ test('编辑冲突后重读失败保稿，再次读取新版须确认后才能�
   await app.save();
   assert.equal(props.error, '队列已变化');
   assert.equal(app.editingOpen.value, true);
+  assert.equal(app.editingChanged.value, false);
+  await app.copyEdits();
+  assert.deepEqual(copyText.mock.calls[0].arguments, ['本地改稿']);
   await reloadQueue();
   assert.equal(props.error, '重读失败');
   assert.equal(app.editing.value.prompt, '本地改稿');
@@ -688,6 +714,7 @@ test('编辑冲突后重读失败保稿，再次读取新版须确认后才能�
   await app.save();
   assert.equal(writes.length, 1);
   app.keepEditing();
+  assert.equal(app.showRecovery.value, false, '采用新版后不再保留旧版的拒绝状态');
   await app.save();
   assert.deepEqual(writes, [
     { action: 'edit', messageId: 'a', prompt: '本地改稿', revision: 'r1' },
@@ -892,7 +919,7 @@ test('目标移除后替补行不借用编辑状态，同 ID 新版本恢复后�
   assert.equal(app.editing.value.prefix, newPrefix);
   assert.equal(app.editing.value.revision, 'r3');
   await app.save();
-  assert.deepEqual(edit.mock.calls.map(call => call.arguments), [['target', newPrefix + '本地正文', 'r3']]);
+  assert.deepEqual(editRequests(edit), [['target', newPrefix + '本地正文', 'r3']]);
   assert.equal(app.editingOpen.value, false);
   assert.equal(focus.mock.callCount(), 1);
 });
@@ -1066,7 +1093,7 @@ test('仅撤销队列编辑权限时可复制带引用的本地稿，同版恢�
   assert.equal(select.mock.callCount(), 0);
   assert.equal(edit.mock.callCount(), 0);
   await app.save();
-  assert.deepEqual(edit.mock.calls.map(call => call.arguments), [['a', reference + '本地改稿', 'r1']]);
+  assert.deepEqual(editRequests(edit), [['a', reference + '本地改稿', 'r1']]);
   assert.equal(app.editingOpen.value, false);
 });
 
@@ -1095,7 +1122,7 @@ test('同版恢复编辑权限后仍受外层禁用、其他消息发送和队�
   assert.equal(app.editingOpen.value, true);
   assert.equal(edit.mock.callCount(), 0);
   await app.save();
-  assert.deepEqual(edit.mock.calls.map(call => call.arguments), [['a', '本地修改', 'r1']]);
+  assert.deepEqual(editRequests(edit), [['a', '本地修改', 'r1']]);
   assert.equal(app.editingOpen.value, false);
 });
 
@@ -1207,7 +1234,7 @@ test('撤销编辑权限期间换版不能采用新引用，恢复后须先核�
   assert.equal(app.copyStatus.value, '', '采用新版引用后不能把原引用的复制结果显示给新稿');
   assert.equal(edit.mock.callCount(), 0);
   await app.save();
-  assert.deepEqual(edit.mock.calls.map(call => call.arguments), [['a', '[新引用](codex://threads/new)\n\n本地正文', 'r2']]);
+  assert.deepEqual(editRequests(edit), [['a', '[新引用](codex://threads/new)\n\n本地正文', 'r2']]);
 });
 
 test('非桌面摘要去除首尾空白后只截首行，桌面、预览和编辑保留原文', t => {
@@ -1241,7 +1268,7 @@ test('列表摘要只显示问题和答案，换版保稿时仍按完整回复�
   assert.equal(app.latestContent.value.text, '新版');
   app.keepEditing();
   await app.save();
-  assert.deepEqual(edit.mock.calls[0].arguments, ['a', '[引用](codex://threads/next)\n\n' + prompt + '结尾', 'r2']);
+  assert.deepEqual(editRequests(edit)[0], ['a', '[引用](codex://threads/next)\n\n' + prompt + '结尾', 'r2']);
 });
 
 test('连续换版并重排行时复制沿用已确认引用，保存只给原消息带上最新附件前缀', async t => {
@@ -1294,7 +1321,7 @@ test('连续换版并重排行时复制沿用已确认引用，保存只给原�
   assert.equal(app.copyStatus.value, '');
   assert.equal(edit.mock.callCount(), 0);
   await app.save();
-  assert.deepEqual(edit.mock.calls.map(call => call.arguments), [['a', latest + third + body, 'r3']]);
+  assert.deepEqual(editRequests(edit), [['a', latest + third + body, 'r3']]);
   assert.equal(app.editingOpen.value, false);
 });
 
@@ -1473,7 +1500,7 @@ test('带引用的修改复制失败时选中完整文字，删空正文仍能�
   props.capabilities.queueEdit = true;
   assert.equal(app.copyStatus.value, '');
   await app.save();
-  assert.deepEqual(edit.mock.calls.map(call => call.arguments), [['a', prefix + references, 'r1']]);
+  assert.deepEqual(editRequests(edit), [['a', prefix + references, 'r1']]);
 });
 
 test('完整稿已选中后连续换版，确认才替换引用，重试复制成功后保存只带最新附件包装', async t => {
@@ -1532,7 +1559,7 @@ test('完整稿已选中后连续换版，确认才替换引用，重试复制�
   props.capabilities.queueEdit = true;
   assert.equal(app.copyStatus.value, '');
   await app.save();
-  assert.deepEqual(edit.mock.calls.map(call => call.arguments), [['a', latest + third + body, 'r3']]);
+  assert.deepEqual(editRequests(edit), [['a', latest + third + body, 'r3']]);
 });
 
 test('空正文没有引用时不写剪贴板，禁用正文框时允许手动复制，改稿后取消迟到的选区', async t => {

@@ -27,7 +27,7 @@ const locked = computed(() => !!(props.disabled || props.busy || props.loading))
 const queueBlocked = computed(() => !!props.queue?.error || !!props.queue?.messages.some(message => message.sending));
 const canEdit = computed(() => props.capabilities?.queueEdit && !locked.value && !queueBlocked.value);
 const canReorder = computed(() => props.capabilities?.queueReorder && !locked.value && !queueBlocked.value);
-const editing = ref<{ id: string; prompt: string; prefix: string; contexts: DraftContext[]; revision: string }>();
+const editing = ref<{ id: string; prompt: string; prefix: string; contexts: DraftContext[]; revision: string; saveConflict?: boolean }>();
 const editingOpen = ref(false);
 const editor = ref<HTMLTextAreaElement>();
 defineExpose({ editingOpen });
@@ -54,7 +54,7 @@ const editingImageUrls = computed(() => {
 });
 const editingChanged = computed(() => !!editing.value && props.queue?.revision !== editing.value.revision);
 const editRevoked = computed(() => props.capabilities?.queueEdit === false);
-const showRecovery = computed(() => !!editing.value && (!editingMessage.value || editingChanged.value || editRevoked.value));
+const showRecovery = computed(() => !!editing.value && (editing.value.saveConflict || !editingMessage.value || editingChanged.value || editRevoked.value));
 const recoveryNotice = computed(() => {
   if (props.queue && !editingMessage.value) return '消息已执行或移除';
   return editRevoked.value ? '当前无法编辑队列，你可以复制修改。' : '';
@@ -81,8 +81,12 @@ const draftText = computed(() => {
 });
 async function save() {
   const draft = editing.value;
-  if (draft && canEdit.value && editingMessage.value && !editingChanged.value
-    && await props.actions.edit?.(draft.id, draft.prefix + draftText.value, draft.revision)) editingOpen.value = false;
+  if (!draft || !canEdit.value || !editingMessage.value || editingChanged.value || !props.actions.edit) return;
+  draft.saveConflict = false;
+  const saved = await props.actions.edit(draft.id, draft.prefix + draftText.value, draft.revision, () => {
+    draft.saveConflict = true;
+  });
+  if (saved) editingOpen.value = false;
 }
 const manualCopy = ref<HTMLTextAreaElement>();
 const copyResult = ref<'copied' | 'selectEditor' | 'selectDraft'>();
@@ -122,10 +126,11 @@ async function copyEdits() {
   }
 }
 function keepEditing() {
-  if (!editing.value || !props.queue || !props.capabilities?.queueEdit || locked.value || !latestContent.value) return;
+  if (!editing.value || !editingChanged.value || !props.queue || !props.capabilities?.queueEdit || locked.value || !latestContent.value) return;
+  const { id, prompt } = editing.value;
   const { prefix, contexts } = latestContent.value;
   // 确认新版会替换引用，即使正文相同，旧稿的复制结果也不再适用。
-  editing.value = { ...editing.value, prefix, contexts, revision: props.queue.revision };
+  editing.value = { id, prompt, prefix, contexts, revision: props.queue.revision };
 }
 function move(offset: -1 | 1) {
   const index = menuIndex.value;
@@ -231,7 +236,7 @@ function onMenuToggle() {
         </details>
         <div class="row-recovery">
           <button type="button" class="text-button" :disabled="!editing.contexts.length && !editing.prompt" @click="copyEdits"><CopyDocument aria-hidden="true" />复制修改</button>
-          <button v-if="editingMessage && capabilities?.queueEdit" type="button" class="text-button" :disabled="locked" @click="keepEditing">保留输入，继续编辑</button>
+          <button v-if="editingChanged && editingMessage && capabilities?.queueEdit" type="button" class="text-button" :disabled="locked" @click="keepEditing">保留输入，继续编辑</button>
         </div>
         <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
         <textarea v-if="copyResult === 'selectDraft'" ref="manualCopy" class="queue-editor" aria-label="手动复制的完整修改" readonly rows="2" :value="draftText" />

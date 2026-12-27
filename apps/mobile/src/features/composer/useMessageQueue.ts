@@ -7,7 +7,7 @@ export type QueueActions = {
   remove: (messageId: string) => Promise<boolean>;
   unconfirmedSends: ReadonlySet<string>;
   send?: (messageId: string, revision: string) => Promise<boolean>;
-  edit?: (messageId: string, prompt: string, revision: string) => Promise<boolean>;
+  edit?: (messageId: string, prompt: string, revision: string, onConflict?: () => void) => Promise<boolean>;
   reorder?: (messageIds: string[], revision: string) => Promise<boolean>;
 };
 type QueueChange = { action: 'delete' | 'send'; messageId: string }
@@ -68,7 +68,7 @@ export function useMessageQueue(options: { threadId: () => string; authenticated
     }
   }
 
-  async function change(action: QueueChange, revision?: string): Promise<boolean> {
+  async function change(action: QueueChange, revision?: string, onEditConflict?: () => void): Promise<boolean> {
     const snapshot = queue.value;
     const threadId = options.threadId();
     if (!snapshot || !threadId || !options.authenticated() || busy.value) return false;
@@ -97,7 +97,10 @@ export function useMessageQueue(options: { threadId: () => string; authenticated
         error.value = operationTimeout;
         return false;
       }
-      if (failure instanceof ApiError && failure.status === 409) await reload();
+      if (failure instanceof ApiError && failure.status === 409) {
+        await reload();
+        if (current === generation && queue.value?.revision === revision) onEditConflict?.();
+      }
       if (current === generation) error.value = (failure as Error).message;
       return false;
     } finally {
@@ -116,7 +119,9 @@ export function useMessageQueue(options: { threadId: () => string; authenticated
     if (revision !== snapshot.revision || !snapshot.messages.some(message => message.id === messageId)) return false;
     return change({ action: 'send', messageId });
   }
-  function edit(messageId: string, prompt: string, revision: string) { return change({ action: 'edit', messageId, prompt }, revision); }
+  function edit(messageId: string, prompt: string, revision: string, onConflict?: () => void) {
+    return change({ action: 'edit', messageId, prompt }, revision, onConflict);
+  }
   function reorder(messageIds: string[], revision: string) { return change({ action: 'reorder', messageIds }, revision); }
 
   watch([options.threadId, options.authenticated], () => {
