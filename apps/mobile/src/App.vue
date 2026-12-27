@@ -668,6 +668,14 @@ function reviewClosed() {
   if (focusAfterReview) focusQuote();
   focusAfterReview = false;
 }
+function preventRepeatedReviewEnter(event: KeyboardEvent) {
+  if (!event.repeat || event.isComposing || event.keyCode === 229) return;
+  const target = event.target as HTMLElement;
+  // 面板上只接管关闭抓手，差异行和批注由各自的控件处理。
+  if (target.tagName === 'BUTTON' && (target === event.currentTarget || target.classList.contains('native-sheet-handle'))) {
+    event.preventDefault();
+  }
+}
 provide(quoteKey, (threadId, itemId, label, text, comment) => {
   if (threadId !== selectedId.value || view.value !== 'chat') return false;
   const source = turns.value.find(turn => findStreamEntry(turn.items, itemId));
@@ -3005,7 +3013,8 @@ onUnmounted(() => {
               </span>
             </div>
             <div v-if="quoteSources.length" class="composer-contexts" aria-label="引用来源">
-              <button v-for="(source, i) in quoteSources" :key="i" class="quote-source" type="button" :title="source.label" @click="showSource(source)">查看来源 · {{ source.label }}</button>
+              <button v-for="(source, i) in quoteSources" :key="i" class="quote-source" type="button" :title="source.label"
+                @keydown.enter="preventRepeatedReviewEnter" @click="showSource(source)">查看来源 · {{ source.label }}</button>
             </div>
             <PlainTextInput :key="draftKey" ref="composer" :model-value="draftText" class="composer-input" multiline :placeholder="composerPlaceholder" aria-label="消息内容"
               :aria-controls="inline && contextPicker ? contextPicker.titleId + '-results' : undefined"
@@ -3054,9 +3063,10 @@ onUnmounted(() => {
       </div>
     </section>
     <AgentDelegation :anchor="desktopAnchor" v-if="selectedId && capabilities.send && capabilities.delegation" :open="delegationOpen" :targets="delegationTargets" :queue-supported="!!capabilities.queue" :initial-task="delegationParts.text" :busy="sending" :error="delegationError" :unavailable="delegationUnavailable" @edit="markDelegationEdited" @submit="delegate" @close="closeDelegation" @after-close="restoreComposerFocus" />
-    <NativeSheet :open="!!reviewedFile" labelledby="review-file-heading" style="--sheet-width: 860px" @close="reviewTarget = undefined" @after-close="reviewClosed">
+    <NativeSheet :open="!!reviewedFile" labelledby="review-file-heading" style="--sheet-width: 860px"
+      @keydown.enter="preventRepeatedReviewEnter" @close="reviewTarget = undefined" @after-close="reviewClosed">
       <section v-if="reviewedFile" class="review-file" @click="openConversationLink">
-        <header class="modal-heading"><h2 id="review-file-heading">本轮编辑记录</h2><button class="icon-button" aria-label="返回审阅摘要" type="button" @click="reviewTarget = undefined"><Close /></button></header>
+        <header class="modal-heading"><h2 id="review-file-heading">本轮编辑记录</h2><button class="icon-button" aria-label="返回审阅摘要" type="button" @keydown.enter="preventRepeatedReviewEnter" @click="reviewTarget = undefined"><Close /></button></header>
         <p>{{ reviewedFile.path }}</p>
         <ItemView v-for="item in reviewedFile.items" :key="item.id" :item="item" :thread-id="selectedId" :theme="theme" :change-path="reviewedFile.path"
           :source-line="reviewTarget?.source?.itemId === item.id ? reviewTarget.source : undefined" initially-expanded />

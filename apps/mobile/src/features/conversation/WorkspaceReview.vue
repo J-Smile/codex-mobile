@@ -79,7 +79,9 @@ function move(offset: number) {
       <p v-if="turn.itemsPartial">本轮记录尚未载全</p>
       <h2>本轮编辑记录 · {{ files.length }}</h2>
       <button v-for="entry in files" :key="entry.path" v-memo="[entry, cwd, turn.id]"
-        type="button" class="review-row" :title="entry.path" aria-haspopup="dialog" @click="emit('file', turn.id, entry.path)">
+        type="button" class="review-row" :title="entry.path" aria-haspopup="dialog"
+        @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()"
+        @click="emit('file', turn.id, entry.path)">
         <FileCode /><span class="review-path" dir="rtl"><bdi dir="ltr">{{ changePathLabel(entry.path, cwd) }}</bdi></span>
         <small v-if="entry.additions != null && entry.deletions != null" class="file-counts" title="已完成编辑的累计行数"><span class="lines-added">+{{ entry.additions }}</span><span class="lines-removed">−{{ entry.deletions }}</span></small>
         <small v-else>行数未知</small>

@@ -1,14 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { createRenderer, createSSRApp, nextTick, shallowReactive } from 'vue';
+import { createRequire, stripTypeScriptTypes } from 'node:module';
+import { compile, createRenderer, createSSRApp, nextTick, shallowReactive } from 'vue';
 import { renderToString } from '@vue/server-renderer';
 import { compileScript, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
 import * as presentation from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 
+const pageSource = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8');
 const source = readFileSync(new URL('../../apps/mobile/src/features/conversation/WorkspaceReview.vue', import.meta.url), 'utf8');
 const script = compileScript(parse(source).descriptor, { id: 'workspace-review', inlineTemplate: true });
 const compiled = ts.transpileModule(script.content, {
@@ -149,6 +150,55 @@ test('空审阅收到首轮后可定位，补页后能固定历史轮并恢复�
   check('d', '最近一轮', '+44');
 });
 
+test('审阅文件和查看来源按住 Enter 不误关或重开，面板内选行和批注仍可用', () => {
+  const path = 'src/shared.ts';
+  const { renderNodes, events } = reviewPanel([{ id: 'turn', status: 'completed', items: [
+    { id: 'edit', type: 'fileChange', status: 'completed', changes: [{ path }] },
+  ] }]);
+  const [file] = fileButtons(renderNodes());
+  const quote = { label: path, turnId: 'turn', rowId: 'edit' };
+  const guard = pageSource.match(/function preventRepeatedReviewEnter\([\s\S]*?\n}/)[0];
+  const page = {
+    quoteSources: [quote], showSource: source => events.push(['source', source]),
+    reviewTarget: { path }, reviewedFile: { path, items: [] }, reviewClosed() {}, openConversationLink() {},
+    preventRepeatedReviewEnter: new Function('return ' + stripTypeScriptTypes(guard))(),
+  };
+  const sources = pageSource.match(/<div\b[^>]*aria-label="引用来源"[\s\S]*?<\/div>/)[0];
+  const panel = pageSource.match(/<NativeSheet\b[^>]*labelledby="review-file-heading"[\s\S]*?<\/NativeSheet>/)[0];
+  // 保留实际按钮和面板的事件绑定，以抓手或内容控件作为冒泡事件的来源。
+  const render = compile(sources + panel, { isCustomElement: () => true });
+  const nodes = reviewNodes(render(page, []));
+  const sourceButton = nodes.find(node => node.props?.class === 'quote-source');
+  const sheet = nodes.find(node => node.props?.labelledby === 'review-file-heading');
+  const back = nodes.find(node => node.props?.['aria-label'] === '返回审阅摘要');
+  const button = { tagName: 'BUTTON', classList: { contains: () => false } };
+  const handle = { tagName: 'BUTTON', classList: { contains: name => name === 'native-sheet-handle' } };
+  function prevented(node, target, options = {}) {
+    let blocked = false;
+    node.props.onKeydown({
+      key: 'Enter', repeat: true, target, currentTarget: node === sheet ? sheet : target,
+      ...options, preventDefault() { blocked = true; },
+    });
+    return blocked;
+  }
+  for (const [node, target] of [[file, button], [sourceButton, button], [sheet, handle], [back, button]]) {
+    assert.equal(prevented(node, target), true);
+    assert.equal(prevented(node, target, { repeat: false }), false);
+    assert.equal(prevented(node, target, { key: ' ' }), false);
+    assert.equal(prevented(node, target, { isComposing: true }), false);
+    assert.equal(prevented(node, target, { keyCode: 229 }), false);
+  }
+  assert.equal(prevented(sheet, button), false);
+  assert.equal(prevented(sheet, { tagName: 'TEXTAREA' }), false);
+  assert.deepEqual(page.reviewTarget, { path });
+  assert.deepEqual(events, []);
+  back.props.onClick();
+  assert.equal(page.reviewTarget, undefined);
+  file.props.onClick();
+  sourceButton.props.onClick();
+  assert.deepEqual(events, [['file', 'turn', path], ['source', quote]]);
+});
+
 function mountReview(t, { turns, path, live }) {
   const locations = [];
   const page = shallowReactive({
@@ -157,7 +207,6 @@ function mountReview(t, { turns, path, live }) {
     locateMessage: id => locations.push(id), reviewTarget: undefined,
   });
   // 使用页面实际的开合条件、聊天键和事件绑定，让 KeepAlive 移动已挂载的审阅节点。
-  const pageSource = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8');
   const host = { children: [] };
   function remove(node) {
     const siblings = node.parent.children;
