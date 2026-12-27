@@ -369,6 +369,8 @@ async function checkGoalRetry(page, desktop) {
   const retry = panel.getByRole('button', { name: '重新读取目标', exact: true });
   const close = panel.getByRole('button', { name: '关闭目标', exact: true });
   const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
+  const viewport = page.viewportSize();
+  const narrowDesktop = desktop && viewport.width === 880;
   const draft = '读取目标失败后保留的草稿';
   await composer.fill(draft);
   try {
@@ -378,6 +380,21 @@ async function checkGoalRetry(page, desktop) {
     await retry.press('Enter');
     await panel.getByText('正在读取目标…', { exact: true }).waitFor();
     assert.ok(await close.evaluate(button => button === document.activeElement), '重试按钮移除时焦点留在目标面板');
+    if (narrowDesktop) {
+      // 保持同一次重读挂起，跨过常驻面板断点后再回到短窗。
+      for (const width of [1179, 1180, 1179, 880]) {
+        await page.setViewportSize({ width, height: width === 880 ? 360 : viewport.height });
+        await page.waitForFunction(docked => {
+          const chat = document.querySelector('.chat-pane');
+          const anchor = chat.querySelector('.composer').getBoundingClientRect();
+          const goal = document.querySelector('.composer-popover .goal-content')?.getBoundingClientRect();
+          return chat.classList.contains('has-docked-panel') === docked && goal
+            && Math.abs(goal.left - anchor.left) < 2 && goal.bottom <= anchor.top + 1
+            && goal.left >= 0 && goal.top >= 0 && goal.right <= innerWidth + 1;
+        }, width === 1180);
+        assert.ok(await close.evaluate(focusedAndReachable), width + 'px 重读中目标浮层跟随输入区，关闭按钮仍持焦且可点击');
+      }
+    }
   } finally { pending.resolve(); }
   await panel.locator('[role="alert"]:focus').filter({ hasText: '目标读取失败 2' }).waitFor();
   await page.keyboard.press('Tab');
@@ -392,8 +409,13 @@ async function checkGoalRetry(page, desktop) {
   assert.equal(await panel.getByRole('alert').count(), 0);
   assert.deepEqual(attempts, ['GET', 'GET']);
   assert.deepEqual(state.calls.slice(before).filter(call => call.path === target).map(call => call.method), ['GET']);
-  await close.click();
+  if (narrowDesktop) await composer.click();
+  else await close.click();
   await panel.waitFor({ state: 'hidden' });
+  if (narrowDesktop) {
+    assert.ok(await composer.evaluate(focusedAndReachable), '短窗重读成功后主动点回正文，目标浮层退出不抢焦');
+    await page.setViewportSize(viewport);
+  }
   assert.equal(await composer.innerText(), draft, '关闭未提交的目标不清空消息草稿');
 
   // 先由合成服务处理预算写入，后面的读回场景会拦截请求。
