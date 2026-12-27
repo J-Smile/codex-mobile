@@ -18,6 +18,8 @@ export interface GoalInput {
   tokenBudget?: number | null;
 }
 
+export const MAX_TOKEN_BUDGET = Number.MAX_SAFE_INTEGER;
+
 export interface GoalState {
   goal: ThreadGoal | null;
   completedGoal?: ThreadGoal | null;

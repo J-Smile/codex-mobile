@@ -1454,6 +1454,84 @@ test('暂停和继续发送真实状态更新，结束使用 DELETE 而非标记
   assert.equal(f.events.at(-2)[1].goal, null);
 });
 
+test('预算校验提示与提交保持一致，纠正为空时新聊天省略预算，编辑明确清空', async t => {
+  for (const editing of [false, true]) {
+    const createGoal = t.mock.fn();
+    const f = fixture(t, (url, options) => {
+      if (url === '/api/goal-service') return { ready: true };
+      return { goal: options.method ? goal('active', JSON.parse(options.body)) : goal() };
+    }, { threadId: editing ? 'chat' : '', initialObjective: '新聊天目标', createGoal });
+    await settled();
+    if (editing) await f.app.edit();
+    const form = () => f.renderPanel().children.flatMap(panelElements).at(-1);
+    const updateBudget = form().children.find(node => node.type === 'input').props['onUpdate:modelValue'];
+    const checkBudget = (invalid, message) => {
+      const current = form();
+      const field = current.children.find(node => node.type === 'input');
+      const hint = current.children.find(node => node.props?.id === field.props['aria-describedby']);
+      assert.equal(field.props['aria-invalid'], invalid);
+      assert.equal(current.children.at(-1).children[0].props.disabled, invalid);
+      assert.equal(hint.children, message);
+    };
+    for (const value of [0, -1, 1.5]) {
+      updateBudget(value);
+      checkBudget(true, '请输入正整数，或留空不设预算。');
+      await form().props.onSubmit({ preventDefault() {} });
+      assert.equal(f.calls.length, 1);
+      assert.equal(createGoal.mock.callCount(), 0);
+      assert.deepEqual(f.events, []);
+    }
+    updateBudget('');
+    checkBudget(false, editing ? '留空会取消当前预算。' : '留空不设置 Token 预算。');
+    await form().props.onSubmit({ preventDefault() {} });
+    if (editing) {
+      assert.equal(createGoal.mock.callCount(), 0);
+      assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH']);
+      assert.deepEqual(JSON.parse(f.calls[1].body), { objective: goal().objective, tokenBudget: null });
+    } else {
+      assert.equal(f.calls.length, 1);
+      assert.equal(createGoal.mock.callCount(), 1);
+      assert.deepEqual(createGoal.mock.calls[0].arguments[0], { objective: '新聊天目标' });
+    }
+  }
+});
+
+test('预算不能超过桥接安全整数上限，纠正后保留表单并允许提交', async t => {
+  const max = Number.MAX_SAFE_INTEGER;
+  for (const editing of [false, true]) {
+    const createGoal = t.mock.fn();
+    const f = fixture(t, (url, options) => {
+      if (url === '/api/goal-service') return { ready: true };
+      return { goal: options.method ? goal('active', JSON.parse(options.body)) : goal() };
+    }, { threadId: editing ? 'chat' : '', initialObjective: '预算目标', createGoal });
+    await settled();
+    if (editing) await f.app.edit();
+    const form = () => f.renderPanel().children.flatMap(panelElements).at(-1);
+    const updateBudget = form().children.find(node => node.type === 'input').props['onUpdate:modelValue'];
+    updateBudget(String(max + 1));
+    const invalid = form();
+    const field = invalid.children.find(node => node.type === 'input');
+    const hint = invalid.children.find(node => node.props?.id === field.props['aria-describedby']);
+    assert.equal(f.app.budgetValid.value, false);
+    assert.equal(field.props.max, max);
+    assert.equal(field.props['aria-invalid'], true);
+    assert.match(hint.children, /9,007,199,254,740,991/);
+    assert.equal(invalid.children.at(-1).children[0].props.disabled, true);
+    await invalid.props.onSubmit({ preventDefault() {} });
+    assert.equal(f.calls.length, 1);
+    assert.equal(createGoal.mock.callCount(), 0);
+
+    updateBudget(String(max));
+    assert.equal(f.app.budgetValid.value, true);
+    await form().props.onSubmit({ preventDefault() {} });
+    if (editing) {
+      assert.deepEqual(JSON.parse(f.calls.at(-1).body), { objective: '完成手机目标', tokenBudget: max });
+    } else {
+      assert.deepEqual(createGoal.mock.calls[0].arguments[0], { objective: '预算目标', tokenBudget: max });
+    }
+  }
+});
+
 test('已完成目标只读，新目标清空表单且不沿用旧预算', async t => {
   const f = fixture(t, async (_url, options) => ({ goal: options.method ? goal('active', {tokenBudget:null, ...JSON.parse(options.body)}) : null, completedGoal: goal('complete') }));
   await settled();
