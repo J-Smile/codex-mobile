@@ -616,12 +616,14 @@ function useRelayPage(t) {
 
 function nativeSubscription(t, startup) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
+  // 清理按注册顺序执行，先取消订阅，避免关隧道时又触发会话检查。
+  let stream;
+  t.after(() => stream?.close());
   useRelayPage(t);
   const transport = relay(t, { native: true, startup });
   t.after(bindRelayDesktop('account', 'fixture-desktop', transport.connection.request.bind(transport.connection)));
   const path = '/api/threads/fixture/events?resume=1&parts=1';
-  const stream = desktopEvents(path);
-  t.after(() => stream.close());
+  stream = desktopEvents(path);
   const snapshot = t.mock.fn();
   stream.addEventListener('snapshot', snapshot);
   stream.onerror = t.mock.fn(() => request('/api/session', { timeoutMs: 10_000 }));
