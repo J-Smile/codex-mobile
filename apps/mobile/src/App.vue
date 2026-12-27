@@ -136,7 +136,8 @@ watch(view, value => { if (value !== 'chat') desktopSidebarCollapsed.value = fal
 async function toggleDesktopSidebar() {
   desktopSidebarCollapsed.value = !desktopSidebarCollapsed.value;
   await nextTick();
-  (desktopSidebarCollapsed.value ? desktopSidebarExpand : desktopSidebarCollapse).value?.focus({ preventScroll: true });
+  if (desktopSidebarCollapsed.value) desktopSidebarExpand.value?.focus({ preventScroll: true });
+  else desktopSidebarCollapse.value?.focus();
 }
 const projectPickerOpen = ref(false);
 const projectPickerTitle = ref<HTMLElement>();

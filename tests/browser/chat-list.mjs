@@ -849,8 +849,27 @@ try {
         assert.equal(await applyOrder.count(), 0, '详情未置顶的空值不触发重排');
       }
       await page.waitForTimeout(300);
-      if (desktop) await page.getByRole('button', { name: '收起对话列表', exact: true }).click();
-      else await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
+      const collapseSidebar = page.getByRole('button', { name: '收起对话列表', exact: true });
+      if (desktop) {
+        await page.setViewportSize({ width: 520, height: 420 });
+        await page.waitForFunction(() => {
+          const pane = document.querySelector('.navigation-content');
+          return pane.scrollHeight - pane.clientHeight >= 32;
+        });
+        await list.evaluate(element => { element.scrollTop = 32; });
+        // 点仍露在目录内的按钮中心，避免定位器先把整个按钮滚回可见区。
+        const point = await collapseSidebar.evaluate(button => {
+          const pane = button.closest('.navigation-content');
+          const top = pane.getBoundingClientRect().top;
+          pane.scrollTop += button.getBoundingClientRect().top - top + 8;
+          const rect = button.getBoundingClientRect();
+          const x = rect.left + rect.width / 2;
+          const y = rect.top + rect.height / 2;
+          return { x, y, clipped: rect.top < top && button.contains(document.elementFromPoint(x, y)) };
+        });
+        assert.ok(point.clipped, '收起按钮上沿被裁切，中心仍可点中');
+        await page.mouse.click(point.x, point.y);
+      } else await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
       await page.waitForTimeout(150);
       const taskTickBefore = state.tick;
       const before = await page.locator('#md-list-answer').textContent();
@@ -860,6 +879,15 @@ try {
       if (desktop) {
         assert.notEqual(after, before, '侧栏收起不停止可见正文');
         await page.getByRole('button', { name: '展开对话列表', exact: true }).click();
+        assert.ok(await collapseSidebar.evaluate(button => {
+          const rect = button.getBoundingClientRect();
+          const pane = button.closest('.navigation-content').getBoundingClientRect();
+          return button === document.activeElement && rect.top >= Math.max(0, pane.top) && rect.bottom <= Math.min(innerHeight, pane.bottom)
+            && rect.left >= Math.max(0, pane.left) && rect.right <= Math.min(innerWidth, pane.right)
+            && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        }), '重新展开后收起按钮持焦、完整可见且能点中');
+        assert.equal(await list.evaluate(element => element.scrollTop), 32, '回焦不移动目录内的聊天行');
+        await page.setViewportSize(viewport);
       } else {
         assert.equal(after, before, '返回列表后隐藏正文不继续更新');
         assert.ok(state.closedThreadStreams > 0, '正文订阅已暂停');
