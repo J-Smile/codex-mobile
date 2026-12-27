@@ -581,14 +581,18 @@ function recentQuestion(threadId: string) {
 }
 const managementPending = computed(() => {
   if (!managementOpen.value) return '';
-  const id = managementTarget.value?.id || selectedId.value;
+  const target = managementTarget.value;
+  const id = target?.id || selectedId.value;
   const items: string[] = [];
   if (id === selectedId.value && view.value === 'chat') {
     if (active.value) items.push('任务执行中');
     if (interactionReplies.value.threadId === id && interactionReplies.value.pending.length) items.push('有待处理请求');
     if (queueState.value?.messages.length) items.push('队列中还有消息');
   } else {
-    const status = managementCatalog.value?.statuses.value?.get(id);
+    // 标未读回执让正文重开的面板退回列表时，只取普通目录的提醒，保留正文的聊天信息。
+    let catalog = managementCatalog.value;
+    if (!catalog && target?.isUnread && !target.archived) catalog = normalCatalog;
+    const status = catalog?.statuses.value?.get(id);
     if (status) items.push(status);
   }
   if (pendingSends.has(id) || unresolvedOperations.value.some(operation => operation.target === id)) items.push('投递待确认');

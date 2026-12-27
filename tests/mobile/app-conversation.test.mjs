@@ -755,7 +755,21 @@ for (const [action, result] of [['归档', { archived: true }], ['标为未读',
     assert.equal(app.managementThread.value?.id, row.id);
     assert.equal(app.managementThread.value.title, '正文最新名称');
     if (result.archived) assert.equal(app.managementThread.value.archived, true);
-    else assert.equal(app.managementThread.value.isUnread, true);
+    else {
+      assert.equal(app.managementThread.value.isUnread, true);
+      const statuses = app.normalCatalog.statuses;
+      assert.equal(app.managementPending.value, '', '刷新中不从未读标记推断提醒');
+      statuses.value = new Map([['other', '待回答']]);
+      assert.equal(app.managementPending.value, '');
+      app.threads.value = [{ ...row, isUnread: true }];
+      statuses.value = new Map([[row.id, '待审批']]);
+      assert.equal(app.managementThread.value.title, '正文最新名称');
+      assert.equal(app.managementPending.value, '待审批');
+      app.pendingSends.add(row.id);
+      assert.equal(app.managementPending.value, '待审批、投递待确认');
+      statuses.value = undefined;
+      assert.equal(app.managementPending.value, '投递待确认');
+    }
     assert.equal(app.drafts.child, '未发送的草稿');
     app.closeManagement();
     assert.equal(app.managementThread.value, null);
