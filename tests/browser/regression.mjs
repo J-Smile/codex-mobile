@@ -1685,10 +1685,28 @@ async function verifyHooks(page) {
   await sheet.getByText('/fixture/project/.codex/hooks.json', { exact: true }).waitFor();
   assert.equal(await navigate.count(), scenario.desktopNavigation ? 1 : 0);
   if (scenario.desktopNavigation && !scenario.lateHooks) {
+    const viewport = page.viewportSize();
+    if (scenario.desktopLayout) {
+      const panel = page.locator('#chat-options');
+      const config = await sheet.locator('details[open] pre').elementHandle();
+      const original = await config.textContent();
+      await page.keyboard.press('Tab');
+      assert.ok(await config.evaluate(el => el === document.activeElement), 'Tab 进入已展开的项目配置');
+      const checkpoint = calls.length;
+      for (const [width, state] of [[1179, 'hidden'], [1180, 'visible']]) {
+        await page.setViewportSize({ ...viewport, width });
+        await panel.waitFor({ state });
+        assert.ok(await config.evaluate(el => el === document.activeElement && el.closest('details').open),
+          `${width}px 时原配置保持展开且焦点未移走`);
+        assert.equal(await config.textContent(), original, `${width}px 时保留原配置内容`);
+      }
+      await page.setViewportSize(viewport);
+      assert.equal(calls.slice(checkpoint).filter(call => /\/(hooks|open)$/.test(call.path)).length, 0,
+        '跨分栏断点不重读钩子或发起桌面导航');
+    }
     await navigate.scrollIntoViewIfNeeded();
     await navigate.click({ trial: true });
     const before = await navigate.boundingBox();
-    const viewport = page.viewportSize();
     assert.ok(before.y >= 0 && before.y + before.height <= viewport.height, '滚动后桌面审阅按钮完整位于可视区');
     const scroll = await sheet.locator('.native-sheet-content').evaluate(element => ({
       top: element.scrollTop, height: element.clientHeight, content: element.scrollHeight,
