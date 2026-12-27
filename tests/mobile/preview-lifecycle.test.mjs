@@ -6,7 +6,7 @@ import { setImmediate } from 'node:timers/promises';
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
-import { threadUrl } from '../../apps/mobile/src/api.ts';
+import { request, threadUrl } from '../../apps/mobile/src/api.ts';
 import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
 import { conversationBlocks, turnFileChanges } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import { previewFile } from '../../apps/mobile/src/features/conversation/preview/filePreview.ts';
@@ -27,7 +27,7 @@ const previews = new Map(['FilePreview', 'ImagePreview'].map(name => {
   return [name, compiled];
 }));
 
-function environment(name, runtime = vue) {
+function environment(name, runtime = vue, api) {
   const document = { body: { children: [] }, activeElement: null };
   document.querySelector = selector => selector === 'body' ? document.body : null;
   const frames = new Map();
@@ -84,7 +84,7 @@ function environment(name, runtime = vue) {
     vue: runtime,
     '@element-plus/icons-vue': { Close: icon, Document: icon, Loading: icon, ZoomIn: icon, ZoomOut: icon },
     './imageZoom': imageZoom,
-    '../../../api': {
+    '../../../api': api ?? {
       request(url, { signal }, read) {
         // 取消后仍允许读完或报错，独立检查预览是否丢弃迟到结果。
         const { promise, resolve, reject } = Promise.withResolvers();
@@ -140,8 +140,8 @@ function fixture(t, name, props = {}) {
 }
 
 // 与 App 一样按聊天 ID 替换实例。保留旧节点的事件入口，切换后再派发。
-function chatFixture(t, name) {
-  const env = environment(name);
+function chatFixture(t, name, api) {
+  const env = environment(name, vue, api);
   const { component, document, Image, Media } = env;
   const scrolls = [];
   const htmlFrames = [];
@@ -415,6 +415,48 @@ test('首次渲染前入口移除或改指时不读取旧文件，下一次打�
     assert.equal(nextFrame(), 1);
     assert.equal(document.activeElement, current);
   }
+});
+
+test('成功响应头到达前入口撤下或改指，取消请求且不读取旧正文', async t => {
+  const { enter, fileButton, document, nextFrame } = chatFixture(t, 'FilePreview', { request });
+  const preview = enter('a');
+  const text = t.mock.fn(async () => '旧正文');
+  const pending = [];
+  t.mock.method(globalThis, 'fetch', (_, { signal }) => {
+    const { promise, resolve } = Promise.withResolvers();
+    pending.push({ signal, resolve });
+    return promise;
+  });
+
+  async function open(name) {
+    const url = '/fixture/' + name;
+    const opener = fileButton(url);
+    await preview.open(url, previewFile(name), opener);
+    return { opener, ...pending.at(-1) };
+  }
+
+  for (const name of ['a.txt', 'b.md', 'c.html']) {
+    const { opener, signal, resolve } = await open(name);
+    if (name === 'b.md') opener.dataset.filePreview = '/fixture/new.md';
+    else opener.isConnected = false;
+    assert.equal(signal.aborted, false);
+    resolve({ ok: true, text });
+    await setImmediate();
+    assert.equal(text.mock.callCount(), 0);
+    assert.equal(signal.aborted, true);
+    assert.equal(preview.dialog, null);
+    nextFrame();
+    assert.equal(document.activeElement, document.body);
+  }
+
+  const old = await open('old.txt');
+  preview.close();
+  const current = await open('current.txt');
+  old.resolve({ ok: true, text });
+  current.resolve({ ok: true, text: async () => '新正文' });
+  await setImmediate();
+  assert.equal(text.mock.callCount(), 0);
+  assert.deepEqual(preview.content, { kind: 'text', text: '新正文' });
 });
 
 test('切聊天后同路径文件只定位 B 的目标行，A 的读取和关闭晚到不改变 B', async t => {

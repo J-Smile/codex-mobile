@@ -72,7 +72,11 @@ async function load() {
       content.value = { kind: file.kind, url: mediaUrl(file.url) };
       return;
     }
-    const text = await request(file.url, { signal: pending.signal }, response => response.text());
+    const text = await request(file.url, { signal: pending.signal }, response => {
+      if (controller === pending && !sourceAvailable(file)) close();
+      pending.signal.throwIfAborted();
+      return response.text();
+    });
     if (!pending.signal.aborted && selected.value === file && controller === pending && sourceAvailable(file)) {
       content.value = { kind: file.line ? 'text' : file.kind, text };
       if (file.line) {
