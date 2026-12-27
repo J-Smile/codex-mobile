@@ -65,6 +65,17 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
   }
   for (const { itemOrder, ...meta } of update.turns) {
     const current = values.get(meta.id);
+    const sameMeta = current && Object.entries(meta).every(([key, value]) => current[key as keyof Turn] === value);
+    // 紧凑增量已记录条目位置。仅状态变化时，完整顺序须逐项相同，部分窗口须恰好对齐末尾。
+    if (current && !changes.has(meta.id) && itemOrder.length) {
+      const positions = itemPositions.get(toRaw(current.items));
+      const start = current.items.length - itemOrder.length;
+      if (positions?.size === current.items.length && (start === 0 || (meta.itemsPartial && start > 0))
+        && itemOrder.every((id, index) => positions.get(id) === start + index)) {
+        if (!sameMeta) values.set(meta.id, { ...current, ...meta });
+        continue;
+      }
+    }
     const items = new Map((current?.items || []).map((item) => [item.id, item]));
     for (const item of changes.get(meta.id) || []) items.set(item.id, item);
     const ordered = itemOrder.map((id) => items.get(id)).filter((item): item is ThreadItem => !!item);
@@ -75,8 +86,7 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
       ordered.unshift(...current.items.slice(0, Math.max(first, 0)));
     }
     // 未变化的轮次保留引用，避免流式输出使已完成的正文与执行分组重新计算。
-    if (current && ordered.length === current.items.length && ordered.every((item, index) => item === current.items[index])
-      && Object.entries(meta).every(([key, value]) => current[key as keyof Turn] === value)) continue;
+    if (sameMeta && ordered.length === current.items.length && ordered.every((item, index) => item === current.items[index])) continue;
     values.set(meta.id, { ...current, ...meta, items: ordered });
   }
   return [...values.values()];
