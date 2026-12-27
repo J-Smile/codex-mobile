@@ -56,13 +56,14 @@ const networkReset = () => new TypeError('fixture network reset');
 function relay(t, {
   startup, sessionStatus, accountExpired, disconnect, uploadGate, uploadStarted, cancelled,
   responseGate, responseCredit, eventHeaders, firstFrame, authorization, native,
+  desktopId = 'a'.repeat(64), routes, onNavigation,
 } = {}) {
   const desktop = new Noise('IK', false).s;
   const identity = createPhoneIdentity();
   const sessionHeaders = [];
   const connection = new RelayConnection({
     authorization,
-    id: 'a'.repeat(64), publicKey: desktop.publicKey.toString('hex'), name: '隔离电脑', phone: identity,
+    id: desktopId, publicKey: desktop.publicKey.toString('hex'), name: '隔离电脑', phone: identity,
   }, origin, accountExpired);
   const requests = [], requestHeads = [], packets = [], batches = [], batchPackets = [], uploads = new Map();
   let attempts = 0;
@@ -95,7 +96,7 @@ function relay(t, {
   }
   t.after(() => connection.close());
 
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
+  async function handleFetch(url, options) {
     if (url.pathname.endsWith('/session')) {
       sessionHeaders.push(new Headers(options.headers));
       const attempt = ++attempts;
@@ -228,15 +229,23 @@ function relay(t, {
         else if (disconnect === 'tampering') sendFrame(Buffer.alloc(21));
         else if (disconnect === 'invalid-response') send(255, id);
       } else {
-        send(packetTypes.response, id, JSON.stringify({ status: 200, headers: { 'content-type': 'application/json' } }));
-        send(packetTypes.responseData, id, '{"connected":true}');
-        send(packetTypes.responseEnd, id);
+        const reply = (status, body) => {
+          send(packetTypes.response, id, JSON.stringify({ status, headers: { 'content-type': 'application/json' } }));
+          send(packetTypes.responseData, id, JSON.stringify(body));
+          send(packetTypes.responseEnd, id);
+        };
+        if (onNavigation && method === 'POST' && path.endsWith('/open')) onNavigation(reply);
+        else reply(200, { connected: true });
       }
     }
     if (uploaded) { uploadStarted?.(); await uploadGate; }
     if (credited) await responseGate;
     return new Response(null, { status: 204 });
-  });
+  }
+  if (routes) {
+    routes.set(`/relay/mobile/${desktopId}/session`, handleFetch);
+    routes.set(`/relay/mobile/${desktopId}/send`, handleFetch);
+  } else t.mock.method(globalThis, 'fetch', handleFetch);
 
   return { connection, identity, sessionHeaders, requests, requestHeads, packets, batches, batchPackets, sources, attempts: () => attempts };
 }
@@ -815,6 +824,45 @@ for (const [gate, stage] of [['eventHeaders', '响应头'], ['firstFrame', '首�
     assert.deepEqual(requests, [[path, null]]);
   });
 }
+
+test('换机后两条隧道复用请求编号，旧电脑的迟到导航成功不替代新电脑的失败', async t => {
+  useRelayPage(t);
+  const routes = new Map();
+  t.mock.method(globalThis, 'fetch', (url, options) => routes.get(url.pathname)(url, options));
+  const path = '/api/threads/isolated-chat/open';
+  const desktopA = 'a'.repeat(64), desktopB = 'b'.repeat(64);
+  const navigationA = Promise.withResolvers(), navigationB = Promise.withResolvers();
+  const previous = relay(t, { desktopId: desktopA, routes, onNavigation: navigationA.resolve });
+  const current = relay(t, { desktopId: desktopB, routes, onNavigation: navigationB.resolve });
+  const release = bindRelayDesktop('account', desktopA, previous.connection.request.bind(previous.connection));
+  t.after(release);
+  const controller = new AbortController();
+  const opening = assert.rejects(request(path, { method: 'POST', signal: controller.signal }), { name: 'AbortError' });
+  const replyA = await Promise.race([navigationA.promise, opening]);
+  controller.abort();
+  await opening;
+  release();
+
+  // 保留旧通道投递迟到帧，避免断开整条连接掩盖跨通道串号。
+  t.after(bindRelayDesktop('account', desktopB, current.connection.request.bind(current.connection)));
+  assert.equal(current.attempts(), 0);
+  const failed = assert.rejects(request(path, { method: 'POST' }), { status: 503, message: 'B 未确认导航' });
+  const replyB = await Promise.race([navigationB.promise, failed]);
+  replyA(200, { ok: true });
+  await settle();
+  replyB(503, { message: 'B 未确认导航' });
+  await failed;
+
+  for (const desktop of [previous, current]) {
+    assert.equal(desktop.attempts(), 1);
+    assert.equal(desktop.connection.hasTunnel, true);
+    assert.deepEqual(desktop.requestHeads.map(head => [head.method, head.path, head.length, head.contract]), [['POST', path, 0, '2']]);
+  }
+  const frames = desktop => desktop.packets.filter(packet => packet.kind !== packetTypes.auth)
+    .map(packet => [packet.id, packet.kind]);
+  assert.deepEqual(frames(previous), [[1, packetTypes.request], [1, packetTypes.cancel]]);
+  assert.deepEqual(frames(current), [[1, packetTypes.request]]);
+});
 
 test('新建和追加消息同批发送请求头与短正文，保留 API 协议版本', async t => {
   const { connection, requestHeads, batchPackets } = relay(t);
