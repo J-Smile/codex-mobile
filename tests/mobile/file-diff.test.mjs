@@ -928,24 +928,28 @@ test('行批注放行组合输入和 229 的 Enter 与 Escape，普通回车提�
   });
   for (const flags of [{ isComposing: true }, { isComposing: false, keyCode: 229 }]) {
     press('Enter', flags);
+    press('Enter', { ...flags, repeat: true });
     press('Escape', flags);
     assert.deepEqual(calls, []);
     assert.equal(app.line.value.text, '+新行');
     assert.equal(app.comment.value, '保留意见');
     assert.deepEqual([prevented, stopped], [0, 0]);
   }
+  press('Enter', { repeat: true });
+  assert.deepEqual(calls, []);
+  assert.deepEqual([prevented, stopped], [1, 1]);
   press('Enter');
   assert.deepEqual(calls, [[1, '+新行', false, '保留意见']]);
-  assert.deepEqual([prevented, stopped], [1, 1]);
+  assert.deepEqual([prevented, stopped], [2, 2]);
   assert.equal(app.comment.value, '保留意见');
   press('Escape');
-  assert.deepEqual([prevented, stopped], [2, 2]);
+  assert.deepEqual([prevented, stopped], [3, 3]);
   assert.equal(calls.length, 1);
   assert.equal(app.line.value, undefined);
   assert.equal(app.comment.value, '');
 });
 
-test('加入草稿失败后保留批注和输入焦点，重试仍传递原行号、完整原文和删除标记', async t => {
+test('选行及加入草稿失败后按住 Enter 均保留批注，松开再按才提交原行和意见', async t => {
   const calls = [];
   const original = '-  ' + '长行'.repeat(200);
   const { app, active, children, focus: focusLog, render } = fixture(t, { text: '@@ -37 +16 @@\n' + original + '\n+替换',
@@ -955,34 +959,48 @@ test('加入草稿失败后保留批注和输入焦点，重试仍传递原行�
   lineButtons(render())[0].props.onClick();
   await vue.nextTick();
   assert.equal(active.value, app.field.value);
-  app.comment.value = '  保留缩进  ';
   const enter = { key: 'Enter', target: app.field.value, preventDefault() {}, stopPropagation() {} };
+  app.keys({ ...enter, repeat: true });
+  assert.deepEqual(calls, [], '行号上的回车移入输入框后不能提交尚未编辑的摘录');
+  assert.equal(app.line.value.text, original);
+  app.comment.value = '  保留缩进  ';
   app.keys(enter);
   await vue.nextTick();
+  app.keys({ ...enter, repeat: true });
+  const quote = [37, original, true, '保留缩进'];
+  assert.deepEqual(calls, [quote], '失败后按住 Enter 不自动重试');
   assert.equal(active.value, app.field.value);
   assert.deepEqual(focusLog, ['field']);
   assert.equal(app.comment.value, '  保留缩进  ');
   assert.equal(app.line.value.text, original);
   app.keys(enter);
-  const quote = [37, original, true, '保留缩进'];
   assert.deepEqual(calls, [quote, quote]);
   assert.equal(app.comment.value, '');
   assert.equal(app.line.value, undefined);
 });
 
-test('批注按钮上的 Enter 保留取消和加入草稿的默认点击，成功后旧回调不重复加入', t => {
+test('批注按钮只放行首次 Enter 的默认点击，取消回焦不重开，成功后旧回调不重复加入', t => {
   const calls = [];
-  const { app, render } = fixture(t, {
+  const { app, render, active, children } = fixture(t, {
     text: '@@ -1 +1 @@\n-old\n+new',
     addQuote(...args) { calls.push(args); return true; },
   });
   app.field.value = { focus() {} };
+  function heldEnter(container, target) {
+    let prevented = false, stopped = false;
+    container.props.onKeydown({
+      key: 'Enter', repeat: true, target,
+      preventDefault() { prevented = true; }, stopPropagation() { stopped = true; },
+    });
+    assert.ok(prevented && stopped, '长按不能触发默认点击或冒泡');
+  }
   function enterOnButton(label) {
     lineButtons(render())[0].props.onClick();
     app.comment.value = '只提交一次';
     const nodes = allNodes(render());
     const note = nodes.find(node => node.props?.class === 'line-note');
     const button = nodes.find(node => node.type === 'button' && node.children === label);
+    heldEnter(note, button);
     note.props.onKeydown({
       key: 'Enter', target: button,
       preventDefault() { assert.fail('不能拦截按钮点击'); },
@@ -995,6 +1013,8 @@ test('批注按钮上的 Enter 保留取消和加入草稿的默认点击，成�
 
   const cancel = enterOnButton('取消');
   cancel.onClick();
+  assert.equal(active.value, children[1].querySelector('button'));
+  heldEnter(allNodes(render()).find(node => node.type === 'code'), active.value);
   assert.deepEqual(calls, []);
   assert.equal(app.line.value, undefined);
 

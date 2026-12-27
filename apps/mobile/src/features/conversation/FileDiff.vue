@@ -60,6 +60,8 @@ watch([code, sourceIndex, visible], ([element, index, shown], _, cleanup) => {
   cleanup(() => cancelAnimationFrame(frame));
 }, { flush: 'post' });
 function move(event: KeyboardEvent) {
+  // 取消后焦点回到行号，仍按住的 Enter 不能重新打开批注。
+  if (event.key === 'Enter') return keys(event);
   if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
   if (!(event.target instanceof HTMLButtonElement)) return;
   event.preventDefault();
@@ -93,11 +95,11 @@ function cancel() {
 }
 function keys(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229 || !['Enter', 'Escape'].includes(event.key)) return;
-  if (event.key === 'Enter' && event.target !== field.value) return;
+  if (event.key === 'Enter' && !event.repeat && event.target !== field.value) return;
   event.preventDefault();
   event.stopPropagation();
   if (event.key === 'Escape') cancel();
-  else add();
+  else if (!event.repeat) add();
 }
 function add() {
   const entry = line.value;
