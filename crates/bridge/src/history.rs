@@ -541,6 +541,7 @@ impl History {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         for thread in &mut threads {
             assign_project_and_pin(state, thread);
+            thread["archived"] = json!(false);
         }
         threads.sort_by_key(|thread| thread["pinnedIndex"].as_u64());
         Ok(threads)
