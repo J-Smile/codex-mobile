@@ -2207,8 +2207,19 @@ try {
       await effort.waitFor();
       await effort.press('End');
       assert.equal(await effort.getAttribute('aria-valuetext'), '高');
-      const popover = await conversationSettings.boundingBox(), trigger = await picker.boundingBox();
-      assert.ok(popover.y + popover.height <= trigger.y && Math.abs(popover.x + popover.width - trigger.x - trigger.width) < 2);
+      // 选项返回后会增加来源行。等浮层和入口都稳定，再在同一帧读取位置。
+      const settingsPanel = await conversationSettings.elementHandle(), settingsAnchor = await picker.elementHandle();
+      await Promise.all([settingsPanel.waitForElementState('stable'), settingsAnchor.waitForElementState('stable')]);
+      const [popover, trigger] = await settingsPanel.evaluate((panel, button) =>
+        [panel, button].map(element => element.getBoundingClientRect().toJSON()), settingsAnchor);
+      const settingsPlacement = JSON.stringify({ popover, trigger });
+      assert.ok(popover.y + popover.height <= trigger.y && Math.abs(popover.x + popover.width - trigger.x - trigger.width) < 2,
+        '浮层应在入口上方并与其右缘对齐 ' + settingsPlacement);
+      if (viewport.width === 880) {
+        assert.ok(Math.abs(trigger.top - popover.bottom - 8) < 2 && popover.top >= 12 && popover.left >= 12
+          && popover.right <= viewport.width - 12 && popover.bottom <= viewport.height - 12,
+          '窄窗浮层应距入口 8px 且保留 12px 窗口边距 ' + settingsPlacement);
+      }
       assert.equal(await page.locator('dialog[open]').count(), 0, '模型选择不打开居中模态框');
       await conversationSettings.getByRole('button', { name: '完成', exact: true }).click();
       assert.match(await picker.getAttribute('title'), /高/);
