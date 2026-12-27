@@ -446,10 +446,11 @@ const contextOpen = ref(false);
 const contextSearchFirst = ref(true);
 const delegationOpen = ref(false);
 const delegationError = ref('');
-const delegationParts = shallowRef<ReturnType<typeof splitDraftContext> & { prompt: string }>({
-  prompt: '', text: '', contexts: [],
+const delegationParts = shallowRef<ReturnType<typeof splitDraftContext> & { prompt: string; editVersion: number }>({
+  prompt: '', text: '', contexts: [], editVersion: 0,
 });
 let delegationRevision = 0;
+const delegationEditVersions = new Map<string, number>();
 const interactions = ref<PendingInteraction[]>([]);
 const interactionReplies = ref(new InteractionReplyState());
 const interactionState = ref({ expanded: false, pending: false });
@@ -2371,17 +2372,21 @@ async function sendMessage(prompt: string, mode: MessageMode, images: UploadedIm
   }
 }
 
-function markDelegationEdited() {
+function markDelegationEdited(taskEdited = true) {
   delegationRevision++;
+  if (taskEdited) {
+    const key = draftKey.value;
+    delegationEditVersions.set(key, (delegationEditVersions.get(key) || 0) + 1);
+  }
 }
 
 function openDelegation() {
   if (!capabilities.value.send || !capabilities.value.delegation) return;
-  markDelegationEdited();
+  delegationRevision++;
   composerMenu.value = false;
   // 清稿按原文比对，直接粘贴的引用可能使用 CRLF 或没有分隔空行。
   const { text, contexts } = draftParts.value;
-  delegationParts.value = { prompt: draft.value, text, contexts };
+  delegationParts.value = { prompt: draft.value, text, contexts, editVersion: delegationEditVersions.get(draftKey.value) || 0 };
   delegationError.value = '';
   delegationOpen.value = true;
 }
@@ -2526,7 +2531,12 @@ async function delegate(request: DelegationRequest) {
   const isCurrent = () => selectedId.value === threadId && delegationOpen.value && revision === delegationRevision;
   const images = attachments.readyImages(threadId);
   const original = delegationParts.value;
-  const sent = captureDraft(images, original.prompt);
+  const editVersion = delegationEditVersions.get(draftKey.value) || 0;
+  const sent = {
+    ...captureDraft(images, original.prompt),
+    delegationEditVersion: editVersion,
+    delegationEdited: editVersion !== original.editVersion,
+  };
   delegationError.value = '';
   notice.value = '';
   try {
@@ -2584,8 +2594,10 @@ function captureDraft(images = attachments.readyImages(), prompt = draft.value) 
   const submittedImages = images.map(({ id, notes }) => ({ id, notes }));
   return { key, prompt, annotations, edit: draftEdits.get(key), images: submittedImages, selection: modelSelection.value };
 }
-function clearSubmittedDraft(sent: ReturnType<typeof captureDraft>) {
-  const edited = draftEdits.get(sent.key) !== sent.edit;
+function clearSubmittedDraft(sent: ReturnType<typeof captureDraft> & { delegationEditVersion?: number; delegationEdited?: boolean }) {
+  const delegationEdited = sent.delegationEdited === true
+    || (sent.delegationEditVersion !== undefined && sent.delegationEditVersion !== (delegationEditVersions.get(sent.key) || 0));
+  const edited = draftEdits.get(sent.key) !== sent.edit || delegationEdited;
   if (!edited && drafts[sent.key] === sent.prompt) {
     drafts[sent.key] = '';
     draftEdits.delete(sent.key);

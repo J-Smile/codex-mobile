@@ -57,6 +57,7 @@ methods.add('delegate');
 methods.add('markDelegationEdited');
 declarations.add('delegationRevision');
 declarations.add('delegationParts');
+declarations.add('delegationEditVersions');
 methods.add('openDelegation');
 methods.add('closeDelegation');
 declarations.add('delegationUnavailable');
@@ -1937,6 +1938,28 @@ for (const phase of ['accepted', 'not-dispatched']) {
   });
 }
 
+test('A 委派待核对期间只编辑 B 的任务，A 的成功回执仍只清理 A 主稿', async t => {
+  const lookup = deferred();
+  t.after(() => lookup.resolve({ operations: [], results: [] }));
+  const app = fixture(t, () => Response.json({ message: '回执待确认' }, { status: 503 }), undefined, () => lookup.promise);
+  app.capabilities.value.delegation = true;
+  app.openDelegation();
+  const previous = app.delegate({ prompt: delegationPrompt('A 任务'), mode: 'now' });
+  await settled();
+  const id = app.submissions.calls[0].body.requestId;
+  app.closeDelegation();
+  await app.activateConversation('other', 'project');
+  app.draft.value = 'B 主稿';
+  app.openDelegation();
+  app.markDelegationEdited();
+
+  lookup.resolve({ operations: [], results: [{ id, kind: 'message', target: 'child', phase: 'accepted' }] });
+  await previous;
+  assert.equal(app.drafts.child, '');
+  assert.equal(app.drafts.other, 'B 主稿');
+  assert.equal(app.delegationOpen.value, true);
+});
+
 test('委派明确未投递后原样手动重试，旧核对返回不关闭面板或解除新请求的忙碌状态', async t => {
   const oldLookup = deferred();
   const retryPost = deferred();
@@ -2111,6 +2134,53 @@ for (const timing of ['提交前', '提交后']) {
     assert.equal(app.draft.value, timing === '提交前' ? '' : original);
   });
 }
+
+for (const change of ['改写任务', '改写后还原']) {
+  test(`委派${change}后成功提交仍保留主稿正文和引用`, async t => {
+    const app = fixture(t, () => ({ queued: false }));
+    app.capabilities.value.delegation = true;
+    const reference = '[原引用](codex://threads/discussion)';
+    const original = reference + '\n\n原稿';
+    app.draft.value = original;
+    app.openDelegation();
+    app.markDelegationEdited();
+    if (change === '改写后还原') app.markDelegationEdited();
+    const task = change === '改写任务' ? '只检查不修改' : '原任务';
+    const request = { prompt: delegationPrompt(task), mode: 'now' };
+    await app.delegate(request);
+    assert.equal(app.submissions.calls[0].body.prompt, reference + '\n\n' + request.prompt);
+    assert.equal(app.draft.value, original);
+    assert.equal(app.delegationOpen.value, false);
+  });
+}
+
+test('委派只切换执行者或处理时间时不算任务编辑，成功后沿原条件清稿', async t => {
+  const app = fixture(t, () => ({ queued: false }));
+  app.capabilities.value.delegation = true;
+  const reference = '[原引用](codex://threads/discussion)';
+  app.draft.value = reference + '\n\n原稿';
+  app.openDelegation();
+  app.markDelegationEdited(false);
+  const request = { prompt: delegationPrompt('原任务'), mode: 'queue' };
+  await app.delegate(request);
+  assert.equal(app.submissions.calls[0].body.mode, 'queue');
+  assert.equal(app.draft.value, '');
+});
+
+test('委派提交后任务再次编辑，迟到成功不清理主稿', async t => {
+  let resolve;
+  const app = fixture(t, () => new Promise(done => { resolve = done; }));
+  app.capabilities.value.delegation = true;
+  const original = app.draft.value;
+  app.openDelegation();
+  const pending = app.delegate({ prompt: delegationPrompt('原任务'), mode: 'now' });
+  await settled();
+  app.markDelegationEdited();
+  resolve({ queued: false });
+  await pending;
+  assert.equal(app.draft.value, original);
+  assert.equal(app.delegationOpen.value, true);
+});
 
 test('委派按本次图片和模型投递，保留后来输入，入队不显示重复提示', async t => {
   const calls = [];

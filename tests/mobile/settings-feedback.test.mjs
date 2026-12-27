@@ -62,7 +62,7 @@ function delegationFixture(t, respond) {
   const fields = new Set(['pendingSends', 'sending', 'resuming', 'newChat', 'composerMenu', 'notice', 'pendingMessages',
     'draftKey', 'draft', 'draftEdits', 'draftParts', 'draftText', 'contextOpen', 'attachments', 'modelSelection',
     'error', 'directSubagentInputError', 'subagentInputRejected',
-    'canReference', 'canDelegate', 'delegationOpen', 'delegationParts', 'delegationError', 'delegationRevision', 'delegationUnavailable']);
+    'canReference', 'canDelegate', 'delegationOpen', 'delegationParts', 'delegationEditVersions', 'delegationError', 'delegationRevision', 'delegationUnavailable']);
   const script = stripTypeScriptTypes(ast.statements.filter(node => ts.isFunctionDeclaration(node)
     ? methods.has(node.name?.text)
     : ts.isVariableStatement(node) && node.declarationList.declarations.some(entry =>

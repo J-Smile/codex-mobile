@@ -14,7 +14,7 @@ const props = withDefaults(defineProps<{
   unavailable?: string;
   queueSupported?: boolean;
 }>(), { initialTask: '', busy: false, error: '', unavailable: '', queueSupported: true });
-const emit = defineEmits<{ edit: []; submit: [request: DelegationRequest]; close: []; 'after-close': [] }>();
+const emit = defineEmits<{ edit: [taskEdited?: boolean]; submit: [request: DelegationRequest]; close: []; 'after-close': [] }>();
 const title = '交给子智能体';
 const task = ref(props.initialTask);
 const taskField = ref<HTMLTextAreaElement>();
@@ -106,11 +106,11 @@ watch(() => props.open, (open) => {
           <h2 id="delegation-title">{{ title }}</h2>
           <button type="button" class="icon-button" aria-label="关闭子智能体指派" :disabled="busy" @click="close"><Close /></button>
         </div>
-        <form :aria-busy="busy" @input="emit('edit')" @submit.prevent="submit">
+        <form :aria-busy="busy" @input="emit('edit', false)" @submit.prevent="submit">
           <label for="delegation-task">任务内容</label>
           <textarea id="delegation-task" ref="taskField" v-model="task" class="delegation-task" :disabled="busy" rows="4" required autofocus
             aria-describedby="delegation-hint" placeholder="交给它什么任务？" @focus="revealTask"
-            @keydown.enter="onTaskEnter" @keyup.enter="releaseOpeningEnter" @blur="releaseOpeningEnter"></textarea>
+            @input.stop="emit('edit', true)" @keydown.enter="onTaskEnter" @keyup.enter="releaseOpeningEnter" @blur="releaseOpeningEnter"></textarea>
           <div class="delegation-options">
             <div v-memo="[targets, targetId, busy]" class="delegation-field-row">
               <label for="delegation-target">执行者</label>
