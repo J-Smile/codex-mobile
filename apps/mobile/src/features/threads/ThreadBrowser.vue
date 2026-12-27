@@ -338,7 +338,12 @@ watch([resetVersion, stale, () => stale.value && !!error.value], () => {
 // 折叠置顶会缩短列表。新页也全部折叠时，行数不变，不再连续补页。
 watch([() => rows.value.length, rowHeight], () => { if (props.active) void nextTick(onScroll); });
 watch(() => props.active, active => {
-  if (!active) { pressed = false; return; }
+  if (!active) {
+    pressed = false;
+    // Tab 滚到重试按钮后可能立即打开搜索，停用前记下尚未收到滚动通知的位置。
+    if (list.value?.clientHeight) scrollTop.value = list.value.scrollTop;
+    return;
+  }
   void nextTick(() => {
     const element = list.value;
     if (!element || !props.active) return;
