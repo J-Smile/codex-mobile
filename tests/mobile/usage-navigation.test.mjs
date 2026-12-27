@@ -2950,7 +2950,8 @@ test('本机今天的图表跨日后暂无记录，恢复时只设置新停靠�
   f.chartScroller.value = null;
   t.mock.timers.tick(10000); await settle();
   assert.equal(f.data.value.periodEnd, periodEnd);
-  assert.equal(f.chartTabDate.value, '');
+  assert.equal(f.focusedDay.value, '');
+  assert.equal(f.chartTabDate.value, undefined);
   assert.equal(f.days.value.length, 0);
   assert.equal(f.failure.value, '');
   assert.equal(f.calls.length, before + 1);
