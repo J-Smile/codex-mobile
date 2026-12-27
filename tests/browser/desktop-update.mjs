@@ -38,15 +38,29 @@ function installDesktopFixture() {
     updateSettings: { version: '0.3.28', mode: 'automatic' }, release: null,
   };
   const params = new URLSearchParams(location.search);
+  if (params.has('restart-required')) status.sync = { state: 'error', message: '合成重开提示', restartRequired: true };
   const initialFailures = new Set();
+  if (params.has('panel-failure')) initialFailures.add('set_workspace_panel');
+  if (params.has('workspace-failure')) initialFailures.add('open_workspace');
   if (params.has('autostart-failure')) initialFailures.add('get_autostart');
   if (params.has('status-failure')) initialFailures.add('status');
   const fixture = window.updateFixture = {
-    status, calls: [], requests: [], resolve: null, reject: null, startup: false, clipboard: '',
+    status, calls: [], requests: [], resolve: null, reject: null, startup: false, clipboard: '', copyAttempts: 0,
     hold: params.has('hold-autostart') ? 'get_autostart' : '',
     failure: '',
   };
-  Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { fixture.clipboard = text; } } });
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => {
+    fixture.copyAttempts++;
+    if (fixture.hold === 'clipboard') {
+      fixture.hold = '';
+      await new Promise(resolve => { fixture.finish = resolve; });
+    }
+    if (fixture.failure === 'clipboard') {
+      fixture.failure = '';
+      throw new Error('合成剪贴板写入失败');
+    }
+    fixture.clipboard = text;
+  } } });
   window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
     fixture.calls.push(command);
     fixture.requests.push({ command, args });
@@ -58,16 +72,24 @@ function installDesktopFixture() {
     let failure;
     if (initialFailures.delete(command) || fixture.failure === command) {
       fixture.failure = '';
-      if (command === 'status') failure = fixture.statusError ?? '合成状态读取失败';
+      if (fixture.failureMessage) {
+        failure = fixture.failureMessage;
+        fixture.failureMessage = '';
+      } else if (command === 'status') failure = fixture.statusError ?? '合成状态读取失败';
       else if (command === 'get_autostart') failure = '合成自启状态读取失败';
       else if (command === 'set_workspace_theme') failure = '合成外观同步失败';
+      else if (command === 'start_service') failure = '合成服务启动失败';
+      else if (command === 'link_relay_desktop') failure = '合成二维码生成失败';
       else failure = '合成保存失败，请重试。';
     }
     if (fixture.hold === command) {
       fixture.hold = '';
       await new Promise(resolve => { fixture.finish = resolve; });
     }
-    if (failure) throw new Error(failure);
+    if (failure) {
+      if (command === 'start_service') status.service.error = failure;
+      throw new Error(failure);
+    }
     if (command === 'status') return statusSnapshot;
     if (command === 'read_usage') return {
       status: 'ready', dataState: 'empty', generatedAt: new Date().toISOString(), timeZone: args.timeZone,
@@ -85,14 +107,16 @@ function installDesktopFixture() {
     }
     if (command === 'revoke_relay_phone') { status.relay.phones = status.relay.phones.filter(phone => phone.id !== args.phone); return structuredClone(status); }
     if (command === 'start_service') {
-      status.service.running = command === 'start_service';
+      status.service = { running: true, error: null };
+      status.sync = { state: 'connecting', message: '正在连接 Codex…' };
       return structuredClone(status);
     }
     if (command === 'retry_sync') { status.sync = { state: 'connecting', message: '正在连接…' }; return structuredClone(status); }
     if (command === 'link_relay_desktop') {
       status.service.running = true;
       status.relay.linkExpiresAt = Date.now() + 60_000;
-      return { link: status.relay.url + '/?invite=synthetic-cloud-pairing', expiresAt: status.relay.linkExpiresAt };
+      const sequence = fixture.calls.filter(call => call === command).length;
+      return { link: status.relay.url + '/?invite=synthetic-' + sequence, expiresAt: status.relay.linkExpiresAt };
     }
     if (command === 'check_update') {
       status.update = { phase: 'checking', stage: 'checking', message: '正在检查正式版本' };
@@ -117,6 +141,7 @@ try {
     ['get_autostart', 'open_workspace'], '自启读取尚未返回时应已请求打开本机工作区');
   assert.equal(await page.locator('.desktop-toolbar').count(), 0);
   assert.equal(await page.locator('#management').isVisible(), false);
+  assert.equal(await page.locator('#settings-tools').evaluate(tools => tools.childElementCount), 0, '首次进入聊天时尚未挂载设置分类');
   assert.deepEqual(await lastTheme(page), { theme: 'system', caption: lightCaption }, '首次进入聊天就同步标题栏颜色');
   await page.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
   await page.locator('#connection-page').waitFor();
@@ -226,7 +251,7 @@ try {
   assert.equal(await page.locator('#connect-description').textContent(), '合成状态读取失败');
   await page.clock.runFor(2500);
   assert.equal(await page.locator('#connection-summary').textContent(), '本机已连接');
-  assert.match(await page.locator('#relay-form #notice').innerText(), /合成保存失败/);
+  assert.match(await page.locator('#relay-form #relay-notice').innerText(), /合成保存失败/);
   assert.equal(await page.locator('#relay-name').inputValue(), '  测试电脑  ');
   assert.equal(await page.locator('#relay-url').inputValue(), 'https://mobile.example.com/');
   assert.equal(await page.locator('#save-relay').isEnabled(), true);
@@ -459,11 +484,36 @@ try {
   await page.setViewportSize({ width: 1000, height: 840 });
   await page.locator('#open-home').click();
   assert.equal(await page.locator('#open-home').getAttribute('aria-current'), 'page');
-  await page.evaluate(() => { window.updateFixture.status.service = { running: false, error: '合成服务启动失败' }; });
+  await page.evaluate(() => {
+    window.updateFixture.status.service = { running: false, error: null };
+    window.updateFixture.status.sync = { state: 'stopped', message: '启动连接服务后，将连接官方 Codex。' };
+    window.updateFixture.failure = 'start_service';
+  });
   await page.clock.runFor(2500);
   assert.equal(await page.locator('#service-issue').isVisible(), true);
-  await page.locator('#toggle-service').click();
+  assert.equal(await page.locator('#service-state').innerText(), '已停止');
+  assert.equal(await page.locator('#retry-sync').isVisible(), false);
+  await page.locator('#toggle-service').focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await page.locator('#service-issue #notice').innerText(), '合成服务启动失败');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'toggle-service');
+  await page.clock.runFor(2500);
+  assert.equal(await page.locator('#service-state').innerText(), '启动失败');
+  assert.equal(await page.locator('#service-error').innerText(), '合成服务启动失败');
+  assert.equal(await page.locator('#service-issue .error-text:visible').count(), 1, '轮询返回同一错误时只展示一次');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'toggle-service');
+  await page.keyboard.press('Enter');
   assert.equal(await page.locator('#service-issue').isVisible(), false);
+  assert.equal(await page.locator('#connection-summary').innerText(), '正在连接…');
+  assert.equal(await page.locator('#connection-dot.connected').count(), 0);
+  assert.equal(await page.locator('#retry-sync').isVisible(), false);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'connection-summary');
+  assert.equal(await page.evaluate(() => window.updateFixture.calls.filter(command => command === 'start_service').length), 2);
+  await page.evaluate(() => { window.updateFixture.status.sync = { state: 'connected', message: '模拟已连接' }; });
+  await page.clock.runFor(2500);
+  assert.equal(await page.locator('#connection-dot.connected').count(), 1);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'connection-summary');
+  results.push({ id: 'HOST-037', scenario: 'service-retry-keeps-focus-until-connecting-and-connected', status: 'passed' });
   assert.deepEqual(await page.evaluate(() => window.updateFixture.calls.filter(command => ['pairing', 'rotate_key', 'diagnostics', 'save_config', 'set_desktop_launch', 'stop_service'].includes(command))), []);
   results.push({ id: 'HOST-010', scenario: 'service-recovery-without-removed-configuration-commands', status: 'passed' });
   await page.locator('#open-settings').click();
@@ -479,13 +529,13 @@ try {
   assert.equal(await page.locator('#relay-name').inputValue(), '  未保存名称  ');
   assert.equal(await page.locator('#relay-qr').evaluate(el => el.width), 240);
   await page.locator('#copy-relay').click();
-  assert.equal(await page.evaluate(() => window.updateFixture.clipboard), 'https://mobile.example.com/?invite=synthetic-cloud-pairing');
+  assert.equal(await page.evaluate(() => window.updateFixture.clipboard), 'https://mobile.example.com/?invite=synthetic-1');
   assert.equal(await page.evaluate(() => window.updateFixture.calls.filter(command => command === 'link_relay_desktop').length), 1);
   await page.clock.runFor(65_000);
   await page.locator('#relay-invite').waitFor({ state: 'hidden' });
   assert.equal(await page.locator('#relay-invite').isVisible(), false);
   assert.equal(await page.locator('#copy-relay').isVisible(), false);
-  assert.match(await page.locator('#notice').innerText(), /二维码已过期/);
+  assert.match(await page.locator('#invite-result').innerText(), /二维码已过期/);
   assert.deepEqual(await page.evaluate(() => window.updateFixture.calls.filter(command => ['pairing', 'rotate_key', 'diagnostics'].includes(command))), []);
   results.push({ id: 'HOST-011', scenario: 'cloud-qr-copy-and-expiry-survive-removing-lan-tools', status: 'passed' });
   await page.locator('#link-phone').click();
@@ -496,7 +546,7 @@ try {
     relay.state = 'online';
   });
   await page.clock.runFor(2500);
-  assert.match(await page.locator('#notice').innerText(), /配对成功/);
+  assert.match(await page.locator('#invite-result').innerText(), /配对成功/);
   assert.equal(await page.locator('#connection-issues').isVisible(), false);
   assert.equal(await page.locator('#connection-summary').innerText(), '本机已连接');
   await page.screenshot({ path: path.join(output, 'desktop-connected-home.png') });
@@ -671,6 +721,7 @@ try {
   assert.match(await failedStartup.locator('#connect-description').innerText(), /合成状态读取失败/);
   assert.equal(await failedStartup.evaluate(() => window.updateFixture.calls.includes('open_workspace')), false);
   assert.equal(await failedStartup.locator('#open-chat').isEnabled(), true);
+  assert.equal(await failedStartup.evaluate(() => document.activeElement.id), 'settings-title');
   await failedStartup.locator('#open-settings').click();
   await failedStartup.locator('#relay-name').fill('先填的草稿');
   assert.equal(await failedStartup.locator('#save-relay').isDisabled(), true);
@@ -700,13 +751,23 @@ try {
     await settings.evaluate(() => window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } })));
     await settings.locator('#connection-page').waitFor();
   };
+  const setSettingsHidden = hidden => settings.evaluate(hidden => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: hidden ? 'hidden' : 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
   await openSettings();
   assert.equal(await statusCount(), 2, '启动和首次打开设置各读取一次');
   await settings.locator('#open-settings').click();
   await settings.locator('#relay-url').fill('https://mobile.example.com');
   await settings.locator('#save-relay').click();
   await settings.locator('#relay-name').fill('尚未保存的名称');
-  for (const lateFailure of [false, true]) {
+  for (const { closeInBackground, lateFailure } of [
+    { closeInBackground: false, lateFailure: false },
+    { closeInBackground: false, lateFailure: true },
+    { closeInBackground: true, lateFailure: false },
+    { closeInBackground: true, lateFailure: true },
+  ]) {
     const before = await statusCount();
     await settings.evaluate(lateFailure => {
       const fixture = window.updateFixture;
@@ -716,8 +777,15 @@ try {
     }, lateFailure);
     await settings.clock.runFor(5000);
     assert.equal(await statusCount(), before + 1, '状态读取在途时不再轮询');
+    if (closeInBackground) await setSettingsHidden(true);
     await settings.keyboard.press('Escape');
     await settings.locator('#management').waitFor({ state: 'hidden' });
+    if (closeInBackground) {
+      await settings.clock.runFor(5000);
+      assert.equal(await statusCount(), before + 1, '后台关闭设置不再发起轮询');
+      await setSettingsHidden(false);
+      assert.equal(await statusCount(), before + 1, '后台关闭设置后恢复已连接的工作区，不立即读取设置状态');
+    }
     await settings.clock.runFor(5000);
     assert.equal(await statusCount(), before + 1, '已连接时返回聊天停止设置轮询');
     await settings.evaluate(lateFailure => {
@@ -748,7 +816,7 @@ try {
     assert.equal(await statusCount(), before + 4, '重开后只有一条轮询链');
     await settings.locator('#open-settings').click();
     assert.equal(await settings.locator('#relay-name').inputValue(), '尚未保存的名称');
-    assert.equal(await settings.locator('#relay-form #notice').innerText(), '云连接已保存。');
+    assert.equal(await settings.locator('#relay-form #relay-notice').innerText(), '云连接已保存。');
   }
   results.push({ id: 'HOST-023', scenario: 'settings-reopen-ignores-late-status-and-keeps-one-poll', status: 'passed' });
 
@@ -793,16 +861,36 @@ try {
   assert.equal(await usageCount(), 1, '离开本机用量后停止该分类的轮询');
   results.push({ id: 'HOST-024', scenario: 'settings-resize-keeps-usage-active-and-keyboard-position', status: 'passed' });
 
+  await settings.locator('#open-chat').click();
+  await settings.locator('#management').waitFor({ state: 'hidden' });
+  await settings.setViewportSize({ width: 874, height: 700 });
+  const beforeTitleOpen = await statusCount();
+  await openSettings();
+  await settings.waitForFunction(() => document.activeElement?.id === 'settings-title');
+  assert.equal(await statusCount(), beforeTitleOpen + 1, '宽窗首次打开设置只读取一次宿主状态');
+  const settingsContent = settings.locator('.settings-content');
+  const titleResizeScroll = await settingsContent.evaluate(panel => {
+    panel.scrollTop = Math.max(0, Math.min(24, panel.scrollHeight - panel.clientHeight));
+    return panel.scrollTop;
+  });
+  const beforeTitleResize = await statusCount();
+  await settings.setViewportSize({ width: 320, height: 640 });
+  await settings.locator('.settings-navigation[data-orientation="horizontal"]').waitFor();
+  await settings.waitForFunction(() => document.activeElement?.id === 'open-chat');
+  assert.equal(await settingsContent.evaluate(panel => panel.scrollTop), titleResizeScroll, '标题隐藏时正文阅读位置保持不变');
+  assert.equal(await statusCount(), beforeTitleResize, '宽窄切换不重复读取宿主状态');
+  await settings.setViewportSize({ width: 874, height: 700 });
+  await settings.locator('.settings-navigation[data-orientation="vertical"]').waitFor();
+  assert.equal(await settings.evaluate(() => document.activeElement?.id), 'open-chat', '恢复宽窗保留窄窗的键盘位置');
+  assert.equal(await settingsContent.evaluate(panel => panel.scrollTop), titleResizeScroll, '恢复宽窗不重置正文阅读位置');
+  assert.equal(await statusCount(), beforeTitleResize, '恢复宽窗不增加宿主状态读取');
+  results.push({ id: 'HOST-066', scenario: 'settings-title-focus-resize-preserves-visible-focus-scroll-and-status-reads', status: 'passed' });
+
   await settings.locator('#open-home').click();
   await settings.locator('#link-phone').click();
   await settings.locator('#copy-relay:enabled').waitFor();
   await settings.locator('#copy-relay').focus();
   const beforeBackground = await statusCount();
-  const setSettingsHidden = hidden => settings.evaluate(hidden => {
-    Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: hidden ? 'hidden' : 'visible' });
-    document.dispatchEvent(new Event('visibilitychange'));
-  }, hidden);
   await setSettingsHidden(true);
   await settings.clock.runFor(65_000);
   assert.equal(await statusCount(), beforeBackground, '设置退到后台时停止轮询');
@@ -815,7 +903,7 @@ try {
   assert.equal(await settings.locator('#relay-invite').isVisible(), false, '恢复读取尚未结束也应撤下过期二维码');
   assert.equal(await settings.locator('#copy-relay').isVisible(), false);
   assert.equal(await settings.evaluate(() => document.activeElement.id), 'link-phone');
-  assert.match(await settings.locator('#notice').innerText(), /二维码已过期/);
+  assert.match(await settings.locator('#invite-result').innerText(), /二维码已过期/);
   await settings.clock.runFor(5000);
   assert.equal(await statusCount(), beforeBackground + 1, '恢复读取在途时不重入');
   await settings.evaluate(() => window.updateFixture.finish());
@@ -1112,11 +1200,44 @@ try {
   assert.equal(await connectionError.count(), 0);
   results.push({ id: 'HOST-034', scenario: 'same-name-phone-revoke-retry-uses-full-id-and-fresh-host-state', status: 'passed' });
 
+  await settings.evaluate(id => {
+    window.updateFixture.status.relay.phones.push({ id, name: '同名手机', pairedAt: Date.now() });
+    window.updateFixture.failure = 'revoke_relay_phone';
+    window.updateFixture.failureMessage = '合成撤销被拒';
+  }, phoneIds[1]);
+  await settings.clock.runFor(2500);
+  const beforeFailedRevoke = await revokeCalls();
+  const revokeNotice = settings.locator('.phones-section #notice');
+  assert.deepEqual(await pairedPhones.locator('strong').allTextContents(), ['同名手机 · aaaaaaaa', '同名手机 · bbbbbbbb']);
+  await secondPhone.click();
+  await settings.keyboard.press('Enter');
+  assert.equal(await revokeNotice.innerText(), '合成撤销被拒');
+  assert.equal(await confirmSecond.evaluate(button => button === document.activeElement), true);
+  const readsBeforeInsertion = await statusCount();
+  // 宿主按完整 ID 升序返回，新配对的同名手机排在原有两台之前。
+  const insertedPhoneId = '1'.repeat(64);
+  await settings.evaluate(id => {
+    window.updateFixture.status.relay.phones.unshift({ id, name: '同名手机', pairedAt: Date.now() });
+  }, insertedPhoneId);
+  await settings.clock.runFor(2500);
+  assert.equal(await statusCount(), readsBeforeInsertion + 1);
+  assert.deepEqual(await pairedPhones.locator('strong').allTextContents(), ['同名手机 · 11111111', '同名手机 · aaaaaaaa', '同名手机 · bbbbbbbb']);
+  assert.equal(await confirmSecond.evaluate(button => button === document.activeElement), true);
+  assert.equal(await revokeNotice.isVisible(), true);
+  assert.equal(await revokeNotice.innerText(), '合成撤销被拒');
+  assert.deepEqual(await revokeCalls(), [...beforeFailedRevoke, phoneIds[1]], '轮询新增手机不能代替用户重试撤销');
+  await settings.keyboard.press('Enter');
+  assert.deepEqual(await revokeCalls(), [...beforeFailedRevoke, phoneIds[1], phoneIds[1]]);
+  assert.deepEqual(await settings.evaluate(() => window.updateFixture.status.relay.phones.map(phone => phone.id)), [insertedPhoneId, phoneIds[0]]);
+  assert.deepEqual(await pairedPhones.locator('strong').allTextContents(), ['同名手机 · 11111111', '同名手机 · aaaaaaaa']);
+  assert.equal(await revokeNotice.innerText(), '配对已撤销。');
+  results.push({ id: 'HOST-072', scenario: 'failed-revoke-keeps-confirmation-and-focus-after-same-name-phone-insertion', status: 'passed' });
+
   await settings.locator('#open-settings').click();
   await settings.locator('#relay-name').fill('待保存名称');
   await settings.evaluate(() => { window.updateFixture.failure = 'configure_relay'; });
   await settings.locator('#save-relay').click();
-  const saveError = settings.locator('#relay-form #notice');
+  const saveError = settings.locator('#relay-form #relay-notice');
   await saveError.waitFor();
   await settings.locator('[data-setting="appearance"]').click();
   await darkTheme.check();
@@ -1142,6 +1263,1006 @@ try {
   assert.equal(await settings.locator('#relay-name').inputValue(), '待保存名称');
   assert.match(await saveError.innerText(), /合成保存失败/);
   results.push({ id: 'HOST-036', scenario: 'theme-sync-keeps-latest-choice-and-separate-save-error', status: 'passed' });
+
+  const settingsThemeCallCount = () => settings.evaluate(() => window.updateFixture.calls.filter(command => command === 'set_workspace_theme').length);
+  const themeCallsBeforeReopen = await settingsThemeCallCount();
+  await settings.locator('[data-setting="appearance"]').click();
+  await settings.evaluate(() => {
+    window.updateFixture.hold = 'set_workspace_theme';
+    window.updateFixture.failure = 'set_workspace_theme';
+  });
+  await darkTheme.check();
+  await settings.locator('#open-chat').click();
+  await settings.locator('#management').waitFor({ state: 'hidden' });
+  await openSettings();
+  await settings.locator('[data-setting="appearance"]').click();
+  const systemTheme = settings.locator('input[name="theme"][value="system"]');
+  await systemTheme.check();
+  assert.equal(await settingsThemeCallCount(), themeCallsBeforeReopen + 2, '重开后切换跟随系统只补发一次同步请求');
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await systemTheme.isChecked(), true);
+  assert.equal(await themeError.isVisible(), false, '关闭期间旧主题失败不能覆盖重开后的跟随系统选择');
+  assert.equal(await settings.evaluate(() => document.activeElement.value), 'system', '旧主题回执不能抢走重开后的主题焦点');
+
+  await lightTheme.check();
+  const themeCallsBeforeForcedColors = await settingsThemeCallCount();
+  await settings.evaluate(() => {
+    window.updateFixture.hold = 'set_workspace_theme';
+    window.updateFixture.failure = 'set_workspace_theme';
+  });
+  await darkTheme.check();
+  await settings.locator('#open-chat').click();
+  await settings.locator('#management').waitFor({ state: 'hidden' });
+  await openSettings();
+  await settings.locator('[data-setting="appearance"]').click();
+  await settings.emulateMedia({ forcedColors: 'active' });
+  await settings.waitForFunction(() => window.updateFixture.requests.findLast(item => item.command === 'set_workspace_theme').args.caption === null);
+  assert.equal(await settingsThemeCallCount(), themeCallsBeforeForcedColors + 2, '重开后切换强制色只补发一次同步请求');
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await darkTheme.isChecked(), true);
+  assert.equal(await themeError.isVisible(), false, '关闭期间旧主题失败不能覆盖强制色后的选择');
+  assert.equal(await settings.locator('[data-setting="appearance"]').evaluate(button => button === document.activeElement), true, '旧主题回执不能抢走重开后的分类焦点');
+  assert.deepEqual(await lastTheme(settings), { theme: 'dark', caption: null });
+  await settings.emulateMedia({ forcedColors: 'none' });
+  await settings.waitForFunction(() => window.updateFixture.requests.findLast(item => item.command === 'set_workspace_theme').args.caption !== null);
+  assert.equal(await settingsThemeCallCount(), themeCallsBeforeForcedColors + 3, '退出强制色只补发一次深色标题栏同步请求');
+  assert.deepEqual(await lastTheme(settings), { theme: 'dark', caption: darkCaption });
+  results.push({ id: 'HOST-067', scenario: 'theme-late-result-after-settings-reopen-and-media-change', status: 'passed' });
+
+  const longThemeError = '合成外观同步失败：' + 'x'.repeat(2048) + '错误末尾';
+  await settings.evaluate(() => { window.updateFixture.hold = 'set_workspace_theme'; });
+  await lightTheme.check();
+  assert.deepEqual(await lastTheme(settings), { theme: 'light', caption: lightCaption });
+  await settings.evaluate(message => {
+    window.updateFixture.failureMessage = message;
+    window.updateFixture.failure = 'set_workspace_theme';
+  }, longThemeError);
+  await systemTheme.check();
+  await themeError.waitFor();
+  assert.equal(await content.evaluate(panel => panel.scrollWidth <= panel.clientWidth), true, '窄窗外观错误应在正文内换行');
+  await themeError.evaluate(notice => notice.scrollIntoView({ block: 'end' }));
+  const themeErrorPosition = await content.evaluate(panel => panel.scrollTop);
+  assert.ok(themeErrorPosition > 0);
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await themeError.isVisible(), true, '迟到的浅色同步成功不能清除当前外观错误');
+  assert.equal(await themeError.textContent(), longThemeError);
+  assert.equal(await content.evaluate(panel => panel.scrollTop), themeErrorPosition, '保留长错误的阅读位置');
+  assert.equal(await systemTheme.evaluate(input => input.checked && input === document.activeElement), true);
+  await darkTheme.check();
+  assert.equal(await themeError.isVisible(), false, '新的主题同步成功后清除当前错误');
+  assert.deepEqual(await lastTheme(settings), { theme: 'dark', caption: darkCaption });
+  results.push({ id: 'HOST-068', scenario: 'late-theme-success-preserves-latest-long-error-and-reading-position', status: 'passed' });
+
+  await settings.locator('#open-home').click();
+  await settings.evaluate(() => {
+    const { status } = window.updateFixture;
+    status.sync = { state: 'partial', message: '文字已连接，图片待接入' };
+    status.relay.state = 'offline';
+  });
+  await settings.clock.runFor(2500);
+  const reconnect = settings.locator('#retry-sync');
+  await reconnect.focus();
+  assert.equal(await settings.locator('#connection-dot.connected').count(), 0);
+  await settings.evaluate(() => { window.updateFixture.status.sync = { state: 'connected', message: '模拟已连接' }; });
+  await settings.clock.runFor(2500);
+  assert.equal(await reconnect.isVisible(), false);
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'connection-summary', '轮询收起正在持焦的重连按钮后保留键盘位置');
+  assert.equal(await settings.locator('#connection-dot.connected').count(), 1);
+  assert.equal(await settings.locator('#relay-state').innerText(), '暂未连接，正在重连');
+  await settings.evaluate(() => {
+    const { status } = window.updateFixture;
+    status.relay.state = 'online';
+    status.sync = { state: 'waiting', message: '等待 Codex 连接' };
+    window.updateFixture.hold = 'retry_sync';
+    window.updateFixture.failure = 'retry_sync';
+    window.updateFixture.failureMessage = '合成重连失败';
+  });
+  await settings.clock.runFor(2500);
+  assert.equal(await settings.locator('#relay-issue').isVisible(), false);
+  const beforeReconnect = await statusCount();
+  const retryCount = () => settings.evaluate(() => window.updateFixture.calls.filter(command => command === 'retry_sync').length);
+  await reconnect.focus();
+  await settings.keyboard.press('Enter');
+  await setSettingsHidden(true);
+  await settings.evaluate(() => window.updateFixture.finish());
+  await settings.clock.runFor(5000);
+  assert.equal(await statusCount(), beforeReconnect, '后台收到重连失败时不恢复设置轮询');
+  await setSettingsHidden(false);
+  assert.equal(await statusCount(), beforeReconnect + 1, '重连已结束，恢复可见只读取一次状态');
+  assert.equal(await retryCount(), 1, '恢复可见不自动重试连接');
+  assert.equal(await settings.locator('#sync-issue #notice').innerText(), '合成重连失败');
+  assert.equal(await reconnect.evaluate(button => button === document.activeElement && !button.disabled), true);
+
+  await settings.evaluate(() => { window.updateFixture.hold = 'retry_sync'; });
+  await settings.keyboard.press('Enter');
+  await settings.locator('#open-settings').click();
+  await settings.locator('#relay-name').focus();
+  await setSettingsHidden(true);
+  await setSettingsHidden(false);
+  await settings.clock.runFor(5000);
+  assert.equal(await statusCount(), beforeReconnect + 1, '手动重连仍在途，恢复可见不抢先轮询');
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'relay-name');
+  assert.equal(await settings.locator('#relay-name').inputValue(), '待保存名称');
+  assert.equal(await settings.locator('#connection-summary').textContent(), '正在连接…');
+  await settings.clock.runFor(2499);
+  assert.equal(await statusCount(), beforeReconnect + 1);
+  await settings.clock.runFor(1);
+  assert.equal(await statusCount(), beforeReconnect + 2, '从重连结束起满一轮只读取一次');
+  assert.equal(await retryCount(), 2, '两次手动操作各请求一次重连');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'relay-name');
+  results.push({ id: 'HOST-038', scenario: 'sync-recovery-keeps-relay-state-and-new-section-focus-independent', status: 'passed' });
+
+  await settings.goto(origin);
+  await settings.locator('.boot').waitFor({ state: 'detached' });
+  await openSettings();
+  await settings.locator('#open-settings').click();
+  await settings.locator('#relay-url').fill('https://draft.example.com');
+  await settings.evaluate(() => { window.updateFixture.failure = 'configure_relay'; });
+  await settings.locator('#save-relay').click();
+  await saveError.waitFor();
+  await settings.locator('#open-home').click();
+  await settings.evaluate(() => {
+    window.updateFixture.status.sync = { state: 'partial', message: '文字已连接，图片待接入' };
+    window.updateFixture.hold = 'status';
+  });
+  await settings.clock.runFor(2500);
+  const callsBeforeShortcut = await settings.evaluate(() => window.updateFixture.calls.length);
+  await settings.getByRole('button', { name: '设置网页地址' }).focus();
+  await settings.keyboard.press('Enter');
+  assert.equal(await settings.evaluate(() => window.updateFixture.calls.length), callsBeforeShortcut, '面板内切换不重开宿主面板或请求二维码');
+  assert.equal(await settings.locator('#open-settings').getAttribute('aria-current'), 'page');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'relay-url');
+  assert.equal(await settings.locator('#relay-url').inputValue(), 'https://draft.example.com');
+  assert.match(await saveError.innerText(), /合成保存失败/);
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await settings.locator('#connection-summary').textContent(), '文字已连接', '切换分类不作废在途的宿主状态');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'relay-url');
+  assert.equal(await statusCount(), 3, '启动、打开设置和一次轮询');
+  results.push({ id: 'HOST-039', scenario: 'address-shortcut-keeps-draft-error-and-inflight-status-without-native-call', status: 'passed' });
+
+  await settings.locator('#save-relay').click();
+  await settings.locator('#open-home').click();
+  await settings.locator('#link-phone').click();
+  await settings.locator('#relay-invite').waitFor();
+  await settings.locator('#open-settings').click();
+  await settings.locator('#relay-url').fill('https://unsaved.example.com');
+  await settings.evaluate(() => { window.updateFixture.failure = 'configure_relay'; });
+  await settings.locator('#save-relay').click();
+  await settings.locator('#relay-url').focus();
+  assert.match(await saveError.innerText(), /合成保存失败/);
+  await settings.clock.runFor(60_000);
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'relay-url');
+  assert.equal(await settings.locator('#relay-url').inputValue(), 'https://unsaved.example.com');
+  assert.match(await saveError.innerText(), /合成保存失败/, '旧二维码过期不能移走远程访问的错误');
+  await settings.locator('#open-home').click();
+  assert.equal(await settings.locator('#copy-relay').isVisible(), false);
+  assert.match(await settings.locator('#invite-result').innerText(), /二维码已过期/);
+  await settings.locator('#link-phone').click();
+  await settings.locator('#relay-invite').waitFor();
+  assert.equal(await settings.locator('#invite-result').isVisible(), false);
+  assert.equal(await settings.locator('#mobile-address').innerText(), 'draft.example.com', '使用上次保存成功的地址');
+  results.push({ id: 'HOST-040', scenario: 'invite-expiry-keeps-remote-error-and-renewal-uses-saved-address', status: 'passed' });
+
+  await settings.goto(origin);
+  await settings.locator('.boot').waitFor({ state: 'detached' });
+  await openSettings();
+  await settings.locator('#open-settings').click();
+  await settings.locator('#relay-url').fill('https://mobile.example.com');
+  await settings.locator('#save-relay').click();
+  await settings.locator('#open-home').click();
+  const linkPhone = settings.locator('#link-phone');
+  const copyRelay = settings.locator('#copy-relay');
+  const inviteCount = () => settings.evaluate(() => window.updateFixture.calls.filter(command => command === 'link_relay_desktop').length);
+  for (const attempt of [1, 2]) {
+    const beforeConfirmation = await statusCount();
+    await settings.evaluate(() => {
+      window.updateFixture.hold = 'status';
+      window.updateFixture.failure = 'status';
+    });
+    assert.equal(await linkPhone.innerText(), attempt === 1 ? '生成二维码' : '刷新二维码');
+    await linkPhone.focus();
+    await settings.keyboard.press('Enter');
+    assert.equal(await statusCount(), beforeConfirmation + 1);
+    assert.equal(await linkPhone.isDisabled(), true);
+    assert.equal(await linkPhone.innerText(), '正在确认…');
+    assert.equal(await settings.locator('#relay-invite').isVisible(), false, '未确认的新码不能沿用旧画布展示');
+    assert.equal(await copyRelay.isVisible(), false);
+    await settings.evaluate(() => window.updateFixture.finish());
+    assert.equal(await connectionError.innerText(), '合成状态读取失败');
+    assert.equal(await settings.locator('#connection-dot.connected').count(), 0);
+    assert.equal(await settings.locator('#notice').isVisible(), false);
+    assert.equal(await settings.locator('#invite-result').isVisible(), false, '状态未确认时不报二维码失效');
+    assert.equal(await copyRelay.isVisible(), false);
+    assert.equal(await settings.evaluate(() => document.activeElement.id), 'link-phone');
+    assert.equal(await linkPhone.isEnabled(), true);
+    await settings.clock.runFor(2500);
+    assert.equal(await statusCount(), beforeConfirmation + 2);
+    assert.equal(await inviteCount(), attempt, '恢复轮询不能重新生成邀请');
+    assert.equal(await connectionError.count(), 0);
+    assert.equal(await settings.locator('#connection-dot.connected').count(), 1);
+    assert.equal(await settings.locator('#notice').isVisible(), false);
+    assert.equal(await settings.locator('#relay-invite').isVisible(), true);
+    assert.equal(await settings.evaluate(() => document.activeElement.id), 'link-phone');
+    await copyRelay.focus();
+    await settings.keyboard.press('Enter');
+    assert.equal(await settings.evaluate(() => window.updateFixture.clipboard), 'https://mobile.example.com/?invite=synthetic-' + attempt);
+    assert.equal(await settings.evaluate(() => document.activeElement.id), 'copy-relay');
+  }
+  results.push({ id: 'HOST-041', scenario: 'invite-and-renewal-recover-on-status-only-and-copy-latest-link', status: 'passed' });
+
+  const beforeLinkFailure = await statusCount();
+  await settings.evaluate(() => { window.updateFixture.failure = 'link_relay_desktop'; });
+  await linkPhone.focus();
+  await settings.keyboard.press('Enter');
+  assert.equal(await statusCount(), beforeLinkFailure, '生成命令失败不触发额外的确认读取');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'link-phone');
+  assert.equal(await settings.locator('#relay-access #notice').innerText(), '合成二维码生成失败');
+  await settings.clock.runFor(2500);
+  assert.equal(await statusCount(), beforeLinkFailure + 1);
+  assert.equal(await inviteCount(), 3);
+  assert.equal(await settings.locator('#relay-access #notice').innerText(), '合成二维码生成失败', '正常轮询不能抹掉生成错误');
+  assert.equal(await settings.locator('#connection-dot.connected').count(), 1);
+  assert.equal(await settings.locator('#relay-invite').isVisible(), true);
+  await settings.evaluate(() => { window.updateFixture.clipboard = ''; });
+  await copyRelay.click();
+  assert.equal(await settings.evaluate(() => window.updateFixture.clipboard), 'https://mobile.example.com/?invite=synthetic-2');
+  results.push({ id: 'HOST-042', scenario: 'failed-renewal-keeps-confirmed-invite-without-reissuing', status: 'passed' });
+
+  const inviteResult = settings.locator('#invite-result');
+  const copyAttempts = () => settings.evaluate(() => window.updateFixture.copyAttempts);
+  await settings.locator('#open-settings').click();
+  await settings.locator('#relay-name').fill('未保存的电脑名');
+  await settings.evaluate(() => { window.updateFixture.failure = 'configure_relay'; });
+  await settings.locator('#save-relay').click();
+  await saveError.waitFor();
+  await settings.locator('#open-home').click();
+  const beforeCopy = await statusCount();
+  const beforeWrites = await copyAttempts();
+  await settings.evaluate(() => {
+    window.updateFixture.hold = 'clipboard';
+    window.updateFixture.failure = 'clipboard';
+  });
+  await copyRelay.focus();
+  await settings.keyboard.press('Enter');
+  assert.equal(await copyRelay.isDisabled(), true);
+  assert.equal(await linkPhone.isEnabled(), true);
+  await settings.clock.runFor(2500);
+  assert.equal(await statusCount(), beforeCopy + 1, '等待剪贴板不暂停宿主轮询');
+  assert.equal(await copyRelay.isDisabled(), true, '轮询返回不能提前解锁复制');
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await inviteResult.isVisible(), true);
+  assert.equal(await inviteResult.innerText(), '合成剪贴板写入失败');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'copy-relay');
+  await settings.keyboard.press('Enter');
+  assert.equal(await inviteResult.innerText(), '连接链接已复制。');
+  assert.equal(await settings.locator('#invite-result.error-text').count(), 0);
+  assert.equal(await copyAttempts(), beforeWrites + 2, '复制失败及重试各一次');
+  assert.match(await saveError.textContent(), /合成保存失败/);
+  assert.equal(await settings.locator('#relay-name').inputValue(), '未保存的电脑名');
+  results.push({ id: 'HOST-043', scenario: 'clipboard-retry-preserves-polling-and-save-error', status: 'passed' });
+
+  await settings.evaluate(() => {
+    window.updateFixture.status.sync = { state: 'partial', message: '文字已连接，图片待接入' };
+    window.updateFixture.hold = 'status';
+  });
+  await settings.clock.runFor(60_000);
+  assert.equal(await statusCount(), beforeCopy + 2);
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'copy-relay');
+  await settings.keyboard.press('Enter');
+  assert.equal(await copyAttempts(), beforeWrites + 2, '轮询在途时已过期的邀请不能写剪贴板');
+  assert.equal(await copyRelay.isVisible(), false);
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'link-phone');
+  assert.match(await inviteResult.innerText(), /二维码已过期/);
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await settings.locator('#connection-summary').innerText(), '文字已连接', '拦截过期复制不能作废在途读取');
+  assert.equal(await settings.locator('#relay-invite').isVisible(), false);
+  assert.equal(await inviteCount(), 3);
+  assert.match(await saveError.textContent(), /合成保存失败/);
+  results.push({ id: 'HOST-044', scenario: 'expired-copy-keeps-pending-status-and-focus-without-writing', status: 'passed' });
+
+  await settings.keyboard.press('Enter');
+  await copyRelay.waitFor();
+  const previousInvite = await inviteCount();
+  const writesBeforeRefresh = await copyAttempts();
+  const readsBeforeRefresh = await statusCount();
+  await settings.evaluate(() => { window.updateFixture.hold = 'clipboard'; });
+  await copyRelay.click();
+  assert.equal(await copyRelay.isDisabled(), true);
+  assert.equal(await linkPhone.innerText(), '刷新二维码');
+  await linkPhone.focus();
+  await settings.keyboard.press('Enter');
+  await settings.waitForFunction(before => window.updateFixture.calls.filter(command => command === 'status').length > before, readsBeforeRefresh);
+  await copyRelay.waitFor();
+  assert.equal(await inviteCount(), previousInvite + 1);
+  assert.equal(await statusCount(), readsBeforeRefresh + 1);
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'link-phone');
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await settings.evaluate(() => window.updateFixture.clipboard), 'https://mobile.example.com/?invite=synthetic-' + previousInvite);
+  assert.equal(await inviteResult.isVisible(), false, '旧链接写入完成不能提示新二维码已复制');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'link-phone', '旧复制不能抢走刷新焦点');
+  assert.equal(await copyRelay.isEnabled(), true);
+  await copyRelay.click();
+  assert.equal(await settings.evaluate(() => window.updateFixture.clipboard), 'https://mobile.example.com/?invite=synthetic-' + (previousInvite + 1));
+  assert.equal(await inviteResult.innerText(), '连接链接已复制。');
+  assert.equal(await copyAttempts(), writesBeforeRefresh + 2, '新旧链接各手动复制一次');
+  results.push({ id: 'HOST-069', scenario: 'late-copy-after-refresh-does-not-claim-new-invite-or-steal-focus', status: 'passed' });
+
+  await settings.evaluate(() => { window.updateFixture.hold = 'clipboard'; });
+  await copyRelay.focus();
+  await settings.keyboard.press('Enter');
+  await settings.evaluate(() => {
+    const relay = window.updateFixture.status.relay;
+    relay.phones = [{ id: 'synthetic-phone', name: '测试手机', pairedAt: Date.now() }];
+    relay.linkExpiresAt = null;
+  });
+  await settings.clock.runFor(2500);
+  assert.equal(await copyRelay.isVisible(), false);
+  assert.match(await inviteResult.innerText(), /配对成功/);
+  await settings.locator('#open-settings').click();
+  await settings.locator('#relay-name').focus();
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'relay-name');
+  assert.match(await inviteResult.textContent(), /配对成功/, '旧复制回执不能覆盖配对结果');
+  assert.equal(await settings.locator('#relay-name').inputValue(), '未保存的电脑名');
+  results.push({ id: 'HOST-045', scenario: 'pairing-result-survives-late-clipboard-and-section-switch', status: 'passed' });
+
+  await settings.setViewportSize({ width: 320, height: 640 });
+  const relayName = settings.locator('#relay-name');
+  const relayUrl = settings.locator('#relay-url');
+  const saveRequests = () => settings.evaluate(() => window.updateFixture.requests.filter(item => item.command === 'configure_relay').map(item => item.args));
+  const beforeSave = (await saveRequests()).length;
+  await relayUrl.fill('地址缺少协议');
+  await settings.keyboard.press('Enter');
+  assert.equal((await saveRequests()).length, beforeSave, '原生 URL 校验失败不请求保存');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'relay-url');
+  await relayUrl.fill('https://keyboard.example.com/');
+  await relayName.fill('  键盘输入  ');
+  await settings.evaluate(() => {
+    window.updateFixture.hold = 'configure_relay';
+    window.updateFixture.failure = 'configure_relay';
+  });
+  await settings.keyboard.press('Enter');
+  assert.equal(await relayName.isDisabled(), true);
+  assert.equal(await relayUrl.isDisabled(), true);
+  await settings.keyboard.press('Enter');
+  assert.deepEqual((await saveRequests()).slice(beforeSave), [{ name: '  键盘输入  ', url: 'https://keyboard.example.com/' }]);
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'relay-name');
+  assert.match(await saveError.innerText(), /合成保存失败/);
+  assert.equal(await relayName.inputValue(), '  键盘输入  ');
+  await settings.keyboard.press('Enter');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'relay-name');
+  assert.equal(await relayName.inputValue(), '键盘输入');
+  assert.equal(await relayUrl.inputValue(), 'https://keyboard.example.com');
+  assert.equal((await saveRequests()).length, beforeSave + 2);
+  results.push({ id: 'HOST-046', scenario: 'keyboard-save-keeps-name-focus-through-failure-and-retry', status: 'passed' });
+
+  await settings.setViewportSize({ width: 1120, height: 820 });
+  await relayUrl.fill('https://another.example.com/');
+  await settings.keyboard.press('Enter');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'relay-url');
+  assert.equal(await relayUrl.inputValue(), 'https://another.example.com');
+  await settings.evaluate(() => { window.updateFixture.hold = 'configure_relay'; });
+  await settings.keyboard.press('Enter');
+  await settings.locator('#open-home').click();
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'open-home', '保存完成不抢回已切走的焦点');
+  await settings.locator('#open-settings').click();
+  await settings.locator('#save-relay').focus();
+  await settings.keyboard.press('Enter');
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'save-relay');
+  assert.equal((await saveRequests()).length, beforeSave + 5);
+  results.push({ id: 'HOST-047', scenario: 'address-submit-keeps-field-button-or-new-category-focus', status: 'passed' });
+
+  await relayUrl.fill('https://unsaved.example.com');
+  await settings.evaluate(() => { window.updateFixture.failure = 'configure_relay'; });
+  await settings.keyboard.press('Enter');
+  assert.match(await saveError.innerText(), /合成保存失败/);
+  const afterFailedSave = (await saveRequests()).length;
+  await settings.locator('#open-home').click();
+  await settings.evaluate(() => {
+    window.updateFixture.hold = 'link_relay_desktop';
+    window.updateFixture.failure = 'link_relay_desktop';
+  });
+  await linkPhone.click();
+  await settings.locator('#open-settings').click();
+  await relayUrl.focus();
+  assert.match(await saveError.innerText(), /合成保存失败/, '正在生成二维码也保留远程访问的保存错误');
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'relay-url');
+  assert.match(await saveError.innerText(), /合成保存失败/);
+  await settings.locator('#open-home').click();
+  assert.equal(await settings.locator('#relay-access #notice').innerText(), '合成二维码生成失败');
+  await linkPhone.click();
+  await copyRelay.waitFor();
+  assert.equal(await settings.locator('#mobile-address').innerText(), 'another.example.com');
+  assert.equal(await settings.locator('#relay-access #notice').isVisible(), false);
+  assert.match(await saveError.textContent(), /合成保存失败/);
+  results.push({ id: 'HOST-048', scenario: 'pending-failed-and-retried-invite-keeps-remote-save-error', status: 'passed' });
+
+  await settings.evaluate(() => {
+    window.updateFixture.status.relay.phones = [{ id: 'fixture-phone', name: '隔离手机', pairedAt: Date.now() }];
+  });
+  await settings.clock.runFor(2500);
+  await settings.getByRole('button', { name: '撤销 隔离手机', exact: true }).click();
+  await settings.getByRole('button', { name: '确认撤销 隔离手机', exact: true }).click();
+  assert.equal(await settings.locator('.phones-section #notice').innerText(), '配对已撤销。');
+  await settings.evaluate(() => { window.updateFixture.failure = 'link_relay_desktop'; });
+  await linkPhone.click();
+  await settings.locator('#open-settings').click();
+  assert.equal(await relayUrl.inputValue(), 'https://unsaved.example.com');
+  assert.match(await saveError.innerText(), /合成保存失败/);
+  assert.equal((await saveRequests()).length, afterFailedSave, '手机操作不重试保存');
+  await settings.locator('#save-relay').click();
+  assert.equal(await saveError.innerText(), '云连接已保存。');
+  await settings.locator('#open-home').click();
+  assert.equal(await settings.locator('#relay-access #notice').isVisible(), false);
+  assert.equal(await copyRelay.isVisible(), false);
+  results.push({ id: 'HOST-049', scenario: 'phone-revoke-preserves-draft-and-save-retry-clears-old-invite-error', status: 'passed' });
+
+  await settings.evaluate(id => {
+    window.updateFixture.status.relay.phones = [{ id, name: '同名手机', pairedAt: Date.now() }];
+  }, phoneIds[1]);
+  await settings.clock.runFor(2500);
+  const onlyPhone = pairedPhones.getByRole('button', { name: '撤销 同名手机', exact: true });
+  const beforeListChange = await revokeCalls();
+  await onlyPhone.focus();
+  await settings.evaluate(id => {
+    window.updateFixture.status.relay.phones.unshift({ id, name: '同名手机', pairedAt: Date.now() });
+  }, phoneIds[0]);
+  await settings.clock.runFor(2500);
+  assert.equal(await secondPhone.evaluate(button => button === document.activeElement), true, '同名设备插到前面后按标识保留焦点');
+  await settings.keyboard.press('Enter');
+  await settings.keyboard.press('Tab');
+  await settings.evaluate(() => { window.updateFixture.status.relay.phones.shift(); });
+  await settings.clock.runFor(2500);
+  assert.equal(await cancelRevoke.evaluate(button => button === document.activeElement), true);
+  await settings.keyboard.press('Enter');
+  assert.equal(await onlyPhone.evaluate(button => button === document.activeElement), true);
+  assert.deepEqual(await revokeCalls(), beforeListChange);
+  results.push({ id: 'HOST-050', scenario: 'phone-insertion-and-removal-keep-same-device-and-cancel-focus', status: 'passed' });
+
+  await settings.keyboard.press('Enter');
+  await settings.evaluate(ids => {
+    window.updateFixture.status.relay.phones = ids.map(id => ({ id, name: '同名手机', pairedAt: Date.now() }));
+  }, phoneIds);
+  await settings.clock.runFor(2500);
+  assert.equal(await confirmSecond.evaluate(button => button === document.activeElement), true);
+  await settings.evaluate(() => { window.updateFixture.status.relay.phones.pop(); });
+  await settings.clock.runFor(2500);
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'phones-title');
+  await settings.keyboard.press('Enter');
+  await settings.evaluate(id => {
+    window.updateFixture.status.relay.phones.push({ id, name: '同名手机', pairedAt: Date.now() });
+  }, phoneIds[1]);
+  await settings.clock.runFor(2500);
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'phones-title');
+  assert.equal(await confirmSecond.count(), 0, '重新出现的手机不能继承先前的确认状态');
+  await secondPhone.focus();
+  await settings.keyboard.press('Enter');
+  assert.equal(await confirmSecond.evaluate(button => button === document.activeElement), true);
+  assert.deepEqual(await revokeCalls(), beforeListChange);
+  await cancelRevoke.click();
+  results.push({ id: 'HOST-051', scenario: 'removed-phone-clears-revoke-confirmation-and-focuses-list-heading', status: 'passed' });
+
+  await secondPhone.click();
+  const pendingConfirmation = await confirmSecond.elementHandle();
+  const pendingCancel = await cancelRevoke.elementHandle();
+  await settings.evaluate(() => { window.updateFixture.hold = 'link_relay_desktop'; });
+  await linkPhone.click();
+  assert.equal(await pendingConfirmation.evaluate(button => button.isConnected && button.disabled), true);
+  assert.equal(await pendingCancel.evaluate(button => button.isConnected && !button.disabled), true, '生成二维码不影响取消尚未提交的撤销');
+  await cancelRevoke.focus();
+  await settings.evaluate(() => window.updateFixture.finish());
+  await copyRelay.waitFor();
+  assert.equal(await pendingConfirmation.evaluate(button => button.isConnected && !button.disabled), true);
+  assert.equal(await pendingCancel.evaluate(button => button === document.activeElement), true, '生成完成保留持焦的取消按钮');
+  assert.deepEqual(await revokeCalls(), beforeListChange);
+  results.push({ id: 'HOST-052', scenario: 'invite-generation-reuses-phone-controls-and-keeps-cancel-focus', status: 'passed' });
+
+  await settings.evaluate(() => {
+    window.updateFixture.hold = 'revoke_relay_phone';
+    window.updateFixture.failure = 'revoke_relay_phone';
+  });
+  await confirmSecond.click();
+  assert.equal(await pendingConfirmation.evaluate(button => button.isConnected && button.disabled), true);
+  assert.equal(await pendingCancel.evaluate(button => button.isConnected && button.disabled), true);
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await pendingConfirmation.evaluate(button => button === document.activeElement && !button.disabled), true);
+  assert.equal(await pendingCancel.evaluate(button => button.isConnected && !button.disabled), true);
+  await cancelRevoke.click();
+  assert.deepEqual(await revokeCalls(), [...beforeListChange, phoneIds[1]]);
+  await pendingConfirmation.dispose();
+  await pendingCancel.dispose();
+  results.push({ id: 'HOST-053', scenario: 'failed-revoke-unlocks-existing-device-controls', status: 'passed' });
+
+  const beforeHiddenPhones = await statusCount();
+  const beforeHiddenRevoke = await revokeCalls();
+  await secondPhone.click();
+  const hiddenConfirmation = await confirmSecond.elementHandle();
+  const phoneCount = settings.locator('#phone-count');
+  await general.click();
+  assert.equal(await settings.locator('#connection-page').isVisible(), false);
+  assert.equal(await statusCount(), beforeHiddenPhones);
+  for (const id of [null, phoneIds[1]]) {
+    await settings.evaluate(id => {
+      window.updateFixture.status.relay.phones = id ? [{ id, name: '同名手机', pairedAt: Date.now() }] : [];
+    }, id);
+    await settings.clock.runFor(2500);
+    assert.equal(await statusCount(), beforeHiddenPhones + (id ? 2 : 1));
+    assert.equal(await hiddenConfirmation.evaluate(button => button.isConnected), true, '隐藏期间保留原确认按钮节点');
+    assert.equal(await phoneCount.textContent(), '2 台');
+    assert.equal(await general.evaluate(button => button === document.activeElement), true);
+  }
+  await hiddenConfirmation.dispose();
+  await settings.locator('#open-home').click();
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'open-home');
+  assert.equal(await statusCount(), beforeHiddenPhones + 2, '切回直接显示最后一次轮询的结果');
+  assert.equal(await phoneCount.innerText(), '1 台');
+  assert.equal(await cancelRevoke.count(), 0, '隐藏期间消失再重现的手机不能继承撤销确认');
+  await onlyPhone.click();
+  assert.equal(await cancelRevoke.isVisible(), true);
+  assert.deepEqual(await revokeCalls(), beforeHiddenRevoke, '重新点击撤销只进入确认');
+  results.push({ id: 'HOST-070', scenario: 'hidden-phone-list-defers-render-and-clears-confirmation-on-reappearance', status: 'passed' });
+
+  await settings.locator('[data-setting="updates"]').click();
+  const releasePreview = settings.locator('#release-preview');
+  const releaseSummary = releasePreview.locator('summary');
+  const releaseDate = settings.locator('#release-date');
+  const releaseNotes = settings.locator('#release-notes');
+  assert.equal(await releasePreview.isVisible(), false);
+  const beforeRelease = await statusCount();
+  const publishedDate = await settings.evaluate(() => {
+    const publishedAt = '2026-01-02T12:00:00Z';
+    window.updateFixture.status.release = { version: '0.3.29', notes: '首次更新说明', publishedAt };
+    return new Date(publishedAt).toLocaleDateString();
+  });
+  await settings.clock.runFor(2500);
+  assert.equal(await releaseSummary.innerText(), 'v0.3.29 更新内容');
+  await releaseSummary.click();
+  assert.equal(await releaseDate.isVisible(), true);
+  assert.equal(await releaseDate.innerText(), '发布于 ' + publishedDate);
+  assert.equal(await releaseNotes.innerText(), '首次更新说明');
+  await releaseSummary.click();
+  const longReleaseNotes = '修订后的更新说明\n'.repeat(128) + '说明末行';
+  await settings.evaluate(notes => {
+    Object.assign(window.updateFixture.status.release, { notes, publishedAt: null });
+  }, longReleaseNotes);
+  await settings.clock.runFor(2500);
+  assert.equal(await releasePreview.evaluate(details => details.open), false, '同版本说明变化时保持折叠');
+  await releaseSummary.click();
+  assert.equal(await releasePreview.evaluate(details => details.open), true);
+  assert.equal(await releaseDate.evaluate(date => date.hidden), true);
+  assert.equal(await releaseDate.textContent(), '');
+  assert.equal(await releaseNotes.isVisible(), true);
+  assert.equal(await releaseNotes.innerText(), longReleaseNotes);
+  assert.equal(await statusCount(), beforeRelease + 2, '两轮状态读取已带回说明，展开和折叠不额外查询');
+  results.push({ id: 'UPDATE-012', scenario: 'collapsed-release-refreshes-same-version-notes-and-clears-date', status: 'passed' });
+
+  await settings.goto(origin);
+  await settings.locator('.boot').waitFor({ state: 'detached' });
+  await openSettings();
+  await settings.locator('#open-settings').click();
+  await relayUrl.fill('https://mobile.example.com');
+  await settings.locator('#save-relay').click();
+  await settings.locator('#open-home').click();
+  for (const background of [false, true]) {
+    const beforeHidden = await statusCount();
+    const beforeInvite = await inviteCount();
+    await settings.evaluate(() => { window.updateFixture.hold = 'link_relay_desktop'; });
+    await linkPhone.click();
+    if (background) await setSettingsHidden(true);
+    else {
+      await settings.keyboard.press('Escape');
+      await settings.locator('#management').waitFor({ state: 'hidden' });
+    }
+    await settings.evaluate(() => window.updateFixture.finish());
+    await settings.clock.runFor(5000);
+    assert.equal(await statusCount(), beforeHidden, '邀请返回时设置已不可见，无需额外读取');
+    if (background) await setSettingsHidden(false);
+    else await openSettings();
+    await copyRelay.waitFor();
+    assert.equal(await statusCount(), beforeHidden + 1);
+    assert.equal(await inviteCount(), beforeInvite + 1);
+  }
+  results.push({ id: 'HOST-054', scenario: 'invite-ready-while-hidden-confirms-once-on-return', status: 'passed' });
+
+  for (const lateFailure of [false, true]) {
+    const beforeRenew = await statusCount();
+    const beforeInvite = await inviteCount();
+    await settings.evaluate(fail => {
+      window.updateFixture.hold = 'status';
+      if (fail) window.updateFixture.failure = 'status';
+    }, lateFailure);
+    await linkPhone.focus();
+    await settings.keyboard.press('Enter');
+    await settings.keyboard.press('Enter');
+    assert.equal(await inviteCount(), beforeInvite + 1, '确认未返回时连续按键不重复生成');
+    assert.equal(await statusCount(), beforeRenew + 1);
+    assert.equal(await copyRelay.isVisible(), false);
+    await settings.keyboard.press('Escape');
+    await settings.locator('#management').waitFor({ state: 'hidden' });
+    if (!lateFailure) await settings.evaluate(() => { window.updateFixture.failure = 'status'; });
+    await openSettings();
+    assert.equal(await statusCount(), beforeRenew + 2, '重开立即确认，不等旧读取');
+    await settings.locator('#open-home').focus();
+    await settings.clock.runFor(1000);
+    await settings.evaluate(() => window.updateFixture.finish());
+    assert.equal(await settings.evaluate(() => document.activeElement.id), 'open-home');
+    assert.equal(await copyRelay.isVisible(), lateFailure, '只能使用本次重开的确认结果');
+    assert.equal(await connectionError.count(), lateFailure ? 0 : 1);
+    await settings.clock.runFor(1500);
+    assert.equal(await statusCount(), beforeRenew + 3, '旧确认不重置新轮询计时');
+    assert.equal(await connectionError.count(), 0);
+    assert.equal(await copyRelay.isVisible(), true);
+    assert.equal(await inviteCount(), beforeInvite + 1);
+  }
+  results.push({ id: 'HOST-055', scenario: 'reopen-discards-late-invite-confirmation-without-resetting-poll', status: 'passed' });
+
+  for (const saveFails of [true, false]) {
+    const beforeChange = await statusCount();
+    const beforeInvite = await inviteCount();
+    const beforeConfigure = (await saveRequests()).length;
+    await settings.evaluate(() => {
+      window.updateFixture.hold = 'status';
+      window.updateFixture.status.sync = { state: 'partial', message: '旧的连接状态' };
+    });
+    await linkPhone.click();
+    assert.equal(await statusCount(), beforeChange + 1);
+    await settings.locator('#open-settings').click();
+    await relayUrl.fill('https://new-host.example.com/');
+    await settings.evaluate(fail => {
+      window.updateFixture.status.sync = { state: 'connected', message: '当前连接状态' };
+      if (fail) window.updateFixture.failure = 'configure_relay';
+    }, saveFails);
+    await settings.keyboard.press('Enter');
+    assert.equal((await saveRequests()).length, beforeConfigure + 1);
+    const afterSave = beforeChange + (saveFails ? 2 : 1);
+    assert.equal(await statusCount(), afterSave, '仅保存失败时需要重新确认原地址的邀请');
+    await settings.evaluate(() => window.updateFixture.finish());
+    assert.equal(await settings.evaluate(() => document.activeElement.id), 'relay-url');
+    assert.equal(await relayUrl.inputValue(), saveFails ? 'https://new-host.example.com/' : 'https://new-host.example.com');
+    assert.equal(await saveError.innerText(), saveFails ? '合成保存失败，请重试。' : '云连接已保存。');
+    await settings.locator('#open-home').click();
+    assert.equal(await settings.locator('#connection-summary').innerText(), '本机已连接', '旧确认不得覆盖保存后的状态');
+    assert.equal(await copyRelay.isVisible(), saveFails);
+    assert.equal(await linkPhone.isEnabled(), true);
+    await settings.clock.runFor(2500);
+    assert.equal(await statusCount(), afterSave + 1);
+    assert.equal(await inviteCount(), beforeInvite + 1);
+    if (saveFails) {
+      await copyRelay.click();
+      assert.equal(await settings.evaluate(() => window.updateFixture.clipboard), 'https://mobile.example.com/?invite=synthetic-' + (beforeInvite + 1));
+    } else {
+      assert.equal(await settings.locator('#relay-invite').isVisible(), false);
+      await linkPhone.click();
+      await copyRelay.waitFor();
+      assert.equal(await settings.locator('#mobile-address').innerText(), 'new-host.example.com');
+    }
+  }
+  results.push({ id: 'HOST-056', scenario: 'address-save-supersedes-pending-qr-confirmation-and-keeps-only-valid-link', status: 'passed' });
+
+  const focusAndErrorVisible = notice => {
+    const panel = notice.closest('.settings-content');
+    const bounds = panel.getBoundingClientRect();
+    const control = document.activeElement.getBoundingClientRect();
+    const error = notice.getBoundingClientRect();
+    return panel.scrollWidth <= panel.clientWidth && control.top >= bounds.top && control.bottom <= error.top
+      && error.top + parseFloat(getComputedStyle(notice).lineHeight) <= bounds.bottom;
+  };
+  const longSaveError = '合成云连接保存失败：' + 'x'.repeat(2048) + '错误末尾';
+  const draft = { name: '  尚未保存  ', url: 'https://draft.example.com/' };
+  for (const viewport of [{ width: 320, height: 640 }, { width: 874, height: 288 }]) {
+    await settings.setViewportSize(viewport);
+    await settings.locator('#open-settings').click();
+    await relayName.fill(draft.name);
+    await relayUrl.fill(draft.url);
+    for (const input of [relayName, relayUrl]) {
+      const before = (await saveRequests()).length;
+      await input.focus();
+      await settings.evaluate(message => {
+        window.updateFixture.failureMessage = message;
+        window.updateFixture.failure = 'configure_relay';
+      }, longSaveError);
+      await settings.keyboard.press('Enter');
+      assert.equal(await input.evaluate(field => field === document.activeElement), true);
+      assert.equal(await saveError.textContent(), longSaveError);
+      assert.equal(await saveError.evaluate(focusAndErrorVisible), true, '不主动滚动时，回焦字段和完整首行错误同时可见');
+      await saveError.evaluate(notice => notice.scrollIntoView({ block: 'end' }));
+      const position = await content.evaluate(panel => panel.scrollTop);
+      const beforePoll = await statusCount();
+      await settings.clock.runFor(2500);
+      assert.equal(await statusCount(), beforePoll + 1);
+      assert.equal(await content.evaluate(panel => panel.scrollTop), position, '轮询保留错误阅读位置');
+      assert.equal(await saveError.evaluate(notice => {
+        const bounds = notice.closest('.settings-content').getBoundingClientRect();
+        const bottom = notice.getBoundingClientRect().bottom;
+        return bottom > bounds.top && bottom <= bounds.bottom + 1;
+      }), true, '错误末尾可随正文滚动到达');
+      await general.click();
+      await settings.locator('#open-settings').click();
+      assert.equal(await saveError.textContent(), longSaveError);
+      await settings.keyboard.press('Escape');
+      await settings.locator('#management').waitFor({ state: 'hidden' });
+      await openSettings();
+      await settings.locator('#open-settings').click();
+      assert.equal(await relayName.inputValue(), draft.name);
+      assert.equal(await relayUrl.inputValue(), draft.url);
+      assert.equal(await saveError.textContent(), longSaveError);
+      assert.deepEqual((await saveRequests()).slice(before), [draft], '切换和重开不得重复保存');
+    }
+    await settings.locator('#save-relay').click();
+    assert.equal(await settings.locator('#save-relay + #relay-notice').innerText(), '云连接已保存。');
+  }
+  results.push({ id: 'HOST-057', scenario: 'remote-enter-long-error-keeps-focus-reading-and-draft-through-reopen', status: 'passed' });
+
+  await settings.setViewportSize({ width: 874, height: 288 });
+  await settings.locator('#open-settings').click();
+  const workspaceError = settings.locator('#workspace-feedback');
+  const panelRequests = () => settings.evaluate(() => window.updateFixture.requests
+    .filter(item => item.command === 'set_workspace_panel').map(item => item.args.open));
+  const failReturn = message => settings.evaluate(message => {
+    window.updateFixture.failure = 'set_workspace_panel';
+    window.updateFixture.failureMessage = message;
+  }, message);
+  const longReturnError = '合成返回聊天失败：' + 'x'.repeat(2048);
+  const beforeReturn = (await panelRequests()).length;
+  const beforeDraft = (await saveRequests()).length;
+  await relayUrl.fill('https://unsaved-host.example.com/');
+  await relayUrl.evaluate(input => input.scrollIntoView({ block: 'end' }));
+  await failReturn(longReturnError);
+  await settings.evaluate(() => { window.updateFixture.hold = 'set_workspace_panel'; });
+  await settings.keyboard.press('Escape');
+  await settings.keyboard.press('Escape');
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.deepEqual((await panelRequests()).slice(beforeReturn), [false]);
+  assert.equal(await workspaceError.textContent(), longReturnError);
+  assert.equal(await relayUrl.evaluate(input => {
+    const bounds = input.closest('.settings-content').getBoundingClientRect();
+    const rect = input.getBoundingClientRect();
+    return document.activeElement === input && rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+  }), true, '顶部错误出现后，原本可见的输入焦点不能被挤出短窗');
+  await content.evaluate(panel => { panel.scrollTop = 0; });
+  await workspaceError.evaluate(notice => { notice.scrollTop = 80; });
+  await failReturn(longReturnError);
+  await settings.keyboard.press('Escape');
+  await settings.clock.runFor(2500);
+  assert.equal(await workspaceError.evaluate(notice => notice.scrollTop), 80);
+  assert.equal(await content.evaluate(panel => panel.scrollTop), 0, '主动滚离焦点后不跳回输入框');
+  await failReturn('新的失败原因：' + longReturnError);
+  await settings.keyboard.press('Escape');
+  assert.equal(await workspaceError.evaluate(notice => notice.scrollTop), 0);
+  assert.equal(await relayUrl.inputValue(), 'https://unsaved-host.example.com/');
+  assert.equal((await saveRequests()).length, beforeDraft, '返回失败和重试均不提交草稿');
+  await settings.keyboard.press('Escape');
+  await settings.locator('#management').waitFor({ state: 'hidden' });
+  assert.deepEqual((await panelRequests()).slice(beforeReturn), [false, false, false, false]);
+  assert.equal(await workspaceError.textContent(), '');
+  const afterReturn = await statusCount();
+  await settings.clock.runFor(5000);
+  assert.equal(await statusCount(), afterReturn);
+  results.push({ id: 'HOST-058', scenario: 'failed-return-keeps-visible-field-draft-and-separate-reading-positions', status: 'passed' });
+
+  const restartDialog = settings.locator('#restart-reminder');
+  const acknowledged = () => settings.evaluate(() => localStorage.getItem('codex-mobile-desktop-restart-notice'));
+  await openSettings();
+  await settings.evaluate(() => { window.updateFixture.status.sync = { state: 'connecting', message: '正在连接' }; });
+  await settings.clock.runFor(2500);
+  await settings.keyboard.press('Escape');
+  await settings.locator('#management').waitFor({ state: 'hidden' });
+  const beforeReminder = (await panelRequests()).length;
+  await settings.evaluate(() => {
+    window.updateFixture.status.sync = { state: 'error', message: '合成重开提示', restartRequired: true };
+    window.updateFixture.failure = 'set_workspace_panel';
+  });
+  await settings.clock.runFor(2500);
+  assert.deepEqual((await panelRequests()).slice(beforeReminder), [true]);
+  assert.equal(await settings.locator('#management').isVisible(), false);
+  assert.equal(await restartDialog.evaluate(dialog => dialog.open), false, '已有聊天时不在隐藏的宿主页弹出提醒');
+  assert.equal(await acknowledged(), null);
+  await openSettings();
+  await restartDialog.waitFor();
+  await settings.keyboard.press('Escape');
+  await restartDialog.waitFor({ state: 'hidden' });
+  assert.equal(await acknowledged(), 'acknowledged');
+  assert.equal(await settings.locator('#connection-page').isVisible(), true);
+  assert.deepEqual((await panelRequests()).slice(beforeReminder), [true, true], '关闭提醒不退出设置');
+  results.push({ id: 'HOST-059', scenario: 'failed-panel-open-defers-first-reminder-until-settings-reopen', status: 'passed' });
+
+  await settings.evaluate(() => localStorage.removeItem('codex-mobile-desktop-restart-notice'));
+  await settings.setViewportSize({ width: 320, height: 640 });
+  await settings.goto(origin + '/?restart-required&panel-failure');
+  await restartDialog.waitFor();
+  assert.equal(await settings.locator('.boot').count(), 0);
+  assert.equal(await settings.locator('#connection-page').isVisible(), true);
+  assert.equal(await workspaceError.isVisible(), true);
+  assert.deepEqual(await panelRequests(), [true]);
+  assert.equal(await settings.evaluate(() => window.updateFixture.calls.includes('open_workspace')), false);
+  await settings.keyboard.press('Escape');
+  await restartDialog.waitFor({ state: 'hidden' });
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'open-chat');
+  await settings.keyboard.press('Enter');
+  await settings.locator('#management').waitFor({ state: 'hidden' });
+  assert.deepEqual(await settings.evaluate(() => window.updateFixture.requests
+    .filter(item => item.command === 'open_workspace').map(item => item.args.target)), ['local']);
+  const afterStartup = await statusCount();
+  await settings.clock.runFor(5000);
+  assert.equal(await statusCount(), afterStartup);
+  results.push({ id: 'HOST-060', scenario: 'initial-panel-failure-leaves-first-reminder-and-local-chat-reachable', status: 'passed' });
+
+  await settings.goto(origin + '/?workspace-failure');
+  await settings.locator('#connection-page').waitFor();
+  assert.equal(await statusCount(), 1);
+  assert.equal(await workspaceError.isVisible(), true);
+  assert.equal(await settings.locator('#open-home[aria-current="page"]').isEnabled(), true);
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'open-chat');
+  await settings.keyboard.press('Enter');
+  await settings.locator('#management').waitFor({ state: 'hidden' });
+  assert.deepEqual(await settings.evaluate(() => window.updateFixture.requests
+    .filter(item => item.command === 'open_workspace').map(item => item.args.target)), ['local', 'local']);
+  assert.deepEqual(await panelRequests(), [true], '首次打开本机失败后，返回聊天应重试打开本机');
+  assert.equal(await workspaceError.textContent(), '');
+  results.push({ id: 'HOST-071', scenario: 'initial-local-workspace-failure-mounts-settings-and-allows-keyboard-retry', status: 'passed' });
+
+  await settings.goto(origin);
+  await settings.locator('.boot').waitFor({ state: 'detached' });
+  await openSettings();
+  const checkStableConnection = async control => {
+    await control.focus();
+    const beforeStable = await statusCount();
+    const observation = await settings.locator('#connection-page').evaluateHandle(panel => {
+      const changes = [];
+      const observer = new MutationObserver(records => {
+        for (const record of records) changes.push([record.target.id, record.attributeName ?? record.type]);
+      });
+      observer.observe(panel, { subtree: true, childList: true, characterData: true, attributeFilter: ['hidden', 'disabled'] });
+      return () => {
+        observer.disconnect();
+        return changes;
+      };
+    });
+    await settings.clock.runFor(5000);
+    assert.equal(await statusCount(), beforeStable + 2);
+    assert.deepEqual(await observation.evaluate(stop => stop()), [], '相同结果不重写连接正文、显示或禁用属性');
+    await observation.dispose();
+    assert.equal(await control.evaluate(button => button === document.activeElement), true);
+  };
+  await checkStableConnection(linkPhone);
+  await settings.evaluate(() => {
+    const { status } = window.updateFixture;
+    status.sync = { state: 'connecting', message: '正在连接' };
+    status.relay.url = 'https://mobile.example.com';
+    status.relay.state = 'online';
+    status.relay.phones = [{ id: 'synthetic-phone', name: '隔离手机', pairedAt: Date.now() }];
+  });
+  await settings.clock.runFor(2500);
+  await linkPhone.click();
+  await copyRelay.waitFor();
+  await checkStableConnection(copyRelay);
+  results.push({ id: 'HOST-061', scenario: 'stable-connection-polls-keep-text-visibility-and-controls-unchanged', status: 'passed' });
+
+  const inviteNotice = settings.locator('#relay-access #notice');
+  for (const resume of [true, false]) {
+    const beforeRenewal = await inviteCount();
+    const beforePoll = await statusCount();
+    await settings.evaluate(() => {
+      window.updateFixture.hold = 'link_relay_desktop';
+      window.updateFixture.failure = 'link_relay_desktop';
+    });
+    await linkPhone.focus();
+    await settings.keyboard.press('Enter');
+    if (resume) await setSettingsHidden(true);
+    await settings.clock.runFor(65_000);
+    if (resume) {
+      await setSettingsHidden(false);
+      assert.equal(await settings.locator('#relay-invite').isVisible(), false, '刷新尚未结束，恢复前台也要撤下旧码');
+      assert.equal(await copyRelay.isVisible(), false);
+      assert.equal(await linkPhone.isDisabled(), true);
+      assert.match(await inviteNotice.innerText(), /正在打开二维码/);
+    }
+    await settings.evaluate(() => window.updateFixture.finish());
+    assert.equal(await statusCount(), beforePoll, '过期处理不在生成期间或失败后另发确认');
+    assert.equal(await inviteCount(), beforeRenewal + 1);
+    assert.equal(await settings.evaluate(() => document.activeElement.id), 'link-phone');
+    assert.equal(await copyRelay.isVisible(), false);
+    assert.match(await inviteResult.innerText(), /二维码已过期/);
+    assert.equal(await inviteNotice.innerText(), '合成二维码生成失败', '旧码过期不能覆盖刷新失败');
+    await settings.clock.runFor(2500);
+    assert.equal(await statusCount(), beforePoll + 1);
+    assert.equal(await inviteNotice.isVisible(), true);
+    await settings.keyboard.press('Enter');
+    await copyRelay.waitFor();
+    assert.equal(await inviteCount(), beforeRenewal + 2);
+    assert.equal(await statusCount(), beforePoll + 2);
+    assert.equal(await inviteNotice.isVisible(), false);
+    assert.equal(await inviteResult.isVisible(), false);
+  }
+  results.push({ id: 'HOST-062', scenario: 'expired-qr-during-renewal-keeps-progress-error-and-explicit-retry', status: 'passed' });
+
+  for (const expired of [true, false]) {
+    const beforeConfirm = await statusCount();
+    const beforeGenerate = await inviteCount();
+    await settings.evaluate(() => { window.updateFixture.hold = 'status'; });
+    await linkPhone.focus();
+    await settings.keyboard.press('Enter');
+    assert.equal(await statusCount(), beforeConfirm + 1);
+    assert.equal(await inviteResult.isVisible(), false);
+    if (expired) {
+      await settings.clock.runFor(65_000);
+    } else {
+      await setSettingsHidden(true);
+      await settings.evaluate(() => { window.updateFixture.status.relay.linkExpiresAt = null; });
+      await setSettingsHidden(false);
+      assert.equal(await statusCount(), beforeConfirm + 2);
+    }
+    await settings.evaluate(() => window.updateFixture.finish());
+    assert.equal(await inviteResult.isVisible(), true);
+    assert.match(await inviteResult.innerText(), expired ? /二维码已过期/ : /二维码已失效/);
+    assert.equal(await settings.locator('#relay-invite').isVisible(), false);
+    assert.equal(await copyRelay.isVisible(), false);
+    assert.equal(await linkPhone.isEnabled(), true);
+    assert.equal(await settings.evaluate(() => document.activeElement.id), 'link-phone');
+    await settings.clock.runFor(2500);
+    assert.equal(await statusCount(), beforeConfirm + (expired ? 2 : 3));
+    assert.equal(await inviteCount(), beforeGenerate + 1, '确认已失效时不自动重新生成');
+    await settings.keyboard.press('Enter');
+    await copyRelay.waitFor();
+    assert.equal(await inviteCount(), beforeGenerate + 2);
+    assert.equal(await inviteResult.isVisible(), false);
+  }
+  results.push({ id: 'HOST-063', scenario: 'first-qr-confirmation-after-expiry-or-invalidation-explains-explicit-retry', status: 'passed' });
+
+  await settings.setViewportSize({ width: 874, height: 288 });
+  await general.click();
+  const longStartupError = '合成登录启动写入失败：' + 'x'.repeat(2048);
+  for (const readFails of [false, true]) {
+    const before = (await startupCalls()).length;
+    await settings.evaluate(message => { window.updateFixture.failureMessage = message; }, longStartupError);
+    await startFailedWrite();
+    await settings.evaluate(fail => {
+      if (fail) window.updateFixture.failure = 'get_autostart';
+      window.updateFixture.finish();
+    }, readFails);
+    assert.equal(await settings.evaluate(() => document.activeElement.id), readFails ? 'retry-autostart' : 'launch-on-login');
+    assert.ok((await startupHint.textContent()).includes(longStartupError));
+    assert.equal(await startupHint.evaluate(focusAndErrorVisible), true, '短窗中开关或重试入口与错误首行同时可见');
+    await startupHint.click({ position: { x: 8, y: 8 } });
+    assert.equal(await startupSwitch.isChecked(), false);
+    assert.deepEqual((await startupCalls()).slice(before), [true, 'read'], '点击错误文字不切换系统自启');
+    if (readFails) {
+      await retryStartup.click();
+      assert.equal(await startupHint.isVisible(), false);
+      assert.deepEqual((await startupCalls()).slice(before), [true, 'read', 'read']);
+    }
+  }
+  await settings.locator('#startup-title').click();
+  assert.equal(await startupSwitch.isChecked(), true, '标题仍属于开关的点击范围');
+  results.push({ id: 'HOST-064', scenario: 'autostart-long-errors-keep-controls-visible-and-do-not-toggle-login', status: 'passed' });
+
+  await settings.locator('#open-home').click();
+  await settings.evaluate(() => {
+    window.updateFixture.status.sync = { state: 'error', message: '合成重开提示', restartRequired: true };
+  });
+  await settings.clock.runFor(2500);
+  assert.equal(await restartDialog.isVisible(), false, '已确认的提醒只手动打开');
+  const beforeManual = (await panelRequests()).length;
+  for (const connected of [false, true]) {
+    await reconnect.focus();
+    await settings.keyboard.press('Enter');
+    await restartDialog.waitFor();
+    if (connected) {
+      await settings.evaluate(() => { window.updateFixture.status.sync = { state: 'connected', message: '已连接' }; });
+      await settings.clock.runFor(2500);
+      assert.equal(await reconnect.isVisible(), false);
+    }
+    await settings.keyboard.press(connected ? 'Escape' : 'Enter');
+    await restartDialog.waitFor({ state: 'hidden' });
+    await settings.locator(connected ? '#connection-summary:focus' : '#retry-sync:focus').waitFor();
+    assert.equal((await panelRequests()).length, beforeManual);
+  }
+  assert.equal(await settings.evaluate(() => window.updateFixture.calls.includes('retry_sync')), false);
+  results.push({ id: 'HOST-065', scenario: 'manual-reminder-restores-button-or-summary-after-connection-recovery', status: 'passed' });
   await settingsContext.close();
 
   assert.deepEqual(errors, [], '桌面更新页面不能产生未处理异常');

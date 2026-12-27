@@ -24,13 +24,14 @@ document.querySelector('#app')!.insertAdjacentHTML('beforeend', `
       </aside>
       <div class="settings-content">
     <div id="connection-page" class="settings-panel" hidden>
-      <p class="connection-summary" role="status"><span id="connection-dot" class="status-dot" aria-hidden="true"></span><span id="connection-summary">正在读取…</span></p>
+      <p class="connection-summary" role="status"><span id="connection-dot" class="status-dot" aria-hidden="true"></span><span id="connection-summary" tabindex="-1">正在读取…</span></p>
       <section id="relay-access" class="relay-access" aria-labelledby="connect-title" data-feedback>
         <div class="connect-copy">
           <h1 id="connect-title" tabindex="-1">手机绑定</h1>
           <p id="connect-description" class="connect-description">正在读取连接配置…</p>
           <div class="connect-actions"><button id="link-phone" class="primary-button" type="button" disabled>添加手机</button><button id="copy-relay" class="quiet-button" type="button" hidden>复制连接链接</button></div>
           <p id="invite-hint" class="hint" hidden>手机网页 <strong id="mobile-address"></strong></p>
+          <p id="invite-result" class="hint" role="status" hidden></p>
         </div>
         <div class="connection-stage">
           <div id="pair-art" class="pair-art" aria-hidden="true"><span class="phone-symbol"></span></div>
@@ -39,7 +40,7 @@ document.querySelector('#app')!.insertAdjacentHTML('beforeend', `
         <p id="notice" class="notice" role="status" hidden></p>
       </section>
       <section class="phones-section" aria-labelledby="phones-title" data-feedback>
-        <div class="section-heading"><h2 id="phones-title">已配对手机</h2><span id="phone-count" class="phone-count"></span></div>
+        <div class="section-heading"><h2 id="phones-title" tabindex="-1">已配对手机</h2><span id="phone-count" class="phone-count"></span></div>
         <div id="relay-no-phones" class="phones-empty" hidden><span class="phone-symbol" aria-hidden="true"></span><p><strong>暂无已配对手机</strong></p></div>
         <div id="relay-phones"></div>
       </section>
@@ -60,11 +61,19 @@ document.querySelector('#app')!.insertAdjacentHTML('beforeend', `
               <div class="settings-field"><div><label for="relay-url">云连接地址</label><p class="hint">手机访问的网页地址</p></div><div><input id="relay-url" type="url" placeholder="https://mobile.example.com" autocomplete="off" spellcheck="false" aria-describedby="relay-url-hint"><p id="relay-url-hint" class="hint">本机聊天无需配置。清空并保存可关闭云连接。</p></div></div>
             </div>
             <button id="save-relay" class="primary-button" type="submit" disabled>保存连接</button>
+            <p id="relay-notice" class="notice" role="status" hidden></p>
           </form>
         </section>
         <section id="settings-general" class="settings-panel" aria-labelledby="general-title" hidden>
           <header class="settings-heading"><h2 id="general-title">通用</h2></header>
-          <div class="settings-group"><label class="startup-row" for="launch-on-login"><span><strong id="startup-title">登录时启动</strong><span id="startup-hint" class="hint" hidden></span></span><span class="startup-switch"><input id="launch-on-login" type="checkbox" role="switch" aria-labelledby="startup-title" aria-describedby="startup-hint" disabled><span class="startup-track" aria-hidden="true"></span></span></label><button id="retry-autostart" class="quiet-button" type="button" hidden>重试读取</button></div>
+          <div class="settings-group">
+            <label class="startup-row" for="launch-on-login">
+              <strong id="startup-title">登录时启动</strong>
+              <span class="startup-switch"><input id="launch-on-login" type="checkbox" role="switch" aria-labelledby="startup-title" aria-describedby="startup-hint" disabled><span class="startup-track" aria-hidden="true"></span></span>
+            </label>
+            <button id="retry-autostart" class="quiet-button" type="button" aria-describedby="startup-hint" hidden>重试读取</button>
+            <p id="startup-hint" class="hint" hidden></p>
+          </div>
         </section>
         <section id="settings-appearance" class="settings-panel" aria-labelledby="appearance-title" hidden>
           <header class="settings-heading"><h2 id="appearance-title">外观</h2></header>
@@ -103,8 +112,9 @@ renderIcon(h(Monitor, { size: 28 }), document.querySelector('.monitor-symbol')!)
 const reminder = element<HTMLDialogElement>('restart-reminder');
 const reminderKey = 'codex-mobile-desktop-restart-notice';
 const pairedDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const copyRelay = button('copy-relay');
 let state: Status | undefined;
-let relayPairing: RelayPairing | undefined;
+let relayPairing: (RelayPairing & { confirmation: 'pending' | 'failed' | 'confirmed' }) | undefined;
 let inviteVisible = false;
 let invitedPhoneCount = 0;
 let phoneRows = '';
@@ -115,8 +125,7 @@ let autostartPending = false;
 let autostartReadFailed = false;
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
-function feedback(text: string, error = false) {
-  const notice = element('notice');
+function feedback(text: string, error = false, notice = element('notice')) {
   if (notice.textContent === text && notice.classList.contains('error-text') === error) return;
   notice.textContent = text;
   notice.hidden = !text;
@@ -125,7 +134,6 @@ function feedback(text: string, error = false) {
     notice.getAnimations().forEach(animation => animation.cancel());
     notice.animate([{ opacity: .35, transform: reducedMotion.matches ? 'none' : 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { duration: reducedMotion.matches ? 100 : 200, easing: 'cubic-bezier(.16,1,.3,1)' });
   }
-  if (error) notice.scrollIntoView({ block: 'nearest', behavior: 'instant' });
 }
 function errorMessage(error: unknown) {
   if (typeof error === 'object' && error && 'message' in error) return String(error.message);
@@ -139,40 +147,66 @@ async function showRestartReminder() {
   if (element('management').hidden) await showPage('home');
   // 先让设置页或操作按钮恢复焦点，关闭提醒时才能回到原位。
   await nextTick();
-  if (!reminder.open) reminder.showModal();
+  if (element('management').hidden || !state?.sync.restartRequired || reminder.open) return;
+  const trigger = document.activeElement;
+  if (trigger?.closest('#connection-issues')) {
+    reminder.addEventListener('close', () => {
+      if (document.activeElement === document.body && trigger.closest('[hidden]')) element('connection-summary').focus();
+    }, { once: true });
+  }
+  reminder.showModal();
 }
 function renderAutostart() {
   const toggle = field('launch-on-login');
   const retry = button('retry-autostart');
-  toggle.disabled = busy || autostartPending || startupEnabled === undefined;
-  retry.hidden = !autostartReadFailed;
-  retry.disabled = busy || autostartPending;
-  if (!autostartPending && startupEnabled !== undefined) toggle.checked = startupEnabled;
+  const locked = busy || autostartPending;
+  toggle.toggleAttribute('disabled', locked || startupEnabled === undefined);
+  retry.toggleAttribute('hidden', !autostartReadFailed);
+  retry.toggleAttribute('disabled', locked);
+  if (!autostartPending && startupEnabled !== undefined && toggle.checked !== startupEnabled) {
+    toggle.checked = startupEnabled;
+  }
 }
 function currentInvitation() {
-  if (relayPairing && state?.relay.linkExpiresAt === relayPairing.expiresAt && relayPairing.expiresAt > Date.now()) return relayPairing;
+  if (relayPairing?.confirmation === 'confirmed' && state?.relay.linkExpiresAt === relayPairing.expiresAt && relayPairing.expiresAt > Date.now()) return relayPairing;
 }
 function renderInvitation(relay: Status['relay']) {
   const invitation = !!currentInvitation();
-  const restorePairingFocus = inviteVisible && !invitation && document.activeElement === button('copy-relay');
-  statusText('link-phone', !relay.url ? '设置网页地址' : invitation ? '刷新二维码' : '生成二维码');
-  button('link-phone').disabled = busy;
-  element('pair-art').hidden = invitation;
-  element('invite-hint').hidden = !invitation;
-  button('copy-relay').disabled = busy;
-  button('copy-relay').hidden = !invitation;
-  element('relay-invite').hidden = !invitation;
-  if (restorePairingFocus) button('link-phone').focus();
-  if (inviteVisible && !invitation && relayPairing && !busy) {
-    element('relay-access').append(element('notice'));
-    feedback(relay.linkExpiresAt === relayPairing.expiresAt || relayPairing.expiresAt <= Date.now()
+  const restorePairingFocus = inviteVisible && !invitation && document.activeElement === copyRelay;
+  const confirming = relayPairing?.confirmation === 'pending';
+  const action = !relay.url ? '设置网页地址' : invitation ? '刷新二维码' : '生成二维码';
+  statusText('link-phone', confirming ? '正在确认…' : action);
+  const linkPhone = button('link-phone');
+  linkPhone.toggleAttribute('disabled', busy);
+  const ariaDisabled = confirming ? 'true' : null;
+  if (linkPhone.ariaDisabled !== ariaDisabled) linkPhone.ariaDisabled = ariaDisabled;
+  copyRelay.toggleAttribute('disabled', busy || copyRelay.hasAttribute('aria-busy'));
+  if (inviteVisible !== invitation) {
+    element('pair-art').hidden = invitation;
+    element('invite-hint').hidden = !invitation;
+    copyRelay.hidden = !invitation;
+    element('relay-invite').hidden = !invitation;
+    if (restorePairingFocus) linkPhone.focus();
+  }
+  const result = element('invite-result');
+  if (inviteVisible !== invitation || (!relayPairing && !result.hidden)) {
+    result.hidden = true;
+    result.classList.remove('error-text');
+  }
+  // 首次确认可能晚于有效期，尚未显示过二维码也要说明结果。
+  if (!invitation && relayPairing?.confirmation === 'confirmed' && result.hidden) {
+    const expired = relay.linkExpiresAt === relayPairing.expiresAt || relayPairing.expiresAt <= Date.now();
+    if (!expired && element('notice').parentElement === element('relay-access')) feedback('');
+    result.textContent = expired
       ? '二维码已过期，可重新生成。'
-      : relay.phones.length > invitedPhoneCount ? '手机配对成功。' : '二维码已失效，可重新生成。');
+      : relay.phones.length > invitedPhoneCount ? '手机配对成功。' : '二维码已失效，可重新生成。';
+    result.hidden = false;
   }
   inviteVisible = invitation;
 }
-function render(statusChanged = false) {
+function render(statusChanged = false, previousRelease?: Status['release']) {
   if (!state) return;
+  const focused = document.activeElement;
   const running = state.service.running;
   const synced = state.sync.state === 'connected';
   const partial = state.sync.state === 'partial';
@@ -181,14 +215,18 @@ function render(statusChanged = false) {
   const syncError = !restartRequired && state.sync.state === 'error' ? state.sync.message : '';
   const syncLabel = restartRequired ? '等待 Codex 重开' : launching ? '正在连接…' : synced ? '已连接' : partial ? '文字已连接' : '等待 Codex 连接';
   statusText('service-state', running ? '正在运行' : state.service.error ? '启动失败' : '已停止');
-  element('service-issue').hidden = running;
-  element('sync-issue').hidden = !running || synced;
-  element('background-hint').hidden = !running;
+  element('service-issue').toggleAttribute('hidden', running);
+  element('sync-issue').toggleAttribute('hidden', !running || synced);
+  element('background-hint').toggleAttribute('hidden', !running);
   statusText('sync-state', state.sync.state === 'history-only' || partial ? state.sync.message : syncError ? '未连接' : syncLabel);
   statusText('retry-sync', restartRequired ? '查看提醒' : '重新连接');
-  element('sync-error').hidden = !syncError;
+  element('sync-error').toggleAttribute('hidden', !syncError);
   statusText('sync-error', syncError);
-  element('service-error').hidden = !state.service.error;
+  const notice = element('notice');
+  if (state.service.error && notice.parentElement === element('service-issue') && notice.textContent === state.service.error) {
+    feedback('');
+  }
+  element('service-error').toggleAttribute('hidden', !state.service.error);
   statusText('service-error', state.service.error || '');
   statusText('version', `v${state.version}`);
   const settings = state.updateSettings;
@@ -196,20 +234,24 @@ function render(statusChanged = false) {
   statusText('update-status', state.update.message || mode);
   if (state.update.phase === 'checking' && button('check-update').getAttribute('aria-busy') === 'true') feedback(state.update.message);
   element('update-status').classList.toggle('error-text', state.update.phase === 'error');
-  element('release-preview').hidden = !state.release;
-  if (state.release) {
-    statusText('release-title', 'v' + state.release.version + ' 更新内容');
-    statusText('release-notes', state.release.notes || '该版本未提供更新说明。');
-    statusText('release-date', state.release.publishedAt ? '发布于 ' + new Date(state.release.publishedAt).toLocaleDateString() : '');
-    element('release-date').hidden = !state.release.publishedAt;
+  const release = state.release;
+  element('release-preview').toggleAttribute('hidden', !release);
+  if (release) {
+    if (release.version !== previousRelease?.version) statusText('release-title', 'v' + release.version + ' 更新内容');
+    if (release.notes !== previousRelease?.notes) statusText('release-notes', release.notes || '该版本未提供更新说明。');
+    if (release.publishedAt !== previousRelease?.publishedAt) {
+      statusText('release-date', release.publishedAt ? '发布于 ' + new Date(release.publishedAt).toLocaleDateString() : '');
+      element('release-date').toggleAttribute('hidden', !release.publishedAt);
+    }
   }
   statusText('apply-update', state.update.version ? '安装 v' + state.update.version + ' 并重启' : '安装并重启');
-  button('toggle-service').disabled = busy || launching;
-  element('sync-actions').hidden = !running || synced || launching;
-  button('retry-sync').disabled = busy || launching;
-  button('check-update').disabled = busy || settings.mode === 'source' || state.update.phase === 'checking' || state.update.phase === 'applying';
-  button('apply-update').hidden = state.update.phase !== 'ready';
-  button('apply-update').disabled = busy;
+  button('toggle-service').toggleAttribute('disabled', busy || launching);
+  element('sync-actions').toggleAttribute('hidden', !running || synced || launching);
+  button('retry-sync').toggleAttribute('disabled', busy || launching);
+  button('check-update').toggleAttribute('disabled', busy || settings.mode === 'source' || state.update.phase === 'checking' || state.update.phase === 'applying');
+  const applyUpdate = button('apply-update');
+  applyUpdate.toggleAttribute('hidden', state.update.phase !== 'ready');
+  applyUpdate.toggleAttribute('disabled', busy);
   renderAutostart();
   if (restartRequired && !busy && !openingWorkspace.value && !reminder.open && !localStorage.getItem(reminderKey)) {
     void showRestartReminder();
@@ -220,25 +262,44 @@ function render(statusChanged = false) {
     offline: '暂未连接，正在重连',
   })[relay.state]);
   const relayIssue = !!relay.url && ['connecting', 'offline', 'stopped'].includes(relay.state);
-  element('relay-issue').hidden = !relayIssue;
-  element('connection-issues').hidden = running && synced && !relayIssue;
+  element('relay-issue').toggleAttribute('hidden', !relayIssue);
+  element('connection-issues').toggleAttribute('hidden', running && synced && !relayIssue);
   // 本地切换确认按钮或忙碌状态时，不能用上次的连接结果清除读取错误。
   if (statusChanged) {
+    if (relayPairing) relayPairing.confirmation = 'confirmed';
     element('connection-dot').classList.toggle('connected', running && synced);
     statusText('connection-summary', !running ? '本机连接服务未启动' : !synced ? syncLabel : '本机已连接');
+    if (focused?.closest('#connection-issues') && focused.closest('[hidden]')) element('connection-summary').focus();
     element('connect-description').classList.remove('error-text');
     statusText('connect-description', relay.url ? '用手机网页的「添加电脑」扫描二维码。确认绑定后，本机可使用账号中的其他电脑。' : '需要从其他设备访问本机时，再设置云连接。本机聊天始终直接连接。');
   }
-  button('save-relay').disabled = busy;
+  const saveRelay = button('save-relay');
+  saveRelay.toggleAttribute('disabled', busy);
   renderWorkspace();
-  for (const id of ['relay-url', 'relay-name']) field(id).disabled = button('save-relay').getAttribute('aria-busy') === 'true';
+  const saving = saveRelay.getAttribute('aria-busy') === 'true';
+  for (const id of ['relay-url', 'relay-name']) field(id).toggleAttribute('disabled', saving);
   renderInvitation(relay);
-  element('relay-no-phones').hidden = relay.phones.length > 0;
+  // 隐藏期间也要撤掉已消失设备的确认，避免同一设备再次出现时直接撤销。
+  if (confirmPhone && !relay.phones.some(phone => phone.id === confirmPhone)) confirmPhone = '';
+  renderPhones(relay);
+}
+function renderPhones(relay: Status['relay']) {
+  const list = element('relay-phones');
+  if (currentSection.value === 'home') renderPhoneRows(list, relay);
+  // 切换分类不打断宿主操作，隐藏的按钮也要随操作完成解锁。
+  const firstRevoke = list.querySelector('button');
+  if (firstRevoke && firstRevoke.disabled !== busy) {
+    for (const action of list.querySelectorAll('button')) {
+      action.disabled = action.name === 'cancel' ? list.hasAttribute('aria-busy') : busy;
+    }
+  }
+}
+function renderPhoneRows(list: HTMLElement, relay: Status['relay']) {
+  element('relay-no-phones').toggleAttribute('hidden', relay.phones.length > 0);
   statusText('phone-count', `${relay.phones.length} 台`);
-  const key = JSON.stringify([relay.phones, confirmPhone, busy]);
+  const key = JSON.stringify([relay.phones, confirmPhone]);
   if (phoneRows !== key) {
     phoneRows = key;
-    const list = element('relay-phones');
     const nameCounts = new Map<string, number>();
     for (const { name } of relay.phones) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
     list.replaceChildren(...relay.phones.map((phone, index) => {
@@ -258,7 +319,6 @@ function render(statusChanged = false) {
       revoke.type = 'button';
       revoke.className = 'quiet-button';
       revoke.textContent = confirmPhone === phone.id ? '确认撤销' : '撤销';
-      revoke.disabled = busy;
       revoke.setAttribute('aria-label', revoke.textContent + ' ' + label.textContent);
       revoke.onclick = () => {
         if (confirmPhone !== phone.id) {
@@ -284,7 +344,7 @@ function render(statusChanged = false) {
         const cancel = document.createElement('button');
         cancel.className = 'quiet-button';
         cancel.textContent = '取消';
-        cancel.disabled = list.getAttribute('aria-busy') === 'true';
+        cancel.name = 'cancel';
         cancel.onclick = () => {
           confirmPhone = '';
           render();
@@ -307,10 +367,26 @@ async function refresh(version?: number) {
     field('relay-url').defaultValue = next.relay.url;
     field('relay-name').defaultValue = next.relay.name;
   }
+  // 手机列表按标识排序，新增设备后同一行号可能已是另一台手机。
+  const focused = document.activeElement;
+  const row = focused?.closest('.phone-row');
+  const list = element('relay-phones');
+  const phone = row && state?.relay.phones[Array.from(list.children).indexOf(row)];
+  const previousRelease = state?.release;
   state = next;
-  render(true);
+  render(true, previousRelease);
+  if (phone && document.activeElement === document.body) {
+    const index = next.relay.phones.findIndex(item => item.id === phone.id);
+    const actions = list.children[index]?.querySelectorAll('button');
+    const actionIndex = focused?.getAttribute('name') === 'cancel' ? 1 : 0;
+    (actions?.[actionIndex] ?? element('phones-title')).focus();
+  }
 }
 function statusFailed(error: unknown) {
+  if (relayPairing?.confirmation === 'pending' && state) {
+    relayPairing.confirmation = 'failed';
+    renderInvitation(state.relay);
+  }
   element('connection-dot').classList.remove('connected');
   statusText('connection-summary', state ? '无法读取桌面状态' : '无法读取桌面状态，将自动重试。');
   element('connect-description').classList.add('error-text');
@@ -319,10 +395,11 @@ function statusFailed(error: unknown) {
 function scheduleStatus(resume = false) {
   window.clearTimeout(statusTimer);
   const version = ++statusVersion;
-  if (document.hidden || (busy && !button('check-update').hasAttribute('aria-busy'))) return;
+  if (document.hidden) return;
   const panelOpen = !element('management').hidden;
   // 后台期间可能已过期，恢复时不用等待宿主返回才能撤下旧二维码。
   if (panelOpen && state && inviteVisible && !currentInvitation()) renderInvitation(state.relay);
+  if (busy && !button('check-update').hasAttribute('aria-busy')) return;
   if (!panelOpen) {
     // 启动或从托盘唤起时，宿主会异步接入。首次提醒未确认时核对一次，仅接入中继续等待。
     const sync = state?.sync.state;
@@ -337,7 +414,7 @@ function scheduleStatus(resume = false) {
     }
     if (version === statusVersion) scheduleStatus();
   }
-  if (resume && panelOpen) void poll();
+  if (panelOpen && (resume || relayPairing?.confirmation === 'pending')) void poll();
   else statusTimer = window.setTimeout(poll, 2500);
 }
 
@@ -345,14 +422,26 @@ const openingWorkspace = ref(false);
 let activeWorkspace: 'local' | 'remote' | undefined;
 function renderWorkspace() {
   button('open-chat').disabled = openingWorkspace.value || button('save-relay').getAttribute('aria-busy') === 'true';
-  element('workspace-feedback').title = element('workspace-feedback').textContent || '';
+  const feedback = element('workspace-feedback');
+  if (feedback.title !== feedback.textContent) feedback.title = feedback.textContent || '';
 }
 
 function workspaceFailed(error: unknown) {
   const feedback = element('workspace-feedback');
+  const focused = document.activeElement;
   feedback.classList.add('error-text');
-  feedback.textContent = errorMessage(error);
-  if (document.activeElement === document.body) feedback.focus();
+  const message = errorMessage(error);
+  if (feedback.textContent !== message) {
+    // 顶部错误会压缩正文，只保住原本可见的焦点，不打断已滚到别处的阅读。
+    const panel = focused?.closest('.settings-content')?.getBoundingClientRect();
+    const rect = panel && focused?.getBoundingClientRect();
+    feedback.textContent = message;
+    feedback.scrollTop = 0;
+    if (panel && rect && rect.top >= panel.top && rect.bottom <= panel.bottom) {
+      focused?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
+  if (focused === document.body) feedback.focus();
 }
 
 async function openWorkspace(destination: { target: 'local'; threadId?: string } | { target: 'remote'; desktopId: string }) {
@@ -382,20 +471,33 @@ async function run(id: string, message: string, action: () => Promise<void>) {
   if (busy) return;
   const previousStatus = state;
   const trigger = element(id);
-  const hadFocus = document.activeElement === trigger;
+  const form = trigger.closest('form');
+  const focusTarget = form?.querySelector<HTMLInputElement>('input:focus') ?? trigger;
+  const hadFocus = document.activeElement === focusTarget;
   busy = true;
   trigger.setAttribute('aria-busy', 'true');
-  trigger.closest('[data-feedback]')?.append(element('notice'));
-  feedback(message);
+  const notice = form?.querySelector<HTMLElement>('.notice') ?? element('notice');
+  trigger.closest('[data-feedback]')?.append(notice);
+  feedback(message, false, notice);
   render();
   scheduleStatus();
-  try { await action(); } catch (error) { feedback(errorMessage(error), true); }
-  finally {
+  try {
+    await action();
+  } catch (error) {
+    // 短窗内首个输入框和表单末尾无法同时显示，错误跟随提交字段。
+    focusTarget.closest('.settings-field')?.append(notice);
+    feedback(errorMessage(error), true, notice);
+    if (!form) notice.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+    else if (document.activeElement === document.body) focusTarget.scrollIntoView({ block: 'center', behavior: 'instant' });
+  } finally {
     busy = false;
     trigger.removeAttribute('aria-busy');
     render(state !== previousStatus);
     scheduleStatus();
-    if (hadFocus && document.activeElement === document.body && trigger.getClientRects().length) trigger.focus();
+    if (hadFocus && document.activeElement === document.body) {
+      if (focusTarget.getClientRects().length) focusTarget.focus();
+      else if (trigger.closest('#connection-issues')) element('connection-summary').focus();
+    }
   }
 }
 const on = (id: string, message: string, action: () => Promise<void>) => button(id).addEventListener('click', () => { void run(id, message, action); });
@@ -445,6 +547,8 @@ async function showPage(page: 'chat' | 'home' | 'usage' | 'settings') {
     renderPage(page);
     element('workspace-feedback').textContent = '';
   } catch (error) {
+    // 启动时还没有可返回的聊天，面板切换失败也要留下可操作的宿主页。
+    if (document.querySelector('.boot')) renderPage('home');
     workspaceFailed(error);
   } finally {
     openingWorkspace.value = false;
@@ -460,35 +564,48 @@ const sections = [
   { key: 'updates', name: '软件更新', icon: RefreshCw },
 ].map(item => ({ ...item, panel: item.panel ?? 'settings-' + item.key }));
 const currentSection = ref('home');
-const orientation = ref<'vertical' | 'horizontal'>('vertical');
-createApp({
-  render: () => h(ToolbarRoot, {
-    class: 'settings-navigation', 'aria-label': '设置分类', orientation: orientation.value,
-  }, () => sections.flatMap(item => [
-    ...(['remote', 'general'].includes(item.key)
-      ? [h('div', { class: 'settings-section-label', 'aria-hidden': true }, item.key === 'remote' ? '连接' : '应用')]
-      : []),
-    h(ToolbarButton, {
-      key: item.key, id: item.id, 'data-setting': item.key, 'aria-controls': item.panel,
-      'aria-current': currentSection.value === item.key ? 'page' : undefined,
-      disabled: openingWorkspace.value, onClick: () => selectSettings(item.key),
-    }, () => [h(item.icon, { 'aria-hidden': true }), h('span', item.name)]),
-  ])),
-}).mount(element('settings-tools'));
-const navigation = element('settings-tools').firstElementChild!;
-function revealSetting(target = navigation.querySelector('[aria-current]')) {
+const settingsTools = element('settings-tools');
+function revealSetting(target = settingsTools.querySelector('[aria-current]')) {
   target?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 function revealFocusedSetting() {
-  revealSetting(navigation.querySelector('button:focus') ?? undefined);
+  revealSetting(settingsTools.querySelector('button:focus') ?? undefined);
 }
-navigation.addEventListener('focusin', revealFocusedSetting);
-new ResizeObserver(() => {
-  orientation.value = getComputedStyle(navigation).display === 'flex' ? 'horizontal' : 'vertical';
-  revealFocusedSetting();
-}).observe(navigation);
+function keepSettingsFocusVisible() {
+  const title = element('settings-title');
+  if (title.getClientRects().length || !element('settings-page').getClientRects().length) return;
+  if (document.activeElement === title || document.activeElement === document.body) button('open-chat').focus();
+}
+function mountSettingsNavigation() {
+  const orientation = ref<'vertical' | 'horizontal'>('vertical');
+  createApp({
+    render: () => h(ToolbarRoot, {
+      class: 'settings-navigation', 'aria-label': '设置分类', orientation: orientation.value,
+    }, () => sections.flatMap(item => [
+      ...(['remote', 'general'].includes(item.key)
+        ? [h('div', { class: 'settings-section-label', 'aria-hidden': true }, item.key === 'remote' ? '连接' : '应用')]
+        : []),
+      h(ToolbarButton, {
+        key: item.key, id: item.id, 'data-setting': item.key, 'aria-controls': item.panel,
+        'aria-current': currentSection.value === item.key ? 'page' : undefined,
+        disabled: openingWorkspace.value, onClick: () => selectSettings(item.key),
+      }, () => [h(item.icon, { 'aria-hidden': true }), h('span', item.name)]),
+    ])),
+  }).mount(settingsTools);
+  const navigation = settingsTools.firstElementChild!;
+  navigation.addEventListener('focusin', revealFocusedSetting);
+  new ResizeObserver(() => {
+    if (element('settings-page').hidden) return;
+    orientation.value = getComputedStyle(navigation).display === 'flex' ? 'horizontal' : 'vertical';
+    keepSettingsFocusVisible();
+    revealFocusedSetting();
+  }).observe(navigation);
+}
 function selectSettings(section: string) {
+  const enteringHome = section === 'home' && currentSection.value !== section;
   currentSection.value = section;
+  if (!settingsTools.firstElementChild) mountSettingsNavigation();
+  if (enteringHome && state) renderPhones(state.relay);
   for (const item of sections) element(item.panel).hidden = item.key !== section;
   usageVisible.value = section === 'usage';
   if (usageVisible.value && !usageMounted) {
@@ -514,30 +631,58 @@ element('relay-form').addEventListener('submit', event => {
     field('relay-url').value = state.relay.url;
     field('relay-name').value = state.relay.name;
     relayPairing = undefined;
-    feedback(state.relay.url ? '云连接已保存。' : '云连接已关闭。');
+    if (element('notice').parentElement === element('relay-access')) feedback('');
+    feedback(state.relay.url ? '云连接已保存。' : '云连接已关闭。', false, element('relay-notice'));
   });
 });
-on('link-phone', '正在打开二维码…', async () => {
-  if (!state?.relay.url) {
-    await showPage('settings');
+button('link-phone').addEventListener('click', () => {
+  if (relayPairing?.confirmation === 'pending') return;
+  const relay = state?.relay;
+  if (!relay?.url) {
     selectSettings('remote');
     field('relay-url').focus();
-    feedback('');
     return;
   }
-  const invite = await request<RelayPairing>('link_relay_desktop');
-  await QRCode.toCanvas(element<HTMLCanvasElement>('relay-qr'), invite.link, { width: 240, margin: 4, errorCorrectionLevel: 'M' });
-  relayPairing = invite;
-  invitedPhoneCount = state?.relay.phones.length || 0;
-  statusText('mobile-address', new URL(invite.link).host);
-  await refresh();
-  feedback('');
+  void run('link-phone', '正在打开二维码…', async () => {
+    const invite = await request<RelayPairing>('link_relay_desktop');
+    // 宿主已替换旧邀请，先收起画布，等状态确认新邀请后再展示。
+    relayPairing = undefined;
+    renderInvitation(relay);
+    await QRCode.toCanvas(element<HTMLCanvasElement>('relay-qr'), invite.link, { width: 240, margin: 4, errorCorrectionLevel: 'M' });
+    relayPairing = { ...invite, confirmation: 'pending' };
+    invitedPhoneCount = relay.phones.length;
+    statusText('mobile-address', new URL(invite.link).host);
+    feedback('');
+  });
 });
-on('copy-relay', '', async () => {
+copyRelay.addEventListener('click', async () => {
+  if (!state) return;
   const invitation = currentInvitation();
-  if (!invitation) throw new Error('请重新生成二维码。');
-  await navigator.clipboard.writeText(invitation.link);
-  feedback('连接链接已复制。');
+  if (!invitation) {
+    renderInvitation(state.relay);
+    return;
+  }
+  // 复制只等待本机剪贴板，保留宿主轮询和其他分类的操作反馈。
+  const hadFocus = document.activeElement === copyRelay;
+  const result = element('invite-result');
+  result.hidden = true;
+  copyRelay.setAttribute('aria-busy', 'true');
+  copyRelay.disabled = true;
+  let failure = '';
+  try {
+    await navigator.clipboard.writeText(invitation.link);
+  } catch (error) {
+    failure = errorMessage(error);
+  }
+  copyRelay.removeAttribute('aria-busy');
+  renderInvitation(state.relay);
+  if (hadFocus && document.activeElement === document.body) {
+    (copyRelay.hidden ? button('link-phone') : copyRelay).focus();
+  }
+  if (currentInvitation() !== invitation) return;
+  result.textContent = failure || '连接链接已复制。';
+  result.classList.toggle('error-text', !!failure);
+  result.hidden = false;
 });
 on('toggle-service', '正在启动连接服务…', async () => {
   state = await request<Status>('start_service');
