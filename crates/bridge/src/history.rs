@@ -891,15 +891,25 @@ impl History {
                     more = true;
                     break;
                 }
-                let text = item.get::<_, String>(2)?;
+                // 借用当前行的 JSON，保留 Row::get 读取 String 时的列类型和 UTF-8 错误。
+                let column = item.get_ref(2)?;
+                let rusqlite::types::ValueRef::Text(raw) = column else {
+                    let name = item.as_ref().column_name(2)?;
+                    let error =
+                        rusqlite::Error::InvalidColumnType(2, name.into(), column.data_type());
+                    return Err(error.into());
+                };
+                let text = std::str::from_utf8(raw).map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(2, column.data_type(), Box::new(err))
+                })?;
                 let ordinal = item.get(1)?;
                 if bytes >= WINDOW_BYTES {
                     // 满额后多读的一行仍要报告列和 JSON 错误，无需再构造摘要和计长。
-                    serde_json::from_str::<Value>(&text)?;
+                    serde_json::from_str::<Value>(text)?;
                     more = true;
                     break;
                 }
-                let value = item_summary(&text, ordinal)?;
+                let value = item_summary(text, ordinal)?;
                 let size = json_byte_len(&value);
                 if bytes > 0 && bytes + size > WINDOW_BYTES {
                     more = true;
