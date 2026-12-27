@@ -1,6 +1,7 @@
 use crate::{
     auth::RelayPhone,
     paths::{read_json_optional, write_private},
+    state::select,
     BridgeError, Result,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -324,6 +325,28 @@ impl Notifications {
             .await;
         }
     }
+    // 窗口外的轮次也可能刚结束，裁剪前只保留通知需要的字段。
+    pub(crate) fn observation_snapshot(snapshot: &Value) -> Value {
+        let mut observation = select(snapshot, &["connection"]);
+        observation["thread"] = select(&snapshot["thread"], &["id", "title", "threadSource"]);
+        observation["turns"] = Value::Array(
+            snapshot["turns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|turn| {
+                    let mut state = select(turn, &["id", "status"]);
+                    // notify 只区分错误是否为空，无需保留错误详情。
+                    if !turn["error"].is_null() {
+                        state["error"] = Value::Bool(true);
+                    }
+                    state
+                })
+                .collect(),
+        );
+        observation
+    }
+
     pub async fn observe(&self, snapshot: &Value) {
         if snapshot["connection"] != "live"
             || snapshot["thread"]["threadSource"] == "subagent"

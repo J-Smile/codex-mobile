@@ -1665,7 +1665,8 @@ impl Bridge {
                     if sender.send(Ok(event("snapshot",&snapshot))).await.is_err(){break;}
                     needs_baseline=false;previous_revision=view.revision;text_positions=text_positions_for_snapshot(&snapshot);previous=Arc::new(snapshot);continue;
                 }
-                let notification_snapshot = item_window.then(|| Arc::new(snapshot.clone()));
+                let notification_snapshot = item_window
+                    .then(|| Arc::new(Notifications::observation_snapshot(&snapshot)));
                 if item_window {
                     if let Some(files) = &mut changed_files {
                         for turn in snapshot["turns"].as_array().into_iter().flatten() {

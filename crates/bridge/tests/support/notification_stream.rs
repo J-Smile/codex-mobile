@@ -1185,6 +1185,40 @@ async fn slow_push_does_not_block_next_turn_or_queue_and_survives_stream_close()
     push_server.abort();
 }
 
+#[test]
+fn notification_snapshot_keeps_turns_outside_the_item_window_without_bodies() {
+    let snapshot = json!({
+        "connection":"live",
+        "thread":{"id":"chat","title":"长聊天","threadSource":"user","preview":"正文预览"},
+        "queue":[{"text":"排队正文"}],
+        "turns":[
+            {"id":"done","status":"completed","error":null,"items":[{"id":"a","text":"正文"}]},
+            {"id":"failed","status":"failed","items":[{"id":"b","output":"工具输出"}]},
+            {"id":"error","status":"completed","error":{"message":"错误详情"},"items":[{"id":"c"}]},
+            {"id":"active","status":"inProgress","items":[
+                {"id":"d","type":"commandExecution","output":"x".repeat(crate::state::WINDOW_BYTES)}
+            ]}
+        ]
+    });
+    let observation = Notifications::observation_snapshot(&snapshot);
+    let window = crate::state::ItemWindow::default().snapshot(snapshot, None);
+    assert_eq!(window["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(window["turns"][0]["id"], "active");
+    assert_eq!(
+        observation,
+        json!({
+            "connection":"live",
+            "thread":{"id":"chat","title":"长聊天","threadSource":"user"},
+            "turns":[
+                {"id":"done","status":"completed"},
+                {"id":"failed","status":"failed"},
+                {"id":"error","status":"completed","error":true},
+                {"id":"active","status":"inProgress"}
+            ]
+        })
+    );
+}
+
 #[tokio::test]
 async fn subagent_completion_is_silent_in_live_and_history_notifications() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1236,9 +1270,11 @@ async fn subagent_completion_is_silent_in_live_and_history_notifications() {
         assert_eq!(metadata["threadSource"], json!(source));
         for status in ["completed", "failed"] {
             let mut snapshot = json!({"connection":"live","thread":metadata,"turns":[{"id":status,"status":"inProgress"}]});
-            notices.observe(&snapshot).await;
+            let initial = Notifications::observation_snapshot(&snapshot);
+            notices.observe(&initial).await;
             snapshot["turns"][0]["status"] = json!(status);
-            notices.observe(&snapshot).await;
+            let finished = Notifications::observation_snapshot(&snapshot);
+            notices.observe(&finished).await;
             notices.observe(&snapshot).await;
             history
                 .execute(
