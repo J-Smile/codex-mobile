@@ -423,8 +423,9 @@ const contextOpen = ref(false);
 const contextSearchFirst = ref(true);
 const delegationOpen = ref(false);
 const delegationError = ref('');
-const delegationSource = ref('');
-const delegationParts = computed(() => splitDraftContext(delegationSource.value));
+const delegationParts = shallowRef<ReturnType<typeof splitDraftContext> & { prompt: string }>({
+  prompt: '', text: '', contexts: [],
+});
 let delegationRevision = 0;
 const interactions = ref<PendingInteraction[]>([]);
 const interactionReplies = ref(new InteractionReplyState());
@@ -2234,7 +2235,9 @@ function openDelegation() {
   if (!capabilities.value.send || !capabilities.value.delegation) return;
   markDelegationEdited();
   composerMenu.value = false;
-  delegationSource.value = draft.value;
+  // 清稿按原文比对，直接粘贴的引用可能使用 CRLF 或没有分隔空行。
+  const { text, contexts } = draftParts.value;
+  delegationParts.value = { prompt: draft.value, text, contexts };
   delegationError.value = '';
   delegationOpen.value = true;
 }
@@ -2367,11 +2370,12 @@ async function delegate(request: DelegationRequest) {
   const revision = delegationRevision;
   const isCurrent = () => selectedId.value === threadId && delegationOpen.value && revision === delegationRevision;
   const images = attachments.readyImages(threadId);
-  const sent = captureDraft(images, delegationSource.value);
+  const original = delegationParts.value;
+  const sent = captureDraft(images, original.prompt);
   delegationError.value = '';
   notice.value = '';
   try {
-    const queued = await sendMessage(composeDraftContext(delegationParts.value.contexts, request.prompt) + sent.annotations, request.mode, images, sent.selection, request.mode === 'now');
+    const queued = await sendMessage(composeDraftContext(original.contexts, request.prompt) + sent.annotations, request.mode, images, sent.selection, request.mode === 'now');
     const textBeforeClear = isCurrent() ? draftText.value : '';
     clearSubmittedDraft(sent);
     if (isCurrent()) {

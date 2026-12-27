@@ -152,7 +152,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
     sessionStorage: { setItem() {} },
     pendingMessages: ref([]), interactions: ref([]), error: ref(''), connectionError: ref(''), catalogError: ref(''),
     newChat: ref(false), navigationOpen: ref(false), usageOpen: ref(false), usagePresented: ref(false), searchOpen: ref(false), returnToSearch: ref(false), searchAutofocus: ref(false), stickToBottom: ref(false), newOutput: ref(false),
-    delegationOpen: ref(false), delegationError: ref(''), delegationSource: ref('未发送的草稿'), contextOpen: ref(false), sendMenu: ref(false), chatMenu: ref(false),
+    delegationOpen: ref(false), delegationError: ref(''), contextOpen: ref(false), sendMenu: ref(false), chatMenu: ref(false),
     composerMenu: ref(false), notice: ref(''),
     booting: ref(false), managementOpen: ref(false), settingsOpen: ref(false), updateSettingsOpen: ref(false), goalOpen: ref(false), modeBusy: ref(false),
     scanOpen: ref(false), filterOpen: ref(false), projectPickerOpen: ref(false), queueBusy: ref(false),
@@ -230,7 +230,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   bindings.submissions = submissions;
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), script
-    + '\nreturn { ' + [...methods].join(', ') + ', view, usagePaused, managementThread, managementPending, canReplyToInteraction, reviewRequests, reviewTarget, reviewedFile, quoteSources, normalCatalog, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, draftText, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, currentOperation, conversationHistory, capture: conversationHistory.capture };')(...Object.values(bindings)));
+    + '\nreturn { ' + [...methods].join(', ') + ', view, usagePaused, managementThread, managementPending, canReplyToInteraction, reviewRequests, reviewTarget, reviewedFile, quoteSources, normalCatalog, delegationParts, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, draftParts, draftText, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, currentOperation, conversationHistory, capture: conversationHistory.capture };')(...Object.values(bindings)));
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
@@ -1773,7 +1773,7 @@ test('即时委派改排队后再次未送达，只显示本次错误，重开�
   app.draft.value = '新主草稿';
   app.openDelegation();
   assert.equal(app.delegationOpen.value, true);
-  assert.equal(app.delegationSource.value, '新主草稿');
+  assert.equal(app.delegationParts.value.prompt, '新主草稿');
   assert.equal(app.delegationError.value, '');
   assert.equal(app.submissions.notDispatched.has('child'), true);
   const posts = app.submissions.calls.filter(call => call.method === 'POST');
@@ -1800,7 +1800,7 @@ test('仅凭拒绝文本不能重发结果未知的委派，其他聊天仍可�
   assert.equal(app.delegationUnavailable.value, reason);
   assert.equal(app.delegationError.value, reason);
   assert.equal(app.delegationOpen.value, true);
-  assert.equal(app.delegationSource.value, draft);
+  assert.equal(app.delegationParts.value.prompt, draft);
   assert.equal(app.draft.value, draft);
   app.selectedId.value = 'other';
   await nextTick();
@@ -1832,7 +1832,7 @@ test('连接核对时直接提交委派仍被拦截，恢复后只在手动重�
   assert.equal(app.delegationUnavailable.value, '');
   assert.deepEqual(calls, []);
   assert.equal(app.delegationOpen.value, true);
-  assert.equal(app.delegationSource.value, original);
+  assert.equal(app.delegationParts.value.prompt, original);
   assert.equal(app.draft.value, original);
 
   await app.delegate(task);
@@ -1846,6 +1846,34 @@ test('连接核对时直接提交委派仍被拦截，恢复后只在手动重�
   assert.equal(app.delegationOpen.value, false);
   assert.equal(app.draft.value, '');
 });
+
+for (const timing of ['提交前', '提交后']) {
+  test(`委派复用直接粘贴的 CRLF 长引用，主稿${timing}改后还原时${timing === '提交前' ? '清稿' : '保稿'}`, async t => {
+    const app = fixture(t, () => ({ queued: false }));
+    app.capabilities.value.delegation = true;
+    const references = Array.from({ length: 64 }, (_, i) => '[讨论 ' + i + '](codex://threads/topic-' + i + ')');
+    const original = [...references, '第一行', '第二行'].join('\r\n');
+    app.draft.value = original;
+    const { contexts } = app.draftParts.value;
+    app.openDelegation();
+    assert.equal(app.delegationParts.value.contexts, contexts);
+    assert.equal(app.delegationParts.value.text, '第一行\r\n第二行');
+
+    function editAndRestore() {
+      app.draft.value = '临时改稿';
+      app.draft.value = original;
+    }
+    const prompt = delegationPrompt('面板改写的任务');
+    if (timing === '提交前') editAndRestore();
+    const pending = app.delegate({ prompt, mode: 'now' });
+    if (timing === '提交后') editAndRestore();
+    await pending;
+
+    assert.equal(app.submissions.calls[0].body.prompt, references.join('\n') + '\n\n' + prompt);
+    assert.equal(app.delegationOpen.value, false);
+    assert.equal(app.draft.value, timing === '提交前' ? '' : original);
+  });
+}
 
 test('委派按本次图片和模型投递，保留后来输入，入队不显示重复提示', async t => {
   const calls = [];

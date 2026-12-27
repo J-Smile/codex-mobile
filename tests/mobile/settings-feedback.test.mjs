@@ -62,7 +62,7 @@ function delegationFixture(t, respond) {
   const fields = new Set(['pendingSends', 'sending', 'resuming', 'newChat', 'composerMenu', 'notice', 'pendingMessages',
     'draftKey', 'draft', 'draftEdits', 'draftParts', 'draftText', 'contextOpen', 'attachments', 'modelSelection',
     'error', 'directSubagentInputError', 'subagentInputRejected',
-    'canReference', 'canDelegate', 'delegationOpen', 'delegationSource', 'delegationParts', 'delegationError', 'delegationRevision', 'delegationUnavailable']);
+    'canReference', 'canDelegate', 'delegationOpen', 'delegationParts', 'delegationError', 'delegationRevision', 'delegationUnavailable']);
   const script = stripTypeScriptTypes(ast.statements.filter(node => ts.isFunctionDeclaration(node)
     ? methods.has(node.name?.text)
     : ts.isVariableStatement(node) && node.declarationList.declarations.some(entry =>
@@ -72,7 +72,8 @@ function delegationFixture(t, respond) {
   const submissions = submissionFixture(t, respond, [], key => page.submissionContext(key));
   submissions.operationsReady.value = true;
   const bindings = {
-    ref: vue.ref, computed: vue.computed, nextTick: vue.nextTick, watch: vue.watch, composeDraftContext, splitDraftContext, submissions,
+    ref: vue.ref, shallowRef: vue.shallowRef, computed: vue.computed, nextTick: vue.nextTick, watch: vue.watch,
+    composeDraftContext, splitDraftContext, submissions,
     selectedId: vue.ref('parent'), drafts: vue.reactive({ parent: '原稿' }), modelDrafts: {}, streamStatus: vue.ref('connected'), authenticated: vue.ref(true),
     capabilities: vue.ref({ native: true, send: true, delegation: true, images: true, queue: true, contextReferences: true }), firstTurnPending: vue.ref(false),
     voice: { busy: vue.ref(false) }, useImageAttachments, shortcuts: { consume() {} }, scrollBottom() {}, resizeComposer() {},
