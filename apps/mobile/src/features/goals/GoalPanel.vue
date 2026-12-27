@@ -242,6 +242,10 @@ watch(feedback, message => {
 }, { flush: 'post' });
 onBeforeUnmount(() => reader?.abort());
 
+function preventRepeatedEnter(event: KeyboardEvent) {
+  if (event.repeat && !event.isComposing && event.keyCode !== 229) event.preventDefault();
+}
+
 async function edit(newGoal = false) {
   objective.value = newGoal ? props.initialObjective || '' : goal.value?.objective || props.initialObjective || '';
   tokenBudget.value = newGoal || goal.value?.tokenBudget == null ? '' : String(goal.value.tokenBudget);
@@ -382,10 +386,10 @@ async function changeGoal(action: GoalAction, options: RequestInit) {
       <div v-if="!formOpen && editingExisting" class="goal-actions" :aria-busy="!!busy">
         <button v-if="goal?.status === 'active'" type="button" class="primary-button" :disabled="!!busy" @click="setStatus('paused')"><Loading v-if="busy === 'pausing'" class="is-spin" /><VideoPause v-else />{{ busy === 'pausing' ? '正在暂停…' : '暂停目标' }}</button>
         <button v-else-if="canResume" type="button" class="primary-button" :disabled="!!busy" @click="setStatus('active')"><Loading v-if="busy === 'resuming'" class="is-spin" /><VideoPlay v-else />{{ busy === 'resuming' ? '正在继续…' : '继续目标' }}</button>
-        <button ref="editButton" type="button" class="secondary-button" :disabled="!!busy" @click="edit()"><EditPen />编辑目标</button>
+        <button ref="editButton" type="button" class="secondary-button" :disabled="!!busy" @keydown.enter="preventRepeatedEnter" @click="edit()"><EditPen />编辑目标</button>
         <button type="button" class="text-button goal-end" :disabled="!!busy" @click="endGoal">{{ busy === 'ending' ? '正在结束…' : '结束目标' }}</button>
       </div>
-      <button v-if="showStartGoal" ref="editButton" type="button" class="primary-button goal-new" :disabled="!!busy" @click="edit(true)">开始新目标</button>
+      <button v-if="showStartGoal" ref="editButton" type="button" class="primary-button goal-new" :disabled="!!busy" @keydown.enter="preventRepeatedEnter" @click="edit(true)">开始新目标</button>
       <form v-if="formOpen" :aria-busy="busy === 'saving'" @submit.prevent="save">
         <p v-if="waitingForTurn" class="goal-description" role="status">聊天已创建，正在确认首条消息。</p>
         <label :for="titleId + '-objective'">{{ editingExisting ? '目标内容' : '希望完成什么' }}</label>

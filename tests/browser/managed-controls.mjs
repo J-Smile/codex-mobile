@@ -325,6 +325,18 @@ async function checkSettingsRetry(page, desktop) {
   }
 }
 
+async function checkHeldEnterOnGoal(action, entry) {
+  const page = entry.page();
+  const focusedEntry = entry.and(page.locator(':focus'));
+  await action.focus();
+  try {
+    await page.keyboard.down('Enter');
+    await focusedEntry.waitFor();
+    await page.keyboard.down('Enter');
+    assert.ok(await focusedEntry.isVisible(), '长按 Enter 回到目标入口后不自动打开表单');
+  } finally { await page.keyboard.up('Enter'); }
+}
+
 async function checkLongGoal(panel, desktop, original) {
   const body = panel.locator('.goal-objective');
   await body.focus();
@@ -355,10 +367,33 @@ async function checkLongGoal(panel, desktop, original) {
       return field.offsetHeight >= 44 && field.offsetHeight + 12 <= content.clientHeight + 1;
     }), '放大编辑框后浮层仍容得下输入框及焦点留白');
   }
+  const cancel = panel.getByRole('button', { name: '取消', exact: true });
   await editor.fill('取消后不保存');
-  await panel.getByRole('button', { name: '取消', exact: true }).click();
+  await editor.press('End');
+  await editor.press('Enter');
+  assert.equal(await editor.inputValue(), '取消后不保存\n', '目标正文仍可按 Enter 换行');
+  await checkHeldEnterOnGoal(cancel, edit);
   assert.equal(await body.textContent(), original);
-  assert.ok(await edit.evaluate(button => button === document.activeElement), '取消后回到编辑目标');
+  await panel.page().keyboard.press('Enter');
+  assert.equal(await editor.inputValue(), original, '松开再按 Enter 编辑原目标，不沿用取消的内容');
+  await cancel.click();
+
+  const current = state.goal;
+  state.goal = { ...current, status: 'complete' };
+  publish();
+  const start = panel.getByRole('button', { name: '开始新目标', exact: true });
+  await start.press('Enter');
+  const next = panel.getByLabel('希望完成什么', { exact: true });
+  const initial = await next.inputValue();
+  await next.fill('不保存的新目标');
+  await checkHeldEnterOnGoal(cancel, start);
+  assert.equal(await body.textContent(), original, '取消新目标保留已完成目标的正文');
+  await panel.page().keyboard.press('Enter');
+  assert.equal(await next.inputValue(), initial, '重新开始新目标仍使用原预填内容');
+  await cancel.click();
+  state.goal = current;
+  publish();
+  await edit.waitFor();
 }
 
 async function checkGoalBudgetLimit(panel) {
@@ -1481,14 +1516,16 @@ try {
       assert.deepEqual(pauseCalls(), [pauseRequest], '进度更新不自动重试暂停');
       const resumeGoal = page.getByRole('button', { name: '继续目标', exact: true });
       const editGoal = page.getByRole('button', { name: '编辑目标', exact: true });
-      await pauseGoal.click();
+      await checkHeldEnterOnGoal(pauseGoal, editGoal);
       await resumeGoal.waitFor();
       assert.equal(await goalPanel.getByRole('alert').count(), 0);
       assert.ok(await progress.isVisible(), '重试成功后保留刚收到的进度');
-      assert.ok(await editGoal.evaluate(el => el === document.activeElement), '暂停成功后焦点回到编辑目标');
-      await resumeGoal.press('Enter');
+      await checkHeldEnterOnGoal(resumeGoal, editGoal);
       await pauseGoal.waitFor();
-      assert.ok(await editGoal.evaluate(el => el === document.activeElement), '继续成功后焦点回到编辑目标');
+      await page.keyboard.press('Enter');
+      assert.equal(await goalPanel.getByLabel('目标内容', { exact: true }).inputValue(), '完成合成目标');
+      assert.equal(await goalPanel.getByPlaceholder('不设预算', { exact: true }).inputValue(), '5000');
+      await goalPanel.getByRole('button', { name: '取消', exact: true }).click();
       assert.deepEqual(pauseCalls(), [pauseRequest, pauseRequest, ['PATCH', goalPath, { status: 'active' }]]);
       await page.getByRole('button',{name:'结束目标',exact:true}).click();
       await page.locator('.goal-panel').waitFor({state:'hidden'});
