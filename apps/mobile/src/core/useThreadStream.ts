@@ -68,14 +68,19 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
     positionsByList.set(result, positions);
     return result;
   }
-  // 状态更新沿用紧凑增量的轮次位置。首次建表时直接为新数组建索引。
-  const originalPositions = positionsByList.get(toRaw(turns));
-  let result = turns.slice();
-  let turnPositions = originalPositions ?? indexEntries(result);
+  const source = toRaw(turns);
+  const originalPositions = positionsByList.get(source);
+  let turnPositions = originalPositions ?? buildPositions(source);
+  let result = turns;
   if (turnPositions.size !== result.length) {
     // 重复编号仍保留第一次出现的位置和最后一份内容。
     result = Array.from(turnPositions.values(), index => turns[index]!);
-    turnPositions = indexEntries(result);
+    turnPositions = buildPositions(result);
+  }
+  // 只有交互或文件计数变化时，保留轮次数组，避免触发正文重算。
+  function writeTurn(index: number, turn: Turn) {
+    if (result === turns) result = turns.slice();
+    result[index] = turn;
   }
   const changes = new Map<string, Map<string, ThreadItem>>();
   function changesFor(turnId: string) {
@@ -121,7 +126,7 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
           }
           items[index] = item;
         }
-        if (!sameMeta || items !== current.items) result[turnIndex] = { ...current, ...meta, items };
+        if (!sameMeta || items !== current.items) writeTurn(turnIndex, { ...current, ...meta, items });
         continue;
       }
     }
@@ -151,9 +156,9 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
       if (turnPositions === originalPositions) turnPositions = new Map(originalPositions);
       turnPositions.set(meta.id, turnIndex);
     }
-    result[turnIndex] = { ...current, ...meta, items: ordered };
+    writeTurn(turnIndex, { ...current, ...meta, items: ordered });
   }
-  positionsByList.set(result, turnPositions);
+  positionsByList.set(toRaw(result), turnPositions);
   return result;
 }
 

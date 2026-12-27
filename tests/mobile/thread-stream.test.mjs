@@ -137,10 +137,11 @@ test('首次和紧凑追加后的轮末更新复用已读前缀，窗口换序�
     { connection: 'live', textAppends: [append] });
   reads = 0;
   const finished = mergeStreamUpdate(active, update);
+  assert.notEqual(finished, active);
   assert.equal(finished[0].status, 'completed');
   assert.equal(active[0].status, 'inProgress');
   assert.equal(finished[0].items, active[0].items);
-  assert.equal(mergeStreamUpdate(finished, update)[0], finished[0]);
+  assert.equal(mergeStreamUpdate(finished, update), finished);
   assert.equal(reads, 0, '状态变化和重复通知均无需重读窗口之前的条目');
 
   const completedTool = { ...tool, status: 'completed' };
@@ -176,8 +177,10 @@ test('首次和紧凑追加后的轮末更新复用已读前缀，窗口换序�
   assert.equal(expanded[0].items.length, history.length + 3);
   assert.equal(expanded[0].items[history.length - 1], history.at(-1));
   assert.deepEqual(expanded[0].items.slice(-3), [nextTool, { ...answer, text: '甲乙' }, completedTool]);
-  assert.throws(() => mergeStreamUpdate(active, { ...update, turns: [{ ...window, itemOrder: ['next'] }],
+  assert.throws(() => mergeStreamUpdate(active, { ...update, turns: [
+    { id: 'new', status: 'inProgress', itemOrder: [] }, { ...window, itemOrder: ['next'] }],
     updates: [{ turnId: 'turn', item: nextTool }] }), StreamBaselineError);
+  assert.equal(active.length, 1, '后续窗口无法对齐时不把本批新增轮次写回旧数组');
   assert.equal(reads, 0, '换序、截尾、新增工具和无重叠窗口都沿用已读条目的索引');
   const continued = mergeStreamUpdate(expanded, { textAppends: [{ ...append, offset: 2, text: '丙' }] });
   assert.equal(continued[0].items.at(-2).text, '甲乙丙');
@@ -458,9 +461,12 @@ test('增量只更新变化轮次，保留更早历史及正文引用，确认�
   assert.equal(merged[0], older);
   assert.equal(merged[1], completed);
   assert.deepEqual(merged[2].items, [confirmed]);
-  const unchanged = mergeStreamUpdate(merged, { ...update, updates: [] });
+  const unchanged = mergeStreamUpdate(merged, { ...update, changedFileCount: 2, interactions: [], updates: [] });
+  assert.equal(unchanged, merged, '仅文件计数和交互通知变化时保留整份轮次数组');
   assert.equal(unchanged[2], merged[2]);
   const finished = mergeStreamUpdate(unchanged, { ...update, turns: [{ ...update.turns[1], status: 'completed' }], updates: [] });
+  assert.notEqual(finished, unchanged);
+  assert.equal(unchanged[2].status, 'inProgress');
   assert.equal(finished[2].status, 'completed');
   assert.equal(finished[2].items[0], confirmed);
 });
