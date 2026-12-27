@@ -519,6 +519,7 @@ for (const status of [503, 409]) {
       reads++;
       return Response.json(reads === 1 ? initial : live);
     });
+    props.capabilities.queueReorder = true;
 
     assert.equal(app.queueBlocked.value, true);
     assert.equal(app.canEdit.value, false);
