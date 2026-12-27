@@ -482,17 +482,19 @@ async function mountCompactSummary(t, items, path, requestItem) {
   };
   function load(code) {
     const module = { exports: {} };
-    new Function('require', 'module', 'exports', code)(name => imports[name] ?? {}, module, module.exports);
+    new Function('require', 'module', 'exports', 'window', code)(name => imports[name] ?? {}, module, module.exports, new EventTarget());
     return { __esModule: true, default: { ...module.exports.default, render: module.exports.render } };
   }
   imports['./FileDiff.vue'] = load(compiled);
   imports['./ItemView.vue'] = load(compiledItemView);
   const summary = load(compiledSummary).default;
 
-  // 让 Vue 按摘要模板的键决定复用或卸载。隔离容器只模拟可见内容，不处理布局和焦点。
+  // 让 Vue 按摘要模板的键决定复用或卸载。模拟差异监听的祖先浮层，不处理布局和焦点。
   const body = { children: [] };
+  const popover = disclosure('DIV');
   const element = type => vue.markRaw(Object.assign(new EventTarget(), {
     type, props: {}, children: [], closest: () => null, querySelector: () => null, focus() {},
+    parentElement: type === 'code' ? popover : null,
   }));
   function remove(node) {
     const siblings = node.parent.children;
@@ -528,6 +530,15 @@ async function mountCompactSummary(t, items, path, requestItem) {
   app.mount({ children: [] });
   t.after(() => app.unmount());
   const file = allNodes(body).find(node => node.type === 'summary' && node.props.title === path).parent;
+  const panel = file.parent;
+  async function toggleSummary(open) {
+    const event = { target: panel, newState: open ? 'open' : 'closed' };
+    if (!open) panel.props.onBeforetoggle(event);
+    popover.toggle(open);
+    panel.props.onToggle(event);
+    await vue.nextTick();
+  }
+  await toggleSummary(true);
   file.props.onToggle({ target: { open: true } });
   await vue.nextTick();
 
@@ -545,7 +556,7 @@ async function mountCompactSummary(t, items, path, requestItem) {
     await vue.nextTick();
     return allNodes(body).find(node => node.children === '加入草稿').props.onClick;
   }
-  return { body, quotes, commentInput, selectOriginalLine, annotate };
+  return { body, quotes, commentInput, selectOriginalLine, annotate, toggleSummary };
 }
 
 test('紧凑摘要同路径换编辑后，旧批注不能投给新条目，新引用只带当前记录和文件', async t => {
@@ -582,7 +593,7 @@ test('紧凑摘要同路径换编辑后，旧批注不能投给新条目，新�
   assert.equal(commentInput(), undefined);
 });
 
-test('紧凑摘要同一编辑拒收批注后，同版保留选行，换版失败重试不能把旧意见投给同号更正行', async t => {
+async function mountDeferredSummary(t) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const path = 'src/shared.ts';
   const summary = detailVersion => ({
@@ -595,7 +606,7 @@ test('紧凑摘要同一编辑拒收批注后，同版保留选行，换版失�
   });
   const items = vue.shallowRef([summary('v1')]);
   const requests = [];
-  const { body, quotes, commentInput, selectOriginalLine, annotate } = await mountCompactSummary(t, items, path, (...args) => {
+  const view = await mountCompactSummary(t, items, path, (...args) => {
     const request = Promise.withResolvers();
     requests.push({ args, ...request });
     return request.promise;
@@ -604,6 +615,56 @@ test('紧凑摘要同一编辑拒收批注后，同版保留选行，换版失�
     await Promise.resolve();
     await vue.nextTick();
   }
+  return { ...view, path, items, summary, detail, requests, settle };
+}
+
+test('紧凑摘要关闭撤销排队读取，隐藏换版和旧回执不补读，重开只取最新版并保留同版失败', async t => {
+  const { body, items, summary, detail, requests, settle, toggleSummary } = await mountDeferredSummary(t);
+  const versions = () => requests.map(request => request.args[2]);
+  await toggleSummary(false);
+  t.mock.timers.tick(0);
+  assert.deepEqual(versions(), []);
+  await toggleSummary(true);
+  t.mock.timers.tick(0);
+  assert.deepEqual(versions(), ['v1']);
+
+  await toggleSummary(false);
+  items.value = [summary('v2')];
+  await vue.nextTick();
+  requests[0].resolve(detail('old'));
+  await settle();
+  t.mock.timers.tick(0);
+  items.value = [summary('v3')];
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  assert.deepEqual(versions(), ['v1']);
+  await toggleSummary(true);
+  t.mock.timers.tick(0);
+  assert.deepEqual(versions(), ['v1', 'v3']);
+
+  await toggleSummary(false);
+  requests[1].reject(new Error('详情暂不可读'));
+  await settle();
+  await toggleSummary(true);
+  t.mock.timers.tick(0);
+  assert.deepEqual(versions(), ['v1', 'v3']);
+  allNodes(body).find(node => node.type === 'button' && node.children === '重试').props.onClick();
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  assert.deepEqual(versions(), ['v1', 'v3', 'v3']);
+  await toggleSummary(false);
+  requests[2].resolve(detail('current'));
+  await settle();
+  assert.equal(allNodes(body).some(node => node.type === 'span' && node.props.class?.includes('diff-line')), false);
+  await toggleSummary(true);
+  t.mock.timers.tick(0);
+  assert.deepEqual(versions(), ['v1', 'v3', 'v3']);
+  assert.equal(lineButtons(body).length, 2);
+});
+
+test('紧凑摘要同一编辑拒收批注后，同版保留选行，换版失败重试不能把旧意见投给同号更正行', async t => {
+  const { body, quotes, commentInput, selectOriginalLine, annotate, toggleSummary,
+    path, items, summary, detail, requests, settle } = await mountDeferredSummary(t);
   t.mock.timers.tick(0);
   requests[0].resolve(detail('old'));
   await settle();
@@ -616,8 +677,10 @@ test('紧凑摘要同一编辑拒收批注后，同版保留选行，换版失�
     assert.equal(quotes.length, 1, stage + '时旧按钮不应再次调用引用入口');
   }
 
+  await toggleSummary(false);
   items.value = [summary('v1')];
   await vue.nextTick();
+  await toggleSummary(true);
   t.mock.timers.tick(0);
   assert.equal(requests.length, 1);
   assert.equal(commentInput().value, '旧意见');

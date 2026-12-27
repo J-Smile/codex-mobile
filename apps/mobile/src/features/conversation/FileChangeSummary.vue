@@ -42,10 +42,11 @@ function positionSummary() {
   };
 }
 function prepareSummary(event: Event) {
-  if (!props.compact || event.target !== content.value || (event as ToggleEvent).newState !== 'open') return;
+  if (!props.compact || event.target !== content.value) return;
+  summaryOpen.value = (event as ToggleEvent).newState === 'open';
+  if (!summaryOpen.value) return;
   lastPositionKey = '';
   positionSummary();
-  summaryOpen.value = true;
 }
 function restoreTriggerFocus(panel: HTMLElement | undefined) {
   if (!panel || typeof document === 'undefined') return;
@@ -121,7 +122,8 @@ if (props.compact) {
         <ArrowDown class="file-summary-chevron" aria-hidden="true" />
       </summary>
       <div v-if="expandedFiles.has(file.path)" class="file-summary-details">
-        <ItemView v-for="item in file.items" :key="item.id" :item="item" :change-path="file.path" :thread-id="threadId" :theme="theme" :initially-expanded="true" />
+        <ItemView v-for="item in file.items" :key="item.id" :item="item" :change-path="file.path" :thread-id="threadId" :theme="theme"
+          :initially-expanded="true" :panel-hidden="compact && !summaryOpen" />
       </div>
     </details>
     <button v-if="!compact && files.length > 3" type="button" class="file-summary-more" :aria-expanded="!!showAll" @click="showAll = !showAll">{{ showAll ? '收起文件' : '再显示 ' + (files.length - 3) + ' 个文件' }}<ArrowDown :class="{ expanded: showAll }" aria-hidden="true" /></button>

@@ -16,7 +16,7 @@ import { quoteKey, useConversationDisclosure, useConversationItemDetail } from '
 import { TextQuote } from '@lucide/vue';
 import { ArrowDown, CopyDocument, Warning } from '@element-plus/icons-vue';
 
-const props = withDefaults(defineProps<{ item: ThreadItem; changePath?: string; sourceLine?: { number: number; text: string }; threadId: string; theme: 'dark' | 'light'; streaming?: boolean; live?: boolean; arrive?: boolean; initiallyExpanded?: boolean; active?: boolean }>(), { live: true });
+const props = withDefaults(defineProps<{ item: ThreadItem; changePath?: string; sourceLine?: { number: number; text: string }; threadId: string; theme: 'dark' | 'light'; streaming?: boolean; live?: boolean; arrive?: boolean; initiallyExpanded?: boolean; panelHidden?: boolean; active?: boolean }>(), { live: true });
 const emit = defineEmits<{ rendered: [] }>();
 const quote = inject(quoteKey, undefined);
 function quoteMessage(event: MouseEvent, fallback: string) {
@@ -68,7 +68,7 @@ let disposed = false;
 // 流式更新合并到同一个读取流程，执行结束时立即补取最终输出。
 function scheduleDetails() {
   clearTimeout(detailTimer);
-  if (disposed || !props.threadId || !props.item.detailsAvailable || (!deferred.value && !open.value)
+  if (disposed || props.panelHidden || !props.threadId || !props.item.detailsAvailable || (!deferred.value && !open.value)
     || loading.value || savedDetail.version.value === props.item.detailVersion) return;
   const delay = itemRunning(props.item) ? Math.max(0, 250 - (Date.now() - lastRequestAt)) : 0;
   detailTimer = setTimeout(loadDetails, delay);
@@ -100,8 +100,10 @@ watch([...detailIdentity, detailReady], () => {
   if (detailReady.value) clearTimeout(detailTimer);
 });
 // 同版尾段追加会替换消息对象，不应触发失败详情的隐式重试。
-watch([...detailIdentity, open, deferred, () => props.item.detailsAvailable, () => props.item.status, retry], () => {
+watch([() => props.panelHidden, ...detailIdentity, open, deferred, () => props.item.detailsAvailable, () => props.item.status, retry], (_, [wasHidden]) => {
   if (open.value) detailsOpen.value = true;
+  // 重开浮层保留同版失败，仍由用户手动重试。
+  if (wasHidden && detailError.value) return;
   scheduleDetails();
 }, { immediate: true });
 onUnmounted(() => {
