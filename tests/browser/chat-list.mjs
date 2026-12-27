@@ -1142,13 +1142,19 @@ try {
         assert.ok(searchTop > 0);
         await selectedRow.click();
         await page.locator('.chat-header').getByText(title, { exact: true }).waitFor();
-        await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
-        await dialog.waitFor();
+        await page.getByRole('button', { name: '返回项目与聊天', exact: true }).focus();
+        try {
+          await page.keyboard.down('Enter');
+          await dialog.waitFor();
+          await dialog.locator('.search-close:focus').waitFor();
+          await page.keyboard.down('Enter');
+        } finally { await page.keyboard.up('Enter'); }
+        assert.ok(await dialog.locator('.search-close:focus').isVisible(), '按住 Enter 返回搜索时不继续取消搜索');
         assert.equal(await input.inputValue(), '隔离聊天');
         await page.waitForFunction(top => Math.abs(document.querySelector('.search-catalog .browser-list')?.scrollTop - top) <= 1, searchTop);
         result.searchReturn = { query: await input.inputValue(), before: searchTop, after: await searchList.evaluate(element => element.scrollTop) };
-        await dialog.locator('.search-close:focus').waitFor();
-        await dialog.getByRole('button', { name: '取消搜索', exact: true }).click();
+        if (narrow) await dialog.getByRole('button', { name: '取消搜索', exact: true }).click();
+        else await page.keyboard.press('Enter');
         // 退场时面板先变为 inert，等 after-close 后标题卸载再取焦点。
         await page.locator('#global-search-title').waitFor({ state: 'detached' });
         result.searchReturn.focusAfterCancel = await page.evaluate(() => document.activeElement.matches('.navigation-search-launch') ? '搜索入口' : document.activeElement.tagName);

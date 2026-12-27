@@ -364,7 +364,8 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
     <div v-if="searchMode" class="browser-search">
       <input ref="searchInput" :value="query" type="search" :autofocus="autofocus" autocomplete="off" :aria-label="archived ? '搜索归档聊天' : '搜索聊天'" :placeholder="archived ? '搜索归档聊天' : '搜索聊天'" maxlength="200" @compositionstart="composing = true" @compositionend="composing = false; emit('update:query', ($event.target as HTMLInputElement).value)" @input="!composing && emit('update:query', ($event.target as HTMLInputElement).value)" @keydown="resultKeys" />
       <button v-if="query" type="button" class="icon-button" aria-label="清空聊天搜索" @mousedown.prevent @click="clearSearch"><Close /></button>
-      <button ref="searchClose" type="button" :autofocus="!autofocus" class="icon-button search-close" :aria-label="desktop ? '关闭搜索' : '取消搜索'" @click="emit('back')"><Close v-if="desktop" /><span v-else>取消</span></button>
+      <button ref="searchClose" type="button" :autofocus="!autofocus" class="icon-button search-close" :aria-label="desktop ? '关闭搜索' : '取消搜索'"
+        @keydown.enter="$event.repeat && !composing && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="emit('back')"><Close v-if="desktop" /><span v-else>取消</span></button>
     </div>
     <p v-if="searchMode" class="search-scope">
       <span>当前电脑 · 全部项目 · {{ archived ? '已归档' : '未归档' }}</span>
