@@ -1161,14 +1161,14 @@ function measureNavigation() {
   if (usage) usageStart = usage.offsetLeft - leftInset;
 }
 
-function alignNavigation(animate = false) {
+function alignNavigation(animate = false, layoutChanged = false) {
   if (props.desktopWorkspace) { finishUsageExit(); return; }
   const element = shell.value;
   if (!element) return;
   const target = () => view.value === 'usage' ? usageStart : view.value === 'chat' ? chatStart : navigationStart;
   const measured = view.value === 'usage' ? usageStart > 0 : view.value === 'chat' ? chatStart > navigationStart : !!element;
-  // A native swipe already reached its destination. Do not restart it or force layout.
-  if (measured && Math.abs(element.scrollLeft - target()) <= 2) { navigationTarget = undefined; finishUsageExit(); return; }
+  // 原生侧滑已落位时沿用旧坐标。改宽或移除用量页后，仍需按新布局测量一次。
+  if (!layoutChanged && measured && Math.abs(element.scrollLeft - target()) <= 2) { navigationTarget = undefined; finishUsageExit(); return; }
   measureNavigation();
   if (Math.abs(element.scrollLeft - target()) <= 2) { navigationTarget = undefined; finishUsageExit(); return; }
   navigationTarget = target();
@@ -1242,7 +1242,7 @@ function finishUsageExit() {
     // Cancel an interrupted opening scroll before its destination is removed.
     shell.value?.scrollTo({ left: view.value === 'chat' ? chatStart : navigationStart, behavior: 'instant' });
     usagePresented.value = false;
-    void nextTick(() => { measureNavigation(); alignNavigation(); });
+    void nextTick(() => alignNavigation(false, true));
   }
 }
 
@@ -2375,8 +2375,7 @@ function onViewportResize(widthChanged: boolean) {
   if (widthChanged) {
     historyLayoutWidth.value = scroller.value?.clientWidth || window.innerWidth;
     clearTimeout(navigationTimer);
-    measureNavigation();
-    alignNavigation();
+    alignNavigation(false, widthChanged);
     if (view.value === 'chat') restoreHistoryAnchor();
   }
   if (view.value === 'chat') void scrollBottom();
