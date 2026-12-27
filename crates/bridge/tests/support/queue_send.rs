@@ -5,7 +5,6 @@ use axum::{
     http::Request,
 };
 use codex_mobile_bridge::desktop::{Desktop, QueueChange};
-use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::{sync::atomic::Ordering, time::Duration};
@@ -327,8 +326,31 @@ async fn assert_queue_delivery(mock: &MockDesktop, selected: &Value, deletes: us
     );
 }
 
-async fn late_queue_delete_reply(rejected: bool) {
+fn has_queue_list(calls: &[Value]) -> bool {
+    calls
+        .iter()
+        .any(|call| call["method"] == "thread/queue/list" && call["params"]["threadId"] == THREAD)
+}
+
+fn assert_reread_calls(calls: &[Value], first_write_refresh: bool) {
+    // GET 解锁后才走 connected_follow 校验归属，首写刷新直接读取队列。
+    let route = calls
+        .iter()
+        .position(|call| {
+            call["method"] == "codexMobile/thread/route" && call["params"]["threadId"] == THREAD
+        })
+        .expect("重读未校验聊天归属");
+    assert_eq!(has_queue_list(&calls[..route]), first_write_refresh);
+    assert!(has_queue_list(&calls[route..]));
+}
+
+async fn late_queue_delete_reply(rejected: bool, cancel_read: bool) {
     let fixture = Fixture::new();
+    // 让 GET 的元数据命中历史库，排除元数据缺失时额外的桌面归属查询。
+    rusqlite::Connection::open(fixture.paths.codex_home.join("state_5.sqlite"))
+        .unwrap()
+        .execute("UPDATE threads SET id=? WHERE id='chat'", [THREAD])
+        .unwrap();
     let mock = MockDesktop::start_control_fixture(&fixture).await;
     let original = seed(&mock, true).await;
     let remaining = vec![original[0].clone(), original[2].clone()];
@@ -371,11 +393,46 @@ async fn late_queue_delete_reply(rejected: bool) {
             .await
             .unwrap();
     }
-    // 重读入口的同一检查仍在等首写释放聊天锁。
-    assert!(app.desktop.has_queued_text(THREAD).now_or_never().is_none());
-    release.send(()).unwrap();
+    let first = {
+        let calls = mock.calls.lock().await;
+        let delete = calls
+            .iter()
+            .position(|call| call["method"] == "thread/queue/delete")
+            .unwrap();
+        assert_eq!(has_queue_list(&calls[delete + 1..]), !rejected);
+        calls.len()
+    };
+    let (waiting, pending) = oneshot::channel();
+    *app.desktop.queue_read_waiting.lock().unwrap() = Some(waiting);
+    let mut read = Box::pin(queue_http(&app, None));
+    tokio::select! {
+        result = &mut read => panic!("移除回执放行前重读已返回 {result}"),
+        id = pending => assert_eq!(id.unwrap(), THREAD),
+    }
+    assert_eq!(mock.calls.lock().await.len(), first);
 
-    let mut queue = queue_http(&app, None).await;
+    let mut queue = if cancel_read {
+        // 拒绝分支没有事件和首写刷新。丢弃第一次 GET 的等待方，等独立路由刷新后再手动重读。
+        drop(read);
+        stream.mark_unchanged();
+        release.send(()).unwrap();
+        let second = loop {
+            stream.changed().await.unwrap();
+            let calls = mock.calls.lock().await;
+            if has_queue_list(&calls[first..]) {
+                assert_reread_calls(&calls[first..], false);
+                break calls.len();
+            }
+        };
+        let queue = queue_http(&app, None).await;
+        assert_reread_calls(&mock.calls.lock().await[second..], false);
+        queue
+    } else {
+        release.send(()).unwrap();
+        let queue = read.await;
+        assert_reread_calls(&mock.calls.lock().await[first..], !rejected);
+        queue
+    };
     if rejected {
         assert_eq!(queue, before);
         assert_queue_delivery(&mock, &original[1], 1).await;
@@ -391,10 +448,15 @@ async fn late_queue_delete_reply(rejected: bool) {
 
 #[tokio::test]
 async fn http_queue_send_cancelled_before_delete_reply_only_retries_unfinished_cleanup() {
-    for rejected in [false, true] {
-        tokio::time::timeout(Duration::from_secs(10), late_queue_delete_reply(rejected))
-            .await
-            .unwrap_or_else(|_| panic!("等待移除回执超时，首次拒绝 {rejected}"));
+    for (rejected, cancel_read) in [(false, false), (true, false), (true, true)] {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            late_queue_delete_reply(rejected, cancel_read),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("等待移除回执超时，首次拒绝 {rejected}，中止重读 {cancel_read}")
+        });
     }
 }
 

@@ -193,7 +193,21 @@ impl Desktop {
         let Some(lock) = self.queue_locks.lock().await.get(id).cloned() else {
             return false;
         };
-        let state = lock.lock().await;
+        let state = lock.lock();
+        #[cfg(test)]
+        let mut state = std::pin::pin!(state);
+        #[cfg(test)]
+        let state = std::future::poll_fn(|cx| {
+            // 只在实际取锁返回 Pending 时通知用例，继续轮询同一个取锁请求。
+            let result = std::future::Future::poll(state.as_mut(), cx);
+            if result.is_pending() && lock.try_lock().is_err() {
+                if let Some(waiting) = self.queue_read_waiting.lock().unwrap().take() {
+                    let _ = waiting.send(id.to_owned());
+                }
+            }
+            result
+        });
+        let state = state.await;
         !state.text.is_empty()
     }
 

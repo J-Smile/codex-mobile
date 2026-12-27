@@ -95,6 +95,8 @@ pub struct Desktop {
     >,
     follows: std::sync::Mutex<HashMap<String, Arc<Follow>>>,
     queue_locks: Mutex<HashMap<String, Arc<Mutex<QueueState>>>>,
+    #[cfg(test)]
+    pub(crate) queue_read_waiting: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<String>>>,
     cancel: CancellationToken,
     pub last_native_error: RwLock<Option<String>>,
 }
@@ -125,6 +127,8 @@ impl Desktop {
             catalog: std::sync::Mutex::new(HashMap::new()),
             follows: std::sync::Mutex::new(HashMap::new()),
             queue_locks: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            queue_read_waiting: std::sync::Mutex::new(None),
             cancel: CancellationToken::new(),
             last_native_error: RwLock::new(None),
         })
