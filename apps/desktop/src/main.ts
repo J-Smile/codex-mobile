@@ -501,14 +501,26 @@ async function run(id: string, message: string, action: () => Promise<void>) {
   render();
   // 检查更新期间仍可轮询，沿用本页正在确认二维码的读取。
   if (id !== 'check-update' || relayPairing?.confirmation !== 'pending') scheduleStatus();
+  let formFailed = false;
   try {
     await action();
   } catch (error) {
     // 短窗内首个输入框和表单末尾无法同时显示，错误跟随提交字段。
     focusTarget.closest('.settings-field')?.append(notice);
     feedback(errorMessage(error), true, notice);
-    if (!form) notice.scrollIntoView({ block: 'nearest', behavior: 'instant' });
-    else if (document.activeElement === document.body) {
+    if (form) formFailed = true;
+    else notice.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+  } finally {
+    busy = false;
+    trigger.removeAttribute('aria-busy');
+    render(state !== previousStatus);
+    scheduleStatus();
+    if (hadFocus && document.activeElement === document.body) {
+      if (focusTarget.getClientRects().length) focusTarget.focus({ preventScroll: formFailed });
+      else if (trigger.closest('#connection-issues')) element('connection-summary').focus();
+    }
+    // 长错误从名称移到地址时，地址框可能一直持焦，仍需按新位置滚动。
+    if (formFailed && (document.activeElement === document.body || (hadFocus && document.activeElement === focusTarget))) {
       focusTarget.scrollIntoView({ block: 'center', behavior: 'instant' });
       const panel = notice.closest('.settings-content');
       if (panel) {
@@ -520,15 +532,6 @@ async function run(id: string, message: string, action: () => Promise<void>) {
         const available = Math.max(0, fieldBounds.top - panelBounds.top);
         if (needed && available) panel.scrollTop += Math.min(needed, available);
       }
-    }
-  } finally {
-    busy = false;
-    trigger.removeAttribute('aria-busy');
-    render(state !== previousStatus);
-    scheduleStatus();
-    if (hadFocus && document.activeElement === document.body) {
-      if (focusTarget.getClientRects().length) focusTarget.focus();
-      else if (trigger.closest('#connection-issues')) element('connection-summary').focus();
     }
   }
 }
