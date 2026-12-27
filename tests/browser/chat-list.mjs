@@ -437,6 +437,7 @@ try {
       const management = page.getByRole('dialog', { name: '管理聊天' });
       // dialog 关闭后立即退出可访问树，内容卸载才能说明业务回焦已开始。
       const managementContent = page.locator('dialog .thread-management');
+      const managementSurface = management.locator('.native-sheet-panel');
       const visibleCount = await list.evaluate(el => Math.ceil(el.clientHeight / el.querySelector('.catalog-row').getBoundingClientRect().height));
       assert.ok(result.firstScreen.renderedRows <= visibleCount + 5, '只渲染可见行和预留的五行');
       assert.equal(await firstRow.getAttribute('aria-keyshortcuts'), entry === 'mobile' ? null : 'Shift+F10 ContextMenu');
@@ -1311,7 +1312,7 @@ try {
         await management.locator('.native-sheet-handle:focus').waitFor();
         await page.keyboard.down('Enter');
         await page.keyboard.up('Enter');
-        assert.ok(await managementContent.evaluate(panel => !panel.inert && !!panel.querySelector('.native-sheet-handle:focus')),
+        assert.ok(await managementSurface.evaluate(panel => !panel.inert && !!panel.querySelector('.native-sheet-handle:focus')),
           '按住 Enter 打开聊天管理时，关闭抓手保留焦点且面板仍可操作');
         await page.keyboard.press('Enter');
         await managementContent.waitFor({ state: 'detached' });
