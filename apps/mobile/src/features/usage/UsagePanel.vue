@@ -33,6 +33,8 @@ const search = ref('');
 const searchTerm = computed(() => search.value.trim());
 const searchPending = ref(false);
 const searchInput = ref<HTMLInputElement>();
+const refreshButton = ref<HTMLButtonElement>();
+const retryButton = ref<HTMLButtonElement>();
 const scroller = ref<HTMLElement>();
 const chartScroller = ref<HTMLElement>();
 let controller: AbortController | undefined;
@@ -177,6 +179,15 @@ function query() {
 function refreshUsage() {
   if (!pending.value) return load(true);
 }
+function focusAfterRetry() {
+  if (!retryButton.value || document.activeElement !== retryButton.value) return;
+  const version = generation;
+  void nextTick(() => {
+    if (version === generation && canLoad() && document.activeElement === document.body) {
+      refreshButton.value?.focus({ preventScroll: true });
+    }
+  });
+}
 async function load(manual = false) {
   if (!canLoad()) return;
   if (isList.value) { await loadThreads(false, !manual); return; }
@@ -186,7 +197,6 @@ async function load(manual = false) {
   controller = pendingRequest;
   const version = generation;
   overviewLoading.value = !manual && (error.value || (data.value && !stale.value)) ? 'checking' : 'reading';
-  error.value = '';
   try {
     const url = threadId.value ? threadUrl(threadId.value, 'usage') : '/api/usage';
     const result = await readUsage<UsageOverview>(url + '?' + query(), { signal: pendingRequest.signal });
@@ -194,6 +204,8 @@ async function load(manual = false) {
     const focusRemoved = focusedDay.value && !result.daily.some(day => day.date === focusedDay.value);
     if (focusRemoved) focusedDay.value = '';
     data.value = result;
+    error.value = '';
+    focusAfterRetry();
     if (focusRemoved) void nextTick(() => {
       if (!canLoad() || document.activeElement !== document.body) return;
       chartScroller.value?.querySelector<HTMLButtonElement>('button[tabindex="0"]')?.focus({ preventScroll: true });
@@ -220,9 +232,11 @@ async function loadThreads(append = false, background = false) {
   listRequest.value = { controller: pendingRequest, filter: key, checking };
   searchPending.value = false;
   const checkingPages = checkingFirstPage.value && hasMultiplePages.value;
-  // 新筛选失败不能覆盖已读列表的重试入口。
-  filterFailure.value = undefined;
-  if (sameFilter && !refreshFailure.value?.manual) refreshFailure.value = undefined;
+  // 后台仅核对多页快照时，不能代替用户重试失败的手动刷新。
+  const keepManualFailure = checkingPages && refreshFailure.value?.manual;
+  // 同条件重读保留原位重试，新筛选与已读列表的失败仍分开。
+  if (filterFailure.value?.filter !== key) filterFailure.value = undefined;
+  if (append && sameFilter && !refreshFailure.value?.manual) refreshFailure.value = undefined;
   try {
     const params = query();
     params.set('limit', '30');
@@ -232,6 +246,11 @@ async function loadThreads(append = false, background = false) {
     if (pendingRequest.signal.aborted || generation !== version) return;
     const changed = !!listData.value && (listData.value.generatedAt !== result.generatedAt || listData.value.periodEnd !== result.periodEnd);
     if (changed || !sameFilter || !background) pageError.value = '';
+    if (!append && !keepManualFailure) {
+      filterFailure.value = undefined;
+      refreshFailure.value = undefined;
+      focusAfterRetry();
+    }
     // 多页阅读不自动重放所有页；发现新快照后由用户刷新，避免排行变化时漏项。
     if (checkingPages || (sameFilter && append && changed)) {
       if (changed) listHasUpdates.value = true;
@@ -243,7 +262,6 @@ async function loadThreads(append = false, background = false) {
     }
     if (!append) {
       entries.value = result.items;
-      refreshFailure.value = undefined;
     } else if (result.items.length) {
       // 只为本页建集合，避免每次续页都复制全部已读 ID。
       const newIds = new Set<string>();
@@ -263,7 +281,7 @@ async function loadThreads(append = false, background = false) {
       const message = (failure as Error).message;
       if (append) pageError.value = message;
       else if (!sameFilter) filterFailure.value = { filter: key, message };
-      else if (!checkingPages || !refreshFailure.value?.manual) refreshFailure.value = { message, manual: !background };
+      else if (!keepManualFailure) refreshFailure.value = { message, manual: !background };
       if (failure instanceof ApiError && failure.status === 401) emit('expired');
     }
   } finally {
@@ -287,8 +305,8 @@ function resetData() {
   refreshFailure.value = undefined;
   pageError.value = '';
 }
-function changePeriod() { stop(); selectedDate.value = ''; void load(true); }
-function selectDate(date: string) { stop(); selectedDate.value = selectedDate.value === date ? '' : date; void load(true); }
+function changePeriod() { stop(); error.value = ''; selectedDate.value = ''; void load(true); }
+function selectDate(date: string) { stop(); error.value = ''; selectedDate.value = selectedDate.value === date ? '' : date; void load(true); }
 function revealDay(event: FocusEvent | KeyboardEvent) {
   const button = event.target as HTMLButtonElement;
   if (button.matches(':focus-visible')) button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -364,6 +382,7 @@ function showAll() {
   savedGlobal.value = undefined;
   if (saved) {
     restoreView(saved);
+    if (snapshotChanged && !isList.value) error.value = '';
     // 详情已确认快照变化，即使接下来的首页检查失败也不能再用旧游标。
     if (snapshotChanged && isList.value) {
       listHasUpdates.value = true;
@@ -427,7 +446,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
         <button v-if="!embedded || hasParent" class="icon-button" :aria-label="backLabel" @click="embedded ? back() : emit('back')"><ArrowLeft /></button>
         <h1>Token 用量</h1>
         <select v-model="period" aria-label="用量时间范围" @change="changePeriod"><option value="today">今天</option><option value="7d">近 7 天</option><option value="30d">近 30 天</option><option value="all">全部时间</option></select>
-        <button class="icon-button" aria-label="刷新用量" :disabled="pending && !checkingUsage"
+        <button ref="refreshButton" class="icon-button" aria-label="刷新用量" :disabled="pending && !checkingUsage"
           :aria-disabled="checkingUsage || undefined" @click="refreshUsage"><Refresh :class="{ 'is-spin': pending }" /></button>
       </header>
       <div ref="scroller" class="usage-scroll">
@@ -448,7 +467,10 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
           </label>
           <span class="usage-caption">按用量排序</span>
         </div>
-        <div v-if="failure" class="usage-message error-text" role="alert"><span>{{ failure }}<template v-if="currentData"> 已保留上次结果。</template></span><button class="text-button" :disabled="pending" @click="load(true)">重试</button></div>
+        <div v-if="failure" class="usage-message error-text" role="alert">
+          <span>{{ failure }}<template v-if="currentData"> 已保留上次结果。</template></span>
+          <button ref="retryButton" class="text-button" :aria-disabled="pending || undefined" @click="refreshUsage">重试</button>
+        </div>
         <p v-if="stale" class="usage-message" role="status">{{ pending || searchPending ? '正在读取新筛选，以下仍为上次结果。' : '新筛选未更新，以下仍为上次结果。' }}</p>
         <p v-if="(pending || searchPending) && !currentData && !failure" class="usage-empty usage-loading" role="status"><Loading class="is-spin" />正在读取用量…</p>
         <template v-if="currentData">

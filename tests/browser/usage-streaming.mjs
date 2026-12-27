@@ -960,7 +960,8 @@ try {
     await pane.getByRole('button', { name: /2026-12-04，/ }).click();
     await pane.getByText('12/4 已选中', { exact: true }).waitFor();
     await refreshReady.waitFor();
-    async function checkPollingFocus(button, interval, expected, refreshing = false) {
+    const retryUsage = pane.getByRole('alert').getByRole('button', { name: '重试', exact: true });
+    async function checkPollingFocus(button, interval, expected, refreshing = false, focusedAfter = button) {
       const before = fixture.calls.length;
       fixture.pendingRead = Promise.withResolvers();
       await button.focus();
@@ -975,11 +976,17 @@ try {
       await refreshReady.waitFor();
       delete fixture.pendingRead;
       assert.deepEqual(fixture.calls.slice(before), [expected], '核对期间点击和按键都不能抢占请求或续页');
-      assert.ok(await button.isEnabled() && await button.evaluate(el => el === document.activeElement), '核对后原位恢复操作');
+      assert.ok(await focusedAfter.isEnabled() && await focusedAfter.evaluate(el => el === document.activeElement), '核对后焦点停在可操作的入口');
     }
     // 停住页面时钟，逐次检查概览和首次整理的轮询。
     await page.clock.pauseAt(await page.evaluate(() => Date.now() + 2_000));
-    await checkPollingFocus(refresh, 10_000, fixture.calls.at(-1));
+    const overviewRequest = fixture.calls.at(-1);
+    fixture.fail = true;
+    await checkPollingFocus(refresh, 10_000, overviewRequest);
+    fixture.fail = true;
+    await checkPollingFocus(retryUsage, 10_000, overviewRequest);
+    await checkPollingFocus(retryUsage, 10_000, overviewRequest, false, refresh);
+    assert.equal(await retryUsage.count(), 0);
     const beforeList = fixture.calls.length;
     fixture.status = 'indexing';
     await pane.getByRole('button', { name: '对话明细', exact: true }).click();
@@ -998,8 +1005,10 @@ try {
     assert.equal(await loadMore.count(), 0);
     fixture.status = 'ready';
     fixture.pendingRead = Promise.withResolvers();
+    await retryUsage.focus();
     await page.clock.fastForward(1_000);
     await pane.locator('.usage-header button[aria-disabled="true"]').waitFor();
+    assert.ok(await retryUsage.evaluate(el => el === document.activeElement && el.getAttribute('aria-disabled') === 'true'));
     const search = pane.getByLabel('搜索用量对话');
     await search.focus();
     fixture.pendingRead.resolve(false);
@@ -1124,8 +1133,8 @@ try {
       assert.equal(await search.inputValue(), '　 ', '从单聊切回全局列表保留搜索框原文');
       await backToChat.waitFor();
     }
-    const retryList = pane.getByRole('alert').getByRole('button', { name: '重试', exact: true });
     const updateList = pane.getByRole('button', { name: '刷新列表', exact: true });
+    await checkPollingFocus(retryUsage, 10_000, reopened[0]);
     fixture.fail = true;
     await checkPollingFocus(updateList, 10_000, reopened[0]);
     assert.ok(await loadMore.isDisabled() && await second.isVisible(), '自动核对失败时保留多页内容，旧游标继续停用');
@@ -1137,11 +1146,13 @@ try {
     assert.deepEqual(fixture.calls.at(-1), reopened[0]);
     assert.ok(await second.isVisible() && await refreshFailure.isVisible(), '更新失败后仍能阅读已载页并重试');
     assert.ok(await loadMore.isDisabled(), '刷新失败后不能重新启用旧游标');
-    await retryList.click();
+    await retryUsage.focus();
+    await page.keyboard.press('Enter');
     await page.waitForFunction(() => document.querySelectorAll('.usage-thread-list li').length === 1);
     await refreshReady.waitFor();
     assert.equal(await pane.getByRole('alert').count(), 0);
     assert.equal(await updateList.count(), 0);
+    assert.ok(await refresh.evaluate(el => el === document.activeElement), '手动重试成功后回到刷新用量');
     assert.ok(await pane.locator('button[data-usage-thread="sample"]').isVisible(), '新快照从首页开始');
     assert.equal(fixture.calls.length - beforeUpdate, 2, '刷新和重试各读一次');
     assert.deepEqual(fixture.calls[beforeFailure], reopened[0], '核对与手动刷新使用同一筛选');
@@ -1399,10 +1410,17 @@ try {
       await threadUsage.click();
       await pane.getByRole('alert').getByText(/合成读取失败/).waitFor();
       assert.ok((await scope.innerText()).includes(thread.title), '读取失败时仍显示当前聊天范围');
-      await pane.getByRole('button', { name: '重试', exact: true }).click();
+      fixture.pendingRead = Promise.withResolvers();
+      await retryUsage.focus();
+      await page.keyboard.press('Enter');
+      assert.ok(await retryUsage.evaluate(el => el === document.activeElement && el.getAttribute('aria-disabled') === 'true'));
+      await page.keyboard.press('Space');
+      fixture.pendingRead.resolve(false);
       await refreshReady.waitFor();
+      delete fixture.pendingRead;
       await pane.locator('.usage-total-focus').waitFor();
       assert.equal(await pane.getByRole('alert').count(), 0);
+      assert.ok(await refresh.evaluate(el => el === document.activeElement), '单聊重试成功后回到刷新用量');
       const directCalls = fixture.calls.slice(beforeDirect);
       assert.deepEqual(directCalls.map(call => call.threadId), [thread.id, thread.id],
         '从聊天直达失败后只重试当前聊天一次，不读取全局或其他聊天');

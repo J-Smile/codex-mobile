@@ -289,7 +289,10 @@ test('单聊先处于整理中，快照生成后暂缺聊天返回 404，下一�
 
   t.mock.timers.tick(999); await settle();
   assert.equal(f.calls.length, 2);
-  t.mock.timers.tick(1); await settle();
+  t.mock.timers.tick(1);
+  assert.equal(f.checkingUsage.value, true);
+  assert.equal(f.failure.value, missing);
+  await f.refreshUsage(); await settle();
   assert.equal(f.calls.length, 3);
   assert.equal(f.failure.value, '');
   assert.equal(f.data.value.status, 'ready');
@@ -827,17 +830,22 @@ test('失败的搜索仅在原条件显示，真实换词成功后再改回仍�
   f.inputSearch(' 新  词 ');
   t.mock.timers.tick(300); await settle();
   assert.equal(f.failure.value, '搜索失败');
+  t.mock.timers.tick(9700);
+  const retry = f.calls.at(-1);
+  assert.equal(f.checkingUsage.value, true);
+  assert.equal(f.failure.value, '搜索失败');
   f.inputSearch('');
+  assert.equal(retry.signal.aborted, true);
   assert.equal(f.failure.value, '');
   fail = false;
   f.inputSearch('新  词');
   t.mock.timers.tick(249); await settle();
-  assert.equal(f.calls.length, before + 1);
+  assert.equal(f.calls.length, before + 2);
   t.mock.timers.tick(1); await settle();
   assert.equal(f.stale.value, false);
   f.inputSearch('  ');
   t.mock.timers.tick(250); await settle();
-  assert.deepEqual(f.calls.slice(before).map(call => call.url), [searchUrl, searchUrl, home]);
+  assert.deepEqual(f.calls.slice(before).map(call => call.url), [searchUrl, searchUrl, searchUrl, home]);
   assert.equal(f.listData.value.date, '2026-12-04');
 });
 
@@ -1265,11 +1273,14 @@ test('概览与明细首次失败后，自动重试期间手动刷新不打断�
     const url = f.calls.at(-1).url;
     t.mock.timers.tick(10_000);
     assert.equal(f.checkingUsage.value, true);
+    assert.equal(f.failure.value, '暂时无法读取');
     await f.refreshUsage(); await settle();
     assert.equal(f.failure.value, '暂时无法读取');
     assert.equal(f.pending.value, false);
     const retry = f.refreshUsage();
     assert.equal(f.checkingUsage.value, false);
+    assert.equal(f.failure.value, '暂时无法读取');
+    await f.refreshUsage();
     await retry;
     assert.deepEqual(f.calls.slice(before).map(call => call.url), [url, url]);
   }
@@ -1315,7 +1326,9 @@ test('首次无快照自动重读失败后继续每秒重试，成功清错并�
   failAutomaticRead = false;
   t.mock.timers.tick(999); await settle();
   assert.equal(listReads, 2);
-  t.mock.timers.tick(1); await settle();
+  t.mock.timers.tick(1);
+  assert.equal(f.failure.value, '整理状态读取失败');
+  await settle();
   assert.equal(listReads, 3);
   assert.equal(f.failure.value, '');
   assert.equal(f.listData.value.status, 'ready');
