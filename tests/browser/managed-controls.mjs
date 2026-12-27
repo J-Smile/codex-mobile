@@ -963,13 +963,18 @@ const server = http.createServer(async (request, response) => {
       if (input.action === 'edit') rows.find(row => row.id === input.messageId).prompt = input.prompt;
       else if (input.action === 'reorder') state.queue.messages = input.messageIds.map(id => rows.find(row => row.id === id));
       else {
-        if (input.action === 'send') {
+        if (input.action === 'send' && input.messageId !== state.removalFailure?.sentId) {
           if (state.timeoutQueueSend) return json({ message: '合成队列发送超时' }, 408);
           const message = rows.find(row => row.id === input.messageId);
           const item = { id: message.id, type: 'userMessage', content: [{ type: 'text', text: message.prompt }] };
           item.content.push(...(message.images || []).map(path => ({ type: 'localImage', path })));
           if (state.turns.at(-1)?.status === 'inProgress') state.turns.at(-1).items.push(item);
           else state.turns.push({ id: 'queue-started-turn', status: 'inProgress', items: [item] });
+          // 保留已追加的回执，同一条消息再次操作时只移除队列行。
+          if (state.removalFailure) {
+            state.removalFailure.sentId = message.id;
+            return json({ message: state.removalFailure.message }, 503);
+          }
         }
         state.queue.messages = rows.filter(row => row.id !== input.messageId);
       }
@@ -2280,11 +2285,23 @@ try {
       const timeout = page.locator('.message-queue').getByRole('alert').filter({ hasText: '等待操作结果超时' });
       await timeout.waitFor();
       assert.ok(await sendNow.isDisabled(), '超时后原消息等待快照确认');
-      assert.ok(await page.getByRole('button', { name: '立即发送第 1 条消息', exact: true }).isEnabled(), '其他消息仍可发送');
+      const firstSend = page.getByRole('button', { name: '立即发送第 1 条消息', exact: true });
+      assert.ok(await firstSend.isEnabled(), '其他消息仍可发送');
       // 跳过 Playwright 的可用性等待，让浏览器处理对禁用按钮的再次点击。
       await sendNow.click({ force: true });
-      await timeout.getByRole('button', { name: '重新读取', exact: true }).click();
+      const queueReload = timeout.getByRole('button', { name: '重新读取', exact: true });
+      if (mobile) await queueReload.click();
+      else {
+        await page.setViewportSize({ width: viewport.width, height: 300 });
+        await firstSend.focus();
+        assert.ok(await page.locator('.message-queue').evaluate(queue => queue.scrollHeight > queue.clientHeight),
+          '短窗队列需要滚动才能看全提示和两条消息');
+        await page.keyboard.press('Shift+Tab');
+        assert.ok(await queueReload.evaluate(focusedAndReachable), '从首条消息反向导航可聚焦并看见重新读取按钮');
+        await page.keyboard.press('Enter');
+      }
       await page.locator('.queue-row').nth(1).locator('.queue-send:enabled').waitFor();
+      if (!mobile) await page.setViewportSize(viewport);
       assert.deepEqual(sendCalls(beforeSend), [write, ['GET', null]], '再次点击未重发，手动重读只取一次同版快照');
       state.timeoutQueueSend = false;
       await sendNow.click();
@@ -2314,7 +2331,7 @@ try {
         // 先让隔离服务返回旧版，等实时快照接管重读后才向页面交付旧响应。
         const held = Promise.withResolvers();
         await page.route(queueUrl, route => held.resolve(route), { times: 1 });
-        await Promise.all([page.waitForRequest(queueUrl), timeout.getByRole('button', { name: '重新读取', exact: true }).click()]);
+        await Promise.all([page.waitForRequest(queueUrl), queueReload.click()]);
         const read = await held.promise;
         assert.equal(read.request().method(), 'GET');
         const response = await read.fetch();
@@ -2349,9 +2366,43 @@ try {
       await field.fill('长按后立即发送');
       await checkSendChoiceRecovery(page, field, mobile);
       assert.equal(state.queue.messages[0].id, 'bridge-next');
-      // 发送后会恢复输入焦点。这里结束编辑，继续验证空闲时新请求会自动展开。
-      await field.blur();
+
       capabilities = previousCapabilities;
+      const delivered = { id: 'removal-row', prompt: '已追加但尚未移除', status: 'queued' };
+      state.queue = { revision: 'removal-1', messages: [delivered] };
+      state.removalFailure = { message: '消息已发送，移除队列失败；再次操作只会重试移除。' };
+      publish();
+      await rows.getByText(delivered.prompt, { exact: true }).waitFor();
+      const startRemoval = queueCalls().length;
+      const beforeDraft = state.calls.length;
+      const removalWrite = ['POST', { action: 'send', messageId: delivered.id, revision: state.queue.revision }];
+      await field.fill('另写的草稿');
+      if (mobile) await firstSend.tap();
+      else await firstSend.press('Enter');
+      const removalError = page.locator('.message-queue').getByRole('alert').filter({ hasText: state.removalFailure.message });
+      await removalError.waitFor();
+      assert.ok(await firstSend.isEnabled());
+      if (mobile) await field.tap();
+      else await field.click();
+      await page.keyboard.press('End');
+      await page.keyboard.insertText('继续编辑');
+      assert.equal(await field.innerText(), '另写的草稿继续编辑');
+      assert.deepEqual(sendCalls(startRemoval), [removalWrite], '移除失败和改稿不自动重试');
+      if (mobile) await firstSend.tap();
+      else {
+        await removalError.getByRole('button', { name: '重新读取' }).focus();
+        await page.keyboard.press('Tab');
+        assert.ok(await firstSend.evaluate(focusedAndReachable), '错误提示后可按 Tab 到达原行的重试入口');
+        await page.keyboard.press('Enter');
+      }
+      await page.locator('.message-queue').waitFor({ state: 'hidden' });
+      assert.deepEqual(sendCalls(startRemoval), [removalWrite, removalWrite]);
+      assert.equal(state.calls.slice(beforeDraft).some(call => call.path.endsWith('/messages')), false, '重试移除不投递普通草稿');
+      assert.equal(await field.innerText(), '另写的草稿继续编辑', '手动重试移除不清空普通草稿');
+      state.removalFailure = null;
+      // 结束编辑，继续验证空闲时新请求会自动展开。
+      await field.fill('');
+      await field.blur();
       state.turns = [];
       state.queue = { revision: 'details-4', messages: [] };
       state.interactions = [{ id: 'form', kind: 'form', title: 'Codex 需要你确认', server: 'fixture-service', message: '确认集成来源', replySupported: true, fields: [] }]; publish();
