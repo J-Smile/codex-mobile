@@ -40,7 +40,9 @@ const icon = computed(() => {
   <section :class="['activity-group', { 'activity-running': running, 'activity-failed': failed && !running, 'activity-inline': summaryHidden || singleItem }]">
     <ItemView v-if="singleItem" :data-history-row="'activity:' + items[0]!.id" :item="items[0]!" :change-path="rows[0]?.changePath" :active="running && live && items[0]!.id === (activeItemId || latestRunning?.id)" :thread-id="threadId" :theme="theme" :live="live" :streaming="running" @rendered="running && emit('rendered')" />
     <template v-else>
-      <button v-if="!summaryHidden" ref="toggle" class="activity-toggle" :data-history-row="'activity:' + items.at(-1)!.id" :aria-expanded="expanded" :aria-controls="contentId" @click="expandedByUser = !expanded">
+      <button v-if="!summaryHidden" ref="toggle" class="activity-toggle" :data-history-row="'activity:' + items.at(-1)!.id" :aria-expanded="expanded" :aria-controls="contentId"
+        @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()"
+        @click="expandedByUser = !expanded">
         <ActivityIcon v-if="!summary" :kind="icon" />
         <span class="activity-label"><span :class="['activity-title', { 'execution-sheen': running && live && !expanded }]" :title="label">{{ label }}</span></span><span v-if="failed && !running" class="activity-failure-count">{{ failureCount }} 项未成功</span><ArrowDown :class="['activity-chevron', { expanded }]" />
       </button>

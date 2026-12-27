@@ -704,10 +704,21 @@ test('运行组完成自动收起时暂停等待项换版读取，反向展开�
     await vue.nextTick();
   }
   await toggleGroup();
-  await toggleGroup();
+  document.activeElement = toggle;
+  assert.equal(keydown(toggle, { isComposing: true }), false);
+  assert.equal(keydown(toggle, { keyCode: 229 }), false);
+  assert.equal(keydown(toggle, { key: ' ' }), false);
+  enter(toggle);
+  await vue.nextTick();
+  enter(toggle, true);
+  await vue.nextTick();
+  assert.equal(toggle['aria-expanded'], false, '按住 Enter 收起后不会反复展开');
+  assert.equal(document.activeElement, toggle);
   t.mock.timers.tick(50);
   assert.equal(requests.length, 1, '反向展开后立即再收起会撤销排队的读取');
-  await toggleGroup();
+  enter(toggle);
+  await vue.nextTick();
+  assert.equal(toggle['aria-expanded'], true, '松开再按可以重新展开');
   t.mock.timers.tick(0);
   assert.deepEqual(requests.map(entry => [entry.itemId, entry.version]), [['wait', 'v1'], ['wait', 'v2']]);
   await toggleGroup();
@@ -735,8 +746,11 @@ test('历史快照补文件数后保留已展开活动和长回复，同版不�
   await render(false);
   t.mock.timers.tick(0);
   const toggles = () => elements.button.filter(node => node.class === 'activity-toggle');
-  toggles()[0].onClick();
+  enter(toggles()[0]);
   await vue.nextTick();
+  enter(toggles()[0], true);
+  await vue.nextTick();
+  assert.equal(toggles()[0]['aria-expanded'], true, '按住 Enter 展开后仍可选择组内工具');
   elements.summary[0].onClick({ preventDefault() {} });
   await vue.nextTick();
   t.mock.timers.tick(0);
