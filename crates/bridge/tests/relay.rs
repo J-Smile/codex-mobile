@@ -82,6 +82,17 @@ async fn account_events_push_device_lifecycle_and_close_on_logout() {
         );
         let removed: Value = serde_json::from_str(&events.next().await.unwrap().2).unwrap();
         assert_eq!(removed["desktops"], json!([]));
+
+        let second_cookie = login(&client, &origin, &owner.login_key).await;
+        let mut second = EventStream::new(
+            client
+                .get(&endpoint)
+                .header("cookie", &second_cookie)
+                .send()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(second.next().await.unwrap().0, "account");
         assert_eq!(
             client
                 .delete(format!("{origin}/relay/account"))
@@ -94,6 +105,18 @@ async fn account_events_push_device_lifecycle_and_close_on_logout() {
             204
         );
         assert!(events.next().await.is_none());
+        for stream in [&mut second, &mut isolated] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), stream.next())
+                    .await
+                    .is_err(),
+                "退出一个会话不应刷新或关闭同账号其他会话及其他账号的目录"
+            );
+        }
+        let next_id = "f".repeat(64);
+        let _desktop = register(&client, &origin, &next_id, &owner.desktop_key, "新电脑").await;
+        let updated: Value = serde_json::from_str(&second.next().await.unwrap().2).unwrap();
+        assert_eq!(updated["desktops"][0]["id"], next_id);
         server.abort();
     })
     .await

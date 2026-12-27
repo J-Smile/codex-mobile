@@ -62,7 +62,7 @@ async fn grant(
     {
         return Err(StatusCode::NOT_FOUND);
     }
-    let _ = relay.account_changes.send(Some(account.id));
+    relay.directory_changed(account.id);
     Ok(StatusCode::NO_CONTENT)
 }
 

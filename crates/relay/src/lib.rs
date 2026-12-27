@@ -42,6 +42,12 @@ type DesktopKey = (String, String);
 type OnlineDesktops = Arc<Mutex<HashMap<DesktopKey, Arc<Desktop>>>>;
 
 #[derive(Clone)]
+enum AccountChange {
+    Directory(String),
+    SessionClosed(SessionKey),
+}
+
+#[derive(Clone)]
 struct Relay {
     origin: Arc<str>,
     accounts: Arc<Accounts>,
@@ -49,7 +55,7 @@ struct Relay {
     approvals: desktop_approval::Approvals,
     desktop_links: desktop_link::DesktopLinks,
     online: OnlineDesktops,
-    account_changes: broadcast::Sender<Option<String>>,
+    account_changes: broadcast::Sender<AccountChange>,
 }
 
 struct Desktop {
@@ -109,7 +115,7 @@ impl Drop for DesktopRegistration {
             .is_some_and(|current| Arc::ptr_eq(current, &self.desktop))
         {
             online.remove(&self.key);
-            let _ = self.relay.account_changes.send(Some(self.key.0.clone()));
+            self.relay.directory_changed(self.key.0.clone());
         }
     }
 }
@@ -252,8 +258,12 @@ impl Relay {
             .into_response())
     }
 
+    fn directory_changed(&self, owner: String) {
+        let _ = self.account_changes.send(AccountChange::Directory(owner));
+    }
+
     fn close_session(&self, key: SessionKey) {
-        let _ = self.account_changes.send(None);
+        let _ = self.account_changes.send(AccountChange::SessionClosed(key));
         let online = self.online.lock().unwrap();
         for desktop in online.values() {
             let mut sessions = desktop.sessions.lock().unwrap();
@@ -343,7 +353,8 @@ async fn account_events(
             loop {
                 let changed = tokio::select! {
                     change = changes.recv() => match change {
-                        Ok(Some(id)) if id != owner => continue,
+                        Ok(AccountChange::Directory(id)) if id != owner => continue,
+                        Ok(AccountChange::SessionClosed(closed)) if closed != key => continue,
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => true,
                         Err(broadcast::error::RecvError::Closed) => return None,
                     },
@@ -442,7 +453,7 @@ async fn remove_desktop(
         }
     }
     drop(online);
-    let _ = relay.account_changes.send(Some(account.id));
+    relay.directory_changed(account.id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -517,7 +528,7 @@ async fn desktop_events(
         Entry::Occupied(_) => return Err(StatusCode::CONFLICT),
     }
     let closed = desktop.closed.clone();
-    let _ = relay.account_changes.send(Some(key.0.clone()));
+    relay.directory_changed(key.0.clone());
     let guard = DesktopRegistration {
         relay,
         key,
