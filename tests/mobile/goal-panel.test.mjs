@@ -1815,7 +1815,7 @@ test('预算校验提示与提交保持一致，纠正为空时新聊天省略�
     };
     for (const value of [0, -1, 1.5]) {
       updateBudget(value);
-      checkBudget(true, '请输入正整数，或留空不设预算。');
+      checkBudget(true, '请输入 1 至 9,007,199,254,740,991 的整数，或留空不设预算。');
       await form().props.onSubmit({ preventDefault() {} });
       assert.equal(f.calls.length, 1);
       assert.equal(createGoal.mock.callCount(), 0);
