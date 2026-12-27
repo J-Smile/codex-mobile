@@ -2054,9 +2054,12 @@ watch([scroller, selectedId], ([element], _, cleanup) => {
 watch([chatPane, chatTopbar, composerRegion], ([pane, topbar, region], _, cleanup) => {
   if (!pane) return;
   let frame = 0;
-  let previous = '';
+  let previousTop: number | undefined;
+  let previousBottom: number | undefined;
+  let previousHeight: number | undefined;
   let composerWidth = region?.clientWidth;
   const measure = () => {
+    frame = 0;
     if (props.desktopWorkspace && region && region.clientWidth !== composerWidth) {
       composerWidth = region.clientWidth;
       resizeComposer();
@@ -2065,15 +2068,17 @@ watch([chatPane, chatTopbar, composerRegion], ([pane, topbar, region], _, cleanu
     const bottom = Math.ceil(region?.getBoundingClientRect().height || 0);
     const height = pane.clientHeight;
     latestInHeader.value = height - top - bottom < 60;
-    if (previous === top + ':' + bottom + ':' + height) return;
-    previous = top + ':' + bottom + ':' + height;
-    pane.style.setProperty('--chat-top', top + 'px');
+    if (previousTop === top && previousBottom === bottom && previousHeight === height) return;
+    const topChanged = previousTop !== top;
+    previousTop = top;
+    previousBottom = bottom;
+    previousHeight = height;
+    if (topChanged) pane.style.setProperty('--chat-top', top + 'px');
     // 输入区单独增高也会遮住后文，定位阅读时同步核对回最新按钮。
     scrollBottom();
   };
   const observer = new ResizeObserver(() => {
-    cancelAnimationFrame(frame);
-    frame = requestAnimationFrame(measure);
+    if (!frame) frame = requestAnimationFrame(measure);
   });
   if (topbar) observer.observe(topbar);
   if (region) observer.observe(region);
