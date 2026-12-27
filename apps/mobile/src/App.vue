@@ -5,7 +5,7 @@ const navigationVisits = new Map<string, { normalProjectId: string; archivedProj
 </script>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, reactive, ref, shallowRef, toRaw, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, reactive, ref, shallowRef, toRaw, watch, type VNode } from 'vue';
 import { AnimatePresence, motion, useReducedMotion } from 'motion-v';
 import ImagePreview from './features/conversation/preview/ImagePreview.vue';
 import FilePreview from './features/conversation/preview/FilePreview.vue';
@@ -367,6 +367,7 @@ const panelExpanded = ref(true);
 const dockedChatPanel = computed(() => wideDesktop.value && panelExpanded.value);
 const panelLabel = computed(() => wideDesktop.value ? (panelExpanded.value ? '收起对话面板' : '展开对话面板') : '对话更多操作');
 const chatPanel = ref<HTMLElement>();
+const chatActions = ref<HTMLElement>();
 
 function updatePanelLayout(event: MediaQueryListEvent) {
   wideDesktop.value = event.matches;
@@ -386,7 +387,23 @@ async function toggleChatPanel(event: MouseEvent) {
   if (props.desktopWorkspace && event.detail) {
     chatPanel.value.scrollTop = 0;
     chatPanel.value.focus({ preventScroll: true });
-  } else chatPanel.value.querySelector<HTMLButtonElement>('.chat-panel-actions button:not(:disabled)')?.focus();
+  } else chatActions.value?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+}
+
+function preserveChatActionFocus({ el, props }: VNode) {
+  // 聚焦项即将因断线或撤权禁用，先把键盘焦点交给菜单，保留方向键和 Escape。
+  if (props?.disabled && el === document.activeElement && (chatMenu.value || dockedChatPanel.value)) {
+    chatActions.value?.focus({ preventScroll: true });
+  }
+}
+
+async function preserveComposerMenuFocus({ el }: VNode) {
+  const button = document.activeElement;
+  if (!(el instanceof HTMLElement) || !(button instanceof HTMLButtonElement) || !el.contains(button)) return;
+  await nextTick();
+  // 切换模式会暂时禁用按钮，撤回委派权限还会直接移除按钮。
+  if (!composerMenu.value || (!button.disabled && el.contains(button))) return;
+  if (document.activeElement === document.body || document.activeElement === button) el.focus({ preventScroll: true });
 }
 
 function closeChatPanel() {
@@ -834,6 +851,19 @@ function toggleComposerMenu() {
   if (composerMenu.value && document.activeElement === document.body) composerPlus.value?.focus({ preventScroll: true });
 }
 
+function closeComposerMenu() {
+  const restoreFocus = document.activeElement?.classList.contains('composer-menu-backdrop');
+  composerMenu.value = false;
+  if (restoreFocus) void nextTick(() => composerPlus.value?.focus({ preventScroll: true }));
+}
+
+function closeMenusFromBackdrop() {
+  const trigger = composerMenu.value ? composerPlus : chatMenuTrigger;
+  composerMenu.value = false;
+  chatMenu.value = false;
+  void nextTick(() => trigger.value?.focus({ preventScroll: true }));
+}
+
 function openManagement() {
   chatMenuTrigger.value?.focus({ preventScroll: true });
   restoreManagementFocus = () => {
@@ -843,20 +873,21 @@ function openManagement() {
   managementOpen.value = true;
 }
 
-watch(composerMenu, (open, _, cleanup) => {
-  if (!open) return;
-  const menu = chatPane.value?.querySelector<HTMLElement>('#composer-menu');
+watch([composerMenu, chatMenu], ([composerOpen, chatOpen], _, cleanup) => {
+  if (!composerOpen && !chatOpen) return;
+  const menu = composerOpen ? chatPane.value?.querySelector<HTMLElement>('#composer-menu') : chatPanel.value;
   if (!menu) return;
-  menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
+  if (composerOpen) menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
 
   // 旋转、缩窗或顶栏变高时，只滚动菜单，不移动聊天和草稿。
   const observer = new ResizeObserver(() => {
-    const item = menu.querySelector<HTMLButtonElement>('button:focus');
+    const item = menu.querySelector<HTMLButtonElement>('button[role^="menuitem"]:focus');
     if (!item) return;
     const top = item.offsetTop;
     const height = item.offsetHeight;
-    if (top < menu.scrollTop || top + height > menu.scrollTop + menu.clientHeight) {
-      menu.scrollTop = top - (menu.clientHeight - height) / 2;
+    const { scrollTop, clientHeight } = menu;
+    if (top < scrollTop || top + height > scrollTop + clientHeight) {
+      menu.scrollTop = top - (clientHeight - height) / 2;
     }
   });
   observer.observe(menu);
@@ -2539,8 +2570,8 @@ onUnmounted(() => {
         <button type="button" class="desktop-start-chat" :disabled="!capabilities.create" @click="startNewChat()"><SquarePen aria-hidden="true" />新聊天</button>
       </div>
     </section>
-    <section ref="chatPane" class="chat-pane" :class="{ 'composer-menu-open': composerMenu, 'has-docked-panel': dockedChatPanel }" :inert="view !== 'chat'" @click="composerMenu = false">
-      <Transition name="menu-shade"><button v-if="composerMenu || chatMenu" type="button" class="composer-menu-backdrop" aria-label="关闭菜单" @click="composerMenu = false; chatMenu = false"></button></Transition>
+    <section ref="chatPane" class="chat-pane" :class="{ 'composer-menu-open': composerMenu, 'has-docked-panel': dockedChatPanel }" :inert="view !== 'chat'" @click="closeComposerMenu">
+      <Transition name="menu-shade"><button v-if="composerMenu || chatMenu" type="button" class="composer-menu-backdrop" aria-label="关闭菜单" @click.stop="closeMenusFromBackdrop"></button></Transition>
       <div ref="chatTopbar" class="chat-topbar">
         <header class="chat-header">
           <button v-if="desktopWorkspace && desktopSidebarCollapsed" ref="desktopSidebarExpand" type="button" class="icon-button desktop-sidebar-toggle" aria-label="展开对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
@@ -2595,14 +2626,14 @@ onUnmounted(() => {
               </a>
             </nav>
             <h2 v-if="desktopWorkspace && selectedId" class="chat-panel-more">更多操作</h2>
-            <div class="chat-panel-actions" role="menu" aria-label="对话操作" @keydown="!$event.defaultPrevented && menuKeys($event)">
+            <div ref="chatActions" class="chat-panel-actions" role="menu" aria-label="对话操作" tabindex="-1" @keydown="!$event.defaultPrevented && menuKeys($event)">
               <button v-if="!desktopWorkspace && selectedId" type="button" role="menuitem" aria-controls="chat-find" @click="findConversation(false, chatMenuTrigger)"><Search />查找当前对话</button>
-              <button type="button" role="menuitem" :disabled="!capabilities.modelSelection || !(newChat ? authenticated : streamStatus === 'connected') || sending" @click="openConversationSettings"><component :is="desktopWorkspace ? SlidersHorizontal : Setting" />对话设置</button>
+              <button type="button" role="menuitem" :disabled="!capabilities.modelSelection || !(newChat ? authenticated : streamStatus === 'connected') || sending" @vue:before-update="preserveChatActionFocus" @click="openConversationSettings"><component :is="desktopWorkspace ? SlidersHorizontal : Setting" />对话设置</button>
               <button v-if="selectedId" type="button" role="menuitem" @click="openManagement"><component :is="desktopWorkspace ? SquarePen : EditPen" />管理聊天</button>
               <button v-if="selectedId" type="button" role="menuitem" @click="openUsage(true)"><component :is="desktopWorkspace ? ChartNoAxesColumn : Histogram" />Token 用量<span class="menu-item-detail">此对话</span></button>
               <div v-if="desktopWorkspace && selectedId" class="chat-panel-divider" role="separator"></div>
               <HookReview v-if="selectedId" :thread-id="selectedId" :desktop-supported="!!capabilities.desktopNavigation" @open="chatMenu = false" @after-close="restoreComposerFocus" />
-              <button v-if="selectedId" type="button" role="menuitem" :disabled="!capabilities.desktopNavigation" @click="openDesktop(); chatMenu = false"><component :is="desktopWorkspace ? ArrowUpRight : Connection" aria-hidden="true" />在电脑上打开</button>
+              <button v-if="selectedId" type="button" role="menuitem" :disabled="!capabilities.desktopNavigation" @vue:before-update="preserveChatActionFocus" @click="openDesktop(); chatMenu = false"><component :is="desktopWorkspace ? ArrowUpRight : Connection" aria-hidden="true" />在电脑上打开</button>
             </div>
           </div>
         </Transition>
@@ -2731,7 +2762,8 @@ onUnmounted(() => {
             </div>
           </div>
           <AnimatePresence :initial="false" @before-leave="(el: Element) => { (el as HTMLElement).inert = true }">
-            <motion.div v-if="composerMenu" key="composer-menu" id="composer-menu" class="composer-menu" role="menu" aria-label="添加内容和工作模式" :initial="closedComposerMenu" :animate="{ opacity: 1, y: 0, scale: 1 }" :exit="closedComposerMenu" :transition="controlSpring" @click.stop @keydown="menuKeys" @keydown.esc.stop.prevent="composerMenu = false; composerPlus?.focus({ preventScroll: true })">
+            <motion.div v-if="composerMenu" key="composer-menu" id="composer-menu" class="composer-menu" role="menu" aria-label="添加内容和工作模式" tabindex="-1" @vue:before-update="preserveComposerMenuFocus"
+              :initial="closedComposerMenu" :animate="{ opacity: 1, y: 0, scale: 1 }" :exit="closedComposerMenu" :transition="controlSpring" @click.stop @keydown="menuKeys" @keydown.esc.stop.prevent="composerMenu = false; composerPlus?.focus({ preventScroll: true })">
               <p class="composer-menu-heading">添加内容</p>
               <button type="button" role="menuitem" @click="pickImages"><Picture />添加照片</button>
               <button v-if="voiceInMenu" type="button" role="menuitem" :disabled="sending" @click="composerMenu = false; toggleVoice()"><Mic />{{ voiceButtonLabel }}</button>

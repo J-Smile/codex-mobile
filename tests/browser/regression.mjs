@@ -189,7 +189,7 @@ const server = http.createServer(async (request, response) => {
       if (scenario.messageHandoff) scenario.publishMessages = items => response.write('event: snapshot\ndata: ' + JSON.stringify({
         ...snapshot, turns: [{ id: 'handoff-turn', status: 'completed', items }],
       }) + '\n\n');
-      if (scenario.desktopChat || scenario.lateHooks || (scenario.conversationFind && scenario.desktopLayout)) {
+      if (scenario.desktopChat || scenario.composerMenu || scenario.lateHooks || (scenario.conversationFind && scenario.desktopLayout)) {
         scenario.desktopStream = response;
         scenario.desktopSnapshot = snapshot;
       }
@@ -492,7 +492,184 @@ async function verifyHistoryReturn(page) {
   assert.equal(new URL(page.url()).searchParams.has('thread'), false);
 }
 
+async function verifyChatMenuResize(page, trigger, size) {
+  const actions = page.getByRole('menu', { name: '对话操作' });
+  const target = await actions.getByRole('menuitem', { disabled: false }).last().elementHandle();
+  await page.keyboard.press('End');
+  assert.ok(await target.evaluate(focusedMenuItemVisible), '缩窗前最后一个可用对话操作已聚焦且可点击');
+  await page.setViewportSize(size);
+  await page.waitForFunction(height => {
+    const panel = document.querySelector('#chat-options');
+    const topbar = panel.closest('.chat-topbar');
+    return panel.clientHeight < height && panel.scrollTop > 0
+      && panel.closest('.chat-pane').style.getPropertyValue('--chat-top') === Math.ceil(topbar.getBoundingClientRect().height) + 'px';
+  }, size.height);
+  await page.waitForFunction(focusedMenuItemVisible, target);
+
+  // 将末项贴近菜单下沿，避免缩窗后的居中留白恰好容纳整条错误提示。
+  const before = await target.evaluate(button => {
+    const panel = button.closest('#chat-options');
+    const bounds = panel.getBoundingClientRect();
+    panel.scrollTop += button.getBoundingClientRect().bottom - bounds.bottom + panel.clientTop;
+    return { top: bounds.top, height: panel.clientHeight };
+  });
+  assert.ok(await target.evaluate(focusedMenuItemVisible), '顶栏变化前末项在菜单底部完整可见');
+  // 先走完定期连接检查，在下一次自动重连前用同一订阅恢复。
+  await page.clock.fastForward(5_000);
+  const stream = scenario.desktopStream;
+  stream.write('event: desktop-error\ndata: {"message":"合成聊天同步失败"}\n\n');
+  await page.locator('.header-status.disconnected').waitFor({ state: 'attached' });
+  await page.clock.fastForward(1_500);
+  const alert = page.locator('.chat-topbar').getByRole('alert').filter({ hasText: '合成聊天同步失败' });
+  await alert.waitFor();
+  await page.waitForFunction(({ top, height }) => {
+    const panel = document.querySelector('#chat-options');
+    return panel.getBoundingClientRect().top > top && panel.clientHeight < height;
+  }, before);
+  await page.waitForFunction(focusedMenuItemVisible, target);
+
+  const snapshot = scenario.desktopSnapshot;
+  stream.write('event: snapshot\ndata: ' + JSON.stringify({
+    ...snapshot, capabilities: { ...snapshot.capabilities, desktopNavigation: true },
+  }) + '\n\n');
+  await alert.waitFor({ state: 'detached' });
+  await page.waitForFunction(({ top, height }) => {
+    const panel = document.querySelector('#chat-options');
+    return panel.getBoundingClientRect().top === top && panel.clientHeight === height;
+  }, before);
+  await page.waitForFunction(focusedMenuItemVisible, target);
+  assert.ok(scenario.desktopStream === stream, '错误消失时仍使用原聊天订阅');
+  const openDesktop = actions.getByRole('menuitem', { name: '在电脑上打开' });
+  await page.keyboard.press('End');
+  assert.ok(await openDesktop.evaluate(focusedMenuItemVisible), '恢复连接后可键盘到达新增的可用操作');
+  stream.write('event: snapshot\ndata: ' + JSON.stringify(snapshot) + '\n\n');
+  await page.waitForFunction(menu => menu === document.activeElement, await actions.elementHandle());
+  assert.ok(await openDesktop.isDisabled(), '撤权后焦点留在对话操作菜单');
+  await page.keyboard.press('ArrowUp');
+  await page.waitForFunction(focusedMenuItemVisible, target);
+  await page.keyboard.press('Escape');
+  await page.locator('#chat-options').waitFor({ state: 'hidden' });
+  assert.ok(await trigger.evaluate(button => button === document.activeElement), '错误恢复后关闭对话菜单回到原入口');
+  assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+}
+
+async function verifyShortMenuSwitch(page, chatTrigger) {
+  const plus = page.locator('.composer-plus');
+  const menu = page.locator('#composer-menu');
+  const panel = page.locator('#chat-options');
+  const backdrop = page.locator('.composer-menu-backdrop');
+  const firstAction = page.getByRole('menu', { name: '对话操作' }).getByRole('menuitem', { disabled: false }).first();
+  // 直接点入口中心，避免自动重试等到遮罩退场后才点击。
+  async function pressCenter(button) {
+    const box = await button.boundingBox();
+    assert.ok(box, '菜单入口应可见');
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    if (scenario.desktopChat || scenario.hasTouch === false) await page.mouse.click(x, y);
+    else await page.touchscreen.tap(x, y);
+  }
+
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(focusedMenuItemVisible, await firstAction.elementHandle());
+  await pressCenter(plus);
+  const photo = menu.getByRole('menuitem', { name: '添加照片' });
+  await page.waitForFunction(focusedMenuItemVisible, await photo.elementHandle());
+  assert.equal(await chatTrigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(await plus.getAttribute('aria-expanded'), 'true');
+  assert.equal(await backdrop.count(), 1, '切到加号菜单时只有一层遮罩');
+
+  await pressCenter(chatTrigger);
+  await menu.waitFor({ state: 'detached' });
+  assert.equal(await plus.getAttribute('aria-expanded'), 'false');
+  assert.equal(await chatTrigger.getAttribute('aria-expanded'), 'true');
+  assert.equal(await backdrop.count(), 1, '切回对话菜单时只有一层遮罩');
+  if (scenario.desktopChat) {
+    assert.ok(await panel.evaluate(el => el === document.activeElement && el.scrollTop === 0), '桌面鼠标切回后从面板顶部阅读');
+  } else {
+    await page.waitForFunction(focusedMenuItemVisible, await firstAction.elementHandle());
+  }
+  // 不等退场结束，直接从当前焦点重开，避免自动定位入口掩盖回焦失败。
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(focusedMenuItemVisible, await firstAction.elementHandle());
+  assert.equal(await chatTrigger.getAttribute('aria-expanded'), 'true');
+  assert.equal(await backdrop.count(), 1, '短窗连续关闭重开后只保留一层遮罩');
+  await page.keyboard.press('Escape');
+  await backdrop.waitFor({ state: 'detached' });
+  await panel.waitFor({ state: 'hidden' });
+  assert.equal(await chatTrigger.getAttribute('aria-expanded'), 'false');
+  assert.ok(await chatTrigger.evaluate(button => button === document.activeElement), '切换后退出回到最后使用的入口');
+}
+
+async function checkMenuWithLongError(page, focusedAction) {
+  // 只模拟顶栏占位，避免断线重连改变菜单的可用操作。
+  const banner = await page.locator('.chat-topbar').evaluateHandle(topbar => {
+    const error = document.createElement('div');
+    error.className = 'error-banner';
+    error.appendChild(document.createElement('span')).textContent = '合成错误提示'.repeat(40);
+    const retry = error.appendChild(document.createElement('button'));
+    retry.className = 'text-button';
+    retry.textContent = '重新连接';
+    const close = error.appendChild(document.createElement('button'));
+    close.className = 'icon-button';
+    close.setAttribute('aria-label', '关闭提示');
+    return topbar.appendChild(error);
+  });
+  await page.waitForFunction(error => {
+    const pane = error.closest('.chat-pane');
+    const height = Math.ceil(error.parentElement.getBoundingClientRect().height);
+    return pane.style.getPropertyValue('--chat-top') === height + 'px' && pane.querySelector('#composer-menu')?.clientHeight === 60;
+  }, banner);
+  await page.waitForFunction(focusedMenuItemVisible, focusedAction);
+  assert.ok(await banner.evaluate(error => {
+    const text = error.querySelector('span');
+    text.scrollTop = text.scrollHeight;
+    return getComputedStyle(text).overflowY === 'auto' && text.scrollTop > 0 && [...error.querySelectorAll('button')].every(button => {
+      const box = button.getBoundingClientRect();
+      return box.height >= 44 && button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+    });
+  }), '长错误可以独立滚动，重连和关闭按钮仍完整可点');
+  assert.ok(await page.locator('#composer-menu').evaluate(panel => {
+    const rect = panel.getBoundingClientRect();
+    return rect.top >= document.querySelector('.chat-topbar').getBoundingClientRect().bottom
+      && rect.bottom <= document.querySelector('.composer-toolbar').getBoundingClientRect().top - 4;
+  }), '210px 高时菜单避开错误顶栏并与工具行留出间隔');
+  return banner;
+}
+
+async function verifyComposerMenuRevocation(page, menu) {
+  const snapshot = scenario.desktopSnapshot;
+  const stream = scenario.desktopStream;
+  stream.write('event: snapshot\ndata: ' + JSON.stringify({
+    ...snapshot, capabilities: { ...snapshot.capabilities, delegation: true },
+  }) + '\n\n');
+  const delegate = menu.getByRole('menuitem', { name: '交给子智能体' });
+  await delegate.focus();
+  await page.waitForFunction(focusedMenuItemVisible, await delegate.elementHandle());
+  stream.write('event: snapshot\ndata: ' + JSON.stringify(snapshot) + '\n\n');
+  await delegate.waitFor({ state: 'detached' });
+  assert.ok(await menu.evaluate(el => el === document.activeElement), '委派项移除后焦点留在加号菜单');
+
+  stream.write('event: snapshot\ndata: ' + JSON.stringify({
+    ...snapshot, capabilities: { ...snapshot.capabilities, delegation: true },
+  }) + '\n\n');
+  await delegate.waitFor();
+  const input = page.getByRole('textbox', { name: '消息内容' });
+  await delegate.focus();
+  await input.focus();
+  stream.write('event: snapshot\ndata: ' + JSON.stringify(snapshot) + '\n\n');
+  await delegate.waitFor({ state: 'detached' });
+  assert.ok(await input.evaluate(el => el === document.activeElement), '撤权前已移焦到输入框时不抢回菜单焦点');
+  await menu.focus();
+  await page.keyboard.press('Home');
+  assert.ok(await menu.getByRole('menuitem', { name: '添加照片' }).evaluate(focusedMenuItemVisible), '撤权后可从菜单根回到首项');
+}
+
 async function verifyComposerMenu(page) {
+  const initial = page.viewportSize();
+  const mouseOnly = scenario.hasTouch === false;
+  const resizeMenus = scenario.width === 402 || mouseOnly;
+  if (resizeMenus) await page.clock.install();
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.goto(origin + '/?thread=' + source.id);
   const input = page.getByRole('textbox', { name: '消息内容' });
@@ -501,7 +678,6 @@ async function verifyComposerMenu(page) {
   await trigger.click();
   const addPhoto = page.getByRole('menuitem', { name: '添加照片' });
   const menu = page.locator('#composer-menu');
-  const mouseOnly = scenario.hasTouch === false;
   const codeHeader = page.locator('.md-editor-code-head');
   await codeHeader.waitFor({ state: 'attached' });
   const photoBounds = await addPhoto.boundingBox();
@@ -529,17 +705,46 @@ async function verifyComposerMenu(page) {
   for (const [key, item] of [['End', plan], ['ArrowDown', addPhoto], ['ArrowUp', plan], ['Home', addPhoto]]) {
     await page.keyboard.press(key);
     assert.ok(await item.evaluate(focusedMenuItemVisible), key + ' 后焦点须落在完整可见、可点击的菜单项上');
-    if (key === 'End' && (scenario.width === 402 || mouseOnly)) {
-      const initial = page.viewportSize();
+    if (key === 'End' && resizeMenus) {
       assert.equal(await menu.evaluate(element => element.scrollTop), 0, '缩窗前完整显示菜单');
       await page.setViewportSize(mouseOnly ? { width: 1024, height: 320 } : { width: 874, height: 402 });
       await page.waitForFunction(() => document.querySelector('#composer-menu')?.scrollTop > 0);
       assert.ok(await plan.evaluate(focusedMenuItemVisible), '缩窗或转横屏后原焦点项仍完整可见且中心可点击');
+      await page.setViewportSize({ width: mouseOnly ? 1024 : 568, height: 210 });
+      await page.waitForFunction(() => document.querySelector('#composer-menu')?.clientHeight === 60);
+      await page.waitForFunction(focusedMenuItemVisible, await plan.elementHandle());
+      assert.ok(await menu.evaluate(panel => {
+        const box = panel.getBoundingClientRect();
+        const header = document.querySelector('.chat-topbar').getBoundingClientRect();
+        const toolbar = panel.closest('.composer').querySelector('.composer-toolbar').getBoundingClientRect();
+        return box.top >= header.bottom && box.bottom <= toolbar.top - 4;
+      }), '极短窗菜单避开顶栏和工具行');
+      const banner = await checkMenuWithLongError(page, await plan.elementHandle());
+      for (const [key, item] of [['Home', addPhoto], ['End', plan]]) {
+        await page.keyboard.press(key);
+        assert.ok(await item.evaluate(focusedMenuItemVisible), key + ' 后极短窗菜单项完整可见且可点击');
+      }
+      if (!mouseOnly) {
+        await page.setViewportSize({ width: 568, height: 240 });
+        const safeArea = await page.addStyleTag({ content: ':root { --safe-bottom: 21px; }' });
+        await page.waitForFunction(() => {
+          const menu = document.querySelector('#composer-menu').getBoundingClientRect();
+          const toolbar = document.querySelector('.composer-toolbar').getBoundingClientRect();
+          return innerHeight === 240 && toolbar.bottom <= innerHeight - 21
+            && menu.top >= document.querySelector('.chat-topbar').getBoundingClientRect().bottom
+            && menu.bottom <= toolbar.top - 4;
+        });
+        assert.ok(await plan.evaluate(focusedMenuItemVisible), '长错误与底部安全区同时存在时保留原操作');
+        await safeArea.evaluate(element => element.remove());
+      }
+      await banner.evaluate(element => element.remove());
+      assert.equal(await page.locator('.composer-region').evaluate(region => getComputedStyle(region).paddingBottom), '12px');
       await page.setViewportSize(initial);
       await page.waitForFunction(() => document.querySelector('#composer-menu')?.scrollTop === 0);
       assert.ok(await plan.evaluate(focusedMenuItemVisible), '恢复高度后保留同一焦点项');
     }
   }
+  if (resizeMenus) await verifyComposerMenuRevocation(page, menu);
   await page.keyboard.press('Escape');
   await menu.waitFor({ state: 'detached' });
   assert.ok(await trigger.evaluate(button => button === document.activeElement), '退出后焦点回到原入口');
@@ -554,6 +759,7 @@ async function verifyComposerMenu(page) {
     await menu.waitFor({ state: 'detached' });
     await backdrop.waitFor({ state: 'detached' });
     assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+    assert.ok(await trigger.evaluate(button => button === document.activeElement), '点击遮罩关闭加号菜单后焦点回到入口');
     assert.equal(await input.innerText(), '打开菜单时保留草稿');
 
     await trigger.click();
@@ -578,6 +784,34 @@ async function verifyComposerMenu(page) {
   } else {
     const [picker] = await Promise.all([page.waitForEvent('filechooser'), addPhoto.click()]);
     await picker.setFiles([]);
+  }
+  if (resizeMenus) {
+    await menu.waitFor({ state: 'detached' });
+    const chatTrigger = page.getByRole('button', { name: '对话更多操作' });
+    await chatTrigger.press('Enter');
+    await verifyChatMenuResize(page, chatTrigger, { width: mouseOnly ? 1024 : 568, height: 240 });
+    if (mouseOnly) await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await verifyShortMenuSwitch(page, chatTrigger);
+    await page.setViewportSize(initial);
+    await page.waitForFunction(() => document.querySelector('.app-shell').clientHeight === innerHeight);
+    assert.ok(await chatTrigger.evaluate(button => button === document.activeElement), '恢复窗口尺寸后保留入口焦点');
+    if (mouseOnly) {
+      await page.keyboard.press('Enter');
+      await page.getByRole('menu', { name: '对话操作' }).waitFor();
+      await input.focus();
+      await page.setViewportSize({ width: 1024, height: 240 });
+      await page.waitForFunction(() => {
+        const panel = document.querySelector('#chat-options');
+        return panel.clientHeight > 0 && panel.scrollHeight > panel.clientHeight;
+      });
+      assert.ok(await input.evaluate(field => field === document.activeElement), '对话菜单缩窗不抢回已移走的焦点');
+      await page.keyboard.press('Escape');
+      await page.locator('.composer-menu-backdrop').waitFor({ state: 'detached' });
+      await page.locator('#chat-options').waitFor({ state: 'hidden' });
+      await page.setViewportSize(initial);
+      await page.waitForFunction(() => document.querySelector('.app-shell').clientHeight === innerHeight);
+      assert.ok(await input.evaluate(field => field === document.activeElement), '对话菜单外退出和还原窗口后保留输入焦点');
+    }
   }
   assert.equal(await input.innerText(), '打开菜单时保留草稿');
 }
@@ -1614,6 +1848,7 @@ try {
         await page.addInitScript(drafts => localStorage.setItem('codex-mobile-image-drafts', JSON.stringify(drafts)),
           { [source.id]: images });
       }
+      if (viewport.width === 1440) await page.clock.install();
       await page.goto(origin + '/?workspace=desktop');
       const welcome = page.locator('.desktop-empty');
       await welcome.getByRole('heading', { name: 'Codex Mobile', exact: true }).waitFor();
@@ -1675,20 +1910,7 @@ try {
         await page.setViewportSize({ width: viewport.width, height: 210 });
         await page.waitForFunction(() => document.querySelector('#composer-menu')?.scrollTop > 0);
         await page.waitForFunction(focusedMenuItemVisible, focusedAction);
-        // 只模拟顶栏错误占位，避免断线重连改变菜单的可用操作。
-        const banner = await page.locator('.chat-topbar').evaluateHandle(topbar => {
-          const error = document.createElement('div');
-          error.className = 'error-banner';
-          error.appendChild(document.createElement('span')).textContent = '合成错误提示'.repeat(30);
-          return topbar.appendChild(error);
-        });
-        await page.waitForFunction(() => document.querySelector('#composer-menu')?.clientHeight === 60);
-        await page.waitForFunction(focusedMenuItemVisible, focusedAction);
-        assert.ok(await menu.evaluate(panel => {
-          const rect = panel.getBoundingClientRect();
-          return rect.top >= document.querySelector('.chat-topbar').getBoundingClientRect().bottom
-            && rect.bottom <= document.querySelector('.composer-toolbar').getBoundingClientRect().top;
-        }), '缩到 210px 高时末项随菜单滚动，菜单避开错误顶栏和工具行');
+        const banner = await checkMenuWithLongError(page, focusedAction);
         await page.keyboard.press('Escape');
         await menu.waitFor({ state: 'detached' });
         assert.ok(await trigger.evaluate(button => button === document.activeElement), '缩窗后关闭加号菜单回到原入口');
@@ -1708,6 +1930,7 @@ try {
         await enabled.last().focus();
         await page.setViewportSize(viewport);
         assert.ok(await enabled.last().evaluate(focusedMenuItemVisible), '还原窗口后保留用户选择的焦点项');
+        await verifyComposerMenuRevocation(page, menu);
         await page.keyboard.press('Escape');
         await menu.waitFor({ state: 'detached' });
         assert.ok(await trigger.evaluate(button => button === document.activeElement));
@@ -1822,8 +2045,8 @@ try {
         await actions.waitFor();
         await page.keyboard.press('ArrowDown');
         assert.equal(await manageChat.evaluate(el => document.activeElement === el), true);
-        await page.keyboard.press('Escape');
-        await actions.waitFor({ state: 'hidden' });
+        await verifyChatMenuResize(page, trigger, { width: 1179, height: 210 });
+        await verifyShortMenuSwitch(page, trigger);
         await page.setViewportSize(viewport);
         await actions.waitFor();
         assert.equal(await input.evaluate(element => element.textContent?.replace(/\n$/, '')), draft);

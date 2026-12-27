@@ -1220,8 +1220,11 @@ try {
         await page.getByRole('button', {name:'更多操作',exact:true}).click();
       };
       await menu();
-      await page.getByRole('menuitemradio',{name:'规划',exact:true}).click();
+      await page.getByRole('menuitemradio',{name:'规划',exact:true}).press('Enter');
       await page.waitForFunction(() => [...document.querySelectorAll('[role="menuitemradio"]')].some(button => button.textContent.includes('规划') && button.getAttribute('aria-checked') === 'true' && !button.disabled));
+      assert.ok(await page.locator('#composer-menu').evaluate(el => el === document.activeElement), '切换模式暂时禁用聚焦项后保留菜单焦点');
+      await page.keyboard.press('Home');
+      await page.locator('#composer-menu button:focus').filter({ hasText: '添加照片' }).waitFor();
       await page.getByRole('menuitemradio',{name:'执行',exact:true}).click();
       await page.waitForFunction(() => [...document.querySelectorAll('[role="menuitemradio"]')].some(button => button.textContent.includes('执行') && button.getAttribute('aria-checked') === 'true' && !button.disabled));
       await page.getByRole('menuitemradio',{name:'目标',exact:true}).click();

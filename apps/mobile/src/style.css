@@ -246,7 +246,7 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .working-indicator > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .turn-failure { margin-top: 12px; color: var(--error); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
 .turn-failure p { margin: 0; white-space: pre-wrap; }
-.composer-region { --composer-gutter: clamp(10px, 3vw, 18px); --composer-min-height: 100px; display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; max-height: calc(100% - var(--chat-top, 80px)); position: relative; z-index: 7; padding: 8px var(--workspace-gutter) max(12px, var(--safe-bottom-visible)); background: var(--page); pointer-events: none; }
+.composer-region { --composer-bottom: max(12px, var(--safe-bottom-visible)); --composer-gutter: clamp(10px, 3vw, 18px); --composer-min-height: 100px; display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; max-height: calc(100% - var(--chat-top, 80px)); position: relative; z-index: 7; padding: 8px var(--workspace-gutter) var(--composer-bottom); background: var(--page); pointer-events: none; }
 .composer-region > * { pointer-events: auto; }
 .composer-support { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; }
 .composer-support > * { flex-shrink: 0; }
@@ -596,12 +596,31 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
   .composer-region { --composer-min-height: 88px; }
   .composer { padding-block: 4px 49px; }
   .composer-toolbar { bottom: 3px; }
+  .app-shell:not(.desktop-workspace) .chat-topbar .error-banner > span {
+    max-height: clamp(44px, var(--app-height, 100dvh) - 300px, 120px);
+    overflow-y: auto;
+  }
+  .app-shell:not(.desktop-workspace) #composer-menu {
+    /* 输入区上方放不下一项时，菜单可下移到工具行上方，避开顶栏和底部安全区。 */
+    --menu-space: calc(var(--app-height, 100dvh) - var(--chat-top, 80px) - var(--composer-bottom) - 8px);
+    bottom: clamp(51px, 100% + 10px, var(--menu-space) - 60px);
+    max-height: max(60px, var(--menu-space) - 100% - 10px);
+    scroll-padding-block: 4px;
+  }
   .goal-summary { min-height: 46px; margin-bottom: 5px; padding-block: 5px; }
   .header-detail:not(:has(.header-files)) { display: none; }
   .composer:is(.expanded, :focus-within, :has(.model-button[aria-expanded="true"], .permission-control[aria-expanded="true"])) { padding-top: 6px; }
   .composer-contexts { max-height: 44px; }
   .composer-attachments { padding-bottom: 6px; }
   .draft-image { width: 80px; height: 56px; }
+}
+@media (max-height: 240px) {
+  /* 有错误提示时压缩上下留白，保留顶栏、重连和工具行的完整触控范围。 */
+  .app-shell:not(.desktop-workspace) .chat-pane:has(> .chat-topbar > .error-banner) {
+    --toolbar-padding: 0px;
+    & .chat-topbar .error-banner { padding-block: 0; }
+    & .composer-region { --composer-bottom: max(4px, var(--safe-bottom-visible)); }
+  }
 }
 /* 短横屏仍保留完整的首行和底部操作。导航内容不足时由外层继续纵向滚动。 */
 @media (orientation: landscape) and (max-height: 500px) and (max-width: 900px) {
