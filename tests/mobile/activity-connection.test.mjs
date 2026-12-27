@@ -263,12 +263,12 @@ function replyMarkdown(render) {
   return { text, deferred };
 }
 
-function historyTurn(t, items) {
+function historyTurn(t, items, readItem = requestItem) {
   const initialTurn = { id: 'older', status: 'completed', items };
   const measuring = new Set();
   let notify;
   const TurnView = loadView(t, 'TurnView', {
-    requestItem,
+    requestItem: readItem,
     ResizeObserver: class {
       constructor(callback) { notify = entry => callback([entry], this); }
       observe(element) { measuring.add(element); }
@@ -339,6 +339,7 @@ function historyTurn(t, items) {
   return {
     render, unmount, measure, measuring, previews: elements['md-preview'], elements, modelUpdates, initialTurn,
     loadedItem: history.loadedItem,
+    retry: () => elements.button.find(button => !button.removed && button.text === '重新读取完整消息'),
   };
 }
 
@@ -414,8 +415,7 @@ test('历史长回复后台同版读取失败，回前台不重发，手动重�
   const requests = mockItemRequests(t);
   const full = '历史正文'.repeat(1500);
   const item = deferredAnswer('text:retry', full);
-  const { render, elements, loadedItem, modelUpdates } = historyTurn(t, [item]);
-  const retry = () => elements.button.find(button => !button.removed && button.text === '重新读取完整消息');
+  const { render, retry, loadedItem, modelUpdates } = historyTurn(t, [item]);
   await render(true);
   await setPageHidden(true);
   t.mock.timers.tick(0);
@@ -448,6 +448,57 @@ test('历史长回复后台同版读取失败，回前台不重发，手动重�
   assert.deepEqual(modelUpdates, [item.text, full]);
   assert.equal(retry(), undefined);
   assert.equal(requests.length, 2);
+});
+
+test('长回复手动重试在途时重进同版，新挂载共用请求，失败后可再重试并接住全文', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const readItem = t.mock.fn(requestItem);
+  const full = '重进后的长回复'.repeat(1000);
+  const item = deferredAnswer('text:reopen', full);
+  const { render, unmount, initialTurn, retry, loadedItem, modelUpdates } = historyTurn(t, [item], readItem);
+  await render(true);
+  t.mock.timers.tick(0);
+  await requests[0].respond({ message: '首读失败' }, 404);
+
+  async function retryAndReopen() {
+    const previous = readItem.mock.callCount();
+    const button = retry();
+    assert.ok(button, '当前挂载应提供手动重试');
+    button.onClick();
+    await vue.nextTick();
+    t.mock.timers.tick(0);
+    assert.equal(readItem.mock.callCount(), previous + 1, '卸载前手动重试已经发出');
+    const pending = readItem.mock.calls[previous].result;
+    await unmount();
+    const turn = structuredClone(initialTurn);
+    await render(true, 402, turn);
+    t.mock.timers.tick(0);
+    assert.equal(readItem.mock.callCount(), previous + 2);
+    assert.equal(readItem.mock.calls[previous + 1].result, pending, '新实例复用同一在途 Promise');
+    assert.equal(retry(), undefined);
+    assert.equal(loadedItem('history', turn.items[0]), turn.items[0]);
+    return turn.items[0];
+  }
+
+  const reopened = await retryAndReopen();
+  assert.equal(requests.length, 2);
+  await requests[1].respond({ message: '重试仍失败' }, 404);
+  t.mock.timers.tick(250);
+  assert.equal(requests.length, 2, '新挂载收到失败后仍等用户重试');
+  assert.equal(loadedItem('history', reopened), reopened);
+  assert.deepEqual(modelUpdates, [item.text]);
+
+  const current = await retryAndReopen();
+  assert.equal(requests.length, 3);
+  await requests[2].respond({ item: { id: item.id, type: item.type, text: full } });
+  t.mock.timers.tick(250);
+  const key = ['history', item.id, item.detailVersion];
+  assert.deepEqual(readItem.mock.calls.map(call => call.arguments), [key, key, key, key, key]);
+  assert.equal(loadedItem('history', current).text, full);
+  assert.deepEqual(modelUpdates, [item.text, full]);
+  assert.equal(retry(), undefined);
+  assert.equal(requests.length, 3);
 });
 
 test('后台旧版返回后补读第二版，回前台等第二版超时后只读最终版', async t => {
