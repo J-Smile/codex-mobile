@@ -97,7 +97,61 @@ async function checkSettingsRetry(page, desktop) {
   await page.locator('.composer .permission-control:focus').waitFor();
 }
 
-async function checkGoalRetry(page) {
+async function checkLongGoal(panel, desktop, original) {
+  const body = panel.locator('.goal-objective');
+  await body.focus();
+  assert.equal(await body.textContent(), original);
+  const layout = await body.evaluate((element, desktop) => {
+    const style = getComputedStyle(element);
+    const line = parseFloat(style.lineHeight);
+    const available = desktop ? parseFloat(style.getPropertyValue('--reka-popover-content-available-height')) : window.innerHeight;
+    element.scrollTop = element.scrollHeight;
+    return {
+      height: element.clientHeight, limit: Math.max(3 * line, Math.min(8 * line, available * 0.24)),
+      atEnd: style.overflowY === 'auto' && element.scrollTop > 0 && element.scrollHeight - element.scrollTop <= element.clientHeight + 1,
+      fits: element.scrollWidth <= element.clientWidth + 1,
+    };
+  }, desktop);
+  assert.ok(Math.abs(layout.height - layout.limit) <= 1, '长正文按当前容器可用高度限制可见行数');
+  assert.ok(layout.atEnd && layout.fits, '末行可独立滚入视野，连续长词不造成横向溢出');
+
+  const edit = panel.getByRole('button', { name: '编辑目标', exact: true });
+  await edit.click();
+  const editor = panel.getByLabel('目标内容', { exact: true });
+  assert.equal(await editor.inputValue(), original);
+  if (desktop) {
+    // 模拟拖动后浏览器写入的行内高度，取消编辑时输入框会卸载。
+    assert.ok(await editor.evaluate(field => {
+      field.style.height = '200vh';
+      const content = field.closest('.goal-content');
+      return field.offsetHeight >= 44 && field.offsetHeight + 12 <= content.clientHeight + 1;
+    }), '放大编辑框后浮层仍容得下输入框及焦点留白');
+  }
+  await editor.fill('取消后不保存');
+  await panel.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await body.textContent(), original);
+  assert.ok(await edit.evaluate(button => button === document.activeElement), '取消后回到编辑目标');
+}
+
+async function checkGoalBudgetLimit(panel) {
+  const budget = panel.getByPlaceholder('不设预算', { exact: true });
+  const submit = panel.locator('form button[type="submit"]');
+  const max = Number.MAX_SAFE_INTEGER;
+  await budget.fill(String(max + 1));
+  assert.equal(await budget.inputValue(), String(max + 1));
+  assert.ok(await budget.evaluate(input => input.validity.rangeOverflow), '原生数字框应识别超出上限的预算');
+  assert.equal(await budget.getAttribute('aria-invalid'), 'true');
+  assert.ok(await submit.isDisabled());
+  await budget.press('Enter');
+
+  await budget.fill(String(max));
+  assert.equal(await budget.inputValue(), String(max));
+  assert.ok(await budget.evaluate(input => input.validity.valid), '预算上限本身应通过原生校验');
+  assert.equal(await budget.getAttribute('aria-invalid'), 'false');
+  assert.ok(await submit.isEnabled());
+}
+
+async function checkGoalRetry(page, desktop) {
   const target = '/api/threads/' + thread.id + '/goal';
   const before = state.calls.length;
   const pending = Promise.withResolvers();
@@ -110,6 +164,9 @@ async function checkGoalRetry(page) {
   const panel = page.locator('.goal-content');
   const retry = panel.getByRole('button', { name: '重新读取目标', exact: true });
   const close = panel.getByRole('button', { name: '关闭目标', exact: true });
+  const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
+  const draft = '读取目标失败后保留的草稿';
+  await composer.fill(draft);
   try {
     await page.getByRole('button', { name: '更多操作', exact: true }).click();
     await page.getByRole('menuitemradio', { name: '目标', exact: true }).click();
@@ -122,12 +179,123 @@ async function checkGoalRetry(page) {
   await page.keyboard.press('Tab');
   assert.ok(await retry.evaluate(button => button === document.activeElement), '再次失败后可直接按 Tab 重试');
   await page.keyboard.press('Enter');
-  await panel.getByLabel('希望完成什么', { exact: true }).waitFor();
+  const objective = panel.getByLabel('希望完成什么', { exact: true });
+  await objective.waitFor();
+  assert.equal(await objective.inputValue(), draft);
+  assert.equal(await objective.evaluate(el => !!el.closest('dialog[open]')), !desktop, '普通网页与手机使用原生面板，桌面工作区使用浮层');
+  assert.ok(await (desktop ? objective : close).evaluate(el => el === document.activeElement),
+    '重读成功后桌面浮层直接编辑目标，原生面板保留关闭按钮焦点');
   assert.equal(await panel.getByRole('alert').count(), 0);
   assert.deepEqual(attempts, ['GET', 'GET']);
   assert.deepEqual(state.calls.slice(before).filter(call => call.path === target).map(call => call.method), ['GET']);
   await close.click();
   await panel.waitFor({ state: 'hidden' });
+  assert.equal(await composer.innerText(), draft, '关闭未提交的目标不清空消息草稿');
+
+  // 先由合成服务处理预算写入，后面的读回场景会拦截请求。
+  const originalGoal = { threadId: thread.id, objective: '核对已有目标预算', status: 'active', tokenBudget: 5000,
+    tokensUsed: 100, timeUsedSeconds: 5, createdAt: 1, updatedAt: 2 };
+  state.goal = originalGoal;
+  publish();
+  const summary = page.locator('.goal-summary');
+  await summary.filter({ hasText: state.goal.objective }).click();
+  await panel.getByRole('button', { name: '编辑目标', exact: true }).click();
+  const save = panel.getByRole('button', { name: '保存目标', exact: true });
+  if (!desktop) {
+    const budget = panel.getByPlaceholder('不设预算', { exact: true });
+    await budget.fill('6000');
+    const beforeRejection = state.calls.length;
+    state.rejectGoal = true;
+    await save.click();
+    await panel.getByRole('alert').filter({ hasText: '目标设置未生效' }).waitFor();
+    assert.equal(await budget.inputValue(), '6000', '写入失败后保留待纠正的预算');
+    assert.equal(await summary.locator('small').textContent(), '进行中 · 100 Token / 5,000');
+    assert.deepEqual(state.calls.slice(beforeRejection).filter(call => call.path === target)
+      .map(call => [call.method, call.input]), [['PATCH', { objective: originalGoal.objective, tokenBudget: 6000 }]]);
+  }
+  const beforeBudget = state.calls.length;
+  await checkGoalBudgetLimit(panel);
+  const budgetWrites = () => state.calls.slice(beforeBudget).filter(call => call.path === target && call.method === 'PATCH')
+    .map(call => call.input);
+  assert.deepEqual(budgetWrites(), [], '超限时按回车不写入目标');
+  await save.click();
+  await panel.waitFor({ state: 'hidden' });
+  assert.deepEqual(budgetWrites(), [{ objective: originalGoal.objective, tokenBudget: Number.MAX_SAFE_INTEGER }]);
+  await summary.filter({ hasText: '9,007,199,254,740,991' }).waitFor();
+
+  // 从已有目标摘要进入编辑。写入返回旧内容，自动核对失败后只允许显式重读。
+  for (const source of ['GET', 'SSE', '旧目标']) {
+    const original = source === 'GET' ? '检查原目标\n' + 'LongObjective'.repeat(100) + '\n目标末行' : '检查原目标';
+    state.goal = { ...originalGoal, objective: original };
+    const beforeOpen = state.calls.length;
+    publish();
+    await summary.filter({ hasText: '检查原目标' }).click();
+    if (source === 'GET') await checkLongGoal(panel, desktop, original);
+    await panel.getByRole('button', { name: '编辑目标', exact: true }).click();
+    const revision = { objective: '核对修改后的目标', tokenBudget: null };
+    await panel.getByLabel('目标内容', { exact: true }).fill('  ' + revision.objective + '  ');
+    await panel.getByPlaceholder('不设预算', { exact: true }).fill('');
+    const beforeSave = state.calls.length;
+    assert.deepEqual(state.calls.slice(beforeOpen, beforeSave).filter(call => call.path === target).map(call => call.method), ['GET']);
+    const intercepted = [];
+    await page.route(origin + target, route => {
+      const request = route.request();
+      intercepted.push([request.method(), request.postDataJSON()]);
+      if (request.method() === 'PATCH') return route.fulfill({ json: { goal: state.goal, completedGoal: null } });
+      return route.fulfill({ status: 503, json: { message: '自动核对失败' } });
+    }, { times: 2 });
+    await panel.getByRole('button', { name: '保存目标', exact: true }).click();
+    await panel.getByRole('alert').filter({ hasText: '自动核对失败' }).waitFor();
+    assert.deepEqual(intercepted, [['PATCH', revision], ['GET', null]]);
+    assert.equal(await panel.locator('form').count(), 0, '自动核对失败时先显示读取错误，等待手动重读');
+    assert.ok(await retry.isEnabled());
+    assert.equal(await summary.locator('strong').textContent(), state.goal.objective);
+    const subsequentCalls = () => state.calls.slice(beforeSave).filter(call => call.path === target).map(call => call.method);
+    assert.deepEqual(subsequentCalls(), []);
+    const updated = { ...state.goal, ...revision, updatedAt: 3 };
+    if (source === 'SSE') {
+      // 先取到旧响应，等新快照已更新聊天摘要后，再让面板收到旧响应。
+      const releaseRead = Promise.withResolvers();
+      await page.route(origin + target, async route => {
+        const response = await route.fetch();
+        state.goal = updated;
+        publish();
+        await releaseRead.promise;
+        await route.fulfill({ response });
+      }, { times: 1 });
+      try {
+        await retry.press('Enter');
+        await summary.getByText(revision.objective, { exact: true }).waitFor();
+        assert.equal(await summary.locator('small').textContent(), '进行中 · 100 Token');
+        assert.equal(await panel.getByText('正在读取目标…', { exact: true }).count(), 1);
+        assert.deepEqual(intercepted, [['PATCH', revision], ['GET', null]], 'SSE 先到时不重复写入目标');
+        assert.deepEqual(subsequentCalls(), ['GET'], '服务端已返回旧目标，面板收到响应前不追加请求');
+      } finally { releaseRead.resolve(); }
+    } else {
+      if (source === 'GET') state.goal = updated;
+      await retry.press('Enter');
+    }
+    if (source === '旧目标') {
+      await panel.getByRole('alert').filter({ hasText: '目标尚未确认' }).waitFor();
+      assert.equal(await panel.getByLabel('目标内容', { exact: true }).inputValue(), '  ' + revision.objective + '  ', '读回旧目标后保留本次输入的原文');
+      assert.equal(await panel.getByPlaceholder('不设预算', { exact: true }).inputValue(), '', '读回旧目标后仍保留清空预算的输入');
+    } else {
+      await panel.locator('.goal-objective').filter({ hasText: revision.objective }).waitFor();
+      assert.equal(await panel.locator('meter, form, [role="alert"]').count(), 0);
+      assert.equal(await panel.locator('.goal-metrics').getByText('未设置', { exact: true }).count(), 1);
+      assert.ok(await close.evaluate(button => button === document.activeElement), '手动核对后保留关闭按钮焦点');
+    }
+    await close.click();
+    await panel.waitFor({ state: 'hidden' });
+    assert.equal(await summary.locator('strong').textContent(), source === '旧目标' ? original : revision.objective);
+    assert.equal(await summary.locator('small').textContent(), '进行中 · 100 Token' + (source === '旧目标' ? ' / 5,000' : ''));
+    assert.deepEqual(subsequentCalls(), ['GET'], source + ' 手动核对只读取一次，不重复写入');
+    assert.equal(await composer.innerText(), draft, '编辑已有目标不清空消息草稿');
+    state.goal = null;
+    publish();
+    await summary.waitFor({ state: 'hidden' });
+  }
+  await composer.fill('');
 }
 
 async function checkEditingRequest(page, context, desktop, viewport) {
@@ -408,7 +576,6 @@ const server = http.createServer(async (request, response) => {
       if (request.method === 'GET') return json({ threads: [thread], nextCursor: null });
       if (input.prompt.includes('等我设置目标与预算后再开始')) {
         state.creatingGoal = true;
-        setTimeout(() => { state.creatingGoal = false; publish(); }, 500);
         return json({created:true,threadId:'managed-created-goal',firstTurnAccepted:false});
       }
       return json({ created: true, threadId: 'managed-created', firstTurnAccepted: true, firstTurnPending: false });
@@ -540,6 +707,7 @@ try {
       await page.getByRole('heading', { name: thread.title, exact: true }).waitFor();
       assert.equal(await page.locator('.chat-header .runtime-label').count(), 0);
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
+      if (!native && viewport.width === 1280) await checkGoalRetry(page, false);
       capabilities.settings = false; capabilities.images = false; publish();
       await page.getByRole('button', { name: '更多操作', exact: true }).click();
       const modeHint = page.locator('#composer-menu .composer-menu-hint');
@@ -687,14 +855,53 @@ try {
       await page.locator('dialog[open]').getByRole('button',{name:project.label,exact:true}).click();
       await page.locator('dialog[open]').waitFor({state:'hidden'});
       await composer.fill('新目标原草稿');
+      const beforeService = state.calls.length;
+      const retryService = viewport === phone || (!native && viewport.width === 1280);
+      if (retryService) {
+        // 让首次探测也经过合成服务计数，仅替换就绪状态。
+        await page.route(origin + '/api/goal-service', async route => {
+          const response = await route.fetch();
+          await route.fulfill({ response, json: { ready: false } });
+        }, { times: 1 });
+      }
       await page.getByRole('button',{name:'更多操作',exact:true}).click();
       await page.getByRole('menuitemradio',{name:'目标',exact:true}).click();
-      await page.getByLabel('希望完成什么',{exact:true}).fill('新聊天等待首轮后设置目标');
-      await page.getByPlaceholder('不设预算',{exact:true}).fill('7000');
+      const goalPanel = page.locator('.goal-content');
+      if (retryService) {
+        await goalPanel.getByRole('alert').filter({ hasText: '目标服务尚未就绪' }).waitFor();
+        assert.equal(await goalPanel.locator('form').count(), 0);
+        await goalPanel.getByRole('button', { name: '重新连接目标服务', exact: true }).press('Enter');
+      }
+      const initialGoal = goalPanel.getByLabel('希望完成什么', { exact: true });
+      assert.equal(await initialGoal.inputValue(), '新目标原草稿');
+      assert.equal(await composer.innerText(), '新目标原草稿');
+      assert.equal(await goalPanel.getByRole('alert').count(), 0);
+      const goalRequests = () => state.calls.slice(beforeService).filter(call => call.path === '/api/goal-service'
+        || call.path.endsWith('/goal') || (call.method === 'POST' && call.path === '/api/threads'))
+        .map(call => [call.method, call.path]);
+      const serviceReads = Array(retryService ? 2 : 1).fill(['GET', '/api/goal-service']);
+      assert.deepEqual(goalRequests(), serviceReads, '连接目标服务只恢复表单，提交前不创建聊天或写目标');
+      await initialGoal.fill('新聊天等待首轮后设置目标');
+      const newGoalBudget = native ? 7000 : Number.MAX_SAFE_INTEGER;
+      if (native) await goalPanel.getByPlaceholder('不设预算', { exact: true }).fill(String(newGoalBudget));
+      else {
+        await checkGoalBudgetLimit(goalPanel);
+        assert.deepEqual(goalRequests(), serviceReads, '超限时按回车不创建聊天或写入目标');
+      }
       const reviseGoal = native && viewport === landscape;
       const retryGoal = native && (viewport === phone || viewport === landscape);
       state.rejectGoal = retryGoal;
-      await page.getByRole('button',{name:'设置目标',exact:true}).click();
+      await Promise.all([
+        page.waitForResponse(response => new URL(response.url()).pathname === '/api/threads/managed-created-goal/events'),
+        goalPanel.getByRole('button', { name: '设置目标', exact: true }).click(),
+      ]);
+      await goalPanel.getByText('聊天已创建，正在确认首条消息。', { exact: true }).waitFor();
+      assert.equal(await initialGoal.inputValue(), '新聊天等待首轮后设置目标');
+      assert.equal(await goalPanel.getByPlaceholder('不设预算', { exact: true }).inputValue(), String(newGoalBudget));
+      assert.ok(await goalPanel.getByRole('button', { name: '正在保存…', exact: true }).isDisabled());
+      assert.deepEqual(goalRequests(), [...serviceReads, ['POST', '/api/threads']], '首轮确认前只创建一次聊天，不提前读写目标');
+      state.creatingGoal = false;
+      publish();
       if (retryGoal) {
         await page.getByText('目标设置未生效，请核对原聊天。', {exact:true}).waitFor();
         await page.reload();
@@ -734,7 +941,10 @@ try {
       }
       await page.locator('.goal-panel').waitFor({state:'hidden'});
       assert.equal(state.calls.filter(call=>call.method==='POST'&&call.path==='/api/threads').length,2);
-      assert.ok(state.calls.some(call=>call.method==='PATCH'&&call.path==='/api/threads/managed-created-goal/goal'&&call.input.tokenBudget===7000));
+      const createdBudgets = state.calls.filter(call => call.method === 'PATCH' && call.path === '/api/threads/managed-created-goal/goal')
+        .map(call => call.input.tokenBudget);
+      if (retryGoal) assert.equal(createdBudgets[0], newGoalBudget);
+      else assert.deepEqual(createdBudgets, [newGoalBudget], '首轮后按输入预算准确写入一次');
       assert.equal(await composer.innerText(),'');
       await page.getByRole('button',{name:'更多操作',exact:true}).click();
       await page.getByRole('menuitemradio',{name:'目标',exact:true}).click();
@@ -824,8 +1034,46 @@ try {
       await page.getByRole('button',{name:'设置目标',exact:true}).click();
       await page.locator('.goal-panel').waitFor({state:'hidden'});
       await menu(); await page.getByRole('menuitemradio',{name:'目标',exact:true}).click();
-      await page.getByRole('button',{name:'暂停目标',exact:true}).click();
-      await page.getByRole('button',{name:'继续目标',exact:true}).click();
+      const pauseGoal = page.getByRole('button', { name: '暂停目标', exact: true });
+      await pauseGoal.waitFor();
+      const goalPath = '/api/threads/' + state.goal.threadId + '/goal';
+      const beforePause = state.calls.length;
+      const pauseResponse = Promise.withResolvers();
+      await page.route(origin + goalPath, async route => {
+        await pauseResponse.promise;
+        await route.continue();
+      }, { times: 1 });
+      state.rejectGoal = true;
+      const objective = goalPanel.locator('.goal-objective');
+      const pauseError = goalPanel.getByRole('alert').filter({ hasText: '目标设置未生效' });
+      try {
+        await pauseGoal.press('Enter');
+        await page.getByRole('button', { name: '正在暂停…', exact: true }).waitFor();
+        await objective.focus();
+      } finally { pauseResponse.resolve(); }
+      await pauseError.waitFor();
+      assert.ok(await objective.evaluate(el => el === document.activeElement), '暂停失败不抢走用户移到目标正文的焦点');
+      state.goal = { ...state.goal, tokensUsed: 120, updatedAt: 3 };
+      publish();
+      const progress = goalPanel.locator('.goal-metrics').getByText('120', { exact: true });
+      await progress.waitFor();
+      assert.ok(await pauseError.isVisible(), '进度推送不清除暂停失败提示');
+      assert.ok(await objective.evaluate(el => el === document.activeElement), '进度更新后焦点仍在目标正文');
+      const pauseCalls = () => state.calls.slice(beforePause).filter(call => call.path.endsWith('/goal'))
+        .map(call => [call.method, call.path, call.input]);
+      const pauseRequest = ['PATCH', goalPath, { status: 'paused' }];
+      assert.deepEqual(pauseCalls(), [pauseRequest], '进度更新不自动重试暂停');
+      const resumeGoal = page.getByRole('button', { name: '继续目标', exact: true });
+      const editGoal = page.getByRole('button', { name: '编辑目标', exact: true });
+      await pauseGoal.click();
+      await resumeGoal.waitFor();
+      assert.equal(await goalPanel.getByRole('alert').count(), 0);
+      assert.ok(await progress.isVisible(), '重试成功后保留刚收到的进度');
+      assert.ok(await editGoal.evaluate(el => el === document.activeElement), '暂停成功后焦点回到编辑目标');
+      await resumeGoal.press('Enter');
+      await pauseGoal.waitFor();
+      assert.ok(await editGoal.evaluate(el => el === document.activeElement), '继续成功后焦点回到编辑目标');
+      assert.deepEqual(pauseCalls(), [pauseRequest, pauseRequest, ['PATCH', goalPath, { status: 'active' }]]);
       await page.getByRole('button',{name:'结束目标',exact:true}).click();
       await page.locator('.goal-panel').waitFor({state:'hidden'});
       await page.getByRole('button',{name:/访问权限：/}).click();
@@ -1449,7 +1697,7 @@ try {
       await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
       if (viewport === phone || viewport.width === 880) await checkSettingsRetry(page, desktop);
-      if (!desktop || viewport.width === 880) await checkGoalRetry(page);
+      await checkGoalRetry(page, desktop);
       if (!desktop || viewport.width === 880) await checkEditingRequest(page, context, desktop, viewport);
       if (viewport === phone || viewport.width === 880) await checkRequestRecovery(page);
       await composer.fill('保留普通消息草稿');

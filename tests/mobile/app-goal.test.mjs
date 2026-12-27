@@ -6,6 +6,7 @@ import ts from 'typescript';
 import { computed, effectScope, reactive, ref, nextTick, watch } from 'vue';
 import { request, threadUrl } from '../../apps/mobile/src/api.ts';
 import { composeDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
+import { useImageAttachments } from '../../apps/mobile/src/features/composer/useImageAttachments.ts';
 import { matchesGoal, useGoalDrafts } from '../../apps/mobile/src/features/goals/goals.ts';
 import { goal, goalPanelFixture, settled } from '../fixtures/goal-panel.mjs';
 import { emptyOperations, submissionFixture } from '../fixtures/submission.mjs';
@@ -163,8 +164,9 @@ function goalCreationFixture(t, respond, { storage = new Map(), pending = [], op
     .map(node => node.getText(ast)).join('\n');
   const code = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
   const app = scope.run(() => new Function(...Object.keys(bindings),
-    code + ';return { createGoal, applyGoal, draft, draftKey, restoreCreation };')(...Object.values(bindings)));
-  return { ...app, loadOperations: submissions.loadOperations, newChat, selectedId, selectedProjectId: bindings.selectedProjectId,
+    code + ';return { createGoal, applyGoal, draft, draftKey, restoreCreation, markDraftEdited };')(...Object.values(bindings)));
+  return { ...app, scope, attachments: bindings.attachments, loadOperations: submissions.loadOperations,
+    newChat, selectedId, selectedProjectId: bindings.selectedProjectId,
     drafts, clear, calls, goalDrafts, createdThread, recoveredCreations, storage };
 }
 
@@ -351,13 +353,15 @@ test('建聊回执绑定失败，首轮确认前刷新后按原编号恢复草�
   await saving;
   assert.equal(f.calls.length, 2);
 
-  await t.test('从浏览器存储重新初始化页面并核对创建回执', async t => {
+  for (const firstTurnAccepted of [true, false]) await t.test(firstTurnAccepted
+    ? '重查回执时首轮已确认，查看原聊天后移除编号'
+    : '重查回执时首轮仍在等待，保留编号直到原聊天快照确认', async t => {
     const restored = goalCreationFixture(t, call => call.method === 'GET' ? { goal: null }
       : { goal: goal('active', { threadId: 'created', ...call.body }) }, {
       storage: new Map(f.storage), pending,
       operations: () => ({ operations: [], results: [{
         id: requestId, kind: 'create', target: 'new:project', phase: 'accepted',
-        receipt: { threadId: 'created', firstTurnAccepted: true },
+        receipt: { threadId: 'created', firstTurnAccepted },
       }] }),
     });
     await restored.loadOperations();
@@ -366,7 +370,19 @@ test('建聊回执绑定失败，首轮确认前刷新后按原编号恢复草�
     await assert.rejects(restored.createGoal(input, t.mock.fn(), new AbortController().signal), /请先查看原聊天/);
     restored.restoreCreation(restored.recoveredCreations.value[0]);
     assert.equal(restored.selectedId.value, 'created');
+    if (!firstTurnAccepted) {
+      const thread = { id: 'created' };
+      restored.createdThread.observe({ thread, connection: 'live', firstTurnPending: true, capabilities: { goals: false } });
+      assert.equal(restored.createdThread.firstTurnPending.value, true);
+      assert.equal(restored.recoveredCreations.value[0].id, requestId);
+      assert.deepEqual(JSON.parse(localStorage.getItem('codex-mobile-pending-v2')), pending);
+      restored.createdThread.observe({ thread, connection: 'live', firstTurnPending: false, capabilities: { goals: true } });
+    }
+    assert.equal(restored.createdThread.firstTurnPending.value, false);
     assert.deepEqual(restored.recoveredCreations.value, []);
+    assert.deepEqual(JSON.parse(localStorage.getItem('codex-mobile-pending-v2')), []);
+    assert.deepEqual(useGoalDrafts('test-desktop').entries, saved);
+    assert.equal(restored.calls.length, 1);
     const reopened = openGoalPanel(t, restored);
     await settled();
     assert.equal(reopened.app.objective.value, input.objective);
@@ -414,6 +430,56 @@ test('目标已写入但本地清稿失败，恢复存储后重开原聊天只�
   assert.deepEqual(useGoalDrafts('test-desktop').entries, {});
   assert.equal(f.drafts['new:project'], '');
   assert.equal(f.clear.mock.callCount(), 1);
+});
+
+test('目标写入未确认后重标项目原图，重开原聊天读到目标时只清未改的图片', async t => {
+  const input = { objective: '核对两张截图', tokenBudget: 7000 };
+  let confirmed = null;
+  const f = goalCreationFixture(t, call => {
+    if (call.method === 'POST') return { threadId: 'created', firstTurnAccepted: false };
+    if (call.method === 'PATCH') throw new Error('目标写入未确认');
+    return { goal: confirmed };
+  });
+  const images = ['a', 'b'].map(letter => {
+    const id = letter.repeat(32) + '.png';
+    return { id, name: '截图.png', url: '/api/images/' + id, size: 12, type: 'image/png' };
+  });
+  images[0].notes = [{ x: 15, y: 30, text: '原标注' }];
+  localStorage.setItem('codex-mobile-image-drafts', JSON.stringify({ 'new:project': images }));
+  const openImages = () => f.scope.run(() => useImageAttachments({ draftKey: () => f.draftKey.value }));
+  Object.assign(f.attachments, openImages());
+  const { panel, saving, saved } = await submitGoalFromPanel(t, f, input);
+  assert.deepEqual(f.calls[1].body.images, images.map(image => image.id));
+  assert.match(f.calls[1].body.prompt, /原标注/);
+  f.createdThread.observe({ thread: { id: 'created' }, connection: 'live', firstTurnPending: false, capabilities: { goals: true } });
+  await saving;
+  assert.deepEqual(f.calls.slice(2), [
+    { method: 'PATCH', url: '/api/threads/created/goal', body: { ...input, status: 'active' } },
+    { method: 'GET', url: '/api/threads/created/goal' },
+  ]);
+  assert.equal(panel.app.canSave.value, true);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, saved);
+
+  panel.props.open = false;
+  f.selectedId.value = '';
+  f.newChat.value = true;
+  await settled();
+  assert.deepEqual(f.attachments.readyImages(), images);
+  const notes = [{ x: 30, y: 45, text: '后来补充的标注' }];
+  f.attachments.images.value[0].notes = notes;
+  f.markDraftEdited();
+  confirmed = goal('active', { threadId: 'created', ...input });
+  f.newChat.value = false;
+  f.selectedId.value = 'created';
+  panel.props.open = true;
+  await settled();
+
+  assert.deepEqual(f.calls.slice(4), [{ method: 'GET', url: '/api/threads/created/goal' }]);
+  assert.deepEqual(panel.events, [['changed', { threadId: 'created', goal: confirmed, completedGoal: null }]]);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, {});
+  assert.equal(f.drafts['new:project'], '原草稿');
+  assert.deepEqual(f.attachments.readyImages(), []);
+  assert.deepEqual(openImages().readyImages('new:project'), [{ ...images[0], notes }]);
 });
 
 test('收到聊天编号后等待首轮时切到另一项目新聊天，旧目标不跟随，返回后确认首轮不补写', async t => {

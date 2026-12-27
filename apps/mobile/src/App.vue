@@ -690,7 +690,15 @@ const hasMessage = computed(() => !!draft.value.trim() || !!draftImages.value.le
 const composerExpanded = computed(() => hasMessage.value || !!voiceNotice.value || composerMenu.value);
 const currentMode = computed(() => selectedThread.value?.goal && selectedThread.value.goal.status !== 'complete'
   ? 'goal' : selectedThread.value?.mode === 'plan' ? 'plan' : 'default');
-const goalSummary = computed(() => selectedThread.value?.goal || selectedThread.value?.completedGoal);
+const goalSummary = computed(() => {
+  const goal = selectedThread.value?.goal || selectedThread.value?.completedGoal;
+  if (!goal) return;
+  const budget = goal.tokenBudget === null ? '' : ` / ${goal.tokenBudget.toLocaleString('zh-CN')}`;
+  return {
+    objective: goal.objective,
+    detail: `${goalStatusLabels[goal.status]} · ${goal.tokensUsed.toLocaleString('zh-CN')} Token${budget}`,
+  };
+});
 
 watch(selectedId, (id) => {
   if (id) void Promise.all([import('./features/conversation/TurnView.vue'), import('./features/conversation/ItemView.vue'), preloadMarkdownPreview()]).catch(() => {});
@@ -2626,7 +2634,7 @@ onUnmounted(() => {
         <Transition v-if="selectedId" name="latest-output"><button v-if="newOutput && !latestInHeader" type="button" class="new-output-button" aria-label="回到最新消息" @mousedown.prevent @pointerup="jumpToLatest" @click="jumpToLatest"><ArrowDown /></button></Transition>
         <div class="composer-support">
         <FileChangeSummary v-if="desktopWorkspace && runningTurn && selectedId" :items="runningTurn.items" :turn-id="runningTurn.id" :thread-id="selectedId" :theme="theme" :cwd="threadCwd" compact @open-link="openConversationLink" />
-        <button v-if="goalSummary" v-show="!interactionState.expanded && !editingQueue" type="button" class="goal-summary" :disabled="!capabilities.goals" :aria-label="'查看目标：' + goalSummary.objective" @click="openGoal"><Aim /><span><strong>{{ goalSummary.objective }}</strong><small>{{ goalStatusLabels[goalSummary.status] }} · {{ goalSummary.tokensUsed.toLocaleString('zh-CN') }} Token<template v-if="goalSummary.tokenBudget !== null"> / {{ goalSummary.tokenBudget.toLocaleString('zh-CN') }}</template></small></span><ArrowRight /></button>
+        <button v-if="goalSummary" v-show="!interactionState.expanded && !editingQueue" type="button" class="goal-summary" :disabled="!capabilities.goals" :aria-label="'查看目标：' + goalSummary.objective" @click="openGoal"><Aim /><span><strong>{{ goalSummary.objective }}</strong><small>{{ goalSummary.detail }}</small></span><ArrowRight /></button>
         <p v-if="firstTurnPending" class="muted small" role="status">聊天已创建，等待官方首轮确认；不会重复创建。</p>
         <p v-else-if="composerReadOnly" class="muted small" role="status">当前仅供阅读，草稿会保留。</p>
         <div v-if="currentOperation || operationsError || ((newChat || streamStatus === 'connected') && (hasMessage || resumableTurn) && sendDisabledReason && composerCapability === true)" class="composer-status muted small" role="status">
@@ -2755,7 +2763,12 @@ onUnmounted(() => {
       </div>
     </NativeSheet>
     <ThreadManagement :open="managementOpen" :pending="managementPending" :thread="managementThread" :capabilities="capabilities" :connected="authenticated && !!capabilities.native" @close="closeManagement" @changed="managedThread" @after-close="finishManagementClose" />
-    <GoalPanel :anchor="desktopAnchor" :open="goalOpen" :thread-id="selectedId" :goal="selectedThread?.goal" :completed-goal="selectedThread?.completedGoal" :initial-objective="draftParts.text" :pending-goal="goalDrafts.entries[draftKey]?.input" :waiting-for-turn="!!selectedId && firstTurnPending" :create-goal="createGoal" @close="goalOpen = false" @changed="applyGoal" @after-close="finishGoalClose" />
+    <GoalPanel :anchor="desktopAnchor" :open="goalOpen" :thread-id="selectedId"
+      :goal="goalOpen ? selectedThread?.goal : undefined"
+      :completed-goal="goalOpen ? selectedThread?.completedGoal : undefined"
+      :initial-objective="goalOpen ? draftParts.text : undefined"
+      :pending-goal="goalDrafts.entries[draftKey]?.input" :waiting-for-turn="!!selectedId && firstTurnPending"
+      :create-goal="createGoal" @close="goalOpen = false" @changed="applyGoal" @after-close="finishGoalClose" />
     <NativeSheet :open="projectPickerOpen" labelledby="project-picker-title" panel-class="settings-modal workspace-sheet" @close="projectPickerOpen = false" @after-close="newChat && restoreComposerFocus()">
       <div class="modal-heading"><h2 id="project-picker-title">{{ pickerSource ? '选择项目' : '选择来源聊天' }}</h2><button type="button" class="icon-button" aria-label="关闭新建选择" @click="projectPickerOpen = false"><Close aria-hidden="true" /></button></div>
       <div v-if="!pickerSource" class="settings-cluster">
