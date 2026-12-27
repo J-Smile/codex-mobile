@@ -338,12 +338,21 @@ function historyTurn(t, items, readItem = requestItem) {
       unobserve(element) { measuring.delete(element); }
     },
   });
-  const host = {};
+  const host = { children: [] };
   const elements = { 'md-preview': [], button: [], summary: [], pre: [] };
   const modelUpdates = [];
+  // Vue 移除片段时从起始锚点逐个取下一个兄弟，直到结束锚点。
+  function remove(node) {
+    const siblings = node.parent.children;
+    const index = siblings.indexOf(node);
+    assert.notEqual(index, -1);
+    siblings.splice(index, 1);
+    node.parent = null;
+  }
   const renderer = vue.createRenderer({
     createElement(type) {
       if (type === 'section') return {
+        children: [],
         classList: { add() {}, remove() {} },
         style: {
           contentVisibility: '', containIntrinsicBlockSize: '',
@@ -354,13 +363,30 @@ function historyTurn(t, items, readItem = requestItem) {
         },
       };
       const element = type === 'div' ? { contains: () => false, getBoundingClientRect() {} } : {};
+      element.children = [];
       elements[type]?.push(element);
       return element;
     },
-    createText: () => ({}), createComment: () => ({}),
-    insert() {}, remove(element) { element.removed = true; }, setText() {},
-    setElementText(element, value) { element.text = value; },
-    parentNode: () => host, nextSibling: () => null,
+    createText: text => ({ text }), createComment: () => ({}),
+    setText(node, text) { node.text = text; },
+    setElementText(element, value) {
+      for (const child of element.children) child.parent = null;
+      element.children.length = 0;
+      element.text = value;
+    },
+    insert(node, parent, anchor) {
+      if (node.parent) remove(node);
+      const index = anchor ? parent.children.indexOf(anchor) : parent.children.length;
+      assert.notEqual(index, -1);
+      parent.children.splice(index, 0, node);
+      node.parent = parent;
+    },
+    remove,
+    parentNode: node => node.parent,
+    nextSibling(node) {
+      const siblings = node.parent.children;
+      return siblings[siblings.indexOf(node) + 1] ?? null;
+    },
     patchProp(element, key, _, value) {
       element[key] = value;
       if (key === 'model-value') modelUpdates.push(value);
@@ -402,7 +428,7 @@ function historyTurn(t, items, readItem = requestItem) {
   return {
     render, unmount, measure, measuring, previews: elements['md-preview'], elements, modelUpdates, initialTurn,
     loadedItem: history.loadedItem,
-    retry: () => elements.button.find(button => !button.removed && button.text === '重新读取完整消息'),
+    retry: () => elements.button.find(button => button.parent && button.text === '重新读取完整消息'),
   };
 }
 
@@ -722,7 +748,9 @@ test('历史快照补文件数后保留已展开活动和长回复，同版不�
   function checkActivity(output) {
     assert.deepEqual(toggles().map(node => node['aria-expanded']), [true]);
     assert.deepEqual(elements.summary.map(node => node['aria-expanded']), [true, false]);
-    assert.equal(elements.pre.findLast(node => node.class === 'command-output').text, output);
+    const current = elements.pre.findLast(node => node.class === 'command-output');
+    assert.equal(current.text, output);
+    return current;
   }
   checkActivity('原输出');
   // 文件数保存在页面，轮次组件只收到重新反序列化的轮次和条目。
@@ -741,11 +769,12 @@ test('历史快照补文件数后保留已展开活动和长回复，同版不�
   assert.equal(requests[2].version, corrected.items[2].detailVersion);
   await requests[2].respond({ item: { id: 'answer', type: 'agentMessage', text: next } });
   assert.equal(modelUpdates.at(-1), next);
-  checkActivity('原输出');
+  const previousOutput = checkActivity('原输出');
 
   const revised = structuredClone(corrected);
   revised.items[0].detailVersion = 'history:6';
   await render(false, 402, revised);
+  assert.equal(previousOutput.parent, null, '换版等待读取时应移除旧命令输出');
   t.mock.timers.tick(0);
   assert.equal(requests[3].version, 'history:6');
   await requests[3].respond({ item: { ...revised.items[0], aggregatedOutput: '新输出' } });
