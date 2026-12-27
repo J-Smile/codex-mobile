@@ -3,7 +3,7 @@
 pub mod process;
 
 use codex_mobile_bridge::{paths::Paths, transport::Pipe};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{stream::FuturesUnordered, SinkExt, StreamExt};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::{
@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{broadcast, Mutex, Semaphore},
+    sync::{broadcast, oneshot, Mutex, Semaphore},
     task::JoinHandle,
 };
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
@@ -121,6 +121,13 @@ impl Fixture {
     }
 }
 
+pub struct QueueDeleteGate {
+    pub thread_id: &'static str,
+    pub message_id: &'static str,
+    pub processed: oneshot::Sender<Value>,
+    pub release: oneshot::Receiver<()>,
+}
+
 pub struct MockDesktop {
     pub calls: Arc<Mutex<Vec<Value>>>,
     runtime: codex_mobile_bridge::runtime::RuntimeInfo,
@@ -155,6 +162,7 @@ pub struct MockDesktop {
     pub pending_requests: Mutex<HashMap<String, Value>>,
     pub unsubscribe_gate: Mutex<Option<Arc<Semaphore>>>,
     pub queue_read_gate: Mutex<Option<Arc<Semaphore>>>,
+    pub queue_delete_gate: Mutex<Option<QueueDeleteGate>>,
     pub thread_list_gate: Mutex<Option<Arc<Semaphore>>>,
     codex_home: PathBuf,
     other_home: PathBuf,
@@ -223,6 +231,7 @@ impl MockDesktop {
             pending_requests: Mutex::new(HashMap::new()),
             unsubscribe_gate: Mutex::new(None),
             queue_read_gate: Mutex::new(None),
+            queue_delete_gate: Mutex::new(None),
             thread_list_gate: Mutex::new(None),
             codex_home: fixture.paths.codex_home.clone(),
             other_home,
@@ -828,9 +837,14 @@ async fn serve(
     mut events: broadcast::Receiver<Value>,
     cancel: CancellationToken,
 ) {
+    let mut deferred = FuturesUnordered::new();
     loop {
         let incoming = tokio::select! {
             _=cancel.cancelled()=>break,
+            Some(reply) = deferred.next() => {
+                if socket.send(reply).await.is_err() { break; }
+                continue;
+            },
             event=events.recv()=>{
                 let Ok(event)=event else{break;};
                 if event.is_null(){let _=socket.close(None).await;break;}
@@ -912,11 +926,23 @@ async fn serve(
                 }
             }
         }
-        if socket
-            .send(Message::Text(response.to_string().into()))
-            .await
-            .is_err()
-        {
+        let reply = Message::Text(response.to_string().into());
+        if value["method"] == "thread/queue/delete" {
+            let gate = mock.queue_delete_gate.lock().await.take_if(|gate| {
+                value["params"]["threadId"] == gate.thread_id
+                    && value["params"]["queuedSubmissionId"] == gate.message_id
+            });
+            if let Some(gate) = gate {
+                // 桌面已处理这次移除，只暂存其回执，当前连接继续接收请求和转发事件。
+                let _ = gate.processed.send(response);
+                deferred.push(async move {
+                    let _ = gate.release.await;
+                    reply
+                });
+                continue;
+            }
+        }
+        if socket.send(reply).await.is_err() {
             break;
         }
     }

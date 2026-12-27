@@ -1,11 +1,16 @@
-use crate::control_regression::desktop;
-use crate::test_support as support;
+use crate::{auth::RelayPhone, control_regression::desktop, http::Bridge, test_support as support};
 
+use axum::{
+    body::{to_bytes, Body},
+    http::Request,
+};
 use codex_mobile_bridge::desktop::{Desktop, QueueChange};
+use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::{sync::atomic::Ordering, time::Duration};
-use support::{official_thread, Fixture, MockDesktop};
+use support::{official_thread, Fixture, MockDesktop, QueueDeleteGate};
+use tokio::sync::oneshot;
 
 const THREAD: &str = "00000000-0000-4000-8000-000000000038";
 const TURN: &str = "turn-00000000-0000-4000-8000-000000000038";
@@ -28,13 +33,16 @@ fn rows() -> Vec<Value> {
     ]
 }
 
-fn send_change(queue: &Value) -> QueueChange {
-    QueueChange::parse(json!({
+fn send_body(queue: &Value) -> Value {
+    json!({
         "action":"send",
         "revision":queue["revision"],
         "messageId":"queued-selected"
-    }))
-    .unwrap()
+    })
+}
+
+fn send_change(queue: &Value) -> QueueChange {
+    QueueChange::parse(send_body(queue)).unwrap()
 }
 
 async fn seed(mock: &MockDesktop, active: bool) -> Vec<Value> {
@@ -281,6 +289,113 @@ async fn rejected_queue_cleanup_retry_does_not_steer_the_message_twice() {
     drop(threads);
     assert_no_interrupt_or_replay(&mock).await;
     client.close().await;
+}
+
+async fn queue_http(app: &Arc<Bridge>, change: Option<&Value>) -> Value {
+    let path = format!("/api/threads/{THREAD}/queue");
+    let request = match change {
+        Some(change) => Request::post(path)
+            .header("x-codex-mobile-contract", "2")
+            .body(Body::from(change.to_string())),
+        None => Request::get(path).body(Body::empty()),
+    }
+    .unwrap();
+    let response = app.relay_http(request, RelayPhone::new("fixture")).await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let queue: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, 200, "{queue}");
+    queue
+}
+
+async fn assert_queue_delivery(mock: &MockDesktop, selected: &Value, deletes: usize) {
+    assert_eq!(mock.count("turn/steer").await, 1);
+    assert_eq!(mock.count("thread/queue/delete").await, deletes);
+    assert_eq!(mock.count("thread/queue/start").await, 0);
+    let threads = mock.threads.lock().await;
+    let turns = threads[THREAD]["thread"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["id"], TURN);
+    assert_eq!(
+        turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["clientId"] == selected["clientUserMessageId"])
+            .count(),
+        1
+    );
+}
+
+async fn late_queue_delete_reply(rejected: bool) {
+    let fixture = Fixture::new();
+    let mock = MockDesktop::start_control_fixture(&fixture).await;
+    let original = seed(&mock, true).await;
+    let remaining = vec![original[0].clone(), original[2].clone()];
+    let before = Desktop::queue_snapshot(&original);
+    let after = Desktop::queue_snapshot(&remaining);
+    let app = Bridge::open(fixture.paths.clone(), Default::default(), false).unwrap();
+    app.session.enable_shared_fixture();
+    app.session.connect().await.unwrap();
+    let mut stream = live(&app.desktop).await;
+    stream
+        .wait_for(|view| view.queue.as_ref() == Some(&before))
+        .await
+        .unwrap();
+    let change = send_body(&before);
+    let (processed, held) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    mock.reject_queue_delete.store(rejected, Ordering::Release);
+    *mock.queue_delete_gate.lock().await = Some(QueueDeleteGate {
+        thread_id: THREAD,
+        message_id: "queued-selected",
+        processed,
+        release: resume,
+    });
+
+    // 首次移除已处理，丢弃 HTTP 等待方，保留 serve_request 独立派发的路由任务。
+    let reply = tokio::select! {
+        biased;
+        result = queue_http(&app, Some(&change)) => panic!("首次回执提前返回 {result}"),
+        result = held => result.unwrap(),
+    };
+    assert_queue_delivery(&mock, &original[1], 1).await;
+    if rejected {
+        assert_eq!(reply["error"]["message"], "fixture queue delete rejected");
+        assert_eq!(mock.queues.lock().await[THREAD], original);
+    } else {
+        assert_eq!(reply["result"]["deleted"], true);
+        // 回执未放行，队列事件已能在同一连接触发独立读取。
+        stream
+            .wait_for(|view| view.queue.as_ref() == Some(&after))
+            .await
+            .unwrap();
+    }
+    // 重读入口的同一检查仍在等首写释放聊天锁。
+    assert!(app.desktop.has_queued_text(THREAD).now_or_never().is_none());
+    release.send(()).unwrap();
+
+    let mut queue = queue_http(&app, None).await;
+    if rejected {
+        assert_eq!(queue, before);
+        assert_queue_delivery(&mock, &original[1], 1).await;
+        queue = queue_http(&app, Some(&change)).await;
+    }
+    assert_eq!(queue, after);
+    assert_eq!(mock.queues.lock().await[THREAD], remaining);
+    assert_queue_delivery(&mock, &original[1], if rejected { 2 } else { 1 }).await;
+    assert_no_interrupt_or_replay(&mock).await;
+    app.desktop.close().await;
+    app.session.close().await;
+}
+
+#[tokio::test]
+async fn http_queue_send_cancelled_before_delete_reply_only_retries_unfinished_cleanup() {
+    for rejected in [false, true] {
+        tokio::time::timeout(Duration::from_secs(10), late_queue_delete_reply(rejected))
+            .await
+            .unwrap_or_else(|_| panic!("等待移除回执超时，首次拒绝 {rejected}"));
+    }
 }
 
 #[tokio::test]
