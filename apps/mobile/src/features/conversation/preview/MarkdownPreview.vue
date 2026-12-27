@@ -11,12 +11,15 @@ import { createMarkdownRenderScheduler } from './markdownRenderThrottle';
 import { useTextReveal } from '../useTextReveal';
 
 defineOptions({ inheritAttrs: false });
-const props = defineProps<{ modelValue: string; assistant?: boolean; documentPreview?: boolean; streaming?: boolean; live?: boolean; arrive?: boolean; deferred?: boolean }>();
+const props = defineProps<{ modelValue: string; formatLinks?: (text: string) => string; assistant?: boolean; documentPreview?: boolean; streaming?: boolean; live?: boolean; arrive?: boolean; deferred?: boolean }>();
 const emit = defineEmits<{ rendered: [] }>();
 const preview = shallowRef<ComponentPublicInstance>();
-// 详情已读后仍可能连续收到尾部追加。只合并排版输入，原条目和复制数据仍由父层保留。
-const renderedValue = ref(props.modelValue);
-const renderScheduler = createMarkdownRenderScheduler(props.modelValue, value => { renderedValue.value = value; });
+// 只为实际交付的正文转换链接，避免每个流式片段都扫描全文和登记媒体地址。
+function format(value: string) {
+  return props.formatLinks?.(value) ?? value;
+}
+const renderedValue = ref(format(props.modelValue));
+const renderScheduler = createMarkdownRenderScheduler(props.modelValue, value => { renderedValue.value = format(value); });
 watch([() => props.modelValue, () => props.streaming, () => props.live, () => props.deferred], ([value, streaming]) => {
   renderScheduler.update(value, !!props.assistant && !!props.deferred && !!streaming && props.live !== false);
 }, { flush: 'sync' });

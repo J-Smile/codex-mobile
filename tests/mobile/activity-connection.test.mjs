@@ -7,7 +7,7 @@ import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
 import { preview } from '../fixtures/markdown-preview.mjs';
-import { markdownStreamRenderDelay } from '../../apps/mobile/src/features/conversation/preview/markdownRenderThrottle.ts';
+import { flushPendingMarkdown, markdownStreamRenderDelay } from '../../apps/mobile/src/features/conversation/preview/markdownRenderThrottle.ts';
 import { requestItem } from '../../apps/mobile/src/api.ts';
 import { quoteKey, useConversationHistory, useConversationItemDetail } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
@@ -295,7 +295,8 @@ function replyPreviewProps(render) {
 
 function bindReplyPreview(t, view) {
   const input = () => replyPreviewProps(view.render);
-  const current = preview(t, input()['model-value'], { assistant: true });
+  const initial = input();
+  const current = preview(t, initial['model-value'], { assistant: true, formatLinks: initial['format-links'] });
   view.scope.run(() => vue.watch(input, props => {
     Object.assign(current.props, {
       deferred: props.deferred, modelValue: props['model-value'], streaming: props.streaming, live: props.live,
@@ -920,6 +921,48 @@ function replyAction(render, label) {
   return render().children.flatMap(node => node.children)
     .find(node => node?.props?.['aria-label'] === label);
 }
+
+test('长回复只给实际排版的内容转换链接，查找和回前台取最新尾段，复制保留原链接', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const copied = [];
+  const full = '正文'.repeat(3000) + '[来源](codex://threads/origin)';
+  const formatted = '正文'.repeat(3000) + '[来源](/?thread=origin)';
+  const item = deferredAnswer('text:links', full);
+  const view = fixture(t, 'ItemView', { item, streaming: true }, requestItem, async text => copied.push(text));
+  t.mock.timers.tick(0);
+  await requests[0].respond({ item: { text: full } });
+  const links = t.mock.method(view.app, 'markdown');
+  const current = bindReplyPreview(t, view);
+  const rendered = () => current.render().props['model-value'];
+  async function update(tail) {
+    view.props.item = { ...item, deferredText: { ...item.deferredText, tail } };
+    await vue.nextTick();
+  }
+
+  assert.equal(rendered(), formatted);
+  await update('甲');
+  await update('甲乙');
+  assert.equal(links.mock.callCount(), 1);
+  flushPendingMarkdown();
+  assert.equal(rendered(), formatted + '甲乙');
+  assert.equal(links.mock.callCount(), 2);
+
+  document.hidden = true;
+  await update('甲乙丙');
+  await update('甲乙丙丁');
+  t.mock.timers.tick(markdownStreamRenderDelay);
+  assert.equal(rendered(), formatted + '甲乙');
+  assert.equal(links.mock.callCount(), 2);
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(rendered(), formatted + '甲乙丙丁');
+  view.props.streaming = false;
+  await vue.nextTick();
+  await replyAction(view.render, '复制回复').props.onClick();
+  assert.deepEqual(copied, [full + '甲乙丙丁']);
+  assert.equal(links.mock.callCount(), 3);
+});
 
 test('长回复在排版窗口内结束时立即复制最新尾段，不补读或提前刷新另一条回复', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
