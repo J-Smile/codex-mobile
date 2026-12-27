@@ -209,10 +209,24 @@ const server = http.createServer((request, response) => {
         : '隔离流式正文。';
       let tick = 0;
       const turn = { id: 'turn', status: 'inProgress', items: [{ id: 'list-answer', type: 'agentMessage', text }] };
+      const questionThread = thread.id === 'fixture-2' && current.waitingFlags.includes('waitingOnUserInput');
+      const interactions = [];
+      if (questionThread) {
+        thread.status = { type: 'active', activeFlags: current.waitingFlags };
+        interactions.push({ id: 'list-question', turnId: turn.id, kind: 'questions', title: '继续任务', replySupported: true,
+          questions: [{ id: 'next', question: '下一步检查什么？', options: [] }] });
+        current.resolveQuestion = () => {
+          interactions.length = 0;
+          thread.status = 'active';
+          turn.items[0].text = text;
+          snapshot();
+        };
+      }
       let sent = false;
       const snapshot = () => {
         if (response.destroyed) return;
-        response.write('event: snapshot\ndata: ' + JSON.stringify({ thread, turns: [turn], nextCursor: null, interactions: [], connection: 'live', capabilities }) + '\n\n');
+        response.write('event: snapshot\ndata: ' + JSON.stringify({ thread, turns: [turn], nextCursor: null, interactions, connection: 'live',
+          capabilities: questionThread ? { ...capabilities, interactions: true } : capabilities }) + '\n\n');
         sent = true;
       };
       if (current.snapshotGate) current.snapshotGate.promise.then(snapshot);
@@ -637,8 +651,41 @@ try {
         state.snapshotGate.resolve();
         state.snapshotGate = undefined;
         await page.locator('.header-status .connection-dot.online').waitFor();
+        state.waitingFlags = ['waitingOnUserInput'];
         await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
       }
+      // 从目录进入待回答的任务，写到一半切走，再回到原任务继续作答。
+      const backToList = page.getByRole('button', { name: '返回项目与聊天', exact: true });
+      const questionFlag = waitingRow.getByText('待回答', { exact: true });
+      const reply = page.getByRole('textbox', { name: '你的回复', exact: true });
+      await questionFlag.waitFor();
+      await waitingRow.click();
+      await reply.fill('先核对原任务');
+      if (!desktop) await backToList.click();
+      await firstRow.click();
+      await page.locator('.chat-header').getByText(rows[0].title, { exact: true }).waitFor();
+      await page.locator('.header-status .connection-dot.online').waitFor();
+      await page.locator('.pending-interaction').waitFor({ state: 'detached' });
+      if (!desktop) await backToList.click();
+      await questionFlag.waitFor();
+      await waitingRow.click();
+      assert.equal(await reply.inputValue(), '先核对原任务', '返回后保留原问题未提交的答案');
+      await reply.fill('先核对原任务，再继续处理');
+      await reply.press('Tab');
+      await page.waitForFunction(() => {
+        const button = document.querySelector('.interaction-submit:enabled:focus');
+        if (!button) return false;
+        const box = button.getBoundingClientRect();
+        return button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+      });
+      // 由电脑处理，当前入口不应重复提交。
+      state.waitingFlags = [];
+      state.resolveQuestion();
+      if (desktop) state.publishCatalog();
+      await page.locator('.pending-interaction').waitFor({ state: 'detached' });
+      if (!desktop) await backToList.click();
+      await waitingRow.getByText('执行中', { exact: true }).waitFor();
+      assert.equal(await questionFlag.count(), 0);
       await page.locator('.project-filter').click();
       await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button').filter({ hasText: '空项目' }).click();
       await page.getByText('这个项目还没有聊天', { exact: true }).waitFor();
