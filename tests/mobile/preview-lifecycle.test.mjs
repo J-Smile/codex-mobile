@@ -992,6 +992,48 @@ test('双指缩放中断后单指接续拖动，还原后从当前触点重新�
   assert.equal(image.releases, 1);
 });
 
+test('图片未就绪或滚轮越过倍率边界时只阻止页面滚动，反向缩放仍以指针为中心', async t => {
+  const { enter, Image } = chatFixture(t, 'ImagePreview');
+  const preview = enter('a');
+  await preview.openImage({ target: new Image('/photo.png'), preventDefault() {} });
+  const { image, stage } = preview;
+  const bounds = t.mock.method(stage, 'getBoundingClientRect');
+  let reads = 0;
+  for (const [node, key] of [[stage, 'clientWidth'], [stage, 'clientHeight'], [image, 'offsetWidth'], [image, 'offsetHeight']]) {
+    const size = node[key];
+    Object.defineProperty(node, key, { get() { reads++; return size; } });
+  }
+  const preventDefault = t.mock.fn();
+  function wheel(deltaY) {
+    stage.onWheel({ clientX: 180, clientY: 120, deltaY, preventDefault });
+  }
+  function unchanged(deltaY) {
+    const before = preview.transform;
+    const measurements = reads;
+    const calls = bounds.mock.callCount();
+    const prevented = preventDefault.mock.callCount();
+    wheel(deltaY);
+    assert.equal(preventDefault.mock.callCount(), prevented + 1);
+    assert.equal(bounds.mock.callCount(), calls);
+    assert.equal(reads, measurements);
+    assert.equal(preview.transform, before);
+  }
+  unchanged(-120);
+  image.onLoad({ currentTarget: image, type: 'load' });
+  unchanged(120);
+  preview.zoom(8);
+  unchanged(-120);
+  preview.zoom(8, { x: 0, y: 0 }, { x: 12, y: 0 });
+  assert.equal(preview.transform.x, 12);
+  wheel(120);
+  const { scale, x } = preview.transform;
+  assert.ok(scale < 8 && scale > 1);
+  assert.ok(Math.abs((20 - 12) * scale / 8 + x - 20) < 1e-6);
+  unchanged(0);
+  image.onError({ currentTarget: image, type: 'error' });
+  unchanged(120);
+});
+
 test('画布偏移时滚轮以鼠标为中心缩放，双击还原或放大，只有主键能拖动', async t => {
   const { enter, Image } = chatFixture(t, 'ImagePreview');
   const preview = enter('a');

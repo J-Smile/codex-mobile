@@ -139,7 +139,11 @@ function pointerEnd(event: PointerEvent) {
 }
 
 function wheel(event: WheelEvent) {
-  zoom(transform.value.scale * Math.exp(-event.deltaY * 0.002), relativePoint({ x: event.clientX, y: event.clientY }));
+  const { deltaY } = event;
+  if (status.value !== 'ready' || deltaY === 0) return;
+  const scale = transform.value.scale;
+  if ((deltaY > 0 && scale <= 1) || (deltaY < 0 && scale >= MAX_IMAGE_SCALE)) return;
+  zoom(scale * Math.exp(-deltaY * 0.002), relativePoint({ x: event.clientX, y: event.clientY }));
 }
 
 function keepZoomFocus(event: FocusEvent) {
