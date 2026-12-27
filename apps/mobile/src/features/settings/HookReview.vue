@@ -130,7 +130,7 @@ async function openDesktop() {
   desktopNavigationComplete = false;
   try {
     const result = await request<{ ok: boolean }>(threadUrl(threadId, 'open'), { method: 'POST', signal: pending.signal });
-    if (!result.ok) throw new Error('无法打开电脑上的对话，请稍后重试。');
+    if (!result.ok) throw new Error('官方桌面尚未确认打开此对话，请在电脑核对。');
     if (!pending.signal.aborted && props.threadId === threadId) openedDesktop.value = true;
   } catch (failure) { if (!pending.signal.aborted && props.threadId === threadId) desktopError.value = (failure as Error).message; }
   finally {
@@ -175,7 +175,7 @@ async function openDesktop() {
           <button type="button" class="hook-retry" :aria-describedby="titleId + '-read-error'" :disabled="loading" @click="load">重新读取配置</button>
         </div>
         <p v-if="desktopError" :id="titleId + '-desktop-error'" class="hook-error" role="alert"><strong>在电脑上打开对话</strong> {{ desktopError }}</p>
-        <p v-if="openedDesktop" class="hook-description" role="status">已打开电脑上的对话，请在输入框的 Review hooks 中审阅。</p>
+        <p v-if="openedDesktop" class="hook-description" role="status">电脑已接受打开对话的请求。请在电脑上核对对话，再从输入框选择 Review hooks。</p>
         <footer v-if="desktopSupported">
           <button ref="desktopButton" type="button" class="primary-button hook-desktop" :aria-disabled="openingDesktop"
             :aria-describedby="desktopError ? titleId + '-desktop-error' : undefined" @click="openDesktop">

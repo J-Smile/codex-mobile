@@ -12,6 +12,7 @@ const source = readFileSync(new URL('../../apps/mobile/src/features/settings/Hoo
 const { descriptor } = parse(source);
 const script = compileScript(descriptor, { id: 'hook-review-test' }).content;
 const compiled = ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
+const desktopReceipt = /电脑已接受打开对话的请求/;
 const configuration = { mode: 'read-only', pendingReview: null, sources: [], issues: [] };
 
 function sourceDetails(html) {
@@ -149,10 +150,10 @@ test('多份同名配置只格式化展开过的长命令，换序重开和导�
   for (const index of [1, 8, 16]) toggle(index, false);
   await app.openDesktop();
   const opened = await render();
-  assert.match(opened, /已打开电脑上的对话/);
+  assert.match(opened, desktopReceipt);
   props.desktopSupported = false;
   await vue.nextTick();
-  assert.doesNotMatch(await render(), /hook-desktop|已打开电脑上的对话/);
+  assert.doesNotMatch(await render(), /hook-desktop|电脑已接受打开对话的请求/);
   props.desktopSupported = true;
   await vue.nextTick();
   for (const index of [8, 16, 1]) toggle(index, true);
@@ -185,7 +186,7 @@ test('在电脑审阅等待时阻止重复请求，失败后保留重试位置�
   assert.equal(calls.filter(url => url.endsWith('/open')).length, 1);
   pending.resolve({ ok: false });
   await opening;
-  assert.match(await render(), /重试打开/);
+  assert.match(await render(), /官方桌面尚未确认打开此对话，请在电脑核对。.*重试打开/s);
   assert.deepEqual(scrolls, [{ block: 'nearest' }]);
 
   pending = Promise.withResolvers();
@@ -198,7 +199,7 @@ test('在电脑审阅等待时阻止重复请求，失败后保留重试位置�
   pending.resolve({ ok: true });
   await Promise.all([retry, duplicate]);
   assert.equal(scrolls.length, 1);
-  assert.match(await render(), /已打开电脑上的对话/);
+  assert.match(await render(), desktopReceipt);
   assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open', 'open']);
 });
 
@@ -291,7 +292,7 @@ test('部分配置解析失败时仍按路径区分同名来源，导航重试�
   assert.equal(app.openedDesktop.value, true);
   assert.equal(app.desktopError.value, '');
   const restored = await render();
-  assert.match(restored, /已打开电脑上的对话/);
+  assert.match(restored, desktopReceipt);
   for (const html of [initial, failed, waiting, restored]) {
     assert.match(html, /配置无法解析.*\/fixture\/broken\.json/s);
     assert.doesNotMatch(html, /hook-empty|hooks-test-read-error|重新读取配置/);
@@ -325,7 +326,7 @@ for (const openedFirst of [true, false]) {
       await opening;
     }
 
-    const feedback = openedFirst ? /已打开电脑上的对话/ : /aria-disabled="true"[^>]*>.*正在打开…/s;
+    const feedback = openedFirst ? desktopReceipt : /aria-disabled="true"[^>]*>.*正在打开…/s;
     const retry = app.load();
     const pending = await render();
     assert.match(pending, /正在读取 Hooks 配置/);
@@ -350,7 +351,7 @@ for (const openedFirst of [true, false]) {
       await opening;
     }
     const finished = await render();
-    assert.match(finished, /已打开电脑上的对话/);
+    assert.match(finished, desktopReceipt);
     assert.doesNotMatch(finished, /正在打开…|重新读取配置/);
     const details = sourceDetails(finished);
     assert.deepEqual(details, sourceDetails(expanded));
@@ -441,13 +442,13 @@ test('读取和导航同时报错时标明各自操作，重试只清除对应�
   connected = true;
   await app.openDesktop();
   const opened = await render();
-  assert.match(opened, /已打开电脑上的对话/);
+  assert.match(opened, desktopReceipt);
   assert.match(opened, /重新读取配置/);
   assert.doesNotMatch(opened, /hooks-test-desktop-error|重试打开电脑上的对话/);
   await app.load();
   const empty = await render();
   assert.match(empty, /本次读取未返回 Hooks 配置。/);
-  assert.match(empty, /已打开电脑上的对话/);
+  assert.match(empty, desktopReceipt);
   assert.doesNotMatch(empty, /当前项目|请求失败|role="alert"|hooks-test-read-error/);
   assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open', 'open', 'hooks']);
 });
@@ -491,7 +492,7 @@ for (const [first, later] of [['hooks', 'open'], ['open', 'hooks']]) {
     requests[first].resolve(retryRead ? configuration : { ok: true });
     await retry;
     const restored = await render();
-    assert.match(restored, retryRead ? /本次读取未返回 Hooks 配置/ : /已打开电脑上的对话/);
+    assert.match(restored, retryRead ? /本次读取未返回 Hooks 配置/ : desktopReceipt);
     assert.ok(restored.includes(errors[later]));
     assert.ok(!restored.includes(errors[first]));
     assert.equal(movements.length, 1);
@@ -572,11 +573,14 @@ test('同聊天重开时同路径配置已更新，新增同名来源后按新�
   assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'hooks']);
 });
 
-test('同一聊天首次审核返回 404，导航能力补齐不自动重查，手动重读不重放导航', async t => {
+test('同一聊天首次审核返回 404，导航受理后重读仍失败，继续重读不重放导航', async t => {
+  const hooksUrl = '/api/threads/isolated-chat/hooks';
   let available = false;
+  let readRecovered = false;
   t.mock.method(globalThis, 'fetch', async url => {
     if (!available) return Response.json({ message: '找不到这条 Codex 聊天。' }, { status: 404 });
     if (url.endsWith('/open')) return Response.json({ ok: true });
+    if (!readRecovered) return Response.json({ message: '配置暂时无法读取。' }, { status: 503 });
     const source = { label: '项目 Hooks', path: '/fixture/.codex/hooks.json', config: { hooks: { SessionStart: [] } } };
     return Response.json({ ...configuration, sources: [source] });
   });
@@ -592,15 +596,24 @@ test('同一聊天首次审核返回 404，导航能力补齐不自动重查，�
   props.desktopSupported = true;
   await vue.nextTick();
   assert.match(await render(), /重新读取配置.*在电脑审阅/s);
-  assert.deepEqual(calls, ['/api/threads/isolated-chat/hooks']);
+  assert.deepEqual(calls, [hooksUrl]);
 
   await app.openDesktop();
-  assert.match(await render(), /重新读取配置.*已打开电脑上的对话/s);
+  assert.match(await render(), /重新读取配置.*电脑已接受打开对话的请求/s);
+  await app.load();
+  const failed = await render();
+  assert.match(failed, /id="hooks-test-read-error"[^>]*role="alert"><strong>读取钩子配置<\/strong>\s*配置暂时无法读取。/);
+  assert.match(failed, /aria-describedby="hooks-test-read-error"[^>]*>重新读取配置<\/button>/);
+  assert.match(failed, /role="status">电脑已接受打开对话的请求。.*Review hooks/);
+  assert.doesNotMatch(failed, /已打开电脑上的对话|找不到这条 Codex 聊天|重试打开电脑上的对话/);
+
+  readRecovered = true;
   await app.load();
   const recovered = await render();
   assert.match(recovered, /项目 Hooks.*SessionStart.*\/fixture\/\.codex\/hooks\.json/s);
-  assert.doesNotMatch(recovered, /找不到这条 Codex 聊天|重新读取配置|hook-empty/);
-  assert.deepEqual(calls, ['/api/threads/isolated-chat/hooks', '/api/threads/isolated-chat/open', '/api/threads/isolated-chat/hooks']);
+  assert.match(recovered, desktopReceipt);
+  assert.doesNotMatch(recovered, /role="alert"|重新读取配置|hook-empty/);
+  assert.deepEqual(calls, [hooksUrl, '/api/threads/isolated-chat/open', hooksUrl, hooksUrl]);
 });
 
 test('同聊天完整退场后重开读取失败，手动重读同一路径只展示新配置', async t => {
@@ -759,7 +772,7 @@ for (const failed of [false, true]) {
     assert.deepEqual(current.calls, ['/api/threads/second/hooks']);
     const html = await current.render();
     assert.match(html, /新聊天配置.*SessionStart/s);
-    assert.doesNotMatch(html, /role="alert"|已打开电脑上的对话|正在打开…/);
+    assert.doesNotMatch(html, /role="alert"|电脑已接受打开对话的请求|正在打开…/);
   });
 }
 
@@ -787,7 +800,7 @@ test('直连导航先收到 401，随后卸载审核时丢弃迟到的配置，�
   await setImmediate();
 
   assert.match(denied, /role="alert"><strong>在电脑上打开对话<\/strong>\s*请先连接你的电脑。/);
-  assert.doesNotMatch(denied, /已打开电脑上的对话|hooks-test-read-error/);
+  assert.doesNotMatch(denied, /电脑已接受打开对话的请求|hooks-test-read-error/);
   assert.equal(readSignal.aborted, true);
   assert.equal(app.data.value, null);
   assert.equal(app.error.value, '');
@@ -839,7 +852,7 @@ test('关闭并卸载来源 A 后，来源 B 使用相同聊天 ID 和配置路�
   assert.equal(previous.app.openedDesktop.value, false);
   const html = await current.render();
   assert.match(html, /command-from-B.*来源 B 导航失败.*重试打开电脑上的对话/s);
-  assert.doesNotMatch(html, /command-from-A|已打开电脑上的对话/);
+  assert.doesNotMatch(html, /command-from-A|电脑已接受打开对话的请求/);
   const expected = ['/api/threads/isolated-chat/hooks', '/api/threads/isolated-chat/open'];
   assert.deepEqual(previous.calls, expected);
   assert.deepEqual(current.calls, expected);
@@ -870,7 +883,7 @@ test('读取与导航同时重试时关闭，两路取消不在退场时误报�
   await vue.nextTick();
   assert.deepEqual(signals.map(signal => signal.aborted), [true, true]);
   await Promise.all([reading, opening]);
-  assert.doesNotMatch(await render(), /role="alert"|重新读取配置|重试打开电脑上的对话|已打开电脑上的对话/);
+  assert.doesNotMatch(await render(), /role="alert"|重新读取配置|重试打开电脑上的对话|电脑已接受打开对话的请求/);
   assert.equal(focus.mock.callCount(), 1);
   assert.deepEqual(emitted, ['open']);
   app.afterClose();
@@ -910,7 +923,7 @@ test('读取失败后关闭重开不沿用重试焦点，旧导航成功不覆�
   await previous;
   const html = await render();
   assert.match(html, /本次导航失败/);
-  assert.doesNotMatch(html, /上次读取失败|已打开电脑上的对话/);
+  assert.doesNotMatch(html, /上次读取失败|电脑已接受打开对话的请求/);
   assert.equal(scrollIntoView.mock.callCount(), 1);
   assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open', 'hooks', 'open']);
 });
@@ -947,7 +960,7 @@ test('切聊重开后旧失败不干扰当前审核，再次切聊立即清除�
   await setImmediate();
   const html = await render();
   assert.match(html, /second-only/);
-  assert.match(html, /已打开电脑上的对话/);
+  assert.match(html, desktopReceipt);
   assert.doesNotMatch(html, /旧聊天读取失败|旧聊天导航失败|重新读取配置|重试打开/);
   assert.equal(focus.mock.callCount(), 0);
   assert.equal(scrollIntoView.mock.callCount(), 1);
@@ -960,7 +973,7 @@ test('切聊重开后旧失败不干扰当前审核，再次切聊立即清除�
   await vue.nextTick();
   assert.equal(app.open.value, false);
   assert.equal(app.formatted.size, 0);
-  assert.doesNotMatch(await render(), /<details\b|second-only|已打开电脑上的对话/);
+  assert.doesNotMatch(await render(), /<details\b|second-only|电脑已接受打开对话的请求/);
   app.afterClose();
   assert.deepEqual(emitted, ['open', 'open']);
   assert.equal(focus.mock.callCount(), 0);
@@ -1035,7 +1048,7 @@ test('读取在途时撤回导航不抢焦点，恢复后只接收原读取结�
   const html = await render();
   assert.match(html, /文件无法解析/);
   assert.match(html, /在电脑审阅/);
-  assert.doesNotMatch(html, /已打开电脑上的对话|正在读取 Hooks 配置/);
+  assert.doesNotMatch(html, /电脑已接受打开对话的请求|正在读取 Hooks 配置/);
   assert.deepEqual(calls, ['/api/threads/isolated-chat/hooks', '/api/threads/isolated-chat/open']);
 });
 
@@ -1073,7 +1086,7 @@ for (const target of ['重新读取配置', '重试打开电脑上的对话']) {
     assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open']);
     await app.openDesktop();
     const opened = await render();
-    assert.match(opened, /已打开电脑上的对话/);
+    assert.match(opened, desktopReceipt);
     assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open', 'open']);
     assert.equal(focus.mock.callCount(), expectedMoves);
     for (const html of [failed, revoked, restored, opened]) {
@@ -1147,7 +1160,7 @@ for (const lateSuccess of [false, true]) {
       for (const result of [failed, await render()]) {
         assert.match(result, /id="hooks-test-desktop-error"[^>]*role="alert">.*恢复后的导航失败/s);
         assert.match(result, /aria-disabled="false"[^>]*aria-describedby="hooks-test-desktop-error"[^>]*>.*重试打开电脑上的对话/s);
-        assert.doesNotMatch(result, /已打开电脑上的对话|正在打开…/);
+        assert.doesNotMatch(result, /电脑已接受打开对话的请求|正在打开…/);
         assert.deepEqual(sourceDetails(result), details);
       }
       assert.equal(scrollIntoView.mock.callCount(), 1);
@@ -1162,7 +1175,7 @@ for (const lateSuccess of [false, true]) {
     }
     const waiting = await render();
     assert.match(waiting, /aria-disabled="true"[^>]*>.*正在打开…/s);
-    assert.doesNotMatch(waiting, /已撤回的旧导航|恢复后的导航失败|hooks-test-desktop-error|重试打开电脑上的对话|已打开电脑上的对话/);
+    assert.doesNotMatch(waiting, /已撤回的旧导航|恢复后的导航失败|hooks-test-desktop-error|重试打开电脑上的对话|电脑已接受打开对话的请求/);
     assert.equal(scrollIntoView.mock.callCount(), lateSuccess ? 1 : 0);
     assert.deepEqual(sourceDetails(waiting), details);
     const duplicate = app.openDesktop();
@@ -1171,7 +1184,7 @@ for (const lateSuccess of [false, true]) {
     const expected = lateSuccess ? ['hooks', 'open', 'open', 'open'] : ['hooks', 'open', 'open'];
     assert.deepEqual(calls.map(url => url.split('/').pop()), expected);
     const opened = await render();
-    assert.match(opened, /已打开电脑上的对话/);
+    assert.match(opened, desktopReceipt);
     assert.doesNotMatch(opened, /hooks-test-desktop-error|重试打开电脑上的对话|正在打开…/);
     assert.deepEqual(sourceDetails(opened), details);
     assert.equal(app.openingDesktop.value, false);

@@ -1465,7 +1465,7 @@ async function verifyHooks(page) {
     try {
       await sheet.getByText('正在读取 Hooks 配置…', { exact: true }).waitFor();
       await open.press('Enter');
-      await sheet.getByRole('status').filter({ hasText: '已打开电脑上的对话' }).waitFor();
+      await sheet.getByRole('status').filter({ hasText: '电脑已接受打开对话的请求' }).waitFor();
       if (scenario.moveFocus) await close.focus();
     } finally { scenario.lateHooks.resolve(); }
     await sheet.locator('summary').nth(16).waitFor();
@@ -1527,7 +1527,7 @@ async function verifyHooks(page) {
     assert.ok(await retainedFocus.evaluate(el => el === document.activeElement), '恢复导航不抢焦点');
     assert.equal(await sheet.locator('details pre').count(), 2, '重复展开和导航变化不额外渲染其余来源');
     assert.equal(await reopened.evaluate(el => el.scrollTop), readingPosition, '能力变化不重置展开的命令');
-    assert.equal(await sheet.getByText(/已打开电脑上的对话/).count(), 0, '恢复导航不沿用旧成功提示');
+    assert.equal(await sheet.getByText(/电脑已接受打开对话的请求/).count(), 0, '恢复导航不沿用旧成功提示');
     await firstSource.locator('summary').press('Space');
     await reopened.waitFor({ state: 'hidden' });
   }
@@ -1565,7 +1565,7 @@ async function verifyHooks(page) {
       await page.screenshot({ path: path.join(output, `${scenario.name}-navigation-reachable-${scenario.width}.png`), animations: 'disabled' });
     }
     await navigate.click();
-    await sheet.getByRole('status').filter({ hasText: '已打开电脑上的对话' }).waitFor();
+    await sheet.getByRole('status').filter({ hasText: '电脑已接受打开对话的请求' }).waitFor();
     assert.equal(await sheet.getByRole('alert').count(), 0);
     assert.ok(await sheet.locator('details').evaluate(source => source.open), '重试打开电脑不应折叠已展开的配置');
     await open.scrollIntoViewIfNeeded();
