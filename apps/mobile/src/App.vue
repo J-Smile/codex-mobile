@@ -2776,7 +2776,7 @@ onUnmounted(() => {
           <ArrowDown class="desktop-switch-chevron" aria-hidden="true" />
         </button>
         <button ref="searchToggle" type="button" class="navigation-search-launch" :aria-label="archivedCatalog ? '搜索归档聊天' : '搜索聊天'" :title="(archivedCatalog ? '搜索归档聊天' : '搜索聊天') + (desktopWorkspace ? ' (' + searchShortcutLabel + ')' : '')" :aria-expanded="searchOpen" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog" @click="toggleSearch"><component :is="desktopWorkspace ? DesktopSearch : Search" aria-hidden="true" /><span v-if="!desktopWorkspace">{{ archivedCatalog ? '搜索归档聊天' : '搜索聊天' }}</span></button>
-        <button v-if="desktopWorkspace && view === 'chat'" ref="desktopSidebarCollapse" type="button" class="icon-button desktop-sidebar-toggle" aria-label="收起对话列表" title="收起对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
+        <button v-if="desktopWorkspace && view === 'chat'" ref="desktopSidebarCollapse" type="button" class="icon-button desktop-sidebar-toggle" aria-label="收起对话列表" title="收起对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @keydown.enter="$event.repeat && $event.preventDefault()" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
         <div class="navigation-range"><button type="button" class="project-filter" aria-haspopup="dialog" :aria-expanded="filterOpen" @click="projectQuery = ''; filterOpen = true"><span>{{ filterProject?.label || (filterProjectId === '__unassigned__' ? '未分配项目' : filterProjectId ? '项目已不可用' : '全部项目') }}</span><component :is="desktopWorkspace ? ChevronDown : ArrowDown" aria-hidden="true" /></button><button v-if="!archivedCatalog" ref="archiveToggle" type="button" class="text-button" @keydown.enter="$event.repeat && $event.preventDefault()" @click="switchCatalog(true)">已归档</button></div>
       </header>
       <section v-if="recoveredCreations.length" class="navigation-notice operation-list" aria-label="已创建的聊天">
@@ -2818,7 +2818,7 @@ onUnmounted(() => {
       <Transition name="menu-shade"><button v-if="composerMenu || chatMenu" type="button" class="composer-menu-backdrop" aria-label="关闭菜单" @click.stop="closeMenusFromBackdrop"></button></Transition>
       <div ref="chatTopbar" class="chat-topbar">
         <header class="chat-header">
-          <button v-if="desktopWorkspace && desktopSidebarCollapsed" ref="desktopSidebarExpand" type="button" class="icon-button desktop-sidebar-toggle" aria-label="展开对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
+          <button v-if="desktopWorkspace && desktopSidebarCollapsed" ref="desktopSidebarExpand" type="button" class="icon-button desktop-sidebar-toggle" aria-label="展开对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @keydown.enter="$event.repeat && $event.preventDefault()" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
           <button v-if="!desktopWorkspace || conversationHistory.canGoBack.value" type="button" class="icon-button back-project" :aria-label="conversationHistory.canGoBack.value ? '返回上级对话：' + conversationHistory.parentTitle.value : '返回项目与聊天'" @click="backToPrevious"><ArrowLeft aria-hidden="true" /></button>
           <div class="header-title">
             <div class="header-name">

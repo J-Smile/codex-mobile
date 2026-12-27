@@ -2660,6 +2660,16 @@ try {
       await expandSidebar.click();
       assert.equal(await page.locator('.navigation-pane').isVisible(), true);
       assert.ok(await collapseSidebar.evaluate(el => el === document.activeElement));
+      for (const [target, visible] of [[expandSidebar, false], [collapseSidebar, true]]) {
+        await page.keyboard.down('Enter');
+        await target.waitFor();
+        assert.ok(await target.evaluate(el => el === document.activeElement));
+        await page.keyboard.down('Enter');
+        await page.keyboard.up('Enter');
+        assert.equal(await page.locator('.navigation-pane').isVisible(), visible, '按住 Enter 不反向切换对话列表');
+        assert.ok(await target.evaluate(el => el === document.activeElement));
+        assert.equal(await input.innerText(), '收起侧栏后保留的草稿');
+      }
       await page.getByRole('button', { name: '本机连接设置', exact: true }).click();
       const settings = page.getByRole('dialog');
       await settings.getByRole('heading', { name: '设置', exact: true }).waitFor();
