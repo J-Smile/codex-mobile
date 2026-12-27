@@ -7,6 +7,7 @@ import ts from 'typescript';
 import * as vue from 'vue';
 import { renderToString } from 'vue/server-renderer';
 import { threadContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
+import { useComposerShortcuts } from '../../apps/mobile/src/features/composer/useComposerShortcuts.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/composer/ComposerContext.vue', import.meta.url), 'utf8');
 const { descriptor } = parse(source);
@@ -45,8 +46,8 @@ function fixture(t, initialProps, read, readChats = async () => ({ threads: [] }
   t.after(() => scope.stop());
 
   const view = { ...module.exports.default, template: descriptor.template.content, components: { Close: {}, Search: {} } };
+  const inlineView = { ...view, setup: () => ({ ...app, icons: { plugin: 'svg', browser: 'svg', file: 'svg', thread: 'svg' } }) };
   async function highlightedInlineOption() {
-    const inlineView = { ...view, setup: () => ({ ...app, icons: { file: 'svg', thread: 'svg' } }) };
     const html = await renderToString(vue.createSSRApp(inlineView, { searchFirst: false, ...props }));
     assert.match(html, /role="listbox"/);
     const buttons = html.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? [];
@@ -56,6 +57,51 @@ function fixture(t, initialProps, read, readChats = async () => ({ threads: [] }
     assert.deepEqual(buttons.filter(button => /class="[^"]*\bhighlighted\b/.test(button)), selected);
     assert.deepEqual(buttons.filter(button => button.includes('id="' + app.activeOption.value + '"')), selected);
     return selected[0];
+  }
+
+  function mountInline() {
+    // 挂载真实行内模板，让 Vue 在连续两次渲染间复用已挂载的候选行。
+    const host = { children: [] };
+    function remove(node) {
+      const siblings = node.parent.children;
+      siblings.splice(siblings.indexOf(node), 1);
+      node.parent = null;
+    }
+    const renderer = vue.createRenderer({
+      createElement: tag => ({ tag, children: [], querySelector: () => null }),
+      createComment: () => ({}), createText: text => ({ text }),
+      setText(node, text) { node.text = text; },
+      setElementText(node, text) { node.text = text; },
+      patchProp(node, key, _, value) { node[key] = value; },
+      insert(node, parent, anchor) {
+        if (node.parent) remove(node);
+        node.parent = parent;
+        const index = anchor ? parent.children.indexOf(anchor) : parent.children.length;
+        parent.children.splice(index, 0, node);
+      },
+      remove,
+      parentNode: node => node.parent,
+      nextSibling(node) {
+        const siblings = node.parent.children;
+        return siblings[siblings.indexOf(node) + 1] ?? null;
+      },
+    });
+    const root = renderer.createApp({ render: () => vue.h(inlineView, { searchFirst: false, ...props }) });
+    root.mount(host);
+    t.after(() => root.unmount());
+    return function activeButton() {
+      const nodes = [...host.children];
+      for (const node of nodes) if (node.children) nodes.push(...node.children);
+      const buttons = nodes.filter(node => node.tag === 'button');
+      const selected = buttons.filter(button => button['aria-selected']);
+      assert.equal(selected.length, 1);
+      assert.equal(buttons.filter(button => button.id === app.activeOption.value).length, 1);
+      assert.equal(buttons.filter(button => /\bhighlighted\b/.test(button.class)).length, 1);
+      assert.equal(selected[0].role, 'option');
+      assert.equal(selected[0].id, app.activeOption.value);
+      assert.match(selected[0].class, /\bhighlighted\b/);
+      return selected[0];
+    };
   }
 
   // 复用同一次 setup，只替换面板容器，从真实模板获取当前可见控件的回调。
@@ -73,10 +119,13 @@ function fixture(t, initialProps, read, readChats = async () => ({ threads: [] }
       panel.sheet = attrs;
       panel.buttons.clear();
       panel.search = undefined;
+      panel.status = undefined;
       const nodes = [...slots.default()];
       for (const node of nodes) {
+        if (node.props?.ref === 'results') panel.results = node.props;
         if (node.type === 'button') panel.buttons.set(node.props['aria-label'] ?? node.children, node.props);
         else if (node.type === 'input') panel.search = node.props;
+        else if (node.type === 'p' && node.props?.role === 'status') panel.status = node;
         else if (Array.isArray(node.children)) nodes.push(...node.children);
       }
       return null;
@@ -95,7 +144,7 @@ function fixture(t, initialProps, read, readChats = async () => ({ threads: [] }
     app.navigate({ key, preventDefault() { prevented = true; }, ...options });
     return prevented;
   }
-  return { app, props, calls, chatCalls, events, scope, press, mountPanel, highlightedInlineOption, document, frames, flushFrame };
+  return { app, props, calls, chatCalls, events, scope, press, mountPanel, mountInline, highlightedInlineOption, document, frames, flushFrame };
 }
 
 function highlightedButton(panel) {
@@ -140,6 +189,7 @@ test('上下文读取失败后可以按原搜索与项目重试，等待期间�
   assert.equal(app.error.value, '上下文暂时无法读取');
   assert.equal(app.loading.value, false);
   const panel = mountPanel();
+  assert.equal(panel.search['aria-activedescendant'], undefined, '面板重试仍由独立按钮处理');
   const focus = [];
   app.searchInput.value = { focus(options) { focus.push([options, app.contextRetry.value]); } };
   clickRetry(panel, '重新读取上下文', 0);
@@ -148,9 +198,9 @@ test('上下文读取失败后可以按原搜索与项目重试，等待期间�
   assert.equal(panel.buttons.has('重新读取上下文'), false);
   assert.equal(app.error.value, '');
   assert.equal(app.loading.value, true);
-  t.mock.timers.tick(150);
+  t.mock.timers.tick(1);
   await settled();
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 2, '主动重试无需再次等待输入防抖');
   assert.equal(chatCalls.length, 1);
   assert.equal(calls[1].url, calls[0].url);
   assert.equal(new URL(calls[1].url, 'http://local').searchParams.get('projectId'), 'project-a');
@@ -192,6 +242,43 @@ test('文件引用模式沿用真实来源项目，已有聊天查询只传目�
   t.mock.timers.tick(150);
   await settled();
   assert.deepEqual(Object.fromEntries(new URL(calls[3].url, 'http://local').searchParams), { query: 'review', threadId: 'target-chat' });
+
+  props.sourceThreadId = 'source-c';
+  await vue.nextTick(); t.mock.timers.tick(150); await settled();
+  assert.equal(calls.length, 4);
+  assert.deepEqual(app.catalog.value.files, [file]);
+  props.threadId = '';
+  await vue.nextTick();
+  assert.equal(calls[3].signal.aborted, true);
+  assert.deepEqual(app.catalog.value.files, []);
+  t.mock.timers.tick(150); await settled();
+  assert.deepEqual(Object.fromEntries(new URL(calls[4].url, 'http://local').searchParams), {
+    query: 'review', projectId: 'project-b', sourceThreadId: 'source-c',
+  });
+});
+
+test('已有聊天补齐项目归属不重复读取文件或重置键盘选择', async t => {
+  const files = Promise.withResolvers();
+  const chats = [{ id: 'first', title: '界面设计', cwd: '/first' }, { id: 'second', title: '界面实现', cwd: '/second' }];
+  const { app, props, calls, chatCalls, events, mountPanel } = fixture(t,
+    { open: true, threadId: 'target', projectId: 'other' },
+    () => files.promise, async () => ({ threads: chats, nextCursor: null }));
+  app.query.value = '界面'; await vue.nextTick(); t.mock.timers.tick(150); await settled();
+  const panel = mountPanel();
+  await panel.press('ArrowDown');
+  assert.equal(highlightedButton(panel).title, chats[1].cwd);
+  props.projectId = 'project-a'; await vue.nextTick();
+  assert.equal(calls[0].signal.aborted, false);
+  assert.equal(highlightedButton(panel).title, chats[1].cwd);
+  t.mock.timers.tick(150); await settled();
+  assert.equal(calls.length, 1);
+  assert.equal(chatCalls.length, 1);
+
+  files.resolve(references); await settled();
+  assert.equal(highlightedButton(panel).title, chats[1].cwd);
+  assert.equal(highlightedButton(panel).id, 'context-test-option-2');
+  await panel.press('Enter');
+  assert.deepEqual(events, [['select', threadContext(chats[1]).mention]]);
 });
 
 test('文件读取失败后仍可选择完整目录中未加载的聊天，并排除当前聊天', async t => {
@@ -242,33 +329,76 @@ test('聊天目录失败可重试，变更查询和关闭会取消旧目录，�
   assert.equal(app.chatLoading.value, false);
 });
 
-test('文件搜索部分失败时保留聊天，按原条件重试文件也不重查聊天', async t => {
-  const { app, props, calls, chatCalls, mountPanel } = fixture(t, {}, async () => calls.length === 1
-    ? { ...references, files: [], fileMessage: '无法搜索这个项目的文件' } : references,
-    async () => ({ threads: [{ id: 'chat', title: '匹配聊天' }], nextCursor: null }));
-  app.query.value = 'review'; props.open = true;
+test('长路径只暂停超限的聊天搜索，缩短到 200 个 UTF-16 单元后恢复查询', async t => {
+  const path = 'src/' + 'a'.repeat(194) + '📂';
+  const nested = indexFile(path);
+  const old = Promise.withResolvers();
+  const chat = { id: 'new', title: '目录聊天', cwd: '/current' };
+  const { app, calls, chatCalls, events, mountPanel } = fixture(t, { open: true },
+    async () => ({ ...references, files: [nested] }),
+    async () => chatCalls.length === 1 ? old.promise : { threads: [chat], nextCursor: null });
+  app.query.value = 'src'; await vue.nextTick(); t.mock.timers.tick(150); await settled();
+  const panel = mountPanel();
+  app.query.value = path + '/'; await vue.nextTick(); t.mock.timers.tick(150); await settled();
+  assert.equal(chatCalls[0].signal.aborted, true);
+  assert.equal(chatCalls.length, 1);
+  assert.equal(new URL(calls[1].url, 'http://local').searchParams.get('query'), path + '/');
+  assert.equal(highlightedButton(panel).title, nested.description);
+  assert.ok(panel.status);
+  assert.equal(app.chatAction.value, '');
+  assert.equal(app.chatLoading.value, false);
+
+  app.query.value = ' ' + path + ' '; await vue.nextTick(); t.mock.timers.tick(149);
+  assert.equal(chatCalls.length, 1);
+  t.mock.timers.tick(1); await settled();
+  old.reject(new Error('已取消')); await settled();
+  assert.equal(chatCalls.length, 2);
+  assert.equal(new URL(chatCalls[1].url, 'http://local').searchParams.get('query'), path);
+  assert.equal(panel.status, undefined);
+  assert.equal(app.chatError.value, '');
+  await panel.press('ArrowDown');
+  assert.equal(highlightedButton(panel).title, chat.cwd);
+  await panel.press('Enter');
+  assert.deepEqual(events, [['select', threadContext(chat).mention]]);
+});
+
+test('文件重试保留聊天高亮，点选同名文件时使用点中行的完整长路径', async t => {
+  const nested = indexFile('src/' + 'nested/'.repeat(24) + 'components');
+  const { app, props, calls, chatCalls, events, mountPanel } = fixture(t, {}, async () => calls.length === 1
+    ? { ...references, files: [], fileMessage: '无法搜索这个项目的文件' }
+    : { ...references, files: [indexFile('src'), nested] },
+    async () => ({ threads: [{ id: 'chat', title: 'index.ts', cwd: '/fixture' }], nextCursor: null }));
+  app.query.value = 'index'; props.open = true;
   await vue.nextTick(); t.mock.timers.tick(150); await settled();
   assert.equal(app.contextError.value, '无法搜索这个项目的文件');
   assert.equal(app.entries.value[0].id, 'chat');
   app.searchInput.value = { focus() { assert.fail('触屏重试文件不应唤起键盘'); } };
-  clickRetry(mountPanel(), '重新读取上下文', 1);
+  const panel = mountPanel();
+  clickRetry(panel, '重新读取上下文', 1);
   await vue.nextTick();
   assert.ok(!app.contextError.value);
   t.mock.timers.tick(150); await settled();
   assert.equal(chatCalls.length, 1);
   assert.equal(calls[1].url, calls[0].url);
   assert.equal(app.entries.value[app.highlighted.value].id, 'chat');
+  assert.equal(highlightedButton(panel).title, '/fixture');
+  const target = [...panel.buttons.values()].find(button => button.title === nested.description);
+  assert.equal(target?.id, 'context-test-option-1');
+  target.onClick({ detail: 1 });
+  assert.deepEqual(events, [['select', nested.mention]]);
 });
 
+const plugin = { id: 'ui@test', kind: 'plugin', label: 'UI', description: '界面工具', mention: '[UI](plugin://ui@test)' };
+const tab = { id: 'tab', kind: 'browser', label: 'UI 预览', description: 'https://example.test/',
+  mention: '[UI 预览](plugin://browser@openai-bundled?tabId=tab)' };
+const mixedCatalog = { mode: 'context', plugins: [plugin], browserTabs: [tab], files: [file] };
+
 test('文件重试期间仅聊天可选，插件、标签页和文件补齐后保留聊天高亮与分组顺序', async t => {
-  const plugin = { id: 'ui@test', kind: 'plugin', label: 'UI', description: '界面工具', mention: '[UI](plugin://ui@test)' };
-  const tab = { id: 'tab', kind: 'browser', label: 'UI 预览', description: 'https://example.test/',
-    mention: '[UI 预览](plugin://browser@openai-bundled?tabId=tab)' };
   const chat = { id: 'chat', title: 'UI 讨论', cwd: '/fixture' };
   const { app, calls, chatCalls, events, mountPanel } = fixture(t, { open: true, threadId: 'self' },
     async () => calls.length === 1
       ? { mode: 'context', plugins: [plugin], browserTabs: [], files: [], fileMessage: '文件读取失败' }
-      : { mode: 'context', plugins: [plugin], browserTabs: [tab], files: [file] },
+      : mixedCatalog,
     async () => ({ threads: [chat], nextCursor: null }));
   app.query.value = 'UI'; await vue.nextTick(); t.mock.timers.tick(150); await settled();
   const panel = mountPanel();
@@ -291,6 +421,35 @@ test('文件重试期间仅聊天可选，插件、标签页和文件补齐后�
   assert.deepEqual(events, [['select', threadContext(chat).mention]]);
   assert.equal(chatCalls.length, 1);
 });
+
+for (const changeSelection of [false, true]) {
+  test('文件搜索失败时选中标签页，重试后回车确认' + (changeSelection ? '等待时改选的聊天' : '同一标签页的最新引用'), async t => {
+    const retry = Promise.withResolvers();
+    const chats = [{ id: 'first', title: 'UI 讨论', cwd: '/first' }, { id: 'next', title: 'UI 实现', cwd: '/next' }];
+    const updated = { ...tab, description: 'https://example.test/ui',
+      mention: '[UI 预览](plugin://browser@openai-bundled?tabId=tab&url=https%3A%2F%2Fexample.test%2Fui)' };
+    const { app, calls, chatCalls, events, mountPanel } = fixture(t, { open: true, threadId: 'self' },
+      async () => calls.length === 1 ? { ...mixedCatalog, files: [], fileMessage: '文件搜索失败' } : retry.promise,
+      async () => ({ threads: chats, nextCursor: null }));
+    app.query.value = 'UI'; await vue.nextTick(); t.mock.timers.tick(150); await settled();
+    const panel = mountPanel();
+    await panel.press('ArrowDown');
+    assert.equal(highlightedButton(panel).title, tab.description);
+    clickRetry(panel, '重新读取上下文', 1);
+    await vue.nextTick(); t.mock.timers.tick(1); await settled();
+    assert.equal(calls.length, 2);
+    assert.equal(highlightedButton(panel).title, chats[0].cwd);
+    if (changeSelection) await panel.press('ArrowDown');
+
+    retry.resolve({ ...mixedCatalog, plugins: [], browserTabs: [updated] }); await settled();
+    const target = changeSelection ? threadContext(chats[1]) : updated;
+    assert.equal(highlightedButton(panel).title, target.description);
+    assert.equal(highlightedButton(panel).id, changeSelection ? 'context-test-option-3' : 'context-test-option-0');
+    await panel.press('Enter');
+    assert.deepEqual(events, [['select', target.mention]]);
+    assert.equal(chatCalls.length, 1);
+  });
+}
 
 test('大目录空页按需继续，补页失败从原游标重试并排除自己和跨页重复项', async t => {
   const pending = [];
@@ -328,7 +487,84 @@ test('大目录空页按需继续，补页失败从原游标重试并排除自�
   assert.equal(calls.length, 1, '补页和重试不应重新读取上下文');
 });
 
-test('仅聊天命中时文件空结果、重试和重复页不重读历史，新增页只更新一次候选索引', async t => {
+function trackIdReads(entries) {
+  let reads = 0;
+  for (const entry of entries) {
+    const id = entry.id;
+    Object.defineProperty(entry, 'id', { get() { reads++; return id; } });
+  }
+  return () => reads;
+}
+
+for (const mode of ['references', 'context']) {
+  test(mode + ' 仅聊天命中时方向键只重读高亮变化的两行，同 ID 更新后点击和 Tab 使用新引用', async t => {
+    const chats = Array.from({ length: 30 }, (_, i) => ({ id: 'chat-' + i, title: '界面 ' + i, cwd: '/fixture/' + i }));
+    const updated = { ...chats[1], title: '界面验收', cwd: '/fixture/updated' };
+    const { app, props, mountInline, chatCalls, events, press } = fixture(t, { open: true, inlineQuery: '界面' },
+      async () => ({ ...references, mode, files: [] }),
+      async () => ({ threads: chatCalls.length === 1 ? chats : [{ id: 'new', title: '界面验收准备' }, updated], nextCursor: null }));
+    t.mock.timers.tick(150); await settled();
+    const reads = [];
+    for (const entry of app.entries.value) {
+      const { label, id } = entry;
+      Object.defineProperty(entry, 'label', { get() { reads.push(id); return label; } });
+    }
+
+    const activeButton = mountInline();
+    assert.equal(activeButton().title, chats[0].cwd);
+    assert.equal(reads.length, chats.length);
+    reads.length = 0;
+    press('ArrowDown'); await vue.nextTick();
+    assert.equal(activeButton().title, chats[1].cwd);
+    assert.deepEqual(reads, [chats[0].id, chats[1].id]);
+
+    props.inlineQuery = '界面验收'; await vue.nextTick(); t.mock.timers.tick(150); await settled();
+    const current = activeButton();
+    assert.equal(current.title, updated.cwd);
+    assert.equal(current.id, 'context-test-option-1');
+    current.onClick();
+    press('Tab');
+    assert.deepEqual(events, [['select', threadContext(updated).mention], ['select', threadContext(updated).mention]]);
+  });
+}
+
+test('内联补齐前置分组后聊天跟随新位置，补页按钮由同位置的新聊天接替', async t => {
+  const files = Promise.withResolvers();
+  const more = Promise.withResolvers();
+  const chats = [{ id: 'first', title: 'UI 设计', cwd: '/first' }, { id: 'second', title: 'UI 开发', cwd: '/second' }];
+  const added = { id: 'next', title: 'UI 验收', cwd: '/next' };
+  const { calls, chatCalls, events, input, keydown, mountInline } = planComposer(t,
+    () => files.promise,
+    () => chatCalls.length === 1 ? { threads: chats, nextCursor: 'page-2' } : more.promise);
+  await input('@UI');
+  t.mock.timers.tick(150); await settled();
+  const activeButton = mountInline();
+  keydown('ArrowDown'); await vue.nextTick();
+  assert.equal(activeButton().title, chats[1].cwd);
+  assert.equal(activeButton().id, 'context-test-option-1');
+
+  files.resolve(mixedCatalog); await settled();
+  assert.equal(activeButton().title, chats[1].cwd);
+  assert.equal(activeButton().id, 'context-test-option-4');
+  keydown('ArrowDown'); await vue.nextTick();
+  const actionId = activeButton().id;
+  assert.match(activeButton().class, /chat-action/);
+  keydown('Enter'); await vue.nextTick();
+  assert.ok(activeButton().disabled);
+  assert.deepEqual(events, []);
+
+  more.resolve({ threads: [chats[1], added], nextCursor: null }); await settled();
+  const current = activeButton();
+  assert.equal(current.id, actionId);
+  assert.equal(current.title, added.cwd);
+  assert.doesNotMatch(current.class, /chat-action/);
+  keydown('Tab');
+  assert.deepEqual(events, [['select', threadContext(added).mention]]);
+  assert.equal(calls.length, 1);
+  assert.equal(chatCalls.length, 2);
+});
+
+test('仅聊天命中时文件空结果、重试、重复页和新增页均不重读历史 ID', async t => {
   const rows = Array.from({ length: 30 }, (_, i) => ({ id: 'chat-' + i, title: '目录 ' + i }));
   const duplicate = { ...rows[0], title: '跨页重复' };
   const added = { id: 'added', title: '新聊天' };
@@ -346,51 +582,141 @@ test('仅聊天命中时文件空结果、重试和重复页不重读历史，�
   assert.equal(app.activeOption.value, 'context-test-option-0');
 
   // 不挂载模板，只统计补页去重和键盘索引读取的历史 ID。
-  let reads = 0;
-  for (const entry of history) {
-    const id = entry.id;
-    Object.defineProperty(entry, 'id', { get() { reads++; return id; } });
-  }
+  const historyReads = trackIdReads(history);
   files.resolve({ ...references, files: [], fileMessage: '文件搜索失败' }); await settled();
   assert.equal(app.contextError.value, '文件搜索失败');
-  assert.equal(reads, 0, '文件失败不重建聊天索引');
+  assert.equal(historyReads(), 0, '文件失败不重建聊天索引');
   app.contextRetry.value++;
   await vue.nextTick(); t.mock.timers.tick(150); await settled();
   assert.equal(calls.length, 2);
   assert.equal(app.contextError.value, undefined);
   assert.equal(app.activeOption.value, 'context-test-option-0');
-  assert.equal(reads, 0, '重试未命中文件不重建聊天索引');
+  assert.equal(historyReads(), 0, '重试未命中文件不重建聊天索引');
 
   app.continueChats({ detail: 1 }); await settled();
   assert.equal(app.chatCursor.value, 'more');
-  assert.equal(reads, 0);
+  assert.equal(historyReads(), 0);
   app.continueChats({ detail: 1 }); await settled();
   assert.equal(app.activeOption.value, 'context-test-option-0');
-  assert.ok(reads <= history.length, '新增候选只需一次历史索引读取');
+  assert.equal(historyReads(), 0, '补页只为新聊天生成行键和组内位置');
   assert.deepEqual(app.entries.value, [...rows, added].map(threadContext));
   press('Enter');
   assert.deepEqual(events, [['select', threadContext(rows[0]).mention]]);
 });
 
-test('仅含重复聊天的末页移除补页按钮，回车确认当前首项且不再请求', async t => {
-  const chat = { id: 'chat', title: '原聊天', cwd: '/fixture/chat' };
-  const { app, chatCalls, events, mountPanel } = fixture(t, { open: true },
-    async () => ({ ...references, files: [] }),
-    async () => chatCalls.length === 1
-      ? { threads: [chat], nextCursor: 'last' }
-      : { threads: [{ ...chat, title: '重复聊天' }], nextCursor: null });
-  app.query.value = '聊天'; await vue.nextTick(); t.mock.timers.tick(150); await settled();
+for (const filesPending of [false, true]) {
+  test('纯重复末页移除补页按钮后' + (filesPending ? '迟到文件保留键盘改选的聊天' : '回车确认首项且不再请求'), async t => {
+    const chat = { id: 'chat', title: '原聊天', cwd: '/fixture/chat' };
+    const other = { id: 'other', title: '另一聊天', cwd: '/fixture/other' };
+    const files = Promise.withResolvers();
+    if (!filesPending) files.resolve({ ...references, files: [] });
+    const { app, chatCalls, events, mountPanel } = fixture(t, { open: true }, () => files.promise,
+      async () => chatCalls.length === 1
+        ? { threads: [chat, other], nextCursor: 'last' }
+        : { threads: [{ ...chat, title: '重复聊天' }], nextCursor: null });
+    app.query.value = '聊天'; await vue.nextTick(); t.mock.timers.tick(150); await settled();
+    const panel = mountPanel();
+    await panel.press('ArrowUp');
+    assert.equal(highlightedButton(panel), panel.buttons.get('继续搜索聊天'));
+    await panel.press('Enter'); await settled();
+    assert.deepEqual(events, []);
+    assert.equal(panel.buttons.has('继续搜索聊天'), false);
+    assert.equal(highlightedButton(panel).title, chat.cwd);
+    if (filesPending) {
+      await panel.press('ArrowDown');
+      assert.equal(highlightedButton(panel).title, other.cwd);
+      files.resolve({ ...references, files: [indexFile('聊天')] }); await settled();
+      assert.equal(highlightedButton(panel).id, 'context-test-option-2');
+      assert.equal(highlightedButton(panel).title, other.cwd);
+    }
+    await panel.press('Enter');
+    assert.deepEqual(events, [['select', threadContext(filesPending ? other : chat).mention]]);
+    assert.equal(chatCalls.length, 2);
+  });
+}
+
+function panelViewport(app, panel) {
+  // 用行号模拟四行视窗，只按模板中实际高亮的按钮定位。
+  const visibleRows = 4;
+  const results = vue.markRaw({
+    scrollTop: 0,
+    querySelector(selector) {
+      assert.equal(selector, '.highlighted');
+      const button = highlightedButton(panel);
+      const visible = [...panel.buttons.values()].filter(item => item.id);
+      if (panel.buttons.has('重新读取上下文')) visible.unshift('文件错误提示');
+      const retry = panel.buttons.get('重试聊天搜索');
+      if (retry) visible.splice(visible.indexOf(retry), 0, '补页错误提示');
+      const row = visible.indexOf(button);
+      return { scrollIntoView({ block }) {
+        assert.equal(block, 'nearest');
+        results.scrolledTo = button.id;
+        results.scrollTop = Math.min(results.scrollTop, Math.max(0, visible.length - visibleRows));
+        if (row < results.scrollTop) results.scrollTop = row;
+        else if (row >= results.scrollTop + visibleRows) results.scrollTop = row + 1 - visibleRows;
+      } };
+    },
+  });
+  app.results.value = results;
+  return { results, visibleRows };
+}
+
+async function panelWaitingForFiles(t) {
+  const files = Promise.withResolvers();
+  const chats = Array.from({ length: 8 }, (_, i) => ({ id: 'chat-' + i, title: '界面 ' + i, cwd: '/fixture/' + i }));
+  const { app, calls, chatCalls, events, mountPanel } = fixture(t, { open: true },
+    async () => {
+      if (calls.length === 1) return files.promise;
+      return { ...references, files: [], fileMessage: '文件仍不可用' };
+    }, async () => ({ threads: chats, nextCursor: null }));
+  app.query.value = '界面'; await vue.nextTick(); t.mock.timers.tick(150); await settled();
   const panel = mountPanel();
+  return { panel, files, chats, calls, chatCalls, events, ...panelViewport(app, panel) };
+}
+
+test('短屏文件错误显隐时，键盘选中的末条聊天保持可见且回车引用不变', async t => {
+  const { panel, files, chats, calls, chatCalls, events, results, visibleRows } = await panelWaitingForFiles(t);
   await panel.press('ArrowUp');
-  assert.equal(highlightedButton(panel), panel.buttons.get('继续搜索聊天'));
-  await panel.press('Enter'); await settled();
-  assert.deepEqual(events, []);
-  assert.equal(panel.buttons.has('继续搜索聊天'), false);
-  assert.equal(highlightedButton(panel).title, chat.cwd);
+  const active = highlightedButton(panel);
+  assert.equal(active.title, chats.at(-1).cwd);
+  const bottom = chats.length - visibleRows;
+  assert.equal(results.scrollTop, bottom);
+
+  files.reject(new Error('文件读取失败')); await settled();
+  assert.equal(highlightedButton(panel).id, active.id);
+  assert.equal(results.scrollTop, bottom + 1);
+  clickRetry(panel, '重新读取上下文', 0); await vue.nextTick();
+  assert.equal(results.scrollTop, bottom);
+  t.mock.timers.tick(1); await settled();
+  assert.equal(results.scrollTop, bottom + 1);
+  assert.equal(highlightedButton(panel).id, active.id);
   await panel.press('Enter');
-  assert.deepEqual(events, [['select', threadContext(chat).mention]]);
-  assert.equal(chatCalls.length, 2);
+  assert.deepEqual(events, [['select', threadContext(chats.at(-1)).mention]]);
+  assert.equal(calls.length, 2);
+  assert.equal(chatCalls.length, 1);
 });
+
+for (const [name, gesture, success] of [
+  ['指针浏览后文件失败', 'onPointerdown', false],
+  ['滚轮浏览后文件失败', 'onWheelPassive', false],
+  ['指针浏览后文件插入聊天上方', 'onPointerdown', true],
+]) {
+  test(name + '不拉回高亮聊天，方向键恢复定位', async t => {
+    const { panel, files, chats, results, visibleRows } = await panelWaitingForFiles(t);
+    panel.results[gesture]();
+    results.scrollTop = chats.length - visibleRows;
+    if (success) files.resolve({ ...references, files: [indexFile('界面')] });
+    else files.reject(new Error('文件读取失败'));
+    await settled();
+    assert.equal(highlightedButton(panel).title, chats[0].cwd);
+    assert.equal(highlightedButton(panel).id, success ? 'context-test-option-1' : 'context-test-option-0');
+    assert.equal(results.scrollTop, chats.length - visibleRows);
+    assert.equal(results.scrolledTo, undefined);
+    await panel.press('ArrowDown');
+    assert.equal(highlightedButton(panel).title, chats[1].cwd);
+    assert.equal(results.scrollTop, 2, '文件或错误提示和第一条聊天位于高亮项上方');
+  });
+}
 
 for (const [target, keys, index] of [
   ['首条新增聊天', [], 32],
@@ -409,24 +735,11 @@ for (const [target, keys, index] of [
     pending[0].resolve({ threads: rows, nextCursor: 'duplicates' }); await settled();
     const panel = mountPanel();
 
-    // 用行号模拟四行视窗，只按模板中实际高亮的按钮定位。
-    const visibleRows = 4;
-    let scrolledTo;
-    const results = vue.markRaw({
-      scrollTop: 0,
-      querySelector(selector) {
-        assert.equal(selector, '.highlighted');
-        const button = highlightedButton(panel);
-        const row = [...panel.buttons.values()].filter(item => item.id).indexOf(button);
-        return { scrollIntoView({ block }) {
-          assert.equal(block, 'nearest');
-          scrolledTo = button.id;
-          if (row < results.scrollTop) results.scrollTop = row;
-          else if (row >= results.scrollTop + visibleRows) results.scrollTop = row + 1 - visibleRows;
-        } };
-      },
-    });
-    app.results.value = results;
+    const firstPage = app.entries.value;
+    assert.deepEqual(firstPage, initial);
+    const historyReads = trackIdReads(firstPage.slice(files.length));
+
+    const { results, visibleRows } = panelViewport(app, panel);
     await panel.press('ArrowUp');
     assert.equal(highlightedButton(panel), panel.buttons.get('继续搜索聊天'));
     const bottom = initial.length + 1 - visibleRows;
@@ -434,7 +747,8 @@ for (const [target, keys, index] of [
     await panel.press('Enter');
     const self = { id: 'self', title: '当前聊天' };
     pending[1].resolve({ threads: [rows[0], self, rows.at(-1)], nextCursor: 'page-3+/=' }); await settled();
-    assert.deepEqual(app.entries.value, initial);
+    assert.equal(app.entries.value, firstPage);
+    assert.equal(historyReads(), 0, '挂载后纯重复补页不重读历史 ID');
     assert.equal(highlightedButton(panel), panel.buttons.get('继续搜索聊天'));
     assert.equal(results.scrollTop, bottom);
     assert.equal(chatCalls.length, 2);
@@ -443,19 +757,23 @@ for (const [target, keys, index] of [
     assert.equal(new URL(chatCalls[2].url, 'http://local').searchParams.get('cursor'), 'page-3+/=');
     pending[2].reject(new Error('补页失败')); await settled();
     assert.equal(highlightedButton(panel), panel.buttons.get('重试聊天搜索'));
+    assert.equal(results.scrollTop, bottom + 1, '错误提示占一行后重试按钮仍在视窗内');
     await panel.press('Enter');
+    assert.equal(results.scrollTop, bottom, '错误提示移除后仍定位正在查找的按钮');
     assert.equal(chatCalls[3].url, chatCalls[2].url);
     assert.equal(highlightedButton(panel), panel.buttons.get('正在查找…'));
     for (const key of keys) await panel.press(key);
     const active = highlightedButton(panel);
     assert.equal(active.id, 'context-test-option-' + index);
-    assert.equal(scrolledTo, active.id);
+    assert.equal(results.scrolledTo, active.id);
     const position = results.scrollTop;
     if (keys.length) assert.equal(position, index === 1 ? 0 : bottom);
 
+    assert.equal(historyReads(), 0, '补页失败、重试和键盘改选不重读历史 ID');
     const added = { id: 'added', title: '新聊天 vue', cwd: '/fixture/added' };
     const later = { id: 'later', title: '另一条 vue 聊天' };
     pending[3].resolve({ threads: [rows[0], self, added, added, later], nextCursor: null }); await settled();
+    assert.equal(historyReads(), 0, '新增页到达后模板和键盘索引复用历史聊天行键');
     const merged = [...initial, threadContext(added), threadContext(later)];
     assert.deepEqual(app.entries.value, merged);
     assert.equal(app.chatAction.value, '');
@@ -472,13 +790,21 @@ for (const [target, keys, index] of [
   });
 }
 
-test('换词时取消在途补页，旧页不能写回、清除新请求状态或复用旧游标', async t => {
+test('换词时取消旧补页并重置游标，同 ID 聊天换序后 Tab 确认新引用', async t => {
   const pending = [];
-  const { app, props, calls, chatCalls } = fixture(t, { open: true, inlineQuery: 'first' }, async () => references,
+  const { app, props, calls, chatCalls, events, press, highlightedInlineOption } = fixture(t,
+    { open: true, inlineQuery: 'first' }, async () => references,
     () => new Promise(resolve => pending.push(resolve)));
   t.mock.timers.tick(150); await settled();
-  pending[0]({ threads: [{ id: 'new', title: '上次查询' }], nextCursor: 'cursor' }); await settled();
-  void app.loadChats();
+  const files = app.catalog.value.files;
+  assert.equal(app.entries.value, files, '仅文件命中时直接复用文件列表');
+  const previous = { id: 'new', title: '上次查询' };
+  pending[0]({ threads: [previous], nextCursor: 'cursor' }); await settled();
+  assert.deepEqual(files, [file], '首条聊天到达后不改写原文件列表');
+  assert.equal(press('ArrowDown'), true);
+  assert.equal(app.activeOption.value, 'context-test-option-1');
+  assert.match(await highlightedInlineOption(), /上次查询/);
+  app.continueChats({ detail: 1 });
   props.inlineQuery = 'ne'; await vue.nextTick(); t.mock.timers.tick(149);
   assert.equal(chatCalls[1].signal.aborted, true);
   props.inlineQuery = 'new'; await vue.nextTick(); t.mock.timers.tick(149);
@@ -492,11 +818,17 @@ test('换词时取消在途补页，旧页不能写回、清除新请求状态�
   assert.equal(app.chatLoading.value, true);
   assert.equal(app.chatAction.value, '');
   assert.deepEqual(app.entries.value, [file]);
-  pending[2]({ threads: [{ id: 'new', title: '当前查询' }], nextCursor: null }); await settled();
+  const first = { id: 'first', title: '首条聊天' };
+  const current = { ...previous, title: '当前查询' };
+  pending[2]({ threads: [first, current], nextCursor: null }); await settled();
   props.inlineQuery = ' new '; await vue.nextTick(); t.mock.timers.tick(200); await settled();
   assert.equal(calls.length, 2, '首尾空格不重查文件');
   assert.equal(chatCalls.length, 3, '首尾空格不重查聊天');
-  assert.deepEqual(app.entries.value, [file, threadContext({ id: 'new', title: '当前查询' })]);
+  assert.deepEqual(app.entries.value, [file, threadContext(first), threadContext(current)]);
+  assert.equal(app.activeOption.value, 'context-test-option-2');
+  assert.match(await highlightedInlineOption(), /当前查询/);
+  assert.equal(press('Tab'), true);
+  assert.deepEqual(events, [['select', threadContext(current).mention]]);
 });
 
 for (const chatFirst of [true, false]) {
@@ -620,6 +952,7 @@ for (const filesFirst of [true, false]) {
       () => files.promise, async () => chatCalls.length === 1 ? { threads: [first], nextCursor: 'next' } : more.promise);
     app.query.value = 'index'; await vue.nextTick(); t.mock.timers.tick(150); await settled();
     const panel = mountPanel();
+    const historyReads = trackIdReads(app.entries.value);
     await panel.press('ArrowUp');
     assert.equal(highlightedButton(panel), panel.buttons.get('继续搜索聊天'));
     await panel.press('Enter');
@@ -644,6 +977,7 @@ for (const filesFirst of [true, false]) {
       files.resolve(filePage);
     }
     await settled();
+    assert.equal(historyReads(), 0, '文件插入和聊天补页交错时复用首批聊天行键');
     assert.deepEqual(app.entries.value, [source, threadContext(first), threadContext(added)]);
     const active = highlightedButton(panel);
     assert.equal(active.id, 'context-test-option-2');
@@ -678,19 +1012,30 @@ for (const changeSelection of [false, true]) {
 }
 
 test('面板搜索键盘循环在大结果集里指向正确引用，Tab、组合输入和长按不误选', async t => {
-  const files = Array.from({ length: 40 }, (_, index) => ({ ...file, id: 'file-' + index, mention: '[文件](</fixture/' + index + '>)' }));
-  const { app, props, events, press } = fixture(t, {}, async () => ({ ...references, files }));
-  props.open = true; app.query.value = 'file';
+  let reads = 0;
+  const files = Array.from({ length: 40 }, (_, index) => {
+    const entry = indexFile('src/' + index);
+    return { ...entry, get id() { reads++; return entry.id; } };
+  });
+  const { app, props, events, press, mountPanel } = fixture(t, {}, async () => ({ ...references, files }));
+  props.open = true; app.query.value = 'index';
   await vue.nextTick(); t.mock.timers.tick(150); await settled();
-  assert.equal(press('ArrowUp'), true);
+  const panel = mountPanel();
+  assert.ok(reads >= files.length);
+  reads = 0;
+  await panel.press('ArrowUp');
   assert.equal(app.activeOption.value, 'context-test-option-39');
+  assert.equal(highlightedButton(panel).title, files[39].description);
   assert.equal(press('Tab'), false);
   for (const options of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { metaKey: true }, { ctrlKey: true }, { altKey: true }]) {
     assert.equal(press('Enter', options), false);
   }
   assert.equal(press('Enter', { repeat: true }), true);
   assert.deepEqual(events, []);
-  press('ArrowDown'); press('Enter');
+  await panel.press('ArrowDown');
+  assert.equal(highlightedButton(panel).title, files[0].description);
+  assert.equal(reads, 0, '方向键切换高亮时模板复用行键，不重读整页 ID');
+  await panel.press('Enter');
   assert.deepEqual(events, [['select', files[0].mention]]);
 });
 
@@ -747,6 +1092,21 @@ for (const detail of [0, 1]) {
     assert.deepEqual(events, [['select', detail === 0 ? threadContext(target).mention : file.mention]]);
   });
 }
+
+test('聊天重试中键盘已改选文件，错误返回不再触发滚动', async t => {
+  const { app, panel, retry, events } = await failedChatSearch(t);
+  await panel.press('ArrowDown');
+  assert.equal(highlightedButton(panel), panel.buttons.get('重试聊天搜索'));
+  await panel.press('Enter');
+  await panel.press('ArrowUp');
+  assert.equal(highlightedButton(panel).title, file.description);
+  app.results.value = { querySelector() { assert.fail('聊天错误不应重新定位已改选的文件'); } };
+  retry.reject(new Error('聊天仍不可用')); await settled();
+  assert.ok(panel.buttons.has('重试聊天搜索'));
+  assert.equal(highlightedButton(panel).title, file.description);
+  await panel.press('Enter');
+  assert.deepEqual(events, [['select', file.mention]]);
+});
 
 for (const direct of [true, false]) {
   test(direct ? '桌面直接关闭即使没有浮层回调也在下一帧通知恢复' : '桌面焦点已空闲时浮层先回调，下一帧只通知一次', async t => {
@@ -823,12 +1183,170 @@ test('手机直接关闭保留搜索词到面板离场结束，再清空并通�
   assert.deepEqual(events, [['close'], ['after-close']]);
 });
 
+test('面板离场前同词同项目重开，旧补页成功晚到不覆盖新游标和键盘改选', async t => {
+  const current = { id: 'current', title: 'review', cwd: '/fixture/current' };
+  const added = { id: 'added', title: 'review', cwd: '/fixture/added' };
+  const pending = [];
+  const { app, props, calls, chatCalls, events, mountPanel } = fixture(t, { projectId: 'project' },
+    async () => references, () => new Promise(resolve => pending.push(resolve)));
+  app.query.value = 'review';
+  props.open = true;
+  await vue.nextTick(); t.mock.timers.tick(150); await settled();
+  pending[0]({ threads: [{ ...current, title: '旧 review' }], nextCursor: 'old' }); await settled();
+  const panel = mountPanel();
+  await panel.press('ArrowUp');
+  await panel.press('Enter');
+  assert.equal(new URL(chatCalls[1].url, 'http://local').searchParams.get('cursor'), 'old');
+
+  panel.buttons.get('关闭上下文选择').onClick();
+  props.open = false; await vue.nextTick();
+  assert.equal(chatCalls[1].signal.aborted, true);
+  assert.equal(panel.search['aria-activedescendant'], undefined);
+  // NativeSheet 在离场中重开会取消 after-close，沿用搜索词并从首页重查。
+  props.open = true; await vue.nextTick(); t.mock.timers.tick(150); await settled();
+  assert.equal(calls[1].url, calls[0].url);
+  assert.equal(chatCalls[2].url, chatCalls[0].url);
+  pending[2]({ threads: [current], nextCursor: 'fresh' }); await settled();
+  await panel.press('ArrowUp');
+  assert.equal(highlightedButton(panel), panel.buttons.get('继续搜索聊天'));
+  await panel.press('Enter');
+  assert.equal(new URL(chatCalls[3].url, 'http://local').searchParams.get('cursor'), 'fresh');
+  await panel.press('ArrowUp');
+  assert.equal(highlightedButton(panel).title, current.cwd);
+
+  pending[1]({ threads: [{ ...added, title: '旧补页' }], nextCursor: 'stale' }); await settled();
+  assert.deepEqual(app.entries.value, [file, threadContext(current)]);
+  assert.equal(app.chatCursor.value, 'fresh');
+  assert.equal(panel.buttons.get('正在查找…').disabled, true);
+  assert.equal(highlightedButton(panel).title, current.cwd);
+  pending[3]({ threads: [added], nextCursor: null }); await settled();
+  assert.deepEqual(app.entries.value, [file, threadContext(current), threadContext(added)]);
+  assert.equal(app.chatAction.value, '');
+  assert.equal(highlightedButton(panel).title, current.cwd);
+  await panel.press('Enter');
+  assert.deepEqual(events, [['close'], ['select', threadContext(current).mention]]);
+});
+
+for (const succeeds of [true, false]) {
+  test(`同词切聊天后，旧补页${succeeds ? '成功' : '失败'}回执晚到不打断新补页，回车跳过当前聊天`, async t => {
+    const first = { id: 'first', title: 'UI 设计' };
+    const second = { id: 'second', title: 'UI 实现' };
+    const target = { id: 'target', title: 'UI 验收', cwd: '/fixture/target' };
+    const oldPage = Promise.withResolvers();
+    const newPage = Promise.withResolvers();
+    const pages = [
+      { threads: [first, second], nextCursor: 'old' }, oldPage.promise,
+      { threads: [first, second], nextCursor: 'new' }, newPage.promise,
+    ];
+    const { app, props, calls, chatCalls, events, mountPanel } = fixture(t, { threadId: first.id },
+      () => references, () => pages.shift());
+    app.query.value = 'UI'; props.open = true;
+    await vue.nextTick(); t.mock.timers.tick(150); await settled();
+    const panel = mountPanel();
+    assert.deepEqual(app.entries.value, [file, threadContext(second)]);
+    await panel.press('ArrowUp');
+    await panel.press('Enter');
+
+    props.threadId = second.id; await vue.nextTick();
+    assert.equal(chatCalls[1].signal.aborted, true);
+    assert.equal(app.chatCursor.value, null);
+    assert.deepEqual(app.entries.value, []);
+    t.mock.timers.tick(150); await settled();
+    assert.deepEqual(app.entries.value, [file, threadContext(first)]);
+    await panel.press('ArrowUp');
+    await panel.press('Enter');
+    assert.equal(chatCalls.length, 4);
+    if (succeeds) oldPage.resolve({ threads: [{ ...target, title: 'UI 旧标题' }], nextCursor: 'stale' });
+    else oldPage.reject(new Error('旧补页失败'));
+    await settled();
+    assert.equal(app.chatError.value, '');
+    assert.equal(app.chatLoading.value, true);
+    assert.equal(app.chatCursor.value, 'new');
+    assert.deepEqual(app.entries.value, [file, threadContext(first)]);
+    await panel.press('Enter');
+
+    newPage.resolve({ threads: [second, target], nextCursor: null }); await settled();
+    assert.deepEqual(app.entries.value, [file, threadContext(first), threadContext(target)]);
+    assert.equal(highlightedButton(panel).title, target.cwd);
+    await panel.press('Enter');
+    assert.deepEqual(events, [['select', threadContext(target).mention]]);
+    assert.deepEqual(chatCalls.map(call => Object.fromEntries(new URL(call.url, 'http://local').searchParams)), [
+      { query: 'UI' }, { query: 'UI', cursor: 'old' }, { query: 'UI' }, { query: 'UI', cursor: 'new' },
+    ]);
+    assert.equal(calls.length, 2);
+  });
+}
+
+test('内联同词切聊天后旧文件重试晚到，Tab 只引用新聊天的同名文件', async t => {
+  const retry = Promise.withResolvers();
+  const current = indexFile('new');
+  const { app, props, calls, chatCalls, events, press, highlightedInlineOption } = fixture(t,
+    { open: true, threadId: 'first', inlineQuery: 'index' }, async () => {
+      if (calls.length === 1) throw new Error('文件读取失败');
+      return calls.length === 2 ? retry.promise : { ...references, files: [current] };
+    });
+  t.mock.timers.tick(150); await settled();
+  assert.match(await highlightedInlineOption(), /重新读取上下文/);
+  assert.equal(press('Enter'), true);
+  await vue.nextTick(); t.mock.timers.tick(1); await settled();
+
+  props.threadId = 'second'; await vue.nextTick();
+  assert.equal(calls[1].signal.aborted, true);
+  assert.equal(press('Tab'), false);
+  t.mock.timers.tick(150); await settled();
+  assert.deepEqual(app.entries.value, [current]);
+  retry.resolve({ ...references, files: [indexFile('old')] }); await settled();
+  assert.ok((await highlightedInlineOption()).includes('title="' + current.description + '"'));
+  assert.equal(press('Tab'), true);
+  assert.deepEqual(events, [['select', current.mention]]);
+  assert.deepEqual(calls.map(call => Object.fromEntries(new URL(call.url, 'http://local').searchParams)), [
+    { query: 'index', threadId: 'first' }, { query: 'index', threadId: 'first' }, { query: 'index', threadId: 'second' },
+  ]);
+  assert.equal(chatCalls.length, 2);
+});
+
 test('上下文候选模板为长路径保留可收缩文本区并允许面板搜索键盘操作', () => {
   assert.match(source, /@keydown="navigate\(\$event\)"/);
   assert.match(source, /:aria-activedescendant="activeOption"/);
   assert.match(source, /\.context-result-copy \{[^}]*flex: 1 1 auto;[^}]*min-width: 0;/s);
   assert.doesNotMatch(source, /entries\.indexOf\(entry\)/);
 });
+
+for (const change of ['projectId', 'sourceThreadId']) {
+  test(`切换 ${change} 后新文件保留首条聊天高亮，进行中的补页保留键盘改选`, async t => {
+    const first = { id: 'first', title: 'UI 设计', cwd: '/fixture/first' };
+    const second = { id: 'second', title: 'UI 实现', cwd: '/fixture/second' };
+    const previous = Promise.withResolvers();
+    const more = Promise.withResolvers();
+    const { app, props, calls, chatCalls, events, mountPanel } = fixture(t, { projectId: 'project', sourceThreadId: 'source' },
+      () => calls.length === 1 ? previous.promise : references,
+      () => chatCalls.length === 1 ? { threads: [first, second], nextCursor: 'next' } : more.promise);
+    app.query.value = 'UI'; props.open = true;
+    await vue.nextTick(); t.mock.timers.tick(150); await settled();
+    const panel = mountPanel();
+    await panel.press('ArrowUp');
+    await panel.press('Enter');
+    assert.equal(highlightedButton(panel), panel.buttons.get('正在查找…'));
+
+    props[change] = 'next'; await vue.nextTick();
+    assert.equal(calls[0].signal.aborted, true);
+    assert.equal(chatCalls[1].signal.aborted, false);
+    assert.equal(highlightedButton(panel).title, first.cwd);
+    t.mock.timers.tick(150); await settled();
+    assert.equal(highlightedButton(panel).id, 'context-test-option-1');
+    assert.equal(highlightedButton(panel).title, first.cwd);
+
+    await panel.press('ArrowDown');
+    const added = { id: 'added', title: 'UI 验收' };
+    more.resolve({ threads: [first, added], nextCursor: null }); await settled();
+    previous.resolve({ ...references, files: [otherFile] }); await settled();
+    assert.equal(chatCalls.length, 2);
+    assert.deepEqual(app.entries.value, [file, ...[first, second, added].map(threadContext)]);
+    assert.equal(highlightedButton(panel).title, second.cwd);
+    await panel.press('Enter');
+    assert.deepEqual(events, [['select', threadContext(second).mention]]);
+  });
+}
 
 for (const change of ['query', 'threadId', 'projectId', 'sourceThreadId', 'close']) {
   test(`引用候选${change}变更取消旧请求，迟到成功和失败不能污染当前结果`, async t => {
@@ -984,6 +1502,191 @@ test('面板关闭取消防抖，清空只读默认上下文，卸载取消文�
   assert.equal(app.chatError.value, '');
 });
 
+test('内联仅有上下文错误时可用 Enter 重试，等待中 Tab 不重复查询或写入草稿', async t => {
+  const retry = Promise.withResolvers();
+  const { app, calls, chatCalls, events, press, highlightedInlineOption } = fixture(t,
+    { open: true, inlineQuery: 'review', projectId: 'project', sourceThreadId: 'source' }, async () => {
+      if (calls.length === 1) throw new Error('上下文读取失败');
+      return retry.promise;
+    });
+  t.mock.timers.tick(149);
+  assert.equal(calls.length, 0, '首次输入仍需防抖');
+  t.mock.timers.tick(1); await settled();
+  assert.match(await highlightedInlineOption(), /重新读取上下文/);
+  const retryId = app.activeOption.value;
+  assert.equal(press('Enter'), true);
+  await vue.nextTick(); t.mock.timers.tick(1); await settled();
+  assert.equal(calls.length, 2, '键盘重试跳过输入防抖');
+  assert.ok(!app.contextError.value);
+  assert.match(await highlightedInlineOption(), /\bdisabled\b/);
+  assert.equal(app.activeOption.value, retryId);
+  assert.equal(press('Tab'), true);
+  await vue.nextTick(); t.mock.timers.tick(150); await settled();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, calls[0].url);
+  assert.equal(calls[1].signal.aborted, false);
+  assert.equal(chatCalls.length, 1);
+  assert.deepEqual(events, []);
+
+  retry.resolve(references); await settled();
+  assert.match(await highlightedInlineOption(), /UI \[review\]\.vue/);
+  assert.notEqual(app.activeOption.value, retryId, '首个文件不能沿用重试按钮的活动 ID');
+  assert.equal(press('Tab'), true);
+  assert.deepEqual(events, [['select', file.mention]]);
+});
+
+test('键盘重试中换词恢复防抖，旧失败不再显示或占用新词的高亮', async t => {
+  const stale = Promise.withResolvers();
+  const { app, props, calls, chatCalls, events, press, highlightedInlineOption } = fixture(t,
+    { open: true, inlineQuery: 'old' }, async () => {
+      if (calls.length === 1) throw new Error('读取失败');
+      if (calls.length === 2) return stale.promise;
+      return references;
+    });
+  t.mock.timers.tick(150); await settled();
+  assert.equal(press('Tab'), true);
+  await vue.nextTick(); t.mock.timers.tick(1); await settled();
+  assert.equal(calls.length, 2);
+
+  props.inlineQuery = 'review';
+  await vue.nextTick(); t.mock.timers.tick(149);
+  assert.equal(calls[1].signal.aborted, true);
+  assert.equal(calls.length, 2);
+  assert.equal(chatCalls.length, 1);
+  assert.equal(app.activeOption.value, undefined);
+  t.mock.timers.tick(1); await settled();
+  assert.equal(new URL(calls[2].url, 'http://local').searchParams.get('query'), 'review');
+  assert.equal(chatCalls.length, 2);
+  stale.reject(new Error('旧重试失败')); await settled();
+  assert.ok(!app.contextError.value);
+  assert.match(await highlightedInlineOption(), /UI \[review\]\.vue/);
+  assert.equal(press('Enter'), true);
+  assert.deepEqual(events, [['select', file.mention]]);
+});
+
+test('内联从首条聊天向上选文件重试，保留补页游标和重试期间的键盘改选', async t => {
+  const retry = Promise.withResolvers();
+  const chats = [{ id: 'one', title: '界面评审' }, { id: 'two', title: '界面实现' }];
+  const { app, calls, chatCalls, events, press, highlightedInlineOption } = fixture(t, { open: true, inlineQuery: '界面' },
+    () => calls.length === 1 ? { mode: 'context', plugins: [], browserTabs: [], files: [], fileMessage: '文件搜索失败' } : retry.promise,
+    async () => ({ threads: chats, nextCursor: 'next' }));
+  t.mock.timers.tick(150); await settled();
+  assert.match(await highlightedInlineOption(), /界面评审/);
+  press('ArrowUp');
+  assert.match(await highlightedInlineOption(), /重新读取上下文/);
+  press('ArrowUp');
+  assert.match(await highlightedInlineOption(), /继续搜索聊天/);
+  press('ArrowDown');
+  assert.match(await highlightedInlineOption(), /重新读取上下文/);
+  assert.equal(press('Tab'), true);
+  await vue.nextTick(); t.mock.timers.tick(150); await settled();
+  assert.match(await highlightedInlineOption(), /\bdisabled\b/);
+  press('ArrowDown');
+  press('ArrowDown');
+  assert.match(await highlightedInlineOption(), /界面实现/);
+
+  assert.equal(app.activeOption.value, 'context-test-option-1');
+  retry.resolve(mixedCatalog); await settled();
+  assert.equal(calls.length, 2);
+  assert.equal(chatCalls.length, 1);
+  assert.equal(app.chatCursor.value, 'next');
+  assert.equal(app.activeOption.value, 'context-test-option-4');
+  assert.match(await highlightedInlineOption(), /界面实现/);
+  assert.equal(press('Tab'), true);
+  assert.deepEqual(events, [['select', threadContext(chats[1]).mention]]);
+});
+
+test('内联文件重试期间改选聊天，部分结果仍保留重试入口并由 Tab 确认聊天', async t => {
+  const retry = Promise.withResolvers();
+  const chat = { id: 'chat', title: 'UI 讨论', cwd: '/fixture/chat' };
+  const partial = { ...mixedCatalog, fileMessage: '仍有文件未读取' };
+  const { app, calls, chatCalls, events, input, keydown, mountInline } = planComposer(t,
+    async () => calls.length === 1
+      ? { mode: 'context', plugins: [plugin], browserTabs: [], files: [], fileMessage: '首次读取失败' }
+      : retry.promise,
+    async () => ({ threads: [chat], nextCursor: null }));
+
+  await input('@UI');
+  t.mock.timers.tick(150); await settled();
+  const activeButton = mountInline();
+  assert.equal(chatCalls.length, 1);
+  keydown('ArrowDown');
+  assert.equal(activeButton().title, chat.cwd);
+  assert.equal(activeButton().id, 'context-test-option-1');
+  keydown('ArrowDown');
+  assert.match(activeButton().id, /-retry$/);
+  assert.match(activeButton().text, /重新读取上下文/);
+
+  keydown('Enter');
+  await vue.nextTick(); t.mock.timers.tick(1); await settled();
+  assert.equal(calls.length, 2);
+  assert.equal(chatCalls.length, 1);
+  assert.equal(app.activeOption.value, 'context-test-retry');
+  assert.equal(activeButton().disabled, true);
+  keydown('ArrowUp');
+  assert.equal(activeButton().title, chat.cwd);
+  assert.equal(activeButton().id, 'context-test-option-0');
+
+  retry.resolve(partial); await settled();
+  assert.equal(app.contextError.value, partial.fileMessage);
+  assert.equal(app.retryIndex.value, 4);
+  assert.equal(app.activeOption.value, 'context-test-option-3');
+  assert.equal(activeButton().title, chat.cwd);
+  assert.equal(activeButton().id, 'context-test-option-3');
+  keydown('ArrowDown');
+  assert.match(activeButton().id, /-retry$/);
+  assert.equal(activeButton().disabled, false);
+  keydown('ArrowUp');
+  assert.equal(activeButton().id, 'context-test-option-3');
+  keydown('Tab');
+  assert.deepEqual(events, [['select', threadContext(chat).mention]]);
+  assert.equal(chatCalls.length, 1);
+});
+
+test('内联部分文件结果再次重试不重查聊天，并保留改选聊天的 Tab 归属', async t => {
+  const firstRetry = Promise.withResolvers();
+  const secondRetry = Promise.withResolvers();
+  const chat = { id: 'chat', title: 'UI 讨论', cwd: '/fixture/chat' };
+  const partial = { ...mixedCatalog, fileMessage: '仍有文件未读取' };
+  const { app, calls, chatCalls, events, input, keydown, mountInline } = planComposer(t,
+    async () => {
+      if (calls.length === 1) return { mode: 'context', plugins: [plugin], browserTabs: [], files: [], fileMessage: '首次读取失败' };
+      return calls.length === 2 ? firstRetry.promise : secondRetry.promise;
+    },
+    async () => ({ threads: [chat], nextCursor: null }));
+
+  await input('@UI');
+  t.mock.timers.tick(150); await settled();
+  const activeButton = mountInline();
+  keydown('ArrowDown');
+  keydown('ArrowDown');
+  keydown('Enter');
+  await vue.nextTick(); t.mock.timers.tick(1); await settled();
+  keydown('ArrowUp');
+  firstRetry.resolve(partial); await settled();
+  assert.equal(app.contextError.value, partial.fileMessage);
+  assert.equal(activeButton().title, chat.cwd);
+  assert.equal(activeButton().id, 'context-test-option-3');
+
+  keydown('ArrowDown');
+  assert.match(activeButton().id, /-retry$/);
+  keydown('Enter');
+  await vue.nextTick(); t.mock.timers.tick(1); await settled();
+  assert.equal(calls.length, 3);
+  assert.equal(chatCalls.length, 1);
+  assert.equal(activeButton().disabled, true);
+  keydown('ArrowUp');
+  assert.equal(activeButton().id, 'context-test-option-0');
+
+  secondRetry.resolve(mixedCatalog); await settled();
+  assert.equal(app.contextError.value, undefined);
+  assert.equal(app.activeOption.value, 'context-test-option-3');
+  assert.equal(activeButton().title, chat.cwd);
+  keydown('Tab');
+  assert.deepEqual(events, [['select', threadContext(chat).mention]]);
+  assert.equal(chatCalls.length, 1);
+});
+
 test('内联文件与聊天同时失败，键盘重试只查询聊天并确认返回的引用', async t => {
   const retry = Promise.withResolvers();
   const target = { id: 'result', title: '检查界面', cwd: '/fixture/result' };
@@ -1010,6 +1713,49 @@ test('内联文件与聊天同时失败，键盘重试只查询聊天并确认�
   assert.deepEqual(events, [['select', threadContext(target).mention]]);
   assert.equal(calls.length, 1);
 });
+
+for (const chatFirst of [true, false]) {
+  test('内联双路键盘重试，' + (chatFirst ? '聊天' : '文件') + '先恢复不抢走后选的重试项', async t => {
+    const files = Promise.withResolvers();
+    const chats = Promise.withResolvers();
+    const target = { id: 'chat', title: 'review 讨论' };
+    const { calls, chatCalls, events, press, highlightedInlineOption } = fixture(t,
+      { open: true, inlineQuery: 'review' }, async () => {
+        if (calls.length === 1) throw new Error('文件查询失败');
+        return files.promise;
+      }, async () => {
+        if (chatCalls.length === 1) throw new Error('聊天查询失败');
+        return chats.promise;
+      });
+    t.mock.timers.tick(150); await settled();
+    if (!chatFirst) press('ArrowUp');
+    assert.match(await highlightedInlineOption(), chatFirst ? /重试聊天搜索/ : /重新读取上下文/);
+    press('Enter');
+    await vue.nextTick(); t.mock.timers.tick(1); await settled();
+    press(chatFirst ? 'ArrowUp' : 'ArrowDown');
+    assert.match(await highlightedInlineOption(), chatFirst ? /重新读取上下文/ : /重试聊天搜索/);
+    press('Tab');
+    await vue.nextTick(); t.mock.timers.tick(1); await settled();
+
+    const chatPage = { threads: [target], nextCursor: null };
+    if (chatFirst) chats.resolve(chatPage);
+    else files.resolve(references);
+    await settled();
+    const waiting = await highlightedInlineOption();
+    assert.match(waiting, chatFirst ? /重新读取上下文/ : /正在查找…/);
+    assert.match(waiting, /\bdisabled\b/);
+    assert.equal(press('Enter'), true);
+    assert.deepEqual(events, []);
+    if (chatFirst) files.resolve(references);
+    else chats.resolve(chatPage);
+    await settled();
+    assert.match(await highlightedInlineOption(), chatFirst ? /UI \[review\]\.vue/ : /review 讨论/);
+    assert.equal(press('Tab'), true);
+    assert.deepEqual(events, [['select', chatFirst ? file.mention : threadContext(target).mention]]);
+    assert.equal(calls.length, 2);
+    assert.equal(chatCalls.length, 2);
+  });
+}
 
 test('内联组合输入时旧文件先返回不误选，提交新词后迟到的旧聊天不影响 Tab 确认', async t => {
   const oldChats = Promise.withResolvers();
@@ -1041,14 +1787,181 @@ test('内联组合输入时旧文件先返回不误选，提交新词后迟到�
   assert.deepEqual(events, [['select', threadContext(target).mention]]);
 });
 
+function planComposer(t, read, readChats) {
+  const context = fixture(t, {}, read, readChats);
+  const text = vue.ref('');
+  const canReference = vue.ref(true);
+  const actions = [];
+  const shortcuts = context.scope.run(() => useComposerShortcuts({
+    draftKey: vue.ref('chat'), text, picker: vue.shallowRef(context.app), editor: vue.ref(),
+    canReference: () => canReference.value, canRecall: () => false, turns: () => [],
+    commands: () => [{ id: 'plan', label: '规划', enabled: true, run: () => actions.push(text.value) }],
+  }));
+  context.scope.run(() => vue.watchEffect(() => {
+    const inline = shortcuts.inline.value;
+    context.props.open = !!inline;
+    context.props.inlineQuery = inline?.query;
+    context.props.commands = inline ? shortcuts.commands.value : undefined;
+  }));
+  return {
+    ...context, actions, text, canReference,
+    async input(value) {
+      text.value = value;
+      shortcuts.input(value.length);
+      await vue.nextTick();
+    },
+    keydown(key) {
+      const event = Object.assign(new Event('keydown', { cancelable: true }), { key });
+      const before = context.events.length;
+      shortcuts.keydown(event);
+      assert.ok(event.defaultPrevented, '内联候选应接管 ' + key);
+      const emitted = context.events[before];
+      if (emitted?.[0] === 'command') shortcuts.command(emitted[1]);
+    },
+  };
+}
+
+test('撤回引用能力后清空行内候选，继续输入不查目录且仍可执行规划命令', async t => {
+  const chat = { id: 'chat', title: 'UI 讨论' };
+  const { app, props, calls, chatCalls, events, actions, text, canReference, input, keydown, highlightedInlineOption } =
+    planComposer(t, async () => references, async () => ({ threads: [chat] }));
+  await input('说明 @UI');
+  t.mock.timers.tick(150); await settled();
+  assert.deepEqual(app.entries.value, [file, threadContext(chat)]);
+  keydown('ArrowDown'); await vue.nextTick();
+  assert.match(await highlightedInlineOption(), /UI 讨论/);
+
+  canReference.value = false; await vue.nextTick();
+  assert.equal(props.open, false);
+  assert.equal(app.activeOption.value, undefined);
+  assert.deepEqual(app.entries.value, []);
+  assert.equal(text.value, '说明 @UI');
+  await input('说明 @UI2');
+  t.mock.timers.tick(150); await settled();
+  assert.equal(props.open, false);
+  assert.equal(calls.length, 1);
+  assert.equal(chatCalls.length, 1);
+
+  await input('说明 /plan');
+  assert.match(await highlightedInlineOption(), /\/plan/);
+  keydown('Enter');
+  assert.deepEqual(events, [['command', 'plan']]);
+  assert.deepEqual(actions, ['说明 ']);
+});
+
+test('内联超限词重试后缩至 200 个 UTF-16 单元，迟到文件不抢占新结果的 Tab', async t => {
+  const query = 'a'.repeat(198) + '📂';
+  const retry = Promise.withResolvers();
+  const files = Promise.withResolvers();
+  const current = indexFile(query);
+  const chat = { id: 'current', title: '当前聊天' };
+  const { app, calls, chatCalls, events, input, keydown, highlightedInlineOption } = planComposer(t,
+    async () => {
+      if (calls.length === 1) throw new Error('读取失败');
+      return calls.length === 2 ? retry.promise : files.promise;
+    }, async () => ({ threads: [chat], nextCursor: null }));
+  await input('查看 @' + query + 'x');
+  t.mock.timers.tick(150); await settled();
+  assert.equal(new URL(calls[0].url, 'http://local').searchParams.get('query'), query + 'x');
+  assert.match(await highlightedInlineOption(), /重新读取上下文/);
+  const retryId = app.activeOption.value;
+  keydown('Enter');
+  await vue.nextTick(); t.mock.timers.tick(1); await settled();
+  assert.equal(calls[1].url, calls[0].url);
+  assert.equal(calls[1].signal.aborted, false);
+  assert.match(await highlightedInlineOption(), /\bdisabled\b/);
+  assert.equal(chatCalls.length, 0);
+
+  await input('查看 @' + query);
+  assert.equal(calls[1].signal.aborted, true);
+  assert.equal(app.activeOption.value, undefined);
+  t.mock.timers.tick(149);
+  assert.equal(calls.length, 2);
+  assert.equal(chatCalls.length, 0);
+  t.mock.timers.tick(1); await settled();
+  assert.equal(calls.length, 3);
+  assert.equal(chatCalls.length, 1);
+  for (const call of [calls[2], chatCalls[0]]) {
+    assert.equal(new URL(call.url, 'http://local').searchParams.get('query'), query);
+  }
+  assert.match(await highlightedInlineOption(), /当前聊天/);
+  files.resolve({ ...references, files: [current] }); await settled();
+  assert.match(await highlightedInlineOption(), /当前聊天/);
+  keydown('ArrowUp');
+  assert.match(await highlightedInlineOption(), /index\.ts/);
+  const fileId = app.activeOption.value;
+  assert.notEqual(fileId, retryId);
+  retry.resolve({ ...references, files: [indexFile(query + 'x')] }); await settled();
+  assert.equal(app.activeOption.value, fileId);
+  assert.ok((await highlightedInlineOption()).includes('title="' + current.description + '"'));
+  keydown('Tab');
+  assert.deepEqual(events, [['select', current.mention]]);
+});
+
+test('内联聊天加载提示消失后仍定位键盘选中的同名文件并由 Tab 确认', async t => {
+  const chats = Promise.withResolvers();
+  const files = [indexFile('src'), indexFile('docs')];
+  const { app, events, input, keydown, highlightedInlineOption } = planComposer(t,
+    async () => ({ ...references, files }), () => chats.promise);
+  await input('@index');
+  t.mock.timers.tick(150); await settled();
+  keydown('ArrowDown'); await vue.nextTick();
+  assert.match(await highlightedInlineOption(), /title="docs\/index.ts"/);
+  const active = app.activeOption.value;
+  const positions = [];
+  app.results.value = {
+    querySelector(selector) {
+      assert.equal(selector, '.highlighted');
+      return { scrollIntoView: options => positions.push([app.activeOption.value, options.block]) };
+    },
+  };
+  chats.resolve({ threads: [], nextCursor: null }); await settled();
+  assert.deepEqual(positions, [[active, 'nearest']]);
+  assert.match(await highlightedInlineOption(), /title="docs\/index.ts"/);
+  keydown('Tab');
+  assert.deepEqual(events, [['select', files[1].mention]]);
+});
+
+test('内联 Escape 关闭在途文件重试和聊天搜索，保留触发词且旧回执不能重开候选', async t => {
+  const retry = Promise.withResolvers();
+  const chats = Promise.withResolvers();
+  const { app, props, calls, chatCalls, events, text, input, keydown, highlightedInlineOption } = planComposer(t,
+    async () => {
+      if (calls.length === 1) throw new Error('文件查询失败');
+      return retry.promise;
+    }, () => chats.promise);
+  await input('说明 @plan');
+  t.mock.timers.tick(150); await settled();
+  assert.match(await highlightedInlineOption(), /重新读取上下文/);
+  keydown('Tab');
+  await vue.nextTick(); t.mock.timers.tick(1); await settled();
+  assert.equal(calls[1].signal.aborted, false);
+  assert.equal(chatCalls[0].signal.aborted, false);
+
+  keydown('Escape'); await vue.nextTick();
+  assert.equal(props.open, false);
+  assert.equal(calls[1].signal.aborted, true);
+  assert.equal(chatCalls[0].signal.aborted, true);
+  assert.equal(app.activeOption.value, undefined);
+  retry.reject(new Error('已取消的重试失败'));
+  chats.resolve({ threads: [{ id: 'old', title: '旧计划' }], nextCursor: 'stale' });
+  t.mock.timers.tick(150); await settled();
+  assert.deepEqual(app.entries.value, []);
+  assert.ok(!app.contextError.value);
+  assert.equal(app.chatAction.value, '');
+  assert.equal(app.activeOption.value, undefined);
+  assert.equal(text.value, '说明 @plan');
+  assert.deepEqual(events, []);
+});
+
 test('内联从 @plan 切换到 /plan 时即使查询词相同也取消两路读取', async t => {
   const files = Promise.withResolvers();
   const chats = Promise.withResolvers();
-  const { app, props, calls, chatCalls, events, press, highlightedInlineOption } = fixture(t,
-    { open: true, inlineQuery: 'plan' }, () => files.promise, () => chats.promise);
+  const { app, calls, chatCalls, events, actions, input, keydown, highlightedInlineOption } = planComposer(t,
+    () => files.promise, () => chats.promise);
+  await input('@plan');
   t.mock.timers.tick(150); await settled();
-  props.commands = [{ id: 'plan', label: '规划' }];
-  await vue.nextTick();
+  await input('/plan');
   assert.equal(calls[0].signal.aborted, true);
   assert.equal(chatCalls[0].signal.aborted, true);
 
@@ -1060,9 +1973,62 @@ test('内联从 @plan 切换到 /plan 时即使查询词相同也取消两路读
   assert.deepEqual(app.entries.value, []);
   assert.equal(app.chatError.value, '');
   assert.match(await highlightedInlineOption(), /\/plan/);
-  assert.equal(press('Enter'), true);
+  keydown('Enter');
   assert.deepEqual(events, [['command', 'plan']]);
+  assert.deepEqual(actions, [''], '命令只执行一次，执行前已消费 /plan');
 });
+
+for (const succeeds of [true, false]) {
+  test('内联文件重试时 @plan 切 /plan 再回 @plan，旧重试' + (succeeds ? '成功' : '失败') + '不影响新引用', async t => {
+    const retry = Promise.withResolvers();
+    const current = indexFile('plan');
+    const { app, calls, chatCalls, events, actions, input, keydown, highlightedInlineOption } = planComposer(t,
+      async () => {
+        if (calls.length === 1) throw new Error('读取失败');
+        if (calls.length === 2) return retry.promise;
+        return { ...references, files: [current] };
+      }, async () => ({ threads: chatCalls.length === 1 ? [{ id: 'plan', title: '原计划聊天' }] : [], nextCursor: null }));
+    await input('@plan');
+    t.mock.timers.tick(150); await settled();
+    assert.match(await highlightedInlineOption(), /原计划聊天/);
+    keydown('ArrowUp');
+    assert.match(await highlightedInlineOption(), /重新读取上下文/);
+    const retryId = app.activeOption.value;
+    keydown('Enter');
+    await vue.nextTick(); t.mock.timers.tick(1); await settled();
+    assert.match(await highlightedInlineOption(), /\bdisabled\b/);
+    assert.equal(app.activeOption.value, retryId);
+    assert.equal(calls[1].signal.aborted, false);
+
+    await input('/plan');
+    assert.equal(calls[1].signal.aborted, true);
+    assert.deepEqual(app.entries.value, []);
+    assert.match(await highlightedInlineOption(), /\/plan/);
+    assert.notEqual(app.activeOption.value, retryId);
+
+    await input('@plan');
+    t.mock.timers.tick(149);
+    assert.equal(app.activeOption.value, undefined);
+    assert.equal(calls.length, 2);
+    assert.equal(chatCalls.length, 1);
+    t.mock.timers.tick(1); await settled();
+    assert.equal(calls.length, 3);
+    assert.equal(chatCalls.length, 2);
+    assert.equal(calls[2].url, calls[0].url);
+    assert.equal(chatCalls[1].url, chatCalls[0].url);
+    assert.match(await highlightedInlineOption(), /title="plan\/index.ts"/);
+
+    if (succeeds) retry.resolve({ ...references, files: [indexFile('old-plan')] });
+    else retry.reject(new Error('旧重试失败'));
+    await settled();
+    assert.ok(!app.contextError.value);
+    assert.notEqual(app.activeOption.value, retryId);
+    assert.match(await highlightedInlineOption(), /title="plan\/index.ts"/);
+    keydown('Tab');
+    assert.deepEqual(events, [['select', current.mention]]);
+    assert.deepEqual(actions, []);
+  });
+}
 
 test('斜杠不触发上下文查询，方向键循环选择，输入法和换行不执行命令', async t => {
   const f = fixture(t, { inlineQuery: '', open: true, commands: [{ id: 'model' }, { id: 'plan' }] }, async () => references);

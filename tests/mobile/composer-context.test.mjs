@@ -23,14 +23,20 @@ test('草稿显示与编辑正文时保留上下文，移除引用不修改正�
   }
 });
 
-test('超长 Windows 路径在草稿往返时保留完整引用和正文', () => {
-  const path = 'C:/' + 'nested directory/'.repeat(32) + 'long [review].ts';
+test('同名文件和聊天在草稿往返时保留超长 Windows 路径、聊天 ID、引用顺序和正文', () => {
+  const label = 'long [review].ts';
+  const path = 'C:/' + 'nested directory/'.repeat(32) + label;
   const mention = '[long \\[review\\].ts](<' + path + '>)';
-  const chat = threadContext({ id: 'chat/1', title: '相关 [聊天]' });
+  const sibling = '[long \\[review\\].ts](<C:/其他目录/long [review].ts>)';
+  const chat = threadContext({ id: 'chat/1', title: label });
   const text = '继续处理这个文件\n\n保留正文和换行。';
-  const draft = composeDraftContext([{ mention }, chat], text);
+  const draft = composeDraftContext([{ mention }, chat, { mention: sibling }], text);
   const parts = splitDraftContext(draft);
-  assert.deepEqual(parts.contexts, [{ mention, label: 'long [review].ts' }, { mention: chat.mention, label: '相关 [聊天]' }]);
+  assert.deepEqual(parts.contexts, [
+    { mention, label },
+    { mention: '[long \\[review\\].ts](codex://threads/chat%2F1)', label },
+    { mention: sibling, label },
+  ]);
   assert.equal(parts.text, text);
   assert.equal(composeDraftContext(parts.contexts, parts.text), draft);
 });

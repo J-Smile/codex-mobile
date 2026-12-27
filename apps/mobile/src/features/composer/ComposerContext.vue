@@ -19,19 +19,29 @@ const query = computed({
   set: value => { searchText.value = value; },
 });
 const searchQuery = computed(() => query.value.trim());
+// 只有聊天目录按 UTF-16 长度限制查询，文件路径仍按原词搜索。
+const chatQueryTooLong = computed(() => searchQuery.value.length > 200);
 const searchInput = ref<HTMLInputElement>();
 const results = ref<HTMLElement>();
+const browsingResults = ref(false);
 const selectedKey = ref('');
 const loading = ref(false);
 const error = ref('');
 const contextRetry = ref(0);
 const catalog = ref<ContextCatalog>({ plugins: [], browserTabs: [], files: [] });
-const chatsById = shallowReactive(new Map<string, ContextEntry>());
+const chatsByKey = shallowReactive(new Map<string, { entry: ContextEntry; offset: number }>());
 // 文件未命中时保持同一个空值，加载和重试无需重建聊天列表与键盘索引。
 const matchingFiles = computed(() => catalog.value.files.length ? catalog.value.files : undefined);
-const filesAndChats = computed(() => [...(matchingFiles.value ?? []), ...chatsById.values()]);
+const filesAndChats = computed(() => {
+  const files = matchingFiles.value;
+  if (!chatsByKey.size) return files ?? [];
+  const items = files ? [...files] : [];
+  for (const chat of chatsByKey.values()) items.push(chat.entry);
+  return items;
+});
 const chatError = ref('');
 const chatLoading = ref(false);
+const inlineLoading = computed(() => inline.value && (loading.value || chatLoading.value));
 const chatCursor = ref<string | null>(null);
 const chatAction = computed(() => {
   if (chatLoading.value && (chatCursor.value || selectedKey.value === 'more')) return '正在查找…';
@@ -39,13 +49,21 @@ const chatAction = computed(() => {
   return chatCursor.value ? '继续搜索聊天' : '';
 });
 const contextError = computed(() => error.value || catalog.value.fileMessage);
-const sections = computed(() => [
-  { id: 'plugins', title: '插件', items: catalog.value.plugins, empty: catalog.value.pluginMessage || '没有匹配的已启用插件' },
-  { id: 'browser', title: '标签页', items: catalog.value.browserTabs, empty: catalog.value.browserMessage || '没有匹配的浏览器标签页' },
-  { id: 'files', title: '文件和聊天', items: filesAndChats.value,
-    empty: searchQuery.value ? '没有匹配的文件或聊天' : '输入名称以查找文件或聊天' },
-].filter((section) => section.id === 'files' || (!loading.value && !error.value && catalog.value.mode !== 'references'))
-  .sort((a, b) => Number(b.items.length > 0) - Number(a.items.length > 0)));
+const sections = computed(() => {
+  const groups = [
+    { id: 'plugins', title: '插件', items: catalog.value.plugins, empty: catalog.value.pluginMessage || '没有匹配的已启用插件' },
+    { id: 'browser', title: '标签页', items: catalog.value.browserTabs, empty: catalog.value.browserMessage || '没有匹配的浏览器标签页' },
+    { id: 'files', title: '文件和聊天', items: filesAndChats.value,
+      empty: searchQuery.value ? '没有匹配的文件或聊天' : '输入名称以查找文件或聊天' },
+  ].filter(section => section.id === 'files' || (!loading.value && !error.value && catalog.value.mode !== 'references'))
+    .sort((a, b) => Number(b.items.length > 0) - Number(a.items.length > 0));
+  let offset = 0;
+  return groups.map(group => {
+    const start = offset;
+    offset += group.items.length;
+    return { ...group, start };
+  });
+});
 const icons = { plugin: Connection, file: Document, browser: Monitor, thread: ChatLineRound };
 
 // 桌面浮层发出关闭通知时搜索框可能还在，等本次点击完成再判断焦点去向。
@@ -64,36 +82,45 @@ function afterSheetClose() {
   emit('after-close');
 }
 
-watch([() => props.open, () => props.threadId, () => props.projectId, searchQuery, contextRetry, () => props.commands !== undefined, () => props.sourceThreadId], ([open, threadId, projectId, search, , , sourceThreadId], _, cleanup) => {
+// 已有聊天按自身目录查询，项目资料补齐不改变文件来源。
+const contextTarget = computed(() => {
+  const target: Record<string, string> = {};
+  if (props.threadId) target.threadId = props.threadId;
+  else if (props.projectId) {
+    target.projectId = props.projectId;
+    if (props.sourceThreadId) target.sourceThreadId = props.sourceThreadId;
+  }
+  return target;
+});
+watch([
+  searchQuery, contextRetry, () => props.open, contextTarget, () => props.commands !== undefined,
+], ([search, retry, open, target], [previousSearch, previousRetry], cleanup) => {
   catalog.value = { mode: catalog.value.mode, plugins: [], browserTabs: [], files: [] };
   loading.value = false;
   error.value = '';
   if (!open || props.commands) return;
   loading.value = true;
   const controller = new AbortController();
+  const retrying = search === previousSearch && retry !== previousRetry;
   const timer = setTimeout(async () => {
     try {
-      const params = new URLSearchParams({ query: search });
-      if (threadId) params.set('threadId', threadId);
-      else if (projectId) {
-        params.set('projectId', projectId);
-        if (sourceThreadId) params.set('sourceThreadId', sourceThreadId);
-      }
+      const params = new URLSearchParams({ query: search, ...target });
       const result = await request<ContextCatalog>('/api/context?' + params.toString(), { signal: controller.signal });
       if (!controller.signal.aborted) catalog.value = result;
     } catch (failure) { if (!controller.signal.aborted) error.value = (failure as Error).message; }
     finally { if (!controller.signal.aborted) loading.value = false; }
-  }, search ? 150 : 0);
+  }, search && !retrying ? 150 : 0);
   cleanup(() => { clearTimeout(timer); controller.abort(); });
 }, { immediate: true });
 
 let chatController: AbortController | undefined;
 watch([() => props.open, () => props.threadId, searchQuery, () => props.commands !== undefined], ([open, , search], _, cleanup) => {
-  if (selectedKey.value === 'more') selectedKey.value = '';
-  chatsById.clear();
+  if (selectedKey.value === 'more' || selectedKey.value === 'retry') selectedKey.value = '';
+  browsingResults.value = false;
+  chatsByKey.clear();
   chatCursor.value = null;
   chatError.value = '';
-  chatLoading.value = open && !props.commands && !!search;
+  chatLoading.value = open && !props.commands && !!search && !chatQueryTooLong.value;
   if (!chatLoading.value) return;
   const timer = setTimeout(loadChats, 150);
   cleanup(() => {
@@ -120,15 +147,15 @@ async function loadChats() {
   try {
     const page = await request<{ threads: DesktopThread[]; nextCursor: string | null }>('/api/thread-catalog?' + params, { signal: controller.signal });
     if (controller.signal.aborted) return;
-    let firstNew: ContextEntry | undefined;
+    let firstNewKey: string | undefined;
     for (const thread of page.threads) {
-      if (thread.id === props.threadId || chatsById.has(thread.id)) continue;
-      const entry = threadContext(thread);
-      chatsById.set(entry.id, entry);
-      firstNew ??= entry;
+      const key = 'thread:' + thread.id;
+      if (thread.id === props.threadId || chatsByKey.has(key)) continue;
+      chatsByKey.set(key, { entry: threadContext(thread), offset: chatsByKey.size });
+      firstNewKey ??= key;
     }
     chatCursor.value = page.nextCursor;
-    if (selectedKey.value === 'more' && firstNew) selectedKey.value = candidateKey(firstNew);
+    if (selectedKey.value === 'more' && firstNewKey) selectedKey.value = firstNewKey;
   } catch (failure) { if (!controller.signal.aborted) chatError.value = (failure as Error).message; }
   finally {
     if (!controller.signal.aborted) {
@@ -143,35 +170,67 @@ const entries = computed(() => {
   return populated.length === 1 ? populated[0].items : populated.flatMap(section => section.items);
 });
 const candidates = computed(() => props.commands ?? entries.value);
-function candidateKey(entry: { id: string; kind?: ContextEntry['kind'] }) {
-  return (entry.kind ?? 'command') + ':' + entry.id;
-}
-const entryIndices = computed(() => {
-  const indices = new Map<string, number>();
-  candidates.value.forEach((entry, index) => indices.set(candidateKey(entry), index));
-  return indices;
+// 聊天始终排在全部非空分组末尾，补页只追加。行键和组内位置复用去重表。
+const candidateIndex = computed(() => {
+  const items = candidates.value;
+  const chatStart = items.length - chatsByKey.size;
+  const keys: string[] = [];
+  const positions = new Map<string, number>();
+  for (let index = 0; index < chatStart; index++) {
+    const entry = items[index];
+    const key = ('kind' in entry ? entry.kind : 'command') + ':' + entry.id;
+    keys.push(key);
+    positions.set(key, index);
+  }
+  for (const key of chatsByKey.keys()) keys.push(key);
+  return { keys, positions, chatStart };
 });
-// 补页按钮始终排在候选末尾，加载或重试时无需重建整份候选索引。
-const optionCount = computed(() => candidates.value.length + (chatAction.value ? 1 : 0));
-const selectedIndex = computed(() => selectedKey.value === 'more' && chatAction.value
-  ? candidates.value.length : entryIndices.value.get(selectedKey.value));
+// 操作项单独计数，加载和重试不重建候选索引。内联从首项向上可到顶部的文件重试。
+const inlineRetry = computed(() => inline.value && (!!contextError.value || (loading.value && selectedKey.value === 'retry')));
+const optionCount = computed(() => candidates.value.length + (chatAction.value ? 1 : 0) + (inlineRetry.value ? 1 : 0));
+const retryIndex = computed(() => inlineRetry.value ? optionCount.value - 1 : undefined);
+const selectedIndex = computed(() => {
+  if (selectedKey.value === 'more' && chatAction.value) return candidates.value.length;
+  if (selectedKey.value === 'retry') return retryIndex.value;
+  const chat = chatsByKey.get(selectedKey.value);
+  if (chat) return candidateIndex.value.chatStart + chat.offset;
+  return candidateIndex.value.positions.get(selectedKey.value);
+});
 const highlighted = computed(() => selectedIndex.value ?? 0);
-const activeOption = computed(() => optionCount.value ? titleId + '-option-' + highlighted.value : undefined);
+const retryHighlighted = computed(() => highlighted.value === retryIndex.value);
+const activeOption = computed(() => {
+  if (retryHighlighted.value) return titleId + '-retry';
+  return optionCount.value ? titleId + '-option-' + highlighted.value : undefined;
+});
 
+// 新聊天切换项目或来源时聊天列表可能不变，直接选中保留下来的首项。
+function selectFirstCandidate() {
+  selectedKey.value = candidateIndex.value.keys[0] ?? '';
+}
+watch([() => props.open, contextTarget, () => props.commands !== undefined], selectFirstCandidate);
 // 换词后只保留标识，等两路结果返回。选择和确认始终从当前列表读取。
-watch([() => props.open, () => props.threadId, () => props.projectId, () => props.sourceThreadId, () => props.commands !== undefined], () => {
-  selectedKey.value = '';
-});
-watch([candidates, loading, chatLoading], ([items, contextPending, chatsPending]) => {
+watch([candidates, loading, chatLoading], () => {
   if (!optionCount.value && results.value) results.value.scrollTop = 0;
-  if (selectedKey.value && (selectedIndex.value !== undefined || contextPending || chatsPending)) return;
-  selectedKey.value = items[0] ? candidateKey(items[0]) : '';
+  if (selectedKey.value && (selectedIndex.value !== undefined || loading.value || chatLoading.value)) return;
+  selectFirstCandidate();
 });
-watch(activeOption, option => {
-  if (option) results.value?.querySelector('.highlighted')?.scrollIntoView({ block: 'nearest' });
+// 同一活动项也可能被上方的提示推移。补页错误只影响它下方的操作按钮。
+watch([
+  activeOption, browsingResults, inlineLoading, () => !!contextError.value,
+  () => selectedKey.value === 'more' && !!chatError.value,
+], ([option]) => {
+  if (!option || browsingResults.value) return;
+  results.value?.querySelector('.highlighted')?.scrollIntoView({ block: 'nearest' });
 }, { flush: 'post' });
 function focusSearch(event: MouseEvent) {
+  browsingResults.value = event.detail !== 0;
   if (event.detail === 0) searchInput.value?.focus({ preventScroll: true });
+}
+function retryContext(event?: MouseEvent) {
+  if (loading.value) return;
+  if (event) focusSearch(event);
+  if (inline.value && !event?.detail) selectedKey.value = 'retry';
+  contextRetry.value++;
 }
 function navigate(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229 || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return;
@@ -179,17 +238,19 @@ function navigate(event: KeyboardEvent) {
   if (event.key === 'Enter' || (inline.value && event.key === 'Tab' && count)) {
     event.preventDefault();
     if (event.repeat) return;
+    browsingResults.value = false;
     const command = props.commands?.[highlighted.value];
     const entry = entries.value[highlighted.value];
     if (command) emit('command', command.id);
     else if (entry) select(entry);
+    else if (retryHighlighted.value) retryContext();
     else if (chatAction.value) continueChats();
   } else if (['ArrowUp', 'ArrowDown'].includes(event.key)) {
     event.preventDefault();
     if (!count) return;
+    browsingResults.value = false;
     const index = (highlighted.value + (event.key === 'ArrowDown' ? 1 : count - 1)) % count;
-    const current = candidates.value[index];
-    selectedKey.value = current ? candidateKey(current) : 'more';
+    selectedKey.value = candidateIndex.value.keys[index] ?? (index === retryIndex.value ? 'retry' : 'more');
   }
 }
 defineExpose({ navigate, activeOption, titleId });
@@ -212,27 +273,40 @@ function select(entry: ContextEntry) { emit('select', entry.mention); }
           </label>
           <p v-if="catalog.mode === 'references'" class="context-empty">文件和聊天会作为文字引用加入消息，由当前聊天读取。</p>
         </template>
-        <div :id="titleId + '-results'" ref="results" class="context-results" :aria-busy="loading || chatLoading" :role="inline ? 'listbox' : 'group'" :aria-label="commands ? '输入命令' : '上下文候选'">
+        <div :id="titleId + '-results'" ref="results" class="context-results" :aria-busy="loading || chatLoading"
+          :role="inline ? 'listbox' : 'group'" :aria-label="commands ? '输入命令' : '上下文候选'"
+          @pointerdown="browsingResults = true" @wheel.passive="browsingResults = true">
           <template v-if="commands">
             <button v-for="(command, index) in commands" :id="titleId + '-option-' + index" :key="command.id"
               type="button" class="context-result command-result" role="option" :class="{ highlighted: index === highlighted }" :aria-selected="index === highlighted"
               @click="emit('command', command.id)"><strong>/{{ command.id }}</strong><span>{{ command.label }}</span></button>
           </template>
           <template v-else>
-            <p v-if="inline && (loading || chatLoading)" class="context-empty" role="status">正在查找…</p>
-            <div v-if="contextError" class="context-error" role="alert">
-              <span>{{ contextError }}</span>
-              <button type="button" class="text-button" @mousedown.prevent @click="focusSearch($event); contextRetry++">重新读取上下文</button>
+            <p v-if="inlineLoading" class="context-empty" role="status">正在查找…</p>
+            <div v-if="contextError || inlineRetry" class="context-error">
+              <span v-if="contextError" role="alert">{{ contextError }}</span>
+              <button type="button" class="text-button" :role="inline ? 'option' : undefined"
+                :id="inline ? titleId + '-retry' : undefined" :class="{ highlighted: retryHighlighted }"
+                :aria-selected="inline ? retryHighlighted : undefined" :disabled="loading"
+                @mousedown.prevent @click="retryContext">重新读取上下文</button>
             </div>
             <section v-for="section in sections" :key="section.id" class="context-section" :aria-labelledby="titleId + '-' + section.id">
               <h3 :id="titleId + '-' + section.id">{{ section.title }}</h3>
-              <button v-for="entry in section.items" :key="candidateKey(entry)" type="button" class="context-result" :role="inline ? 'option' : undefined"
-                :id="titleId + '-option-' + entryIndices.get(candidateKey(entry))" :class="{ highlighted: entries[highlighted] === entry }" :aria-selected="inline ? entries[highlighted] === entry : undefined"
-                :title="entry.description" @click="select(entry)">
-                <component :is="icons[entry.kind]" class="context-entry-icon" />
-                <span class="context-result-copy"><strong>{{ entry.label }}</strong><small>{{ entry.description }}</small></span>
-              </button>
-              <template v-if="section.id === 'files' && chatAction">
+              <!-- 空插件和标签页分组不覆盖行缓存，文件和聊天清空时仍更新缓存。 -->
+              <template v-if="section.id === 'files' || section.items.length">
+                <button v-for="(entry, index) in section.items" :key="candidateIndex.keys[section.start + index]"
+                  v-memo="[entry, section.start + index, inline, highlighted === section.start + index]"
+                  type="button" class="context-result" :role="inline ? 'option' : undefined" :id="titleId + '-option-' + (section.start + index)"
+                  :class="{ highlighted: highlighted === section.start + index }" :aria-selected="inline ? highlighted === section.start + index : undefined"
+                  :title="entry.description" @click="select(entry)">
+                  <component :is="icons[entry.kind]" class="context-entry-icon" />
+                  <span class="context-result-copy"><strong>{{ entry.label }}</strong><small>{{ entry.description }}</small></span>
+                </button>
+              </template>
+              <p v-if="section.id === 'files' && chatQueryTooLong" class="context-empty" role="status">
+                <template v-if="!loading && !contextError && !section.items.length">没有匹配的文件。</template>请将搜索词缩短到 200 字以内以搜索聊天。
+              </p>
+              <template v-else-if="section.id === 'files' && chatAction">
                 <p v-if="chatError" class="context-error" role="alert">聊天搜索：{{ chatError }}</p>
                 <button :id="titleId + '-option-' + entries.length" type="button" class="context-result chat-action"
                   :class="{ highlighted: highlighted === entries.length }" :role="inline ? 'option' : undefined"
@@ -258,7 +332,8 @@ function select(entry: ContextEntry) { emit('select', entry.mention); }
 }
 .inline-candidates .context-sheet { max-height: min(320px, 40dvh); }
 .inline-candidates .context-result, .composer-popover .context-result { min-height: 38px; padding-block: 6px; }
-.context-result.highlighted { background: var(--selected); }
+.context-result.highlighted, .context-error button.highlighted { background: var(--selected); }
+.inline-candidates .context-error button { padding-inline: 8px; border-radius: 10px; }
 @media (pointer: coarse) {
   .inline-candidates .context-result, .composer-popover .context-result { min-height: 44px; }
 }
