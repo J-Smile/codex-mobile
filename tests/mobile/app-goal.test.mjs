@@ -27,7 +27,7 @@ function fixture(t, { desktopWorkspace = false, coarse = true } = {}) {
     canRestorePanelFocus: t.mock.fn(() => true), restoreComposerFocus: t.mock.fn(),
     sending: ref(false), resuming: ref(false), imagesUploading: ref(false), imageErrors: ref(false), composerMenu: ref(false),
     draftText: ref(''), composer: ref(null), composerPlus: ref(null), voice: { clear() {}, busy: ref(false) },
-    shortcuts: { input: t.mock.fn() },
+    shortcuts: { input: t.mock.fn(), dismiss: t.mock.fn() },
     newChat: ref(false), draftKey: ref('chat'), hasMessage: ref(true), resumableTurn: ref(),
     draftImages: ref([]), firstTurnPending: ref(false), delegationError: ref(''),
     request: t.mock.fn(() => assert.fail('关闭的控制入口不能发出请求')),
@@ -76,7 +76,7 @@ test('触屏上下文菜单先点选已有候选，键入 @、仅支持查询或
   }
 });
 
-test('普通网页只在键入 @ 时定位上下文，桌面仍按当前光标更新行内候选', async t => {
+test('普通网页只在键入 @ 时定位上下文，桌面仅在正文含触发符时按当前光标更新候选', async t => {
   const web = fixture(t, { coarse: false });
   const prefix = '多行草稿\n'.repeat(500);
   web.capabilities.value = { contextReferences: true };
@@ -116,7 +116,19 @@ test('普通网页只在键入 @ 时定位上下文，桌面仍按当前光标�
   desktop.onComposerInput('@文 后文', { data: '文' });
   assert.equal(desktop.draftText.value, '@文 后文');
   assert.equal(desktop.contextOpen.value, false);
-  assert.deepEqual(desktop.shortcuts.input.mock.calls.map(call => call.arguments), [[1], [2]]);
+  const caret = t.mock.fn(() => prefix.length + 3);
+  desktop.composer.value = { selectionStart: caret };
+  desktop.composerMenu.value = true;
+  for (const [body, data] of [[prefix + '文 后文', null], [prefix + '文字 后文', '字'], ['', null]]) {
+    desktop.onComposerInput(body, { data });
+    assert.equal(desktop.draftText.value, body);
+  }
+  assert.equal(desktop.composerMenu.value, false);
+  assert.equal(caret.mock.callCount(), 0);
+  assert.equal(desktop.shortcuts.dismiss.mock.callCount(), 3);
+  desktop.onComposerInput(prefix + '/pl 后文', { data: 'l' });
+  assert.equal(caret.mock.callCount(), 1);
+  assert.deepEqual(desktop.shortcuts.input.mock.calls.map(call => call.arguments), [[1], [2], [prefix.length + 3]]);
 });
 
 test('句中 @ 选择期间切换草稿、改写正文或移焦后不恢复旧插入点', async t => {

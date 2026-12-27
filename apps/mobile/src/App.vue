@@ -2370,7 +2370,10 @@ function onComposerInput(text: string, input: InputEvent) {
   voice.clear();
   if (props.desktopWorkspace) {
     composerMenu.value = false;
-    shortcuts.input(editor?.selectionStart(text.length) ?? text.length);
+    // 多行选区可能需要复制光标前的节点，正文没有触发符时只需退出候选和历史翻阅。
+    const body = draftText.value;
+    if (body.includes('@') || body.includes('/')) shortcuts.input(editor?.selectionStart(text.length) ?? text.length);
+    else shortcuts.dismiss();
   } else if (trigger !== undefined) {
     // 同一帧消费触发符时，Vue 可能看到的是和上次相同的输入属性。
     void nextTick(() => editor?.sync());
