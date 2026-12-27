@@ -28,18 +28,22 @@ function agentId(value: unknown) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function collabTargets(states: unknown, receivers?: unknown) {
-  // 按接收顺序保留原始状态键，组摘要只取去重后的 ID，单项和详情再读状态。
-  const targets = new Map<string, string | undefined>();
+function forEachCollabTarget(states: unknown, receivers: unknown, visit: (id: string, stateKey?: string) => void) {
   for (const value of Array.isArray(receivers) ? receivers : [receivers]) {
     const id = agentId(value);
-    if (id) targets.set(id, undefined);
+    if (id) visit(id);
   }
-  if (!states) return targets;
+  if (!states) return;
   for (const key of Object.keys(recordValue(states))) {
     const id = key.trim();
-    if (id) targets.set(id, key);
+    if (id) visit(id, key);
   }
+}
+
+function collabTargets(states: unknown, receivers?: unknown) {
+  // 详情和失败统计按接收顺序去重，保留同一 ID 最后出现的原始状态键。
+  const targets = new Map<string, string | undefined>();
+  forEachCollabTarget(states, receivers, (id, key) => targets.set(id, key));
   return targets;
 }
 
@@ -64,19 +68,13 @@ function activityName(path: string) {
   return pathName(path) || '子智能体';
 }
 
-function singleAgentIds(value: unknown) {
-  const id = agentId(value);
-  return id ? [id] : [];
-}
-
-export function subagentIds(item: ThreadItem) {
-  if (item.type === 'subAgentActivity') return singleAgentIds(item.agentThreadId);
-  const { agentsStates, receiverThreadIds } = item;
-  if (!agentsStates) {
-    if (!Array.isArray(receiverThreadIds)) return singleAgentIds(receiverThreadIds);
-    if (receiverThreadIds.length <= 1) return singleAgentIds(receiverThreadIds[0]);
+export function addSubagentIds(item: ThreadItem, ids: Set<string>) {
+  if (item.type === 'subAgentActivity') {
+    const id = agentId(item.agentThreadId);
+    if (id) ids.add(id);
+    return;
   }
-  return collabTargets(agentsStates, receiverThreadIds).keys();
+  forEachCollabTarget(item.agentsStates, item.receiverThreadIds, id => ids.add(id));
 }
 
 export function subagents(item: ThreadItem) {

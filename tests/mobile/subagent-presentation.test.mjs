@@ -462,6 +462,11 @@ test('折叠组跨活动去重且不读结果，展开按接收顺序保留子�
   const command = { id: 'command', type: 'commandExecution', status: 'failed', exitCode: 2 };
   const [group] = conversationBlocks([activity, wait, command], [], 'thread');
   assert.equal(activitySummary(group.items), '运行了命令 · 调用了 3 个子智能体');
+  const send = {
+    id: 'send', type: 'collabAgentToolCall', tool: 'sendInput', receiverThreadIds: ' child-d ',
+    agentsStates: { ' child-c ': { status: 'completed' }, 'child-e': { status: 'running' } },
+  };
+  assert.equal(activitySummary([wait, send]), '调用了 5 个子智能体');
   assert.equal(stateReads, 0);
   assert.deepEqual(group.items.filter(itemFailed), [command]);
   assert.equal(itemLabel(activity), '子智能体已完成 · check');
