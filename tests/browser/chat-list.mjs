@@ -18,6 +18,19 @@ const archivedRows = rows.slice(-44).map(row => ({ ...row, id: 'archive-' + row.
 let state;
 const errors = [], results = [];
 
+async function checkFocusedRow(list, expected) {
+  const focused = list.locator('.browser-thread:focus');
+  await focused.getByText(expected, { exact: true }).waitFor();
+  const inView = await focused.evaluate(row => {
+    const area = row.closest('.browser-list').getBoundingClientRect();
+    const box = row.getBoundingClientRect();
+    return box.top >= Math.max(0, area.top) && box.bottom <= Math.min(innerHeight, area.bottom)
+      && box.left >= Math.max(0, area.left) && box.right <= Math.min(innerWidth, area.right)
+      && row.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+  });
+  assert.ok(inView, '焦点行应完整可见且中心能点中 ' + expected);
+}
+
 async function composeSearch(dialog, query) {
   const input = dialog.getByRole('searchbox');
   await input.focus();
@@ -157,7 +170,10 @@ const server = http.createServer((request, response) => {
         const visibleEntries = query && current.removedSearchId
           ? entries.filter(row => row.id !== current.removedSearchId)
           : entries;
-        const threads = visibleEntries.map(row => row.id === 'fixture-2' ? { ...row, pinnedIndex: current.pinnedIndex, status: { type: 'active', activeFlags: current.waitingFlags } } : row);
+        const threads = visibleEntries.map(row => ({
+          ...row, pinnedIndex: row.id === current.pinnedId ? 1 : undefined,
+          status: row.id === 'fixture-2' ? { type: 'active', activeFlags: current.waitingFlags } : row.status,
+        }));
         response.write('event: scope\ndata: ' + JSON.stringify({ scope: 'catalog', epoch: 'list-fixture', revision: ++current.revision, mode: 'snapshot', data: { threads, nextCursor: matches.length > limit && visibleEntries.length ? 'next' : null, projects, capabilities } }) + '\n\n');
       };
       current.publishCatalog = publishCatalog;
@@ -206,15 +222,19 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
 try {
-  for (const viewport of [{ width: 402, height: 874 }, { width: 874, height: 402 }, { width: 568, height: 320 }, { width: 1280, height: 900 }]) {
-    const desktop = viewport.width >= 1000;
+  for (const { entry = 'mobile', ...viewport } of [
+    { width: 402, height: 874 }, { width: 874, height: 402 }, { width: 568, height: 320 },
+    { width: 1366, height: 768, entry: 'pc' }, { width: 1280, height: 900, entry: 'desktop' },
+  ]) {
+    const desktop = entry === 'desktop';
     state = { calls: [], windows: [], tick: 0, threadStreams: 0, closedThreadStreams: 0, revision: 0, waitingFlags: ['waitingOnApproval'] };
+    if (entry === 'pc') state.pinnedId = rows[30].id;
     const task = setInterval(() => state.tick++, 100);
-    const context = await browser.newContext({ viewport, hasTouch: !desktop, reducedMotion: 'reduce', serviceWorkers: 'block', colorScheme: viewport.width === 402 ? 'dark' : 'light' });
+    const context = await browser.newContext({ viewport, hasTouch: entry === 'mobile', reducedMotion: 'reduce', serviceWorkers: 'block', colorScheme: viewport.width === 402 ? 'dark' : 'light' });
     const page = await context.newPage(); page.setDefaultTimeout(12_000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-    const result = { viewport, desktop, status: 'passed' };
+    const result = { viewport, entry, desktop, status: 'passed', requests: state.windows };
     try {
       await page.goto(origin + (desktop ? '/?workspace=desktop&client=native' : '/'));
       await page.locator('.navigation-pane .browser-thread').first().waitFor();
@@ -226,8 +246,62 @@ try {
       const list = page.locator('.navigation-pane .browser-list');
       const firstRow = list.locator('.browser-thread').first();
       const focusedRow = list.locator('.browser-thread:focus');
+      const management = page.getByRole('dialog', { name: '管理聊天' });
+      // dialog 关闭后立即退出可访问树，内容卸载才能说明业务回焦已开始。
+      const managementContent = page.locator('dialog .thread-management');
       const visibleCount = await list.evaluate(el => Math.ceil(el.clientHeight / el.querySelector('.catalog-row').getBoundingClientRect().height));
       assert.ok(result.firstScreen.renderedRows <= visibleCount + 5, '只渲染可见行和预留的五行');
+      assert.equal(await firstRow.getAttribute('aria-keyshortcuts'), entry === 'mobile' ? null : 'Shift+F10 ContextMenu');
+      async function openManagement(thread, key, source = list) {
+        const target = source.locator('.browser-thread:focus');
+        await target.getByText(thread.title, { exact: true }).waitFor();
+        assert.equal(await target.getAttribute('aria-keyshortcuts'), 'Shift+F10 ContextMenu');
+        await page.keyboard.press(key);
+        await management.getByText(thread.title, { exact: true }).waitFor();
+      }
+      async function closeManagement(thread, source = list) {
+        await page.keyboard.press('Escape');
+        await managementContent.waitFor({ state: 'detached' });
+        await checkFocusedRow(source, thread.title);
+      }
+      if (entry === 'pc') {
+        assert.equal(await page.locator('.desktop-workspace').count(), 0, '普通网页使用无参数入口');
+        // 在列表顶部跨到置顶项。面板接管焦点后，目录可以直接应用取消置顶的快照。
+        await list.locator('[data-row-index="2"]').press('ArrowUp');
+        await openManagement(rows[30], 'Shift+F10');
+        state.pinnedId = undefined;
+        state.publishCatalog();
+        await list.getByText(rows[30].title, { exact: true }).waitFor({ state: 'detached' });
+        await closeManagement(rows[30]);
+        assert.equal(await focusedRow.getAttribute('data-row-index'), '30');
+        assert.equal(state.windows.length, 1, '回到原聊天无需补页');
+
+        await page.keyboard.press('End');
+        await list.locator('[data-row-index="50"]').waitFor({ state: 'attached' });
+        await page.keyboard.press('ArrowDown');
+        await openManagement(rows[50], 'ContextMenu');
+        await closeManagement(rows[50]);
+        assert.deepEqual(state.windows.map(window => window.limit), [50, 100], '只有 End 触发一次补页');
+
+        // 选择第二条，确保关闭嵌套管理后没有回到搜索框或第一条结果。
+        const beforeSearch = state.windows.length;
+        await page.getByRole('button', { name: '搜索聊天', exact: true }).press('Enter');
+        const input = page.getByRole('searchbox', { name: '搜索聊天', exact: true });
+        const resultsList = page.locator('.search-catalog .browser-list');
+        const query = '隔离聊天 45';
+        const second = rows[449];
+        await input.fill(query);
+        await resultsList.getByText(second.title, { exact: true }).waitFor();
+        await input.press('ArrowDown');
+        await page.keyboard.press('ArrowDown');
+        await openManagement(second, 'Shift+F10', resultsList);
+        await closeManagement(second, resultsList);
+        assert.equal(await input.inputValue(), query);
+        assert.deepEqual(state.windows.slice(beforeSearch).map(window => window.query), [query], '管理开合不重新订阅搜索');
+        assert.equal(state.threadStreams, 0, '管理快捷键和回焦不打开聊天正文');
+        assert.ok(state.calls.every(call => call.method === 'GET'), '关闭管理不提交变更');
+        continue;
+      }
       if (viewport.width === 568) {
         // 直连入口没有切换电脑，单独模拟横屏安全区。
         const safe = { left: 44, right: 44, bottom: 24 };
@@ -293,7 +367,7 @@ try {
       const rowTop = (await waitingRow.boundingBox()).y;
       const statusBar = page.locator('.navigation-pane .catalog-status-bar');
       const barHeight = (await statusBar.boundingBox()).height;
-      state.pinnedIndex = 1;
+      state.pinnedId = rows[2].id;
       state.publishCatalog();
       const applyOrder = page.locator('.navigation-pane .catalog-update');
       await applyOrder.waitFor();
@@ -318,7 +392,7 @@ try {
         await page.keyboard.press('ArrowUp');
         await focusedRow.getByText('隔离聊天 3', { exact: true }).waitFor();
       }
-      state.pinnedIndex = undefined;
+      state.pinnedId = undefined;
       state.publishCatalog();
       if (desktop) await applyOrder.click();
       await heading.waitFor({ state: 'detached' });
@@ -472,6 +546,13 @@ try {
         state.searchGate = undefined;
         await page.keyboard.press('ArrowDown');
         assert.ok(await match.evaluate(el => el === document.activeElement), '重试成功后向下选择当前结果');
+        assert.ok(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), '使用触控手机的主指针');
+        assert.equal(await match.getAttribute('aria-keyshortcuts'), null);
+        // 只检查应用有没有取消按键，避免浏览器把快捷键转换成原生 contextmenu。
+        assert.ok(await match.evaluate(row => [{ key: 'ContextMenu' }, { key: 'F10', shiftKey: true }].every(key =>
+          row.dispatchEvent(new KeyboardEvent('keydown', { ...key, bubbles: true, cancelable: true })),
+        )), '触控手机保留菜单键和 Shift+F10 的默认行为');
+        assert.equal(await management.count(), 0);
         await page.keyboard.press('ArrowUp');
         assert.ok(await input.evaluate(el => el === document.activeElement), '从首行向上回到搜索框');
       } else if (viewport.width === 874) {
@@ -482,9 +563,6 @@ try {
       if (!narrow) await composeSearch(dialog, '隔离聊天 451');
       assert.equal(await input.inputValue(), '隔离聊天 451');
       await match.click({ button: 'right' });
-      const management = page.getByRole('dialog', { name: '管理聊天' });
-      // dialog 关闭后立即退出可访问树，内容卸载才能说明业务回焦已开始。
-      const managementContent = page.locator('dialog .thread-management');
       await management.waitFor();
       await page.keyboard.press('Control+k');
       await page.keyboard.press('Escape');
@@ -610,14 +688,7 @@ try {
           await list.locator('.browser-thread').nth(4).focus();
           for (const [key, expected] of [['End', last], ['Home', first]]) {
             await page.keyboard.press(key);
-            const focused = list.locator('.browser-thread:focus');
-            await focused.getByText(expected, { exact: true }).waitFor();
-            const inView = await focused.evaluate(row => {
-              const area = row.closest('.browser-list').getBoundingClientRect();
-              const box = row.getBoundingClientRect();
-              return box.top >= area.top && box.bottom <= area.bottom;
-            });
-            assert.ok(inView, key + ' 后焦点行应完整可见：' + expected);
+            await checkFocusedRow(list, expected);
           }
         }
         await page.locator('.project-filter').click();
@@ -636,7 +707,17 @@ try {
         await page.getByRole('button', { name: '搜索归档聊天', exact: true }).click();
         const archiveSearch = page.getByRole('dialog', { name: '搜索归档聊天', exact: true });
         await composeSearch(archiveSearch, '归档隔离聊天');
-        await checkListEnds(page.locator('.search-catalog .browser-list'), '归档隔离聊天 457', '归档隔离聊天 500');
+        const archivedResults = archiveSearch.locator('.browser-list');
+        await checkListEnds(archivedResults, '归档隔离聊天 457', '归档隔离聊天 500');
+        await page.keyboard.press('End');
+        await page.keyboard.press('ArrowUp');
+        const archivedTarget = archivedRows.at(-2);
+        const archiveTop = await archivedResults.evaluate(element => element.scrollTop);
+        assert.ok(archiveTop > 0, '管理前已离开归档搜索首屏');
+        await openManagement(archivedTarget, 'Shift+F10', archivedResults);
+        await closeManagement(archivedTarget, archivedResults);
+        assert.equal(await archiveSearch.getByRole('searchbox').inputValue(), '归档隔离聊天');
+        assert.equal(await archivedResults.evaluate(element => element.scrollTop), archiveTop, '关闭管理不移动归档搜索的阅读位置');
         const archiveWindows = state.windows.slice(archiveStart);
         assert.ok(archiveWindows.every(entry => entry.archived && !entry.unassigned));
         assert.deepEqual(archiveWindows.map(entry => [entry.projectId, entry.query]), [
@@ -645,8 +726,20 @@ try {
         await page.keyboard.press('Escape');
         await page.locator('.navigation-search-launch:focus').waitFor();
         assert.equal(await page.locator('.project-filter').innerText(), '历史项目');
-        await page.getByRole('button', { name: '返回聊天', exact: true }).click();
+        await list.getByText('归档隔离聊天 457', { exact: true }).waitFor();
+        const normalReturnStart = state.windows.length;
+        const returnArchive = page.getByRole('button', { name: '返回聊天', exact: true });
+        await returnArchive.focus();
+        await page.keyboard.press('Enter');
+        const normalArchiveToggle = page.getByRole('button', { name: '已归档', exact: true });
+        await normalArchiveToggle.waitFor();
+        assert.equal(await normalArchiveToggle.evaluate(button => button === document.activeElement), true,
+          '键盘返回普通列表后焦点回到已归档入口');
+        assert.equal(await page.locator('.project-filter').innerText(), '历史项目');
         await list.getByText('隔离聊天 451', { exact: true }).waitFor();
+        assert.deepEqual(state.windows.slice(normalReturnStart).map(entry => [entry.projectId, entry.archived, entry.query, entry.unassigned]), [
+          ['old', false, '', false],
+        ], '返回普通列表只重开原项目目录订阅');
       } else {
         const sendNotification = threadId => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'codex-open-thread', threadId } }));
         const waitForNotifiedChat = title => page.waitForFunction(expected => {
@@ -705,7 +798,6 @@ try {
           result.shallowReading = { aboveBottom: 60, appended: 3 };
         }
       }
-      result.requests = state.windows;
       result.writes = state.calls.filter(call => call.method !== 'GET');
       assert.deepEqual(result.writes, []);
     } catch (error) {

@@ -14,9 +14,9 @@ const searchClose = ref<HTMLButtonElement>();
 const retryButton = ref<HTMLButtonElement>();
 const viewportHeight = ref(0);
 const compact = computed(() => props.desktop && !props.searchMode);
-const coarse = ref(false);
+const coarse = ref<boolean>();
+const canManageWithKeyboard = computed(() => props.desktop || coarse.value === false);
 onMounted(() => {
-  if (!compact.value) return;
   const touch = matchMedia('(pointer: coarse)');
   function updatePointer() { coarse.value = touch.matches; }
   updatePointer();
@@ -167,7 +167,7 @@ function closeSearch(event: KeyboardEvent) {
 }
 function resultKeys(event: KeyboardEvent, thread?: DesktopThread) {
   if (!props.active || stale.value || composing.value || event.isComposing || event.keyCode === 229) return;
-  if (thread && props.desktop && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
+  if (thread && canManageWithKeyboard.value && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
     event.preventDefault();
     manage(thread, event);
     return;
@@ -273,7 +273,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
         <template v-for="(thread, index) in visibleRows" :key="thread?.id ?? 'pinned-heading'">
           <button v-if="!thread" type="button" class="pinned-heading" :aria-expanded="pinnedOpen !== false" @click="emit('update:pinnedOpen', pinnedOpen === false)"><span><Pin v-if="desktop" aria-hidden="true" />置顶</span><component :is="desktop ? ChevronRight : ArrowRight" :class="{ expanded: pinnedOpen !== false }" aria-hidden="true" /></button>
           <div v-else class="catalog-row" :class="{ 'last-pin': desktop && pinnedOpen !== false && start + index === pinGroups?.pinned.length }">
-            <button type="button" :data-row-index="start + index" :class="['thread-button', 'browser-thread', { selected: desktop && selectedId === thread.id }]" :aria-current="desktop && selectedId === thread.id ? 'true' : undefined" :aria-description="desktop && thread.isUnread ? '有未读回复' : undefined" :aria-keyshortcuts="desktop ? 'Shift+F10 ContextMenu' : undefined" :title="!compact || coarse ? thread.title : undefined" @pointermove="schedulePreview($event, thread.id)" @focus="schedulePreview($event, thread.id)" @pointerleave="hidePreview" @blur="hidePreview" @pointerdown="hidePreview" @contextmenu.prevent="manage(thread, $event)" @keydown="resultKeys($event, thread)" @click="select(thread)">
+            <button type="button" :data-row-index="start + index" :class="['thread-button', 'browser-thread', { selected: desktop && selectedId === thread.id }]" :aria-current="desktop && selectedId === thread.id ? 'true' : undefined" :aria-description="desktop && thread.isUnread ? '有未读回复' : undefined" :aria-keyshortcuts="canManageWithKeyboard ? 'Shift+F10 ContextMenu' : undefined" :title="!compact || coarse ? thread.title : undefined" @pointermove="schedulePreview($event, thread.id)" @focus="schedulePreview($event, thread.id)" @pointerleave="hidePreview" @blur="hidePreview" @pointerdown="hidePreview" @contextmenu.prevent="manage(thread, $event)" @keydown="resultKeys($event, thread)" @click="select(thread)">
               <ChatDotRound v-if="!desktop" class="browser-thread-icon" aria-hidden="true" />
               <span class="browser-thread-copy">
                 <span class="thread-title">{{ thread.title || '未命名聊天' }}</span>
