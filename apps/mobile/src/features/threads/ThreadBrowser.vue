@@ -245,9 +245,18 @@ function retry(event: MouseEvent) {
   const fromStart = props.catalog.retryFromStart.value;
   void props.catalog.load(fromStart);
   // Tab 到底部重试时可能已滚过末行，键盘续载后从该行继续。
-  if (!props.searchMode && !fromStart && loading.value && event.detail === 0 && document.activeElement === event.currentTarget) {
-    void focusRow(rows.value.length - 1);
+  if (props.active && !props.searchMode && !fromStart && loading.value && event.detail === 0 && document.activeElement === event.currentTarget) {
+    focusPageEnd();
   }
+}
+function focusPageEnd() {
+  const last = rows.value.length - 1;
+  // 所有聊天都折叠时，补页按钮卸载前把键盘焦点交给唯一的置顶标题。
+  if (rows.value[last] === null) {
+    list.value?.querySelector<HTMLButtonElement>('.pinned-heading')?.focus();
+    return;
+  }
+  void focusRow(last);
 }
 async function focusRow(index: number) {
   const element = list.value;
@@ -285,7 +294,7 @@ watch(list, (element, _, cleanup) => {
 // 从页脚反向 Tab 到“继续查看”时，浏览器滚到按钮就可能触发补页。
 watch(loading, busy => {
   if (busy && props.active && loadMoreButton.value?.matches(':focus-visible') && !props.catalog.retryFromStart.value) {
-    void focusRow(rows.value.length - 1);
+    focusPageEnd();
   }
 });
 // 手动重试或目录自行恢复时，在按钮禁用或卸载前交还键盘焦点。

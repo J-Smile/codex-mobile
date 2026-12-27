@@ -623,6 +623,36 @@ test('等长新结果和换词失败都回到首行，同词补页失败保留�
   assert.equal(f.element.scrollTop, 640);
 });
 
+test('只剩置顶标题时，键盘继续查看和重试补页都把焦点交还标题', async t => {
+  const f = fixture(t, { pinnedOpen: false });
+  const heading = { focus() { document.activeElement = this; } };
+  const more = vue.markRaw({ matches: selector => selector === ':focus-visible' && document.activeElement === more });
+  f.element.querySelector = selector => selector === '.pinned-heading' ? heading : null;
+  f.catalog.threads.value = [{ id: 'pin', pinnedIndex: 0 }];
+  f.catalog.retryFromStart = vue.ref(false);
+  f.catalog.load = () => { f.catalog.loading.value = true; };
+  await vue.nextTick();
+  await vue.nextTick();
+
+  f.catalog.loading.value = false;
+  await vue.nextTick();
+  f.app.loadMoreButton.value = more;
+  document.activeElement = more;
+  f.catalog.load();
+  await vue.nextTick();
+  assert.equal(document.activeElement, heading);
+
+  f.app.loadMoreButton.value = undefined;
+  f.catalog.loading.value = false;
+  f.catalog.error.value = '补页失败';
+  await vue.nextTick();
+  const retry = {};
+  document.activeElement = retry;
+  f.app.retry({ detail: 0, currentTarget: retry });
+  await vue.nextTick();
+  assert.equal(document.activeElement, heading);
+});
+
 test('普通目录键盘重试补页回到原末行，点击、首屏重试和已移焦时不抢焦点', async t => {
   const f = fixture(t);
   await vue.nextTick();
