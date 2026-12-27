@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
+import { setImmediate } from 'node:timers/promises';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { computed, effectScope, nextTick, proxyRefs, reactive, ref, shallowRef, watch } from 'vue';
 import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 import { useImageAttachments } from '../../apps/mobile/src/features/composer/useImageAttachments.ts';
+import { useMessageQueue } from '../../apps/mobile/src/features/composer/useMessageQueue.ts';
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
 import { InteractionReplyState } from '../../apps/mobile/src/features/conversation/interactions.ts';
 import { emptyOperations, submissionFixture } from '../fixtures/submission.mjs';
@@ -301,23 +303,27 @@ test('语音忙碌时拒绝正文和审阅引用，结束后手动引用一次�
 const sendSource = selectScript(appScript, ['hasMessage', 'shouldQueue', 'sending', 'sendDisabledReason', 'composerAction', 'operationCheck'],
   ['submissionContext', 'submissionReason', 'send', 'sendMessage', 'toggleVoice', 'loadOperations']);
 
-function sendFixture(t, mode, respond) {
+function sendFixture(t, mode, respond, createQueue) {
   const { voice, instances, draftKey, fullDraft, draftText, captureDraft, clearSubmittedDraft } = contextFixture(t, '已有文字');
   const submissions = submissionFixture(t, respond, [], target => page.submissionContext(target));
   submissions.operationsReady.value = true;
+  const authenticated = ref(true);
+  const messageQueue = createQueue && submissions.scope.run(() => createQueue({
+    threadId: () => draftKey.value, authenticated: () => authenticated.value,
+  }));
   const submit = t.mock.method(submissions, 'sendMessage');
   const error = ref('');
   const page = vm.runInNewContext(sendSource + '\n({ send, sending, composerAction, sendDisabledReason, submissionContext, toggleVoice, loadOperations })', {
     computed, nextTick, watch, voice, submissions, operationsReady: submissions.operationsReady,
     draftKey, draft: fullDraft, draftText, captureDraft, clearSubmittedDraft, selectedId: draftKey,
-    newChat: ref(false), authenticated: ref(true), streamStatus: ref('connected'), firstTurnPending: ref(false),
-    active: ref(mode === 'queue'), selectedThread: ref(), queueState: ref(),
+    newChat: ref(false), authenticated, streamStatus: ref('connected'), firstTurnPending: ref(false),
+    active: ref(mode === 'queue'), selectedThread: ref(), messageQueue, queueState: messageQueue?.queue ?? ref(),
     pendingSends: submissions.pendingSends, composer: ref(), resuming: ref(false), resumableTurn: ref(),
-    capabilities: ref({ send: true, queue: true, queueStart: true }), queueBusy: ref(false), stopping: ref(false),
+    capabilities: ref({ send: true, queue: true, queueStart: true }), queueBusy: messageQueue?.busy ?? ref(false), stopping: ref(false),
     draftImages: ref([]), imagesUploading: ref(false), imageErrors: ref(false), attachments: { readyImages: () => [] },
     pendingMessages: ref([]), error, notice: ref(''), scrollBottom() {}, resizeComposer() {},
   });
-  return { page, voice, instances, fullDraft, submissions, submit, error };
+  return { page, voice, instances, fullDraft, submissions, submit, error, messageQueue };
 }
 
 for (const [mode, label] of [['now', '发送消息'], ['queue', '加入队列']]) {
@@ -464,6 +470,47 @@ test('运行中聊天停止听写后收到补全，手动立即发送只提交�
   assert.equal(call.body.mode, 'now');
   assert.equal(call.body.steer, true);
   assert.equal(fullDraft.value, '');
+});
+
+test('队列行立即发送超时后同一次听写继续修订，主稿不清空也不提交', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const url = '/api/threads/chat-a/queue';
+  let sendSignal;
+  const { page, voice, instances, fullDraft, messageQueue, submissions, submit } = sendFixture(t, 'queue', (call, { signal }) => {
+    if (call.url !== url) return {};
+    if (call.method === 'GET') return { revision: 'r1', messages: [{ id: 'B', prompt: '排队内容', status: 'queued' }] };
+    sendSignal = signal;
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  }, useMessageQueue);
+  await setImmediate();
+  const pending = messageQueue.send('B', 'r1');
+  assert.equal(messageQueue.busy.value, true);
+  assert.equal(page.sending.value, false);
+
+  // 语音启动和队列请求都限时 15 秒，先让识别进入听写再推进时钟。
+  page.toggleVoice();
+  const recognition = instances[0];
+  recognition.onstart();
+  recognition.result(0, { transcript: '临时文字' });
+  assert.equal(voice.phase.value, 'listening');
+  assert.equal(sendSignal.aborted, false);
+  t.mock.timers.tick(15_000);
+  assert.equal(sendSignal.aborted, true);
+  assert.equal(await pending, false);
+  assert.equal(messageQueue.unconfirmedSends.has('B'), true);
+  assert.equal(voice.phase.value, 'listening');
+  assert.equal(fullDraft.value, '已有文字 临时文字');
+
+  recognition.result(0, { transcript: '听写终稿', isFinal: true });
+  recognition.onend();
+  await nextTick();
+  assert.equal(voice.phase.value, 'idle');
+  assert.equal(fullDraft.value, '已有文字 听写终稿');
+  assert.equal(submit.mock.callCount(), 0);
+  assert.deepEqual(submissions.calls, [
+    { url, method: 'GET' },
+    { url, method: 'POST', body: { action: 'send', messageId: 'B', revision: 'r1' } },
+  ]);
 });
 
 for (const accepted of [true, false]) {
