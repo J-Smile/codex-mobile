@@ -22,8 +22,8 @@ const entries = shallowRef<UsageThread[]>([]);
 const listData = shallowRef<UsageThreads | null>(null);
 const nextCursor = computed(() => listData.value?.nextCursor ?? null);
 const listHasUpdates = ref(false);
-const loading = ref(false);
-const listRequest = shallowRef<{ controller: AbortController; filter: string; checkingFirstPage: boolean }>();
+const overviewLoading = ref<'reading' | 'checking'>();
+const listRequest = shallowRef<{ controller: AbortController; filter: string; checking: boolean }>();
 const listLoading = computed(() => !!listRequest.value);
 const error = ref('');
 const filterFailure = shallowRef<FilterFailure>();
@@ -113,7 +113,8 @@ const periodLabel = computed(() => data.value?.date ? dayLabel(data.value.date) 
 const scopeLabel = computed(() => threadId.value ? (data.value?.scope.kind === 'thread' ? data.value.scope.title : threadTitle.value) || '未命名聊天' : props.embedded ? '本机已记录用量' : '当前电脑已记录用量');
 const isList = computed(() => tab.value === 'threads');
 const currentData = computed(() => isList.value ? listData.value : data.value);
-const pending = computed(() => loading.value || listLoading.value);
+const pending = computed(() => !!overviewLoading.value || listLoading.value);
+const checkingUsage = computed(() => overviewLoading.value === 'checking' || !!listRequest.value?.checking);
 const filterKey = computed(() => JSON.stringify([period.value, selectedDate.value, searchTerm.value]));
 const stale = computed(() => isList.value ? !!listData.value && listFilter.value !== filterKey.value
   : !!data.value && (data.value.period !== period.value || (data.value.date || '') !== selectedDate.value));
@@ -121,7 +122,8 @@ const listLoaded = computed(() => !!listData.value && !stale.value && listData.v
 const validCursor = computed(() => !!nextCursor.value && !stale.value && !listHasUpdates.value);
 const canLoadMore = computed(() => validCursor.value && !listLoading.value);
 // 同筛选自动核对首页时保留按钮名称与焦点，续页仍由 canLoadMore 拦截。
-const moreLoading = computed(() => listLoading.value && !listRequest.value?.checkingFirstPage);
+const checkingFirstPage = computed(() => listRequest.value?.checking && listRequest.value.filter === listFilter.value);
+const moreLoading = computed(() => listLoading.value && !checkingFirstPage.value);
 const listError = computed(() => {
   if (listFilter.value === filterKey.value) return refreshFailure.value?.message || '';
   return filterFailure.value?.filter === filterKey.value ? filterFailure.value.message : '';
@@ -159,7 +161,7 @@ function stop() {
   listRequest.value?.controller.abort();
   controller = undefined;
   listRequest.value = undefined;
-  loading.value = false;
+  overviewLoading.value = undefined;
   searchPending.value = false;
 }
 function canLoad() { return props.visible && !props.paused && document.visibilityState !== 'hidden'; }
@@ -172,6 +174,9 @@ function query() {
   if (selectedDate.value) params.set('date', selectedDate.value);
   return params;
 }
+function refreshUsage() {
+  if (!pending.value) return load(true);
+}
 async function load(manual = false) {
   if (!canLoad()) return;
   if (isList.value) { await loadThreads(false, !manual); return; }
@@ -180,7 +185,7 @@ async function load(manual = false) {
   const pendingRequest = new AbortController();
   controller = pendingRequest;
   const version = generation;
-  loading.value = true;
+  overviewLoading.value = !manual && (error.value || (data.value && !stale.value)) ? 'checking' : 'reading';
   error.value = '';
   try {
     const url = threadId.value ? threadUrl(threadId.value, 'usage') : '/api/usage';
@@ -199,7 +204,7 @@ async function load(manual = false) {
       if (failure instanceof ApiError && failure.status === 401) emit('expired');
     }
   } finally {
-    if (controller === pendingRequest) { controller = undefined; loading.value = false; schedule(); }
+    if (controller === pendingRequest) { controller = undefined; overviewLoading.value = undefined; schedule(); }
   }
 }
 async function loadThreads(append = false, background = false) {
@@ -210,10 +215,11 @@ async function loadThreads(append = false, background = false) {
   const version = generation;
   const key = filterKey.value;
   const sameFilter = listFilter.value === key;
-  const checkingFirstPage = sameFilter && background;
-  listRequest.value = { controller: pendingRequest, filter: key, checkingFirstPage };
+  // 首次读取失败后也会定时重试，此时还没有匹配筛选的列表。
+  const checking = background && (sameFilter || filterFailure.value?.filter === key);
+  listRequest.value = { controller: pendingRequest, filter: key, checking };
   searchPending.value = false;
-  const checkingPages = checkingFirstPage && hasMultiplePages.value;
+  const checkingPages = checkingFirstPage.value && hasMultiplePages.value;
   // 新筛选失败不能覆盖已读列表的重试入口。
   filterFailure.value = undefined;
   if (sameFilter && !refreshFailure.value?.manual) refreshFailure.value = undefined;
@@ -421,7 +427,8 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
         <button v-if="!embedded || hasParent" class="icon-button" :aria-label="backLabel" @click="embedded ? back() : emit('back')"><ArrowLeft /></button>
         <h1>Token 用量</h1>
         <select v-model="period" aria-label="用量时间范围" @change="changePeriod"><option value="today">今天</option><option value="7d">近 7 天</option><option value="30d">近 30 天</option><option value="all">全部时间</option></select>
-        <button class="icon-button" aria-label="刷新用量" :disabled="pending" @click="load(true)"><Refresh :class="{ 'is-spin': pending }" /></button>
+        <button class="icon-button" aria-label="刷新用量" :disabled="pending && !checkingUsage"
+          :aria-disabled="checkingUsage || undefined" @click="refreshUsage"><Refresh :class="{ 'is-spin': pending }" /></button>
       </header>
       <div ref="scroller" class="usage-scroll">
         <div class="usage-context">
@@ -505,7 +512,10 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
         </template>
         <section v-if="isList" aria-label="对话用量">
           <div v-if="selectedDate" class="usage-chart-caption"><span>{{ selectedDate }}</span><button class="text-button" @click="selectDate(selectedDate)">查看整段时间</button></div>
-          <div v-if="listHasUpdates && !stale && (hasMultiplePages || !listLoading)" class="usage-message" role="status"><span>用量有更新，当前列表已保留。</span><button class="text-button" :disabled="listLoading" @click="load(true)">刷新列表</button></div>
+          <div v-if="listHasUpdates && !stale && (hasMultiplePages || !listLoading)" class="usage-message" role="status">
+            <span>用量有更新，当前列表已保留。</span>
+            <button class="text-button" :disabled="pending && !checkingUsage" :aria-disabled="checkingUsage || undefined" @click="refreshUsage">刷新列表</button>
+          </div>
           <ul class="usage-thread-list" v-memo="[entries]">
             <li v-for="entry in entries" :key="entry.threadId" v-memo="[entry.title, entry.lastRecordedAt, entry.metrics?.totalTokens]">
               <button :data-usage-thread="entry.threadId" @click="openThread(entry)">
@@ -521,7 +531,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
           <p v-if="listLoaded && !entries.length && !listLoading" class="usage-empty">{{ searchTerm ? '没有匹配的对话。' : '这段时间暂无对话用量。' }}</p>
           <div v-if="appendError" class="usage-message error-text" role="alert"><span>{{ appendError }}</span></div>
           <button v-if="nextCursor" class="usage-more" :disabled="!validCursor || moreLoading"
-            :aria-disabled="listRequest?.checkingFirstPage || undefined" @click="loadThreads(true)">
+            :aria-disabled="checkingFirstPage || undefined" @click="loadThreads(true)">
             {{ moreLoading ? '正在读取…' : appendError ? '重试加载更多对话' : '加载更多对话' }}
           </button>
         </section>
@@ -539,7 +549,8 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
 .usage-header { display: flex; align-items: center; gap: 12px; padding: calc(20px + var(--safe-top-visible, 0px)) var(--usage-inset) 12px; }
 .usage-header h1 { flex: 1; min-width: 0; font-size: 25px; line-height: 1.3; font-weight: 650; letter-spacing: -.6px; margin: 0; }
 .usage-header .icon-button { background: transparent; flex: none; }
-.usage-header .icon-button:hover:not(:disabled) { background: var(--hover); }
+.usage-header .icon-button:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--hover); }
+.usage-header .icon-button[aria-disabled="true"] { transform: none; }
 .usage-header select { max-width: 132px; min-height: 44px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--page); color: var(--text); font-size: 14px; }
 .usage-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 0 var(--usage-inset) max(24px, var(--safe-bottom-visible, 0px)); overscroll-behavior-y: contain; }
 .usage-context { display: flex; justify-content: space-between; gap: 8px 20px; margin-bottom: 20px; color: var(--muted); font-size: 12px; }
@@ -620,7 +631,7 @@ h2 { font-size: 16px; font-weight: 600; margin: 0; }
 .usage-search svg { width: 18px; height: 18px; flex: none; color: var(--muted); }
 .usage-search input { width: 100%; min-width: 0; min-height: 44px; padding: 10px 0; scroll-margin-block: 6px; border: 0; background: var(--page); color: var(--text); font-size: 16px; }
 .usage-search input::placeholder { color: var(--muted); }
-.usage-more[aria-disabled="true"] { cursor: default; }
+.usage-pane button[aria-disabled="true"] { cursor: default; }
 .usage-more { display: block; min-height: 44px; padding: 10px 14px; margin: 20px auto; border: 1px solid var(--border); border-radius: 9px; color: var(--text); background: transparent; font-size: 14px; }
 .usage-message { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin: 14px 0; font-size: 14px; line-height: 1.65; color: var(--muted); }
 .usage-message.error-text { color: var(--error); }

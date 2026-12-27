@@ -746,6 +746,10 @@ try {
     function readUsage(args) {
       fixture.readAt = performance.now();
       fixture.calls.push(args);
+      if (fixture.pendingRead) return fixture.pendingRead.promise.then(refreshing => ({ ...usageResult(args), refreshing }));
+      return usageResult(args);
+    }
+    function usageResult(args) {
       if (fixture.fail) { fixture.fail = false; throw Error('合成读取失败，请重试。'); }
       const zero = { totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0 };
       const active = fixture.empty ? zero : metrics;
@@ -757,9 +761,7 @@ try {
         if (fixture.ranking) return fixture.ranking(base, args.cursor);
         if (fixture.status === 'indexing') return { ...base, refreshing: true, items: [], nextCursor: null };
         if (fixture.empty || args.cursor === 'page-3') return { ...base, items: [], nextCursor: null };
-        const result = { ...base, items: [item], nextCursor: args.cursor ? 'page-3' : 'page-2' };
-        if (fixture.pendingList) return fixture.pendingList.promise.then(refreshing => ({ ...result, refreshing }));
-        return result;
+        return { ...base, items: [item], nextCursor: args.cursor ? 'page-3' : 'page-2' };
       }
       return { ...base, dataState: fixture.empty ? 'empty' : 'available',
         scope: args.threadId ? { kind: 'thread', threadId: args.threadId, title: args.threadId === thread.id ? thread.title : item.title } : { kind: 'local' },
@@ -825,7 +827,8 @@ try {
       assert.equal(Math.round(layout.lines), layout.narrow ? 2 : 1, '标题行数取决于用量面板的实际宽度');
     };
     const refresh = pane.getByRole('button', { name: '刷新用量', exact: true });
-    const refreshReady = pane.locator('button[aria-label="刷新用量"]:enabled');
+    const refreshReadySelector = '.usage-pane button[aria-label="刷新用量"]:enabled:not([aria-disabled="true"])';
+    const refreshReady = page.locator(refreshReadySelector);
     if (workspace) {
       await page.setViewportSize({ width: 1180, height });
       await page.locator('.desktop-workspace.show-chat').waitFor();
@@ -936,8 +939,26 @@ try {
     await pane.getByRole('button', { name: /2026-12-04，/ }).click();
     await pane.getByText('12/4 已选中', { exact: true }).waitFor();
     await refreshReady.waitFor();
-    // 概览的下次轮询在十秒后。先停住页面时钟，避免检查进度时已经自动重试。
+    async function checkPollingFocus(button, interval, expected, refreshing = false) {
+      const before = fixture.calls.length;
+      fixture.pendingRead = Promise.withResolvers();
+      await button.focus();
+      await page.clock.fastForward(interval);
+      await pane.locator('.usage-header button[aria-disabled="true"]').waitFor();
+      assert.ok(await button.evaluate(el => el === document.activeElement && !el.disabled && el.getAttribute('aria-disabled') === 'true'),
+        '自动核对时保留按钮名称和焦点，标记暂不可用');
+      await page.keyboard.press('Enter');
+      await page.keyboard.press('Space');
+      await button.evaluate(el => el.click());
+      fixture.pendingRead.resolve(refreshing);
+      await refreshReady.waitFor();
+      delete fixture.pendingRead;
+      assert.deepEqual(fixture.calls.slice(before), [expected], '核对期间点击和按键都不能抢占请求或续页');
+      assert.ok(await button.isEnabled() && await button.evaluate(el => el === document.activeElement), '核对后原位恢复操作');
+    }
+    // 停住页面时钟，逐次检查概览和首次整理的轮询。
     await page.clock.pauseAt(await page.evaluate(() => Date.now() + 2_000));
+    await checkPollingFocus(refresh, 10_000, fixture.calls.at(-1));
     const beforeList = fixture.calls.length;
     fixture.status = 'indexing';
     await pane.getByRole('button', { name: '对话明细', exact: true }).click();
@@ -947,14 +968,23 @@ try {
     assert.equal(await progress.evaluate(bar => bar.position), 0.5);
     assert.equal(await pane.getByText('这段时间暂无对话用量。', { exact: true }).count(), 0);
     assert.equal(await loadMore.count(), 0);
+    await refresh.focus();
     fixture.fail = true;
     await page.clock.fastForward(1_000);
     await pane.getByRole('alert').getByText(/合成读取失败/).waitFor();
+    assert.ok(await refresh.isEnabled() && await refresh.evaluate(el => el === document.activeElement), '自动读取失败后仍可原位刷新');
     assert.ok(await progress.isVisible(), '整理期间自动重读失败仍显示已有进度');
     assert.equal(await loadMore.count(), 0);
     fixture.status = 'ready';
+    fixture.pendingRead = Promise.withResolvers();
     await page.clock.fastForward(1_000);
+    await pane.locator('.usage-header button[aria-disabled="true"]').waitFor();
+    const search = pane.getByLabel('搜索用量对话');
+    await search.focus();
+    fixture.pendingRead.resolve(false);
     await sample.waitFor();
+    delete fixture.pendingRead;
+    assert.ok(await search.evaluate(el => el === document.activeElement), '核对成功后不抢回已移到搜索框的焦点');
     assert.equal(await progress.count(), 0);
     assert.equal(await pane.getByRole('alert').count(), 0);
     assert.ok(await loadMore.isEnabled(), '首个快照返回后可以续页');
@@ -973,27 +1003,10 @@ try {
       button.click();
       button.closest('.usage-header').querySelector('select').focus();
     });
-    const search = pane.getByLabel('搜索用量对话');
     await search.waitFor();
     assert.ok(await pane.getByLabel('用量时间范围').evaluate(el => el === document.activeElement), '返回时保留主动移开的焦点');
-    async function checkPagingFocus(button, interval, refreshing) {
-      const before = fixture.calls.length;
-      fixture.pendingList = Promise.withResolvers();
-      await button.focus();
-      await page.clock.fastForward(interval);
-      await pane.locator('.usage-more[aria-disabled="true"]').waitFor();
-      assert.ok(await button.evaluate(el => el === document.activeElement && !el.disabled), '核对首页时保留分页按钮名称和焦点');
-      await page.keyboard.press('Enter');
-      await page.keyboard.press('Space');
-      await button.evaluate(el => el.click());
-      fixture.pendingList.resolve(refreshing);
-      await refreshReady.waitFor();
-      delete fixture.pendingList;
-      assert.deepEqual(fixture.calls.slice(before), [firstList], '核对期间点击和按键都不能抢占首页请求或续页');
-      assert.ok(await button.isEnabled() && await button.evaluate(el => el === document.activeElement), '同快照核对后原位恢复操作');
-    }
     await page.clock.pauseAt(await page.evaluate(() => Date.now() + 2_000));
-    await checkPagingFocus(loadMore, 10_000, true);
+    await checkPollingFocus(loadMore, 10_000, firstList, true);
     const beforePaging = fixture.calls.length;
     fixture.fail = true;
     await loadMore.click();
@@ -1003,14 +1016,14 @@ try {
     assert.equal(fixture.calls.length, beforePaging + 1, '只输入空白不能重查首页或自动重试');
     assert.equal(await pane.locator('.usage-thread-list li').count(), 1);
     const retryMore = pane.getByRole('button', { name: '重试加载更多对话', exact: true });
-    await checkPagingFocus(retryMore, 1_000, false);
-    fixture.pendingList = Promise.withResolvers();
+    await checkPollingFocus(retryMore, 1_000, firstList);
+    fixture.pendingRead = Promise.withResolvers();
     await retryMore.click();
     await pane.locator('.usage-more:disabled').filter({ hasText: '正在读取…' }).waitFor();
-    fixture.pendingList.resolve(false);
+    fixture.pendingRead.resolve(false);
     await page.clock.resume();
     await page.waitForFunction(() => document.querySelectorAll('.usage-thread-list li').length === 2);
-    delete fixture.pendingList;
+    delete fixture.pendingRead;
     await search.fill('');
     await page.clock.runFor(300);
     const paging = fixture.calls.slice(beforePaging);
@@ -1033,9 +1046,10 @@ try {
     assert.ok(Math.abs(await scroll.evaluate(el => el.scrollTop) - listPosition) <= 1, '返回原行保持列表位置');
     assert.deepEqual(fixture.calls.slice(beforeDetail).map(call => call.threadId), ['second'], '同一快照返回不重查列表');
     if (workspace) await search.fill('　 ');
+    await checkPollingFocus(refresh, 10_000, firstList);
     const beforeFailure = fixture.calls.length;
     fixture.fail = true;
-    await refresh.click();
+    await page.keyboard.press('Enter');
     const refreshFailure = pane.getByRole('alert').getByText(/合成读取失败.*已保留上次结果/);
     await refreshFailure.waitFor();
     assert.equal(fixture.calls.length - beforeFailure, 1, '首次手动刷新只读一次');
@@ -1092,9 +1106,13 @@ try {
     const retryList = pane.getByRole('alert').getByRole('button', { name: '重试', exact: true });
     const updateList = pane.getByRole('button', { name: '刷新列表', exact: true });
     fixture.fail = true;
-    await updateList.click();
+    await checkPollingFocus(updateList, 10_000, reopened[0]);
+    assert.ok(await loadMore.isDisabled() && await second.isVisible(), '自动核对失败时保留多页内容，旧游标继续停用');
+    const beforeUpdate = fixture.calls.length;
+    fixture.fail = true;
+    await page.keyboard.press('Space');
     await refreshReady.waitFor();
-    assert.equal(fixture.calls.length - beforeGlobal, 2, '刷新列表失败只核对一次首页');
+    assert.equal(fixture.calls.length - beforeUpdate, 1, '刷新列表失败只核对一次首页');
     assert.deepEqual(fixture.calls.at(-1), reopened[0]);
     assert.ok(await second.isVisible() && await refreshFailure.isVisible(), '更新失败后仍能阅读已载页并重试');
     assert.ok(await loadMore.isDisabled(), '刷新失败后不能重新启用旧游标');
@@ -1104,12 +1122,12 @@ try {
     assert.equal(await pane.getByRole('alert').count(), 0);
     assert.equal(await updateList.count(), 0);
     assert.ok(await pane.locator('button[data-usage-thread="sample"]').isVisible(), '新快照从首页开始');
-    assert.equal(fixture.calls.length - beforeGlobal, 3, '重开、刷新和重试各读一次');
+    assert.equal(fixture.calls.length - beforeUpdate, 2, '刷新和重试各读一次');
     assert.deepEqual(fixture.calls[beforeFailure], reopened[0], '核对与手动刷新使用同一筛选');
     assert.deepEqual(fixture.calls.at(-1), reopened[0], '重试不重放续页或其他对话');
     await loadMore.click();
     await second.waitFor();
-    assert.deepEqual(fixture.calls.slice(beforeGlobal + 3), [{ ...reopened[0], cursor: 'page-2' }],
+    assert.deepEqual(fixture.calls.slice(beforeUpdate + 2), [{ ...reopened[0], cursor: 'page-2' }],
       '重试成功后只用新首页给出的游标续读，保留日期和范围');
     const beforeLastPage = fixture.calls.length;
     fixture.fail = true;
@@ -1179,8 +1197,8 @@ try {
       const before = fixture.calls.length;
       const started = performance.now();
       await refresh.click();
-      await page.waitForFunction(value => document.querySelector('.usage-thread-value')?.textContent === value
-        && document.querySelector('.usage-pane button[aria-label="刷新用量"]:enabled'), expected);
+      await page.waitForFunction(({ value, selector }) => document.querySelector('.usage-thread-value')?.textContent === value
+        && document.querySelector(selector), { value: expected, selector: refreshReadySelector });
       const observed = performance.now();
       assert.equal(fixture.calls.length, before + 1, '手动刷新只读取一次');
       refreshSamples.push({ toFixtureMs: fixture.readAt - started, toUpdatedListMs: observed - started });

@@ -63,7 +63,7 @@ function fixture(t, respond, initialProps = {}) {
   }
   const scope = effectScope();
   const view = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { tab, period, selectedDate, search, searchInput, sessions, scroller, chartScroller, days, focusedDay, chartTabDate, moveDayFocus, hasUnknownDays, entries, nextCursor, canLoadMore, moreLoading, threadId, backLabel, scopeLabel, showAll, listError, appendError, failure, pending, listLoading, listLoaded, data, listData, stale, error, listHasUpdates, compact, integer, selectDate, selectTab, openThread, back, changePeriod, changeSearch, loadThreads, load, visibilityChanged };')(...Object.values(bindings)));
+    + '\nreturn { tab, period, selectedDate, search, searchInput, sessions, scroller, chartScroller, days, focusedDay, chartTabDate, moveDayFocus, hasUnknownDays, entries, nextCursor, canLoadMore, moreLoading, threadId, backLabel, scopeLabel, showAll, listError, appendError, failure, pending, checkingUsage, listLoading, listLoaded, data, listData, stale, error, listHasUpdates, compact, integer, selectDate, selectTab, openThread, back, changePeriod, changeSearch, loadThreads, load, refreshUsage, visibilityChanged };')(...Object.values(bindings)));
   view.scroller.value = { scrollTop: 0, querySelector: () => null };
   view.chartScroller.value = { scrollLeft: 0 };
   const unmount = () => { cleanup.splice(0).forEach(fn => fn()); scope.stop(); };
@@ -1204,7 +1204,11 @@ test('整理中每秒读状态，完成后恢复十秒轮询，隐藏时停止',
   await settle();
   t.mock.timers.tick(999); await settle();
   assert.equal(reads, 1);
-  t.mock.timers.tick(1); await settle();
+  t.mock.timers.tick(1);
+  const checking = f.calls.at(-1);
+  await f.refreshUsage();
+  await settle();
+  assert.equal(checking.signal.aborted, false);
   assert.equal(reads, 2);
   t.mock.timers.tick(9999); await settle();
   assert.equal(reads, 2);
@@ -1250,6 +1254,27 @@ test('对话明细首次无快照时显示整理空态，完成后从首页建�
     .map(call => new URL(call.url, 'http://fixture').searchParams.has('cursor')), [false, false]);
 });
 
+test('概览与明细首次失败后，自动重试期间手动刷新不打断读取，失败后可再次操作', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t, () => { throw new Error('暂时无法读取'); });
+  f.props.visible = true;
+  for (const tab of ['overview', 'threads']) {
+    f.selectTab(tab); await settle();
+    assert.equal(f.failure.value, '暂时无法读取');
+    const before = f.calls.length;
+    const url = f.calls.at(-1).url;
+    t.mock.timers.tick(10_000);
+    assert.equal(f.checkingUsage.value, true);
+    await f.refreshUsage(); await settle();
+    assert.equal(f.failure.value, '暂时无法读取');
+    assert.equal(f.pending.value, false);
+    const retry = f.refreshUsage();
+    assert.equal(f.checkingUsage.value, false);
+    await retry;
+    assert.deepEqual(f.calls.slice(before).map(call => call.url), [url, url]);
+  }
+});
+
 test('首次无快照自动重读失败后继续每秒重试，成功清错并建立首页分页', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let listReads = 0;
@@ -1276,7 +1301,9 @@ test('首次无快照自动重读失败后继续每秒重试，成功清错并�
 
   t.mock.timers.tick(999); await settle();
   assert.equal(listReads, 1);
-  t.mock.timers.tick(1); await settle();
+  t.mock.timers.tick(1);
+  await f.refreshUsage();
+  await settle();
   assert.equal(listReads, 2);
   assert.equal(f.failure.value, '整理状态读取失败');
   assert.equal(f.listData.value.status, 'indexing');
@@ -1985,6 +2012,10 @@ test('多页后台检查不清手动刷新失败，重试换新后单页后台�
   const checking = f.load();
   assert.equal(f.pending.value, true);
   assert.equal(f.failure.value, '刷新未完成');
+  const request = f.calls.at(-1);
+  f.refreshUsage();
+  assert.equal(request.signal.aborted, false);
+  assert.equal(f.calls.length, before + 1);
   finish(); await checking;
   assert.equal(f.failure.value, '刷新未完成');
   assert.equal(f.listData.value, snapshot, '整理状态未变时沿用已读快照');
@@ -1992,7 +2023,7 @@ test('多页后台检查不清手动刷新失败，重试换新后单页后台�
   assert.equal(f.nextCursor.value, 'last');
   assert.equal(f.listHasUpdates.value, true);
   hold = false;
-  await f.load(true);
+  await f.refreshUsage();
   assert.deepEqual(f.calls.slice(before).map(call => call.url), [home, home]);
   assert.equal(f.failure.value, '');
   assert.equal(f.listHasUpdates.value, false);
