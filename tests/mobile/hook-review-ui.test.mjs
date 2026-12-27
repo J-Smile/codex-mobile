@@ -82,17 +82,38 @@ test('长命令按来源首次展开才格式化，折叠和导航复用详情�
   assert.doesNotMatch(collapsed, /<pre\b|hook-empty/);
   assert.equal(reads, 0);
 
-  const toggle = open => app.showConfig(project, { currentTarget: { open } });
-  toggle(true);
+  const summary = descriptor.template.content.match(/<summary\b[^>]*>/)[0];
+  const { onKeydown } = vue.compile(summary + '</summary>')(vue.proxyRefs(app), []).props;
+  function prevented(options) {
+    const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat: true }, options);
+    onKeydown(event);
+    return event.defaultPrevented;
+  }
+  assert.equal(prevented({ key: ' ' }), false);
+  assert.equal(prevented({ isComposing: true }), false);
+  assert.equal(prevented({ keyCode: 229 }), false);
+
+  const details = { open: false };
+  function pressEnter(repeat) {
+    if (prevented({ repeat })) return;
+    details.open = !details.open;
+    app.showConfig(project, { currentTarget: details });
+  }
+  pressEnter(false);
+  pressEnter(true);
+  assert.equal(details.open, true, '按住 Enter 不折回刚展开的长命令');
   const expanded = await render();
   assert.ok(expanded.includes(path) && expanded.includes(escapedCommand));
   assert.match(expanded, /<p [^>]*id="hooks-test-path-0"[^>]*>/);
   assert.match(expanded, /<pre [^>]*tabindex="0"[^>]*aria-label="项目的钩子配置"[^>]*aria-describedby="hooks-test-path-0"/);
   assert.doesNotMatch(expanded, /plugin-only/);
-  toggle(false);
+  pressEnter(false);
+  pressEnter(true);
+  assert.equal(details.open, false, '松开再按可收起，长按不重开');
   assert.ok((await render()).includes(escapedCommand));
   await app.openDesktop();
-  toggle(true);
+  pressEnter(false);
+  assert.equal(details.open, true);
   const reopened = await render();
   assert.ok(reopened.includes(escapedCommand));
   assert.match(reopened, /<pre [^>]*tabindex="0"[^>]*aria-describedby="hooks-test-path-0"/);
@@ -113,7 +134,7 @@ test('长命令按来源首次展开才格式化，折叠和导航复用详情�
   assert.doesNotMatch(await render(), /<pre\b/);
   assert.equal(summaryReads, 2);
   assert.equal(reads, 1);
-  toggle(true);
+  app.showConfig(project, { currentTarget: { open: true } });
   assert.ok((await render()).includes(escapedCommand));
   assert.equal(reads, 2);
   assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open', 'hooks']);

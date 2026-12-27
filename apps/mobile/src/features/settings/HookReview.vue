@@ -159,7 +159,7 @@ async function openDesktop() {
           <p v-if="!data.sources.length && !data.issues.length" class="hook-description hook-empty" role="status">本次读取未返回 Hooks 配置。</p>
           <div v-if="data.sources.length" ref="sourceList" class="hook-sources">
             <details v-for="{ source, key, pathId, sameName, eventNames } in data.sources" :key="key" class="hook-source" @toggle="showConfig(source, $event)">
-              <summary>
+              <summary @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()">
                 <span>
                   <strong>{{ source.label }}</strong>
                   <small v-if="eventNames">{{ eventNames }}</small>
