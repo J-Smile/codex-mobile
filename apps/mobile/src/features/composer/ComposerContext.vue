@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, shallowReactive, useId, watch } from 'vue';
+import { computed, defineAsyncComponent, ref, shallowReactive, shallowRef, useId, watch } from 'vue';
 import { ChatLineRound, Close, Connection, Document, Monitor, Search } from '@element-plus/icons-vue';
 import { request } from '../../api';
 import { threadContext } from './composerContext';
@@ -28,7 +28,7 @@ const selectedKey = ref('');
 const loading = ref(false);
 const error = ref('');
 const contextRetry = ref(0);
-const catalog = ref<ContextCatalog>({ plugins: [], browserTabs: [], files: [] });
+const catalog = shallowRef<ContextCatalog>({ plugins: [], browserTabs: [], files: [] });
 const chatsByKey = shallowReactive(new Map<string, { entry: ContextEntry; offset: number }>());
 // 补页只追加新聊天，按偏移反查行键时复用已载页的顺序。
 const chatKeys: string[] = [];
