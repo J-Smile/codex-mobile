@@ -144,6 +144,106 @@ test('更多菜单按当前首尾限制方向，撤回排序不影响编辑，�
   assert.deepEqual(props.queue.messages.map(row => row.id), ['b', 'a', 'c']);
 });
 
+for (const { name, removed, earlyTimeout } of [
+  { name: '重读已移除的消息不误发替补行', removed: true },
+  { name: '重读同版只允许手动重试' },
+  { name: '提前重读也超时，第二次重读同版才允许手动重试', earlyTimeout: true },
+]) {
+  test(`立即发送等待移除回执时页面中止传输，${name}`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const initial = { revision: 'r1', messages: ['a', 'b', 'c'].map(id => ({ id, prompt: id })) };
+    const remaining = { revision: 'r2', messages: [initial.messages[0], initial.messages[2]] };
+    const snapshot = Promise.withResolvers();
+    const read = { url: '/api/threads/first/queue', method: 'GET', body: null };
+    const send = { url: read.url, method: 'POST', body: { action: 'send', messageId: 'b', revision: 'r1' } };
+    const calls = [];
+    let pendingSignal;
+    const { app, props, reloadQueue } = await setupQueueWithRequests(t, (url, { method = 'GET', body, signal }) => {
+      calls.push({ url, method, body: body == null ? null : JSON.parse(body) });
+      if (calls.length === 1) return Response.json(initial);
+      if (calls.length === 2 || (earlyTimeout && calls.length === 3)) {
+        pendingSignal = signal;
+        return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      }
+      return method === 'GET' ? snapshot.promise : Response.json(remaining);
+    });
+    props.capabilities.queueStart = true;
+    const selected = app.rows.value[1];
+    const expected = [read, send];
+
+    function reachTimeout(state) {
+      assert.deepEqual(calls, expected);
+      t.mock.timers.tick(14_999);
+      assert.equal(pendingSignal.aborted, false);
+      assert.equal(props[state], true);
+      t.mock.timers.tick(1);
+      assert.equal(pendingSignal.aborted, true);
+    }
+
+    async function checkPendingSend() {
+      props.actions.acceptError(null, 'first');
+      assert.match(props.error, /等待操作结果超时/);
+      assert.deepEqual(props.queue, initial);
+      assert.equal(app.canSend('b'), false);
+      assert.equal(app.canSend('c'), true);
+      await app.send(selected);
+      assert.equal(await props.actions.send('b', 'r1'), false);
+      assert.deepEqual(calls, expected);
+    }
+
+    async function checkReloadLocked() {
+      assert.equal(props.loading, true);
+      for (const row of app.rows.value) {
+        assert.equal(app.canSend(row.id), false);
+        await app.send(row);
+      }
+      assert.equal(await props.actions.send('c', 'r1'), false);
+      assert.deepEqual(calls, expected);
+    }
+
+    assert.deepEqual(calls, [read]);
+    const writing = app.send(selected);
+    reachTimeout('busy');
+    assert.equal(await writing, false);
+    assert.equal(props.busy, false);
+    assert.match(props.error, /等待操作结果超时/);
+    await checkPendingSend();
+
+    if (earlyTimeout) {
+      expected.push(read);
+      const early = reloadQueue();
+      await checkReloadLocked();
+      reachTimeout('loading');
+      await early;
+      assert.equal(props.loading, false);
+      assert.match(props.error, /读取队列超时/);
+      await checkPendingSend();
+    }
+
+    expected.push(read);
+    const reading = reloadQueue();
+    await checkReloadLocked();
+    snapshot.resolve(Response.json(removed ? remaining : initial));
+    await reading;
+    await setImmediate();
+    assert.equal(props.loading, false);
+    assert.equal(props.error, '');
+    assert.deepEqual(calls, expected);
+    if (removed) {
+      await app.send(selected);
+      assert.equal(await props.actions.send('b', 'r2'), false);
+    } else {
+      assert.deepEqual(props.queue, initial);
+      assert.equal(app.canSend('b'), true);
+      assert.equal(await app.send(app.rows.value[1]), true);
+      expected.push(send);
+    }
+    await setImmediate();
+    assert.deepEqual(props.queue, remaining);
+    assert.deepEqual(calls, expected);
+  });
+}
+
 for (const removed of [true, false]) {
   test(`立即发送超时后实时快照接替重读，原消息${removed ? '已被取走时不发送替补行' : '换版后只按新行手动发送'}`, async t => {
     const original = { id: 'a', prompt: '原稿' };
