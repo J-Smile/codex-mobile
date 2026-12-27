@@ -9,6 +9,7 @@ import * as presentation from '../../apps/mobile/src/features/conversation/itemP
 import * as conversationHistory from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 import { previewFile } from '../../apps/mobile/src/features/conversation/preview/filePreview.ts';
 import { threadUrl } from '../../apps/mobile/src/api.ts';
+import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
 
 function compileView(name) {
   const filename = name + '.vue';
@@ -468,10 +469,13 @@ test('同路径不同记录切换时，A 的迟到详情不影响 B 的定位、
   assert.deepEqual(callsB, [[1, '-old', true, 'B 新意见']]);
 });
 
-function mountCompactSummary(t, items, quote) {
+const compiledItemView = compileView('ItemView');
+const compiledSummary = compileView('FileChangeSummary');
+
+async function mountCompactSummary(t, items, path, requestItem) {
   const imports = {
     vue, './itemPresentation': presentation, './useConversationHistory': conversationHistory,
-    './preview/filePreview': { previewFile }, '../../api': { threadUrl },
+    './preview/filePreview': { previewFile }, '../../api': { threadUrl, requestItem },
     '@element-plus/icons-vue': { ArrowDown: 'arrow-down', CopyDocument: 'copy-icon' },
     './ActivityIcon.vue': { __esModule: true, default: 'activity-icon' },
     '../../components/CollapseMotion.vue': { __esModule: true, default: ({ open }, { slots }) => open ? slots.default() : null },
@@ -482,8 +486,8 @@ function mountCompactSummary(t, items, quote) {
     return { __esModule: true, default: { ...module.exports.default, render: module.exports.render } };
   }
   imports['./FileDiff.vue'] = load(compiled);
-  imports['./ItemView.vue'] = load(compileView('ItemView'));
-  const summary = load(compileView('FileChangeSummary')).default;
+  imports['./ItemView.vue'] = load(compiledItemView);
+  const summary = load(compiledSummary).default;
 
   // 让 Vue 按摘要模板的键决定复用或卸载。隔离容器只模拟可见内容，不处理布局和焦点。
   const body = { children: [] };
@@ -515,10 +519,33 @@ function mountCompactSummary(t, items, quote) {
   const app = renderer.createApp(() => vue.h(summary, {
     items: items.value, compact: true, threadId: 'chat', turnId: 'live', theme: 'light',
   }));
-  app.provide(conversationHistory.quoteKey, quote);
+  const quotes = [];
+  app.provide(conversationHistory.quoteKey, (...args) => {
+    quotes.push(args);
+    // 首次拒收，让旧意见仍可重试，之后若有残留调用也会被记录。
+    return quotes.length > 1;
+  });
   app.mount({ children: [] });
   t.after(() => app.unmount());
-  return body;
+  const file = allNodes(body).find(node => node.type === 'summary' && node.props.title === path).parent;
+  file.props.onToggle({ target: { open: true } });
+  await vue.nextTick();
+
+  const commentInput = () => allNodes(body).find(node => node.type === 'input');
+  async function selectOriginalLine() {
+    const buttons = lineButtons(body);
+    assert.equal(buttons.length, 2);
+    buttons[0].props.onClick();
+    await vue.nextTick();
+    return commentInput();
+  }
+  async function annotate(input, comment) {
+    input.value = comment;
+    input.dispatchEvent(new Event('input'));
+    await vue.nextTick();
+    return allNodes(body).find(node => node.children === '加入草稿').props.onClick;
+  }
+  return { body, quotes, commentInput, selectOriginalLine, annotate };
 }
 
 test('紧凑摘要同路径换编辑后，旧批注不能投给新条目，新引用只带当前记录和文件', async t => {
@@ -528,31 +555,11 @@ test('紧凑摘要同路径换编辑后，旧批注不能投给新条目，新�
     changes: [{ path: 'other/shared.ts', diff: '+另一文件' }, { path, diff: '@@ -7 +7 @@\n-old\n+new' }],
   });
   const items = vue.shallowRef([edit('first')]);
-  const quotes = [];
-  const body = mountCompactSummary(t, items, (...args) => {
-    quotes.push(args);
-    // 首次拒收，让旧意见仍可重试，之后若有残留调用也会被记录。
-    return quotes.length > 1;
-  });
-  const file = allNodes(body).find(node => node.type === 'summary' && node.props.title === path).parent;
-  file.props.onToggle({ target: { open: true } });
-  await vue.nextTick();
+  const { quotes, commentInput, selectOriginalLine, annotate } = await mountCompactSummary(t, items, path);
 
-  const commentInput = () => allNodes(body).find(node => node.type === 'input');
-  async function annotate(comment) {
-    const buttons = lineButtons(body);
-    assert.equal(buttons.length, 2);
-    buttons[0].props.onClick();
-    await vue.nextTick();
-    const input = commentInput();
-    assert.equal(input.value, '');
-    input.value = comment;
-    input.dispatchEvent(new Event('input'));
-    await vue.nextTick();
-    return allNodes(body).find(node => node.children === '加入草稿').props.onClick;
-  }
-
-  const submitOld = await annotate('旧意见');
+  const first = await selectOriginalLine();
+  assert.equal(first.value, '');
+  const submitOld = await annotate(first, '旧意见');
   submitOld();
   await vue.nextTick();
   assert.deepEqual(quotes, [['chat', 'first', path + ' · 原第 7 行', '-old', '旧意见']]);
@@ -565,11 +572,89 @@ test('紧凑摘要同路径换编辑后，旧批注不能投给新条目，新�
   submitOld();
   assert.equal(quotes.length, 1);
 
-  const submitNew = await annotate('新意见');
+  const second = await selectOriginalLine();
+  assert.equal(second.value, '');
+  const submitNew = await annotate(second, '新意见');
   submitNew();
   await vue.nextTick();
   assert.equal(quotes.length, 2);
   assert.deepEqual(quotes[1], ['chat', 'second', path + ' · 原第 7 行', '-old', '新意见']);
+  assert.equal(commentInput(), undefined);
+});
+
+test('紧凑摘要同一编辑拒收批注后，同版保留选行，换版失败重试不能把旧意见投给同号更正行', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const path = 'src/shared.ts';
+  const summary = detailVersion => ({
+    id: 'edit', type: 'fileChange', status: 'completed', detailsAvailable: true, detailVersion,
+    changes: [{ path, kind: 'update', additions: 1, deletions: 1 }],
+  });
+  const detail = original => ({
+    id: 'edit', type: 'fileChange', status: 'completed',
+    changes: [{ path, kind: 'update', diff: '@@ -7 +7 @@\n-' + original + '\n+new' }],
+  });
+  const items = vue.shallowRef([summary('v1')]);
+  const requests = [];
+  const { body, quotes, commentInput, selectOriginalLine, annotate } = await mountCompactSummary(t, items, path, (...args) => {
+    const request = Promise.withResolvers();
+    requests.push({ args, ...request });
+    return request.promise;
+  });
+  async function settle() {
+    await Promise.resolve();
+    await vue.nextTick();
+  }
+  t.mock.timers.tick(0);
+  requests[0].resolve(detail('old'));
+  await settle();
+  const originalInput = await selectOriginalLine();
+  const submitOld = await annotate(originalInput, '旧意见');
+  submitOld();
+  assert.deepEqual(quotes, [['chat', 'edit', path + ' · 原第 7 行', '-old', '旧意见']]);
+  function checkOldSubmit(stage) {
+    submitOld();
+    assert.equal(quotes.length, 1, stage + '时旧按钮不应再次调用引用入口');
+  }
+
+  items.value = [summary('v1')];
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  assert.equal(requests.length, 1);
+  assert.equal(commentInput().value, '旧意见');
+  assert.deepEqual(lineButtons(body).map(button => button.props['aria-pressed']), [true, false]);
+
+  const turn = { id: 'live', status: 'inProgress', items: items.value };
+  const [updated] = mergeStreamUpdate([turn], {
+    connection: 'live', updates: [{ turnId: turn.id, item: summary('v2') }],
+  });
+  items.value = updated.items;
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  await vue.nextTick();
+  checkOldSubmit('新版读取中');
+  requests[1].reject(new Error('新版暂不可读'));
+  await settle();
+  checkOldSubmit('新版读取失败');
+  allNodes(body).find(node => node.type === 'button' && node.children === '重试').props.onClick();
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  await vue.nextTick();
+  checkOldSubmit('手动重试中');
+  assert.deepEqual(requests.map(request => request.args), [
+    ['chat', 'edit', 'v1'], ['chat', 'edit', 'v2'], ['chat', 'edit', 'v2'],
+  ]);
+  requests[2].resolve(detail('fix'));
+  await settle();
+
+  // 只约束旧引用失效与重新选行，不规定跨版本是否恢复未提交的文字。
+  checkOldSubmit('新版就绪');
+  assert.deepEqual(lineButtons(body).map(button => button.props['aria-pressed']), [false, false]);
+  const correctedInput = await selectOriginalLine();
+  const submitNew = await annotate(correctedInput, '更正意见');
+  submitNew();
+  await vue.nextTick();
+  assert.equal(quotes.length, 2);
+  assert.deepEqual(quotes[1], ['chat', 'edit', path + ' · 原第 7 行', '-fix', '更正意见']);
   assert.equal(commentInput(), undefined);
 });
 
