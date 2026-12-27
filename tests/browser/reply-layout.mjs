@@ -336,6 +336,20 @@ try {
         await page.screenshot({ path: path.join(output, `reply-layout-expanded-${viewport.width}.png`) });
       }
 
+      if (plainPc) {
+        await close.focus();
+        try {
+          await page.keyboard.down('Enter');
+          await waitDock(page, false);
+          assert.ok(await reopen.evaluate(button => button === document.activeElement), '没有正在编辑的消息时，收起后回焦展开按钮');
+          await page.keyboard.down('Enter');
+        } finally { await page.keyboard.up('Enter'); }
+        assert.ok(await reopen.isVisible(), '按住 Enter 收起后不会立即重新展开问题');
+        await page.keyboard.press('Enter');
+        await waitDock(page, true);
+        assert.equal(await answer.inputValue(), '收起和键盘变化后仍保留这份合成答案');
+        assert.equal(scenarioPosts().length, 0, '键盘收起和重新展开不提交答案或消息');
+      }
       await close.click();
       await waitDock(page, false);
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });

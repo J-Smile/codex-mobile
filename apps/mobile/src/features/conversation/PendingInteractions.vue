@@ -294,7 +294,8 @@ function advance() {
           <Loading v-if="draft.busy && !checking" class="is-spin" aria-hidden="true" /><ChatDotRound v-else aria-hidden="true" />
           <span :id="prefix + '-title'">{{ checking ? checkingLabel || '正在核对请求' : '正在发送…' }} · {{ entry.kind === 'questions' ? '问题' : entry.title }}</span>
         </div>
-        <button v-else-if="minimized" ref="reopen" type="button" class="interaction-reopen" :aria-expanded="false" @click="expand">
+        <button v-else-if="minimized" ref="reopen" type="button" class="interaction-reopen" :aria-expanded="false"
+          @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="expand">
           <ChatDotRound /><span :id="prefix + '-title'">{{ draft.deliveryStatus ? deliveryLabel : entry.kind === 'questions' ? '有问题待回复' : entry.title }}</span><ArrowDown />
         </button>
         <div v-else class="interaction-heading">
