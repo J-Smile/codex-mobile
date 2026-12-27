@@ -59,6 +59,44 @@ async function checkQueueEditorHeldEnter(trigger, editor, draft) {
   assert.equal(await editor.inputValue(), draft, '触发编辑的重复 Enter 不改写整稿');
 }
 
+async function checkEmptyComposerStop(page, field) {
+  const stop = page.locator('.send-button[aria-label="停止任务"]');
+  const error = page.getByRole('alert').filter({ hasText: '合成输入区停止失败' });
+  const turnId = state.turns.at(-1).id;
+  const stoppedTurns = [];
+  const pendingRetry = Promise.withResolvers();
+  await page.route(origin + '/api/threads/' + thread.id + '/interrupt', async route => {
+    const attempt = stoppedTurns.push(route.request().postDataJSON().turnId);
+    if (attempt === 2) await pendingRetry.promise;
+    await route.fulfill({ status: 409, json: { message: '合成输入区停止失败' } });
+  }, { times: 2 });
+
+  assert.equal(await field.innerText(), '');
+  await stop.focus();
+  try {
+    await page.keyboard.down('Enter');
+    await error.waitFor();
+    assert.ok(await stop.evaluate(focusedAndReachable), '空稿停止被拒后输入区主按钮持焦且可点击');
+    await page.keyboard.down('Enter');
+  } finally { await page.keyboard.up('Enter'); }
+  assert.ok(await stop.isEnabled(), '按住 Enter 不再次发起停止');
+  assert.deepEqual(stoppedTurns, [turnId]);
+
+  try {
+    await page.keyboard.press('Enter');
+    await stop.and(page.locator(':disabled')).waitFor();
+    await field.focus();
+    await page.keyboard.insertText('等待时');
+    await page.locator('.send-button[aria-label="加入队列"]').waitFor();
+  } finally { pendingRetry.resolve(); }
+  await error.waitFor();
+  assert.deepEqual(stoppedTurns, [turnId, turnId], '松开再按仅手动重试同一轮');
+  assert.ok(await field.evaluate(focusedAndReachable), '停止入口切换为排队后，拒绝不抢正文焦点');
+  await page.keyboard.insertText('续写');
+  assert.equal(await field.innerText(), '等待时续写');
+  await error.getByRole('button', { name: '关闭提示' }).click();
+}
+
 async function checkSendChoiceRecovery(page, field, hasTouch) {
   const draft = await field.innerText();
   const messageCalls = () => state.calls.filter(call => call.path.endsWith('/messages'));
@@ -2838,6 +2876,7 @@ try {
         await originalButton.dispose();
       }
       const field = page.getByRole('textbox', { name: '消息内容', exact: true });
+      await checkEmptyComposerStop(page, field);
       await field.fill('长按后立即发送');
       await checkSendChoiceRecovery(page, field, mobile);
       assert.equal(state.queue.messages[0].id, 'bridge-next');
