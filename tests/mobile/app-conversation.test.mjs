@@ -1287,23 +1287,59 @@ test('同轮大窗口重连只扫描一次新旧条目，保留历史并启动�
   const incoming = Array.from({ length: 1000 }, (_, index) => ({
     get id() { newIdReads++; return 'new-' + index; }, type: 'agentMessage', text: '重连正文',
   }));
+  for (const tail of [[], [{ id: 'next', status: 'inProgress', items: [] }]]) {
+    oldIdReads = 0;
+    newIdReads = 0;
+    const requests = [];
+    const app = fixture(t, url => { requests.push(url); return new Promise(() => {}); });
+    app.turns.value = [{ id: 'long', status: 'inProgress', items: cached }];
+    app.applySnapshot({ thread: { id: 'child' }, connection: 'live', nextCursor: 'before-new',
+      turns: [{ id: 'long', status: 'inProgress', itemsPartial: true, items: incoming }, ...tail],
+    }, true);
+    // 除首尾边界外，两段条目只在合并时读取 ID。
+    assert.ok(oldIdReads <= cached.length + 8, `旧窗口重复扫描，读取 ${oldIdReads} 次`);
+    assert.ok(newIdReads <= incoming.length + 8, `新窗口重复扫描，读取 ${newIdReads} 次`);
+    t.diagnostic(`追加 ${tail.length} 轮，1000 条已读与 1000 条重连正文，旧 ID 读取 ${oldIdReads} 次，新 ID 读取 ${newIdReads} 次`);
+    assert.equal(requests.length, 1);
+    assert.match(requests[0], /cursor=before-new$/);
+    assert.deepEqual(ids(app.turns.value), ['long', ...ids(tail)]);
+    assert.equal(app.turns.value[0].items.length, 2000);
+    assert.equal(app.turns.value[0].items[0], cached[0]);
+    assert.equal(app.turns.value[0].items[1000], incoming[0]);
+    const saved = app.capture();
+    assert.deepEqual(ids(saved.turns), ['long']);
+    assert.equal(saved.turns[0].items.length, 1000, '缺口补齐前缓存只保存连续的已读历史');
+    assert.equal(app.draft.value, '未发送的草稿');
+  }
+});
+
+test('重连首轮与缓存末条相交并追加新轮时不复查旧条目，重复轮仍按原窗口判断', t => {
   const requests = [];
   const app = fixture(t, url => { requests.push(url); return new Promise(() => {}); });
+  let reads = 0;
+  const cached = Array.from({ length: 1000 }, (_, index) => ({
+    get id() { reads++; return 'old-' + index; }, type: 'agentMessage', text: '已读正文',
+  }));
   app.turns.value = [{ id: 'long', status: 'inProgress', items: cached }];
-  app.applySnapshot({ thread: { id: 'child' }, connection: 'live', nextCursor: 'before-new',
-    turns: [{ id: 'long', status: 'inProgress', itemsPartial: true, items: incoming }],
-  }, true);
-  // 除首尾边界外，两段条目只在合并时读取 ID。
-  assert.ok(oldIdReads <= cached.length + 8, `旧窗口重复扫描，读取 ${oldIdReads} 次`);
-  assert.ok(newIdReads <= incoming.length + 8, `新窗口重复扫描，读取 ${newIdReads} 次`);
-  t.diagnostic(`1000 条已读与 1000 条重连正文，旧 ID 读取 ${oldIdReads} 次，新 ID 读取 ${newIdReads} 次`);
-  assert.equal(requests.length, 1);
-  assert.match(requests[0], /cursor=before-new$/);
-  assert.equal(app.turns.value[0].items.length, 2000);
-  assert.equal(app.turns.value[0].items[0], cached[0]);
-  assert.equal(app.turns.value[0].items[1000], incoming[0]);
-  assert.equal(app.capture().turns[0].items.length, 1000, '缺口补齐前缓存只保存连续的已读历史');
-  assert.equal(app.draft.value, '未发送的草稿');
+  app.historyCursor.value = 'before-old';
+  const frame = partialTurnSnapshot(['old-999', 'reply'], 'before-reply');
+  frame.turns.push({ id: 'next', status: 'inProgress', items: [] });
+  app.applySnapshot(frame);
+  assert.ok(reads <= cached.length + 8, `命中后重复扫描旧窗口，读取 ${reads} 次`);
+  assert.deepEqual([...app.arrivingTurns], ['next']);
+  assert.equal(app.turns.value[0].items[999], frame.turns[0].items[0]);
+  assert.equal(app.turns.value[0].items.length, 1001);
+  assert.deepEqual(requests, []);
+  assert.equal(app.historyCursor.value, 'before-old');
+
+  // 后出现的同轮先插入一条，合并长度恰好等于旧段与首段之和，但首段仍命中了已读条目。
+  app.turns.value = partialTurnSnapshot(['a', 'read'], null).turns;
+  const repeated = partialTurnSnapshot(['read', 'new'], 'before-new');
+  repeated.turns.push(...partialTurnSnapshot(['a', 'insert', 'read'], null).turns, frame.turns[1]);
+  app.applySnapshot(repeated, true);
+  assert.deepEqual(ids(app.turns.value[0].items), ['a', 'insert', 'read', 'new']);
+  assert.deepEqual(requests, []);
+  assert.equal(app.historyCursor.value, 'before-old');
 });
 
 test('条目分页在同一轮补齐重连缺口，补页期间继续输出仍保留顺序和新文字', async t => {

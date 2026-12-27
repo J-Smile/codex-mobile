@@ -1873,7 +1873,7 @@ function historyBoundary(page: Turn[], gap: HistoryGap) {
   return page.findIndex(turn => turn.id === gap.olderId && (!gap.olderItemId || turn.items.some(item => item.id === gap.olderItemId)));
 }
 
-function syncHistoryGap(snapshot: StreamSnapshot, overlap: Map<string, Turn>, alignedFirst?: Turn) {
+function syncHistoryGap(snapshot: StreamSnapshot, overlap: Map<string, Turn>, firstCandidate?: Turn) {
   const gap = historyGap;
   const coversNewer = gap && overlap.has(gap.newerId);
   // 缺口两端的轮次都已缓存。新窗口同时包含两端时，仍要核对旧轮的已读条目。
@@ -1886,9 +1886,9 @@ function syncHistoryGap(snapshot: StreamSnapshot, overlap: Map<string, Turn>, al
   const cached = overlap.get(first.id);
   if (cached) {
     if (!first.itemsPartial || !needsItemOverlapSearch(cached, first)) return;
-    if (alignedFirst) {
-      // 对齐时 mergeTurn 只拼接旧前缀与新窗口，长度之和不变才说明两段完全错开。
-      if (alignedFirst.items.length < cached.items.length + first.items.length) return;
+    if (firstCandidate?.id === first.id) {
+      // 同一轮只合并了一次，保留的旧前缀比原轮短就说明找到了条目交点。
+      if (firstCandidate.items.length < cached.items.length + first.items.length) return;
     } else {
       const cachedIds = new Set(cached.items.map(item => item.id));
       if (first.items.some(item => cachedIds.has(item.id))) return;
@@ -1967,13 +1967,18 @@ function applySnapshot(snapshot: StreamSnapshot, initial = false) {
   if (snapshot.turns.length && (checkGap || markArrivals)) {
     // 合并按 ID 去重，剩余数量等于新增轮数时，已经找齐新窗口与缓存的交集。
     const missing = new Set(snapshot.turns.map(turn => turn.id));
+    const uniqueTurns = missing.size === snapshot.turns.length;
     const overlap = new Map<string, Turn>();
     for (let i = cached.length - 1; i >= 0 && missing.size > added; i--) {
       const turn = cached[i]!;
       const id = turn.id;
       if (missing.delete(id)) overlap.set(id, turn);
     }
-    if (checkGap) syncHistoryGap(snapshot, overlap, aligned ? merged[start] : undefined);
+    if (checkGap) {
+      // 窗口接在缓存末尾时，交集起点就是合并后的首轮。重复轮可能多次覆盖正文，不能复用长度。
+      const candidate = uniqueTurns ? merged[cached.length - overlap.size] : undefined;
+      syncHistoryGap(snapshot, overlap, candidate);
+    }
     if (markArrivals) {
       for (const id of missing) arrivingTurns.add(id);
     }
