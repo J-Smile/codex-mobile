@@ -1193,6 +1193,24 @@ test('回复已投递但未确认时保留卡片答案，重复点击不再提�
   assert.equal(f.app.active.value, undefined);
 });
 
+test('待处理卡片只为允许导航且未在等待的聊天发出打开事件，不提交回复', async t => {
+  const { app, props, events, calls } = fixture(t, [question({ replySupported: false })]);
+  app.openDesktop();
+  props.desktopSupported = true;
+  app.openDesktop();
+  props.openingDesktop = true;
+  app.openDesktop();
+  props.openingDesktop = false;
+  app.openDesktop();
+  props.threadId = 'other-chat';
+  await settled();
+  app.openDesktop();
+  assert.deepEqual(events.filter(([name]) => name === 'desktop'), [
+    ['desktop', 'isolated-chat'], ['desktop', 'isolated-chat'], ['desktop', 'other-chat'],
+  ]);
+  assert.deepEqual(calls, []);
+});
+
 test('不可回复或断线卡片不占用普通输入，连接恢复仍保留答案', async t => {
   const f = fixture(t, [question()]);
   f.app.draft.value.text.details = '尚未提交';

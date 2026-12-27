@@ -13,7 +13,7 @@ const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
 const methods = new Set(['login', 'disconnectBrowser', 'clearConversation', 'saveDrafts', 'stopTurn', 'openDesktop']);
 const script = stripTypeScriptTypes(ast.statements.filter(node =>
   ts.isFunctionDeclaration(node) ? methods.has(node.name?.text)
-    : ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => ['runningTurn', 'draftWatcher'].includes(entry.name.getText(ast))))
+    : ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => ['runningTurn', 'draftWatcher', 'desktopOpenRequests', 'openingDesktop'].includes(entry.name.getText(ast))))
   .map(node => node.getText(ast)).join('\n'));
 
 function fixture(t, request) {
@@ -33,11 +33,11 @@ function fixture(t, request) {
   let entries = 0;
   const submissions = submissionFixture(t, call => emptyOperations(call.url));
   submissions.operationsReady.value = true;
-  const bindings = { ...state, computed, InteractionReplyState, submissions, request, ApiError, threadUrl, nextTick, enterApp: async () => { entries++; },
+  const bindings = { ...state, computed, reactive, InteractionReplyState, submissions, request, ApiError, threadUrl, nextTick, enterApp: async () => { entries++; },
     watch, toRaw, draftsStorageKey: 'fixture-drafts', sessionStorage: { setItem: (_, value) => draftWrites.push(JSON.parse(value)) },
     voice: { clear: () => cleared.push('voice') }, conversationHistory: { clear: () => cleared.push('history') },
     goalDrafts: { clear() {} }, createdDrafts: new Map(), draftEdits: new Map(), attachments: { clearAll: () => cleared.push('attachments') } };
-  const actions = new Function(...Object.keys(bindings), script + '\nreturn { login, disconnectBrowser, stopTurn, openDesktop };')(...Object.values(bindings));
+  const actions = new Function(...Object.keys(bindings), script + '\nreturn { login, disconnectBrowser, stopTurn, openDesktop, openingDesktop };')(...Object.values(bindings));
   return { ...state, ...actions, submissions, cleared, draftWrites, get entries() { return entries; } };
 }
 
@@ -142,6 +142,7 @@ test('桌面导航独立于全局目录能力，失败与切聊天不误报打�
   });
   await f.openDesktop();
   assert.deepEqual(calls, []);
+  assert.equal(f.notice.value, '请直接在官方 Codex 打开此对话。');
   f.capabilities.value = { catalog: false, desktopNavigation: true };
   f.notice.value = '';
   const opening = f.openDesktop();
@@ -152,10 +153,15 @@ test('桌面导航独立于全局目录能力，失败与切聊天不误报打�
   assert.equal(f.notice.value, '');
   assert.equal(f.error.value, '官方桌面尚未确认打开');
   const next = f.openDesktop();
+  assert.equal(calls.length, 2, '失败后可以重试');
   f.selectedId.value = 'other-chat';
+  f.notice.value = '新聊天的提示';
   resolve({ ok: true });
   await next;
-  assert.equal(f.notice.value, '');
+  assert.equal(f.notice.value, '新聊天的提示');
+  f.openDesktop('fixture-chat');
+  assert.equal(calls.length, 2, '旧卡片事件不再触发导航');
+  assert.equal(f.notice.value, '新聊天的提示');
   f.selectedId.value = 'fixture-chat';
   const confirmed = f.openDesktop();
   resolve({ ok: true });
@@ -168,5 +174,40 @@ test('桌面导航独立于全局目录能力，失败与切聊天不误报打�
   await unconfirmed;
   assert.equal(f.notice.value, '');
   assert.match(f.error.value, /尚未确认打开/);
+  assert.equal(f.openingDesktop.value, false);
   assert.equal(f.drafts['fixture-chat'], '保留的草稿');
+});
+
+test('菜单与待处理卡片复用同聊导航，切聊独立，旧失败不解除新聊天的等待', async t => {
+  const calls = [];
+  const f = fixture(t, url => {
+    const receipt = Promise.withResolvers();
+    calls.push({ url, ...receipt });
+    return receipt.promise;
+  });
+  f.capabilities.value = { desktopNavigation: true };
+  const first = f.openDesktop();
+  assert.equal(f.openingDesktop.value, true);
+  f.notice.value = '保留当前提示';
+  assert.equal(f.openDesktop('fixture-chat'), first);
+  assert.equal(f.notice.value, '保留当前提示');
+
+  f.selectedId.value = 'other-chat';
+  assert.equal(f.openingDesktop.value, false);
+  const second = f.openDesktop('other-chat');
+  f.selectedId.value = 'fixture-chat';
+  assert.equal(f.openingDesktop.value, true);
+  assert.equal(f.openDesktop(), first);
+  f.selectedId.value = 'other-chat';
+  f.error.value = '新聊天的错误';
+  calls[0].reject(new Error('旧聊天导航失败'));
+  await first;
+  assert.equal(f.error.value, '新聊天的错误');
+  assert.equal(f.openingDesktop.value, true);
+  assert.equal(f.openDesktop(), second);
+  assert.deepEqual(calls.map(call => call.url), ['/api/threads/fixture-chat/open', '/api/threads/other-chat/open']);
+  calls[1].resolve({ ok: true });
+  await second;
+  assert.equal(f.openingDesktop.value, false);
+  assert.equal(f.notice.value, '电脑已接受打开对话的请求。');
 });

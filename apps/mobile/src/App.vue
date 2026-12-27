@@ -2442,16 +2442,29 @@ async function delegate(request: DelegationRequest) {
   }
 }
 
-async function openDesktop() {
+const desktopOpenRequests = reactive(new Map<string, Promise<void>>());
+const openingDesktop = computed(() => desktopOpenRequests.has(selectedId.value));
+
+function openDesktop(threadId = selectedId.value) {
+  if (!threadId || threadId !== selectedId.value) return;
   if (!capabilities.value.desktopNavigation) { notice.value = '请直接在官方 Codex 打开此对话。'; return; }
-  const threadId = selectedId.value;
+  const pending = desktopOpenRequests.get(threadId);
+  if (pending) return pending;
+
   notice.value = '';
   error.value = '';
-  try {
-    const result = await request<{ ok: boolean }>(threadUrl(threadId, 'open'), { method: 'POST', body: '{}' });
-    if (!result.ok) throw new Error('官方桌面尚未确认打开此对话，请在电脑核对。');
-    if (selectedId.value === threadId) notice.value = '电脑已接受打开对话的请求。';
-  } catch (failure) { if (selectedId.value === threadId) error.value = (failure as Error).message; }
+  const opening = request<{ ok: boolean }>(threadUrl(threadId, 'open'), { method: 'POST', body: '{}' })
+    .then(result => {
+      if (selectedId.value !== threadId) return;
+      if (result.ok) notice.value = '电脑已接受打开对话的请求。';
+      else error.value = '官方桌面尚未确认打开此对话，请在电脑核对。';
+    })
+    .catch((failure: Error) => {
+      if (selectedId.value === threadId) error.value = failure.message;
+    })
+    .finally(() => { desktopOpenRequests.delete(threadId); });
+  desktopOpenRequests.set(threadId, opening);
+  return opening;
 }
 
 function captureDraft(images = attachments.readyImages(), prompt = draft.value) {
@@ -2854,7 +2867,7 @@ onUnmounted(() => {
               <button v-if="selectedId" type="button" role="menuitem" @click="openUsage(true)"><component :is="desktopWorkspace ? ChartNoAxesColumn : Histogram" />Token 用量<span class="menu-item-detail">此对话</span></button>
               <div v-if="desktopWorkspace && selectedId" class="chat-panel-divider" role="separator"></div>
               <HookReview v-if="selectedId" :thread-id="selectedId" :desktop-supported="!!capabilities.desktopNavigation" @open="chatMenu = false" @after-close="restoreComposerFocus" />
-              <button v-if="selectedId" type="button" role="menuitem" :disabled="!capabilities.desktopNavigation" @vue:before-update="preserveChatActionFocus" @click="openDesktop(); chatMenu = false"><component :is="desktopWorkspace ? ArrowUpRight : Connection" aria-hidden="true" />在电脑上打开</button>
+              <button v-if="selectedId" type="button" role="menuitem" :disabled="!capabilities.desktopNavigation || openingDesktop" :aria-busy="openingDesktop || undefined" @vue:before-update="preserveChatActionFocus" @click="openDesktop(); chatMenu = false"><component :is="desktopWorkspace ? ArrowUpRight : Connection" aria-hidden="true" />在电脑上打开</button>
             </div>
           </div>
         </Transition>
@@ -2924,7 +2937,7 @@ onUnmounted(() => {
         </div>
         <p v-if="currentCreation" class="muted small" role="status">{{ currentCreation.actionError || '聊天已创建，草稿已保留。' }} <button type="button" class="text-button" @click="restoreCreation(currentCreation)">查看原聊天</button></p>
         <MessageQueue ref="queuePanel" :editor-host="desktopWorkspace ? composerDock : undefined" @edited="restoreComposerFocus" v-if="selectedId && capabilities.queue" :key="selectedId" :thread-id="selectedId" :desktop="desktopWorkspace" :queue="queueState" :loading="queueLoading" :busy="queueBusy" :error="queueError" :actions="messageQueue" :capabilities="capabilities" :active="active" :disabled="!capabilities.queue || sending || streamStatus !== 'connected'" @reload="messageQueue.reload" />
-        <PendingInteractions ref="pendingPanel" v-if="selectedId" :state="interactionReplies" :ready="interactionAuthority" :composer="composer" :keyboard-open="keyboardOpen" :thread-id="selectedId" :interactions="interactions" :desktop-supported="!!capabilities.desktopNavigation" :disabled="!canReplyToInteraction" :checking-label="streamStatus === 'disconnected' || streamStatus === 'history' ? '等待连接后核对' : undefined" unavailable-reason="当前连接不支持回复此请求，请在电脑上的 Codex 处理。" @state="interactionState = $event" @desktop="openDesktop" />
+        <PendingInteractions ref="pendingPanel" v-if="selectedId" :state="interactionReplies" :ready="interactionAuthority" :composer="composer" :keyboard-open="keyboardOpen" :thread-id="selectedId" :interactions="interactions" :desktop-supported="!!capabilities.desktopNavigation" :opening-desktop="openingDesktop" :disabled="!canReplyToInteraction" :checking-label="streamStatus === 'disconnected' || streamStatus === 'history' ? '等待连接后核对' : undefined" unavailable-reason="当前连接不支持回复此请求，请在电脑上的 Codex 处理。" @state="interactionState = $event" @desktop="openDesktop" />
         <Transition name="composer-notice">
           <div v-if="(visibleNotice || subagentInputRejected) && !interactionState.expanded" class="composer-notice" role="status">
             <template v-if="subagentInputRejected">

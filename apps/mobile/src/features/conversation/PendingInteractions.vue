@@ -6,8 +6,8 @@ import CollapseMotion from '../../components/CollapseMotion.vue';
 import type PlainTextInput from '../composer/PlainTextInput.vue';
 import { InteractionReplyState, questionAnswer, questionAnswers, replyQuestions, type InteractionAuthority, type InteractionDraft, type InteractionField, type PendingInteraction } from './interactions';
 
-const props = defineProps<{ threadId: string; interactions: PendingInteraction[]; state?: InteractionReplyState; ready?: InteractionAuthority; disabled?: boolean; unavailableReason?: string; checkingLabel?: string; desktopSupported?: boolean; compact?: boolean; keyboardOpen?: boolean; composer?: Pick<InstanceType<typeof PlainTextInput>, 'isEditing' | 'captureFocus'> }>();
-const emit = defineEmits<{ desktop: []; state: [value: { expanded: boolean; pending: boolean }] }>();
+const props = defineProps<{ threadId: string; interactions: PendingInteraction[]; state?: InteractionReplyState; ready?: InteractionAuthority; disabled?: boolean; unavailableReason?: string; checkingLabel?: string; desktopSupported?: boolean; openingDesktop?: boolean; compact?: boolean; keyboardOpen?: boolean; composer?: Pick<InstanceType<typeof PlainTextInput>, 'isEditing' | 'captureFocus'> }>();
+const emit = defineEmits<{ desktop: [threadId: string]; state: [value: { expanded: boolean; pending: boolean }] }>();
 const prefix = useId();
 const replies = reactive(props.state || new InteractionReplyState());
 const entry = ref<PendingInteraction>();
@@ -160,6 +160,10 @@ async function showRequest(id: string) {
 }
 
 defineExpose({ showRequest });
+
+function openDesktop() {
+  if (props.desktopSupported && !props.openingDesktop) emit('desktop', props.threadId);
+}
 
 function minimize() {
   if (!draft.value || draft.value.busy) return;
@@ -317,7 +321,10 @@ function advance() {
           </div>
           <p class="muted small">{{ entry.desktopMessage || '请在电脑上的 Codex 继续。' }}</p>
           </div>
-          <div v-if="desktopSupported" class="interaction-actions"><button type="button" class="interaction-desktop" @click="emit('desktop')">在电脑上打开<ArrowRight /></button></div>
+          <div v-if="desktopSupported" class="interaction-actions">
+            <button type="button" class="interaction-desktop" :aria-disabled="openingDesktop || undefined"
+              :aria-busy="openingDesktop || undefined" @click="openDesktop">在电脑上打开<ArrowRight /></button>
+          </div>
         </template>
         <form v-else class="interaction-form" :class="{ 'question-form': entry.kind === 'questions' }" @submit.prevent="advance">
           <fieldset v-if="entry.kind === 'questions' && question" :key="question.id" :disabled="inactive" class="question-fieldset">
@@ -479,7 +486,7 @@ textarea::placeholder, input::placeholder { color: var(--muted); }
 .interaction-desktop svg { width: 13px; height: 13px; }
 .interaction-scroll .text-button { min-height: 44px; }
 fieldset:disabled .interaction-choice { cursor: default; }
-button:disabled { opacity: .45; cursor: default; }
+button:disabled, .interaction-desktop[aria-disabled="true"] { opacity: .45; cursor: default; }
 :is(button, input, textarea, select):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .custom-answer :is(textarea, input):focus-visible { outline: none; }
 @media (max-width: 380px) {
