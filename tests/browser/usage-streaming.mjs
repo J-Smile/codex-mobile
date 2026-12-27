@@ -22,6 +22,7 @@ const publishSnapshot = (connection = 'live') => stream.write('event: snapshot\n
 const publish = () => publishSnapshot();
 const nextFrame = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 const errors = [], results = [];
+const replyBeforeDetail = [];
 async function sampleReveal(page, message, reducedMotion) {
   await message.locator('p').first().waitFor();
   const initial = await message.innerText();
@@ -86,6 +87,113 @@ const server = http.createServer((request, response) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
+async function checkReplyBeforeDetail(viewport, desktop, failFirst) {
+  const context = await browser.newContext({ viewport, reducedMotion: 'reduce', serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] });
+  const page = await context.newPage();
+  page.on('pageerror', error => errors.push(error.message));
+  const preview = '阶段正文'.repeat(512);
+  const marker = '全文边界🙂';
+  const full = preview + '后续正文'.repeat(1024) + '\n\n' + marker;
+  const selected = '只引用这一段';
+  const append = '追加开始 · ' + selected + ' · 追加结束';
+  const version = 'text:early-completion';
+  const item = { id: 'early-reply', type: 'agentMessage', text: preview, detailsAvailable: true, detailVersion: version,
+    deferredText: { version, length: full.length, tail: '' } };
+  const turn = { id: 'early-turn', status: 'inProgress', items: [item] };
+  turns = [turn];
+  const reads = [];
+  const finished = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  await page.route(/\/item\?/, async route => {
+    const url = new URL(route.request().url());
+    reads.push([url.pathname, url.searchParams.get('itemId'), url.searchParams.get('version')]);
+    if (failFirst && reads.length === 1) {
+      await finished.promise;
+      return route.fulfill({ status: 404, json: { message: '详情读取失败' } });
+    }
+    await release.promise;
+    await route.fulfill({ json: { item: { id: item.id, type: item.type, text: full } } });
+  });
+  await Promise.all([page.waitForRequest(/\/item\?/),
+    page.goto(origin + '/?' + (desktop ? 'workspace=desktop&client=native&' : '') + 'thread=' + thread.id)]);
+  const row = page.locator('[data-history-row="early-reply"]');
+  await row.getByText(preview, { exact: true }).waitFor();
+  const input = page.getByRole('textbox', { name: '消息内容', exact: true });
+  const draft = '保留原草稿';
+  await input.fill(draft);
+  item.deferredText.tail = '\n\n' + append;
+  turn.status = 'completed';
+  turn.durationMs = 3000;
+  publishSnapshot('history');
+  await page.locator('[data-history-turn="early-turn"] .turn-duration').waitFor({ state: 'attached' });
+  finished.resolve();
+  const retry = row.getByRole('button', { name: '重新读取完整消息' });
+  if (failFirst) await retry.waitFor();
+
+  const copy = row.getByRole('button', { name: '复制回复', exact: true });
+  const quote = row.getByRole('button', { name: '引用到草稿', exact: true });
+  const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+  const quoted = text => '\n\n> 回复 · 轮次 ' + turn.id + ' · 记录 ' + item.id + '\n> ' + text.replaceAll('\n', '\n> ') + '\n\n';
+  const complete = full + item.deferredText.tail;
+  const seed = '原剪贴板';
+  await page.evaluate(value => navigator.clipboard.writeText(value), seed);
+  await page.evaluate(() => getSelection().removeAllRanges());
+  const copyEnabled = await copy.isVisible() && await copy.isEnabled();
+  const quoteEnabled = await quote.isVisible() && await quote.isEnabled();
+  if (copyEnabled) await copy.click();
+  await nextFrame(page);
+  const copied = await clipboard();
+  await page.evaluate(() => getSelection().removeAllRanges());
+  if (quoteEnabled) await quote.click();
+  await nextFrame(page);
+  const before = await input.textContent();
+  // 全文未到时的行为交给版本验收单独判读，不计入通过数。
+  const observation = {
+    viewport, desktop, scenario: failFirst ? 'retry' : 'delayed', readsBefore: reads.length,
+    copyEnabled, quoteEnabled, originalDraftKept: before.startsWith(draft),
+    clipboardChanged: copied !== seed, clipboardPreviewOnly: copied === preview, clipboardComplete: copied === complete,
+    draftChanged: before !== draft, draftPreviewOnly: before === draft + quoted(preview), draftComplete: before === draft + quoted(complete),
+  };
+  replyBeforeDetail.push(observation);
+  const target = ['/api/threads/' + thread.id + '/item', item.id, version];
+  assert.deepEqual(reads, [target]);
+  assert.ok(observation.originalDraftKept);
+  if (failFirst) await Promise.all([page.waitForRequest(/\/item\?/), retry.click()]);
+  release.resolve();
+  await row.getByText(marker, { exact: true }).waitFor();
+  const tail = row.getByText(append, { exact: true });
+  await tail.waitFor();
+  await nextFrame(page);
+  observation.draftUnchangedOnLoad = await input.textContent() === before;
+  observation.clipboardUnchangedOnLoad = await clipboard() === copied;
+  assert.ok(observation.draftUnchangedOnLoad, '详情到达不能自动回填或改写草稿');
+
+  await page.evaluate(() => getSelection().removeAllRanges());
+  await copy.click();
+  await row.getByRole('button', { name: '已复制回复' }).waitFor();
+  observation.fullCopied = await clipboard() === complete;
+  assert.ok(observation.fullCopied, '重新复制应包含全文尾标和最后追加');
+  await page.evaluate(() => getSelection().removeAllRanges());
+  await quote.click();
+  await nextFrame(page);
+  const withFull = before + quoted(complete);
+  observation.fullQuoted = await input.textContent() === withFull;
+  assert.ok(observation.fullQuoted, '重新引用应保留原草稿并追加完整回复');
+  const selection = await tail.evaluate((paragraph, text) => {
+    const node = paragraph.firstChild;
+    const offset = node.textContent.indexOf(text);
+    getSelection().setBaseAndExtent(node, offset, node, offset + text.length);
+    return getSelection().toString();
+  }, selected);
+  assert.equal(selection, selected);
+  await quote.click();
+  await nextFrame(page);
+  observation.selectionOnly = await input.textContent() === withFull + quoted(selected);
+  assert.ok(observation.selectionOnly, '有选区时只追加所选片段');
+  observation.readsAfter = reads.length;
+  assert.deepEqual(reads, failFirst ? [target, target] : [target]);
+  await context.close();
+}
 try {
   if (!usageOnly) {
   for (const viewport of [{ width: 402, height: 874 }, { width: 874, height: 402 }, { width: 1280, height: 900 }]) {
@@ -495,6 +603,8 @@ try {
     assert.deepEqual(reads, [target, target]);
     results.push({ feature: 'return-after-detail-retry', viewport, desktop, before, after, reads: reads.length, passed: true });
     await context.close();
+    await checkReplyBeforeDetail(viewport, desktop, false);
+    await checkReplyBeforeDetail(viewport, desktop, true);
   }
   for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }]) {
     const context = await browser.newContext({ viewport, reducedMotion: 'reduce', serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] });
@@ -1158,7 +1268,7 @@ try {
     await context.close();
   }
 } finally {
-  fs.writeFileSync(path.join(output, 'usage-streaming-report.json'), JSON.stringify({ results, errors }, null, 2));
+  fs.writeFileSync(path.join(output, 'usage-streaming-report.json'), JSON.stringify({ results, errors, replyBeforeDetail }, null, 2));
   await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
 }
 assert.deepEqual(errors, []);
