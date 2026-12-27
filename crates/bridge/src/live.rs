@@ -576,7 +576,11 @@ impl LiveState {
         let permission = self.permission_state();
         thread["permissionMode"] = permission["sandboxType"].clone();
         thread["permissionProfile"] = permission["profile"].clone();
-        json!({"connection":"live","thread":thread,"turns":self.turns,"interactions":self.pending()})
+        let mut snapshot = json!({"connection":"live"});
+        snapshot["thread"] = thread;
+        snapshot["turns"] = Value::Array(self.turns.clone());
+        snapshot["interactions"] = Value::Array(self.pending());
+        snapshot
     }
 }
 

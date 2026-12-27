@@ -2113,7 +2113,7 @@ fn merge_native_snapshot(mut history: Value, mut payload: Value) -> Value {
     for entry in &mut interactions {
         entry["skipSupported"] = json!(false);
     }
-    history["interactions"] = json!(interactions);
+    history["interactions"] = Value::Array(interactions);
     history["turns"] = Value::Array(turns);
     history["connection"] = json!("live");
     // 沿用旧客户端识别原生桌面快照及首轮回执的协议值。
