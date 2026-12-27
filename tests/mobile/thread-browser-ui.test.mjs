@@ -4,11 +4,14 @@ import { readFileSync } from 'node:fs';
 import { compileScript, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
+import { navigationMessages } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/threads/ThreadBrowser.vue', import.meta.url), 'utf8');
 const script = compileScript(parse(source).descriptor, { id: 'thread-browser-test' }).content;
 const compiled = ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 const entries = (count = 500) => Array.from({ length: count }, (_, index) => ({ id: 'chat-' + index, title: '聊天 ' + index }));
+
+class RowFocusEvent extends Event {}
 
 function rowButton(index) {
   return Object.assign(new EventTarget(), {
@@ -16,7 +19,7 @@ function rowButton(index) {
     dataset: { rowIndex: String(index) },
     focus() {
       document.activeElement = this;
-      this.dispatchEvent(new Event('focus'));
+      this.dispatchEvent(new RowFocusEvent('focus'));
     },
   });
 }
@@ -24,21 +27,23 @@ function rowButton(index) {
 function fixture(t, overrides = {}) {
   const previous = globalThis.document;
   globalThis.document = { body: {}, activeElement: null };
-  const catalog = { visiblePinIndex: thread => thread.pinnedIndex, threads: vue.shallowRef(entries()), nextCursor: vue.ref('next'), loading: vue.ref(false), error: vue.ref(''), stale: vue.ref(false), pending: vue.ref(), position: vue.ref(0), resetVersion: vue.ref(0),
+  const catalog = { visiblePinIndex: thread => thread.pinnedIndex, threads: vue.shallowRef(entries()), statuses: vue.shallowRef(),
+    nextCursor: vue.ref('next'), loading: vue.ref(false), error: vue.ref(''), stale: vue.ref(false), pending: vue.ref(), position: vue.ref(0), resetVersion: vue.ref(0),
     load() { loaded++; }, refresh() { refreshed++; }, setBrowsing() {}, applyPending() {} };
   let loaded = 0, refreshed = 0;
   const emitted = [];
+  let resize;
   const module = { exports: {} };
-  new Function('require', 'module', 'exports', 'ResizeObserver', compiled)(name => name === 'vue'
+  new Function('require', 'module', 'exports', 'ResizeObserver', 'FocusEvent', 'window', compiled)(name => name === 'vue'
     ? { ...vue, onMounted() {} } : name === './useThreadCatalog' ? { threadActive: () => false, relativeTime: () => '' } : {},
-  module, module.exports, class { observe() {} disconnect() {} });
+  module, module.exports, class { constructor(callback) { resize = callback; } observe() {} disconnect() {} }, RowFocusEvent, { innerWidth: 1280, innerHeight: 900 });
   const scope = vue.effectScope();
   const componentProps = vue.shallowReactive({ catalog, active: true, projects: [], ...overrides });
   const app = scope.run(() => module.exports.default.setup(componentProps, { expose() {}, emit: (...args) => emitted.push(args) }));
   const element = { scrollTop: 0, clientHeight: 520, get scrollHeight() { return app.rows.value.length * app.rowHeight.value; }, contains() { return false; } };
   app.list.value = element;
   t.after(() => { scope.stop(); globalThis.document = previous; });
-  return { app, props: componentProps, catalog, element, emitted, loaded: () => loaded, refreshed: () => refreshed };
+  return { app, props: componentProps, catalog, element, emitted, loaded: () => loaded, refreshed: () => refreshed, resize: () => resize?.() };
 }
 
 test('500条聊天只渲染可见窗口，手动靠近末尾才补页', async t => {
@@ -99,6 +104,104 @@ test('列表深处预览和打开管理只读取渲染窗口内的聊天编号',
   f.app.manage(threads[index], { currentTarget: rowButton(index) });
   assert.equal(f.emitted[0][1], threads[index]);
   assert.ok(reads <= f.app.visibleRows.value.length, '不从目录开头扫描到第 4201 条');
+});
+
+test('键盘预览移出旧行不取消，同条提问更正时原位更新，实际滚动或切换目录时收起', async t => {
+  const selectedId = 'chat-1';
+  const history = text => [{ id: 'turn', items: [{ id: 'question', type: 'userMessage', content: [{ type: 'text', text }] }] }];
+  const turns = vue.shallowRef(history('原提问'));
+  const f = fixture(t, {
+    desktop: true, selectedId,
+    recentQuestion: id => id === selectedId ? navigationMessages(turns.value, false).at(-1)?.text : undefined,
+  });
+  await vue.nextTick();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const previousRow = rowButton(0);
+  const target = rowButton(1);
+  target.matches = selector => selector === ':focus-visible' && document.activeElement === target;
+  target.getBoundingClientRect = () => ({ right: 280, top: 64 });
+  target.addEventListener('focus', event => f.app.schedulePreview(event, 'chat-1'));
+  f.element.querySelector = () => target;
+  async function moveFocus() {
+    previousRow.focus();
+    await f.app.focusRow(1);
+    assert.equal(document.activeElement, target);
+  }
+
+  await moveFocus();
+  f.app.leavePreview({ currentTarget: previousRow });
+  f.app.onScroll();
+  assert.equal(f.app.preview.value, undefined);
+  t.mock.timers.tick(1000);
+  assert.equal(f.app.previewThread.value?.id, selectedId, '移出旧行和同位置通知保留新行计时器');
+
+  const preview = f.app.preview.value;
+  const questions = [];
+  t.after(vue.watch(f.app.latestQuestion, question => questions.push(question), { immediate: true }));
+  turns.value = history('更正后的提问');
+  f.catalog.threads.value = f.catalog.threads.value.with(1, { ...f.catalog.threads.value[1] });
+  await vue.nextTick();
+  assert.deepEqual(questions, ['原提问', '更正后的提问'], '上次阅读无需等待下一次预览');
+  assert.equal(f.app.previewThread.value, f.catalog.threads.value[1]);
+  assert.equal(document.activeElement, target);
+  t.mock.timers.tick(1000);
+  assert.equal(f.app.preview.value, preview, '同一条消息更正不重启预览');
+
+  f.element.scrollTop = 8;
+  f.app.onScroll();
+  assert.equal(f.app.preview.value, undefined, '真实滚动收起已显示的预览');
+
+  await moveFocus();
+  f.element.scrollTop = 16;
+  f.app.onScroll();
+  t.mock.timers.tick(1000);
+  assert.equal(f.app.preview.value, undefined, '真实滚动取消未显示的预览');
+
+  await moveFocus();
+  f.catalog.resetVersion.value++;
+  await vue.nextTick();
+  t.mock.timers.tick(1000);
+  assert.equal(f.app.preview.value, undefined, '目录切换时旧按钮即使仍连接也不再预览');
+});
+
+test('返回普通列表保留中段位置，按新提示打开待回答聊天而不应用待定排序', async t => {
+  const f = fixture(t, { desktop: true });
+  await vue.nextTick();
+  const threads = f.catalog.threads.value;
+  const index = 250;
+  const top = index * f.app.rowHeight.value;
+  f.element.scrollTop = top;
+  f.app.onScroll();
+  f.catalog.statuses.value = new Map([[threads[index].id, '待回答']]);
+  const offset = index - f.app.start.value;
+  assert.equal(f.app.displayRows.value[offset].attention, '待回答');
+
+  f.props.active = false;
+  f.props.selectedId = threads[index + 2].id;
+  await vue.nextTick();
+  f.element.scrollTop = 0;
+  // 目录保留浏览顺序，最新快照中待回答的聊天已排到最前。
+  const waiting = { ...threads[index + 1], title: '需要确认的新问题' };
+  const current = threads.slice();
+  current[index + 1] = waiting;
+  f.catalog.threads.value = current;
+  f.catalog.statuses.value = new Map([[waiting.id, '待回答']]);
+  f.catalog.pending.value = { threads: [waiting, ...current.filter(thread => thread !== waiting)] };
+  f.catalog.applyPending = () => assert.fail('返回列表不能自动应用新顺序');
+  await vue.nextTick();
+  f.props.active = true;
+  await vue.nextTick();
+  await vue.nextTick();
+
+  assert.equal(f.element.scrollTop, top);
+  assert.equal(f.app.showUpdate.value, true);
+  const rows = f.app.displayRows.value;
+  assert.equal(rows[offset].thread.id, threads[index].id);
+  assert.equal(rows[offset].attention, undefined);
+  assert.equal(rows[offset + 1].attention, '待回答');
+  assert.deepEqual(f.emitted, []);
+  f.app.select(rows[offset + 1].thread);
+  assert.deepEqual(f.emitted, [['select', waiting]]);
 });
 
 test('应用更新回顶后立即核对浏览状态，不等待下一次滚动事件', async t => {
@@ -204,6 +307,155 @@ test('键盘越过视口只滚动缺失部分，极矮窗口对齐行首，切�
   assert.equal(document.activeElement, filter, '等待虚拟窗口更新时用户已转到筛选按钮');
 });
 
+test('窗口缩短时保留原键盘焦点行，主动滚动或移焦不回跳', async t => {
+  const f = fixture(t, { desktop: true });
+  await vue.nextTick();
+  const focused = rowButton(15);
+  const focusedRows = [focused];
+  f.element.contains = target => focusedRows.includes(target);
+  focused.matches = selector => selector === ':focus-visible';
+  focused.focus();
+  f.element.clientHeight = 96;
+  f.resize();
+  assert.equal(f.element.scrollTop, 416, '缩短窗口后把原视口末行滚到完整可见');
+  assert.equal(f.app.visibleRows.value.some(row => row?.id === 'chat-15'), true, '原焦点行仍在虚拟窗口');
+
+  const next = rowButton(16);
+  focusedRows.push(next);
+  next.matches = selector => selector === ':focus-visible';
+  f.element.querySelector = selector => selector === '[data-row-index="16"]' ? next : null;
+  f.app.resultKeys({ key: 'ArrowDown', currentTarget: focused, preventDefault() {} }, f.catalog.threads.value[15]);
+  await vue.nextTick();
+  assert.equal(document.activeElement, next, '缩短后方向键仍进入下一条聊天');
+  assert.equal(f.element.scrollTop, 448, '下一条聊天只补齐缺失的滚动距离');
+
+  f.element.clientHeight = 160;
+  f.app.onScroll();
+  f.element.scrollTop = 320;
+  f.app.onScroll();
+  f.element.clientHeight = 96;
+  f.resize();
+  assert.equal(f.element.scrollTop, 320, '用户主动滚走焦点行后缩窗不抢回位置');
+
+  const other = {};
+  document.activeElement = other;
+  f.element.scrollTop = 0;
+  f.app.onScroll();
+  f.element.clientHeight = 160;
+  f.app.onScroll();
+  f.element.clientHeight = 96;
+  f.resize();
+  assert.equal(f.element.scrollTop, 0, '焦点移到其他控件后缩窗不回滚列表');
+
+  const mouseFocused = rowButton(4);
+  focusedRows.push(mouseFocused);
+  mouseFocused.matches = () => false;
+  mouseFocused.focus();
+  f.element.scrollTop = 0;
+  f.element.clientHeight = 160;
+  f.app.onScroll();
+  f.element.clientHeight = 96;
+  f.resize();
+  assert.equal(f.element.scrollTop, 0, '鼠标焦点不因缩窗抢回滚动位置');
+});
+
+test('缩窗回调前从原视口末行按 Home，首行保持可见并获得焦点', async t => {
+  const f = fixture(t, { desktop: true });
+  await vue.nextTick();
+  const threads = f.catalog.threads.value;
+  const lastVisible = rowButton(15);
+  const first = rowButton(0);
+  for (const button of [lastVisible, first]) button.matches = selector => selector === ':focus-visible';
+  f.element.contains = target => target === lastVisible || target === first;
+  f.element.querySelector = selector => selector === '[data-row-index="0"]' && f.app.start.value === 0 ? first : null;
+  lastVisible.focus();
+
+  function assertFirstFocused() {
+    assert.equal(f.element.scrollTop, 0);
+    assert.equal(f.app.visibleRows.value[0], threads[0]);
+    assert.equal(document.activeElement, first);
+  }
+
+  // Home 无需改变滚动位置，此时尺寸通知还没到，原末行仍持焦。
+  f.element.clientHeight = 96;
+  f.app.resultKeys({ key: 'Home', currentTarget: lastVisible, preventDefault() {} }, threads[15]);
+  await vue.nextTick();
+  assertFirstFocused();
+  assert.equal(f.app.visibleRows.value.includes(threads[15]), false, '按键定位已按新高度更新虚拟窗口');
+  f.resize();
+  await vue.nextTick();
+  assertFirstFocused();
+});
+
+test('深处持焦行分段缩到不足一行再恢复，手动滚走后仅在恢复至近底时补页', async t => {
+  const f = fixture(t, { desktop: true });
+  await vue.nextTick();
+  const index = 475;
+  const focused = rowButton(index);
+  focused.matches = selector => selector === ':focus-visible';
+  f.element.contains = target => target === focused;
+  f.element.querySelector = selector => selector === '[data-row-index="' + index + '"]' ? focused : null;
+  assert.ok(await f.app.focusRow(index));
+
+  const rowTop = index * f.app.rowHeight.value;
+  const rowBottom = rowTop + f.app.rowHeight.value;
+  function resize(height, expectedTop) {
+    f.element.clientHeight = height;
+    f.resize();
+    assert.equal(f.element.scrollTop, expectedTop);
+    assert.equal(f.catalog.position.value, expectedTop);
+    assert.ok(f.app.visibleRows.value.includes(f.catalog.threads.value[index]));
+    assert.equal(document.activeElement, focused);
+  }
+
+  resize(96, rowBottom - 96);
+  resize(48, rowBottom - 48);
+  resize(24, rowTop);
+  resize(12, rowTop);
+  resize(520, rowTop);
+  assert.equal(f.loaded(), 0, '恢复后距底部仍有 280px');
+
+  f.element.scrollTop = rowBottom - 520;
+  f.app.onScroll();
+  resize(256, rowBottom - 256);
+  // 上一段定位的滚动事件先到，不能在缩窗回调前就把原行移出虚拟窗口。
+  f.element.clientHeight = 24;
+  f.app.onScroll();
+  assert.ok(f.app.visibleRows.value.includes(f.catalog.threads.value[index]));
+  assert.equal(f.element.scrollTop, rowTop);
+  resize(24, rowTop);
+
+  resize(96, rowTop);
+  // 向下滚过四行，原按钮还在虚拟窗口的预留行内，但已离开视口。
+  const manualTop = rowTop + 4 * f.app.rowHeight.value;
+  f.element.scrollTop = manualTop;
+  resize(48, manualTop);
+  f.app.onScroll();
+  resize(24, manualTop);
+  resize(12, manualTop);
+  f.props.active = false;
+  await vue.nextTick();
+  f.element.clientHeight = 520;
+  f.resize();
+  f.element.scrollTop = 0;
+  f.app.onScroll();
+  assert.equal(f.loaded(), 0, '列表隐藏时恢复高度不补页');
+  assert.equal(f.catalog.position.value, manualTop);
+  f.element.clientHeight = 432;
+  f.props.active = true;
+  await vue.nextTick();
+  await vue.nextTick();
+  assert.equal(f.element.scrollTop, manualTop, '重新激活时恢复手动位置');
+  resize(432, manualTop);
+  assert.equal(f.loaded(), 0, '距底部恰好 240px 时还不补页');
+  resize(480, manualTop);
+  assert.equal(f.loaded(), 1, '距底部只剩 192px 时补页');
+  f.catalog.loading.value = true;
+  resize(520, manualTop);
+  f.app.onScroll();
+  assert.equal(f.loaded(), 1, '补页在途时继续恢复高度和收到滚动事件都不重复加载');
+});
+
 test('补页插入首个置顶分组后，旧行号仍存在也不能聚焦另一条聊天', async t => {
   const f = fixture(t);
   await vue.nextTick();
@@ -252,14 +504,20 @@ test('连续换词时旧结果停在当前虚拟窗口，清空后回到顶部',
     f.element.scrollTop = top;
     f.app.onScroll();
     const first = f.app.visibleRows.value[0];
+    if (!f.catalog.stale.value) {
+      f.catalog.statuses.value = new Map([[first.id, '待审批']]);
+      assert.equal(f.app.displayRows.value[0].attention, '待审批');
+    }
     f.props.query += '新';
+    f.catalog.statuses.value = undefined;
     f.catalog.stale.value = true;
     f.catalog.position.value = 0;
     f.catalog.resetVersion.value++;
     await vue.nextTick();
     assert.equal(f.element.scrollTop, top);
     assert.equal(f.catalog.position.value, top);
-    assert.equal(f.app.visibleRows.value[0], first);
+    assert.equal(f.app.displayRows.value[0].thread, first);
+    assert.equal(f.app.displayRows.value[0].attention, undefined, '换词保留旧行时撤回上次确认的待审批提示');
   }
   f.props.query = '';
   f.catalog.stale.value = false;

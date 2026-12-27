@@ -247,6 +247,7 @@ try {
       const list = page.locator('.navigation-pane .browser-list');
       const firstRow = list.locator('.browser-thread').first();
       const focusedRow = list.locator('.browser-thread:focus');
+      const preview = page.locator('.thread-preview');
       const statusBar = page.locator('.navigation-pane .catalog-status-bar');
       const applyOrder = statusBar.locator('.catalog-update');
       const archiveLabel = statusBar.getByText('已归档', { exact: true });
@@ -305,6 +306,12 @@ try {
         await checkRetryFocus();
         const retryTop = await scrollTop();
         assert.ok(retryTop > 0, '重试等待期间不回顶');
+        if (desktop && !input) {
+          await preview.getByText(last, { exact: true }).waitFor();
+          await page.keyboard.press('ArrowDown');
+          await checkFocusedRow(list, last);
+          assert.deepEqual(await preview.locator('strong').allTextContents(), [last], '已在末行时继续向下不打断预览');
+        }
         const nextRow = list.locator('[data-row-index="' + loaded + '"]');
         if (entry === 'pc') {
           // 普通网页上先往回读一行，重试快照同时把首条聊天置顶。
@@ -329,6 +336,7 @@ try {
         state[gate] = undefined;
         await checkRetryFocus();
         assert.equal(await scrollTop(), retryTop, '补页成功后保留回焦时的阅读位置');
+        if (desktop && !input) assert.deepEqual(await preview.locator('strong').allTextContents(), [last], '追加新页不打断原末行预览');
         await page.keyboard.press('ArrowDown');
         await checkFocusedRow(list, matches[input ? 0 : loaded].title);
         if (input) {
@@ -460,7 +468,9 @@ try {
       assert.equal(await page.locator('.navigation-pane .thread-attention').count(), 1);
       if (desktop) {
         await waitingRow.hover();
-        await page.locator('.thread-preview').getByText('待审批', {exact:true}).waitFor();
+        await preview.getByText('待审批', { exact: true }).waitFor();
+        await statusBar.hover();
+        await preview.waitFor({ state: 'detached' });
         assert.equal(state.windows.length, result.firstScreen.subscriptions, '只读预览不重新加载目录');
         assert.equal(await waitingRow.getAttribute('aria-current'), null);
         assert.equal(await page.locator('.navigation-pane .catalog-row :is(time, .catalog-manage, small > span)').count(), 0);
@@ -842,8 +852,31 @@ try {
         await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button').filter({ hasText: '历史项目' }).click();
         await page.locator('.project-filter:focus').waitFor();
         await checkListEnds(list, '隔离聊天 451', '隔离聊天 500');
+        await preview.getByText('隔离聊天 451', { exact: true }).waitFor();
+        await page.keyboard.press('Home');
+        await checkFocusedRow(list, '隔离聊天 451');
+        assert.deepEqual(await preview.locator('strong').allTextContents(), ['隔离聊天 451'], '首行重复 Home 不打断预览');
+        await page.keyboard.press('Shift+Tab');
+        await preview.waitFor({ state: 'detached' });
+        assert.equal(await list.evaluate(el => el.scrollTop), 0, '首行离焦收起预览无需滚动');
+        await page.keyboard.press('Tab');
+        await checkFocusedRow(list, '隔离聊天 451');
+        await preview.getByText('隔离聊天 451', { exact: true }).waitFor();
+        // 指针停在原行，键盘先换行。分别在新预览等待中和显示后移出原行。
+        await firstRow.hover();
+        await page.keyboard.press('ArrowDown');
+        await statusBar.hover();
+        await checkFocusedRow(list, '隔离聊天 452');
+        await preview.getByText('隔离聊天 452', { exact: true }).waitFor();
+        await focusedRow.hover();
+        await page.keyboard.press('ArrowUp');
+        await preview.getByText('隔离聊天 451', { exact: true }).waitFor();
+        await statusBar.hover();
+        await checkFocusedRow(list, '隔离聊天 451');
+        assert.deepEqual(await preview.locator('strong').allTextContents(), ['隔离聊天 451'], '移出旧行不收起新焦点的预览');
         await focusedRow.press('Shift+F10');
         await management.waitFor();
+        assert.equal(await preview.count(), 0, '管理面板打开时收起键盘预览');
         await page.keyboard.press('Escape');
         await management.waitFor({ state: 'hidden' });
         await focusedRow.waitFor();
@@ -851,6 +884,9 @@ try {
         await page.getByRole('button', { name: '已归档', exact: true }).click();
         await checkListEnds(list, '归档隔离聊天 457', '归档隔离聊天 500');
         assert.equal(await list.locator('time, .catalog-manage, small > span').count(), 0);
+        await preview.getByText('归档隔离聊天 457', { exact: true }).waitFor();
+        await list.evaluate(el => { el.scrollTop = 16; });
+        await preview.waitFor({ state: 'detached' });
 
         // 移除首尾两条，剩余内容仍超出一屏，避免把内容收短误判为主动回顶。
         await page.keyboard.press('End');

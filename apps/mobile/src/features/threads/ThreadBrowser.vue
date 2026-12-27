@@ -64,6 +64,14 @@ const firstThreadIndex = computed(() => pinGroups.value ? 1 : 0);
 const start = computed(() => Math.max(0, Math.floor(scrollTop.value / rowHeight.value) - 5));
 const end = computed(() => Math.min(rows.value.length, Math.ceil((scrollTop.value + viewportHeight.value) / rowHeight.value) + 5));
 const visibleRows = computed(() => rows.value.slice(start.value, end.value));
+const displayRows = computed(() => {
+  const states = statuses.value;
+  return visibleRows.value.map(thread => {
+    const status = thread && states?.get(thread.id);
+    const executing = status === '执行中';
+    return { thread, executing, attention: executing ? undefined : status };
+  });
+});
 const waitingForQuery = computed(() => props.searchMode && !props.query?.trim());
 const preview = ref<{ id: string; left: number; top: number }>();
 const previewThread = computed(() => {
@@ -72,11 +80,17 @@ const previewThread = computed(() => {
 });
 const latestQuestion = computed(() => preview.value && props.recentQuestion?.(preview.value.id));
 let peekTimer: ReturnType<typeof setTimeout> | undefined;
+let previewTarget: HTMLElement | undefined;
 let warmUntil = 0;
 function hidePreview() {
   clearTimeout(peekTimer);
+  previewTarget = undefined;
   if (preview.value) warmUntil = performance.now() + 400;
   preview.value = undefined;
+}
+function leavePreview(event: PointerEvent) {
+  // 鼠标仍停在旧行时，键盘可能已为另一行安排或显示预览。
+  if (event.currentTarget === previewTarget) hidePreview();
 }
 function schedulePreview(event: PointerEvent | FocusEvent, id: string) {
   if (!compact.value || coarse.value || stale.value || !props.active) return;
@@ -85,13 +99,14 @@ function schedulePreview(event: PointerEvent | FocusEvent, id: string) {
   if (keyboard ? !target.matches(':focus-visible') : event.pointerType !== 'mouse' || event.buttons) return;
   if (preview.value?.id === id) return;
   hidePreview();
+  previewTarget = target;
   peekTimer = setTimeout(() => {
-    if (!target.isConnected || !props.active || !(keyboard ? target.matches(':focus-visible') : target.matches(':hover'))) return;
+    if (!target.isConnected || !props.active || !(keyboard ? target.matches(':focus-visible') : target.matches(':hover'))) return hidePreview();
     const rect = target.getBoundingClientRect();
     preview.value = { id, left: Math.max(8, Math.min(rect.right + 8, window.innerWidth - 308)), top: Math.min(rect.top, Math.max(8, window.innerHeight - 170)) };
   }, keyboard ? 200 : performance.now() < warmUntil ? 120 : 550);
 }
-watch([() => props.active, stale, resetVersion, () => props.selectedId], hidePreview);
+watch([() => props.active, stale, resetVersion, () => props.selectedId, rowHeight], hidePreview);
 onBeforeUnmount(hidePreview);
 let pressed = false;
 const composing = ref(false);
@@ -111,14 +126,33 @@ function scrollRowIntoView(element: HTMLElement, index: number) {
   else if (bottom > element.scrollTop + height) element.scrollTop = bottom - height;
 }
 function onScroll() {
-  hidePreview();
   const element = list.value;
-  if (!element || !props.active || !element.clientHeight) return;
-  scrollTop.value = element.scrollTop;
-  viewportHeight.value = element.clientHeight;
+  if (!element || !props.active) return;
+  const height = element.clientHeight;
+  if (!height) return;
+  // 上次定位的滚动通知可能先于缩窗回调读到新高度。位置已变时以用户滚动为准。
+  if (height < viewportHeight.value && element.scrollTop === scrollTop.value) {
+    const focused = document.activeElement as HTMLElement | null;
+    const index = Number(focused?.dataset?.rowIndex);
+    if (focused && element.contains(focused) && focused.matches(':focus-visible') && Number.isInteger(index)) {
+      const rowTop = index * rowHeight.value;
+      if (rowTop >= scrollTop.value && rowTop + rowHeight.value <= scrollTop.value + viewportHeight.value) {
+        scrollRowIntoView(element, index);
+        return syncViewport(element);
+      }
+    }
+  }
+  syncViewport(element, height);
+}
+function syncViewport(element: HTMLElement, height = element.clientHeight) {
+  // 按键定位和补页也会同步列表。位置未变时保留等待中或已显示的预览。
+  const top = element.scrollTop;
+  if (top !== scrollTop.value) hidePreview();
+  scrollTop.value = top;
+  viewportHeight.value = height;
   updateBrowsing();
   if (!waitingForQuery.value && !stale.value && !error.value && !loading.value && !props.catalog.retrying && nextCursor.value
-    && threads.value.length > 0 && element.scrollHeight - element.scrollTop - element.clientHeight < 240) void props.catalog.load();
+    && threads.value.length > 0 && element.scrollHeight - top - height < 240) void props.catalog.load();
 }
 function select(thread: DesktopThread) { if (!stale.value) emit('select', thread); }
 function manage(thread: DesktopThread, event: MouseEvent | KeyboardEvent) {
@@ -220,7 +254,7 @@ async function focusRow(index: number) {
   if (!element || !row) return false;
   const expectedFocus = document.activeElement;
   scrollRowIntoView(element, index);
-  onScroll();
+  if (props.active && element.clientHeight) syncViewport(element);
   await nextTick();
   if (document.activeElement !== expectedFocus && document.activeElement !== document.body) return true;
   if (!props.active || stale.value || rows.value[index]?.id !== row.id) return false;
@@ -233,9 +267,13 @@ watch(list, (element, _, cleanup) => {
   let positioned = false;
   function measure() {
     if (!element || !props.active || !element.clientHeight) return;
+    if (preview.value) hidePreview();
     // 手机搜索弹层刚挂载时还不可见，等列表有真实高度再恢复原位置。
-    if (!positioned) { element.scrollTop = scrollTop.value; positioned = true; }
-    onScroll();
+    if (!positioned) {
+      element.scrollTop = scrollTop.value;
+      positioned = true;
+      syncViewport(element);
+    } else onScroll();
   }
   const observer = new ResizeObserver(measure); observer.observe(element);
   measure(); cleanup(() => observer.disconnect());
@@ -267,7 +305,12 @@ watch([resetVersion, stale, () => stale.value && !!error.value], () => {
 watch([() => threads.value.length, rowHeight], () => { if (props.active) void nextTick(onScroll); });
 watch(() => props.active, active => {
   if (!active) { pressed = false; return; }
-  void nextTick(() => { if (list.value) list.value.scrollTop = scrollTop.value; onScroll(); });
+  void nextTick(() => {
+    const element = list.value;
+    if (!element || !props.active) return;
+    element.scrollTop = scrollTop.value;
+    if (element.clientHeight) syncViewport(element);
+  });
 });
 onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.focus({ preventScroll: true }); });
 </script>
@@ -302,20 +345,20 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
       <p v-if="waitingForQuery" class="browser-status">输入聊天名称</p>
       <!-- 保持虚拟列表总高度，避免替换可见行时浏览器把滚动位置截短。 -->
       <nav v-else aria-label="聊天列表" :class="{ 'results-stale': stale }" :inert="stale" :style="{ height: rows.length * rowHeight + 'px', paddingTop: start * rowHeight + 'px' }">
-        <template v-for="(thread, index) in visibleRows" :key="thread?.id ?? 'pinned-heading'">
+        <template v-for="({ thread, executing, attention }, index) in displayRows" :key="thread?.id ?? 'pinned-heading'">
           <button v-if="!thread" type="button" class="pinned-heading" :aria-expanded="pinnedOpen !== false" @click="emit('update:pinnedOpen', pinnedOpen === false)"><span><Pin v-if="desktop" aria-hidden="true" />置顶</span><component :is="desktop ? ChevronRight : ArrowRight" :class="{ expanded: pinnedOpen !== false }" aria-hidden="true" /></button>
           <div v-else class="catalog-row" :class="{ 'last-pin': desktop && pinnedOpen !== false && start + index === pinGroups?.pinned.length }">
-            <button type="button" :data-row-index="start + index" :class="['thread-button', 'browser-thread', { selected: desktop && selectedId === thread.id }]" :aria-current="desktop && selectedId === thread.id ? 'true' : undefined" :aria-description="desktop && thread.isUnread ? '有未读回复' : undefined" :aria-keyshortcuts="canManageWithKeyboard ? 'Shift+F10 ContextMenu' : undefined" :title="!compact || coarse ? thread.title : undefined" @pointermove="schedulePreview($event, thread.id)" @focus="schedulePreview($event, thread.id)" @pointerleave="hidePreview" @blur="hidePreview" @pointerdown="hidePreview" @contextmenu.prevent="manage(thread, $event)" @keydown="resultKeys($event, thread)" @click="select(thread)">
+            <button type="button" :data-row-index="start + index" :class="['thread-button', 'browser-thread', { selected: desktop && selectedId === thread.id }]" :aria-current="desktop && selectedId === thread.id ? 'true' : undefined" :aria-description="desktop && thread.isUnread ? '有未读回复' : undefined" :aria-keyshortcuts="canManageWithKeyboard ? 'Shift+F10 ContextMenu' : undefined" :title="!compact || coarse ? thread.title : undefined" @pointermove="schedulePreview($event, thread.id)" @focus="schedulePreview($event, thread.id)" @pointerleave="leavePreview" @blur="hidePreview" @pointerdown="hidePreview" @contextmenu.prevent="manage(thread, $event)" @keydown="resultKeys($event, thread)" @click="select(thread)">
               <ChatDotRound v-if="!desktop" class="browser-thread-icon" aria-hidden="true" />
               <span class="browser-thread-copy">
                 <span class="thread-title">{{ thread.title || '未命名聊天' }}</span>
-                <small v-if="showProject || attentionIds?.has(thread.id)">
-                  <strong v-if="attentionIds?.has(thread.id)" class="thread-attention" :class="{ approval: statuses?.get(thread.id) === '待审批' }">{{ statuses?.get(thread.id) }}</strong>
+                <small v-if="showProject || attention">
+                  <strong v-if="attention" class="thread-attention" :class="{ approval: attention === '待审批' }">{{ attention }}</strong>
                   <span v-if="showProject">{{ projectLabels.get(thread.projectId || '') || '未分配项目' }}</span>
                 </small>
               </span>
               <span class="browser-thread-detail">
-                <span v-if="statuses?.get(thread.id) === '执行中'" class="thread-executing" title="执行中"><LoaderCircle v-if="desktop" class="is-spin" :size="14" aria-hidden="true" /><span :class="{ 'sr-only': desktop }">执行中</span></span>
+                <span v-if="executing" class="thread-executing" title="执行中"><LoaderCircle v-if="desktop" class="is-spin" :size="14" aria-hidden="true" /><span :class="{ 'sr-only': desktop }">执行中</span></span>
                 <span v-if="!desktop && thread.isUnread" class="thread-unread" title="有未读回复"><span class="sr-only">有未读回复</span></span>
                 <time v-if="!compact && thread.updatedAt">{{ relativeTime(thread.updatedAt) }}</time>
               </span>
