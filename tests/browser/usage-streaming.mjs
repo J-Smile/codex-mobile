@@ -503,14 +503,28 @@ try {
     await page.locator('#md-window-79').waitFor();
     assert.equal(await page.locator('#md-window-0').count(), 0);
     const historyRoute = Promise.withResolvers(), detailRoute = Promise.withResolvers();
-    await page.route(/\/history\?/, route => historyRoute.resolve(route), { times: 1 });
+    let historyRequests = 0;
+    await page.route(/\/history\?/, route => {
+      if (++historyRequests === 1) return route.fulfill({ status: 503, json: { message: '历史暂不可用' } });
+      historyRoute.resolve(route);
+    });
     await page.route(/\/item\?itemId=window-39&/, route => detailRoute.resolve(route), { times: 1 });
-    await page.getByRole('button', { name: '加载更早的消息', exact: true }).click();
+    const older = page.locator('.older-button');
+    await older.focus();
+    await page.keyboard.press('Enter');
+    await page.getByRole('button', { name: '重试加载历史消息', exact: true }).waitFor();
+    assert.ok(await older.evaluate(button => button === document.activeElement && !button.hasAttribute('aria-disabled')), '失败后原位重试');
+    await page.keyboard.press('Space');
     await page.getByRole('button', { name: '加载中…', exact: true }).waitFor();
+    assert.ok(await older.evaluate(button => button === document.activeElement && button.getAttribute('aria-disabled') === 'true'));
+    await page.keyboard.press('Enter');
+    await older.click({ force: true });
     const suffix = '\n\n' + '请求历史期间仍在输出。\n\n'.repeat(16) + '尾部已增长';
     stream.write('event: update\ndata: ' + JSON.stringify({ connection: 'live',
       textAppends: [{ turnId: 'window-turn', itemId: items[79].id, offset: items[79].text.length, text: suffix }] }) + '\n\n');
     await page.locator('#md-window-79').getByText('尾部已增长', { exact: true }).waitFor();
+    const input = page.getByRole('textbox', { name: '消息内容', exact: true });
+    if (viewport.width === 402) await input.focus();
     const reading = page.locator('#md-window-46');
     await reading.evaluate(row => {
       const list = row.closest('.conversation-scroll');
@@ -530,7 +544,16 @@ try {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const afterDetails = await readingOffset();
     assert.ok(Math.abs(afterDetails - beforePage) <= 2, '较早消息异步完成排版后仍保持同一行的偏移');
-    const input = page.getByRole('textbox', { name: '消息内容', exact: true });
+    assert.equal(historyRequests, 2, '在途键盘和点击操作不能再次请求历史');
+    if (viewport.width === 402) {
+      assert.ok(await input.evaluate(el => el === document.activeElement), '等待期间移到输入框后不抢回焦点');
+    } else {
+      const list = page.locator('.conversation-scroll');
+      assert.ok(await list.evaluate(el => el === document.activeElement), '末页移除按钮后正文接住焦点');
+      const top = await list.evaluate(el => el.scrollTop);
+      await page.keyboard.press('PageUp');
+      await page.waitForFunction(previous => document.querySelector('.conversation-scroll').scrollTop < previous, top);
+    }
     await input.fill('翻页后保留的草稿');
     stream.write('event: update\ndata: ' + JSON.stringify({ connection: 'live', thread,
       turns: [{ id: 'window-turn', status: 'completed', itemsPartial: true, itemOrder: items.slice(40).map(item => item.id) }],

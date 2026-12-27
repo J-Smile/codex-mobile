@@ -468,6 +468,11 @@ const createdThread = useCreatedThread(submissions, () => selectedId.value, () =
 const firstTurnPending = createdThread.firstTurnPending;
 const shell = ref<HTMLElement>();
 const scroller = ref<HTMLElement>();
+function focusAfterHistoryButton({ el, key }: VNode) {
+  if (!historyRequest || key !== selectedId.value || view.value !== 'chat' || usagePresented.value || document.activeElement !== el) return;
+  // 末页移除按钮前交接焦点，补页后的阅读位置仍由原锚点恢复。
+  scroller.value?.focus({ preventScroll: true });
+}
 const navigatorPanel = ref<InstanceType<typeof ConversationNavigator>>();
 const pendingPanel = ref<InstanceType<typeof PendingInteractions>>();
 const returnPlace = shallowRef<ConversationReadingPlace | 'latest'>();
@@ -2838,7 +2843,7 @@ onUnmounted(() => {
       <ConversationNavigator v-if="selectedId && view === 'chat' && !usagePresented" :key="selectedId" ref="navigatorPanel"
         :desktop="desktopWorkspace" :turns="turns" :resolve="resolveLoadedItem" :more="!!historyCursor" :loading="loadingHistory" :error="historyError"
         :reading-turn="stickToBottom ? turns.at(-1)?.id : readingTurn" :can-return="!!returnPlace" @locate="locateMessage" @back="returnToReading" @older="loadOlder()" />
-      <div ref="scroller" class="conversation-scroll" @scroll.passive="onScroll" @wheel.passive="beginReadingScroll" @pointerdown.passive="releaseHistoryAnchor" @touchmove.passive="beginReadingScroll" @keydown="beginReadingScroll" @click="openConversationLink">
+      <div ref="scroller" class="conversation-scroll" tabindex="-1" role="region" aria-label="对话正文" @scroll.passive="onScroll" @wheel.passive="beginReadingScroll" @pointerdown.passive="releaseHistoryAnchor" @touchmove.passive="beginReadingScroll" @keydown="beginReadingScroll" @click="openConversationLink">
         <ImagePreview :key="selectedId" class="conversation" :class="{ 'conversation-empty-layout': newChat || (!turns.length && !visiblePending.length && !currentMessageReceipt && !loadingInitial) }">
           <Transition name="welcome" appear>
             <section v-if="newChat" :key="selectedProjectId" class="new-chat-intro">
@@ -2849,7 +2854,9 @@ onUnmounted(() => {
           </Transition>
           <template v-if="!newChat">
             <p v-if="historyError" class="error-text small" role="alert">历史消息加载失败。{{ historyError }}</p>
-            <button v-if="historyCursor || historyError || loadingHistory" type="button" class="older-button" :disabled="loadingHistory" @click="loadOlder()">{{ loadingHistory ? '加载中…' : historyError ? '重试加载历史消息' : '加载更早的消息' }}</button>
+            <button v-if="historyCursor || historyError || loadingHistory" :key="selectedId" type="button" class="older-button"
+              :aria-disabled="loadingHistory || undefined" :style="loadingHistory ? { cursor: 'default', opacity: 0.4 } : undefined"
+              @keydown.space.stop @click="!loadingHistory && loadOlder()" @vue:before-unmount="focusAfterHistoryButton">{{ loadingHistory ? '加载中…' : historyError ? '重试加载历史消息' : '加载更早的消息' }}</button>
             <div v-if="(loadingInitial || streamStatus === 'connecting' || (streamStatus === 'disconnected' && !showDisconnect)) && !turns.length && !visiblePending.length && !currentMessageReceipt" class="conversation-loading" role="status">
               <span class="sr-only">正在读取对话…</span>
               <div class="conversation-skeleton" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
