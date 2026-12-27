@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createRenderer, nextTick } from 'vue';
+import { createRenderer, nextTick, shallowRef } from 'vue';
 import { useComposerMenu } from '../../apps/mobile/src/features/composer/useComposerMenu.ts';
 
-test('原生关闭后跳过待执行的视口测量，重开和 Escape 只跟随当前入口', async t => {
+test('重开和 Escape 只跟随当前入口，换位移出队列时关闭，关闭后跳过视口测量', async t => {
   class Scroller extends EventTarget {
+    clientTop = 0;
+    clientHeight = 844;
     contains(button) { return button === this.child; }
     getBoundingClientRect() { return { left: 0, top: 0, right: 390, bottom: 844 }; }
   }
@@ -26,12 +28,14 @@ test('原生关闭后跳过待执行的视口测量，重开和 Escape 只跟随
   }
 
   let controls;
-  const renderer = createRenderer({ createComment: () => ({}), insert() {}, remove() {} });
+  const viewport = shallowRef();
+  const host = {};
+  const renderer = createRenderer({ createComment: () => ({}), insert() {}, remove() {}, parentNode: () => host, nextSibling: () => null });
   const app = renderer.createApp({ setup() {
-    controls = useComposerMenu();
+    controls = useComposerMenu(viewport);
     return () => null;
   } });
-  app.mount({});
+  const component = app.mount(host);
   let visible = false;
   const events = [];
   const writes = [];
@@ -102,6 +106,44 @@ test('原生关闭后跳过待执行的视口测量，重开和 Escape 只跟随
     scroller.dispatchEvent(new Event('scroll'));
     assert.equal(visible, false);
     assert.deepEqual(events.slice(-2), ['focus', 'close'], '滑出区域自动关闭时不主动回焦');
+
+    viewport.value = {
+      clientTop: 1, clientHeight: 44,
+      getBoundingClientRect: () => ({ left: 0, top: 400, right: 390, bottom: 446 }),
+    };
+    top = 401;
+    controls.showMenu(button);
+    await nextTick();
+    top = 421;
+    component.$forceUpdate();
+    await nextTick();
+    assert.equal(visible, true, '入口仍有部分可见时跟随原消息');
+    assert.match(style.top, /275px\)$/);
+    top = 445;
+    component.$forceUpdate();
+    await nextTick();
+    assert.equal(visible, false, '没有滚动事件，入口只与底边框重叠时仍应关闭');
+    assert.deepEqual(events.slice(-2), ['focus', 'close']);
+    top = 357;
+    controls.showMenu(button);
+    assert.deepEqual(events.slice(-2), ['open', 'close'], '入口只与顶边框重叠时不聚焦菜单项');
+
+    top = 401;
+    for (const state of [{ disabled: true }, { isConnected: false }]) {
+      const trigger = { ...button };
+      controls.showMenu(trigger);
+      await nextTick();
+      const before = measurements;
+      Object.assign(trigger, state);
+      component.$forceUpdate();
+      await nextTick();
+      assert.equal(visible, false);
+      assert.deepEqual(events.slice(-2), ['focus', 'close'], '禁用或移除入口时关闭菜单');
+      const count = events.length;
+      controls.showMenu(trigger);
+      assert.equal(events.length, count, '不可用的原入口不能重新打开');
+      assert.equal(measurements, before, '禁用或移除后不再读取入口位置');
+    }
   } finally {
     app.unmount();
   }

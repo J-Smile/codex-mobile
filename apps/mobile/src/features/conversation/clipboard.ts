@@ -10,10 +10,15 @@ export async function copyText(text: string) {
   input.setAttribute('readonly', '');
   input.style.position = 'fixed';
   input.style.opacity = '0';
-  document.body.append(input);
-  input.select();
-  const copied = document.execCommand('copy');
-  input.remove();
-  previous?.focus();
-  if (!copied) throw new Error('复制失败，请长按链接文本复制。');
+  // 原生弹窗外的元素无法聚焦，临时选区要留在当前弹窗内。
+  const host = previous?.closest('dialog[open]') ?? document.body;
+  host.append(input);
+  try {
+    input.focus({ preventScroll: true });
+    input.select();
+    if (!document.execCommand('copy')) throw new Error('复制失败，请长按链接文本复制。');
+  } finally {
+    input.remove();
+    previous?.focus({ preventScroll: true });
+  }
 }

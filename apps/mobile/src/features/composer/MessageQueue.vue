@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, Teleport, nextTick, ref, watch } from 'vue';
+import { computed, h, Teleport, nextTick, ref, watch, type FunctionalComponent } from 'vue';
 import { ArrowDown as Expand, Close, CopyDocument, Loading } from '@element-plus/icons-vue';
 import { ArrowDown, ArrowUp, Ellipsis, ListEnd, Pencil, Send, Trash2 } from '@lucide/vue';
 import type { QueuedMessage, QueueSnapshot } from '../../types';
@@ -15,13 +15,18 @@ import { menuKeys } from '../../components/menuKeys';
 
 const props = defineProps<{ editorHost?: HTMLElement; threadId: string; queue: QueueSnapshot | null; loading: boolean; busy: boolean; error: string; actions: QueueActions; disabled?: boolean; desktop?: boolean; capabilities?: Record<string, boolean>; active?: boolean }>();
 const emit = defineEmits<{ reload: []; edited: [] }>();
-const { menu, anchor, showMenu, closeMenu, closeMenuOnEscape } = useComposerMenu();
+// 让桌面编辑插槽在自己的渲染作用域读取正文，逐字输入时不重绘整份队列。
+const DesktopQueueEditor: FunctionalComponent = (_, { slots }) => h(Teleport, { to: props.editorHost }, slots);
+DesktopQueueEditor.inheritAttrs = false;
+const queueViewport = ref<HTMLElement>();
+const { menu, anchor, showMenu, closeMenu, closeMenuOnEscape } = useComposerMenu(queueViewport);
 const menuMessage = ref('');
 const menuIndex = computed(() => menuMessage.value ? rows.value.findIndex(message => message.id === menuMessage.value) : -1);
 const menuRow = computed(() => rows.value[menuIndex.value]);
 const locked = computed(() => !!(props.disabled || props.busy || props.loading));
 const queueBlocked = computed(() => !!props.queue?.error || !!props.queue?.messages.some(message => message.sending));
 const canEdit = computed(() => props.capabilities?.queueEdit && !locked.value && !queueBlocked.value);
+const canReorder = computed(() => props.capabilities?.queueReorder && !locked.value && !queueBlocked.value);
 const editing = ref<{ id: string; prompt: string; prefix: string; contexts: DraftContext[]; revision: string }>();
 const editingOpen = ref(false);
 const editor = ref<HTMLTextAreaElement>();
@@ -38,9 +43,22 @@ const editingMessage = computed(() => {
   const id = editing.value?.id;
   return rows.value.find(message => message.id === id);
 });
+function queueImageUrl(queueMessageId: string, path: string) {
+  const query = new URLSearchParams({ queueMessageId, path });
+  return mediaUrl(threadUrl(props.threadId, 'attachment') + '?' + query);
+}
+const editingImageUrls = computed(() => {
+  const message = editingMessage.value;
+  if (!message?.images) return [];
+  return message.images.map((path, index) => message.thumbnailUrls[index] ?? queueImageUrl(message.id, path));
+});
 const editingChanged = computed(() => !!editing.value && props.queue?.revision !== editing.value.revision);
 const editRevoked = computed(() => props.capabilities?.queueEdit === false);
 const showRecovery = computed(() => !!editing.value && (!editingMessage.value || editingChanged.value || editRevoked.value));
+const recoveryNotice = computed(() => {
+  if (props.queue && !editingMessage.value) return '消息已执行或移除';
+  return editRevoked.value ? '当前无法编辑队列，你可以复制修改。' : '';
+});
 function editableContent(message: QueuedMessage) {
   const { prefix, text } = userMessageContent(message.prompt, !!message.attachmentCount);
   return { prefix, ...splitDraftContext(text) };
@@ -57,32 +75,50 @@ function closeEditor() { if (!props.busy) editingOpen.value = false; }
 function reload() {
   if (props.error && !props.busy && !props.loading) emit('reload');
 }
+const draftText = computed(() => {
+  const draft = editing.value;
+  return draft ? composeDraftContext(draft.contexts, draft.prompt) : '';
+});
 async function save() {
   const draft = editing.value;
   if (draft && canEdit.value && editingMessage.value && !editingChanged.value
-    && await props.actions.edit?.(draft.id, draft.prefix + composeDraftContext(draft.contexts, draft.prompt), draft.revision)) editingOpen.value = false;
+    && await props.actions.edit?.(draft.id, draft.prefix + draftText.value, draft.revision)) editingOpen.value = false;
 }
-const copyStatus = ref('');
+const manualCopy = ref<HTMLTextAreaElement>();
+const copyResult = ref<'copied' | 'selectEditor' | 'selectDraft'>();
+const copyStatus = computed(() => {
+  if (!copyResult.value) return '';
+  return copyResult.value === 'copied' ? '已复制修改' : '请手动复制选中的文字';
+});
 let copyAttempt = 0;
 function resetCopyStatus() {
   copyAttempt++;
-  copyStatus.value = '';
+  copyResult.value = undefined;
 }
 // 改回相同正文也不能接收上一次复制的回执。
 watch([editing, () => editing.value?.prompt, showRecovery], resetCopyStatus, { flush: 'sync' });
 async function copyEdits() {
   const current = editing.value;
-  if (!current || !editingOpen.value || !showRecovery.value) return;
+  if (!current || !editingOpen.value || !showRecovery.value || !draftText.value) return;
   resetCopyStatus();
   const attempt = copyAttempt;
   const isCurrent = () => editingOpen.value && attempt === copyAttempt;
   try {
-    await copyText(composeDraftContext(current.contexts, current.prompt));
-    if (isCurrent()) copyStatus.value = '已复制修改';
+    await copyText(draftText.value);
+    if (isCurrent()) copyResult.value = 'copied';
   } catch {
     if (!isCurrent()) return;
-    editor.value?.select();
-    copyStatus.value = '请手动复制选中的文字';
+    if (!current.contexts.length && !props.disabled && !props.busy) {
+      copyResult.value = 'selectEditor';
+      editor.value?.select();
+      return;
+    }
+    // 正文框不含引用，禁用时也无法选中，改用完整的只读稿。
+    copyResult.value = 'selectDraft';
+    await nextTick();
+    if (!isCurrent()) return;
+    manualCopy.value?.focus();
+    manualCopy.value?.select();
   }
 }
 function keepEditing() {
@@ -94,24 +130,38 @@ function keepEditing() {
 function move(offset: -1 | 1) {
   const index = menuIndex.value;
   const target = index + offset;
+  if (!canReorder.value || !props.queue || index < 0 || !props.queue.messages[target]) return;
   closeMenu();
-  if (!props.queue || index < 0 || !props.queue.messages[target]) return;
   const ids = props.queue.messages.map(message => message.id);
   [ids[target], ids[index]] = [ids[index]!, ids[target]!];
   void props.actions.reorder?.(ids, props.queue.revision);
 }
 const rows = computed(() => (props.queue?.messages || []).map(message => {
   const preview = splitDraftContext(questionReplyText(userMessageContent(message.prompt, !!message.attachmentCount).text));
+  let summary = preview.text;
+  if (!props.desktop) {
+    summary = summary.trim();
+    const lineBreak = summary.search(/[\r\n]/);
+    if (lineBreak >= 0) summary = summary.slice(0, lineBreak) + '…';
+  }
   return {
     ...message, preview,
-    summary: props.desktop ? preview.text : preview.text.trim().replace(/[\r\n][\s\S]*/, '…'),
-    imageUrls: (message.images || []).map(path => mediaUrl(threadUrl(props.threadId, 'attachment') + '?' + new URLSearchParams({ queueMessageId: message.id, path }))),
+    summary: summary || (message.images?.length ? message.images.length + ' 张图像' : '附件消息'),
+    thumbnailUrls: message.images?.slice(0, props.desktop ? 2 : 1).map(path => queueImageUrl(message.id, path)) ?? [],
   };
 }));
 function openMenu(messageId: string, event: MouseEvent) {
   const button = event.currentTarget as HTMLButtonElement;
   menuMessage.value = messageId;
   void nextTick(() => showMenu(button));
+}
+async function preserveMenuFocus() {
+  const panel = menu.value;
+  if (!anchor.value || !panel?.matches(':focus-within')) return;
+  await nextTick();
+  // 换位或撤权会移除聚焦项，留在菜单继续导航，避免直接聚焦删除。
+  const { activeElement, body } = panel.ownerDocument;
+  if (activeElement === body && panel.matches(':popover-open')) panel.focus({ preventScroll: true });
 }
 function onMenuToggle() {
   if (!menu.value?.matches(':popover-open')) {
@@ -122,7 +172,7 @@ function onMenuToggle() {
 </script>
 
 <template>
-  <section v-if="rows.length || loading || error || queue?.error" class="message-queue" :class="{ 'desktop-queue': desktop }" aria-label="待执行消息">
+  <section v-if="rows.length || loading || error || queue?.error" ref="queueViewport" class="message-queue" :class="{ 'desktop-queue': desktop }" aria-label="待执行消息">
     <p v-if="queue?.error" class="queue-error small" role="alert">{{ queue.error }}</p>
     <p v-if="loading && (desktop || !editingOpen)" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</p>
     <p v-if="error && (desktop || !editingOpen)" class="queue-error small" role="alert">{{ error }} <button type="button" class="text-button" :disabled="busy || loading" @click="reload">重新读取</button></p>
@@ -132,53 +182,53 @@ function onMenuToggle() {
         <div class="queued-content" :class="{ editable: canEdit }" :title="message.preview.text" @click="edit(message)">
           <Loading v-if="message.sending" class="is-spin" aria-label="正在发送" />
           <div v-if="message.preview.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in message.preview.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
-          <p>{{ message.summary || (message.imageUrls.length ? message.imageUrls.length + ' 张图像' : '附件消息') }}</p>
-          <div v-if="message.imageUrls.length" class="queued-images">
-            <img v-for="(url, index) in message.imageUrls.slice(0, desktop ? 2 : 1)" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" loading="lazy" />
+          <p>{{ message.summary }}</p>
+          <div v-if="message.thumbnailUrls.length" class="queued-images">
+            <img v-for="(url, index) in message.thumbnailUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" loading="lazy" />
             <span v-if="!desktop && message.attachmentCount && message.attachmentCount > 1" class="queue-image-count" :aria-label="message.attachmentCount + ' 个附件'">{{ message.attachmentCount }}</span>
           </div>
-          <span v-if="message.attachmentCount && (!message.imageUrls.length || desktop && message.attachmentCount > Math.min(message.imageUrls.length, 2))" class="queued-attachment-count muted small">{{ message.attachmentCount }} 个附件</span>
+          <span v-if="message.attachmentCount && (!message.thumbnailUrls.length || desktop && message.attachmentCount > message.thumbnailUrls.length)" class="queued-attachment-count muted small">{{ message.attachmentCount }} 个附件</span>
         </div>
         <div class="queue-actions">
           <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="locked || queueBlocked" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><Send aria-hidden="true" /><span>立即发送</span></button>
           <button v-if="capabilities?.queueEdit" type="button" class="icon-button" :disabled="!canEdit" title="编辑消息" :aria-label="'编辑第 ' + (index + 1) + ' 条消息'" @click="edit(message)"><Pencil /></button>
           <button v-if="desktop || !capabilities?.queueEdit" type="button" class="icon-button" :disabled="locked || message.sending" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="actions.remove(message.id)"><Trash2 /></button>
-          <button v-if="capabilities?.queueEdit || capabilities?.queueReorder && rows.length > 1" type="button" class="icon-button" :disabled="locked || message.sending" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><Ellipsis /></button>
+          <button v-if="capabilities?.queueEdit || capabilities?.queueReorder && rows.length > 1" type="button" class="icon-button" :disabled="capabilities.queueEdit ? locked || message.sending : !canReorder" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><Ellipsis /></button>
         </div>
       </li>
     </ol>
   </section>
   <Teleport to="body">
-    <div ref="menu" popover="auto" class="composer-menu queue-menu" :class="{ 'desktop-queue-menu': desktop }" role="menu" aria-label="待执行消息操作"
-      @toggle="onMenuToggle" @keydown="menuKeys" @keydown.esc.prevent="closeMenuOnEscape">
+    <div ref="menu" popover="auto" class="composer-menu queue-menu" :class="{ 'desktop-queue-menu': desktop }" role="menu" tabindex="-1" aria-label="待执行消息操作"
+      @vue:before-update="preserveMenuFocus" @toggle="onMenuToggle" @keydown="menuKeys" @keydown.esc.prevent="closeMenuOnEscape">
       <template v-if="menuRow">
         <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="!canEdit" @click="edit(menuRow)"><Pencil />编辑消息</button>
-        <button v-if="capabilities?.queueReorder && menuIndex > 0" type="button" role="menuitem" :disabled="queueBlocked" @click="move(-1)"><ArrowUp />上移消息</button>
-        <button v-if="capabilities?.queueReorder && menuIndex < rows.length - 1" type="button" role="menuitem" :disabled="queueBlocked" @click="move(1)"><ArrowDown />下移消息</button>
+        <button v-if="capabilities?.queueReorder && menuIndex > 0" type="button" role="menuitem" :disabled="!canReorder" @click="move(-1)"><ArrowUp />上移消息</button>
+        <button v-if="capabilities?.queueReorder && menuIndex < rows.length - 1" type="button" role="menuitem" :disabled="!canReorder" @click="move(1)"><ArrowDown />下移消息</button>
         <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="menuRow.sending" @click="actions.remove(menuRow.id); closeMenu()"><Trash2 />删除消息</button>
       </template>
     </div>
   </Teleport>
-  <component v-if="!desktop || editingOpen && editorHost" :is="desktop ? Teleport : NativeSheet"
-    v-bind="desktop ? { to: editorHost } : { open: editingOpen, labelledby: 'queue-edit-title', panelClass: 'settings-modal', dismissible: !busy }"
+  <component v-if="!desktop || editingOpen && editorHost" :is="desktop ? DesktopQueueEditor : NativeSheet"
+    v-bind="desktop ? {} : { open: editingOpen, labelledby: 'queue-edit-title', panelClass: 'settings-modal', dismissible: !busy }"
     @close="closeEditor" @after-close="editing = undefined">
     <form v-if="editing" class="queue-edit-form" :class="{ 'desktop-editor': desktop }" aria-labelledby="queue-edit-title" :aria-busy="busy" @keydown.esc="desktop && !$event.isComposing && closeEditor()" @submit.prevent="save">
       <header class="modal-heading"><h2 id="queue-edit-title">编辑待执行消息</h2><button type="button" class="icon-button" aria-label="关闭队列编辑" :disabled="busy" @click="closeEditor"><Close /></button></header>
       <div v-if="editing.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in editing.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
       <textarea ref="editor" v-model="editing.prompt" aria-label="待执行内容" class="queue-editor" :disabled="disabled || busy" autofocus />
-      <div v-if="editingMessage?.imageUrls.length" class="queued-images"><img v-for="(url, index) in editingMessage.imageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" /></div>
+      <div v-if="editingImageUrls.length" class="queued-images"><img v-for="(url, index) in editingImageUrls" :key="url" :src="url" :alt="'待执行图片 ' + (index + 1)" /></div>
       <div v-if="showRecovery" class="queue-edit-recovery">
-        <p v-if="!editingMessage" role="status">消息已执行或移除</p>
-        <p v-else-if="editRevoked" role="status">当前无法编辑队列，你可以复制修改。</p>
+        <p v-if="recoveryNotice" role="status">{{ recoveryNotice }}</p>
         <details v-if="editingChanged && latestContent" open><summary>队列中的最新内容<Expand aria-hidden="true" /></summary>
           <div v-if="latestContent.contexts.length" class="queued-contexts"><span v-for="context in latestContent.contexts" :key="context.mention">{{ context.label }}</span></div>
           <p class="queue-latest-text" role="status">{{ latestContent.text || '附件消息' }}</p>
         </details>
         <div class="row-recovery">
-          <button type="button" class="text-button" @click="copyEdits"><CopyDocument aria-hidden="true" />复制修改</button>
+          <button type="button" class="text-button" :disabled="!editing.contexts.length && !editing.prompt" @click="copyEdits"><CopyDocument aria-hidden="true" />复制修改</button>
           <button v-if="editingMessage && capabilities?.queueEdit" type="button" class="text-button" :disabled="locked" @click="keepEditing">保留输入，继续编辑</button>
         </div>
         <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
+        <textarea v-if="copyResult === 'selectDraft'" ref="manualCopy" class="queue-editor" aria-label="手动复制的完整修改" readonly rows="2" :value="draftText" />
       </div>
       <p v-if="error && !desktop" role="alert" class="queue-error">
         {{ error }}
@@ -233,6 +283,7 @@ function onMenuToggle() {
 .queued-attachment-count { flex: none; white-space: nowrap; }
 .queued-contexts > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 6px; border-radius: 6px; background: var(--panel); }
 .queue-edit-recovery { display: grid; gap: 8px; min-width: 0; }
+.queue-edit-recovery .queue-editor { min-width: 0; min-height: 0; resize: none; }
 .queue-edit-recovery p { margin: 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
 .queue-edit-recovery summary { display: flex; align-items: center; justify-content: space-between; min-height: 44px; cursor: pointer; font-size: 13px; font-weight: 550; }
 .queue-edit-recovery summary::-webkit-details-marker { display: none; }

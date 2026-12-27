@@ -53,6 +53,39 @@ test('实时队列更新到达后，旧读取结果不会覆盖最新顺序', as
   assert.equal(queue.loading.value, false);
 });
 
+test('编辑成功遇到第三版后补读，更新快照接管时保留最新行且不重复写入', async t => {
+  const saved = deferred();
+  const recheck = deferred();
+  const reads = [], writes = [];
+  const { queue } = fixture(t, (_, options) => {
+    if (options.method === 'POST') {
+      writes.push(JSON.parse(options.body));
+      return saved.promise;
+    }
+    reads.push(options.signal);
+    return reads.length === 1 ? Promise.resolve(response(snapshot('initial', ['a']))) : recheck.promise;
+  });
+  await setImmediate();
+  const editing = queue.edit('a', '本地修改', 'initial');
+  queue.acceptSnapshot(snapshot('live', ['b', 'a']));
+  saved.resolve(response(snapshot('saved', ['a'])));
+  await setImmediate();
+  assert.equal(queue.loading.value, true);
+  assert.equal(queue.busy.value, true);
+  const latest = snapshot('latest', ['b']);
+  queue.acceptSnapshot(latest);
+  assert.equal(reads[1].aborted, true);
+  assert.equal(queue.loading.value, false);
+  assert.equal(await queue.edit('b', '重复提交', 'latest'), false);
+  recheck.resolve(response(snapshot('stale', ['a'])));
+  assert.equal(await editing, true);
+  assert.deepEqual(queue.queue.value, latest);
+  assert.equal(queue.busy.value, false);
+  assert.equal(queue.error.value, '');
+  assert.equal(reads.length, 2);
+  assert.deepEqual(writes, [{ action: 'edit', messageId: 'a', prompt: '本地修改', revision: 'initial' }]);
+});
+
 test('立即发送等待回执期间重复点击只提交一次，失败后保留队列', async t => {
   const pending = deferred();
   const calls = [];

@@ -15,13 +15,16 @@ const source = readFileSync(new URL('../../apps/mobile/src/features/composer/Mes
 const script = compileScript(parse(source).descriptor, { id: 'message-queue-editor' }).content;
 const compiled = ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 
-function setupQueue(t, props, emit, copyText) {
+function setupQueue(t, props, { emit = () => {}, copyText, resolveMedia = mediaUrl } = {}) {
   const module = { exports: {} };
   new Function('require', 'module', 'exports', compiled)(name => {
     if (name === 'vue') return vue;
     if (name === '../../api') return { threadUrl };
-    if (name === '../../relayMedia') return { mediaUrl };
-    if (name === './useComposerMenu') return { useComposerMenu: () => ({ showMenu() {}, closeMenu() {} }) };
+    if (name === '../../relayMedia') return { mediaUrl: resolveMedia };
+    if (name === './useComposerMenu') return { useComposerMenu() {
+      const anchor = vue.shallowRef();
+      return { menu: vue.shallowRef(), anchor, showMenu(button) { anchor.value = button; }, closeMenu() {} };
+    } };
     if (name === './composerContext') return composerContext;
     if (name === '../conversation/itemPresentation') return itemPresentation;
     if (name === '../conversation/clipboard') return { copyText };
@@ -33,28 +36,32 @@ function setupQueue(t, props, emit, copyText) {
 }
 
 function openEditor(t, props, emit, copyText) {
-  const app = setupQueue(t, props, emit, copyText);
+  const app = setupQueue(t, props, { emit, copyText });
   app.edit(app.rows.value[0]);
   return app;
 }
 
-async function openEditorWithQueue(t, fetch, { desktop = false } = {}) {
+async function setupQueueWithRequests(t, fetch, { desktop = false } = {}) {
   t.mock.method(globalThis, 'fetch', fetch);
   const scope = vue.effectScope();
   t.after(() => scope.stop());
-  const queue = scope.run(() => useMessageQueue({ threadId: () => 'first', authenticated: () => true }));
+  const threadId = 'first';
+  const queue = scope.run(() => useMessageQueue({ threadId: () => threadId, authenticated: () => true }));
   await setImmediate();
   const props = vue.reactive({
-    desktop, capabilities: { queue: true, queueEdit: true }, actions: queue,
+    threadId, desktop, capabilities: { queue: true, queueEdit: true }, actions: queue,
     queue: queue.queue, loading: queue.loading, busy: queue.busy, error: queue.error,
   });
   const events = [];
   const copyText = t.mock.fn();
   let reading;
-  const app = openEditor(t, props, event => {
-    events.push(event);
-    if (event === 'reload') reading = queue.reload();
-  }, copyText);
+  const app = setupQueue(t, props, {
+    copyText,
+    emit(event) {
+      events.push(event);
+      if (event === 'reload') reading = queue.reload();
+    },
+  });
   function reloadQueue() {
     const before = events.length;
     app.reload();
@@ -62,6 +69,12 @@ async function openEditorWithQueue(t, fetch, { desktop = false } = {}) {
     return reading;
   }
   return { app, props, copyText, events, reloadQueue };
+}
+
+async function openEditorWithQueue(t, fetch, options) {
+  const fixture = await setupQueueWithRequests(t, fetch, options);
+  fixture.app.edit(fixture.app.rows.value[0]);
+  return fixture;
 }
 
 test('菜单打开后队列换序，移动和编辑按原消息与当前版本执行，目标移除后不移动替补行', async t => {
@@ -73,7 +86,7 @@ test('菜单打开后队列换序，移动和编辑按原消息与当前版本�
     queue: snapshot('r1', ['a', 'b', 'c']),
     actions: { edit, reorder },
   });
-  const app = setupQueue(t, props, () => {});
+  const app = setupQueue(t, props);
   app.openMenu('b', { currentTarget: {} });
   await vue.nextTick();
   props.queue = snapshot('r2', ['c', 'x', 'b', 'a']);
@@ -97,6 +110,236 @@ test('菜单打开后队列换序，移动和编辑按原消息与当前版本�
   app.editing.value.prompt = '本地修改';
   await app.save();
   assert.deepEqual(edit.mock.calls[0].arguments, ['b', '本地修改', 'r5']);
+});
+
+test('更多菜单按当前首尾限制方向，撤回排序不影响编辑，恢复后仅按最新顺序移动一次', async t => {
+  const reorder = t.mock.fn();
+  const a = { id: 'a', prompt: '第一条' };
+  const b = { id: 'b', prompt: '目标消息' };
+  const c = { id: 'c', prompt: '第三条' };
+  const props = vue.reactive({
+    capabilities: { queueEdit: true, queueReorder: true }, actions: { reorder },
+    queue: { revision: 'r1', messages: [a, b, c] },
+  });
+  const app = setupQueue(t, props);
+  app.openMenu('b', { currentTarget: {} });
+  await vue.nextTick();
+  props.queue = { revision: 'r2', messages: [b, c, a] };
+  app.move(-1);
+  props.queue = { revision: 'r3', messages: [a, c, b] };
+  app.move(1);
+  props.capabilities.queueReorder = false;
+  app.move(-1);
+  assert.equal(app.canEdit.value, true);
+  assert.equal(app.menuRow.value.id, 'b');
+  assert.equal(reorder.mock.callCount(), 0);
+
+  props.capabilities.queueReorder = true;
+  props.capabilities.queueEdit = false;
+  props.queue = { revision: 'r4', messages: [b, a, c] };
+  await vue.nextTick();
+  assert.equal(reorder.mock.callCount(), 0);
+  app.move(1);
+  assert.deepEqual(reorder.mock.calls.map(call => call.arguments), [[['a', 'b', 'c'], 'r4']]);
+  assert.deepEqual(props.queue.messages.map(row => row.id), ['b', 'a', 'c']);
+});
+
+test('排序超时不自动重排，手动重读被实时快照取代后按原消息的新位置继续操作', async t => {
+  const snapshot = (revision, ids) => ({ revision, messages: ids.map(id => ({ id, prompt: id })) });
+  const initial = snapshot('r1', ['a', 'b', 'c']);
+  const live = snapshot('r3', ['c', 'a', 'b']);
+  const sorted = snapshot('r4', ['c', 'b', 'a']);
+  const pending = Promise.withResolvers();
+  const reads = [], writes = [];
+  const { app, props, reloadQueue } = await setupQueueWithRequests(t, async (_, options) => {
+    if (options.method === 'POST') {
+      writes.push(JSON.parse(options.body));
+      return writes.length === 1 ? Response.json({ message: '超时' }, { status: 408 }) : Response.json(sorted);
+    }
+    reads.push(options.signal);
+    return reads.length === 1 ? Response.json(initial) : pending.promise;
+  });
+  props.capabilities.queueReorder = true;
+  app.openMenu('b', { currentTarget: {} });
+  await vue.nextTick();
+  app.move(-1);
+  assert.equal(props.busy, true);
+  app.move(-1);
+  await setImmediate();
+  assert.equal(props.busy, false);
+  assert.match(props.error, /等待操作结果超时.*确认是否已生效/);
+  assert.deepEqual(props.queue, initial);
+  assert.equal(reads.length, 1);
+  assert.deepEqual(writes, [{ action: 'reorder', messageIds: ['b', 'a', 'c'], revision: 'r1' }]);
+
+  const reading = reloadQueue();
+  app.reload();
+  app.move(1);
+  assert.equal(props.loading, true);
+  props.actions.acceptSnapshot(live, 'first');
+  assert.equal(reads[1].aborted, true);
+  pending.resolve(Response.json(snapshot('r2', ['b', 'a', 'c'])));
+  await reading;
+  assert.equal(props.loading, false);
+  assert.equal(props.error, '');
+  assert.deepEqual(props.queue, live);
+  assert.equal(writes.length, 1);
+
+  app.openMenu('b', { currentTarget: {} });
+  await vue.nextTick();
+  app.move(1);
+  assert.equal(writes.length, 1, '目标已在末尾，不移动原位置的另一条消息');
+  app.move(-1);
+  await setImmediate();
+  assert.equal(reads.length, 2);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[1], { action: 'reorder', messageIds: ['c', 'b', 'a'], revision: 'r3' });
+  assert.deepEqual(props.queue, sorted);
+  assert.equal(props.busy, false);
+});
+
+test('只有排序能力时，读取、写入、连接禁用、其他消息发送和队列错误均阻止旧菜单提交', async t => {
+  const reorder = t.mock.fn();
+  const props = vue.reactive({
+    capabilities: { queueReorder: true }, actions: { reorder },
+    queue: { revision: 'r1', messages: [{ id: 'a', prompt: '第一条' }, { id: 'b', prompt: '第二条' }] },
+  });
+  const app = setupQueue(t, props);
+  for (const [target, key, value] of [
+    [props, 'loading', true], [props, 'busy', true], [props, 'disabled', true],
+    [props.queue.messages[1], 'sending', true], [props.queue, 'error', '暂不可发送'],
+  ]) {
+    app.openMenu('a', { currentTarget: {} });
+    await vue.nextTick();
+    target[key] = value;
+    assert.equal(app.canReorder.value, false, key);
+    app.move(1);
+    assert.equal(reorder.mock.callCount(), 0, key);
+    delete target[key];
+  }
+  app.openMenu('a', { currentTarget: {} });
+  await vue.nextTick();
+  app.move(1);
+  assert.deepEqual(reorder.mock.calls.map(call => call.arguments), [[['b', 'a'], 'r1']]);
+});
+
+for (const status of [503, 409]) {
+  test(`发送中的消息不锁住另一条删除，目标消失后 ${status} 失败不误删替补行`, async t => {
+    const initial = {
+      revision: 'r1',
+      messages: [
+        { id: 'sending', prompt: '发送中', sending: true },
+        { id: 'target', prompt: '待删除' },
+        { id: 'replacement', prompt: '替补行' },
+      ],
+    };
+    const live = { revision: 'r2', messages: [initial.messages[0], initial.messages[2]] };
+    const pending = Promise.withResolvers();
+    const writes = [];
+    let reads = 0;
+    const { app, props } = await setupQueueWithRequests(t, async (_, options) => {
+      if (options.method === 'POST') {
+        writes.push(JSON.parse(options.body));
+        return pending.promise;
+      }
+      reads++;
+      return Response.json(reads === 1 ? initial : live);
+    });
+
+    assert.equal(app.queueBlocked.value, true);
+    assert.equal(app.canEdit.value, false);
+    assert.equal(app.canReorder.value, false);
+    assert.equal(app.locked.value, false);
+    assert.match(source, /:disabled="locked \|\| message\.sending"[^>]*@click="actions\.remove\(message\.id\)"/);
+    assert.match(source, /:disabled="menuRow\.sending"[^>]*@click="actions\.remove\(menuRow\.id\); closeMenu\(\)"/);
+
+    const deleting = props.actions.remove('target');
+    assert.equal(props.busy, true);
+    props.actions.acceptSnapshot(live, 'first');
+    assert.deepEqual(props.queue.messages.map(message => message.id), ['sending', 'replacement']);
+    pending.resolve(Response.json({ message: '删除结果待核实' }, { status }));
+
+    assert.equal(await deleting, false);
+    assert.deepEqual(writes, [{ action: 'delete', messageId: 'target', revision: 'r1' }]);
+    assert.equal(reads, status === 409 ? 2 : 1);
+    assert.deepEqual(props.queue.messages.map(message => message.id), ['sending', 'replacement']);
+    assert.equal(props.queue.messages[1].prompt, '替补行');
+    assert.equal(props.busy, false);
+    assert.equal(props.error, '删除结果待核实');
+  });
+}
+
+test('在另一条消息重开后旧关闭通知不清除新入口，真正关闭后旧操作不移动消息', async t => {
+  const reorder = t.mock.fn();
+  const props = vue.reactive({
+    capabilities: { queueReorder: true }, actions: { reorder },
+    queue: { revision: 'r1', messages: [{ id: 'a', prompt: '相同正文' }, { id: 'b', prompt: '相同正文' }] },
+  });
+  const app = setupQueue(t, props);
+  let open = true;
+  app.menu.value = { matches: selector => selector === ':popover-open' && open };
+  const first = {}, second = {};
+  app.openMenu('a', { currentTarget: first });
+  await vue.nextTick();
+  assert.equal(app.anchor.value, first);
+  open = false;
+  app.openMenu('b', { currentTarget: second });
+  await vue.nextTick();
+  open = true;
+  app.onMenuToggle();
+  assert.equal(app.anchor.value, second);
+  assert.equal(app.menuRow.value.id, 'b');
+  props.queue.messages.reverse();
+  assert.equal(app.menuIndex.value, 0);
+  open = false;
+  app.onMenuToggle();
+  assert.equal(app.anchor.value, undefined);
+  assert.equal(app.menuRow.value, undefined);
+  app.move(1);
+  assert.equal(reorder.mock.callCount(), 0);
+});
+
+test('换位丢失焦点后回到菜单继续导航，原焦点仍在、已移出或菜单已关时不抢焦点', async t => {
+  const props = vue.reactive({
+    capabilities: { queueEdit: true, queueReorder: true },
+    queue: { revision: 'r1', messages: [{ id: 'a', prompt: '第一条' }, { id: 'b', prompt: '目标' }] },
+  });
+  const app = setupQueue(t, props);
+  const up = {}, outside = {};
+  const ownerDocument = { activeElement: up, body: {} };
+  let open = true;
+  const focus = t.mock.fn(() => { ownerDocument.activeElement = app.menu.value; });
+  app.menu.value = {
+    ownerDocument, focus,
+    matches: selector => selector === ':popover-open' ? open : ownerDocument.activeElement === up,
+  };
+  app.openMenu('b', { currentTarget: {} });
+  await vue.nextTick();
+  await app.preserveMenuFocus();
+  assert.equal(focus.mock.callCount(), 0);
+  props.queue.messages.reverse();
+  assert.equal(app.menuIndex.value, 0);
+  const moved = app.preserveMenuFocus();
+  ownerDocument.activeElement = ownerDocument.body;
+  await moved;
+  assert.equal(ownerDocument.activeElement, app.menu.value);
+  assert.deepEqual(focus.mock.calls[0].arguments, [{ preventScroll: true }]);
+  assert.match(source, /role="menu" tabindex="-1"[^>]*@vue:before-update="preserveMenuFocus"[^>]*@keydown="menuKeys"/);
+
+  ownerDocument.activeElement = up;
+  const leaving = app.preserveMenuFocus();
+  ownerDocument.activeElement = outside;
+  await leaving;
+  assert.equal(ownerDocument.activeElement, outside);
+  const elsewhere = app.preserveMenuFocus();
+  ownerDocument.activeElement = ownerDocument.body;
+  await elsewhere;
+  ownerDocument.activeElement = up;
+  const closing = app.preserveMenuFocus();
+  open = false;
+  ownerDocument.activeElement = ownerDocument.body;
+  await closing;
+  assert.equal(focus.mock.callCount(), 1);
 });
 
 test('打开队列编辑后，移动端状态留在面板且桌面沿列表入口', () => {
@@ -249,6 +492,177 @@ test('编辑结果超时后手动重读，原消息已被取走时保留带引�
   assert.deepEqual(copyText.mock.calls[1].arguments, [reference], '删空正文后仍能复制原消息的引用');
   assert.equal(app.editingOpen.value, true);
   assert.deepEqual(requests, ['GET', 'POST', 'GET']);
+});
+
+test('队列快照缺失时可复制且不误报移除，同版恢复不重写，明确空列表才提示移除', async t => {
+  const initial = { revision: 'r1', messages: [{ id: 'a', prompt: '原稿' }] };
+  const requests = [];
+  const { app, props, copyText } = await openEditorWithQueue(t, async (_, options) => {
+    requests.push(options.method || 'GET');
+    return Response.json(initial);
+  });
+  app.editing.value.prompt = '本地修改';
+  props.actions.acceptSnapshot(null, 'first');
+  assert.equal(app.showRecovery.value, true);
+  assert.equal(app.recoveryNotice.value, '');
+  props.actions.acceptError('队列读取失败', 'first');
+  assert.equal(props.error, '队列读取失败');
+  assert.equal(app.recoveryNotice.value, '');
+  app.keepEditing();
+  await app.save();
+  await app.copyEdits();
+  assert.deepEqual(copyText.mock.calls[0].arguments, ['本地修改']);
+  assert.equal(app.editing.value.revision, 'r1');
+
+  props.actions.acceptSnapshot(initial, 'first');
+  assert.equal(props.error, '');
+  assert.equal(app.showRecovery.value, false);
+  assert.equal(app.copyStatus.value, '');
+  assert.equal(app.editing.value.prompt, '本地修改');
+  props.capabilities.queueEdit = false;
+  assert.equal(app.recoveryNotice.value, '当前无法编辑队列，你可以复制修改。');
+  props.actions.acceptSnapshot({ revision: 'r2', messages: [] }, 'first');
+  assert.equal(app.recoveryNotice.value, '消息已执行或移除');
+  assert.equal(app.editingOpen.value, true);
+  assert.deepEqual(requests, ['GET']);
+});
+
+test('迟到的首读不能撤销换版提示，确认后队列回到原版也不回退编辑稿', async t => {
+  const initial = { revision: 'initial', messages: [{ id: 'target', prompt: '原稿' }] };
+  const prefix = '# Files mentioned by the user:\n## new.txt: /new/file.txt\n\n## My request:\n';
+  const live = { revision: 'live', messages: [{ id: 'target', prompt: prefix + '电脑改稿', attachmentCount: 1 }] };
+  const firstRead = Promise.withResolvers();
+  const requests = [];
+  const { app, props } = await setupQueueWithRequests(t, (_, options) => {
+    requests.push(options);
+    return firstRead.promise;
+  }, { desktop: true });
+
+  props.actions.acceptSnapshot(initial, 'first');
+  assert.equal(requests[0].signal.aborted, true);
+  app.edit(app.rows.value[0]);
+  const focus = t.mock.fn();
+  app.editor.value = { focus };
+  app.editing.value.prompt = '本地正文';
+  await setImmediate();
+
+  props.actions.acceptSnapshot(live, 'first');
+  assert.equal(app.showRecovery.value, true);
+  firstRead.resolve(Response.json(initial));
+  await setImmediate();
+  assert.equal(app.showRecovery.value, true);
+  assert.equal(app.latestContent.value.text, '电脑改稿');
+  assert.equal(app.editing.value.prefix, '');
+  assert.equal(app.editing.value.revision, 'initial');
+  app.keepEditing();
+  assert.equal(app.showRecovery.value, false);
+
+  // 同一份内容从当前订阅重新发布时，仍要按已确认的编辑版本核对。
+  props.actions.acceptSnapshot(initial, 'first');
+  await setImmediate();
+  assert.equal(app.canEdit.value, true);
+  await app.save();
+  assert.equal(app.editingOpen.value, true);
+  assert.equal(app.showRecovery.value, true);
+  assert.equal(app.recoveryNotice.value, '');
+  assert.equal(app.latestContent.value.text, '原稿');
+  assert.deepEqual(app.editing.value, { id: 'target', prompt: '本地正文', prefix, contexts: [], revision: 'live' });
+  assert.equal(focus.mock.callCount(), 1);
+  assert.equal(requests.length, 1);
+});
+
+test('目标移除后替补行不借用编辑状态，同 ID 新版本恢复后按新附件保存', async t => {
+  const oldPrefix = '# Files mentioned by the user:\n## old.txt: /old/file.txt\n\n## My request:\n';
+  const newPrefix = '# Files mentioned by the user:\r\n## new.txt: C:/new/file.txt\r\n\r\n## My request:\r\n';
+  const edit = t.mock.fn(async () => true);
+  const replacement = { id: 'replacement', prompt: '替补行' };
+  const props = vue.reactive({
+    desktop: true, threadId: 'first', capabilities: { queueEdit: true }, actions: { edit },
+    queue: { revision: 'r1', messages: [{ id: 'target', prompt: oldPrefix + '原稿', attachmentCount: 1 }] },
+  });
+  const app = setupQueue(t, props);
+  app.edit(app.rows.value[0]);
+  app.editing.value.prompt = '本地正文';
+  const focus = t.mock.fn();
+  app.editor.value = { focus };
+  await setImmediate();
+  assert.deepEqual(focus.mock.calls.map(call => call.arguments), [[{ preventScroll: true }]]);
+
+  props.queue = { revision: 'r2', messages: [replacement] };
+  await vue.nextTick();
+  assert.deepEqual(app.rows.value.map(message => message.id), ['replacement']);
+  assert.equal(app.editing.value.id, 'target');
+  assert.equal(app.editing.value.prompt, '本地正文');
+  assert.equal(app.editing.value.prefix, oldPrefix);
+  assert.equal(app.editingMessage.value, undefined);
+  assert.equal(app.recoveryNotice.value, '消息已执行或移除');
+  assert.equal(focus.mock.callCount(), 1);
+
+  props.queue = {
+    revision: 'r3',
+    messages: [replacement, { id: 'target', prompt: newPrefix + '电脑新版', attachmentCount: 1 }],
+  };
+  await vue.nextTick();
+  assert.deepEqual(app.rows.value.map(message => message.id), ['replacement', 'target']);
+  assert.equal(app.editing.value.id, 'target');
+  assert.equal(app.editing.value.prompt, '本地正文');
+  assert.equal(app.editing.value.prefix, oldPrefix);
+  assert.equal(app.editingMessage.value.id, 'target');
+  assert.equal(app.editingChanged.value, true);
+  assert.equal(focus.mock.callCount(), 1);
+
+  app.keepEditing();
+  assert.equal(app.editing.value.id, 'target');
+  assert.equal(app.editing.value.prompt, '本地正文');
+  assert.equal(app.editing.value.prefix, newPrefix);
+  assert.equal(app.editing.value.revision, 'r3');
+  await app.save();
+  assert.deepEqual(edit.mock.calls.map(call => call.arguments), [['target', newPrefix + '本地正文', 'r3']]);
+  assert.equal(app.editingOpen.value, false);
+  assert.equal(focus.mock.callCount(), 1);
+});
+
+test('保存期间原消息先换版再被取走，迟到的失败保留可复制的本地稿且不改写替补行', async t => {
+  const reference = '[原引用](codex://threads/source)\n\n';
+  const initial = { revision: 'r1', messages: [{ id: 'a', prompt: reference + '原稿' }] };
+  const updated = { revision: 'r2', messages: [{ id: 'a', prompt: '[新引用](codex://threads/other)\n\n电脑新版' }] };
+  const replacement = { revision: 'r3', messages: [{ id: 'b', prompt: '替补行' }] };
+  const pending = Promise.withResolvers();
+  const requests = [];
+  const { app, props, copyText } = await openEditorWithQueue(t, async (_, options) => {
+    if (options.method === 'POST') {
+      requests.push(JSON.parse(options.body));
+      return pending.promise;
+    }
+    requests.push('GET');
+    return Response.json(initial);
+  });
+  app.editing.value.prompt = '本地修改';
+  const saving = app.save();
+  props.actions.acceptSnapshot(updated, 'first');
+  assert.equal(props.busy, true);
+  assert.equal(app.editingChanged.value, true);
+  assert.equal(app.latestContent.value.text, '电脑新版');
+  await app.copyEdits();
+  assert.deepEqual(copyText.mock.calls[0].arguments, [reference + '本地修改']);
+
+  props.actions.acceptSnapshot(replacement, 'first');
+  pending.resolve(Response.json({ message: '保存失败' }, { status: 503 }));
+  await saving;
+  assert.equal(props.busy, false);
+  assert.equal(props.error, '保存失败');
+  assert.equal(app.editingOpen.value, true);
+  assert.equal(app.editing.value.id, 'a');
+  assert.equal(app.editing.value.revision, 'r1');
+  assert.equal(app.editingMessage.value, undefined);
+  assert.equal(app.recoveryNotice.value, '消息已执行或移除');
+  app.editing.value.prompt += '\n继续补充';
+  await app.copyEdits();
+  assert.deepEqual(copyText.mock.calls[1].arguments, [reference + '本地修改\n继续补充']);
+  app.keepEditing();
+  await app.save();
+  assert.deepEqual(props.queue, replacement);
+  assert.deepEqual(requests, ['GET', { action: 'edit', messageId: 'a', prompt: reference + '本地修改', revision: 'r1' }]);
 });
 
 test('写入成功但流快照与回执版本不同，补读失败后关闭桌面编辑器，列表重试只读不重写', async t => {
@@ -442,6 +856,14 @@ for (const status of [200, 403]) {
     assert.deepEqual(copyText.mock.calls[0].arguments, [edit.prompt]);
     assert.deepEqual(writes, [edit]);
 
+    const clipboard = Promise.withResolvers();
+    copyText.mock.mockImplementationOnce(() => clipboard.promise);
+    const selected = [];
+    const focus = t.mock.fn();
+    app.manualCopy.value = { focus, select: () => selected.push(app.draftText.value) };
+    const copying = app.copyEdits();
+    assert.deepEqual(copyText.mock.calls[1].arguments, [edit.prompt]);
+    assert.equal(app.copyStatus.value, '');
     if (status === 200) {
       props.actions.acceptSnapshot(saved, 'first');
       await vue.nextTick();
@@ -453,6 +875,11 @@ for (const status of [200, 403]) {
     await saving;
     assert.equal(props.busy, false);
     assert.equal(app.editingOpen.value, status !== 200);
+    clipboard.reject(new Error('写入回执后复制失败'));
+    await copying;
+    assert.equal(focus.mock.callCount(), status === 403 ? 1 : 0, '保存成功关闭后不能抢回焦点');
+    assert.deepEqual(selected, status === 403 ? [edit.prompt] : []);
+    assert.equal(app.copyStatus.value, status === 403 ? '请手动复制选中的文字' : '');
     if (status === 403) {
       assert.equal(props.error, '编辑权限已撤销');
       assert.deepEqual(props.queue, initial);
@@ -462,6 +889,7 @@ for (const status of [200, 403]) {
     }
     props.capabilities.queueEdit = true;
     await vue.nextTick();
+    assert.equal(app.copyStatus.value, '', '同版恢复后移除手动复制框');
     assert.deepEqual(writes, [edit], '撤权期间与恢复时均不能重发');
     assert.equal(app.editingOpen.value, status === 403);
     if (status === 403) await app.save();
@@ -505,6 +933,20 @@ test('撤销编辑权限期间换版不能采用新引用，恢复后须先核�
   assert.equal(edit.mock.callCount(), 0);
   await app.save();
   assert.deepEqual(edit.mock.calls.map(call => call.arguments), [['a', '[新引用](codex://threads/new)\n\n本地正文', 'r2']]);
+});
+
+test('非桌面摘要去除首尾空白后只截首行，桌面、预览和编辑保留原文', t => {
+  const prompts = [' \r\n 首行 \r\n' + '长后文'.repeat(2048), '甲\r乙\n丙', ' 单行 \r\n', ' \r\n\t'];
+  const props = vue.reactive({
+    desktop: false, capabilities: { queueEdit: true },
+    queue: { revision: 'r1', messages: prompts.map((prompt, index) => ({ id: String(index), prompt })) },
+  });
+  const app = openEditor(t, props);
+  assert.deepEqual(app.rows.value.map(row => row.summary), ['首行 …', '甲…', '单行', '附件消息']);
+  assert.equal(app.rows.value[0].preview.text, prompts[0]);
+  assert.equal(app.editing.value.prompt, prompts[0]);
+  props.desktop = true;
+  assert.deepEqual(app.rows.value.map(row => row.summary), prompts);
 });
 
 test('列表摘要只显示问题和答案，换版保稿时仍按完整回复和多行补充正文保存', async t => {
@@ -552,14 +994,14 @@ test('连续换版并重排行时复制沿用已确认引用，保存只给原�
   props.queue = { revision: 'r2', messages: [other, { id: 'a', prompt: second + '第二版' }] };
   const copying = app.copyEdits();
   assert.equal(app.latestContent.value.text, '第二版');
-  assert.deepEqual(app.editingMessage.value.imageUrls, [], '重排后不应展示首行的同名图片');
+  assert.deepEqual(app.editingImageUrls.value, [], '重排后不应展示首行的同名图片');
   app.keepEditing();
   assert.equal(app.editing.value.prefix, '', '采用无附件版本后移除旧包装');
   assert.equal(app.editing.value.revision, 'r2');
 
   props.queue = { revision: 'r3', messages: [other, { id: 'a', attachmentCount: 1, images: ['C:/new/image.png'], prompt: latest + third + '第三版' }] };
   assert.equal(app.latestContent.value.text, '第三版');
-  const image = new URL(app.editingMessage.value.imageUrls[0], 'https://example.invalid');
+  const image = new URL(app.editingImageUrls.value[0], 'https://example.invalid');
   assert.equal(image.pathname, '/api/threads/first/attachment');
   assert.deepEqual(Object.fromEntries(image.searchParams), { queueMessageId: 'a', path: 'C:/new/image.png' });
   assert.equal(app.editing.value.prefix, '', '新图可预览，附件包装仍需确认后才采用');
@@ -581,6 +1023,133 @@ test('连续换版并重排行时复制沿用已确认引用，保存只给原�
   assert.equal(app.editingOpen.value, false);
 });
 
+function previewPaths(app, messageId) {
+  return app.editingImageUrls.value.map(url => {
+    const image = new URL(url, 'https://example.invalid');
+    assert.equal(image.pathname, '/api/threads/first/attachment');
+    assert.equal(image.hash, '');
+    assert.equal(image.searchParams.get('queueMessageId'), messageId);
+    return image.searchParams.get('path');
+  });
+}
+
+for (const prefix of ['', '# Files mentioned by the user:\n## 图.png: /甲/图.png\n\n## My request:\n']) {
+  test('图文删空正文后重开仍有原图，补写正文' + (prefix ? '只带一份原附件包装' : '不添加包装'), async t => {
+    const images = ['/甲/图.png', '/乙/图.png'];
+    const message = { id: 'photos', prompt: prefix + '原说明', images, attachmentCount: 2 };
+    const writes = [];
+    const { app, props, events } = await openEditorWithQueue(t, async (_, options) => {
+      if (options.method !== 'POST') return Response.json({ revision: 'r1', messages: [message] });
+      const edit = JSON.parse(options.body);
+      writes.push(edit);
+      return Response.json({ revision: 'r' + (writes.length + 1), messages: [{ ...message, prompt: edit.prompt }] });
+    }, { desktop: true });
+    assert.equal(app.editing.value.prompt, '原说明');
+    app.editing.value.prompt = '';
+    await app.save();
+    await vue.nextTick();
+    assert.equal(app.editing.value, undefined);
+    assert.equal(app.rows.value[0].summary, '2 张图像');
+    assert.equal(app.rows.value[0].attachmentCount, 2);
+    app.edit(app.rows.value[0]);
+    assert.equal(app.draftText.value, '');
+    assert.equal(app.editing.value.prefix, prefix);
+    assert.deepEqual(previewPaths(app, 'photos'), images);
+    app.editing.value.prompt = '补写说明';
+    await app.save();
+    await vue.nextTick();
+    assert.deepEqual(writes, [
+      { action: 'edit', messageId: 'photos', prompt: prefix, revision: 'r1' },
+      { action: 'edit', messageId: 'photos', prompt: prefix + '补写说明', revision: 'r2' },
+    ]);
+    assert.deepEqual(events, ['edited', 'edited']);
+    assert.equal(props.queue.revision, 'r3');
+    assert.equal(app.rows.value[0].summary, '补写说明');
+  });
+}
+
+test('纯文字删空被拒绝后保留编辑器与原队列，补写后手动保存仍用原修订号', async t => {
+  const initial = { revision: 'r1', messages: [{ id: 'text', prompt: '原说明' }] };
+  const writes = [];
+  const { app, props } = await openEditorWithQueue(t, async (_, options) => {
+    if (options.method !== 'POST') return Response.json(initial);
+    writes.push(JSON.parse(options.body));
+    if (writes.length === 1) return Response.json({ message: '请输入待执行内容。' }, { status: 400 });
+    return Response.json({ revision: 'r2', messages: [{ id: 'text', prompt: '补写说明' }] });
+  });
+  app.editing.value.prompt = '';
+  await app.save();
+  assert.equal(props.error, '请输入待执行内容。');
+  assert.equal(props.busy, false);
+  assert.equal(app.editingOpen.value, true);
+  assert.equal(app.editing.value.prompt, '');
+  assert.deepEqual(props.queue, initial);
+  app.editing.value.prompt = '补写说明';
+  await app.save();
+  assert.deepEqual(writes, [
+    { action: 'edit', messageId: 'text', prompt: '', revision: 'r1' },
+    { action: 'edit', messageId: 'text', prompt: '补写说明', revision: 'r1' },
+  ]);
+  assert.equal(props.error, '');
+  assert.equal(app.editingOpen.value, false);
+  assert.equal(app.rows.value[0].summary, '补写说明');
+});
+
+test('队列只生成可见缩略图地址，打开编辑时仅补齐当前消息且保留图片总数', t => {
+  for (const desktop of [false, true]) {
+    const messages = ['a', 'b'].map(id => ({
+      id, prompt: '', attachmentCount: 4, images: [1, 2, 3].map(index => '/' + id + '/' + index + '.png'),
+    }));
+    const props = vue.reactive({
+      desktop, threadId: 'first', capabilities: { queueEdit: true }, queue: { revision: 'r1', messages },
+    });
+    const resolveMedia = t.mock.fn(mediaUrl);
+    const app = setupQueue(t, props, { resolveMedia });
+    const limit = desktop ? 2 : 1;
+    const [first, second] = app.rows.value;
+    assert.equal(first.summary, '3 张图像');
+    assert.equal(first.attachmentCount, 4);
+    assert.equal(first.thumbnailUrls.length, limit);
+    assert.equal(resolveMedia.mock.callCount(), 2 * limit);
+
+    app.edit(second);
+    assert.equal(app.editingImageUrls.value.length, 3);
+    assert.deepEqual(app.editingImageUrls.value.slice(0, limit), second.thumbnailUrls);
+    assert.equal(resolveMedia.mock.callCount(), limit + 3);
+    app.editing.value.prompt = '补充说明';
+    assert.equal(app.editingImageUrls.value.length, 3);
+    assert.equal(resolveMedia.mock.callCount(), limit + 3, '输入正文时不重复生成图片地址');
+  }
+});
+
+test('消息和同名图片同时换序，编辑预览保留全部路径和顺序，原消息移除后不借用其他行', async t => {
+  const paths = ['C:\\一 组\\图.png', 'C:\\二+组#2\\图.png', 'C:\\三&组%20=3\\图.png'];
+  const target = { id: 'target', prompt: '图片说明', attachmentCount: 3, images: paths };
+  const other = { ...target, id: 'other', images: [paths[0], paths[1], 'C:\\四组\\图.png'] };
+  const edit = t.mock.fn();
+  const props = vue.reactive({
+    threadId: 'first', capabilities: { queueEdit: true }, actions: { edit },
+    queue: { revision: 'r1', messages: [other, target] },
+  });
+  const app = setupQueue(t, props);
+  app.edit(app.rows.value[1]);
+  app.editing.value.prompt = '本地图片说明';
+  assert.deepEqual(previewPaths(app, 'target'), paths);
+  const reordered = [paths[2], paths[0], paths[1]];
+  props.queue = { revision: 'r2', messages: [{ ...target, images: reordered }, other] };
+  assert.deepEqual(previewPaths(app, 'target'), reordered);
+  app.keepEditing();
+  assert.deepEqual(previewPaths(app, 'target'), reordered);
+  assert.equal(app.editing.value.revision, 'r2');
+
+  props.queue = { revision: 'r3', messages: [other] };
+  assert.equal(app.editingMessage.value, undefined);
+  assert.deepEqual(app.editingImageUrls.value, []);
+  assert.equal(app.editing.value.prompt, '本地图片说明');
+  await app.save();
+  assert.equal(edit.mock.callCount(), 0);
+});
+
 test('队列原稿复制成功时提示已复制，不选中正文', async t => {
   const { app, clipboard, copying, select } = await startCopy(t);
   clipboard.resolve();
@@ -597,7 +1166,134 @@ test('队列原稿复制失败时选中正文，提示手动复制', async t => 
   assert.equal(select.mock.callCount(), 1);
 });
 
-test('同一稿连续复制，只采用最后一次的结果', async t => {
+test('带引用的修改复制失败时选中完整文字，删空正文仍能手动复制引用，保存才带附件包装', async t => {
+  const prefix = '# Files mentioned by the user:\n## 图.png: /图.png\n\n## My request:\n';
+  const references = '[原对话](codex://threads/source)\n[文件](</目录/带 空格.md>)\n\n';
+  const message = { id: 'a', prompt: prefix + references + '原文', attachmentCount: 1, images: ['/图.png'] };
+  const edit = t.mock.fn(async () => true);
+  const props = vue.reactive({
+    threadId: 'first', capabilities: { queueEdit: true }, actions: { edit },
+    queue: { revision: 'r1', messages: [message] },
+  });
+  const copyText = t.mock.fn(async () => { throw new Error('剪贴板不可用'); });
+  const app = openEditor(t, props, () => {}, copyText);
+  const select = t.mock.fn();
+  const selected = [];
+  const focus = t.mock.fn();
+  app.editor.value = { select };
+  app.manualCopy.value = { focus, select: () => selected.push(app.draftText.value) };
+  props.capabilities.queueEdit = false;
+  for (const body of ['第一行\n第二行', '']) {
+    app.editing.value.prompt = body;
+    assert.equal(app.copyStatus.value, '');
+    await app.copyEdits();
+    assert.equal(app.copyStatus.value, '请手动复制选中的文字');
+    assert.equal(app.editing.value.prompt, body);
+  }
+  assert.deepEqual(selected, [references + '第一行\n第二行', references]);
+  assert.deepEqual(copyText.mock.calls.map(call => call.arguments[0]), selected);
+  assert.equal(select.mock.callCount(), 0);
+  assert.equal(focus.mock.callCount(), 2);
+  assert.equal(edit.mock.callCount(), 0);
+  props.capabilities.queueEdit = true;
+  assert.equal(app.copyStatus.value, '');
+  await app.save();
+  assert.deepEqual(edit.mock.calls.map(call => call.arguments), [['a', prefix + references, 'r1']]);
+});
+
+test('完整稿已选中后连续换版，确认才替换引用，重试复制成功后保存只带最新附件包装', async t => {
+  const original = '# Files mentioned by the user:\n## a.png: /old/a.png\n\n## My request:\n';
+  const latest = '# Files mentioned by the user:\r\n## a.png: C:/new/a.png\r\n\r\n## My request:\r\n';
+  const first = '[原引用](codex://threads/first)\n\n';
+  const third = '[新引用](<C:/new/a.md>)\n\n';
+  const body = '本地修改\n  保留缩进';
+  const message = { id: 'a', prompt: original + first + '原稿', attachmentCount: 1 };
+  const edit = t.mock.fn(async () => true);
+  const props = vue.reactive({
+    capabilities: { queueEdit: true }, actions: { edit },
+    queue: { revision: 'r1', messages: [message] },
+  });
+  const copyText = t.mock.fn(async () => { throw new Error('复制失败'); });
+  const app = setupQueue(t, props, { copyText });
+  app.edit(app.rows.value[0]);
+  app.editing.value.prompt = body;
+  const focus = t.mock.fn();
+  const selected = [];
+  app.manualCopy.value = { focus, select: () => selected.push(app.draftText.value) };
+  props.capabilities.queueEdit = false;
+  await app.copyEdits();
+  assert.equal(app.copyResult.value, 'selectDraft');
+  assert.deepEqual(selected, [first + body]);
+
+  props.queue = { revision: 'r2', messages: [{ id: 'a', prompt: '[中间稿](codex://threads/second)\n\n第二版' }] };
+  await vue.nextTick();
+  props.queue = { revision: 'r3', messages: [{ id: 'b', prompt: '另一条' }, { id: 'a', prompt: latest + third + '第三版', attachmentCount: 1 }] };
+  props.capabilities.queueEdit = true;
+  await vue.nextTick();
+  assert.equal(app.latestContent.value.text, '第三版');
+  assert.equal(app.copyResult.value, 'selectDraft');
+  assert.equal(app.draftText.value, first + body);
+  assert.equal(app.editing.value.prefix, original);
+  assert.equal(focus.mock.callCount(), 1);
+  await app.save();
+  assert.equal(edit.mock.callCount(), 0);
+  app.keepEditing();
+  assert.equal(app.copyResult.value, undefined);
+  assert.equal(app.draftText.value, third + body);
+  assert.equal(app.editing.value.prompt, body);
+
+  props.capabilities.queueEdit = false;
+  await app.copyEdits();
+  assert.deepEqual(selected, [first + body, third + body]);
+  copyText.mock.mockImplementationOnce(async () => {});
+  const retry = app.copyEdits();
+  assert.equal(app.copyResult.value, undefined);
+  await retry;
+  assert.equal(app.copyStatus.value, '已复制修改');
+  assert.deepEqual(copyText.mock.calls.map(call => call.arguments[0]), [first + body, third + body, third + body]);
+  assert.equal(focus.mock.callCount(), 2);
+  assert.equal(selected.length, 2);
+  assert.equal(message.prompt, original + first + '原稿');
+  props.capabilities.queueEdit = true;
+  assert.equal(app.copyStatus.value, '');
+  await app.save();
+  assert.deepEqual(edit.mock.calls.map(call => call.arguments), [['a', latest + third + body, 'r3']]);
+});
+
+test('空正文没有引用时不写剪贴板，禁用正文框时允许手动复制，改稿后取消迟到的选区', async t => {
+  const props = vue.reactive({
+    capabilities: { queueEdit: true }, queue: { revision: 'r1', messages: [{ id: 'a', prompt: '原稿' }] },
+  });
+  const copyText = t.mock.fn(async () => { throw new Error('复制失败'); });
+  const app = openEditor(t, props, () => {}, copyText);
+  props.queue = { revision: 'r2', messages: [] };
+  app.editing.value.prompt = '';
+  await app.copyEdits();
+  assert.equal(copyText.mock.callCount(), 0);
+  assert.equal(app.copyStatus.value, '');
+
+  const select = t.mock.fn();
+  const focus = t.mock.fn();
+  app.manualCopy.value = { focus, select };
+  app.editing.value.prompt = '需要保留的修改';
+  props.disabled = true;
+  await app.copyEdits();
+  assert.deepEqual(copyText.mock.calls[0].arguments, ['需要保留的修改']);
+  assert.equal(focus.mock.callCount(), 1);
+  assert.equal(select.mock.callCount(), 1);
+
+  const retry = app.copyEdits();
+  await Promise.resolve();
+  assert.equal(app.copyStatus.value, '请手动复制选中的文字');
+  props.disabled = false;
+  app.editing.value.prompt = '更新的稿件';
+  await retry;
+  assert.equal(app.copyStatus.value, '');
+  assert.equal(focus.mock.callCount(), 1);
+  assert.equal(select.mock.callCount(), 1);
+});
+
+test('同一稿连续复制，第二次成功后忽略迟到的首次失败', async t => {
   const { app, clipboard, copying, copyText, select } = await startCopy(t);
   copyText.mock.mockImplementationOnce(async () => {});
   await app.copyEdits();
@@ -607,6 +1303,21 @@ test('同一稿连续复制，只采用最后一次的结果', async t => {
   await copying;
   assert.equal(app.copyStatus.value, '已复制修改');
   assert.equal(select.mock.callCount(), 0);
+});
+
+test('同一稿连续复制，第二次失败后首次成功不清除手动复制提示或重新选择正文', async t => {
+  const { app, clipboard, copying, copyText, select } = await startCopy(t);
+  copyText.mock.mockImplementationOnce(async () => { throw new Error('第二次复制失败'); });
+  await app.copyEdits();
+  assert.deepEqual(copyText.mock.calls.map(call => call.arguments), [['原稿'], ['原稿']]);
+  assert.equal(app.copyStatus.value, '请手动复制选中的文字');
+  assert.equal(select.mock.callCount(), 1);
+
+  clipboard.resolve();
+  await copying;
+  assert.equal(app.copyStatus.value, '请手动复制选中的文字');
+  assert.equal(select.mock.callCount(), 1);
+  assert.equal(app.editing.value.prompt, '原稿');
 });
 
 test('手机编辑器关闭至离场结束前仍保留原稿，迟到的复制失败不能选中正文', async t => {

@@ -1,6 +1,6 @@
-import { onUpdated, ref, shallowRef, watch } from 'vue';
+import { onUpdated, ref, shallowRef, watch, type Ref } from 'vue';
 
-export function useComposerMenu() {
+export function useComposerMenu(viewport?: Ref<HTMLElement | undefined>) {
   const menu = ref<HTMLElement>();
   const anchor = shallowRef<HTMLButtonElement>();
   function closeMenu() { menu.value?.hidePopover(); }
@@ -10,7 +10,7 @@ export function useComposerMenu() {
     closeMenu();
   }
 
-  function position(container?: Element) {
+  function position(container: Element | undefined = viewport?.value) {
     const button = anchor.value;
     const panel = menu.value;
     // 原生关闭到 toggle 清理入口之间，滚动和视口回调仍可能到达。
@@ -19,7 +19,8 @@ export function useComposerMenu() {
     const rect = button.getBoundingClientRect();
     if (container) {
       const bounds = container.getBoundingClientRect();
-      if (rect.bottom <= bounds.top || rect.top >= bounds.bottom
+      const top = bounds.top + container.clientTop;
+      if (rect.bottom <= top || rect.top >= top + container.clientHeight
         || rect.right <= bounds.left || rect.left >= bounds.right) return closeMenu();
     }
     const { width, height } = panel.getBoundingClientRect();
@@ -27,8 +28,9 @@ export function useComposerMenu() {
     const top = `max(calc(var(--viewport-top, 0px) + var(--safe-top-visible) + 8px), ${rect.top - height - 4}px)`;
     if (panel.style.right !== right) panel.style.right = right;
     if (panel.style.top !== top) panel.style.top = top;
+    return true;
   }
-  // 实时队列变化可能移动入口、改变菜单高度或移除入口。
+  // 队列重排也能把入口移出可见区，此时不一定触发滚动。
   onUpdated(position);
 
   function showMenu(button: HTMLButtonElement) {
@@ -37,8 +39,7 @@ export function useComposerMenu() {
     anchor.value = button;
     // 原生 toggle 异步到达，同一入口连续打开时仍需执行显示和聚焦。
     if (!panel.matches(':popover-open')) panel.showPopover();
-    position();
-    panel.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+    if (position()) panel.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
   }
 
   watch(anchor, (button, _, cleanup) => {
