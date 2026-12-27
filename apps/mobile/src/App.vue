@@ -2082,7 +2082,7 @@ async function loadOlder() {
       if (view.value === 'chat' && !usagePresented.value) captureHistoryAnchor();
       if (gap) {
         const boundary = historyBoundary(page.turns, gap);
-        const additions = boundary >= 0 ? page.turns.slice(boundary) : page.turns;
+        let additions = boundary >= 0 ? page.turns.slice(boundary) : page.turns;
         // 等待补页时正文可能重排，两端各取首个匹配，同一轮也能同时命中。
         const current = turns.value;
         let olderEnd = -1, newerStart = -1;
@@ -2092,19 +2092,30 @@ async function loadOlder() {
           if (newerStart < 0 && id === gap.newerId) newerStart = i;
           if (olderEnd >= 0 && newerStart >= 0) break;
         }
+        const beforeGap = historyBeforeGap(gap, olderEnd);
         const afterGap = current.slice(newerStart);
+        let prefixEndId = page.turns[0]?.id === gap.olderId ? gap.olderItemId : undefined;
         if (gap.prefixEndId) {
           const first = afterGap[0]!;
           // 只截去合并时保留的旧前缀。实时窗口的首条消息可能被替换，前面也可能新增消息。
           const start = first.items.findIndex(item => item.id === gap.prefixEndId) + 1;
           if (start > 0) afterGap[0] = { ...first, itemsPartial: true, items: first.items.slice(start) };
+          // 连续重连后，上一窗可能仍在已读历史和实时窗口之间。只合并补页触及的部分。
+          const incoming = additions[0];
+          const readCount = olderEnd === newerStart ? beforeGap[olderEnd]!.items.length : 0;
+          if (boundary < 0 && page.nextCursor && start > readCount && incoming?.id === first.id) {
+            const merged = mergeTurn({ ...first, itemsPartial: true, items: first.items.slice(readCount, start) }, incoming);
+            additions = [merged, ...additions.slice(1)];
+            const prefixLength = merged.items.length - incoming.items.length;
+            if (prefixLength > 0) prefixEndId = merged.items[prefixLength - 1]!.id;
+          }
         }
-        turns.value = mergeTurns(historyBeforeGap(gap, olderEnd), additions, afterGap);
+        turns.value = mergeTurns(beforeGap, additions, afterGap);
         if (boundary >= 0 || !page.nextCursor) historyGap = undefined;
         else {
           gap.cursor = page.nextCursor;
           gap.newerId = page.turns[0]!.id;
-          gap.prefixEndId = gap.newerId === gap.olderId ? gap.olderItemId : undefined;
+          gap.prefixEndId = prefixEndId;
         }
       } else {
         turns.value = mergeTurns(page.turns, turns.value);

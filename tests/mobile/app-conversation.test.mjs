@@ -1609,6 +1609,55 @@ test('同轮重连缺口要等新快照包含已读条目才取消补页', async
   assert.deepEqual(ids(app.capture().turns[0].items), ['a', 'b', 'c', 'd', 'e']);
 });
 
+for (const crossTurn of [false, true]) {
+  test(`连续重连后首张补页未覆盖上一窗，失败保留原文，重试补齐到${crossTurn ? '上一轮' : '同轮'}已读条目`, async t => {
+    const initial = partialTurnSnapshot(['a'], null);
+    const earlier = partialTurnSnapshot(crossTurn ? ['b', 'c'] : ['a', 'b', 'c'], null);
+    if (crossTurn) {
+      initial.turns[0] = { ...initial.turns[0], id: 'old', status: 'completed', itemsPartial: false };
+      earlier.turns.unshift(initial.turns[0]);
+    }
+    const stale = deferred(), pending = deferred(), last = deferred(), requests = [];
+    const refreshed = partialTurnSnapshot(['e'], 'before-e');
+    refreshed.turns[0].items[0].text = '更新的 e';
+    const pages = [stale.promise, partialTurnSnapshot(['f'], 'before-f'), pending.promise, refreshed, last.promise];
+    const app = fixture(t, (url, { signal }) => {
+      requests.push({ cursor: url.split('cursor=')[1], signal });
+      return pages.shift();
+    });
+    app.applySnapshot(initial, true);
+    app.applySnapshot(partialTurnSnapshot(['d', 'e'], 'before-d'), true);
+    app.applySnapshot(partialTurnSnapshot(['g', 'h'], 'before-g'), true);
+    assert.equal(requests[0].signal.aborted, true);
+    stale.resolve(structuredClone(earlier));
+    await settled();
+    assert.equal(app.loadingHistory.value, true);
+    assert.deepEqual(ids(app.turns.value.flatMap(turn => turn.items)), ['a', 'd', 'e', 'f', 'g', 'h']);
+    assert.deepEqual(app.capture().turns, initial.turns);
+
+    app.applyUpdate({ connection: 'live', textAppends: [{ turnId: 'long', itemId: 'h', offset: 1, text: '继续' }] });
+    pending.reject(new Error('补页失败'));
+    await settled();
+    assert.equal(app.historyError.value, '补页失败');
+    assert.deepEqual(ids(app.turns.value.flatMap(turn => turn.items)), ['a', 'd', 'e', 'f', 'g', 'h']);
+    assert.deepEqual(app.capture().turns, initial.turns);
+    const retry = app.loadOlder();
+    await settled();
+    assert.deepEqual(requests.map(request => request.cursor), ['before-d', 'before-g', 'before-f', 'before-f', 'before-e']);
+    assert.deepEqual(app.turns.value.flatMap(turn => turn.items.map(item => item.text)), ['a', 'd', '更新的 e', 'f', 'g', 'h继续']);
+    assert.deepEqual(app.capture().turns, initial.turns);
+    earlier.turns.at(-1).items.push({ id: 'd', type: 'agentMessage', text: '更新的 d' });
+    last.resolve(earlier);
+    await retry;
+    const restored = app.capture().turns;
+    assert.deepEqual(ids(restored), crossTurn ? ['old', 'long'] : ['long']);
+    assert.deepEqual(restored.flatMap(turn => turn.items.map(item => item.text)), ['a', 'b', 'c', '更新的 d', '更新的 e', 'f', 'g', 'h继续']);
+    assert.equal(requests.length, 5);
+    assert.equal(app.historyError.value, '');
+    assert.equal(app.loadingHistory.value, false);
+  });
+}
+
 test('同轮缺口补回一页后失败，末尾历史快照只补文件数时从失败游标重试到已读条目', async t => {
   const cursors = [];
   const retry = deferred();
