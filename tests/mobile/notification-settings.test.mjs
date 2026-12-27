@@ -324,6 +324,47 @@ for (const { outcome, change } of [
   });
 }
 
+test('开启回执丢失后隐藏页面取消补查，回前台确认开启后忽略迟到的关闭结果', async t => {
+  const f = fixture(t, 'office', 'current', {
+    onSubscribe: () => { throw new Error('开启回执丢失。'); },
+    deferStatus: true,
+  });
+  const create = t.mock.method(f.registered.pushManager, 'subscribe');
+  await setImmediate();
+  await f.toggle();
+  await setImmediate();
+  const body = { subscription: f.getSubscription().toJSON() };
+  assert.equal(f.error.value, '开启回执丢失。');
+  assert.equal(f.statusWaiters.length, 1);
+  const previous = f.statusWaiters[0];
+  assert.equal(previous.signal.aborted, false);
+  f.setHidden(true);
+  assert.equal(previous.signal.aborted, true);
+
+  f.setHidden(false);
+  await setImmediate();
+  assert.equal(f.statusWaiters.length, 2);
+  f.statusWaiters[1].resolve({ enabled: true, error: '' });
+  await setImmediate();
+  assert.equal(f.enabled.value, true);
+  assert.equal(f.error.value, '');
+  assert.equal(f.busy.value, false);
+
+  previous.resolve({ enabled: false, error: '旧核对迟到' });
+  await setImmediate();
+  assert.equal(f.enabled.value, true);
+  assert.equal(f.error.value, '');
+  assert.equal(f.busy.value, false);
+  assert.equal(f.permissions(), 1);
+  assert.equal(create.mock.callCount(), 1);
+  assert.deepEqual(f.calls, [
+    ['/api/notifications/key', null],
+    ['/api/notifications/subscribe', body],
+    ['/api/notifications/status', body],
+    ['/api/notifications/status', body],
+  ]);
+});
+
 test('开启失败后切换登录，旧补查不能覆盖新登录明确关闭的状态', async t => {
   const f = fixture(t, '', '', {
     onSubscribe: () => { throw new Error('开启回执丢失。'); },
