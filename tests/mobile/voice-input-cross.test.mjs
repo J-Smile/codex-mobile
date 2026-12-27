@@ -566,6 +566,64 @@ for (const accepted of [true, false]) {
   });
 }
 
+for (const manual of [false, true]) {
+  test(manual ? '听写首词到达前手动查回原回执，沿用原稿和引用' : '听写首词到达前首次核对即找回回执，从空稿开始', async t => {
+    const post = Promise.withResolvers();
+    const checking = Promise.withResolvers();
+    const lookup = Promise.withResolvers();
+    const responses = [post.promise, lookup.promise];
+    t.after(() => {
+      post.resolve({ queued: false });
+      lookup.resolve({ operations: [], results: [] });
+    });
+    const { page, voice, instances, fullDraft, submissions, error } = sendFixture(t, 'now', call => {
+      if (call.method === 'GET') checking.resolve();
+      return responses.shift();
+    });
+    const prompt = '[原引用](codex://threads/source)\n\n已有文字';
+    fullDraft.value = prompt;
+    const sending = page.send();
+    await nextTick();
+    const { calls } = submissions;
+    assert.equal(page.sending.value, true);
+    assert.equal(calls[0].url, '/api/threads/chat-a/messages');
+    assert.equal(calls[0].body.prompt, prompt);
+    const id = calls[0].body.requestId;
+    const query = '/api/operations?ids=' + id;
+
+    // 两个语音入口都受 sending 限制，只在 POST 结束、首次核对仍挂起时启动。
+    post.reject(new Error('回执丢失'));
+    await Promise.race([checking.promise, sending]);
+    assert.equal(calls[1].url, query);
+    assert.equal(page.sending.value, false);
+    page.toggleVoice();
+    const recognition = instances[0];
+    recognition.onstart();
+    const operation = { id, target: 'chat-a', kind: 'message', phase: manual ? 'unknown' : 'accepted' };
+    lookup.resolve({ operations: manual ? [operation] : [], results: [operation] });
+    await sending;
+    if (manual) {
+      assert.equal(error.value, '回执丢失');
+      assert.equal(submissions.operationsReady.value, true);
+      assert.match(page.sendDisabledReason.value, /此前操作结果尚未确认/);
+      responses.push({ operations: [], results: [{ ...operation, phase: 'accepted' }] });
+      await page.loadOperations();
+    }
+
+    assert.equal(submissions.messageReceipts.get('chat-a').requestId, id);
+    assert.equal(error.value, '');
+    assert.equal(voice.phase.value, 'listening');
+    assert.equal(fullDraft.value, manual ? prompt : '');
+    recognition.result(0, { transcript: '补充', isFinal: true });
+    recognition.onend();
+    await nextTick();
+    assert.equal(fullDraft.value, manual ? prompt + ' 补充' : '补充');
+    assert.equal(calls.length, manual ? 3 : 2);
+    assert.equal(calls[0].method, 'POST');
+    for (const call of calls.slice(1)) assert.deepEqual(call, { url: query, method: 'GET' });
+  });
+}
+
 test('听写终稿明确未投递后再补一句，手动重发保留原引用和两轮终稿', async t => {
   const replies = [
     Response.json({ message: 'App Server 连接失败', outcome: 'not-dispatched' }, { status: 503 }),
