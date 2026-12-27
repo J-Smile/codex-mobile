@@ -2160,19 +2160,31 @@ fn stream_update(
     } else {
         changed_files.as_ref().map(|files| files.len())
     };
+    // 字符串 ID 直接借用。其他类型沿用原 JSON 表示，保留类型和对象字段顺序的区别。
+    #[derive(Clone, Eq, Hash, PartialEq)]
+    enum IdKey<'a> {
+        Text(&'a str),
+        Json(String),
+    }
+    fn id_key(entry: &Value) -> IdKey<'_> {
+        match &entry["id"] {
+            Value::String(id) => IdKey::Text(id),
+            id => IdKey::Json(id.to_string()),
+        }
+    }
     let mut old = HashMap::new();
     for turn in previous["turns"].as_array().into_iter().flatten() {
+        let turn_id = id_key(turn);
         for item in turn["items"].as_array().into_iter().flatten() {
-            old.insert((turn["id"].to_string(), item["id"].to_string()), item);
+            old.insert((turn_id.clone(), id_key(item)), item);
         }
     }
     let mut updates = vec![];
     let mut text_appends = vec![];
     for turn in snapshot["turns"].as_array().into_iter().flatten() {
+        let turn_id = id_key(turn);
         for item in turn["items"].as_array().into_iter().flatten() {
-            let previous = old
-                .get(&(turn["id"].to_string(), item["id"].to_string()))
-                .copied();
+            let previous = old.get(&(turn_id.clone(), id_key(item))).copied();
             if previous == Some(item) {
                 continue;
             }
@@ -2768,6 +2780,54 @@ mod stream_tests {
         assert!(update["turns"].is_array());
         assert_eq!(update["updates"], json!([]));
         assert!(stream_update(&next, &next, TextAppends::Compact, Some(&mut files)).is_none());
+    }
+
+    #[test]
+    fn stream_update_matches_shared_item_ids_by_turn_and_keeps_delta_order() {
+        let id = "same\"\\";
+        let previous = json!({"turns":[
+            {"id":"a\n","items":[{"id":id,"type":"agentMessage","text":"前"}]},
+            {"id":"a\\n","items":[{"id":id,"type":"agentMessage","text":"后"}]}
+        ]});
+        let mut next = previous.clone();
+        next["turns"][0]["items"][0]["text"] = json!("前一");
+        next["turns"][1]["items"][0]["text"] = json!("后二");
+
+        let compact =
+            stream_update(&previous, &next, TextAppends::Compact, None).expect("两轮追加");
+        assert!(compact.get("updates").is_none());
+        assert_eq!(
+            compact["textAppends"],
+            json!([
+                {"turnId":"a\n","itemId":id,"offset":1,"text":"一"},
+                {"turnId":"a\\n","itemId":id,"offset":1,"text":"二"}
+            ])
+        );
+        let legacy =
+            stream_update(&previous, &next, TextAppends::Disabled, None).expect("完整条目");
+        assert!(legacy.get("textAppends").is_none());
+        assert_eq!(
+            legacy["updates"],
+            json!([
+                {"turnId":"a\n","item":next["turns"][0]["items"][0]},
+                {"turnId":"a\\n","item":next["turns"][1]["items"][0]}
+            ])
+        );
+    }
+
+    #[test]
+    fn stream_update_keeps_json_ids_distinct_from_strings_and_missing_ids() {
+        let snapshot = json!({"turns":[
+            {"id":7,"items":[{"id":"same","text":"数字"}]},
+            {"id":"7","items":[{"id":"same","text":"字符串"}]},
+            {"items":[{"id":"same","text":"缺失"}]},
+            {"id":"","items":[
+                {"id":"same","text":"空串"},{"id":7},{"id":"7"},{"id":""},{},{"id":"null"},
+                {"id":0.0,"text":"正零"},{"id":-0.0,"text":"负零"},
+                {"id":{"a":1,"b":2},"text":"正序"},{"id":{"b":2,"a":1},"text":"逆序"}
+            ]}
+        ]});
+        assert!(stream_update(&snapshot, &snapshot, TextAppends::Compact, None).is_none());
     }
 
     #[test]
