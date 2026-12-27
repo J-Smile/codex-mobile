@@ -473,6 +473,7 @@ const compiledItemView = compileView('ItemView');
 const compiledSummary = compileView('FileChangeSummary');
 
 async function mountCompactSummary(t, items, path, requestItem) {
+  const document = { activeElement: null };
   const imports = {
     vue, './itemPresentation': presentation, './useConversationHistory': conversationHistory,
     './preview/filePreview': { previewFile }, '../../api': { threadUrl, requestItem },
@@ -482,18 +483,21 @@ async function mountCompactSummary(t, items, path, requestItem) {
   };
   function load(code) {
     const module = { exports: {} };
-    new Function('require', 'module', 'exports', 'window', code)(name => imports[name] ?? {}, module, module.exports, new EventTarget());
+    new Function('require', 'module', 'exports', 'window', 'document', code)(
+      name => imports[name] ?? {}, module, module.exports, new EventTarget(), document,
+    );
     return { __esModule: true, default: { ...module.exports.default, render: module.exports.render } };
   }
   imports['./FileDiff.vue'] = load(compiled);
   imports['./ItemView.vue'] = load(compiledItemView);
   const summary = load(compiledSummary).default;
 
-  // 让 Vue 按摘要模板的键决定复用或卸载。模拟差异监听的祖先浮层，不处理布局和焦点。
+  // 让 Vue 按摘要模板的键决定复用或卸载。模拟祖先浮层与重试时的焦点归属，不处理布局。
   const body = { children: [] };
   const popover = disclosure('DIV');
   const element = type => vue.markRaw(Object.assign(new EventTarget(), {
-    type, props: {}, children: [], closest: () => null, querySelector: () => null, focus() {},
+    type, props: {}, children: [], closest: () => null, querySelector: () => null,
+    focus() { document.activeElement = this; },
     parentElement: type === 'code' ? popover : null,
   }));
   function remove(node) {
@@ -556,7 +560,7 @@ async function mountCompactSummary(t, items, path, requestItem) {
     await vue.nextTick();
     return allNodes(body).find(node => node.children === '加入草稿').props.onClick;
   }
-  return { body, quotes, commentInput, selectOriginalLine, annotate, toggleSummary };
+  return { body, document, quotes, commentInput, selectOriginalLine, annotate, toggleSummary };
 }
 
 test('紧凑摘要同路径换编辑后，旧批注不能投给新条目，新引用只带当前记录和文件', async t => {
@@ -619,7 +623,7 @@ async function mountDeferredSummary(t) {
 }
 
 test('紧凑摘要关闭撤销排队读取，隐藏换版和旧回执不补读，重开只取最新版并保留同版失败', async t => {
-  const { body, items, summary, detail, requests, settle, toggleSummary } = await mountDeferredSummary(t);
+  const { body, document, items, summary, detail, requests, settle, toggleSummary } = await mountDeferredSummary(t);
   const versions = () => requests.map(request => request.args[2]);
   await toggleSummary(false);
   t.mock.timers.tick(0);
@@ -648,10 +652,13 @@ test('紧凑摘要关闭撤销排队读取，隐藏换版和旧回执不补读�
   await toggleSummary(true);
   t.mock.timers.tick(0);
   assert.deepEqual(versions(), ['v1', 'v3']);
-  allNodes(body).find(node => node.type === 'button' && node.children === '重试').props.onClick();
+  const retry = allNodes(body).find(node => node.type === 'button' && node.children === '重试');
+  retry.focus();
+  retry.props.onClick();
   await vue.nextTick();
   t.mock.timers.tick(0);
   assert.deepEqual(versions(), ['v1', 'v3', 'v3']);
+  assert.equal(document.activeElement?.type, 'summary', '重试按钮撤下前将焦点交给明细标题');
   await toggleSummary(false);
   requests[2].resolve(detail('current'));
   await settle();
@@ -883,9 +890,12 @@ test('收起或撤回批注能力后，Enter 和残留提交回调都保留原�
   }, panel);
   f.render();
   const button = lineButtons(f.render())[0];
+  f.active.value = f.children[1].querySelector('button');
+  f.app.field.value = { focus() { f.active.value = this; } };
   button.props.onClick();
+  await vue.nextTick();
+  assert.equal(f.active.value, f.app.field.value);
   f.app.comment.value = '保留原意见';
-  f.app.field.value = {};
   const enter = { key: 'Enter', target: f.app.field.value, preventDefault() {}, stopPropagation() {} };
 
   panel.inert = true;
@@ -901,6 +911,7 @@ test('收起或撤回批注能力后，Enter 和残留提交回调都保留原�
   f.app.add();
   assert.deepEqual(calls, []);
   assert.equal(f.app.comment.value, '保留原意见');
+  await vue.nextTick();
 
   panel.toggle(true);
   f.props.addQuote = undefined;
