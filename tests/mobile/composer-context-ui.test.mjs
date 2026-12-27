@@ -543,7 +543,9 @@ test('内联补齐前置分组后聊天跟随新位置，补页按钮由同位�
   assert.equal(activeButton().title, chats[1].cwd);
   assert.equal(activeButton().id, 'context-test-option-1');
 
-  files.resolve(mixedCatalog); await settled();
+  const catalog = structuredClone(mixedCatalog);
+  files.resolve(catalog); await settled();
+  const catalogReads = trackIdReads([...catalog.plugins, ...catalog.browserTabs, ...catalog.files]);
   assert.equal(activeButton().title, chats[1].cwd);
   assert.equal(activeButton().id, 'context-test-option-4');
   keydown('ArrowDown'); await vue.nextTick();
@@ -554,6 +556,7 @@ test('内联补齐前置分组后聊天跟随新位置，补页按钮由同位�
   assert.deepEqual(events, []);
 
   more.resolve({ threads: [chats[1], added], nextCursor: null }); await settled();
+  assert.equal(catalogReads(), 0, '追加聊天时不重读已补齐的插件、标签页和文件 ID');
   const current = activeButton();
   assert.equal(current.id, actionId);
   assert.equal(current.title, added.cwd);
@@ -734,7 +737,7 @@ for (const [target, keys, index] of [
   ['第二个文件', ['ArrowDown', 'ArrowDown'], 1],
 ]) {
   test(`混合目录在底部补页重试后，高亮、键盘定位与回车引用都指向${target}`, async t => {
-    const files = [{ ...otherFile, description: otherFile.label }, file];
+    const files = [{ ...otherFile, description: otherFile.label }, { ...file }];
     const rows = Array.from({ length: 30 }, (_, i) => ({ id: 'chat-' + i, title: 'vue ' + i, cwd: '/fixture/' + i }));
     const initial = [...files, ...rows.map(threadContext)];
     const pending = [];
@@ -747,7 +750,7 @@ for (const [target, keys, index] of [
 
     const firstPage = app.entries.value;
     assert.deepEqual(firstPage, initial);
-    const historyReads = trackIdReads(firstPage.slice(files.length));
+    const historyReads = trackIdReads(firstPage);
 
     const { results, visibleRows } = panelViewport(app, panel);
     await panel.press('ArrowUp');
@@ -783,7 +786,7 @@ for (const [target, keys, index] of [
     const added = { id: 'added', title: '新聊天 vue', cwd: '/fixture/added' };
     const later = { id: 'later', title: '另一条 vue 聊天' };
     pending[3].resolve({ threads: [rows[0], self, added, added, later], nextCursor: null }); await settled();
-    assert.equal(historyReads(), 0, '新增页到达后模板和键盘索引复用历史聊天行键');
+    assert.equal(historyReads(), 0, '新增页到达后模板和键盘索引复用文件和历史聊天行键');
     const merged = [...initial, threadContext(added), threadContext(later)];
     assert.deepEqual(app.entries.value, merged);
     assert.equal(app.chatAction.value, '');

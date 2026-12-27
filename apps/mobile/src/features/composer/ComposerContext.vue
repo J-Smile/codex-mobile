@@ -51,13 +51,18 @@ const chatAction = computed(() => {
   return chatCursor.value ? '继续搜索聊天' : '';
 });
 const contextError = computed(() => error.value || catalog.value.fileMessage);
-const sections = computed(() => {
+const catalogSections = computed(() => {
   const groups = [
     { id: 'plugins', title: '插件', items: catalog.value.plugins, empty: catalog.value.pluginMessage || '没有匹配的已启用插件' },
     { id: 'browser', title: '标签页', items: catalog.value.browserTabs, empty: catalog.value.browserMessage || '没有匹配的浏览器标签页' },
-    { id: 'files', title: '文件和聊天', items: filesAndChats.value,
+    { id: 'files', title: '文件和聊天', items: catalog.value.files,
       empty: searchQuery.value ? '没有匹配的文件或聊天' : '输入名称以查找文件或聊天' },
-  ].filter(section => section.id === 'files' || (!loading.value && !error.value && catalog.value.mode !== 'references'))
+  ];
+  return groups.filter(section => section.id === 'files' || (!loading.value && !error.value && catalog.value.mode !== 'references'));
+});
+const sections = computed(() => {
+  const groups = catalogSections.value
+    .map(group => group.id === 'files' ? { ...group, items: filesAndChats.value } : group)
     .sort((a, b) => Number(b.items.length > 0) - Number(a.items.length > 0));
   let offset = 0;
   return groups.map(group => {
@@ -174,18 +179,19 @@ const entries = computed(() => {
   return populated.length === 1 ? populated[0].items : populated.flatMap(section => section.items);
 });
 const candidates = computed(() => props.commands ?? entries.value);
-// 聊天始终排在全部非空分组末尾，文件和插件补齐只会移动聊天区的起点。
+// 展示时仅把空组移到末尾。按原分组顺序索引目录，聊天补页沿用目录行键和位置。
 const candidateIndex = computed(() => {
-  const items = candidates.value;
-  const chatStart = items.length - chatsByKey.size;
+  const groups = props.commands ? [props.commands] : catalogSections.value.map(section => section.items);
   const keys: string[] = [];
   const positions = new Map<string, number>();
-  for (let index = 0; index < chatStart; index++) {
-    const entry = items[index];
-    const key = ('kind' in entry ? entry.kind : 'command') + ':' + entry.id;
-    keys.push(key);
-    positions.set(key, index);
+  for (const items of groups) {
+    for (const entry of items) {
+      const key = ('kind' in entry ? entry.kind : 'command') + ':' + entry.id;
+      positions.set(key, keys.length);
+      keys.push(key);
+    }
   }
+  const chatStart = keys.length;
   function keyAt(index: number) {
     return index < chatStart ? keys[index] : chatKeys[index - chatStart];
   }
