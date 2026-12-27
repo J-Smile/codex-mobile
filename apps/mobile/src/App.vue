@@ -919,13 +919,14 @@ function openManagement() {
   managementOpen.value = true;
 }
 
-watch([composerMenu, chatMenu], ([composerOpen, chatOpen], _, cleanup) => {
-  if (!composerOpen && !chatOpen) return;
-  const menu = composerOpen ? chatPane.value?.querySelector<HTMLElement>('#composer-menu') : chatPanel.value;
+watch(() => {
+  if (composerMenu.value) return chatPane.value?.querySelector<HTMLElement>('#composer-menu');
+  return chatMenu.value || dockedChatPanel.value ? chatPanel.value : undefined;
+}, (menu, _, cleanup) => {
   if (!menu) return;
-  if (composerOpen) menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
+  if (composerMenu.value) menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
 
-  // 旋转、缩窗或顶栏变高时，只滚动菜单，不移动聊天和草稿。
+  // 临时菜单和常驻面板共用滚动容器，尺寸变化时只跟随仍持焦且被裁切的操作。
   const observer = new ResizeObserver(() => {
     const item = menu.querySelector<HTMLButtonElement>('button[role^="menuitem"]:focus');
     if (!item) return;

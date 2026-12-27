@@ -2315,7 +2315,9 @@ try {
         await setDesktopNavigation(true);
         await navigation.focus();
         assert.ok(await navigation.evaluate(focusedMenuItemVisible), '常驻面板中桌面导航可聚焦并点击');
+        const focusedNavigation = await navigation.elementHandle();
         await page.setViewportSize({ width: viewport.width, height: 210 });
+        await page.waitForFunction(focusedMenuItemVisible, focusedNavigation);
         await page.keyboard.press('Home');
         assert.ok(await actions.getByRole('menuitem', { name: '对话设置' }).evaluate(focusedMenuItemVisible), '短窗常驻面板按 Home 显示首项');
         await page.keyboard.press('End');
@@ -2330,6 +2332,11 @@ try {
         await setDesktopNavigation(true);
         assert.ok(await input.evaluate(el => el === document.activeElement), '恢复导航不抢输入框焦点');
         assert.equal(await dockedPanel.evaluate(panel => panel.scrollTop), panelScroll, '恢复导航不重置常驻面板阅读位置');
+        const panelHeight = await dockedPanel.evaluate(panel => panel.clientHeight);
+        await page.setViewportSize({ width: viewport.width, height: 190 });
+        await page.waitForFunction(height => document.querySelector('#chat-options').clientHeight < height, panelHeight);
+        assert.ok(await input.evaluate(el => el === document.activeElement), '继续缩窗时焦点留在草稿');
+        assert.equal(await dockedPanel.evaluate(panel => panel.scrollTop), panelScroll, '编辑时缩窗保留常驻面板阅读位置');
         await verifyPanelDraft(draft, '恢复导航后保留草稿');
         await page.setViewportSize(viewport);
 
@@ -2377,10 +2384,12 @@ try {
         await backdrop.waitFor();
         await page.keyboard.press('ArrowDown');
         assert.ok(await manageChat.evaluate(focusedMenuItemVisible), '短窗重开后管理聊天可用');
-        await page.setViewportSize({ width: 1180, height: viewport.height });
+        await page.setViewportSize({ width: 1180, height: 210 });
         const collapsePanel = page.getByRole('button', { name: '收起对话面板' });
         await collapsePanel.waitFor();
         await backdrop.waitFor({ state: 'detached' });
+        await page.waitForFunction(focusedMenuItemVisible, await manageChat.elementHandle());
+        await page.setViewportSize({ width: 1180, height: viewport.height });
         assert.ok(await manageChat.evaluate(focusedMenuItemVisible), '菜单转为常驻面板时保留当前操作焦点且无遮挡');
         assert.equal(await collapsePanel.getAttribute('aria-expanded'), 'true');
 
