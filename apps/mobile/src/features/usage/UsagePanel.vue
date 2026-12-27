@@ -307,6 +307,9 @@ function resetData() {
 }
 function changePeriod() { stop(); error.value = ''; selectedDate.value = ''; void load(true); }
 function selectDate(date: string) { stop(); error.value = ''; selectedDate.value = selectedDate.value === date ? '' : date; void load(true); }
+function preventRepeatedEnter(event: KeyboardEvent) {
+  if (event.repeat && !event.isComposing && event.keyCode !== 229) event.preventDefault();
+}
 function revealDay(event: FocusEvent | KeyboardEvent) {
   const button = event.target as HTMLButtonElement;
   if (button.matches(':focus-visible')) button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -500,7 +503,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
                             v-memo="[day.totalTokens, day.outputPercent, peakDay, data.date === day.date, day.date === chartTabDate]"
                             :tabindex="day.date === chartTabDate ? 0 : -1" @focus="focusedDay = day.date" @blur="focusedDay = ''"
                             :aria-label="`${day.date}，${integer(day.totalTokens)} Tokens，查看当天用量`"
-                            :aria-pressed="data.date === day.date" @click="!stale && selectDate(day.date)">
+                            :aria-pressed="data.date === day.date" @keydown.enter="preventRepeatedEnter" @click="!stale && selectDate(day.date)">
                             <span class="usage-bar-stack" :style="{ height: Math.max(1, day.totalTokens / peakDay * 140) + 'px' }">
                               <template v-if="day.outputPercent != null"><span class="usage-bar-output" :style="{ height: day.outputPercent + '%' }"></span><span class="usage-bar-input"></span></template>
                               <span v-else class="usage-bar-unknown"></span>
@@ -525,7 +528,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
                   </section>
                   <section v-if="!threadId" aria-label="高用量对话">
                     <div class="usage-section-heading"><h2>用量最多的对话</h2><button class="text-button" @click="selectTab('threads')">查看全部<ArrowRight /></button></div>
-                    <ul class="usage-thread-list"><li v-for="entry in data.topThreads || []" :key="entry.threadId"><button :data-usage-thread="entry.threadId" @click="openThread(entry)"><span class="usage-thread-name"><strong>{{ entry.title }}</strong><small v-if="entry.lastRecordedAt">{{ timestamp(entry.lastRecordedAt) }}</small></span><span class="usage-thread-value" :title="integer(entry.metrics?.totalTokens)">{{ compact(entry.metrics?.totalTokens) }}</span><ArrowRight /></button></li></ul>
+                    <ul class="usage-thread-list"><li v-for="entry in data.topThreads || []" :key="entry.threadId"><button :data-usage-thread="entry.threadId" @keydown.enter="preventRepeatedEnter" @click="openThread(entry)"><span class="usage-thread-name"><strong>{{ entry.title }}</strong><small v-if="entry.lastRecordedAt">{{ timestamp(entry.lastRecordedAt) }}</small></span><span class="usage-thread-value" :title="integer(entry.metrics?.totalTokens)">{{ compact(entry.metrics?.totalTokens) }}</span><ArrowRight /></button></li></ul>
                     <p v-if="!data.topThreads?.length" class="usage-caption">暂无对话排行，可从对话明细查看已有记录。</p>
                   </section>
                 </div>
@@ -543,7 +546,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
           </div>
           <ul class="usage-thread-list" v-memo="[entries]">
             <li v-for="entry in entries" :key="entry.threadId" v-memo="[entry.title, entry.lastRecordedAt, entry.metrics?.totalTokens]">
-              <button :data-usage-thread="entry.threadId" @click="openThread(entry)">
+              <button :data-usage-thread="entry.threadId" @keydown.enter="preventRepeatedEnter" @click="openThread(entry)">
                 <span class="usage-thread-name">
                   <strong>{{ entry.title }}</strong>
                   <small>{{ entry.metrics ? entry.lastRecordedAt ? timestamp(entry.lastRecordedAt) : '已记录用量' : '历史明细不可用' }}</small>
