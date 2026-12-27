@@ -5,26 +5,47 @@ import { bindRelayDesktop } from '../../apps/mobile/src/transport.ts';
 import { captureReadingPlace, useConversationDisclosure, useConversationHistory, useConversationItemDetail } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 
 test('长历史靠近底部按轮次边界定位，保留消息和仅有计划的轮次锚点', () => {
-  let reads = 0;
+  let widthReads = 0;
   const turns = Array.from({ length: 60 }, (_, index) => {
     const top = 80 + (index - 58) * 150;
     return {
       dataset: { historyTurn: 'turn-' + index },
-      getBoundingClientRect() { reads++; return { top, bottom: top + 150, height: 150 }; },
+      reads: 0,
+      bounds: { top, bottom: top + 150, height: 150 },
+      getBoundingClientRect() { this.reads++; return this.bounds; },
       querySelectorAll: () => [{ dataset: { historyRow: 'row-' + index }, getBoundingClientRect: () => ({ top: top + 4, bottom: top + 60, height: 56 }) }],
     };
   });
   const viewport = { top: 80, bottom: 680 };
-  const element = { clientWidth: 402, getBoundingClientRect: () => viewport, querySelectorAll: () => turns };
-  assert.deepEqual(captureReadingPlace(element), { turnId: 'turn-58', turnOffset: 0, rowId: 'row-58', rowOffset: 4, width: 402, text: undefined });
-  assert.ok(reads <= 7, '60 轮靠近末尾不应从头测量');
+  const element = {
+    get clientWidth() { widthReads++; return 402; },
+    getBoundingClientRect: () => viewport,
+    querySelectorAll: () => turns,
+  };
+  function capture() {
+    widthReads = 0;
+    const place = captureReadingPlace(element);
+    assert.equal(widthReads, place ? 1 : 0, '仅在命中可见轮次时读取一次容器宽度');
+    return place;
+  }
+
+  assert.deepEqual(capture(), { turnId: 'turn-58', turnOffset: 0, rowId: 'row-58', rowOffset: 4, width: 402, text: undefined });
+  assert.ok(turns.reduce((sum, turn) => sum + turn.reads, 0) <= 7, '60 轮靠近末尾不应从头测量');
+  assert.equal(turns[58].reads, 1, '复用二分已测量的首个候选轮次');
   turns[58].querySelectorAll = () => [];
   viewport.bottom = 210;
-  assert.deepEqual(captureReadingPlace(element), { turnId: 'turn-58', turnOffset: 0, rowOffset: 0, width: 402 });
+  assert.deepEqual(capture(), { turnId: 'turn-58', turnOffset: 0, rowOffset: 0, width: 402 });
   viewport.bottom = 680;
-  assert.equal(captureReadingPlace(element).rowId, 'row-59');
+  const nextRow = { turnId: 'turn-59', turnOffset: 150, rowId: 'row-59', rowOffset: 154, width: 402, text: undefined };
+  assert.deepEqual(capture(), nextRow);
+  turns[58].bounds = { top: 90, bottom: 90, height: 0 };
+  turns[58].querySelectorAll = () => assert.fail('零高度轮次不应查找消息行');
+  assert.deepEqual(capture(), nextRow);
+  // 最后探到的第 58 号轮次已在视口上方，候选仍是第 59 号。
+  viewport.top = 230;
+  assert.deepEqual(capture(), { ...nextRow, turnOffset: 0, rowOffset: 4 });
   viewport.top = 380;
-  assert.equal(captureReadingPlace(element), undefined);
+  assert.equal(capture(), undefined);
 });
 
 function fixture(t, url = 'https://example.test/?thread=parent&project=work') {

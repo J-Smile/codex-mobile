@@ -31,7 +31,7 @@ import { ApiError, request, threadUrl } from './api';
 import { desktopStorageKey } from './transport';
 import { mediaUrl } from './relayMedia';
 import { conversationLink, readConversationLink, setConversationAddress } from './features/conversation/links';
-import { chatCreationRequestText, conversationBlocks, navigationMessages, turnFileChanges } from './features/conversation/itemPresentation';
+import { chatCreationRequestText, isVisibleConversationItem, navigationMessages, turnFileChanges } from './features/conversation/itemPresentation';
 import { useBrowserTheme } from './browserChrome';
 import { useAppViewport } from './useAppViewport';
 import type { DesktopThread, HistoryPage, MessageMode, MessageModel, Project, StreamSnapshot, StreamUpdate, ThreadItem, Turn } from './types';
@@ -43,7 +43,10 @@ import { useVoiceInput } from './features/composer/useVoiceInput';
 import { useCreatedThread } from './core/useCreatedThread';
 import { useSubmission, type PendingOperation } from './core/useSubmission';
 import { useImageAttachments, type UploadedImage } from './features/composer/useImageAttachments';
-import { captureReadingPlace, quoteKey, restoreReadingPlace, useConversationHistory, type ConversationFrame, type ConversationReadingPlace } from './features/conversation/useConversationHistory';
+import {
+  captureReadingPlace, quoteKey, restoreReadingPlace, useConversationHistory,
+  type ConversationFrame, type ConversationReadingPlace, type ConversationReadingTarget,
+} from './features/conversation/useConversationHistory';
 import { useNotifications } from './features/settings/useNotifications';
 import { mergeStreamUpdate, useThreadStream } from './core/useThreadStream';
 import { threadActive, useThreadCatalog, type ThreadCatalog } from './features/threads/useThreadCatalog';
@@ -301,19 +304,21 @@ function finishManagementClose() {
   if (canRestorePanelFocus()) void restore?.();
 }
 function searchShortcut(event: KeyboardEvent) {
-  if (props.desktopWorkspace && selectedId.value && view.value === 'chat' && !usagePresented.value && !event.defaultPrevented
-    && !event.isComposing && event.keyCode !== 229 && !document.querySelector('dialog[open], .composer-popover, .inline-candidates')
-    && ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f' || event.altKey && event.key === 'ArrowDown'
-      && !(event.target as HTMLElement)?.closest?.('input, select, textarea, [contenteditable], [aria-haspopup]'))) {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+  const commandKey = event.metaKey || event.ctrlKey ? event.key.toLowerCase() : '';
+  if (commandKey === 'k') {
     event.preventDefault();
-    if (!event.repeat) void findConversation(event.key === 'ArrowDown');
+    if (event.repeat || document.querySelector('dialog[open]:not([aria-labelledby="global-search-title"])')) return;
+    toggleSearch();
     return;
   }
-  if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'k' || event.defaultPrevented
-    || event.isComposing || event.keyCode === 229) return;
+  const onlyMine = event.altKey && event.key === 'ArrowDown';
+  if (commandKey !== 'f' && !onlyMine) return;
+  if (!props.desktopWorkspace || !selectedId.value || view.value !== 'chat' || usagePresented.value) return;
+  if (onlyMine && (event.target as HTMLElement)?.closest?.('input, select, textarea, [contenteditable], [aria-haspopup]')) return;
+  if (document.querySelector('dialog[open], .composer-popover, .inline-candidates')) return;
   event.preventDefault();
-  if (event.repeat || document.querySelector('dialog[open]:not([aria-labelledby="global-search-title"])')) return;
-  toggleSearch();
+  if (!event.repeat) void findConversation(onlyMine);
 }
 const settingsOpen = ref(false);
 const chatMenuTrigger = ref<HTMLButtonElement>();
@@ -1121,6 +1126,7 @@ function openProjects(projectId = selectedProjectId.value) {
 function openUsage(forThread = false) {
   const threadId = forThread ? selectedId.value : '';
   if (usageOpen.value && usageThreadId.value === threadId) return;
+  if (view.value === 'chat') captureHistoryAnchor();
   usageThreadId.value = threadId;
   usageThreadTitle.value = forThread ? selectedThread.value?.title || '' : '';
   if (!usageOpen.value) usageReturnToChat.value = forThread || !!props.desktopWorkspace && view.value === 'chat';
@@ -1178,12 +1184,19 @@ async function activateConversation(threadId: string, projectId: string, saved?:
   if (!switching) resumeStream();
   if (saved && (switching || enteredFromList) && scroller.value) {
     const element = scroller.value;
+    if (!switching) {
+      // 同一聊天的不同历史记录可以停在不同位置。保留当前正文和在途补页。
+      followedScroll = readingScroll = undefined;
+      readingTurn.value = '';
+      stickToBottom.value = saved.stickToBottom;
+      newOutput.value = saved.newOutput;
+    }
     element.scrollTop = saved.stickToBottom ? element.scrollHeight : saved.scrollTop;
     if (!saved.stickToBottom && saved.readingPlace) {
       // 从列表重新进入时即使仍是同一对象，也必须重新执行首次定位。
       historyAnchor = { place: saved.readingPlace, position: scrollPosition(element), pinned: true, restored: false };
       restoreHistoryAnchor();
-    } else if (saved.stickToBottom) releaseHistoryAnchor();
+    } else releaseHistoryAnchor();
   }
   // 父子对话都属于聊天视图，返回后仍需把横向页面对齐，避免可见区域继续 inert。
   if (!enteredFromList) alignNavigation();
@@ -1286,6 +1299,8 @@ function finishUsageExit() {
     // Cancel an interrupted opening scroll before its destination is removed.
     shell.value?.scrollTo({ left: view.value === 'chat' ? chatStart : navigationStart, behavior: 'instant' });
     usagePresented.value = false;
+    // 同一检查点可能只收到 ready，不能依赖下一份快照恢复正文。
+    scrollBottom();
     void nextTick(() => alignNavigation(false, true));
   }
 }
@@ -1322,6 +1337,7 @@ function onNavigationScrollEnd() {
     usageOpen.value = false;
     navigationOpen.value = false;
     updateAddress(selectedId.value);
+    if (selectedId.value) scrollBottom();
   } else if (view.value === 'chat' && Math.abs(position - chatStart) <= 2) finishUsageExit();
 }
 
@@ -1444,10 +1460,14 @@ function findConversation(onlyMine = false, trigger?: HTMLElement) {
   return navigatorPanel.value?.find(onlyMine, trigger);
 }
 
+function findHistoryTurn(element: HTMLElement, turnId: string) {
+  return element.querySelector<HTMLElement>('[data-history-turn="' + CSS.escape(turnId) + '"]');
+}
+
 function locateMessage(turnId: string, rowId?: string) {
   const element = scroller.value;
   if (!element) return;
-  const turn = element.querySelector<HTMLElement>('[data-history-turn="' + CSS.escape(turnId) + '"]');
+  const turn = findHistoryTurn(element, turnId);
   const row = rowId ? turn?.querySelector<HTMLElement>('[data-history-row="' + CSS.escape(rowId) + '"]') : turn;
   if (!turn || !row) { notice.value = '该位置尚未加载，请先加载更早的消息。'; return; }
   chatMenu.value = false;
@@ -1463,58 +1483,55 @@ function locateMessage(turnId: string, rowId?: string) {
   // 上方为返回按钮预留的空间可能露出上一轮，定位时以命中条目为锚点。
   const place = { turnId, rowId, turnOffset: turn.getBoundingClientRect().top - top,
     rowOffset: row.getBoundingClientRect().top - top, width: element.clientWidth };
-  historyAnchor = { place, position: scrollPosition(element), pinned: true, restored: false };
+  const position = scrollPosition(element);
+  historyAnchor = { place, position, pinned: true, restored: false };
   readingTurn.value = turnId;
-  newOutput.value = element.scrollHeight - element.scrollTop - element.clientHeight > 1;
+  newOutput.value = canScrollDown(element, position.contentHeight);
 }
 
-type ReadingPlaceState = 'ready' | 'pending' | 'fallback' | 'missing';
-
-function readingPlaceState(element: HTMLElement, place: ConversationReadingPlace): ReadingPlaceState {
-  const turn = element.querySelector<HTMLElement>('[data-history-turn="' + CSS.escape(place.turnId) + '"]');
-  const dataTurn = turns.value.find(entry => entry.id === place.turnId);
+function resolveReadingPlace(
+  turn: HTMLElement | null, { turnId, rowId = '' }: ConversationReadingPlace,
+): ConversationReadingTarget | 'pending' | 'missing' {
+  if (turn && !rowId) return { turn, row: null };
+  // 末页合并后仍持有请求锁，此时已能按更新后的正文判断轮次是否缺失。
+  if (!turn && loadingHistory.value) return 'pending';
+  const dataTurn = turns.value.find(entry => entry.id === turnId);
   if (!turn) {
-    if (historyRequest || loadingHistory.value) return 'pending';
     if (!dataTurn) return 'missing';
     if (dataTurn.itemsPartial || dataTurn.status !== 'completed' || dataTurn.plan?.steps.length || dataTurn.modelReroute) return 'pending';
     // TurnView 不挂载没有可见内容的已完成轮次，继续等排版也不会出现。
-    return conversationBlocks(dataTurn.items, [], 'thread').length ? 'pending' : 'missing';
+    return dataTurn.items.some(isVisibleConversationItem) ? 'pending' : 'missing';
   }
-  if (!place.rowId) return 'ready';
   if (!dataTurn) return 'pending';
-  const groupedPrefix = /^(?:activity|images):/.exec(place.rowId)?.[0];
-  const groupedRow = !!groupedPrefix;
-  const rowId = groupedPrefix ? place.rowId.slice(groupedPrefix.length) : place.rowId;
-  const item = dataTurn.items.find(entry => entry.id === rowId);
-  const row = turn.querySelector<HTMLElement>('[data-history-row="' + CSS.escape(place.rowId) + '"]');
+  const row = turn.querySelector<HTMLElement>('[data-history-row="' + CSS.escape(rowId) + '"]');
+  const groupedPrefix = /^(?:activity|images):/.exec(rowId)?.[0];
   // 合组后的旧摘要键不再代表稳定的正文行，优先回到仍存在的轮次。
-  if (!row && groupedRow) return 'fallback';
+  if (!row && groupedPrefix) return { turn, row };
+  const itemId = groupedPrefix ? rowId.slice(groupedPrefix.length) : rowId;
+  const item = dataTurn.items.find(entry => entry.id === itemId);
   if (item?.detailsAvailable && (item.deferredText || item.deferredBody)
     && conversationHistory.loadedItem(selectedId.value, item) === item) return 'pending';
-  if (row) return 'ready';
-  return dataTurn.itemsPartial ? 'pending' : 'fallback';
+  if (!row && dataTurn.itemsPartial) return 'pending';
+  return { turn, row };
 }
 
 function returnToReading() {
   const place = returnPlace.value;
   if (!place || !scroller.value) return;
   if (place === 'latest') { scrollBottom(true); return; }
-  const state = readingPlaceState(scroller.value, place);
-  if (state === 'pending') {
+  const target = resolveReadingPlace(findHistoryTurn(scroller.value, place.turnId), place);
+  if (target === 'pending') {
     notice.value = readingPendingNotice;
     return;
   }
-  if (state === 'missing') {
+  if (target === 'missing') {
     clearReadingHit();
     notice.value = '原位置已变化，请重新定位。';
     return;
   }
   releaseHistoryAnchor();
   stickToBottom.value = false;
-  if (!restoreReadingPlace(scroller.value, place)) {
-    notice.value = '原位置已变化，请重新定位。';
-    return;
-  }
+  restoreReadingPlace(scroller.value, place, target);
   clearReadingHit(place.turnId);
   onScroll();
 }
@@ -1536,21 +1553,23 @@ function captureHistoryAnchor(pinned = true) {
 function restoreHistoryAnchor() {
   const element = scroller.value;
   const anchor = historyAnchor;
-  if (!element || !anchor) return;
+  if (!element || !anchor || usagePresented.value) return;
   if (!anchor.pinned && anchor.place.width === element.clientWidth) return;
-  const state = readingPlaceState(element, anchor.place);
-  if (state === 'pending') return;
-  if (state === 'missing') { releaseHistoryAnchor(); return; }
-  // 返回时输入栏会微调可视高度。正文宽高未变时，保留读者继续滚动的位置。
+  const turn = findHistoryTurn(element, anchor.place.turnId);
   const { top, width, contentHeight } = anchor.position;
-  if (anchor.restored && Math.abs(element.scrollTop - top) <= 1 && element.clientWidth === width && element.scrollHeight === contentHeight) return;
+  // 同尺寸也可能换掉整轮。目标轮次仍在且位置已恢复时，无需再查条目和正文行。
+  if (turn && anchor.restored && Math.abs(element.scrollTop - top) <= 1
+    && element.clientWidth === width && element.scrollHeight === contentHeight) return;
+  const target = resolveReadingPlace(turn, anchor.place);
+  if (target === 'pending') return;
+  if (target === 'missing') { releaseHistoryAnchor(); return; }
+  // 返回时输入栏会微调可视高度。正文宽高未变时，保留读者继续滚动的位置。
   if (Math.abs(element.scrollTop - top) > 1 && element.clientWidth === width && element.scrollHeight === contentHeight) {
     releaseHistoryAnchor();
     return;
   }
   anchor.pinned = true;
-  // 快照可能删除整轮。释放已经失效的定位，保留浏览器可用的滚动位置。
-  if (!restoreReadingPlace(element, anchor.place)) { releaseHistoryAnchor(); return; }
+  restoreReadingPlace(element, anchor.place, target);
   readingTurn.value = anchor.place.turnId;
   anchor.restored = true;
   anchor.position = scrollPosition(element);
@@ -1562,34 +1581,66 @@ function releaseHistoryAnchor() {
 }
 
 function beginReadingScroll(event: WheelEvent | TouchEvent | KeyboardEvent) {
+  // 复制、横向滚动和缩放都可能发生在正文内，保留随后重排需要的阅读位置。
+  if (event.defaultPrevented) return;
+  let mayScrollUp = true;
+  if ('deltaY' in event) {
+    if (event.deltaY === 0 || event.ctrlKey) return;
+    mayScrollUp = event.deltaY < 0;
+  } else if ('key' in event) {
+    if (event.isComposing) return;
+    if (event.key === ' ') mayScrollUp = event.shiftKey;
+    else if (['ArrowDown', 'PageDown', 'End'].includes(event.key)) mayScrollUp = false;
+    else if (!['ArrowUp', 'PageUp', 'Home'].includes(event.key)) return;
+  }
   releaseHistoryAnchor();
   const element = scroller.value;
-  if (!element || !stickToBottom.value) return;
-  if ('deltaY' in event && event.deltaY >= 0) return;
-  if ('key' in event && (event.isComposing || !(['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)))) return;
+  if (!element || !stickToBottom.value || !mayScrollUp) return;
   const time = performance.now();
   // 被动输入事件可能在浏览器已经移动正文后才到达。
   const top = Math.max(followedScroll?.top ?? 0, element.scrollTop);
   readingScroll = { top, time };
 }
 
-function userScrolledBack(element: HTMLElement) {
-  const { scrollTop, scrollHeight, clientHeight } = element;
+function userScrolledBack(element: HTMLElement, scrollHeight: number) {
+  if (!followedScroll && !readingScroll) return false;
+  const { scrollTop, clientHeight } = element;
   // 键盘只改变视口高度时，浏览器最多把原位置限制到新底部。继续向上移动才是主动阅读。
   if (followedScroll?.contentHeight === scrollHeight && followedScroll.width === element.clientWidth
     && scrollTop < Math.min(followedScroll.top, scrollHeight - clientHeight) - 1) return true;
-  return readingScroll && performance.now() - readingScroll.time < 300
+  // 回到最新会清空旧输入。首次跟随帧可能被后台挂起，不能把这期间的新上翻当成旧输入。
+  return readingScroll && (!followedScroll || performance.now() - readingScroll.time < 300)
     && scrollTop < Math.min(readingScroll.top, scrollHeight - clientHeight) - 1;
 }
 
-function scrollPosition(element: HTMLElement) {
-  return { top: element.scrollTop, width: element.clientWidth, contentHeight: element.scrollHeight };
+function scrollPosition(element: HTMLElement, contentHeight = element.scrollHeight) {
+  return { top: element.scrollTop, width: element.clientWidth, contentHeight };
+}
+
+function canScrollDown(element: HTMLElement, scrollHeight = element.scrollHeight) {
+  return scrollHeight - element.scrollTop - element.clientHeight > 1;
 }
 
 function jumpToLatest(event: PointerEvent | MouseEvent) {
   // 惯性滚动期间轻点可能只有 pointerup，没有 click。滑动会触发 pointercancel。
   if (stickToBottom.value) return;
   if (event.type === 'click' || ('pointerType' in event && event.pointerType === 'touch' && event.isPrimary)) scrollBottom(true);
+}
+
+function resumeBottomScroll() {
+  if (stickToBottom.value) scrollBottom();
+}
+
+function pauseFollowing() {
+  if (stickToBottom.value) {
+    stickToBottom.value = false;
+    followedScroll = undefined;
+    readingScroll = undefined;
+  }
+  newOutput.value = true;
+  // 滑动停下后才取可见正文，旋转时浏览器已按新宽度换行。
+  clearTimeout(readingTimer);
+  readingTimer = setTimeout(() => { if (view.value === 'chat' && !historyAnchor?.pinned) captureHistoryAnchor(false); }, 80);
 }
 
 function scrollBottom(force = false) {
@@ -1607,15 +1658,22 @@ function scrollBottom(force = false) {
   bottomScroll = requestAnimationFrame(() => {
     bottomScroll = 0;
     const element = scroller.value;
-    if (view.value !== 'chat' || usagePresented.value || document.hidden || draftKey.value !== bottomScrollKey || !element) return;
-    if (stickToBottom.value && userScrolledBack(element)) onScroll();
+    if (view.value !== 'chat' || usagePresented.value || draftKey.value !== bottomScrollKey || !element) return;
+    if (document.hidden) {
+      // 回前台可能只收到同一检查点的 ready，补上被打断的跟随帧。
+      if (stickToBottom.value) document.addEventListener('visibilitychange', resumeBottomScroll, { once: true });
+      return;
+    }
     if (stickToBottom.value) {
-      element.scrollTop = element.scrollHeight;
-      followedScroll = scrollPosition(element);
+      const { scrollHeight } = element;
+      if (userScrolledBack(element, scrollHeight)) { pauseFollowing(); return; }
+      element.scrollTop = scrollHeight;
+      // 浏览器会限制滚动落点，只需重读位置，正文高度沿用本帧测量。
+      followedScroll = scrollPosition(element, scrollHeight);
       newOutput.value = false;
     } else {
       restoreHistoryAnchor();
-      newOutput.value = true;
+      newOutput.value = canScrollDown(element);
     }
   });
 }
@@ -1627,22 +1685,17 @@ function onScroll() {
     if (!historyAnchor.pinned || Math.abs(element.scrollTop - historyAnchor.position.top) > 1) restoreHistoryAnchor();
     if (historyAnchor) return;
   }
-  if (element.scrollHeight - element.scrollTop - element.clientHeight <= 1) {
+  const { scrollHeight } = element;
+  if (!canScrollDown(element, scrollHeight)) {
     if (!stickToBottom.value) readingScroll = undefined;
     stickToBottom.value = true;
-    followedScroll = scrollPosition(element);
-  } else if (stickToBottom.value && userScrolledBack(element)) {
-    stickToBottom.value = false;
-    followedScroll = undefined;
-    readingScroll = undefined;
+    followedScroll = scrollPosition(element, scrollHeight);
+  } else if (!stickToBottom.value || userScrolledBack(element, scrollHeight)) {
+    pauseFollowing();
+    return;
   }
-  if (stickToBottom.value) releaseHistoryAnchor();
-  else {
-    // 滑动停下后才取可见正文；旋转时浏览器已按新宽度换行。
-    clearTimeout(readingTimer);
-    readingTimer = setTimeout(() => { if (view.value === 'chat' && !historyAnchor?.pinned) captureHistoryAnchor(false); }, 80);
-  }
-  newOutput.value = !stickToBottom.value;
+  releaseHistoryAnchor();
+  newOutput.value = false;
 }
 
 function updateThread(thread: DesktopThread) {
@@ -1716,6 +1769,7 @@ function cancelHistoryLoad() {
 
 function cancelHistory() {
   cancelHistoryLoad();
+  document.removeEventListener('visibilitychange', resumeBottomScroll);
   followedScroll = undefined;
   readingScroll = undefined;
   releaseHistoryAnchor();
@@ -1885,8 +1939,8 @@ async function loadOlder() {
       const cursor = gap?.cursor || historyCursor.value!;
       const page = await request<HistoryPage>(threadUrl(threadId, 'history') + '?items=1&parts=1&cursor=' + encodeURIComponent(cursor), { signal: controller.signal });
       if (!relevant()) return;
-      // 请求等待期间还可能继续上翻，在实际插入前记录当前可见行。
-      captureHistoryAnchor();
+      // 等待期间可能继续上翻。已离开聊天时沿用离开前的读处，不再测量隐藏正文。
+      if (view.value === 'chat' && !usagePresented.value) captureHistoryAnchor();
       if (gap) {
         const boundary = historyBoundary(page.turns, gap);
         const additions = boundary >= 0 ? page.turns.slice(boundary) : page.turns;
@@ -1915,7 +1969,7 @@ async function loadOlder() {
       await nextTick();
       if (!relevant()) return;
       if (stickToBottom.value) scrollBottom();
-      else restoreHistoryAnchor();
+      else if (view.value === 'chat') restoreHistoryAnchor();
     } while (gap && historyGap === gap);
   } catch (failure) { if (relevant()) historyError.value = (failure as Error).message; }
   finally { if (historyRequest === controller) { historyRequest = undefined; loadingHistory.value = false; } }
@@ -1971,7 +2025,8 @@ watch([chatPane, chatTopbar, composerRegion], ([pane, topbar, region], _, cleanu
     if (previous === top + ':' + bottom + ':' + height) return;
     previous = top + ':' + bottom + ':' + height;
     pane.style.setProperty('--chat-top', top + 'px');
-    if (stickToBottom.value) void scrollBottom();
+    // 输入区单独增高也会遮住后文，定位阅读时同步核对回最新按钮。
+    scrollBottom();
   };
   const observer = new ResizeObserver(() => {
     cancelAnimationFrame(frame);

@@ -63,14 +63,19 @@ export function captureReadingPlace(element: HTMLElement): ConversationReadingPl
   const turns = element.querySelectorAll<HTMLElement>('[data-history-turn]');
   // 轮次按文档流纵向排列，跳过视口上方的整段历史，再按原顺序找可读行。
   let first = 0, end = turns.length;
+  let firstBounds: DOMRect | undefined;
   while (first < end) {
     const middle = Math.floor((first + end) / 2);
-    if (turns[middle]!.getBoundingClientRect().bottom <= viewport.top) first = middle + 1;
-    else end = middle;
+    const bounds = turns[middle]!.getBoundingClientRect();
+    if (bounds.bottom <= viewport.top) first = middle + 1;
+    else {
+      end = middle;
+      firstBounds = bounds;
+    }
   }
   for (let index = first; index < turns.length; index++) {
     const turn = turns[index]!;
-    const bounds = turn.getBoundingClientRect();
+    const bounds = index === first && firstBounds ? firstBounds : turn.getBoundingClientRect();
     if (bounds.top >= viewport.bottom) break;
     if (bounds.bottom <= viewport.top || !bounds.height) continue;
     const turnOffset = bounds.top - viewport.top;
@@ -81,16 +86,18 @@ export function captureReadingPlace(element: HTMLElement): ConversationReadingPl
       if (rowBounds.top >= viewport.bottom) break;
       if (!rowBounds.height || rowBounds.bottom <= viewport.top) continue;
       return { turnId: turn.dataset.historyTurn!, turnOffset, rowId: row.dataset.historyRow, rowOffset: rowBounds.top - viewport.top,
-        width: element.clientWidth, text: rowBounds.top < viewport.top ? visibleCharacter(row, rowBounds, viewport) : undefined };
+        width: visibleTurn.width, text: rowBounds.top < viewport.top ? visibleCharacter(row, rowBounds, viewport) : undefined };
     }
   }
   return visibleTurn;
 }
 
-export function restoreReadingPlace(element: HTMLElement, place: ConversationReadingPlace) {
-  const turn = element.querySelector<HTMLElement>(`[data-history-turn="${CSS.escape(place.turnId)}"]`);
-  if (!turn) return false;
-  const row = place.rowId && turn.querySelector<HTMLElement>(`[data-history-row="${CSS.escape(place.rowId)}"]`);
+export interface ConversationReadingTarget {
+  turn: HTMLElement;
+  row: HTMLElement | null;
+}
+
+export function restoreReadingPlace(element: HTMLElement, place: ConversationReadingPlace, { turn, row }: ConversationReadingTarget) {
   const bounds = row && row.getBoundingClientRect();
   const top = element.getBoundingClientRect().top;
   const target = bounds && bounds.height ? bounds : turn.getBoundingClientRect();
@@ -116,7 +123,6 @@ export function restoreReadingPlace(element: HTMLElement, place: ConversationRea
     }
   }
   if (Math.abs(shift) > .5) element.scrollTop += shift;
-  return true;
 }
 
 interface NavigationEntry {
