@@ -118,35 +118,36 @@ function setPressed(value: boolean) {
   pressed = value;
   updateBrowsing();
 }
-function scrollRowIntoView(element: HTMLElement, index: number) {
-  const top = index * rowHeight.value;
-  const height = element.clientHeight;
-  const bottom = top + Math.min(rowHeight.value, height);
-  if (top < element.scrollTop) element.scrollTop = top;
-  else if (bottom > element.scrollTop + height) element.scrollTop = bottom - height;
+function scrollRowIntoView(element: HTMLElement, index: number, height = element.clientHeight, top = element.scrollTop) {
+  const rowTop = index * rowHeight.value;
+  const bottom = rowTop + Math.min(rowHeight.value, height);
+  if (rowTop < top) element.scrollTop = rowTop;
+  else if (bottom > top + height) element.scrollTop = bottom - height;
+  else return top;
+  // 浏览器可能修正滚动距离，只有移动后才回读实际位置。
+  return element.scrollTop;
 }
-function onScroll() {
+function onScroll(height?: number) {
   const element = list.value;
   if (!element || !props.active) return;
-  const height = element.clientHeight;
+  height ??= element.clientHeight;
   if (!height) return;
+  let top = element.scrollTop;
   // 上次定位的滚动通知可能先于缩窗回调读到新高度。位置已变时以用户滚动为准。
-  if (height < viewportHeight.value && element.scrollTop === scrollTop.value) {
+  if (height < viewportHeight.value && top === scrollTop.value) {
     const focused = document.activeElement as HTMLElement | null;
     const index = Number(focused?.dataset?.rowIndex);
     if (focused && element.contains(focused) && focused.matches(':focus-visible') && Number.isInteger(index)) {
       const rowTop = index * rowHeight.value;
-      if (rowTop >= scrollTop.value && rowTop + rowHeight.value <= scrollTop.value + viewportHeight.value) {
-        scrollRowIntoView(element, index);
-        return syncViewport(element);
+      if (rowTop >= top && rowTop + rowHeight.value <= top + viewportHeight.value) {
+        top = scrollRowIntoView(element, index, height, top);
       }
     }
   }
-  syncViewport(element, height);
+  syncViewport(element, height, top);
 }
-function syncViewport(element: HTMLElement, height = element.clientHeight) {
+function syncViewport(element: HTMLElement, height: number, top = element.scrollTop) {
   // 按键定位和补页也会同步列表。位置未变时保留等待中或已显示的预览。
-  const top = element.scrollTop;
   if (top !== scrollTop.value) hidePreview();
   scrollTop.value = top;
   viewportHeight.value = height;
@@ -253,8 +254,9 @@ async function focusRow(index: number) {
   const row = rows.value[index];
   if (!element || !row) return false;
   const expectedFocus = document.activeElement;
-  scrollRowIntoView(element, index);
-  if (props.active && element.clientHeight) syncViewport(element);
+  const height = element.clientHeight;
+  const top = scrollRowIntoView(element, index, height);
+  if (props.active && height) syncViewport(element, height, top);
   await nextTick();
   if (document.activeElement !== expectedFocus && document.activeElement !== document.body) return true;
   if (!props.active || stale.value || rows.value[index]?.id !== row.id) return false;
@@ -266,14 +268,16 @@ watch(list, (element, _, cleanup) => {
   if (!element) return;
   let positioned = false;
   function measure() {
-    if (!element || !props.active || !element.clientHeight) return;
+    if (!element || !props.active) return;
+    const height = element.clientHeight;
+    if (!height) return;
     if (preview.value) hidePreview();
     // 手机搜索弹层刚挂载时还不可见，等列表有真实高度再恢复原位置。
     if (!positioned) {
       element.scrollTop = scrollTop.value;
       positioned = true;
-      syncViewport(element);
-    } else onScroll();
+      syncViewport(element, height);
+    } else onScroll(height);
   }
   const observer = new ResizeObserver(measure); observer.observe(element);
   measure(); cleanup(() => observer.disconnect());
@@ -309,7 +313,8 @@ watch(() => props.active, active => {
     const element = list.value;
     if (!element || !props.active) return;
     element.scrollTop = scrollTop.value;
-    if (element.clientHeight) syncViewport(element);
+    const height = element.clientHeight;
+    if (height) syncViewport(element, height);
   });
 });
 onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.focus({ preventScroll: true }); });
@@ -341,7 +346,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
           <time v-if="previewThread.updatedAt">{{ relativeTime(previewThread.updatedAt) }}</time></footer>
       </aside>
     </Teleport>
-    <div ref="list" class="browser-list" :aria-busy="loading || (stale && !error)" @scroll.passive="onScroll" @focusin="updateBrowsing" @focusout="nextTick(updateBrowsing)" @pointerdown="setPressed(true)" @pointerup="setPressed(false)" @pointercancel="setPressed(false)" @touchstart.passive="pullBegin" @touchend.passive="pullEnd" @touchcancel.passive="pullStart = undefined; setPressed(false)">
+    <div ref="list" class="browser-list" :aria-busy="loading || (stale && !error)" @scroll.passive="onScroll()" @focusin="updateBrowsing" @focusout="nextTick(updateBrowsing)" @pointerdown="setPressed(true)" @pointerup="setPressed(false)" @pointercancel="setPressed(false)" @touchstart.passive="pullBegin" @touchend.passive="pullEnd" @touchcancel.passive="pullStart = undefined; setPressed(false)">
       <p v-if="waitingForQuery" class="browser-status">输入聊天名称</p>
       <!-- 保持虚拟列表总高度，避免替换可见行时浏览器把滚动位置截短。 -->
       <nav v-else aria-label="聊天列表" :class="{ 'results-stale': stale }" :inert="stale" :style="{ height: rows.length * rowHeight + 'px', paddingTop: start * rowHeight + 'px' }">

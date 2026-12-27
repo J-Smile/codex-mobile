@@ -390,18 +390,27 @@ test('缩窗回调前从原视口末行按 Home，首行保持可见并获得焦
 test('深处持焦行分段缩到不足一行再恢复，手动滚走后仅在恢复至近底时补页', async t => {
   const f = fixture(t, { desktop: true });
   await vue.nextTick();
+  let heightReads = 0;
+  let currentHeight = f.element.clientHeight;
+  Object.defineProperty(f.element, 'clientHeight', {
+    get() { heightReads++; return currentHeight; },
+    set(value) { currentHeight = value; },
+  });
   const index = 475;
   const focused = rowButton(index);
   focused.matches = selector => selector === ':focus-visible';
   f.element.contains = target => target === focused;
   f.element.querySelector = selector => selector === '[data-row-index="' + index + '"]' ? focused : null;
   assert.ok(await f.app.focusRow(index));
+  assert.equal(heightReads, 1, '键盘定位和虚拟窗口共用一次高度测量');
 
   const rowTop = index * f.app.rowHeight.value;
   const rowBottom = rowTop + f.app.rowHeight.value;
   function resize(height, expectedTop) {
+    heightReads = 0;
     f.element.clientHeight = height;
     f.resize();
+    assert.equal(heightReads, 1, '缩窗校正焦点行不重复测量');
     assert.equal(f.element.scrollTop, expectedTop);
     assert.equal(f.catalog.position.value, expectedTop);
     assert.ok(f.app.visibleRows.value.includes(f.catalog.threads.value[index]));
