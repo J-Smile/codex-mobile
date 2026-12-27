@@ -46,7 +46,7 @@ function fixture(t, initialProps, read, readChats = async () => ({ threads: [] }
   t.after(() => scope.stop());
 
   const view = { ...module.exports.default, template: descriptor.template.content, components: { Close: {}, Search: {} } };
-  const inlineView = { ...view, setup: () => ({ ...app, icons: { plugin: 'svg', browser: 'svg', file: 'svg', thread: 'svg' } }) };
+  const inlineView = { ...view, render: vue.compile(descriptor.template.content), setup: () => ({ ...app, icons: { plugin: 'svg', browser: 'svg', file: 'svg', thread: 'svg' } }) };
   async function highlightedInlineOption() {
     const html = await renderToString(vue.createSSRApp(inlineView, { searchFirst: false, ...props }));
     assert.match(html, /role="listbox"/);
