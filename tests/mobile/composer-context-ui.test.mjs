@@ -68,7 +68,7 @@ function fixture(t, initialProps, read, readChats = async () => ({ threads: [] }
       node.parent = null;
     }
     const renderer = vue.createRenderer({
-      createElement: tag => ({ tag, children: [], querySelector: () => null }),
+      createElement: tag => ({ tag, children: [], ownerDocument: { getElementById: () => null } }),
       createComment: () => ({}), createText: text => ({ text }),
       setText(node, text) { node.text = text; },
       setElementText(node, text) { node.text = text; },
@@ -583,6 +583,7 @@ test('仅聊天命中时文件空结果、重试、重复页和新增页均不�
 
   // 不挂载模板，只统计补页去重和键盘索引读取的历史 ID。
   const historyReads = trackIdReads(history);
+  const keyScan = t.mock.method(vue.toRaw(app.chatsByKey), 'keys');
   files.resolve({ ...references, files: [], fileMessage: '文件搜索失败' }); await settled();
   assert.equal(app.contextError.value, '文件搜索失败');
   assert.equal(historyReads(), 0, '文件失败不重建聊天索引');
@@ -600,8 +601,13 @@ test('仅聊天命中时文件空结果、重试、重复页和新增页均不�
   assert.equal(app.activeOption.value, 'context-test-option-0');
   assert.equal(historyReads(), 0, '补页只为新聊天生成行键和组内位置');
   assert.deepEqual(app.entries.value, [...rows, added].map(threadContext));
+  press('ArrowUp'); await vue.nextTick();
+  assert.equal(app.activeOption.value, 'context-test-option-30');
   press('Enter');
-  assert.deepEqual(events, [['select', threadContext(rows[0]).mention]]);
+  press('ArrowDown'); await vue.nextTick();
+  press('Enter');
+  assert.deepEqual(events, [['select', threadContext(added).mention], ['select', threadContext(rows[0]).mention]]);
+  assert.equal(keyScan.mock.callCount(), 0, '补页和跨页循环选择不再遍历已载聊天键');
 });
 
 for (const filesPending of [false, true]) {
@@ -640,21 +646,25 @@ function panelViewport(app, panel) {
   const visibleRows = 4;
   const results = vue.markRaw({
     scrollTop: 0,
-    querySelector(selector) {
-      assert.equal(selector, '.highlighted');
-      const button = highlightedButton(panel);
+    ownerDocument: {
+      getElementById(id) {
+        const button = highlightedButton(panel);
+        assert.equal(id, button.id);
+        return { id, scrollIntoView: options => results.scrollButton(button, options) };
+      },
+    },
+    contains: element => element.id === panel.search['aria-activedescendant'],
+    scrollButton(button, { block }) {
       const visible = [...panel.buttons.values()].filter(item => item.id);
       if (panel.buttons.has('重新读取上下文')) visible.unshift('文件错误提示');
       const retry = panel.buttons.get('重试聊天搜索');
       if (retry) visible.splice(visible.indexOf(retry), 0, '补页错误提示');
       const row = visible.indexOf(button);
-      return { scrollIntoView({ block }) {
-        assert.equal(block, 'nearest');
-        results.scrolledTo = button.id;
-        results.scrollTop = Math.min(results.scrollTop, Math.max(0, visible.length - visibleRows));
-        if (row < results.scrollTop) results.scrollTop = row;
-        else if (row >= results.scrollTop + visibleRows) results.scrollTop = row + 1 - visibleRows;
-      } };
+      assert.equal(block, 'nearest');
+      results.scrolledTo = button.id;
+      results.scrollTop = Math.min(results.scrollTop, Math.max(0, visible.length - visibleRows));
+      if (row < results.scrollTop) results.scrollTop = row;
+      else if (row >= results.scrollTop + visibleRows) results.scrollTop = row + 1 - visibleRows;
     },
   });
   app.results.value = results;
@@ -1100,7 +1110,7 @@ test('聊天重试中键盘已改选文件，错误返回不再触发滚动', as
   await panel.press('Enter');
   await panel.press('ArrowUp');
   assert.equal(highlightedButton(panel).title, file.description);
-  app.results.value = { querySelector() { assert.fail('聊天错误不应重新定位已改选的文件'); } };
+  app.results.value = { ownerDocument: { getElementById() { assert.fail('聊天错误不应重新定位已改选的文件'); } } };
   retry.reject(new Error('聊天仍不可用')); await settled();
   assert.ok(panel.buttons.has('重试聊天搜索'));
   assert.equal(highlightedButton(panel).title, file.description);
@@ -1910,10 +1920,12 @@ test('内联聊天加载提示消失后仍定位键盘选中的同名文件并�
   const active = app.activeOption.value;
   const positions = [];
   app.results.value = {
-    querySelector(selector) {
-      assert.equal(selector, '.highlighted');
-      return { scrollIntoView: options => positions.push([app.activeOption.value, options.block]) };
+    ownerDocument: {
+      getElementById(id) {
+        return { id, scrollIntoView: options => positions.push([id, options.block]) };
+      },
     },
+    contains: element => element.id === active,
   };
   chats.resolve({ threads: [], nextCursor: null }); await settled();
   assert.deepEqual(positions, [[active, 'nearest']]);

@@ -30,6 +30,8 @@ const error = ref('');
 const contextRetry = ref(0);
 const catalog = ref<ContextCatalog>({ plugins: [], browserTabs: [], files: [] });
 const chatsByKey = shallowReactive(new Map<string, { entry: ContextEntry; offset: number }>());
+// 补页只追加新聊天，按偏移反查行键时复用已载页的顺序。
+const chatKeys: string[] = [];
 // 文件未命中时保持同一个空值，加载和重试无需重建聊天列表与键盘索引。
 const matchingFiles = computed(() => catalog.value.files.length ? catalog.value.files : undefined);
 const filesAndChats = computed(() => {
@@ -117,6 +119,7 @@ let chatController: AbortController | undefined;
 watch([() => props.open, () => props.threadId, searchQuery, () => props.commands !== undefined], ([open, , search], _, cleanup) => {
   if (selectedKey.value === 'more' || selectedKey.value === 'retry') selectedKey.value = '';
   browsingResults.value = false;
+  chatKeys.length = 0;
   chatsByKey.clear();
   chatCursor.value = null;
   chatError.value = '';
@@ -151,7 +154,8 @@ async function loadChats() {
     for (const thread of page.threads) {
       const key = 'thread:' + thread.id;
       if (thread.id === props.threadId || chatsByKey.has(key)) continue;
-      chatsByKey.set(key, { entry: threadContext(thread), offset: chatsByKey.size });
+      chatsByKey.set(key, { entry: threadContext(thread), offset: chatKeys.length });
+      chatKeys.push(key);
       firstNewKey ??= key;
     }
     chatCursor.value = page.nextCursor;
@@ -170,7 +174,7 @@ const entries = computed(() => {
   return populated.length === 1 ? populated[0].items : populated.flatMap(section => section.items);
 });
 const candidates = computed(() => props.commands ?? entries.value);
-// 聊天始终排在全部非空分组末尾，补页只追加。行键和组内位置复用去重表。
+// 聊天始终排在全部非空分组末尾，文件和插件补齐只会移动聊天区的起点。
 const candidateIndex = computed(() => {
   const items = candidates.value;
   const chatStart = items.length - chatsByKey.size;
@@ -182,8 +186,10 @@ const candidateIndex = computed(() => {
     keys.push(key);
     positions.set(key, index);
   }
-  for (const key of chatsByKey.keys()) keys.push(key);
-  return { keys, positions, chatStart };
+  function keyAt(index: number) {
+    return index < chatStart ? keys[index] : chatKeys[index - chatStart];
+  }
+  return { keyAt, positions, chatStart };
 });
 // 操作项单独计数，加载和重试不重建候选索引。内联从首项向上可到顶部的文件重试。
 const inlineRetry = computed(() => inline.value && (!!contextError.value || (loading.value && selectedKey.value === 'retry')));
@@ -205,7 +211,7 @@ const activeOption = computed(() => {
 
 // 新聊天切换项目或来源时聊天列表可能不变，直接选中保留下来的首项。
 function selectFirstCandidate() {
-  selectedKey.value = candidateIndex.value.keys[0] ?? '';
+  selectedKey.value = candidateIndex.value.keyAt(0) ?? '';
 }
 watch([() => props.open, contextTarget, () => props.commands !== undefined], selectFirstCandidate);
 // 换词后只保留标识，等两路结果返回。选择和确认始终从当前列表读取。
@@ -219,8 +225,10 @@ watch([
   activeOption, browsingResults, inlineLoading, () => !!contextError.value,
   () => selectedKey.value === 'more' && !!chatError.value,
 ], ([option]) => {
-  if (!option || browsingResults.value) return;
-  results.value?.querySelector('.highlighted')?.scrollIntoView({ block: 'nearest' });
+  const list = results.value;
+  if (!option || browsingResults.value || !list) return;
+  const active = list.ownerDocument.getElementById(option);
+  if (active && list.contains(active)) active.scrollIntoView({ block: 'nearest' });
 }, { flush: 'post' });
 function focusSearch(event: MouseEvent) {
   browsingResults.value = event.detail !== 0;
@@ -250,7 +258,7 @@ function navigate(event: KeyboardEvent) {
     if (!count) return;
     browsingResults.value = false;
     const index = (highlighted.value + (event.key === 'ArrowDown' ? 1 : count - 1)) % count;
-    selectedKey.value = candidateIndex.value.keys[index] ?? (index === retryIndex.value ? 'retry' : 'more');
+    selectedKey.value = candidateIndex.value.keyAt(index) ?? (index === retryIndex.value ? 'retry' : 'more');
   }
 }
 defineExpose({ navigate, activeOption, titleId });
@@ -294,7 +302,7 @@ function select(entry: ContextEntry) { emit('select', entry.mention); }
               <h3 :id="titleId + '-' + section.id">{{ section.title }}</h3>
               <!-- 空插件和标签页分组不覆盖行缓存，文件和聊天清空时仍更新缓存。 -->
               <template v-if="section.id === 'files' || section.items.length">
-                <button v-for="(entry, index) in section.items" :key="candidateIndex.keys[section.start + index]"
+                <button v-for="(entry, index) in section.items" :key="candidateIndex.keyAt(section.start + index)"
                   v-memo="[entry, section.start + index, inline, highlighted === section.start + index]"
                   type="button" class="context-result" :role="inline ? 'option' : undefined" :id="titleId + '-option-' + (section.start + index)"
                   :class="{ highlighted: highlighted === section.start + index }" :aria-selected="inline ? highlighted === section.start + index : undefined"
