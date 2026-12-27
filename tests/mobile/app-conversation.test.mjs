@@ -346,7 +346,7 @@ test('快照长度和首尾轮次一样，中间重复或换序仍按已有顺�
   assert.equal(app.arrivingTurns.size, 0);
 });
 
-test('重连窗口完全错开时逐页只建一次历史索引，重叠页保留新回复且不重播', async t => {
+test('重连窗口完全错开时每页一次定位两端并只建一次历史索引，重叠页保留新回复且不重播', async t => {
   const requests = [];
   const app = fixture(t, async url => {
     requests.push(url);
@@ -357,21 +357,46 @@ test('重连窗口完全错开时逐页只建一次历史索引，重叠页保�
   const history = turns(1, 1000).map(({ id, ...turn }) => ({ ...turn, get id() { reads++; return id; } }));
   app.turns.value = history;
   const frame = snapshot(1004, 1027, 'before-1004');
-  frame.turns[0].items = [{ id: 'answer', type: 'agentMessage', text: '实时回复' }];
+  let windowReads = 0;
+  const first = frame.turns[0];
+  frame.turns[0] = { ...first, get id() { windowReads++; return first.id; },
+    items: [{ id: 'answer', type: 'agentMessage', text: '实时回复' }] };
   app.applySnapshot(frame, true);
   assert.ok(reads < 5000, `无重叠窗口读取了 ${reads} 次历史轮次 ID`);
+  windowReads = 0;
+  assert.equal(app.capture().turns.length, history.length);
+  assert.equal(windowReads, 0, '单独保存已读前缀时不查新窗口');
   reads = 0;
   await settled();
   assert.deepEqual(requests, [
     '/api/threads/parent/history?items=1&parts=1&cursor=before-1004',
     '/api/threads/parent/history?items=1&parts=1&cursor=before-1002',
   ]);
-  // 每页定位缺口两端各读一次，建立索引时查找和插入各读一次。
-  assert.ok(reads <= requests.length * history.length * 4, `连续补页读取了 ${reads} 次历史轮次 ID`);
+  // 每页定位两端只读一次旧 ID，建立索引时查找和插入各读一次。
+  assert.ok(reads <= requests.length * history.length * 3, `连续补页读取了 ${reads} 次历史轮次 ID`);
   assert.deepEqual(ids(app.turns.value), ids(turns(1, 1027)));
   assert.equal(app.turns.value[1003].items[0].text, '实时回复');
   assert.equal(app.arrivingTurns.size, 0);
 });
+
+for (const reversed of [false, true]) {
+  test(`补页等待期间${reversed ? '新窗口排到旧端之前' : '旧端在前'}，重复边界仍以首次出现为准`, async t => {
+    const pending = deferred();
+    const app = fixture(t, () => pending.promise);
+    app.selectedId.value = 'parent';
+    app.turns.value = turns(1, 2);
+    app.applySnapshot(snapshot(4, 5, 'before-4'), true);
+    const [first, older, newer, last] = app.turns.value;
+    const duplicate = { ...(reversed ? newer : older), status: 'interrupted' };
+    app.turns.value = reversed ? [first, newer, duplicate, older, last] : [first, older, duplicate, newer, last];
+    pending.resolve(page(3, 3, null));
+    await settled();
+    assert.equal(app.historyError.value, '');
+    assert.deepEqual(app.turns.value, reversed
+      ? [first, newer, older, ...turns(3, 3), last]
+      : [first, older, ...turns(3, 3), newer, last]);
+  });
+}
 
 test('完整首帧只做合并，末尾窗口重连或追加一轮时不额外遍历更早的缓存', t => {
   const app = fixture(t, assert.fail);

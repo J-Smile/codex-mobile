@@ -1814,8 +1814,7 @@ function cancelHistory() {
 }
 
 // 阅读缓存和补页从同一段连续历史出发，缺口两端可能在同一轮。
-function historyBeforeGap(gap: HistoryGap) {
-  const end = turns.value.findIndex(turn => turn.id === gap.olderId);
+function historyBeforeGap(gap: HistoryGap, end = turns.value.findIndex(turn => turn.id === gap.olderId)) {
   const history = turns.value.slice(0, end + 1);
   const last = history[end];
   if (last && gap.olderItemId) {
@@ -2016,15 +2015,23 @@ async function loadOlder() {
       if (gap) {
         const boundary = historyBoundary(page.turns, gap);
         const additions = boundary >= 0 ? page.turns.slice(boundary) : page.turns;
-        const position = turns.value.findIndex(turn => turn.id === gap.newerId);
-        const afterGap = turns.value.slice(position);
+        // 等待补页时正文可能重排，两端各取首个匹配，同一轮也能同时命中。
+        const current = turns.value;
+        let olderEnd = -1, newerStart = -1;
+        for (let i = 0; i < current.length; i++) {
+          const id = current[i]!.id;
+          if (olderEnd < 0 && id === gap.olderId) olderEnd = i;
+          if (newerStart < 0 && id === gap.newerId) newerStart = i;
+          if (olderEnd >= 0 && newerStart >= 0) break;
+        }
+        const afterGap = current.slice(newerStart);
         if (gap.prefixEndId) {
           const first = afterGap[0]!;
           // 只截去合并时保留的旧前缀。实时窗口的首条消息可能被替换，前面也可能新增消息。
           const start = first.items.findIndex(item => item.id === gap.prefixEndId) + 1;
           if (start > 0) afterGap[0] = { ...first, itemsPartial: true, items: first.items.slice(start) };
         }
-        turns.value = mergeTurns(historyBeforeGap(gap), additions, afterGap);
+        turns.value = mergeTurns(historyBeforeGap(gap, olderEnd), additions, afterGap);
         if (boundary >= 0 || !page.nextCursor) historyGap = undefined;
         else {
           gap.cursor = page.nextCursor;
