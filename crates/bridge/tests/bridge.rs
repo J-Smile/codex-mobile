@@ -975,6 +975,37 @@ fn item_history_keeps_a_single_oversized_message_intact_and_resumes_on_both_side
             .status,
         404
     );
+
+    // 删除中间条目后，让最新一条恰好占满预算，仍能从同一游标取回最早一条。
+    let mut full = json!({"id":"2","type":"agentMessage","text":""});
+    full["text"] = Value::String("x".repeat(128 * 1024 - full.to_string().len()));
+    db.execute(
+        "UPDATE thread_items SET item_json=? WHERE thread_id='other' AND item_id='2'",
+        [full.to_string()],
+    )
+    .unwrap();
+    let exact = history.item_page("other", None).unwrap();
+    assert_eq!(exact["turns"][0]["items"], json!([full]));
+    assert_eq!(exact["nextCursor"], first["nextCursor"]);
+    let resumed = history
+        .item_page("other", exact["nextCursor"].as_str())
+        .unwrap();
+    assert_eq!(resumed["turns"], third["turns"]);
+    assert!(resumed["nextCursor"].is_null());
+
+    // 多看的一行先读取版本号，再解析正文，两类错误都不能被满额短路吞掉。
+    db.execute_batch(
+        "UPDATE thread_items SET updated_at_ordinal=NULL,item_json='{' WHERE thread_id='other' AND item_id='0'",
+    )
+    .unwrap();
+    let error = history.item_page("other", None).unwrap_err();
+    assert!(error.message.starts_with("读取 Codex 数据失败"));
+    db.execute_batch(
+        "UPDATE thread_items SET updated_at_ordinal=0 WHERE thread_id='other' AND item_id='0'",
+    )
+    .unwrap();
+    let error = history.item_page("other", None).unwrap_err();
+    assert!(error.message.starts_with("数据格式无效"));
 }
 
 #[tokio::test]

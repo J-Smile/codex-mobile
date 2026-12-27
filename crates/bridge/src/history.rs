@@ -890,7 +890,15 @@ impl History {
                     more = true;
                     break;
                 }
-                let value = item_summary(&item.get::<_, String>(2)?, item.get(1)?)?;
+                let text = item.get::<_, String>(2)?;
+                let ordinal = item.get(1)?;
+                if bytes >= WINDOW_BYTES {
+                    // 满额后多读的一行仍要报告列和 JSON 错误，无需再构造摘要和计长。
+                    serde_json::from_str::<Value>(&text)?;
+                    more = true;
+                    break;
+                }
+                let value = item_summary(&text, ordinal)?;
                 let size = json_byte_len(&value);
                 if bytes > 0 && bytes + size > WINDOW_BYTES {
                     more = true;
