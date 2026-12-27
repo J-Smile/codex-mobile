@@ -24,7 +24,7 @@ function fixture(t, file, initialProps, request = async () => ({})) {
   const scope = vue.effectScope();
   const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit: (...args) => events.push(args) }));
   t.after(() => { cleanup.forEach(callback => callback()); scope.stop(); });
-  return { props, app, events, calls };
+  return { props, app, events, calls, source };
 }
 
 test('unavailable delegation keeps the task and target editable, then submits after recovery', async t => {
@@ -683,13 +683,32 @@ test('公开更新状态读取失败可重试，保留暂停模式且不提交�
   assert.equal(f.app.status.value, undefined);
   assert.equal(f.app.error.value, '无法连接电脑');
 
-  const retry = f.app.load();
+  const focus = t.mock.fn();
+  let retry;
+  const context = vue.proxyRefs({ ...f.app, closeButton: { focus }, load() { retry = f.app.load(); } });
+  const reload = f.source.match(/<button\b[^>]*>重新读取<\/button>/)[0];
+  const close = f.source.match(/<button\b[^>]*ref="closeButton"[^>]*>/)[0];
+  vue.compile(reload)(context, []).props.onClick();
+  assert.equal(focus.mock.callCount(), 1);
+  const button = vue.compile(close + '</button>')(context, []).props;
+  function pressEnter(repeat) {
+    const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat });
+    button.onKeydown?.(event);
+    if (!event.defaultPrevented) button.onClick();
+  }
+  pressEnter(true);
+  assert.deepEqual(f.events, []);
   resolveRequest({ version: '0.3.29', mode: 'paused', update: { phase: 'idle' } });
   await retry;
   assert.equal(f.app.loading.value, false);
   assert.equal(f.app.error.value, '');
   assert.equal(f.app.status.value.mode, 'paused');
   assert.equal(f.app.canUpgrade.value, true);
+  pressEnter(true);
+  assert.deepEqual(f.events, []);
+  pressEnter(false);
+  assert.deepEqual(f.events, [['close']]);
+  assert.equal(f.calls.length, 2);
   assert.ok(f.calls.every(call => call.url === '/api/update-settings' && !call.method && !call.body));
 });
 

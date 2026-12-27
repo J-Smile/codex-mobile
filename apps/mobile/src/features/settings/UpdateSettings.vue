@@ -85,7 +85,7 @@ onBeforeUnmount(() => controller?.abort());
 
 <template>
   <NativeSheet :open="open" labelledby="update-settings-title" panel-class="settings-modal update-settings" :dismissible="!busy" @close="emit('close')" @after-close="error = ''; emit('closed')">
-    <div class="modal-heading"><h2 id="update-settings-title">在线升级</h2><button ref="closeButton" type="button" class="icon-button" aria-label="关闭在线升级" :disabled="!!busy" @click="emit('close')"><Close /></button></div>
+    <div class="modal-heading"><h2 id="update-settings-title">在线升级</h2><button ref="closeButton" type="button" class="icon-button" aria-label="关闭在线升级" :disabled="!!busy" @keydown.enter="$event.repeat && $event.preventDefault()" @click="emit('close')"><Close /></button></div>
     <p v-if="loading" class="muted" role="status">正在读取版本…</p>
     <template v-else-if="status">
       <dl class="update-versions">
