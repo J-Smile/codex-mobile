@@ -553,6 +553,86 @@ function queueDeleteControls(app) {
   return { ownerDocument, button, viewport };
 }
 
+test('键盘立即发送先聚焦队列，实时清空后末条成功回到普通输入区', async t => {
+  const initial = { revision: 'r1', messages: [{ id: 'a', prompt: '待发送' }] };
+  const pending = Promise.withResolvers();
+  const { app, props, events } = await setupQueueWithRequests(t, async (_, options) => {
+    if (options.method === 'POST') return pending.promise;
+    return Response.json(initial);
+  });
+  props.capabilities.queueStart = true;
+  const { ownerDocument, button, viewport } = queueDeleteControls(app);
+  assert.match(source, /class="icon-button queue-send"[^>]*@keydown\.enter="trackEditorEnter"[^>]*@click="send\(message, \$event\)"/);
+
+  const sending = app.send(app.rows.value[0], { currentTarget: button, detail: 0 });
+  assert.equal(ownerDocument.activeElement, viewport);
+  assert.equal(app.showQueue.value, true);
+  props.actions.acceptSnapshot({ revision: 'r2', messages: [] }, 'first');
+  assert.equal(app.showQueue.value, true, '实时快照先清空时仍保留焦点所在区域');
+  pending.resolve(Response.json({ revision: 'r2', messages: [] }));
+
+  assert.equal(await sending, true);
+  assert.equal(app.showQueue.value, false);
+  assert.deepEqual(events, ['edited']);
+});
+
+test('立即发送失败或仍有队列时保留区域，不回到发送按钮', async t => {
+  for (const { name, response, updated, error } of [
+    { name: '失败', response: Response.json({ message: '发送失败' }, { status: 503 }), updated: undefined, error: '发送失败' },
+    { name: '成功但仍有消息', response: Response.json({ revision: 'r2', messages: [{ id: 'b', prompt: '下一条' }] }), updated: { revision: 'r2', messages: [{ id: 'b', prompt: '下一条' }] } },
+  ]) {
+    await t.test(name, async t => {
+      const initial = { revision: 'r1', messages: [{ id: 'a', prompt: '待发送' }] };
+      const { app, props, events } = await setupQueueWithRequests(t, async (_, options) => {
+        if (options.method === 'POST') return response;
+        return Response.json(initial);
+      });
+      props.capabilities.queueStart = true;
+      const { ownerDocument, button, viewport } = queueDeleteControls(app);
+      const sending = app.send(app.rows.value[0], { currentTarget: button, detail: 0 });
+      assert.equal(ownerDocument.activeElement, viewport);
+      if (updated) props.actions.acceptSnapshot(updated, 'first');
+      assert.equal(await sending, error ? false : true);
+      assert.equal(ownerDocument.activeElement, viewport);
+      assert.equal(app.showQueue.value, true);
+      assert.deepEqual(events, []);
+      if (error) assert.equal(props.error, error);
+    });
+  }
+});
+
+test('立即发送期间用户主动移焦后不抢回焦点', async t => {
+  const pending = Promise.withResolvers();
+  const { app, props, events } = await setupQueueWithRequests(t, async (_, options) => {
+    if (options.method === 'POST') return pending.promise;
+    return Response.json({ revision: 'r1', messages: [{ id: 'a', prompt: '待发送' }] });
+  });
+  props.capabilities.queueStart = true;
+  const { ownerDocument, button } = queueDeleteControls(app);
+  const other = {};
+  const sending = app.send(app.rows.value[0], { currentTarget: button, detail: 0 });
+  ownerDocument.activeElement = other;
+  props.actions.acceptSnapshot({ revision: 'r2', messages: [] }, 'first');
+  pending.resolve(Response.json({ revision: 'r2', messages: [] }));
+
+  assert.equal(await sending, true);
+  assert.equal(ownerDocument.activeElement, other);
+  assert.deepEqual(events, []);
+});
+
+test('鼠标立即发送不主动移焦', async t => {
+  const { app, props, events } = await setupQueueWithRequests(t, async (_, options) => {
+    if (options.method === 'POST') return Response.json({ revision: 'r2', messages: [] });
+    return Response.json({ revision: 'r1', messages: [{ id: 'a', prompt: '待发送' }] });
+  });
+  props.capabilities.queueStart = true;
+  const { ownerDocument, button } = queueDeleteControls(app);
+
+  assert.equal(await app.send(app.rows.value[0], { currentTarget: button, detail: 1 }), true);
+  assert.equal(ownerDocument.activeElement, button);
+  assert.deepEqual(events, []);
+});
+
 for (const { name, desktop = false, remaining = false, error = '', conflict = false, composer = false } of [
   { name: '行内删除后还有消息', desktop: true, remaining: true },
   { name: '菜单删除末条后队列仍有提示', error: '请核对队列' },
