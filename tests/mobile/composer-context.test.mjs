@@ -210,7 +210,7 @@ test('键盘移除引用后优先聚焦下一项，再取上一项，移除最�
       action.onKeydown(event);
       assert.equal(event.defaultPrevented, repeat);
     }
-    action.onClick({ currentTarget: button });
+    action.onClick({ currentTarget: button, detail: 0 });
     buttons.splice(index, 1);
     document.activeElement = document.body;
     await nextTick();
@@ -220,13 +220,14 @@ test('键盘移除引用后优先聚焦下一项，再取上一项，移除最�
   assert.equal(writes.length, 3);
 });
 
-test('移除引用时按钮未聚焦、更新前主动移焦或切稿都不抢焦点', async () => {
+test('移除引用时指针点击、按钮未聚焦、主动移焦或切稿都不抢焦点', async () => {
   const file = '[文件](</src/index.ts>)';
   const draftKey = ref('chat');
   const { draft, document, removeContext } = contextEditor(draftKey, reactive({ other: '另一份草稿' }));
   const button = { parentElement: {} };
   const other = {};
-  for (const [before, after, key] of [
+  for (const [before, after, key, detail = 0] of [
+    [button, document.body, 'chat', 1],
     [document.body, document.body, 'chat'],
     [button, button, 'chat'],
     [button, other, 'chat'],
@@ -234,7 +235,7 @@ test('移除引用时按钮未聚焦、更新前主动移焦或切稿都不抢�
   ]) {
     draft.value = file + '\n\n原稿';
     document.activeElement = before;
-    removeContext(file, { currentTarget: button });
+    removeContext(file, { currentTarget: button, detail });
     assert.equal(document.activeElement, before);
     assert.equal(draft.value, '原稿');
     document.activeElement = after;

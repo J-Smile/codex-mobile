@@ -2342,7 +2342,7 @@ function insertContext(mention: string) {
 function removeContext(mention: string, event?: MouseEvent) {
   const key = draftKey.value;
   const button = event?.currentTarget as HTMLButtonElement | undefined;
-  const tag = button && button === document.activeElement ? button.parentElement : null;
+  const tag = event?.detail === 0 && button === document.activeElement ? button.parentElement : null;
   draft.value = composeDraftContext(draftParts.value.contexts.filter((entry) => entry.mention !== mention), draftText.value);
   if (!tag) return;
   const adjacent = (tag.nextElementSibling ?? tag.previousElementSibling)?.querySelector('button');
