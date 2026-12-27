@@ -367,7 +367,7 @@ test('目标草稿绑定和完成的持久化失败保持键与存储一致，�
 
 function openGoalPanel(t, f, respond = (url, options) => request(url, options)) {
   return goalPanelFixture(t, respond, {
-    threadId: f.selectedId, createGoal: f.createGoal, waitingForTurn: f.createdThread.firstTurnPending,
+    draftKey: f.draftKey, threadId: f.selectedId, createGoal: f.createGoal, waitingForTurn: f.createdThread.firstTurnPending,
     goal: computed(() => f.selectedThread.value?.goal), completedGoal: computed(() => f.selectedThread.value?.completedGoal),
     // 面板打开时，initial-objective 和输入框都读取页面的 draftParts.text。
     initialObjective: f.draftText, pendingGoal: computed(() => f.goalDrafts.entries[f.draftKey.value]?.input),

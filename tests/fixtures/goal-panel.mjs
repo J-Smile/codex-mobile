@@ -18,7 +18,7 @@ export const goal = (status = 'active', changes = {}) => ({ threadId: 'chat', ob
 export const settled = async () => { await vue.nextTick(); await setImmediate(); await vue.nextTick(); };
 
 export function goalPanelFixture(t, responder, overrides = {}, listeners = {}) {
-  const props = vue.reactive({ open: true, threadId: 'chat', ...overrides });
+  const props = vue.reactive({ open: true, draftKey: 'chat', threadId: 'chat', ...overrides });
   const calls = [], events = [], cleanup = [];
   const module = { exports: {} };
   const observers = new Map();

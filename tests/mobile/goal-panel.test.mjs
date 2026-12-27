@@ -1227,6 +1227,38 @@ test('新聊天重连目标服务时切到已有聊天，迟到的成功或失�
   }
 });
 
+test('新聊天创建回执未返回时切到另一项目，目标服务和表单跟随新草稿且旧回执不关闭面板', async t => {
+  const receipt = deferred();
+  const createGoal = t.mock.fn(() => receipt.promise);
+  const f = fixture(t, () => ({ ready: true }), {
+    threadId: '', draftKey: 'new:project', initialObjective: '项目 A 草稿', createGoal,
+  });
+  await settled();
+  f.app.objective.value = '项目 A 目标';
+  f.app.tokenBudget.value = '7000';
+  const saving = f.app.save();
+  await settled();
+  assert.equal(createGoal.mock.callCount(), 1);
+  assert.equal(f.calls[0].signal.aborted, false);
+
+  Object.assign(f.props, { draftKey: 'new:other', initialObjective: '项目 B 草稿', pendingGoal: undefined });
+  await settled();
+  assert.equal(f.calls[0].signal.aborted, true);
+  assert.deepEqual(f.calls.map(call => [call.method || 'GET', call.url]), [
+    ['GET', '/api/goal-service'], ['GET', '/api/goal-service'],
+  ]);
+  assert.equal(f.app.objective.value, '项目 B 草稿');
+  assert.equal(f.app.tokenBudget.value, '');
+  assert.equal(f.app.actionError.value, '');
+  assert.equal(f.app.canSave.value, true);
+
+  receipt.resolve({ threadId: 'created', firstTurnAccepted: false });
+  await saving;
+  assert.deepEqual(f.events, []);
+  assert.equal(f.app.objective.value, '项目 B 草稿');
+  assert.equal(f.app.tokenBudget.value, '');
+});
+
 test('回到已创建聊天先读目标，已生效的目标直接展示，首轮待确认时保留草稿', async t => {
   const input = { objective: '原项目目标', tokenBudget: 8000 };
   const createGoal = t.mock.fn();

@@ -3206,7 +3206,7 @@ onUnmounted(() => {
       </div>
     </NativeSheet>
     <ThreadManagement :open="managementOpen" :pending="managementPending" :thread="managementThread" :capabilities="capabilities" :connected="authenticated && !!capabilities.native" @close="closeManagement" @changed="managedThread" @after-close="finishManagementClose" />
-    <GoalPanel :anchor="desktopAnchor" :open="goalOpen" :thread-id="selectedId"
+    <GoalPanel :anchor="desktopAnchor" :open="goalOpen" :draft-key="draftKey" :thread-id="selectedId"
       :goal="goalOpen ? selectedThread?.goal : undefined"
       :completed-goal="goalOpen ? selectedThread?.completedGoal : undefined"
       :initial-objective="goalOpen ? draftParts.text : undefined"

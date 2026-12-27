@@ -8,6 +8,7 @@ import { goalStatusLabels, matchesGoal, MAX_TOKEN_BUDGET, type GoalInput, type G
 const DesktopComposerPopover = defineAsyncComponent(() => import('../composer/DesktopComposerPopover.vue'));
 const props = defineProps<{
   anchor?: HTMLElement; open: boolean;
+  draftKey: string;
   threadId: string;
   goal?: ThreadGoal | null;
   completedGoal?: ThreadGoal | null;
@@ -62,7 +63,7 @@ let reader: AbortController | undefined;
 let lastClosedThreadId: string | undefined;
 let checkingAction: GoalAction | undefined;
 let creatingThread = false;
-let creatingThreadId = '';
+let creatingThreadId: string | undefined;
 let objectiveEnterHeld = false;
 
 function sameGoal(left: ThreadGoal | null, right: ThreadGoal | null) {
@@ -194,20 +195,22 @@ async function load(preserveDraft = false, submitted?: GoalInput) {
   }
 }
 
-// 关闭时停止跟随聊天切换，空字符串仍表示已打开的新聊天。
-watch(() => props.open ? props.threadId : null, (threadId, previousThreadId) => {
-  if (creatingThread && threadId === creatingThreadId) return;
-  reader?.abort();
-  checkingAction = undefined;
-  creatingThread = false;
-  busy.value = '';
-  if (previousThreadId !== null) lastClosedThreadId = previousThreadId;
-  if (threadId === null) return;
-  goal.value = liveGoal.value ?? null;
-  completedGoal.value = liveCompleted.value ?? null;
-  formOpen.value = false;
-  void load();
-}, { immediate: true });
+// 关闭时停止跟随聊天和草稿切换。新聊天在收到编号前仍以 draftKey 区分上下文。
+watch([() => props.open ? props.threadId : null, () => props.open ? props.draftKey : null],
+  ([threadId], previous) => {
+    const previousThreadId = previous?.[0];
+    if (creatingThread && threadId && threadId === creatingThreadId) return;
+    reader?.abort();
+    checkingAction = undefined;
+    creatingThread = false;
+    busy.value = '';
+    if (previousThreadId) lastClosedThreadId = previousThreadId;
+    if (threadId === null) return;
+    goal.value = liveGoal.value ?? null;
+    completedGoal.value = liveCompleted.value ?? null;
+    formOpen.value = false;
+    void load();
+  }, { immediate: true });
 watch(liveGoal, value => {
   if (value === undefined) return;
   const previous = shownGoal.value;
@@ -278,13 +281,14 @@ async function cancelEdit() {
 async function save() {
   if (!canSave.value) return;
   const threadId = props.threadId;
+  const draftKey = props.draftKey;
   const lifetime = reader;
   const creating = !threadId;
   let needsReadback = !editingExisting.value;
   const input = formInput();
   busy.value = 'saving';
   creatingThread = creating;
-  creatingThreadId = '';
+  creatingThreadId = undefined;
   actionError.value = '';
   try {
     if (creating) await props.createGoal!(input, id => { creatingThreadId = id; }, lifetime!.signal);
@@ -304,7 +308,7 @@ async function save() {
     }
     if (!lifetime?.signal.aborted) emit('close');
   } catch (failure) {
-    if (lifetime?.signal.aborted) return;
+    if (lifetime?.signal.aborted || props.draftKey !== draftKey) return;
     actionError.value = (failure as Error).message;
     if (needsReadback && props.threadId) {
       creatingThread = false;
