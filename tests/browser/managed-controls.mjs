@@ -581,11 +581,34 @@ async function checkEditingRequest(page, context, desktop, viewport) {
     }
   }
   assert.equal(await page.locator('.draft-image').count(), 1);
+  await activate(page.getByRole('button', { name: '标注图片：synthetic.png' }));
+  const edit = page.getByRole('dialog', { name: '标注图片' });
+  const canvas = edit.getByRole('button', { name: '在图片上添加标注', disabled: false });
+  const firstNote = edit.getByRole('textbox', { name: '标注 1 短评' });
+  const secondNote = edit.getByRole('textbox', { name: '标注 2 短评' });
+  const removeNote = edit.getByRole('button', { name: '删除当前标注' });
+  await canvas.press('Enter');
+  await firstNote.fill('第一条');
+  await canvas.press('Enter');
+  await secondNote.fill('第二条');
+  await canvas.press('Enter');
+  await secondNote.focus();
+  await removeNote.press('Enter');
+  assert.ok(await firstNote.evaluate(focusedAndReachable), '删除中间标注后回到前一条短评');
+  assert.equal(await firstNote.inputValue(), '第一条');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  assert.ok(await removeNote.evaluate(focusedAndReachable), '删除首条后仍在原按钮上继续操作');
+  await page.keyboard.press('Enter');
+  assert.ok(await canvas.evaluate(button => button === document.activeElement), '删完后回到画布');
+  await page.keyboard.press('Enter');
+  assert.ok(await firstNote.evaluate(focusedAndReachable), '直接按 Enter 可重新标注');
+
   if (viewport === phone) {
-    await activate(page.getByRole('button', { name: '标注图片：synthetic.png' }));
-    const edit = page.getByRole('dialog', { name: '标注图片' });
-    await edit.getByRole('button', { name: '在图片上添加标注' }).press('Enter');
-    await edit.getByRole('textbox', { name: '标注 1 短评' }).fill('保留原始截图');
+    await firstNote.fill('保留原始截图');
+    await canvas.press('Enter');
+    await removeNote.tap();
+    assert.equal(await firstNote.evaluate(input => input === document.activeElement), false, '触屏删除不主动聚焦短评');
     await activate(edit.getByRole('button', { name: '保存到草稿' }));
     await edit.waitFor({ state: 'hidden' });
     await activate(thumbnail);
@@ -595,6 +618,16 @@ async function checkEditingRequest(page, context, desktop, viewport) {
     assert.equal(await preview.locator('.image-preview-scale').innerText(), '150%');
     await activate(preview.getByRole('button', { name: '关闭图片预览' }));
     await preview.waitFor({ state: 'detached' });
+  } else {
+    const cancel = edit.getByRole('button', { name: '取消标注' });
+    await removeNote.evaluate(button => {
+      button.focus();
+      button.click();
+      button.closest('dialog').querySelector('[aria-label="取消标注"]').focus();
+    });
+    assert.ok(await cancel.evaluate(focusedAndReachable), '删除后主动移到取消按钮时不抢回画布焦点');
+    await cancel.click();
+    await edit.waitFor({ state: 'hidden' });
   }
   await composer.fill('第一行草稿');
   for (const line of ['第二行', '第三行', '第四行']) {

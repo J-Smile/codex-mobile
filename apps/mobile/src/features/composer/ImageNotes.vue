@@ -9,6 +9,7 @@ const emit = defineEmits<{ save: [notes: ImageNote[]]; closed: [] }>();
 const open = ref(true);
 const notes = ref((props.image.notes || []).map(note => ({ ...note })));
 const index = ref(0);
+const canvas = ref<HTMLButtonElement>();
 const list = ref<HTMLElement>();
 const active = computed(() => notes.value[index.value]);
 const loaded = ref(false);
@@ -23,7 +24,20 @@ function mark(event: MouseEvent) {
     index.value = notes.value.length;
     notes.value.push({ x, y, text: '' });
   }
-  void nextTick(() => list.value?.querySelector<HTMLInputElement>('.current input')?.focus());
+  void nextTick(focusCurrentNote);
+}
+function focusCurrentNote() {
+  list.value?.querySelector<HTMLInputElement>('.current input')?.focus();
+}
+async function removeNote(event: MouseEvent) {
+  const restoreFocus = event.detail === 0 && event.currentTarget === document.activeElement;
+  notes.value.splice(index.value, 1);
+  index.value = Math.max(0, index.value - 1);
+  if (!restoreFocus) return;
+  await nextTick();
+  if (!open.value || document.activeElement !== document.body) return;
+  if (active.value) focusCurrentNote();
+  else if (canvas.value && !canvas.value.disabled) canvas.value.focus();
 }
 function save() {
   emit('save', notes.value.filter(note => note.text.trim()));
@@ -36,7 +50,7 @@ function save() {
     <section class="notes">
       <header class="modal-heading"><h2 id="image-notes-title">标注图片</h2><button class="icon-button" type="button" aria-label="取消标注" @click="open = false"><X /></button></header>
       <p v-if="!notes.length">轻点图片，标出想讨论的位置。</p>
-      <button class="canvas" type="button" :disabled="!loaded" aria-label="在图片上添加标注" @click="mark">
+      <button ref="canvas" class="canvas" type="button" :disabled="!loaded" aria-label="在图片上添加标注" @click="mark">
         <img :src="src" :alt="image.name" draggable="false" @load="loaded = true" @error="failed = true" />
         <span v-for="(note, i) in notes" :key="i" class="image-marker" aria-hidden="true" :class="{ current: i === index, reverse: note.x > 50 }"
           :data-number="i + 1" :style="{ left: note.x + '%', top: note.y + '%' }" />
@@ -46,7 +60,7 @@ function save() {
         <div v-for="(note, i) in notes" :key="i" class="note" :class="{ current: index === i }">
           <span>{{ i + 1 }}</span>
           <input v-model="note.text" maxlength="300" placeholder="输入短评" :aria-label="'标注 ' + (i + 1) + ' 短评'" @focus="index = i" @keydown.enter="!$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" />
-          <button v-if="index === i" class="icon-button" type="button" aria-label="删除当前标注" @click="notes.splice(index, 1); index = Math.max(0, index - 1)"><Trash2 /></button>
+          <button v-if="index === i" class="icon-button" type="button" aria-label="删除当前标注" @click="removeNote"><Trash2 /></button>
         </div>
       </div>
       <details v-if="active">
