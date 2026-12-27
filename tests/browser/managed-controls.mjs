@@ -46,6 +46,19 @@ async function openMenuWithHeldEnter(page, trigger, firstItem) {
   assert.ok(await firstItem.evaluate(focusedMenuItemVisible), '按住 Enter 不触发刚聚焦的菜单操作');
 }
 
+async function checkQueueEditorHeldEnter(trigger, editor, draft) {
+  const page = editor.page();
+  const focusedEditor = editor.and(page.locator(':focus'));
+  await trigger.focus();
+  try {
+    await page.keyboard.down('Enter');
+    await focusedEditor.waitFor();
+    await page.keyboard.down('Enter');
+  } finally { await page.keyboard.up('Enter'); }
+  assert.ok(await focusedEditor.isVisible(), '松开 Enter 后队列正文仍持焦');
+  assert.equal(await editor.inputValue(), draft, '触发编辑的重复 Enter 不改写整稿');
+}
+
 async function checkSendChoiceRecovery(page, field, hasTouch) {
   const draft = await field.innerText();
   const messageCalls = () => state.calls.filter(call => call.path.endsWith('/messages'));
@@ -2199,7 +2212,17 @@ try {
       }
       assert.equal(await composer.innerText(), '保留的桌面草稿');
       assert.equal(state.queue.messages[1].prompt, prompt);
-      await page.getByRole('button', { name: '编辑第 2 条消息', exact: true }).click();
+      const inlineEdit = page.getByRole('button', { name: '编辑第 2 条消息', exact: true });
+      await more.click();
+      for (const trigger of [menu.getByRole('menuitem', { name: '编辑消息' }), inlineEdit]) {
+        await checkQueueEditorHeldEnter(trigger, editor, prompt);
+        const [start, end] = await editor.evaluate(field => [field.selectionStart, field.selectionEnd]);
+        await page.keyboard.press('Enter');
+        assert.equal(await editor.inputValue(), prompt.slice(0, start) + '\n' + prompt.slice(end), '松开再按 Enter 正常换行');
+        await page.keyboard.press('Escape');
+        await editor.waitFor({ state: 'hidden' });
+      }
+      await inlineEdit.click();
       await editor.fill('编辑后的桌面消息');
       await page.screenshot({ path: path.join(output, `desktop-queue-editor-${viewport.width}.png`), animations: 'disabled' });
       await page.getByRole('button', { name: '保存', exact: true }).click();
@@ -2208,6 +2231,8 @@ try {
       assert.equal(await composer.innerText(), '保留的桌面草稿');
       assert.equal(state.queue.messages[1].prompt, '编辑后的桌面消息');
       assert.deepEqual(state.queue.messages[1].images, queuedImages);
+      assert.equal(state.calls.filter(call => call.path.endsWith('/queue') && call.input?.action === 'edit').length, 1,
+        '两次持键进入正文并取消后，只有手动保存写入队列');
       await page.getByRole('button', { name: '第 2 条消息更多操作', exact: true }).click();
       await composer.click();
       await menu.waitFor({ state: 'hidden' });
@@ -2583,13 +2608,22 @@ try {
       await copiedNotice.waitFor({ state: 'detached' });
       assert.ok(await save.isEnabled(), '同版快照恢复后无需重新确认');
       assert.equal(await editor.inputValue(), '保留当前编辑内容');
+      const recover = page.getByRole('button', { name: '保留输入，继续编辑', exact: true });
+      state.queue.revision = 'details-refresh'; publish();
+      await recover.click();
+      await recover.waitFor({ state: 'hidden' });
+      assert.ok(await save.isEnabled(), '点击保留输入后允许保存');
       state.queue.messages.push({ id: 'new-row', prompt: '另一条消息', status: 'queued' });
       state.queue.revision = 'details-2'; publish();
-      const recover = page.getByRole('button', { name: '保留输入，继续编辑', exact: true });
       await recover.waitFor();
       assert.equal(await editor.inputValue(), '保留当前编辑内容');
       assert.ok(await save.isDisabled(), '换版后需再次确认');
-      await recover.click();
+      await editor.focus();
+      await editor.evaluate(field => field.setSelectionRange(2, 4, 'backward'));
+      await checkQueueEditorHeldEnter(recover, editor, '保留当前编辑内容');
+      assert.deepEqual(await editor.evaluate(field => [field.selectionStart, field.selectionEnd, field.selectionDirection]),
+        [2, 4, 'backward'], '键盘继续编辑后保留原反向选区');
+      assert.ok(await save.isEnabled(), '按住 Enter 确认新版后仍可手动保存');
       assert.equal(queueCalls().length, beforeEdit, '撤权、复制、快照暂缺与恢复、采用新版都不额外读写队列');
       await save.click();
       await editor.waitFor({ state: 'hidden' });
