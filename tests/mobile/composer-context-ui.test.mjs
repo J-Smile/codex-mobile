@@ -1181,12 +1181,25 @@ test('桌面重开和卸载都取消待处理的焦点恢复', async t => {
   assert.deepEqual(events, []);
 });
 
-test('手机直接关闭保留搜索词到面板离场结束，再清空并通知一次', async t => {
-  const { app, props, events, mountPanel, frames } = fixture(t, { open: true }, async () => references);
+test('手机按住 Enter 打开上下文不会误关，主动关闭保留搜索词到离场结束再清空并通知一次', async t => {
+  const { app, props, events, mountPanel, frames } = fixture(t, { open: true, searchFirst: false }, async () => references);
   app.query.value = 'review';
   app.searchInput.value = {};
   const panel = mountPanel();
-  panel.buttons.get('关闭上下文选择').onClick();
+  const close = panel.buttons.get('关闭上下文选择');
+  assert.equal(close.autofocus, true);
+  assert.equal(panel.search.autofocus, false);
+  function enterPrevented(options) {
+    const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', ...options });
+    close.onKeydown(event);
+    return event.defaultPrevented;
+  }
+  assert.equal(enterPrevented({ repeat: true }), true);
+  assert.equal(enterPrevented({ repeat: true, isComposing: true }), false);
+  assert.equal(enterPrevented({ repeat: true, keyCode: 229 }), false);
+  assert.equal(enterPrevented({ repeat: false }), false);
+  assert.deepEqual(events, []);
+  close.onClick();
   props.open = false; await vue.nextTick();
   assert.deepEqual(events, [['close']]);
   assert.equal(app.query.value, 'review');

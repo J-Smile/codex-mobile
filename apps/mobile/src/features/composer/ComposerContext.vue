@@ -293,7 +293,11 @@ function select(entry: ContextEntry) { emit('select', entry.mention); }
     @close="emit('close')" @after-close="afterSheetClose">
       <section class="context-sheet" @mousedown="inline && $event.preventDefault()">
         <template v-if="!inline">
-          <header class="modal-heading"><h2 :id="titleId">添加上下文</h2><button type="button" class="icon-button" aria-label="关闭上下文选择" :autofocus="!searchFirst" @click="emit('close')"><Close /></button></header>
+          <header class="modal-heading">
+            <h2 :id="titleId">添加上下文</h2>
+            <button type="button" class="icon-button" aria-label="关闭上下文选择" :autofocus="!searchFirst"
+              @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="emit('close')"><Close /></button>
+          </header>
           <label class="context-search">
             <Search />
             <input ref="searchInput" v-model="query" @keydown="navigate($event)" :aria-controls="titleId + '-results'" :aria-activedescendant="activeOption"
