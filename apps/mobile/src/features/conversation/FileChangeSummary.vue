@@ -29,6 +29,9 @@ const counts = computed(() => {
   if (files.value.some(file => file.additions == null || file.deletions == null)) return;
   return files.value.reduce((total, file) => ({ additions: total.additions + file.additions!, deletions: total.deletions + file.deletions! }), { additions: 0, deletions: 0 });
 });
+function preventRepeatedEnter(event: KeyboardEvent) {
+  if (event.repeat && !event.isComposing && event.keyCode !== 229) event.preventDefault();
+}
 function positionSummary() {
   if (!trigger.value) return;
   const rect = trigger.value.getBoundingClientRect();
@@ -111,7 +114,7 @@ if (props.compact) {
 
 <template>
   <section v-if="files.length" :class="['file-change-summary', { 'file-summary-live': compact }]" aria-label="本轮文件改动">
-    <button v-if="compact" ref="trigger" type="button" class="file-summary-compact" aria-haspopup="dialog" :aria-controls="contentId" :aria-expanded="summaryOpen" :popovertarget="contentId">
+    <button v-if="compact" ref="trigger" type="button" class="file-summary-compact" aria-haspopup="dialog" :aria-controls="contentId" :aria-expanded="summaryOpen" :popovertarget="contentId" @keydown.enter="preventRepeatedEnter">
       <span>{{ files.length }} 个文件已更改</span><span v-if="counts" class="file-counts" title="本轮文件编辑记录的累计行数"><span class="lines-added">+{{ counts.additions }}</span><span class="lines-removed">−{{ counts.deletions }}</span></span>
     </button>
     <Teleport to="body" :disabled="!compact">
@@ -123,7 +126,7 @@ if (props.compact) {
       </div>
     </header>
     <details v-for="file in (compact ? files : visibleFiles)" :key="JSON.stringify([threadId, turnId, file.path])" class="file-summary-entry" @toggle="($event.target as HTMLDetailsElement).open ? expandedFiles.add(file.path) : expandedFiles.delete(file.path)">
-      <summary :title="file.path">
+      <summary :title="file.path" @keydown.enter="preventRepeatedEnter">
         <span class="file-summary-path">{{ changePathLabel(file.path, cwd) }}</span>
         <span v-if="file.additions != null && file.deletions != null" class="file-counts"><span class="lines-added">+{{ file.additions }}</span><span class="lines-removed">−{{ file.deletions }}</span></span>
         <ArrowDown class="file-summary-chevron" aria-hidden="true" />
@@ -133,7 +136,7 @@ if (props.compact) {
           :initially-expanded="true" :panel-hidden="compact && !summaryOpen" />
       </div>
     </details>
-    <button v-if="!compact && files.length > 3" type="button" class="file-summary-more" :aria-expanded="!!showAll" @click="showAll = !showAll">{{ showAll ? '收起文件' : '再显示 ' + (files.length - 3) + ' 个文件' }}<ArrowDown :class="{ expanded: showAll }" aria-hidden="true" /></button>
+    <button v-if="!compact && files.length > 3" type="button" class="file-summary-more" :aria-expanded="!!showAll" @keydown.enter="preventRepeatedEnter" @click="showAll = !showAll">{{ showAll ? '收起文件' : '再显示 ' + (files.length - 3) + ' 个文件' }}<ArrowDown :class="{ expanded: showAll }" aria-hidden="true" /></button>
     </div>
     </Teleport>
   </section>

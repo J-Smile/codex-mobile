@@ -472,12 +472,12 @@ test('同路径不同记录切换时，A 的迟到详情不影响 B 的定位、
 const compiledItemView = compileView('ItemView');
 const compiledSummary = compileView('FileChangeSummary');
 
-async function mountCompactSummary(t, items, path, requestItem) {
+function mountFileSummary(t, items, { compact = false, requestItem } = {}) {
   const document = { activeElement: null };
   const imports = {
     vue, './itemPresentation': presentation, './useConversationHistory': conversationHistory,
     './preview/filePreview': { previewFile }, '../../api': { threadUrl, requestItem },
-    '@element-plus/icons-vue': { ArrowDown: 'arrow-down', CopyDocument: 'copy-icon' },
+    '@element-plus/icons-vue': { ArrowDown: 'arrow-down', CopyDocument: 'copy-icon', DocumentAdd: 'document-add' },
     './ActivityIcon.vue': { __esModule: true, default: 'activity-icon' },
     '../../components/CollapseMotion.vue': { __esModule: true, default: ({ open }, { slots }) => open ? slots.default() : null },
   };
@@ -498,7 +498,7 @@ async function mountCompactSummary(t, items, path, requestItem) {
   const element = type => vue.markRaw(Object.assign(new EventTarget(), {
     type, props: {}, children: [], closest: () => null, querySelector: () => null,
     focus() { document.activeElement = this; },
-    parentElement: type === 'code' ? popover : null,
+    parentElement: compact && type === 'code' ? popover : null,
   }));
   function remove(node) {
     const siblings = node.parent.children;
@@ -523,7 +523,7 @@ async function mountCompactSummary(t, items, path, requestItem) {
     },
   });
   const app = renderer.createApp(() => vue.h(summary, {
-    items: items.value, compact: true, threadId: 'chat', turnId: 'live', theme: 'light',
+    items: items.value, compact, threadId: 'chat', turnId: 'live', theme: 'light',
   }));
   const quotes = [];
   app.provide(conversationHistory.quoteKey, (...args) => {
@@ -531,8 +531,14 @@ async function mountCompactSummary(t, items, path, requestItem) {
     // 首次拒收，让旧意见仍可重试，之后若有残留调用也会被记录。
     return quotes.length > 1;
   });
-  app.mount({ children: [] });
+  const root = { children: [] };
+  app.mount(root);
   t.after(() => app.unmount());
+  return { root, body, document, popover, quotes };
+}
+
+async function mountCompactSummary(t, items, path, requestItem) {
+  const { root, body, document, popover, quotes } = mountFileSummary(t, items, { compact: true, requestItem });
   const file = allNodes(body).find(node => node.type === 'summary' && node.props.title === path).parent;
   const panel = file.parent;
   async function toggleSummary(open) {
@@ -560,7 +566,7 @@ async function mountCompactSummary(t, items, path, requestItem) {
     await vue.nextTick();
     return allNodes(body).find(node => node.children === '加入草稿').props.onClick;
   }
-  return { body, document, quotes, commentInput, selectOriginalLine, annotate, toggleSummary };
+  return { root, body, document, quotes, commentInput, selectOriginalLine, annotate, toggleSummary };
 }
 
 test('紧凑摘要同路径换编辑后，旧批注不能投给新条目，新引用只带当前记录和文件', async t => {
@@ -621,6 +627,82 @@ async function mountDeferredSummary(t) {
   }
   return { ...view, path, items, summary, detail, requests, settle };
 }
+
+function summaryEnter(control, activate) {
+  function prevented(options) {
+    const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat: true }, options);
+    control.props.onKeydown(event);
+    return event.defaultPrevented;
+  }
+  assert.equal(prevented({ key: ' ' }), false);
+  assert.equal(prevented({ isComposing: true }), false);
+  assert.equal(prevented({ keyCode: 229 }), false);
+  return async (repeat = false) => {
+    // 原生控件仅在按键未被阻止时触发点击或切换。
+    const blocked = prevented({ repeat });
+    assert.equal(blocked, repeat, '只阻止长按产生的重复 Enter');
+    if (!blocked) await activate();
+    await vue.nextTick();
+  };
+}
+
+test('紧凑浮层和文件标题按住 Enter 只切换一次，详情只读一次，批注不被重复按键卸载', async t => {
+  const { root, body, path, requests, detail, settle, toggleSummary,
+    selectOriginalLine, annotate, commentInput } = await mountDeferredSummary(t);
+  const trigger = allNodes(root).find(node => node.props?.class === 'file-summary-compact');
+  const title = allNodes(body).find(node => node.type === 'summary' && node.props.title === path);
+  const expanded = () => allNodes(title.parent).some(node => node.props?.class === 'file-summary-details');
+  const pressTrigger = summaryEnter(trigger, () => toggleSummary(!trigger.props['aria-expanded']));
+  const pressTitle = summaryEnter(title, () => title.parent.props.onToggle({ target: { open: !expanded() } }));
+
+  await pressTrigger();
+  await pressTrigger(true);
+  t.mock.timers.tick(0);
+  assert.equal(trigger.props['aria-expanded'], false);
+  assert.equal(requests.length, 0);
+  await pressTrigger();
+  await pressTrigger(true);
+  assert.equal(trigger.props['aria-expanded'], true);
+  await pressTitle();
+  await pressTitle(true);
+  assert.equal(expanded(), false);
+  await pressTitle();
+  t.mock.timers.tick(0);
+  await pressTitle(true);
+  assert.equal(expanded(), true);
+  assert.equal(requests.length, 1);
+  requests[0].resolve(detail('old'));
+  await settle();
+  const input = await selectOriginalLine();
+  await annotate(input, '保留意见');
+  title.focus();
+  await pressTitle(true);
+  t.mock.timers.tick(0);
+  assert.equal(commentInput(), input);
+  assert.equal(input.value, '保留意见');
+  assert.deepEqual(requests.map(request => request.args), [['chat', 'edit', 'v1']]);
+  await pressTitle();
+  assert.equal(expanded(), false);
+});
+
+test('正文文件列表按住 Enter 只展开或收起一次，点按仍可显示全部', async t => {
+  const changes = ['a.ts', 'b.ts', 'c.ts', 'd.ts'].map(path => ({ path }));
+  const items = vue.shallowRef([{ id: 'edit', type: 'fileChange', status: 'completed', changes }]);
+  const { root } = mountFileSummary(t, items);
+  const more = allNodes(root).find(node => node.props?.class === 'file-summary-more');
+  const count = () => allNodes(root).filter(node => node.type === 'details').length;
+  const pressMore = summaryEnter(more, () => more.props.onClick());
+  assert.equal(count(), 3);
+  await pressMore();
+  await pressMore(true);
+  assert.equal(count(), 4);
+  await pressMore();
+  await pressMore(true);
+  assert.equal(count(), 3);
+  more.props.onClick();
+  await vue.nextTick();
+  assert.equal(count(), 4);
+});
 
 test('紧凑摘要关闭撤销排队读取，隐藏换版和旧回执不补读，重开只取最新版并保留同版失败', async t => {
   const { body, document, items, summary, detail, requests, settle, toggleSummary } = await mountDeferredSummary(t);
