@@ -864,9 +864,10 @@ test('新聊天首轮等待超时后仅读取目标，迟到确认后按修改�
   const f = goalCreationFixture(t, call => {
     if (call.method === 'POST') return { threadId: 'created', firstTurnAccepted: false };
     if (call.method === 'GET') return { goal: null };
-    return { goal: goal('active', { threadId: 'created', ...call.body }) };
+    return { goal: goal('active', { threadId: 'created', tokenBudget: null, ...call.body }) };
   });
   const { panel, saving, saved } = await submitGoalFromPanel(t, f, input);
+  assert.equal(f.calls[1].body.prompt, `请准备完成以下目标，等我设置目标与预算后再开始：\n${input.objective}`);
   t.mock.timers.tick(60_000);
   await saving;
   assert.match(panel.app.actionError.value, /首轮或连接仍在确认/);
@@ -886,6 +887,7 @@ test('新聊天首轮等待超时后仅读取目标，迟到确认后按修改�
   await panel.app.save();
   assert.deepEqual(f.calls.slice(3), [{ method: 'PATCH', url: '/api/threads/created/goal',
     body: { objective: '确认期间修订的目标', status: 'active' } }]);
+  assert.equal(f.selectedThread.value.goal.tokenBudget, null);
   assert.deepEqual(panel.events.map(([name]) => name), ['changed', 'close']);
   assert.deepEqual(useGoalDrafts('test-desktop').entries, {});
   assert.equal(f.drafts['new:project'], '');
@@ -900,20 +902,18 @@ for (const leave of ['switch', 'reopen']) test('首轮超时后的目标回读�
   let goalReads = 0;
   const f = goalCreationFixture(t, call => {
     if (call.method === 'POST') return { threadId: 'created', firstTurnAccepted: false };
-    if (call.method === 'GET') return { goal: null };
-    return { goal: original };
-  });
-  const panel = openGoalPanel(t, f, url => {
-    if (url === '/api/goal-service') return { ready: true };
+    assert.equal(call.method, 'GET');
     goalReads++;
     return goalReads === 1 ? oldRead.promise : { goal: null, completedGoal: null };
   });
+  const panel = openGoalPanel(t, f);
   await settled();
   panel.app.objective.value = input.objective;
   panel.app.tokenBudget.value = String(input.tokenBudget);
   const saving = panel.app.save();
   await settled();
   assert.deepEqual(f.calls.map(call => [call.method, call.url]), [['GET', '/api/goal-service'], ['POST', '/api/threads']]);
+  assert.equal(f.calls[1].body.prompt, `请准备完成以下目标，等我设置目标与预算后再开始：\n${input.objective}`);
   t.mock.timers.tick(60_000);
   await settled();
   assert.equal(goalReads, 1);
@@ -952,6 +952,10 @@ for (const leave of ['switch', 'reopen']) test('首轮超时后的目标回读�
     : { 'new:project': '原草稿' });
   assert.equal(f.clear.mock.callCount(), 0);
   await saving;
+  assert.deepEqual(f.calls.slice(2), [
+    { method: 'GET', url: '/api/threads/created/goal' },
+    { method: 'GET', url: leave === 'switch' ? '/api/threads/other/goal' : '/api/threads/created/goal' },
+  ]);
   assert.equal(f.calls.filter(call => call.method === 'PATCH').length, 0);
 });
 
