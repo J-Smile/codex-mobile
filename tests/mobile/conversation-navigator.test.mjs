@@ -44,14 +44,21 @@ function fixture(t, desktop = false) {
   const view = { ...module.exports.default, template: descriptor.template.content, setup: () => ({ ...nav }),
     components: { Search: icon, X: icon, ArrowLeft: icon } };
   const cache = [];
+  const renderTree = () => module.exports.render({}, cache, props, vue.proxyRefs(nav));
+  function olderButton() {
+    const panel = renderTree().children.find(node => node.props?.id === 'chat-find');
+    const button = panel.children.find(node => node.props?.class?.includes('find-older'));
+    button.el = {};
+    return button;
+  }
   function resultButtons() {
-    module.exports.render({}, cache, props, vue.proxyRefs(nav));
+    renderTree();
     const buttons = cache.find(entry => Array.isArray(entry) && entry[0]?.props?.role === 'option') ?? [];
     // 编译器只复用已挂载的节点。用占位元素区分首次构造与下一次渲染。
     for (const button of buttons) button.el ??= {};
     return buttons;
   }
-  return { nav, props, details, reads, events, document, resultButtons, render: () => renderToString(vue.createSSRApp(view, props)) };
+  return { nav, props, details, reads, events, document, resultButtons, olderButton, render: () => renderToString(vue.createSSRApp(view, props)) };
 }
 
 function message(id, type = 'agentMessage') {
@@ -545,21 +552,29 @@ test('关闭查找只在焦点空闲时返回入口，立即重开或卸载不�
   assert.deepEqual(focused, []);
 });
 
-test('加载历史失败时显示错误和重试，恢复后才提示没有匹配的正文', async t => {
-  const { props, nav, render } = fixture(t);
+test('加载历史失败时显示错误和重试，末页无命中时回到已选范围', async t => {
+  const { props, nav, render, olderButton, document } = fixture(t);
   props.error = '历史读取失败';
-  await nav.find();
+  await nav.find(true);
   const failed = await render();
   assert.match(failed, /历史读取失败/);
   assert.match(failed, /重试加载历史/);
   assert.doesNotMatch(failed, /aria-activedescendant|role="option"/);
   assert.doesNotMatch(failed, /没有匹配/);
+  const focused = [];
+  nav.root.value = { querySelector: selector => ({ focus: () => focused.push(selector) }) };
+  const retry = olderButton();
+  document.activeElement = retry.el;
   props.error = '';
+  const transfer = retry.props.onVnodeBeforeUnmount(retry);
+  document.activeElement = document.body;
+  await transfer;
+  assert.deepEqual(focused, ['.find-meta button[aria-pressed="true"]']);
   assert.match(await render(), /没有匹配的正文/);
 });
 
 test('历史加载失败和重试保留已有命中，补入更早的同编号消息后仍定位选中的轮次', async t => {
-  const { props, nav, render, events } = fixture(t);
+  const { props, nav, render, events, olderButton, document } = fixture(t);
   const turn = id => ({ id, items: [{ type: 'agentMessage', id: 'reply', text: '回复 ' + id }] });
   props.turns = [turn('target'), turn('latest')];
   props.more = true;
@@ -568,6 +583,7 @@ test('历史加载失败和重试保留已有命中，补入更早的同编号�
   await vue.nextTick();
   nav.keys({ key: 'ArrowDown', preventDefault() {} });
 
+  olderButton().props.onClick();
   props.error = '历史读取失败';
   const failed = await render();
   assert.match(failed, /历史读取失败/);
@@ -575,25 +591,55 @@ test('历史加载失败和重试保留已有命中，补入更早的同编号�
   assert.match(failed, /aria-activedescendant="chat-find-result-1"/);
   assert.equal(failed.match(/role="option"/g)?.length, 2);
 
+  olderButton().props.onClick();
+  assert.deepEqual(events, [['older'], ['older']]);
   props.error = '';
   props.loading = true;
   props.turns = [...props.turns, turn('incoming')];
   await vue.nextTick();
   const retrying = await render();
-  assert.match(retrying, /<button[^>]*disabled[^>]*>加载中…<\/button>/);
+  const loading = olderButton();
+  assert.match(retrying, /<button[^>]*aria-disabled="true"[^>]*>加载中…<\/button>/);
+  assert.equal(loading.props.disabled, undefined, '加载期间不禁用当前聚焦的原生按钮');
+  loading.props.onClick();
+  assert.equal(events.length, 2, '等待重试时不重复请求');
   assert.doesNotMatch(retrying, /历史读取失败|重试加载历史/);
   assert.match(retrying, /aria-activedescendant="chat-find-result-2"/);
 
+  const focused = [];
+  nav.root.value = { querySelector: selector => ({
+    focus: () => focused.push([selector, nav.results.value[nav.cursor.value].turnId]),
+  }) };
+  document.activeElement = loading.el;
   props.turns = [turn('older'), ...props.turns];
   props.loading = false;
   props.more = false;
-  await vue.nextTick();
+  const transfer = loading.props.onVnodeBeforeUnmount(loading);
+  document.activeElement = document.body;
+  await transfer;
+  assert.deepEqual(focused, [['.match-current', 'target']]);
   const recovered = await render();
   assert.equal(recovered.match(/role="option"/g)?.length, 4);
   assert.doesNotMatch(recovered, /加载中…|加载更早的消息|重试加载历史/);
   nav.keys({ key: 'Enter', preventDefault() {} });
-  assert.deepEqual(events, [['locate', 'target', 'reply']]);
+  assert.deepEqual(events, [['older'], ['older'], ['locate', 'target', 'reply']]);
 });
+
+for (const action of ['提前移焦', '移除后移焦', '关闭查找']) {
+  test(`查找末页移除加载按钮时不抢焦点（${action}）`, async t => {
+    const { nav, props, document, olderButton } = fixture(t, true);
+    props.loading = true;
+    await nav.find();
+    const loading = olderButton();
+    document.activeElement = action === '提前移焦' ? {} : loading.el;
+    nav.root.value = { querySelector: () => ({ focus: () => assert.fail('不应接管焦点') }) };
+    props.loading = false;
+    if (action === '关闭查找') nav.close();
+    const transfer = loading.props.onVnodeBeforeUnmount(loading);
+    document.activeElement = action === '移除后移焦' ? {} : document.body;
+    await transfer;
+  });
+}
 
 test('全篇查找和定位回复时立即交付待排版正文，仅看提问不打断合并', async t => {
   const { nav, props, events } = fixture(t, true);

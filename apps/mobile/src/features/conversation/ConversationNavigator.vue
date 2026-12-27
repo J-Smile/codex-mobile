@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch, type ComputedRef } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch, type ComputedRef, type VNode } from 'vue';
 import { ArrowLeft, Search, X } from '@lucide/vue';
 import type { Turn, ThreadItem } from '../../types';
 import { navigationMessages } from './itemPresentation';
@@ -159,6 +159,14 @@ function keys(event: KeyboardEvent) {
 function outside(event: Event) {
   if (!root.value?.contains(event.target as Node) && !(event.target as Element)?.closest?.('[aria-controls="chat-find"]')) close();
 }
+async function focusAfterOlder({ el }: VNode) {
+  if (!open.value || document.activeElement !== el) return;
+  await nextTick();
+  if (!open.value || document.activeElement !== document.body) return;
+  // 末页没有命中时回到已选范围，避免聚焦输入框唤起软键盘。
+  const target = results.value.length ? '.match-current' : '.find-meta button[aria-pressed="true"]';
+  root.value?.querySelector<HTMLButtonElement>(target)?.focus();
+}
 watch(open, visible => {
   if (visible) document.addEventListener('pointerdown', outside);
   else {
@@ -227,7 +235,8 @@ defineExpose({ find, close });
         <p v-if="open && !results.length && !loading && !error">{{ more ? '已加载的正文没有匹配项' : '没有匹配的正文' }}</p>
       </div>
       <p v-if="open && error" role="alert">{{ error }}</p>
-      <button v-if="open && (more || loading || error)" class="text-button find-older" type="button" :disabled="loading" @click="emit('older')">{{ loading ? '加载中…' : error ? '重试加载历史' : '加载更早的消息' }}</button>
+      <button v-if="open && (more || loading || error)" class="text-button find-older" type="button" :aria-disabled="loading || undefined"
+        @click="!loading && emit('older')" @vue:before-unmount="focusAfterOlder">{{ loading ? '加载中…' : error ? '重试加载历史' : '加载更早的消息' }}</button>
     </section>
   </div>
 </template>
@@ -264,6 +273,7 @@ svg { width: 16px; height: 16px; flex: none; }
 .find-results mark { background: color-mix(in srgb, #ffbf30 34%, transparent); color: inherit; border-radius: 3px; }
 .find-results span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .find-older { flex: none; color: var(--link, var(--signal)); }
+.find-older[aria-disabled="true"] { cursor: default; opacity: .4; }
 @media (pointer: coarse) {
   .find-panel { padding: 12px; border-radius: 20px; font-size: 15px; }
   .find-panel button, .read-return { min-height: 44px; min-width: 44px; }
