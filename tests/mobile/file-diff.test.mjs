@@ -5,18 +5,27 @@ import { getEventListeners } from 'node:events';
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
-import { diffRows } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import * as presentation from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import * as conversationHistory from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
+import { previewFile } from '../../apps/mobile/src/features/conversation/preview/filePreview.ts';
+import { threadUrl } from '../../apps/mobile/src/api.ts';
 
-const source = readFileSync(new URL('../../apps/mobile/src/features/conversation/FileDiff.vue', import.meta.url), 'utf8');
-const { descriptor } = parse(source);
-const script = compileScript(descriptor, { id: 'file-diff-test' });
-const template = compileTemplate({
-  id: 'file-diff-test', filename: 'FileDiff.vue', source: descriptor.template.content,
-  compilerOptions: { bindingMetadata: script.bindings },
-});
-const compiled = ts.transpileModule(script.content + '\n' + template.code, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-}).outputText;
+function compileView(name) {
+  const filename = name + '.vue';
+  const source = readFileSync(new URL('../../apps/mobile/src/features/conversation/' + filename, import.meta.url), 'utf8');
+  const { descriptor } = parse(source, { filename });
+  const id = 'file-diff-test-' + name;
+  const script = compileScript(descriptor, { id });
+  const template = compileTemplate({
+    id, filename, source: descriptor.template.content,
+    compilerOptions: { bindingMetadata: script.bindings, expressionPlugins: ['typescript'] },
+  });
+  return ts.transpileModule(script.content + '\n' + template.code, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+}
+
+const compiled = compileView('FileDiff');
 
 function fixture(t, initialInput, initialPanel) {
   const frames = new Set(), scrolls = [], focus = [];
@@ -37,7 +46,7 @@ function fixture(t, initialInput, initialPanel) {
   }
   const module = { exports: {} };
   new Function('require', 'module', 'exports', 'HTMLButtonElement', 'requestAnimationFrame', 'cancelAnimationFrame', 'document', compiled)(
-    name => name === 'vue' ? runtime : { diffRows(text) { counts.parses++; return diffRows(text); } },
+    name => name === 'vue' ? runtime : { diffRows(text) { counts.parses++; return presentation.diffRows(text); } },
     module, module.exports, Button,
     callback => { frames.add(callback); return callback; }, callback => frames.delete(callback),
     { get activeElement() { return active.value; } },
@@ -457,6 +466,111 @@ test('同路径不同记录切换时，A 的迟到详情不影响 B 的定位、
   b.app.add();
   assert.deepEqual(callsA, []);
   assert.deepEqual(callsB, [[1, '-old', true, 'B 新意见']]);
+});
+
+function mountCompactSummary(t, items, quote) {
+  const imports = {
+    vue, './itemPresentation': presentation, './useConversationHistory': conversationHistory,
+    './preview/filePreview': { previewFile }, '../../api': { threadUrl },
+    '@element-plus/icons-vue': { ArrowDown: 'arrow-down', CopyDocument: 'copy-icon' },
+    './ActivityIcon.vue': { __esModule: true, default: 'activity-icon' },
+    '../../components/CollapseMotion.vue': { __esModule: true, default: ({ open }, { slots }) => open ? slots.default() : null },
+  };
+  function load(code) {
+    const module = { exports: {} };
+    new Function('require', 'module', 'exports', code)(name => imports[name] ?? {}, module, module.exports);
+    return { __esModule: true, default: { ...module.exports.default, render: module.exports.render } };
+  }
+  imports['./FileDiff.vue'] = load(compiled);
+  imports['./ItemView.vue'] = load(compileView('ItemView'));
+  const summary = load(compileView('FileChangeSummary')).default;
+
+  // 让 Vue 按摘要模板的键决定复用或卸载。隔离容器只模拟可见内容，不处理布局和焦点。
+  const body = { children: [] };
+  const element = type => vue.markRaw(Object.assign(new EventTarget(), {
+    type, props: {}, children: [], closest: () => null, querySelector: () => null, focus() {},
+  }));
+  function remove(node) {
+    const siblings = node.parent.children;
+    siblings.splice(siblings.indexOf(node), 1);
+    node.parent = null;
+  }
+  const renderer = vue.createRenderer({
+    querySelector: () => body, createElement: element,
+    createText: () => element('text'), createComment: () => element('comment'),
+    setText(node, text) { node.children = text; },
+    setElementText(node, text) { node.children = text; },
+    patchProp(node, name, _, value) { node.props[name] = value; },
+    insert(node, parent, anchor) {
+      if (node.parent) remove(node);
+      node.parent = parent;
+      parent.children.splice(anchor ? parent.children.indexOf(anchor) : parent.children.length, 0, node);
+    },
+    remove, parentNode: node => node.parent,
+    nextSibling(node) {
+      const siblings = node.parent.children;
+      return siblings[siblings.indexOf(node) + 1] ?? null;
+    },
+  });
+  const app = renderer.createApp(() => vue.h(summary, {
+    items: items.value, compact: true, threadId: 'chat', turnId: 'live', theme: 'light',
+  }));
+  app.provide(conversationHistory.quoteKey, quote);
+  app.mount({ children: [] });
+  t.after(() => app.unmount());
+  return body;
+}
+
+test('紧凑摘要同路径换编辑后，旧批注不能投给新条目，新引用只带当前记录和文件', async t => {
+  const path = 'src/shared.ts';
+  const edit = id => ({
+    id, type: 'fileChange', status: 'completed',
+    changes: [{ path: 'other/shared.ts', diff: '+另一文件' }, { path, diff: '@@ -7 +7 @@\n-old\n+new' }],
+  });
+  const items = vue.shallowRef([edit('first')]);
+  const quotes = [];
+  const body = mountCompactSummary(t, items, (...args) => {
+    quotes.push(args);
+    // 首次拒收，让旧意见仍可重试，之后若有残留调用也会被记录。
+    return quotes.length > 1;
+  });
+  const file = allNodes(body).find(node => node.type === 'summary' && node.props.title === path).parent;
+  file.props.onToggle({ target: { open: true } });
+  await vue.nextTick();
+
+  const commentInput = () => allNodes(body).find(node => node.type === 'input');
+  async function annotate(comment) {
+    const buttons = lineButtons(body);
+    assert.equal(buttons.length, 2);
+    buttons[0].props.onClick();
+    await vue.nextTick();
+    const input = commentInput();
+    assert.equal(input.value, '');
+    input.value = comment;
+    input.dispatchEvent(new Event('input'));
+    await vue.nextTick();
+    return allNodes(body).find(node => node.children === '加入草稿').props.onClick;
+  }
+
+  const submitOld = await annotate('旧意见');
+  submitOld();
+  await vue.nextTick();
+  assert.deepEqual(quotes, [['chat', 'first', path + ' · 原第 7 行', '-old', '旧意见']]);
+  assert.equal(commentInput().value, '旧意见');
+
+  // 路径、行号和原文完全相同，只有记录 ID 改变。
+  items.value = [edit('second')];
+  await vue.nextTick();
+  assert.equal(commentInput(), undefined);
+  submitOld();
+  assert.equal(quotes.length, 1);
+
+  const submitNew = await annotate('新意见');
+  submitNew();
+  await vue.nextTick();
+  assert.equal(quotes.length, 2);
+  assert.deepEqual(quotes[1], ['chat', 'second', path + ' · 原第 7 行', '-old', '新意见']);
+  assert.equal(commentInput(), undefined);
 });
 
 test('正文与审阅批注同一行，审阅取消、加入草稿并卸载后正文仍保留自己的意见', t => {
