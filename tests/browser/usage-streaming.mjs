@@ -1409,8 +1409,20 @@ try {
     const coverage = pane.locator('details.usage-coverage');
     const totalRow = exact.locator('div').filter({ has: page.getByText('总用量', { exact: true }) });
     const missingRow = coverage.locator('div').filter({ has: page.getByText('缺失记录', { exact: true }) });
-    await exact.locator('summary').click();
-    await coverage.locator('summary').click();
+    for (const disclosure of [exact, coverage]) {
+      const summary = disclosure.locator('summary');
+      await summary.focus();
+      await page.keyboard.down('Enter');
+      assert.ok(await disclosure.evaluate(el => el.open), '首次按下 Enter 展开用量说明');
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      assert.ok(await summary.evaluate(el => el.parentElement.open && el === document.activeElement),
+        '按住 Enter 不会反复开合，焦点保留在摘要上');
+      await page.keyboard.press('Enter');
+      assert.ok(await summary.evaluate(el => !el.parentElement.open && el === document.activeElement),
+        '松开再按 Enter 可以原位收起');
+      await page.keyboard.press('Space');
+    }
     await totalRow.getByText('4,234,568', { exact: true }).waitFor();
     await missingRow.getByText('1', { exact: true }).waitFor();
     fixture.status = 'ready'; fixture.empty = true;
@@ -1422,6 +1434,7 @@ try {
     await missingRow.getByText('0', { exact: true }).waitFor();
     await coverage.locator('summary').click();
     await exact.locator('summary').click();
+    assert.equal(await pane.locator('.usage-exact[open], .usage-coverage[open]').count(), 0, '点击两个摘要后均可收起');
     assert.ok(fixture.calls.some(args => args.threadId === 'sample' && args.date === '2026-12-04'));
     assert.ok(fixture.calls.some(args => args.cursor === 'page-2'));
     assert.ok(fixture.calls.some(args => args.period === '30d' && args.search === '匹配标题'));
