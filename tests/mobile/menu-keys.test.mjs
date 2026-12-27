@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createRenderer, withKeys, withModifiers } from 'vue';
 import { menuKeys } from '../../apps/mobile/src/components/menuKeys.ts';
+import { useComposerMenu } from '../../apps/mobile/src/features/composer/useComposerMenu.ts';
 
 test.beforeEach(t => {
   const previous = globalThis.document;
@@ -11,7 +13,7 @@ test.beforeEach(t => {
   });
 });
 
-function menuFixture(t, disabled) {
+function menuFixture(t, disabled, onKeydown = menuKeys) {
   const buttons = disabled.map(value => ({
     disabled: value,
     focus() { document.activeElement = this; },
@@ -26,7 +28,7 @@ function menuFixture(t, disabled) {
   document.activeElement = menu;
   function press(key, expected, handled = true) {
     const preventDefault = t.mock.fn();
-    menuKeys({ key, currentTarget: menu, preventDefault });
+    onKeydown({ key, currentTarget: menu, preventDefault });
     assert.equal(document.activeElement, expected, key);
     assert.equal(preventDefault.mock.callCount(), handled ? 1 : 0, key);
   }
@@ -154,5 +156,48 @@ test('关闭、激活、切换焦点和普通输入按键留给菜单调用方�
   buttons[1].focus();
   for (const key of ['Escape', 'Enter', ' ', 'Tab', 'ArrowLeft', 'ArrowRight', 'a']) {
     press(key, buttons[1], false);
+  }
+});
+
+test('队列菜单临时禁用操作后从根继续循环，按 Escape 关闭并回到原消息入口', t => {
+  const host = {};
+  const renderer = createRenderer({ createComment: () => ({}), insert() {}, remove() {}, parentNode: () => host, nextSibling: () => null });
+  let controls;
+  const app = renderer.createApp({ setup() {
+    controls = useComposerMenu();
+    return () => null;
+  } });
+  app.mount(host);
+  try {
+    const onEscape = withKeys(withModifiers(controls.closeMenuOnEscape, ['prevent']), ['esc']);
+    const { menu, buttons, press } = menuFixture(t, [false, false, false], event => {
+      menuKeys(event);
+      onEscape(event);
+    });
+    const [edit, moveUp, remove] = buttons.splice(0);
+    press('Home', menu, false);
+    press('ArrowDown', menu, false);
+
+    const trigger = { focus() { document.activeElement = this; } };
+    menu.hidePopover = t.mock.fn(() => assert.equal(document.activeElement, trigger));
+    controls.menu.value = menu;
+    controls.anchor.value = trigger;
+    buttons.push(edit, moveUp, remove);
+    press('Home', edit);
+
+    // 模拟前一条发送时，队列组件将焦点从禁用的编辑项交回菜单根。
+    edit.disabled = moveUp.disabled = true;
+    document.activeElement = menu;
+    press('ArrowUp', remove);
+    edit.disabled = moveUp.disabled = false;
+    press('ArrowDown', edit);
+    press('ArrowUp', remove);
+    press('ArrowUp', moveUp);
+    press('a', moveUp, false);
+    assert.equal(menu.hidePopover.mock.callCount(), 0);
+    press('Escape', trigger);
+    assert.equal(menu.hidePopover.mock.callCount(), 1);
+  } finally {
+    app.unmount();
   }
 });
