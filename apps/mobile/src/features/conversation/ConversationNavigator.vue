@@ -24,29 +24,30 @@ watch(includeReplies, visible => { if (visible) flushPendingMarkdown(); });
 let rowsByTurn = new WeakMap<Turn, ComputedRef<NavigationRows>>();
 // 追加回复会换轮次对象，未变的提问仍沿用原内容数组，迟到详情和更正则换用新数组。
 let questionTextByContent = new WeakMap<unknown[], string>();
-const rows = computed<NavigationRows>(previous => {
+const rows = computed<NavigationRows>((previous = []) => {
   if (!props.desktop && !open.value) return [];
-  const list: NavigationRows = [];
-  let unchanged = true;
+  let list: NavigationRows | undefined;
+  let length = 0;
   for (const turn of props.turns) {
     let messages = rowsByTurn.get(turn);
     if (!messages) {
       messages = computed(() => navigationMessages([turn], includeReplies.value, props.resolve, questionTextByContent));
       rowsByTurn.set(turn, messages);
     }
-    // 追加会替换整轮，保留同位置未变的行，继续复用命中和未命中的匹配结果。
+    // 首处变化才复制前缀，之后同位置未变的行仍复用原来的匹配缓存。
     for (const row of messages.value) {
-      const before = previous?.[list.length];
+      const before = previous[length];
       if (row === before || (before && row.turnId === before.turnId && row.rowId === before.rowId
         && row.own === before.own && row.text === before.text)) {
-        list.push(before);
+        list?.push(before);
       } else {
+        list ??= previous.slice(0, length);
         list.push(row);
-        unchanged = false;
       }
+      length++;
     }
   }
-  return unchanged && previous?.length === list.length ? previous : list;
+  return list ?? (length === previous.length ? previous : previous.slice(0, length));
 });
 const prompts = computed<NavigationRows>(previous => {
   if (!props.desktop) return [];
@@ -85,17 +86,21 @@ const matchMessage = computed(() => {
     return result;
   };
 });
-const results = computed<SearchResult[]>(previous => {
+const results = computed<SearchResult[]>((previous = []) => {
   const messages = rows.value;
   const match = matchMessage.value;
   if (!match) return [];
   const keyword = query.value.trim().toLowerCase();
-  const list: SearchResult[] = [];
+  let list: SearchResult[] | undefined;
+  let length = 0;
   for (let index = messages.length - 1; index >= 0; index--) {
     const result = match(messages[index]!, keyword);
-    if (result) list.push(result);
+    if (!result) continue;
+    if (!list && result !== previous[length]) list = previous.slice(0, length);
+    list?.push(result);
+    length++;
   }
-  return previous?.length === list.length && list.every((row, index) => row === previous[index]) ? previous : list;
+  return list ?? (length === previous.length ? previous : previous.slice(0, length));
 });
 let opener: HTMLElement | undefined;
 function close(restore = false) {

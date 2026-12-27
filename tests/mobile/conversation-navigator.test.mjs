@@ -333,6 +333,14 @@ test('流式尾轮未命中时保留结果列表，命中后只增加新摘录�
   await vue.nextTick();
   assert.deepEqual(nav.results.value.map(row => row.match), ['key', 'Key', 'KEY']);
   assert.equal(nav.cursor.value, 2);
+  const before = nav.results.value;
+  details.set('a', { text: '旧正文已更正' });
+  await vue.nextTick();
+  assert.equal(nav.results.value.length, 2);
+  assert.equal(nav.results.value[0], before[0]);
+  assert.equal(nav.results.value[1], before[1]);
+  assert.equal(before.length, 3, '命中仅截短时保留旧列表供选中目标核对');
+  assert.equal(nav.cursor.value, 0);
   nav.query.value = '补齐';
   await vue.nextTick();
   assert.deepEqual(nav.results.value.map(row => row.rowId), ['b']);
