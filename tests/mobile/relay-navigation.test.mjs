@@ -15,7 +15,7 @@ const ast = ts.createSourceFile('RelayHome.ts', source, ts.ScriptTarget.Latest, 
 const methods = ['initialize', 'retryInitialization', 'updateVisibility', 'attachDesktop', 'switchRemote', 'choose', 'directoryUrl', 'closePicker', 'openPicker', 'notifiedThreadOpened',
   'selectDesktop', 'scanForDesktop', 'closeScan', 'resetPairingTarget', 'incomingLink', 'add', 'removeFromAccount', 'signOut'];
 const actionsSource = stripTypeScriptTypes(ast.statements.filter(node => ts.isFunctionDeclaration(node) ? methods.includes(node.name?.text)
-  : ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => ['connectionDesktops', 'desktopStatus', 'pairingSession'].includes(entry.name.getText(ast))))
+  : ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => ['connectionDesktops', 'desktopPickerMessage', 'desktopStatus', 'pairingSession'].includes(entry.name.getText(ast))))
   .map(node => node.getText(ast)).join('\n'));
 const latencySource = stripTypeScriptTypes(ast.statements.filter(node => ts.isVariableStatement(node)
   && node.declarationList.declarations.some(entry => ['changingAccount', 'deviceRows', 'currentConnection'].includes(entry.name.getText(ast))
@@ -583,7 +583,7 @@ function fixture(url, pairedIds = ['current', 'previous'], pairingBindings) {
     'let initializationFailed, activeConnection, initialSession, releaseConnection, removalTrigger, approvalRequest;\n'
     + actionsSource + (pairingBindings ? '\n' + pairingWatch : '')
     + (bindings.useRelayLatency ? '\n' + latencySource : '')
-    + '\nreturn { initialize, retryInitialization, updateVisibility, switchRemote, choose, openPicker, closePicker, selectDesktop, scanForDesktop, closeScan, incomingLink, add, removeFromAccount, signOut, notifiedThreadOpened, session: () => initialSession, connection: () => activeConnection };')(...Object.values(bindings));
+    + '\nreturn { initialize, retryInitialization, updateVisibility, switchRemote, choose, desktopPickerMessage, openPicker, closePicker, selectDesktop, scanForDesktop, closeScan, incomingLink, add, removeFromAccount, signOut, notifiedThreadOpened, session: () => initialSession, connection: () => activeConnection };')(...Object.values(bindings));
   return { ...state, ...actions, saved, location, sessions, sessionReplies, worker };
 }
 
@@ -673,27 +673,31 @@ test('桌面预取过期后，普通账号目录不能接管同编号电脑，�
   assert.deepEqual(app.sessions, [['current', '/api/session']]);
 });
 
-test('桌面直达目标初始缺少互访公钥时不预取，目录补齐后主动选择才预取', async t => {
+test('桌面直达只在目标缺少互访公钥时提示同步，补齐后主动选择才预取', async t => {
   const target = { id: 'previous', name: '目标电脑', online: true };
+  const other = { id: 'current', name: '另一台电脑', online: true };
   const directory = {
     id: 'account', accountEvents: true, sourceDesktopId: 'local',
-    desktops: [{ id: 'current', name: '本机', online: true, publicKey: 'current-key' }, target],
+    desktops: [other, target],
   };
   const app = fixture('https://mobile.example/?workspace=desktop&client=native&desktop=previous', []);
   const f = directoryFixture(t, app);
 
   await app.initialize(Promise.resolve(directory));
   await nextTick();
+  const hint = '请在已配对的手机上打开 Codex Mobile，同步「目标电脑」的互访权限。';
+  assert.equal(app.desktopPickerMessage.value, hint);
+  const ready = { ...other, publicKey: 'current-key' };
+  f.sources[0].send({ ...directory, desktops: [ready, target] });
+  await nextTick();
+  assert.equal(app.desktopPickerMessage.value, hint);
+  await app.switchRemote(target.id);
   assert.equal(app.active.value, undefined);
   assert.deepEqual(app.sessions, []);
 
-  f.sources[0].send({
-    ...directory,
-    desktops: directory.desktops.map(desktop => desktop.id === target.id
-      ? { ...desktop, publicKey: 'previous-key' }
-      : desktop),
-  });
+  f.sources[0].send({ ...directory, desktops: [ready, { ...target, publicKey: 'previous-key' }] });
   await nextTick();
+  assert.equal(app.desktopPickerMessage.value, '');
   assert.equal(app.active.value, undefined);
   assert.deepEqual(app.sessions, []);
 
@@ -733,10 +737,12 @@ test('桌面直达公钥补齐后的断流回读不能覆盖新目录或重复�
   const current = f.sources[1];
   current.fail(f.EventSource.CONNECTING);
   assert.equal(f.pending.length, 3);
+  app.openPicker('当前账号与链接不匹配');
   current.send(recovered());
   assert.equal(f.pending[2].signal.aborted, true);
   f.pending[2].resolve(directory);
   await f.flush();
+  assert.equal(app.desktopPickerMessage.value, '当前账号与链接不匹配');
   assert.equal(app.account.value.desktops.find(desktop => desktop.id === target.id).publicKey, 'previous-key');
   assert.equal(app.active.value, undefined);
   assert.deepEqual(app.sessions, []);

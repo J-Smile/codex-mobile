@@ -80,6 +80,14 @@ const deviceRows = computed(() => {
     status: statusKnown.value ? (online ? '在线' : '离线') : '状态未知',
   }));
 });
+const desktopPickerMessage = computed(() => {
+  const message = error.value || accountError.value;
+  if (message || active.value) return message;
+  const id = new URL(location.href).searchParams.get('desktop');
+  const target = account.value?.desktops.find(item => item.id === id);
+  if (!target || connectionDesktops.value.some(item => item.id === id)) return '';
+  return `请在已配对的手机上打开 Codex Mobile，同步「${target.name}」的互访权限。`;
+});
 const desktopStatus = computed(() => {
   const row = account.value?.desktops.find(item => item.id === active.value?.id);
   return row && statusKnown.value ? (row.online ? 'online' : 'offline') : undefined;
@@ -596,8 +604,7 @@ async function initialize(initialAccount?: Promise<AccountDirectory | undefined>
       attachDesktop(current.id, { ...desktop, name: listed.name });
     } else if (linkedDesktop) {
       if (!listed) error.value = '当前账号中找不到链接指定的电脑。';
-      else if (props.desktopWorkspace) error.value = `请在已配对的手机上打开 Codex Mobile，同步「${listed.name}」的互访权限。`;
-      else error.value = `请用手机重新扫码，授权连接「${listed.name}」后再打开这条链接。`;
+      else if (!props.desktopWorkspace) error.value = `请用手机重新扫码，授权连接「${listed.name}」后再打开这条链接。`;
     }
   } catch (failure) {
     initializationFailed = true;
@@ -746,7 +753,7 @@ onUnmounted(() => {
   </main>
   <DesktopPicker v-if="desktopWorkspace" :open="pickerOpen || (!active && !loading)"
     :computers="pickerComputers"
-    :server-latency="serverLatency" :current="active?.id" :message="error || accountError"
+    :server-latency="serverLatency" :current="active?.id" :message="desktopPickerMessage"
     @select="switchRemote" @local="returnToLocal" @close="active ? closePicker() : returnToLocal()" />
   <NativeSheet v-else-if="account || binding" :open="pickerOpen || !!binding" :labelledby="binding ? 'binding-title' : 'desktop-picker-title'" panel-class="settings-modal app-settings" @close="closePicker">
     <template v-if="binding">
