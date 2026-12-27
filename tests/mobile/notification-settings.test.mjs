@@ -2048,6 +2048,53 @@ for (const stage of ['注册', '订阅']) {
   });
 }
 
+test('同账号换机后旧电脑的开启补查迟到，不再读旧订阅或打断新电脑首次核对', async t => {
+  const { page: old, action, delivery } = await startPendingAction(t, 'subscribe', 'office', 'current');
+  delivery.reject(new Error('开启回执丢失。'));
+  await action;
+  await setImmediate();
+  assert.equal(old.busy.value, false);
+  assert.equal(old.error.value, '开启回执丢失。');
+  const body = { subscription: old.getSubscription().toJSON() };
+  const reads = old.subscriptionReads();
+  assert.equal(old.statusWaiters.length, 2);
+  const previous = old.statusWaiters[1];
+  assert.equal(previous.signal.aborted, false);
+  old.dispose();
+  assert.equal(previous.signal.aborted, true);
+
+  const current = fixture(t, 'laptop', 'current', {
+    document: old.document, endpoint: 'https://web.push.apple.com/laptop', deferStatus: true,
+  });
+  await setImmediate();
+  assert.equal(current.statusWaiters.length, 1);
+  previous.resolve({ enabled: true, error: '' });
+  await setImmediate();
+  assert.equal(old.subscriptionReads(), reads);
+  assert.equal(old.enabled.value, false);
+  assert.equal(old.permissions(), 1);
+  assert.deepEqual(old.calls, [
+    ['/api/notifications/status', body],
+    ['/api/notifications/subscribe', body],
+    ['/api/notifications/status', body],
+  ]);
+  assert.equal(current.statusWaiters[0].signal.aborted, false);
+  assert.equal(current.subscriptionReads(), 1);
+  assert.equal(current.enabled.value, undefined);
+  assert.equal(current.busy.value, true);
+  assert.equal(current.error.value, '');
+
+  current.statusWaiters[0].resolve({ enabled: false, error: '' });
+  await setImmediate();
+  assert.deepEqual(current.registrationScopes, ['/relay-push/current/laptop/']);
+  assert.deepEqual(current.calls, [['/api/notifications/status', { subscription: current.getSubscription().toJSON() }]]);
+  assert.equal(current.subscriptionReads(), 2);
+  assert.equal(current.permissions(), 0);
+  assert.equal(current.enabled.value, false);
+  assert.equal(current.busy.value, false);
+  assert.equal(current.error.value, '');
+});
+
 test('同账号切换电脑后旧实例复查读到已替换的订阅，不再发起补查', async t => {
   const old = fixture(t, 'office', 'current', { endpoint: 'https://web.push.apple.com/office', deferStatus: true });
   const previous = await startForegroundCheck(old);
