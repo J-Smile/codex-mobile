@@ -233,6 +233,39 @@ test('GET换词后页面提前恢复，原定的防抖不重复查询或自动�
   assert.equal(f.catalog.threads.value.length, 2);
 });
 
+test('GET查询 A 补页在途时切到 B，B 成功后 A 迟到失败不污染新结果', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t, { realtime: false, search: true });
+  const pageA = Promise.withResolvers();
+  const pageB = Promise.withResolvers();
+  f.respond(url => {
+    if (url === '/api/projects') return { projects: [] };
+    const params = new URL(url, 'http://fixture').searchParams;
+    if (params.get('query') === 'A' && params.has('cursor')) return pageA.promise;
+    if (params.get('query') === 'B') return pageB.promise;
+    return { threads: rows(0, 2), nextCursor: 'a-next' };
+  });
+  f.range.value = { query: 'A' }; await settle();
+  t.mock.timers.tick(250); await settle();
+  assert.deepEqual(f.catalog.threads.value.map(row => row.id), ['chat-0', 'chat-1']);
+  const pagingA = f.catalog.load(); await settle();
+  assert.match(f.calls.at(-1).url, /query=A&cursor=a-next/);
+
+  f.range.value = { query: 'B' }; await settle();
+  t.mock.timers.tick(250); await settle();
+  pageB.resolve({ threads: rows(100, 2), nextCursor: null }); await settle();
+  assert.deepEqual(f.catalog.threads.value.map(row => row.id), ['chat-100', 'chat-101']);
+  assert.equal(f.catalog.error.value, '');
+  assert.equal(f.catalog.stale.value, false);
+  const callsAfterB = f.calls.length;
+
+  pageA.reject(new Error('A 补页失败')); await pagingA; await settle();
+  assert.deepEqual(f.catalog.threads.value.map(row => row.id), ['chat-100', 'chat-101']);
+  assert.equal(f.catalog.error.value, '');
+  assert.equal(f.catalog.loading.value, false);
+  assert.equal(f.calls.length, callsAfterB, '旧补页失败不触发新词重试');
+});
+
 test('GET搜索未翻页时轮询替换首屏和游标，下一页失败后重新打开不会自动读取', async t => {
   const f = fixture(t, { realtime: false, search: true, initialScope: { query: '聊天' } });
   f.respond(() => ({ threads: rows(0, 2), nextCursor: 'old' }));
