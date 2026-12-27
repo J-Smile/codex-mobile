@@ -36,33 +36,32 @@ const WIRE_FIELDS: [&str; 6] = [
     "reasoning_output_tokens",
 ];
 
+// 按 FIELDS 的顺序累加。任一条记录缺少某项时，该项合计保持未知。
+type MetricCounts = [Option<i64>; FIELDS.len()];
+const ZERO_METRICS: MetricCounts = [Some(0); FIELDS.len()];
+
 fn metrics(value: &Value) -> Option<Value> {
     let count = |v: &Value| {
         v.as_i64()
             .filter(|n| *n >= 0 && *n <= 9_007_199_254_740_991)
     };
     count(&value["total_tokens"])?;
-    Some(Value::Object(
-        FIELDS
-            .iter()
-            .zip(WIRE_FIELDS)
-            .map(|(key, wire)| (key.to_string(), json!(count(&value[wire]))))
-            .collect(),
-    ))
+    Some(metrics_json(WIRE_FIELDS.map(|wire| count(&value[wire]))))
 }
-fn empty_metrics() -> Value {
+fn metrics_json(counts: MetricCounts) -> Value {
     Value::Object(
         FIELDS
             .iter()
-            .map(|key| (key.to_string(), json!(0)))
+            .zip(counts)
+            .map(|(key, count)| (key.to_string(), json!(count)))
             .collect(),
     )
 }
-fn add_metrics(result: &mut Value, metrics: &Value) {
-    for key in FIELDS {
-        result[key] = match (result[key].as_i64(), metrics[key].as_i64()) {
-            (Some(a), Some(b)) => json!(a + b),
-            _ => Value::Null,
+fn add_metrics(totals: &mut MetricCounts, counts: &MetricCounts) {
+    for (total, count) in totals.iter_mut().zip(counts) {
+        *total = match (*total, *count) {
+            (Some(a), Some(b)) => Some(a + b),
+            _ => None,
         };
     }
 }
@@ -246,17 +245,31 @@ struct UsageThread {
     parent: Option<String>,
     tokens: i64,
 }
+#[derive(Default)]
+struct ThreadIndex {
+    event_indices: Vec<usize>,
+    // 首末记录按时间比较，不依赖数据库返回顺序，也不随查询日期改变。
+    recorded_bounds: Option<(usize, usize)>,
+    source_indices: Vec<usize>,
+    present: bool,
+    gaps: bool,
+}
+// 快照只保留查询所需字段。原时间文本用于首末记录，解析后的时刻用于按查看端时区分日。
+struct SnapshotEvent {
+    thread_id: Option<String>,
+    timestamp: String,
+    instant: DateTime<Utc>,
+    model: Option<String>,
+    metrics: MetricCounts,
+}
 struct Snapshot {
     generated: String,
-    events: Vec<UsageEvent>,
+    events: Vec<SnapshotEvent>,
     sources: Vec<Source>,
     threads: HashMap<String, UsageThread>,
     index_unavailable: bool,
     discovery_errors: u64,
-    timestamps: Vec<DateTime<Utc>>,
-    by_thread: HashMap<String, Vec<usize>>,
-    present: HashSet<String>,
-    gaps: HashSet<String>,
+    by_thread: HashMap<String, ThreadIndex>,
     coverage: Value,
     queries: Mutex<Vec<Arc<Aggregation>>>,
 }
@@ -353,39 +366,38 @@ fn save_meta(db: &Connection, key: &str, value: Value) -> Result<()> {
     Ok(())
 }
 fn load_snapshot(db: &Connection) -> Result<Snapshot> {
-    let mut statement =
-        db.prepare("SELECT fingerprint,thread_id,timestamp,model,metrics FROM usage_events")?;
-    let rows = statement
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut events = vec![];
-    let mut timestamps = vec![];
-    let mut by_thread = HashMap::<String, Vec<usize>>::new();
-    for (fingerprint, thread_id, timestamp, model, metrics) in rows {
-        timestamps.push(
-            DateTime::parse_from_rfc3339(&timestamp)
-                .map_err(|_| BridgeError::unavailable("用量索引中的日期无效。"))?
-                .with_timezone(&Utc),
-        );
+    let mut statement = db.prepare("SELECT thread_id,timestamp,model,metrics FROM usage_events")?;
+    let mut rows = statement.query([])?;
+    let mut events = Vec::<SnapshotEvent>::new();
+    let mut by_thread = HashMap::<String, ThreadIndex>::new();
+    while let Some(row) = rows.next()? {
+        let thread_id: Option<String> = row.get(0)?;
+        let timestamp: String = row.get(1)?;
+        let model = row.get(2)?;
+        let instant = DateTime::parse_from_rfc3339(&timestamp)
+            .map_err(|_| BridgeError::unavailable("用量索引中的日期无效。"))?
+            .with_timezone(&Utc);
+        let metrics: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
         if let Some(id) = &thread_id {
-            by_thread.entry(id.clone()).or_default().push(events.len());
+            let entry = by_thread.entry(id.clone()).or_default();
+            let index = events.len();
+            entry.event_indices.push(index);
+            if let Some((first, last)) = &mut entry.recorded_bounds {
+                if timestamp < events[*first].timestamp {
+                    *first = index;
+                } else if timestamp > events[*last].timestamp {
+                    *last = index;
+                }
+            } else {
+                entry.recorded_bounds = Some((index, index));
+            }
         }
-        events.push(UsageEvent {
-            fingerprint,
+        events.push(SnapshotEvent {
             thread_id,
             timestamp,
+            instant,
             model,
-            metrics: serde_json::from_str(&metrics)?,
-            owner_quality: 0,
-            turn_id: None,
+            metrics: FIELDS.map(|key| metrics[key].as_i64()),
         });
     }
     let mut statement = db.prepare("SELECT thread_id,status,state FROM usage_sources")?;
@@ -406,6 +418,20 @@ fn load_snapshot(db: &Connection) -> Result<Snapshot> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    for (index, source) in sources.iter().enumerate() {
+        let Some(id) = &source.thread_id else {
+            continue;
+        };
+        let entry = by_thread.entry(id.clone()).or_default();
+        entry.source_indices.push(index);
+        entry.present |= source.status == "ready";
+        let state = &source.state;
+        entry.gaps |= state.gap_events
+            + state.unassigned_events
+            + state.unsupported_records
+            + state.malformed_lines
+            > 0;
+    }
     let mut statement =
         db.prepare("SELECT thread_id,title,parent_thread_id,tokens_used FROM usage_threads")?;
     let threads = statement
@@ -430,14 +456,10 @@ fn load_snapshot(db: &Connection) -> Result<Snapshot> {
         threads,
         index_unavailable: meta(db, "indexUnavailable")? == true,
         discovery_errors: meta(db, "discoveryErrors")?.as_u64().unwrap_or(0),
-        timestamps,
         by_thread,
-        present: HashSet::new(),
-        gaps: HashSet::new(),
         coverage: Value::Null,
         queries: Mutex::new(vec![]),
     };
-    (snapshot.present, snapshot.gaps) = source_sets(&snapshot);
     snapshot.coverage = coverage(Some(&snapshot), None, 0, 0);
     Ok(snapshot)
 }
@@ -1005,29 +1027,38 @@ impl Usage {
             return Ok(result);
         };
         let aggregate = snapshot.aggregate(query, None);
-        let search = search.to_lowercase();
-        let mut items = aggregate
-            .threads
-            .iter()
-            .filter(|item| {
-                item["title"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .contains(&search)
-            })
-            .collect::<Vec<_>>();
-        let unavailable = items
-            .iter()
-            .filter(|item| item["status"] == "unavailable")
-            .count();
         let tokens = |item: &Value| item["metrics"]["totalTokens"].as_i64().unwrap_or(-1);
-        if let Some(after) = after {
+        // 聚合按用量降序、对话 ID 升序排列，游标所在行不必仍在当前快照中。
+        let start = if let Some(after) = after {
             let count = after["tokens"].as_i64().unwrap();
             let id = after["threadId"].as_str().unwrap();
-            items.retain(|i| {
-                tokens(i) < count || (tokens(i) == count && i["threadId"].as_str().unwrap() > id)
-            });
+            aggregate.threads.partition_point(|item| {
+                let total = tokens(item);
+                total > count || (total == count && item["threadId"].as_str().unwrap() <= id)
+            })
+        } else {
+            0
+        };
+        let mut items = Vec::with_capacity(limit + 1);
+        if search.is_empty() {
+            // 无筛选时复用快照中的缺失总数，只多取一行判断是否还有下一页。
+            items.extend(aggregate.threads[start..].iter().take(limit + 1));
+        } else {
+            let search = search.to_lowercase();
+            let mut unavailable = 0usize;
+            for (index, item) in aggregate.threads.iter().enumerate() {
+                let title = item["title"].as_str().unwrap_or("");
+                if !title.to_lowercase().contains(&search) {
+                    continue;
+                }
+                if item["status"] == "unavailable" {
+                    unavailable += 1;
+                }
+                if index >= start && items.len() <= limit {
+                    items.push(item);
+                }
+            }
+            result["coverage"]["unavailableThreads"] = json!(unavailable);
         }
         let more = items.len() > limit;
         items.truncate(limit);
@@ -1035,11 +1066,28 @@ impl Usage {
             &json!({"key":key,"threadId":last["threadId"],"tokens":tokens(last)})
         )));
         result["items"] = json!(items);
-        result["coverage"]["unavailableThreads"] = json!(unavailable);
         Ok(result)
     }
 }
+impl UsageThread {
+    fn status(&self, index: Option<&ThreadIndex>) -> &'static str {
+        // 有来源的对话也可能还没有用量事件。
+        if index.is_some_and(|entry| !entry.event_indices.is_empty()) {
+            "available"
+        } else if self.tokens > 0 || index.is_none_or(|entry| !entry.present || entry.gaps) {
+            "unavailable"
+        } else {
+            "empty"
+        }
+    }
+}
+
 impl Snapshot {
+    fn recorded_range(&self, index: &ThreadIndex) -> Option<(&str, &str)> {
+        let (first, last) = index.recorded_bounds?;
+        Some((&self.events[first].timestamp, &self.events[last].timestamp))
+    }
+
     fn aggregate(&self, query: &UsageQuery, thread: Option<&str>) -> Arc<Aggregation> {
         let key = json!([
             query.period,
@@ -1053,15 +1101,20 @@ impl Snapshot {
         if let Some(result) = cached.iter().find(|entry| entry.key == key) {
             return result.clone();
         }
-        let mut lifetime = empty_metrics();
-        let mut today = empty_metrics();
-        let mut selected = empty_metrics();
-        let mut days = BTreeMap::<String, Value>::new();
-        let mut models = BTreeMap::<Option<String>, Value>::new();
-        let mut thread_metrics = HashMap::<String, Value>::new();
-        let mut last_recorded = HashMap::<String, &str>::new();
+        let mut lifetime = ZERO_METRICS;
+        let mut today = ZERO_METRICS;
+        let mut selected = ZERO_METRICS;
+        let mut days = BTreeMap::new();
+        let mut models = BTreeMap::new();
+        let mut thread_metrics = HashMap::new();
         let indices: Box<dyn Iterator<Item = usize> + '_> = match thread {
-            Some(id) => Box::new(self.by_thread.get(id).into_iter().flatten().copied()),
+            Some(id) => Box::new(
+                self.by_thread
+                    .get(id)
+                    .into_iter()
+                    .flat_map(|entry| &entry.event_indices)
+                    .copied(),
+            ),
             None => Box::new(0..self.events.len()),
         };
         let mut count = 0;
@@ -1069,47 +1122,39 @@ impl Snapshot {
             let event = &self.events[index];
             let Some(id) = &event.thread_id else { continue };
             count += 1;
-            let last = last_recorded.entry(id.clone()).or_insert(&event.timestamp);
-            if event.timestamp.as_str() > *last {
-                *last = &event.timestamp;
-            }
-            let day = self.timestamps[index]
+            let day = event
+                .instant
                 .with_timezone(&query.zone)
                 .date_naive()
                 .to_string();
-            add_metrics(&mut lifetime, &event.metrics);
+            let counts = &event.metrics;
+            add_metrics(&mut lifetime, counts);
             if day == query.today {
-                add_metrics(&mut today, &event.metrics);
+                add_metrics(&mut today, counts);
             }
             if !query.includes(&day) {
                 continue;
             }
-            add_metrics(
-                days.entry(day.clone()).or_insert_with(empty_metrics),
-                &event.metrics,
-            );
-            if query.date.as_ref().is_some_and(|date| *date != day) {
+            let selected_day = query.date.as_ref().is_none_or(|date| *date == day);
+            add_metrics(days.entry(day).or_insert(ZERO_METRICS), counts);
+            if !selected_day {
                 continue;
             }
-            add_metrics(&mut selected, &event.metrics);
+            add_metrics(&mut selected, counts);
             add_metrics(
-                models
-                    .entry(event.model.clone())
-                    .or_insert_with(empty_metrics),
-                &event.metrics,
+                models.entry(event.model.as_deref()).or_insert(ZERO_METRICS),
+                counts,
             );
             if thread.is_none() {
                 add_metrics(
-                    thread_metrics
-                        .entry(id.clone())
-                        .or_insert_with(empty_metrics),
-                    &event.metrics,
+                    thread_metrics.entry(id.as_str()).or_insert(ZERO_METRICS),
+                    counts,
                 );
             }
         }
         let mut models = models
             .into_iter()
-            .map(|(model, metrics)| json!({"model":model,"metrics":metrics}))
+            .map(|(model, counts)| json!({"model":model,"metrics":metrics_json(counts)}))
             .collect::<Vec<_>>();
         models.sort_by(|a, b| {
             b["metrics"]["totalTokens"]
@@ -1120,13 +1165,24 @@ impl Snapshot {
         let mut threads = vec![];
         if thread.is_none() {
             for (id, entry) in &self.threads {
-                let recorded = self.by_thread.contains_key(id);
-                let missing = !recorded
-                    && (entry.tokens > 0 || !self.present.contains(id) || self.gaps.contains(id));
-                threads.push(json!({"threadId":id,"title":entry.title,"parentThreadId":entry.parent,
-                    "metrics":if missing {Value::Null} else {thread_metrics.remove(id).unwrap_or_else(empty_metrics)},
-                    "status":if missing {"unavailable"} else if recorded {"available"} else {"empty"},
-                    "lastRecordedAt":last_recorded.get(id)}));
+                let index = self.by_thread.get(id);
+                let status = entry.status(index);
+                let last_recorded = index
+                    .and_then(|entry| self.recorded_range(entry))
+                    .map(|(_, last)| last);
+                let metrics = if status == "unavailable" {
+                    Value::Null
+                } else {
+                    metrics_json(thread_metrics.remove(id.as_str()).unwrap_or(ZERO_METRICS))
+                };
+                threads.push(json!({
+                    "threadId": id,
+                    "title": entry.title,
+                    "parentThreadId": entry.parent,
+                    "metrics": metrics,
+                    "status": status,
+                    "lastRecordedAt": last_recorded
+                }));
             }
             threads.sort_by(|a, b| {
                 b["metrics"]["totalTokens"]
@@ -1137,8 +1193,8 @@ impl Snapshot {
             });
         }
         let overview = json!({"dataState":if count == 0 {"empty"} else {"available"},
-            "lifetime":lifetime,"today":today,"selected":selected,
-            "daily":days.into_iter().map(|(date,metrics)|json!({"date":date,"metrics":metrics})).collect::<Vec<_>>(),
+            "lifetime":metrics_json(lifetime),"today":metrics_json(today),"selected":metrics_json(selected),
+            "daily":days.into_iter().map(|(date,counts)|json!({"date":date,"metrics":metrics_json(counts)})).collect::<Vec<_>>(),
             "models":models,"topThreads":threads.iter().filter(|entry|entry["metrics"]["totalTokens"].as_i64().is_some_and(|tokens|tokens>0)).take(3).collect::<Vec<_>>()});
         let result = Arc::new(Aggregation {
             key,
@@ -1223,22 +1279,6 @@ fn reconcile(db: &Connection, fingerprint: &str) -> Result<()> {
     )?;
     Ok(())
 }
-fn source_sets(snapshot: &Snapshot) -> (HashSet<String>, HashSet<String>) {
-    let mut present = HashSet::new();
-    let mut gaps = HashSet::new();
-    for source in &snapshot.sources {
-        if let Some(id) = &source.thread_id {
-            if source.status == "ready" {
-                present.insert(id.clone());
-            }
-            let s = &source.state;
-            if s.gap_events + s.unassigned_events + s.unsupported_records + s.malformed_lines > 0 {
-                gaps.insert(id.clone());
-            }
-        }
-    }
-    (present, gaps)
-}
 fn coverage(
     snapshot: Option<&Snapshot>,
     thread: Option<&str>,
@@ -1248,37 +1288,48 @@ fn coverage(
     let Some(snapshot) = snapshot else {
         return json!({"discoveredSources":discovered,"processedSources":processed,"missingSources":0,"unreadableSources":0,"unsupportedSources":0,"unassignedEvents":0,"gapEvents":0,"unavailableThreads":0,"indexUnavailable":false,"firstRecordedAt":null,"lastRecordedAt":null});
     };
-    let sources = snapshot
-        .sources
-        .iter()
-        .filter(|s| thread.is_none_or(|id| s.thread_id.as_deref() == Some(id)))
-        .collect::<Vec<_>>();
-    let (present, gaps) = (&snapshot.present, &snapshot.gaps);
-    let events = if let Some(id) = thread {
-        snapshot
-            .by_thread
-            .get(id)
+    let (sources, first, last, unavailable) = if let Some(id) = thread {
+        let index = snapshot.by_thread.get(id);
+        let sources = index
             .into_iter()
-            .flatten()
-            .map(|index| &snapshot.events[*index])
-            .collect::<Vec<_>>()
+            .flat_map(|entry| &entry.source_indices)
+            .map(|i| &snapshot.sources[*i])
+            .collect::<Vec<_>>();
+        let (first, last) = index
+            .and_then(|entry| snapshot.recorded_range(entry))
+            .unzip();
+        let missing = snapshot
+            .threads
+            .get(id)
+            .is_some_and(|entry| entry.status(index) == "unavailable");
+        (sources, first, last, usize::from(missing))
     } else {
-        snapshot
-            .events
+        let sources = snapshot.sources.iter().collect::<Vec<_>>();
+        let ranges = snapshot
+            .by_thread
+            .values()
+            .filter_map(|entry| snapshot.recorded_range(entry));
+        let first = ranges.clone().map(|(first, _)| first).min();
+        let last = ranges.map(|(_, last)| last).max();
+        let unavailable = snapshot
+            .threads
             .iter()
-            .filter(|event| event.thread_id.is_some())
-            .collect::<Vec<_>>()
+            .filter(|(id, entry)| entry.status(snapshot.by_thread.get(*id)) == "unavailable")
+            .count();
+        (sources, first, last, unavailable)
     };
-    let unavailable = snapshot
-        .threads
+    let missing = sources
         .iter()
-        .filter(|(id, t)| {
-            thread.is_none_or(|i| *id == i)
-                && !snapshot.by_thread.contains_key(*id)
-                && (t.tokens > 0 || !present.contains(*id) || gaps.contains(*id))
+        .filter(|source| {
+            source.status == "missing"
+                && source
+                    .thread_id
+                    .as_ref()
+                    .and_then(|id| snapshot.by_thread.get(id))
+                    .is_none_or(|entry| !entry.present)
         })
         .count();
-    json!({"discoveredSources":sources.len(),"processedSources":sources.len(),"missingSources":sources.iter().filter(|s|s.status=="missing"&&s.thread_id.as_ref().is_none_or(|id|!present.contains(id))).count(),"unreadableSources":sources.iter().filter(|s|s.status=="unreadable").count() as u64+snapshot.discovery_errors,
+    json!({"discoveredSources":sources.len(),"processedSources":sources.len(),"missingSources":missing,"unreadableSources":sources.iter().filter(|s|s.status=="unreadable").count() as u64+snapshot.discovery_errors,
         "unsupportedSources":sources.iter().filter(|s|s.status=="unsupported").count(),"unassignedEvents":sources.iter().map(|s|s.state.unassigned_events).sum::<u64>()+if thread.is_some(){0}else{snapshot.events.iter().filter(|e|e.thread_id.is_none()).count() as u64},
-        "gapEvents":sources.iter().map(|s|s.state.gap_events+s.state.malformed_lines+s.state.unsupported_records).sum::<u64>(),"unavailableThreads":unavailable,"indexUnavailable":snapshot.index_unavailable,"firstRecordedAt":events.iter().map(|e|&e.timestamp).min(),"lastRecordedAt":events.iter().map(|e|&e.timestamp).max()})
+        "gapEvents":sources.iter().map(|s|s.state.gap_events+s.state.malformed_lines+s.state.unsupported_records).sum::<u64>(),"unavailableThreads":unavailable,"indexUnavailable":snapshot.index_unavailable,"firstRecordedAt":first,"lastRecordedAt":last})
 }
