@@ -495,36 +495,32 @@ pub fn summarize_item(item: &Value) -> Value {
                                 .as_str()
                                 .or_else(|| change["diff"]["text"].as_str())
                             {
-                                let lines: Vec<&str> = diff.lines().collect();
                                 let kind = change["kind"]
                                     .as_str()
                                     .or_else(|| change["kind"]["type"].as_str())
                                     .unwrap_or("");
-                                let unified = lines.iter().any(|line| line.starts_with("@@ "));
-                                c["additions"] = json!(if !unified && kind == "add" {
-                                    lines.len()
-                                } else if !unified && kind == "delete" {
-                                    0
-                                } else {
-                                    lines
-                                        .iter()
-                                        .filter(|line| {
-                                            line.starts_with('+') && !line.starts_with("+++ ")
-                                        })
-                                        .count()
-                                });
-                                c["deletions"] = json!(if !unified && kind == "delete" {
-                                    lines.len()
-                                } else if !unified && kind == "add" {
-                                    0
-                                } else {
-                                    lines
-                                        .iter()
-                                        .filter(|line| {
-                                            line.starts_with('-') && !line.starts_with("--- ")
-                                        })
-                                        .count()
-                                });
+                                let mut line_count = 0usize;
+                                let mut additions = 0;
+                                let mut deletions = 0;
+                                let mut unified = false;
+                                // 分块头可能在文件头之后，读完再决定是否按整文件计数。
+                                for line in diff.lines() {
+                                    line_count += 1;
+                                    if line.starts_with("@@ ") {
+                                        unified = true;
+                                    } else if line.starts_with('+') && !line.starts_with("+++ ") {
+                                        additions += 1;
+                                    } else if line.starts_with('-') && !line.starts_with("--- ") {
+                                        deletions += 1;
+                                    }
+                                }
+                                let (additions, deletions) = match (unified, kind) {
+                                    (false, "add") => (line_count, 0),
+                                    (false, "delete") => (0, line_count),
+                                    _ => (additions, deletions),
+                                };
+                                c["additions"] = json!(additions);
+                                c["deletions"] = json!(deletions);
                             }
                             c
                         })
@@ -714,5 +710,24 @@ mod window_tests {
         assert_eq!(page["turns"][1]["id"], "new");
         assert_eq!(page["turns"].as_array().unwrap().len(), 2);
         assert!(page["nextCursor"].is_string());
+    }
+
+    #[test]
+    fn file_change_counts_follow_hunks_even_for_added_and_deleted_files() {
+        let patch = "--- a/x\r\n+++ b/x\r\n@@ -1 +1,2 @@\r\n---旧\r\n+++新\r\n+末行";
+        for (kind, diff, additions, deletions) in [
+            ("add", "-正文\r\n\r\n末行", 3, 0),
+            ("delete", "+正文\r\n@@说明\r\n", 0, 2),
+            ("add", patch, 2, 1),
+            ("delete", patch, 2, 1),
+            ("update", "-旧\n+新", 1, 1),
+            ("add", "", 0, 0),
+        ] {
+            let item = json!({"type":"fileChange","changes":[{"kind":kind,"diff":{"text":diff}}]});
+            let summary = summarize_item(&item);
+            let change = &summary["changes"][0];
+            assert_eq!(change["additions"], additions, "{kind} {diff:?}");
+            assert_eq!(change["deletions"], deletions, "{kind} {diff:?}");
+        }
     }
 }
