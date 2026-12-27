@@ -11,15 +11,69 @@ function deferred() {
 }
 const response = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
 const snapshot = (revision, ids) => ({ revision, messages: ids.map((id) => ({ id, prompt: id, status: 'queued' })) });
-function fixture(t, fetch) {
+function fixture(t, fetch, initialThreadId = 'first') {
   t.mock.method(globalThis, 'fetch', fetch);
-  const threadId = ref('first');
+  const threadId = ref(initialThreadId);
   const authenticated = ref(true);
   const scope = effectScope();
   const queue = scope.run(() => useMessageQueue({ threadId: () => threadId.value, authenticated: () => authenticated.value }));
   t.after(() => scope.stop());
   return { queue, threadId, authenticated };
 }
+
+test('启用队列时同一份快照已带回消息和提示，不再首读，手动刷新仍可更新', async t => {
+  const reads = [];
+  const { queue, threadId } = fixture(t, url => {
+    reads.push(url);
+    return response(snapshot('manual', ['b']));
+  }, '');
+  const live = snapshot('live', ['a']);
+  threadId.value = 'first';
+  queue.acceptSnapshot(live, 'first');
+  queue.acceptError('队列暂时不可编辑', 'first');
+  await nextTick();
+  assert.deepEqual(reads, []);
+  assert.equal(queue.loading.value, false);
+  assert.deepEqual(queue.queue.value, live);
+  assert.equal(queue.error.value, '队列暂时不可编辑');
+
+  await queue.reload();
+  assert.deepEqual(reads, ['/api/threads/first/queue']);
+  assert.deepEqual(queue.queue.value, snapshot('manual', ['b']));
+  assert.equal(queue.error.value, '');
+});
+
+test('换聊同帧收到空队列仍中止旧写入，换回时只有 null 仍需首读', async t => {
+  const pending = deferred();
+  const reads = [];
+  let signal;
+  const { queue, threadId } = fixture(t, (url, options) => {
+    if (options.method === 'POST') {
+      signal = options.signal;
+      return pending.promise;
+    }
+    reads.push(url);
+    return response(snapshot('first', ['a']));
+  });
+  await setImmediate();
+  const deleting = queue.remove('a');
+  threadId.value = 'second';
+  queue.acceptSnapshot(snapshot('second', []), 'second');
+  await nextTick();
+  assert.equal(signal.aborted, true);
+  assert.equal(queue.busy.value, false);
+  pending.resolve(response({ message: '旧聊天冲突' }, 409));
+  assert.equal(await deleting, false);
+  assert.deepEqual(reads, ['/api/threads/first/queue']);
+  assert.deepEqual(queue.queue.value, snapshot('second', []));
+  assert.equal(queue.error.value, '');
+
+  threadId.value = 'first';
+  queue.acceptSnapshot(null, 'first');
+  await setImmediate();
+  assert.deepEqual(reads, ['/api/threads/first/queue', '/api/threads/first/queue']);
+  assert.deepEqual(queue.queue.value, snapshot('first', ['a']));
+});
 
 test('Mobile 队列编辑保留修订号，排序和执行复用同一提交生命周期', async t => {
   const calls = [];

@@ -22,6 +22,7 @@ export function useMessageQueue(options: { threadId: () => string; authenticated
   const busy = ref(false);
   const error = ref('');
   const unconfirmedSends = reactive(new Set<string>());
+  let queueThreadId = '';
   let generation = 0;
   let reader: AbortController | undefined;
   let writer: AbortController | undefined;
@@ -36,6 +37,7 @@ export function useMessageQueue(options: { threadId: () => string; authenticated
     reader = undefined;
     // 连接换代的 null 只撤下旧列表，不能确认上次发送结果。
     if (snapshot) unconfirmedSends.clear();
+    queueThreadId = snapshot ? threadId : '';
     queue.value = snapshot;
     loading.value = false;
     error.value = pendingSendError();
@@ -124,16 +126,19 @@ export function useMessageQueue(options: { threadId: () => string; authenticated
   }
   function reorder(messageIds: string[], revision: string) { return change({ action: 'reorder', messageIds }, revision); }
 
-  watch([options.threadId, options.authenticated], () => {
+  watch([options.threadId, options.authenticated], ([threadId, authenticated]) => {
     generation++;
     reader?.abort();
     writer?.abort();
     reader = undefined;
     writer = undefined;
     unconfirmedSends.clear();
-    queue.value = null;
     loading.value = false;
     busy.value = false;
+    // 启用队列的同一份正文快照可能已带回新队列和提示，换代后无需再读。
+    if (authenticated && threadId && queueThreadId === threadId) return;
+    queueThreadId = '';
+    queue.value = null;
     error.value = '';
     void reload();
   }, { immediate: true });
