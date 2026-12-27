@@ -245,8 +245,8 @@ const server = http.createServer((request, response) => {
         const visibleEntries = query && current.removedSearchId
           ? snapshot.filter(row => row.id !== current.removedSearchId)
           : snapshot;
-        const threads = visibleEntries.map(row => ({
-          ...row, pinnedIndex: row.id === current.pinnedId ? 1 : undefined,
+        const threads = visibleEntries.map((row, index) => ({
+          ...row, pinnedIndex: current.pinAll ? index : row.id === current.pinnedId ? 1 : undefined,
           status: row.id === 'fixture-2' ? { type: 'active', activeFlags: current.waitingFlags } : row.status,
         }));
         response.write('event: scope\ndata: ' + JSON.stringify({ scope: 'catalog', epoch: 'list-fixture', revision: ++current.revision, mode: 'snapshot', data: { threads, nextCursor: matches.length > limit && visibleEntries.length ? 'next' : null, projects, capabilities } }) + '\n\n');
@@ -566,6 +566,32 @@ try {
         assert.equal(await input.inputValue(), query);
         assert.deepEqual(state.windows.slice(beforeSearch).map(window => window.query), [query], '管理开合不重新订阅搜索');
         assert.equal(state.threadStreams, 0, '管理快捷键和回焦不打开聊天正文');
+        // 全置顶从首屏开始。标题持焦时新页保留普通行，应用更新后才按新分组收起。
+        const beforePins = state.windows.length;
+        state.pinAll = true;
+        await page.goto(origin + '/');
+        const heading = list.locator('.pinned-heading');
+        await heading.press('Enter');
+        await applyOrder.waitFor();
+        await firstRow.getByText(rows[50].title, { exact: true }).waitFor();
+        assert.equal(await heading.getAttribute('aria-expanded'), 'false');
+        assert.ok(await heading.evaluate(el => document.activeElement === el));
+        assert.deepEqual(state.windows.slice(beforePins).map(entry => entry.limit), [50, 100]);
+
+        state.pageGate = Promise.withResolvers();
+        await applyOrder.press('Enter');
+        await list.locator('.browser-status[role="status"]').waitFor();
+        const label = statusBar.getByText('最近活动', { exact: true });
+        assert.ok(await label.evaluate(el => document.activeElement === el), '应用更新后回到状态文字');
+        state.pageGate.resolve(true);
+        await list.locator('.load-more').waitFor();
+        assert.equal(await list.locator('.browser-thread').count(), 0);
+        assert.equal(await heading.getAttribute('aria-expanded'), 'false');
+        assert.ok(await label.evaluate(el => document.activeElement === el));
+        await page.keyboard.press('Tab');
+        await list.locator('.pinned-heading:focus').waitFor();
+        assert.deepEqual(state.windows.slice(beforePins).map(entry => entry.limit), [50, 100, 150],
+          '应用更新使列表再次变短，状态区持焦时新页直接折叠，不再连续扩窗');
         assert.ok(state.calls.every(call => call.method === 'GET'), '关闭管理不提交变更');
         continue;
       }
