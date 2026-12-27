@@ -125,12 +125,22 @@ async function copyEdits() {
     manualCopy.value?.select();
   }
 }
-function keepEditing() {
+async function keepEditing(event?: MouseEvent) {
   if (!editing.value || !editingChanged.value || !props.queue || !props.capabilities?.queueEdit || locked.value || !latestContent.value) return;
   const { id, prompt } = editing.value;
   const { prefix, contexts } = latestContent.value;
   // 确认新版会替换引用，即使正文相同，旧稿的复制结果也不再适用。
   editing.value = { id, prompt, prefix, contexts, revision: props.queue.revision };
+
+  const field = editor.value;
+  if (event?.detail !== 0 || !field || event.currentTarget !== field.ownerDocument.activeElement) return;
+  const { ownerDocument, selectionStart, selectionEnd, selectionDirection } = field;
+  await nextTick();
+  // 仅接回随确认按钮移除而丢失的焦点，保留用户主动选中的其他控件。
+  if (!editingOpen.value || editor.value !== field || !canEdit.value || showRecovery.value) return;
+  if (field.disabled || field.readOnly || ownerDocument.activeElement !== ownerDocument.body) return;
+  field.focus({ preventScroll: true });
+  field.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
 }
 function remove(messageId: string) {
   if (locked.value) return;

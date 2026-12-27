@@ -1231,7 +1231,7 @@ for (const status of [200, 403]) {
   });
 }
 
-test('撤销编辑权限期间换版不能采用新引用，恢复后须先核对再保存', async t => {
+test('撤权换版不能采用新引用，权限恢复后键盘确认保留正文选区，手动保存才提交', async t => {
   const edit = t.mock.fn(async () => true);
   const clipboard = Promise.withResolvers();
   const copyText = t.mock.fn(() => clipboard.promise);
@@ -1242,10 +1242,20 @@ test('撤销编辑权限期间换版不能采用新引用，恢复后须先核�
   });
   const app = openEditor(t, props, () => {}, copyText);
   app.editing.value.prompt = '本地正文';
+  await setImmediate();
+  const button = {};
+  const ownerDocument = { activeElement: button, body: {} };
+  const focus = t.mock.fn(() => { ownerDocument.activeElement = app.editor.value; });
+  const setSelectionRange = t.mock.fn();
+  app.editor.value = vue.markRaw({
+    ownerDocument, focus, setSelectionRange, selectionStart: 1, selectionEnd: 3, selectionDirection: 'backward',
+  });
+  const keyboard = { currentTarget: button, detail: 0 };
   props.capabilities.queueEdit = false;
   props.queue = { revision: 'r2', messages: [{ id: 'a', prompt: '[新引用](codex://threads/new)\n\n电脑改稿' }] };
-  app.keepEditing();
+  await app.keepEditing(keyboard);
   assert.equal(app.editing.value.revision, 'r1');
+  assert.equal(focus.mock.callCount(), 0);
   const copying = app.copyEdits();
   assert.deepEqual(copyText.mock.calls[0].arguments, ['[原引用](codex://threads/old)\n\n本地正文']);
   props.capabilities.queueEdit = true;
@@ -1254,8 +1264,12 @@ test('撤销编辑权限期间换版不能采用新引用，恢复后须先核�
   await app.save();
   assert.equal(edit.mock.callCount(), 0);
   assert.equal(app.editingOpen.value, true);
-  app.keepEditing();
-  await vue.nextTick();
+  const confirmed = app.keepEditing(keyboard);
+  ownerDocument.activeElement = ownerDocument.body;
+  await confirmed;
+  assert.equal(ownerDocument.activeElement, app.editor.value);
+  assert.deepEqual(focus.mock.calls.map(call => call.arguments), [[{ preventScroll: true }]]);
+  assert.deepEqual(setSelectionRange.mock.calls.map(call => call.arguments), [[1, 3, 'backward']]);
   clipboard.resolve();
   await copying;
   assert.equal(app.copyStatus.value, '', '采用新版引用后不能把原引用的复制结果显示给新稿');
@@ -1263,6 +1277,38 @@ test('撤销编辑权限期间换版不能采用新引用，恢复后须先核�
   await app.save();
   assert.deepEqual(editRequests(edit), [['a', '[新引用](codex://threads/new)\n\n本地正文', 'r2']]);
 });
+
+for (const { reason, detail = 0, focused = true, update } of [
+  { reason: '触屏点击', detail: 1 },
+  { reason: '原按钮未持焦', focused: false },
+  { reason: '主动移焦', update: ({ ownerDocument }) => { ownerDocument.activeElement = {}; } },
+  { reason: '再次换版', update: ({ props }) => { props.queue.revision = 'r3'; } },
+  { reason: '撤销编辑权限', update: ({ props }) => { props.capabilities.queueEdit = false; } },
+  { reason: '正文只读', update: ({ field }) => { field.readOnly = true; } },
+  { reason: '正文禁用', update: ({ field }) => { field.disabled = true; } },
+  { reason: '正文框被替换', update: ({ app, field }) => { app.editor.value = { ...field }; } },
+  { reason: '关闭编辑器', update: ({ app }) => app.closeEditor() },
+]) {
+  test(`确认新版时${reason}不抢焦点或改动选区`, async t => {
+    const props = vue.reactive({
+      capabilities: { queueEdit: true },
+      queue: { revision: 'r1', messages: [{ id: 'a', prompt: '原稿' }] },
+    });
+    const app = openEditor(t, props);
+    const button = {};
+    const ownerDocument = { activeElement: focused ? button : {}, body: {} };
+    const field = vue.markRaw({ ownerDocument, focus: t.mock.fn(), setSelectionRange: t.mock.fn() });
+    app.editor.value = field;
+    props.queue.revision = 'r2';
+    const pending = app.keepEditing({ currentTarget: button, detail });
+    assert.equal(app.editing.value.revision, 'r2');
+    ownerDocument.activeElement = ownerDocument.body;
+    update?.({ app, props, field, ownerDocument });
+    await pending;
+    assert.equal(field.focus.mock.callCount(), 0);
+    assert.equal(field.setSelectionRange.mock.callCount(), 0);
+  });
+}
 
 test('非桌面摘要去除首尾空白后只截首行，桌面、预览和编辑保留原文', t => {
   const prompts = [' \r\n 首行 \r\n' + '长后文'.repeat(2048), '甲\r乙\n丙', ' 单行 \r\n', ' \r\n\t'];
