@@ -16,6 +16,7 @@ const starting = ref(false);
 const cameraReady = ref(false);
 const readingImage = ref(false);
 const canUseCamera = window.isSecureContext && !!navigator.mediaDevices?.getUserMedia;
+const pauseHint = canUseCamera ? '扫描已暂停，点击重试继续。' : '扫描已暂停，请重新从相册选择二维码图片。';
 const scanSession = ref(0);
 let decoding = false;
 let scanner: QrScanner | undefined;
@@ -107,7 +108,7 @@ async function onImageSelection(event: Event) {
   finally { if (isCurrent(session)) readingImage.value = false; }
 }
 
-function pauseCamera(message = cameraIssue.value || '扫描已暂停，点击重试继续。') {
+function pauseCamera(message = cameraIssue.value || pauseHint) {
   // 旧帧和邀请校验可能晚到，扫码库也会延后清理旧 video 上的流。
   scanSession.value++;
   decoding = false;

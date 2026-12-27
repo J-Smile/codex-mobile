@@ -601,6 +601,7 @@ test('取景或相册校验中切到后台，回前台手动重试，旧结果�
     await vue.nextTick();
     assert.equal(f.dialog.open, true);
     assert.equal(f.scanners.length, 1);
+    assert.equal(f.issue, '扫描已暂停，点击重试继续。');
     assert.equal(f.retry.disabled, false);
     f.retry.onClick();
     await setImmediate();
@@ -651,6 +652,8 @@ test('非安全上下文或缺少 getUserMedia 时仅用相册配对，切后台
     assert.equal(f.scanners.length, 0);
     assert.equal(f.retry, undefined);
     assert.equal(f.album.disabled, false);
+    assert.equal(f.issue, environment.isSecureContext === false
+      ? '网页需要 HTTPS 地址才能打开相机。' : '当前浏览器无法使用相机。');
     f.input.click = t.mock.fn();
     f.album.onClick();
     assert.equal(f.input.click.mock.callCount(), 1);
@@ -664,6 +667,7 @@ test('非安全上下文或缺少 getUserMedia 时仅用相册配对，切后台
     assert.equal(f.dialog.open, true);
     assert.equal(f.album.disabled, false);
     assert.equal(f.retry, undefined);
+    assert.equal(f.issue, '扫描已暂停，请重新从相册选择二维码图片。');
 
     f.album.onClick();
     assert.equal(f.input.click.mock.callCount(), 2);
@@ -673,6 +677,7 @@ test('非安全上下文或缺少 getUserMedia 时仅用相册配对，切后台
     old.resolve({ data: 'old' });
     await first;
     assert.equal(f.album.disabled, true);
+    assert.equal(f.issue, undefined);
     assert.deepEqual(checked, []);
     assert.deepEqual(f.events, []);
     current.resolve({ data: 'current' });
