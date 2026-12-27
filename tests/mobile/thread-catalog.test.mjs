@@ -446,7 +446,8 @@ test('目录只标记官方活动状态中的审批或等待输入，浏览中�
     { type: 'idle', activeFlags: ['waitingOnApproval'] }, { type: 'active', activeFlags: 'waitingOnApproval' }, null,
   ];
   const page = rows(0, statuses.length).map((row, index) => ({ ...row, status: statuses[index], isUnread: true }));
-  f.send(page); await settle();
+  f.send([{ ...page[0], title: '旧标题', status: 'idle' }, ...page.slice(1), page[0]]); await settle();
+  assert.deepEqual(f.catalog.threads.value, page, '同页重复 ID 采用最后一条记录，保留首次出现的位置');
   assert.deepEqual([...f.catalog.attentionIds.value], ['chat-0', 'chat-1']);
   assert.equal(f.catalog.statuses.value.get('chat-0'), '待审批');
   assert.equal(f.catalog.statuses.value.get('chat-1'), '待回答');

@@ -14,7 +14,8 @@ export function catalogStatus(thread: DesktopThread) {
   if (flags.includes('waitingOnUserInput')) return '待回答';
   return '执行中';
 }
-type CatalogStatuses = ReadonlyMap<string, NonNullable<ReturnType<typeof catalogStatus>>>;
+type CatalogStatus = NonNullable<ReturnType<typeof catalogStatus>>;
+type CatalogStatuses = ReadonlyMap<string, CatalogStatus>;
 export function timestampMs(value = 0) { return value > 1e12 ? value : value * 1000; }
 let catalogDate: Intl.DateTimeFormat | undefined;
 export function relativeTime(value?: number) {
@@ -53,7 +54,15 @@ export function useThreadCatalog(options: {
   const error = ref('');
   const stale = ref(false);
   const statuses = shallowRef<CatalogStatuses>();
-  const attentionIds = computed(() => statuses.value && new Set([...statuses.value].filter(([, state]) => state !== '执行中').map(([id]) => id)));
+  const attentionIds = computed(() => {
+    const current = statuses.value;
+    if (!current) return;
+    const ids = new Set<string>();
+    current.forEach((state, id) => {
+      if (state !== '执行中') ids.add(id);
+    });
+    return ids;
+  });
   const pending = shallowRef<PendingOrder | undefined>(options.initial?.pending);
   const resetVersion = ref(0);
   const position = ref(options.initial?.position || 0);
@@ -122,14 +131,19 @@ export function useThreadCatalog(options: {
     if (page.projects) options.metadata(page.projects, page.capabilities);
     const previous = threads.value;
     const previousOrder = pending.value?.threads ?? previous;
-    const values = new Map(page.threads.map(thread => [thread.id, thread]));
+    const values = new Map<string, DesktopThread>();
+    for (const thread of page.threads) values.set(thread.id, thread);
     const incoming = [...values.values()];
     // 只使用本次确认的目录行。为保持位置而保留的旧行、其他 GET 页和导航书签不能证明仍在等待。
-    statuses.value = !scope.value.archived && page.capabilities?.readLive !== false && live !== false
-      ? new Map(incoming.flatMap(thread => {
+    const confirmed = !scope.value.archived && page.capabilities?.readLive !== false && live !== false
+      ? new Map<string, CatalogStatus>() : undefined;
+    if (confirmed) {
+      for (const thread of incoming) {
         const state = catalogStatus(thread);
-        return state ? [[thread.id, state] as const] : [];
-      })) : undefined;
+        if (state) confirmed.set(thread.id, state);
+      }
+    }
+    statuses.value = confirmed;
     // GET 只刷新首页。真正翻过页后才保留后续内容和游标，未翻页时完全替换旧首页。
     if (!options.events() && !append && paged && page.nextCursor) {
       incoming.push(...previousOrder.filter(thread => !values.has(thread.id)));
