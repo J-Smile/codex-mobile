@@ -79,12 +79,14 @@ function reset() {
 }
 
 function showNote(note: ImageNote, index: number) {
-  if (!image.value) return;
+  if (!image.value || !stage.value) return;
   activeNote.value = index;
   const scale = transform.value.scale;
-  transform.value = { scale, x: (.5 - note.x / 100) * image.value.offsetWidth * scale,
-    y: (.5 - note.y / 100) * image.value.offsetHeight * scale };
-  constrain();
+  const size = { width: image.value.offsetWidth, height: image.value.offsetHeight };
+  const x = (.5 - note.x / 100) * size.width * scale;
+  const y = (.5 - note.y / 100) * size.height * scale;
+  transform.value = constrainImage({ scale, x, y }, size,
+    { width: stage.value.clientWidth, height: stage.value.clientHeight });
 }
 
 function constrain() {
@@ -193,7 +195,7 @@ onBeforeUnmount(release);
             <span>{{ i + 1 }}</span>{{ note.text }}
           </button>
         </div>
-        <p v-else class="image-preview-hint">双指缩放，拖动查看</p>
+        <p v-else class="image-preview-hint" :style="{ visibility: status === 'ready' ? 'visible' : 'hidden' }">双指缩放，拖动查看</p>
       </dialog>
     </Teleport>
   </div>
