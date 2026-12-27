@@ -52,19 +52,24 @@ export function useRelayLatency(options: {
     serverLatency.value = undefined;
     desktopLatency.clear();
     const running = new Map<string, AbortController>();
-    let waiting: Map<string, Desktop>;
+    const waiting = new Map<string, Desktop>();
     let health: AbortController | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
+
+    function addDesktop(desktop: Desktop) {
+      // 互访样本无需占用测速名额，等到出队再读取可能已经过期。
+      const sample = options.accessSample?.(desktop);
+      if (sample && Date.now() - sample.measuredAt < refreshInterval) {
+        desktopLatency.set(desktop.id, sample.value);
+      } else {
+        waiting.set(desktop.id, desktop);
+      }
+    }
 
     function drain() {
       for (const [id, desktop] of waiting) {
         if (running.size >= maxDesktopProbes) break;
         waiting.delete(id);
-        const sample = options.accessSample?.(desktop);
-        if (sample && Date.now() - sample.measuredAt < refreshInterval) {
-          desktopLatency.set(id, sample.value);
-          continue;
-        }
         const controller = new AbortController();
         running.set(id, controller);
         void probe(controller, async signal => {
@@ -94,7 +99,7 @@ export function useRelayLatency(options: {
         serverLatency.value = value;
         drain();
       });
-      waiting = new Map(online.value);
+      for (const desktop of online.value.values()) addDesktop(desktop);
       drain();
     }
 
@@ -108,9 +113,9 @@ export function useRelayLatency(options: {
         desktopLatency.delete(id);
       }
       for (const [id, desktop] of current) {
-        if (!previous.has(id)) waiting.set(id, desktop);
+        if (!previous.has(id)) addDesktop(desktop);
       }
-      if (waiting.size) {
+      if (waiting.size && timer) {
         clearTimeout(timer);
         timer = undefined;
       }

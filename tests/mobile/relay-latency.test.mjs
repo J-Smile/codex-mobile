@@ -179,13 +179,15 @@ test('列表复用本轮互访检查的成功和失败结果，收到已同步�
   const pending = shallowRef([work, revoked]);
   const attempts = [];
   const grants = [];
+  let healthRequests = 0;
   t.mock.method(RelayConnection.prototype, 'measureLatency', async function () {
     attempts.push(this.desktop.id);
     if (this.desktop === revoked) throw new Error('配对已撤销');
     return attempts.length <= 2 ? 0 : 25;
   });
   t.mock.method(globalThis, 'fetch', async url => {
-    if (url !== '/relay/health') {
+    if (url === '/relay/health') healthRequests++;
+    else {
       grants.push(url);
       pending.value = [revoked];
     }
@@ -194,7 +196,10 @@ test('列表复用本轮互访检查的成功和失败结果，收到已同步�
   const { accessState, accessSample } = scope.run(() => useDesktopAccess(() => pending.value, () => undefined));
   const { desktopLatency } = scope.run(() => useRelayLatency({
     visibleAccount: () => 'account',
-    desktops: () => [work, revoked].filter(desktop => accessState(desktop) !== 'checking'),
+    desktops: () => [work, revoked].filter(desktop => {
+      const state = accessState(desktop);
+      return state !== 'checking' && state !== 'failed';
+    }),
     activeConnection: () => undefined,
     accessSample,
   }));
@@ -204,9 +209,19 @@ test('列表复用本轮互访检查的成功和失败结果，收到已同步�
   assert.equal(accessState(work), undefined);
   assert.equal(accessState(revoked), 'failed');
   assert.equal(desktopLatency.get('work'), 0);
-  assert.equal(desktopLatency.get('revoked'), null);
-  t.mock.timers.tick(10_000);
+  assert.equal(desktopLatency.has('revoked'), false);
+
+  // 刷新前一毫秒，目录确认互访权限。这台电脑只复用失败样本，不应重置整轮计时。
+  t.mock.timers.tick(9_999);
+  pending.value = [];
   await settle();
+  assert.equal(accessState(revoked), undefined);
+  assert.equal(desktopLatency.get('revoked'), null);
+  assert.deepEqual(attempts, ['work', 'revoked']);
+  assert.equal(healthRequests, 1);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(healthRequests, 2);
   assert.deepEqual(attempts, ['work', 'revoked', 'work', 'revoked']);
   assert.equal(desktopLatency.get('work'), 25);
   assert.equal(grants.length, 1);
@@ -224,6 +239,8 @@ test('电脑列表按需测量，限制两台并发，关闭或切后台时保�
   });
   const account = ref();
   const desktops = ['work', 'home', 'studio'].map(id => ({ id, name: id }));
+  const firstTwo = desktops.slice(0, 2);
+  const rows = shallowRef([...firstTwo, { ...desktops[2], name: '旧条目' }]);
   const active = new RelayConnection(desktops[0], origin);
   const probes = [];
   const closed = new Set();
@@ -249,7 +266,7 @@ test('电脑列表按需测量，限制两台并发，关闭或切后台时保�
 
   const { serverLatency, desktopLatency } = scope.run(() => useRelayLatency({
     visibleAccount: () => account.value,
-    desktops: () => desktops,
+    desktops: () => rows.value,
     activeConnection: id => id === 'work' ? active : undefined,
   }));
   assert.equal(healthRequests, 0);
@@ -261,19 +278,35 @@ test('电脑列表按需测量，限制两台并发，关闭或切后台时保�
   assert.ok(serverLatency.value >= 0);
   assert.equal(probes.length, 2);
   assert.equal(probes[0].connection, active);
+
+  rows.value = firstTwo;
+  await settle();
   probes[0].resolve(47);
-  probes[1].resolve(82);
+  await settle();
+  assert.equal(probes.length, 2, '名额释放后不能再连接排队期间下线的电脑');
+  rows.value = desktops;
   await settle();
   assert.equal(probes.length, 3);
+  assert.equal(probes[2].connection.desktop, desktops[2], '同编号电脑重新上线时使用当前配对条目');
+  probes[1].resolve(82);
+  await settle();
   assert.equal(desktopLatency.get('work'), 47);
   assert.equal(desktopLatency.get('home'), 82);
   probes[2].resolve(61);
   await settle();
   assert.equal(desktopLatency.get('studio'), 61);
+  assert.ok(closed.has(probes[1].connection) && closed.has(probes[2].connection));
+  assert.equal(closed.has(active), false);
 
-  t.mock.timers.tick(10_000);
+  t.mock.timers.tick(9_999);
+  rows.value = desktops.map(desktop => ({ ...desktop }));
   await settle();
-  assert.equal(healthRequests, 2);
+  assert.equal(healthRequests, 1);
+  assert.equal(probes.length, 3);
+  assert.equal(desktopLatency.get('work'), 47);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(healthRequests, 2, '同编号目录推送不能推迟原定刷新');
   assert.equal(serverLatency.value, null);
   assert.equal(probes.length, 5);
   account.value = undefined;
@@ -290,7 +323,7 @@ test('电脑列表按需测量，限制两台并发，关闭或切后台时保�
   assert.equal(probes.length, 5);
 });
 
-function pendingLatency(t, account, desktops) {
+function pendingLatency(t, account, desktops, accessSample) {
   const scope = effectScope();
   t.after(() => scope.stop());
   const probes = [], health = [];
@@ -302,6 +335,7 @@ function pendingLatency(t, account, desktops) {
   const latency = scope.run(() => useRelayLatency({
     visibleAccount: () => account.value,
     desktops,
+    accessSample,
     activeConnection: id => ({
       hasTunnel: true,
       measureLatency(signal) {
@@ -313,6 +347,68 @@ function pendingLatency(t, account, desktops) {
   }));
   return { ...latency, probes, health, scope };
 }
+
+test('两台电脑正在测速时立即复用 9999 毫秒的互访样本，释放名额后不重复测速', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const ready = { id: 'ready' };
+  const synced = { id: 'synced' };
+  const running = [{ id: 'first' }, { id: 'second' }];
+  const rows = shallowRef([...running, { id: 'queued' }, ready]);
+  const samples = new Map([
+    [ready, { value: 0, measuredAt: Date.now() }],
+    [synced, { value: 17, measuredAt: Date.now() }],
+  ]);
+  t.mock.timers.tick(9_999);
+  const { desktopLatency, probes, health } = pendingLatency(t, ref('account'), () => rows.value, desktop => samples.get(desktop));
+  assert.equal(desktopLatency.get('ready'), 0);
+
+  rows.value = [...running, ready, synced];
+  await settle();
+  assert.equal(desktopLatency.get('synced'), 17);
+  assert.deepEqual(probes.map(probe => probe.id), ['first', 'second']);
+
+  t.mock.timers.tick(1);
+  probes[0].resolve(24);
+  probes[1].resolve(30);
+  health[0].resolve(new Response(null, { status: 204 }));
+  await settle();
+  assert.deepEqual(probes.map(probe => probe.id), ['first', 'second'], '排队时下线的电脑和已复用样本的电脑都无需测速');
+  assert.equal(health.length, 1);
+  assert.equal(desktopLatency.get('synced'), 17);
+});
+
+test('新增电脑同时有实测和复用时，实测结束十秒后再刷新', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const rows = shallowRef([]);
+  const synced = { id: 'synced' };
+  const sample = { value: 17, measuredAt: Date.now() };
+  const accessSample = desktop => desktop === synced ? sample : undefined;
+  const { desktopLatency, probes, health } = pendingLatency(t, ref('account'), () => rows.value, accessSample);
+  health[0].resolve(new Response(null, { status: 204 }));
+  await settle();
+
+  t.mock.timers.tick(9_999);
+  rows.value = [{ id: 'new' }, synced];
+  await settle();
+  assert.equal(desktopLatency.get('synced'), 17);
+  t.mock.timers.tick(1);
+  assert.equal(health.length, 1);
+  assert.deepEqual(probes.map(probe => probe.id), ['new']);
+  probes[0].resolve(24);
+  await settle();
+
+  t.mock.timers.tick(9_999);
+  assert.equal(health.length, 1);
+  assert.equal(probes.length, 1);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(health.length, 2);
+  assert.deepEqual(probes.map(probe => probe.id), ['new', 'new', 'synced']);
+  health[1].resolve(new Response(null, { status: 204 }));
+  probes[1].resolve(28);
+  probes[2].resolve(20);
+  await settle();
+});
 
 test('同编号电脑跨账号切换和回前台时分别清理旧测速，迟到的失败不覆盖新结果', async t => {
   const account = ref('A');
@@ -339,44 +435,103 @@ test('同编号电脑跨账号切换和回前台时分别清理旧测速，迟�
   assert.equal(desktopLatency.get('pc'), 15);
 });
 
-test('同一账号电脑移除后立即上线，旧结果不占并发位也不覆盖新值', async t => {
+test('名额释放前重加排队电脑，重加项与一直等待的电脑各测一次', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const account = ref();
-  const rows = shallowRef([]);
-  const { desktopLatency, probes, health } = pendingLatency(t, account, () => rows.value);
-  const [first, second, third] = ['first', 'second', 'third'].map(id => ({ id }));
-
-  account.value = 'fixture-account';
-  rows.value = [first, second, third];
+  const running = [{ id: 'first' }, { id: 'second' }];
+  const retained = { id: 'retained' };
+  const rows = shallowRef([...running, { id: 'back' }, retained]);
+  const { probes, health } = pendingLatency(t, ref('account'), () => rows.value);
+  rows.value = [...running, retained];
+  await settle();
+  rows.value = [...running, { id: 'back' }, retained];
   await settle();
   assert.deepEqual(probes.map(probe => probe.id), ['first', 'second']);
 
+  probes[0].resolve(10);
+  probes[1].resolve(20);
+  await settle();
+  assert.deepEqual(probes.slice(2).map(probe => probe.id).sort(), ['back', 'retained']);
+  probes[2].resolve(30);
+  probes[3].resolve(40);
+  health[0].resolve(new Response(null, { status: 204 }));
+  await settle();
+  assert.equal(probes.length, 4);
+});
+
+test('同批移除两台测速电脑和队首时只给在线等待项补位，清空列表后不再补位', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const retained = [{ id: 'left' }, { id: 'right' }];
+  const rows = shallowRef([{ id: 'first' }, { id: 'second' }, { id: 'removed' }, ...retained]);
+  const { desktopLatency, probes, health } = pendingLatency(t, ref('account'), () => rows.value);
+  assert.deepEqual(probes.map(probe => probe.id), ['first', 'second']);
+
+  rows.value = retained;
+  await settle();
+  assert.ok(probes[0].signal.aborted && probes[1].signal.aborted);
+  assert.deepEqual(probes.slice(2).map(probe => probe.id).sort(), ['left', 'right']);
+
+  rows.value = [...retained, { id: 'last' }];
+  await settle();
+  assert.equal(probes.length, 4);
+  rows.value = [];
+  await settle();
+  assert.ok(probes[2].signal.aborted && probes[3].signal.aborted);
+  for (const probe of probes) probe.resolve(90);
+  health[0].resolve(new Response(null, { status: 204 }));
+  await settle();
+  assert.equal(desktopLatency.size, 0);
+  assert.equal(probes.length, 4, '清空目录和旧测速返回都不能触发最后一台的连接');
+});
+
+test('同一账号电脑移除后立即上线，旧结果不占并发位也不覆盖新值', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const [first, second, third] = ['first', 'second', 'third'].map(id => ({ id }));
+  const rows = shallowRef([first, second, third]);
+  const { desktopLatency, probes, health } = pendingLatency(t, ref('account'), () => rows.value);
+  assert.deepEqual(probes.map(probe => probe.id), ['first', 'second']);
+  const [oldFirst, oldSecond] = probes;
+
   rows.value = [second, third];
   await settle();
-  assert.ok(probes[0].signal.aborted);
+  assert.ok(oldFirst.signal.aborted);
   assert.deepEqual(probes.map(probe => probe.id), ['first', 'second', 'third']);
 
   rows.value = [first, second, third];
   await settle();
   assert.deepEqual(probes.map(probe => probe.id), ['first', 'second', 'third']);
-  probes[0].resolve(901);
-  await settle();
-  assert.equal(desktopLatency.has('first'), false);
 
-  probes[1].resolve(20);
+  rows.value = [first, third];
   await settle();
+  assert.ok(oldSecond.signal.aborted);
   assert.deepEqual(probes.map(probe => probe.id), ['first', 'second', 'third', 'first']);
+  rows.value = [first, second, third];
+  await settle();
+  assert.equal(probes.length, 4);
   probes[2].resolve(30);
-  probes[3].resolve(40);
+  await settle();
+  assert.deepEqual(probes.map(probe => probe.id), ['first', 'second', 'third', 'first', 'second']);
+  const [newFirst, newSecond] = probes.slice(3);
+
+  // 旧结果一起返回时，第一台已有新值，第二台的新探测仍在进行。
+  newFirst.resolve(40);
   await settle();
   assert.equal(desktopLatency.get('first'), 40);
-  assert.equal(desktopLatency.get('second'), 20);
-  assert.equal(desktopLatency.get('third'), 30);
+  oldFirst.resolve(901);
+  oldSecond.resolve(902);
+  await settle();
+  assert.equal(desktopLatency.get('first'), 40);
+  assert.equal(desktopLatency.has('second'), false);
+
+  newSecond.resolve(20);
   health[0].resolve(new Response(null, { status: 204 }));
   await settle();
+  assert.equal(desktopLatency.get('second'), 20);
+  assert.equal(desktopLatency.get('third'), 30);
+  assert.equal(probes.length, 5);
+  assert.equal(health.length, 1);
 });
 
-test('电脑探测超时释放临时隧道并显示不可测', async t => {
+test('中转返回带正文的 200 时取消读取，聊天尚无隧道时等临时连接超时释放后再刷新', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const previousLocation = globalThis.location;
   globalThis.location = new URL(origin);
@@ -386,21 +541,86 @@ test('电脑探测超时释放临时隧道并显示不可测', async t => {
     if (previousLocation === undefined) delete globalThis.location;
     else globalThis.location = previousLocation;
   });
-  let closeCalls = 0;
-  t.mock.method(RelayConnection.prototype, 'close', () => { closeCalls++; });
-  t.mock.method(RelayConnection.prototype, 'measureLatency', signal =>
-    new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })));
-  t.mock.method(globalThis, 'fetch', () => Promise.resolve(new Response(null, { status: 204 })));
-  const { desktopLatency } = scope.run(() => useRelayLatency({
+  const desktop = { id: 'slow', name: '慢速电脑' };
+  const active = new RelayConnection(desktop, origin);
+  const closed = [];
+  const measured = [];
+  t.mock.method(RelayConnection.prototype, 'close', function () { closed.push(this); });
+  t.mock.method(RelayConnection.prototype, 'measureLatency', function (signal) {
+    measured.push(this);
+    if (measured.length > 1) return Promise.resolve(18);
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+  const unexpected = new Response('{"ok":true}', { status: 200 });
+  const cancel = t.mock.method(unexpected.body, 'cancel');
+  let healthRequests = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    healthRequests++;
+    return healthRequests === 1 ? unexpected : new Response(null, { status: 204 });
+  });
+  const { desktopLatency, serverLatency } = scope.run(() => useRelayLatency({
     visibleAccount: () => 'fixture-account',
-    desktops: () => [{ id: 'slow', name: '慢速电脑' }],
-    activeConnection: () => undefined,
+    desktops: () => [desktop],
+    activeConnection: () => active,
   }));
+  await settle();
+  assert.equal(cancel.mock.callCount(), 1);
+  assert.equal(unexpected.bodyUsed, true);
+  assert.equal(serverLatency.value, null);
+  assert.notEqual(measured[0], active);
+  assert.equal(closed.length, 0);
   assert.equal(desktopLatency.get('slow'), undefined);
   t.mock.timers.tick(5_000);
   await settle();
   assert.equal(desktopLatency.get('slow'), null);
-  assert.equal(closeCalls, 1);
+  assert.equal(closed.length, 1);
+  assert.equal(closed[0], measured[0]);
+
+  t.mock.timers.tick(9_999);
+  assert.equal(healthRequests, 1);
+  assert.equal(measured.length, 1);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(healthRequests, 2);
+  assert.ok(Number.isFinite(serverLatency.value));
+  assert.equal(desktopLatency.get('slow'), 18);
+  assert.equal(measured.length, 2);
+  assert.equal(closed.length, 2);
+  assert.equal(closed[1], measured[1]);
+  assert.equal(closed.includes(active), false);
+});
+
+test('电脑先完成时中转五秒超时，保留电脑结果并在十秒后只刷新一次', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { serverLatency, desktopLatency, probes, health } = pendingLatency(t, ref('account'), () => [{ id: 'pc' }]);
+  const slow = health[0];
+  slow.signal.addEventListener('abort', () => slow.reject(slow.signal.reason), { once: true });
+  probes[0].resolve(12);
+  await settle();
+  t.mock.timers.tick(4_999);
+  assert.equal(slow.signal.aborted, false);
+  assert.equal(serverLatency.value, undefined);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(slow.signal.aborted, true);
+  assert.equal(serverLatency.value, null);
+  assert.equal(desktopLatency.get('pc'), 12);
+
+  // 恢复轮两端同时完成，再看下一轮是否多出一次刷新。
+  for (const [round, latency] of [[2, 19], [3, 23]]) {
+    t.mock.timers.tick(9_999);
+    assert.equal(health.length, round - 1);
+    assert.equal(probes.length, round - 1);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(health.length, round);
+    assert.equal(probes.length, round);
+    health.at(-1).resolve(new Response(null, { status: 204 }));
+    probes.at(-1).resolve(latency);
+    await settle();
+    assert.ok(Number.isFinite(serverLatency.value));
+    assert.equal(desktopLatency.get('pc'), latency);
+  }
 });
 
 test('列表不可见时不读取设备，上下线只增减对应探测，关停后迟到结果不能串到新账号', async t => {
