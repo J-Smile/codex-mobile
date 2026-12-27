@@ -591,7 +591,7 @@ test('已有云站目录的切换面板不监听本机目录或发起宿主刷�
   assert.deepEqual(f.requests, []);
 });
 
-test('无推送时复用首访快照，切后台停止轮询，回前台和移除完成后立即核对目录', async t => {
+test('无推送时复用首访快照，后台和云端移除暂停目录读取，仅清除手机配对不中断读取', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const account = ref(), pageVisible = ref(true), removing = ref(''), pending = [];
   const bindings = {
@@ -615,7 +615,14 @@ test('无推送时复用首访快照，切后台停止轮询，回前台和移�
   pageVisible.value = true;
   await nextTick();
   assert.equal(pending.length, 2);
-  removing.value = 'pc';
+  removing.value = 'phone';
+  await nextTick();
+  assert.equal(pending[1].signal.aborted, false);
+  removing.value = '';
+  await nextTick();
+  assert.equal(pending.length, 2);
+  assert.equal(pending[1].signal.aborted, false);
+  removing.value = 'account';
   await nextTick();
   assert.ok(pending[1].signal.aborted);
   removing.value = '';

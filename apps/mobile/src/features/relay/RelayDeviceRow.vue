@@ -3,7 +3,7 @@ import { useId } from 'vue';
 import { ArrowRight, Check, Close, Monitor } from '@element-plus/icons-vue';
 import { formatRelayLatency } from './useRelayLatency';
 
-defineProps<{ name: string; status: string; online: boolean; paired: boolean; latency?: number | null; current?: boolean; disabled?: boolean; confirmRemoval?: boolean; removing?: boolean; desktopWorkspace?: boolean; accessState?: 'checking' | 'failed' | 'done' }>();
+defineProps<{ name: string; status: string; online: boolean; paired: boolean; latency?: number | null; current?: boolean; disabled?: boolean; confirmRemoval?: boolean; removing?: '' | 'phone' | 'account'; desktopWorkspace?: boolean; accessState?: 'checking' | 'failed' | 'done' }>();
 defineEmits<{ select: []; toggleRemoval: [event: MouseEvent]; cancelRemoval: []; forget: []; removeAccount: [] }>();
 const statusId = useId();
 const removalId = useId();
@@ -34,8 +34,12 @@ const removalId = useId();
     </div>
     <div v-if="confirmRemoval && !desktopWorkspace" :id="removalId" class="relay-remove">
       <p class="muted">从云账号移除「{{ name }}」后，所有客户端都将断开这台电脑，它也不能再访问账号中的其他电脑。再次访问时需要重新扫码绑定。电脑上的聊天和文件保留。</p>
-      <button type="button" class="text-button relay-confirm-removal" :disabled="disabled" @click="$emit('removeAccount')">{{ removing ? '正在移除…' : '从云账号移除' }}</button>
-      <button v-if="paired" type="button" class="text-button" :disabled="disabled" @click="$emit('forget')">仅移除此手机配对</button>
+      <button type="button" class="text-button relay-confirm-removal" :disabled="disabled" :aria-busy="removing === 'account'" @click="$emit('removeAccount')">
+        {{ removing === 'account' ? '正在移除…' : '从云账号移除' }}
+      </button>
+      <button v-if="paired" type="button" class="text-button" :disabled="disabled" :aria-busy="removing === 'phone'" @click="$emit('forget')">
+        {{ removing === 'phone' ? '正在移除此手机配对…' : '仅移除此手机配对' }}
+      </button>
       <button type="button" class="text-button" :disabled="disabled" @click="$emit('cancelRemoval')">取消</button>
     </div>
   </div>

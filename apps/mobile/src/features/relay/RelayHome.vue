@@ -63,7 +63,7 @@ const accountLabel = computed(() => {
 const passkeyError = ref('');
 const link = ref('');
 const remove = ref('');
-const removing = ref('');
+const removing = ref<'' | 'phone' | 'account'>('');
 const pageVisible = ref(!document.hidden);
 const statusKnown = ref(false);
 const workspaceIdentity = props.desktopWorkspace ? createPhoneIdentity() : undefined;
@@ -134,7 +134,7 @@ const pickerComputers = () => deviceRows.value.map(({ id, name, online, paired, 
 }));
 
 function canReadDirectory() {
-  return pageVisible.value && !loading.value && !removing.value && accountAction.value !== 'sign-out';
+  return pageVisible.value && !loading.value && removing.value !== 'account' && accountAction.value !== 'sign-out';
 }
 
 watch(
@@ -513,7 +513,8 @@ async function cancelRemoval() {
 }
 
 async function forget(desktop: Desktop) {
-  if (!account.value || removing.value) return;
+  if (!account.value || removing.value || pairing.value || changingAccount.value) return;
+  removing.value = 'phone';
   error.value = '';
   try {
     await forgetDesktop(account.value.id, desktop.id);
@@ -523,14 +524,14 @@ async function forget(desktop: Desktop) {
     if (desktop.id === active.value?.id) choose();
   } catch {
     error.value = '无法移除本机保存的配对，请重试。';
-  }
+  } finally { removing.value = ''; }
 }
 
 async function removeFromAccount(id: string) {
   const current = account.value;
   if (!current || removing.value || pairing.value || changingAccount.value) return;
   scanOpen.value = false;
-  removing.value = id;
+  removing.value = 'account';
   error.value = '';
   try {
     await removeAccountDesktop(id);
@@ -705,7 +706,7 @@ onUnmounted(() => {
               <RelayDeviceRow v-for="{ id, name, paired, online, status } in deviceRows" :key="id"
                 :access-state="paired && accessState(paired)"
                 :name="name" :paired="!!paired" :online="online" :status="status" :latency="desktopLatency.get(id)" :disabled="changingAccount || pairing || !!removing"
-                :confirm-removal="remove === id" :removing="removing === id" @select="selectDesktop({ id, name }, paired)"
+                :confirm-removal="remove === id" :removing="removing" @select="selectDesktop({ id, name }, paired)"
                 @toggle-removal="toggleRemoval(id, $event)" @cancel-removal="cancelRemoval" @forget="paired && forget(paired)" @remove-account="removeFromAccount(id)" />
             </div>
           </section>
@@ -778,7 +779,7 @@ onUnmounted(() => {
         <RelayDeviceRow v-for="{ id, name, paired, online, status } in deviceRows" :key="id"
           :access-state="paired && accessState(paired)"
           :name="name" :paired="!!paired" :online="online" :status="status" :latency="desktopLatency.get(id)" :current="id === active?.id"
-          :disabled="pairing || changingAccount || !!removing" :confirm-removal="remove === id" :removing="removing === id"
+          :disabled="pairing || changingAccount || !!removing" :confirm-removal="remove === id" :removing="removing"
           @select="selectDesktop({ id, name }, paired)" @toggle-removal="toggleRemoval(id, $event)" @cancel-removal="cancelRemoval"
           @forget="paired && forget(paired)" @remove-account="removeFromAccount(id)" />
       </div>
