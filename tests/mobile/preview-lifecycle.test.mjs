@@ -208,7 +208,7 @@ function cancelDialog(dialog) {
   assert.equal(prevented, true);
 }
 
-test('正文链接保留文件名中的编码井号和行列，换聊天后只接受当前文件改动入口', async t => {
+test('正文链接保留编码井号和行列，换聊天后只接受当前入口并按记录回焦同路径改动', async t => {
   // 与页面隔离用例一样提取实际函数，保留 ItemView 生成地址和 App 分派点击的逻辑。
   const methods = ['features/conversation/ItemView.vue', 'App.vue'].flatMap(path => {
     const source = readFileSync(new URL('../../apps/mobile/src/' + path, import.meta.url), 'utf8');
@@ -216,9 +216,9 @@ test('正文链接保留文件名中的编码井号和行列，换聊天后只�
     return ast.statements.filter(node => ts.isFunctionDeclaration(node)
       && ['assetUrl', 'markdown', 'openConversationLink'].includes(node.name?.text)).map(node => node.getText(ast));
   });
-  const { enter, fileButton, requests, scrolls } = chatFixture(t, 'FilePreview');
+  const { enter, fileButton, requests, scrolls, document, nextFrame } = chatFixture(t, 'FilePreview');
   class Element {
-    constructor(url) { this.button = fileButton(url); }
+    constructor(url, heading) { this.button = fileButton(url, heading); }
     closest(selector) {
       assert.equal(selector, 'button.file-preview-link');
       return this.button;
@@ -255,21 +255,31 @@ test('正文链接保留文件名中的编码井号和行列，换聊天后只�
   assert.equal(requests.length, 1);
 
   props.threadId = 'b';
-  props.item = { id: '改动 2', type: 'fileChange' };
   const path = '资料/报告 (新版).ts';
-  const url = assetUrl(path) + '&preview=file';
-  openConversationLink({ target: new Element(url) });
-  await vue.nextTick();
-  assert.equal(requests.length, 2);
-  const current = new URL(requests[1].url, location.origin);
-  assert.equal(current.pathname, '/api/threads/b/attachment');
-  assert.equal(current.searchParams.get('itemId'), '改动 2');
-  assert.equal(current.searchParams.get('path'), path);
-  assert.equal(filePreview.value.selected.name, '报告 (新版).ts');
-  assert.equal(filePreview.value.selected.line, undefined);
-  requests[1].resolve('当前文件');
-  await setImmediate();
-  assert.equal(filePreview.value.content.text, '当前文件');
+  const headings = [];
+  // 审阅详情按 item.id 挂载，同一路径的两笔编辑各有自己的预览按钮。
+  for (const id of ['改动 2', '改动 3']) {
+    props.item = { id, type: 'fileChange' };
+    const entry = new Element(assetUrl(path) + '&preview=file', { scrollIntoView() { headings.push(id); } });
+    openConversationLink({ target: entry });
+    await vue.nextTick();
+    const request = requests.at(-1);
+    const current = new URL(request.url, location.origin);
+    assert.equal(current.pathname, '/api/threads/b/attachment');
+    assert.equal(current.searchParams.get('itemId'), id);
+    assert.equal(current.searchParams.get('path'), path);
+    assert.equal(filePreview.value.selected.name, '报告 (新版).ts');
+    assert.equal(filePreview.value.selected.line, undefined);
+    request.resolve(id);
+    await setImmediate();
+    assert.equal(filePreview.value.content.text, id);
+    cancelDialog(filePreview.value.dialog);
+    await vue.nextTick();
+    assert.equal(nextFrame(), 1);
+    assert.equal(document.activeElement, entry.button);
+  }
+  assert.equal(requests.length, 3);
+  assert.deepEqual(headings, ['改动 2', '改动 3']);
   assert.equal(scrolls.length, 1);
 });
 
