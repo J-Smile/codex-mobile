@@ -11,8 +11,9 @@ const source = fs.readFileSync(new URL('../../apps/mobile/src/features/settings/
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 
 function fixture(t, desktop = '', account = '', options = {}) {
-  const authenticated = ref(true), calls = [];
-  const listeners = new Map(), opened = [], document = Object.assign(new EventTarget(), { hidden: options.hidden ?? false });
+  const authenticated = ref(options.authenticated ?? true), calls = [];
+  const listeners = new Map(), opened = [];
+  const document = options.document ?? Object.assign(new EventTarget(), { hidden: options.hidden ?? false });
   const registrationScopes = [], statusWaiters = [];
   let permissions = 0, removed = 0, unsubscribeAttempts = 0;
   function syntheticSubscription(endpoint, keys = {}) {
@@ -29,7 +30,10 @@ function fixture(t, desktop = '', account = '', options = {}) {
   const register = t.mock.fn(async () => registered);
   const bindings = {
     exports: {}, ref, watch, onScopeDispose, relayDesktop: () => desktop, relayAccount: () => account, document, location: { origin: 'https://mobile.example' },
-    window: { isSecureContext: true, PushManager: {}, Notification: {} },
+    window: {
+      isSecureContext: options.secure ?? true, PushManager: {},
+      Notification: { requestPermission: () => { permissions++; return Promise.resolve(options.permission || 'granted'); } },
+    },
     navigator: { serviceWorker: {
       getRegistration: async scope => {
         registrationScopes.push(scope);
@@ -37,8 +41,12 @@ function fixture(t, desktop = '', account = '', options = {}) {
         return 'registration' in options ? options.registration : registered;
       },
       register,
-      addEventListener: (name, handler) => listeners.set(name, handler), removeEventListener: name => listeners.delete(name) } },
-    Notification: { requestPermission: () => { permissions++; return Promise.resolve(options.permission || 'granted'); } }, atob,
+      addEventListener: (name, handler) => listeners.set(name, handler),
+      removeEventListener(name, handler) {
+        if (listeners.get(name) === handler) listeners.delete(name);
+      },
+    } },
+    atob,
     request: async (url, requestOptions = {}) => {
       calls.push([url, requestOptions.body ? JSON.parse(requestOptions.body) : null]);
       if (url.endsWith('/status') && options.deferStatus) {
@@ -57,11 +65,14 @@ function fixture(t, desktop = '', account = '', options = {}) {
       return options.statusResult || { enabled: false, error: '' };
     },
   };
+  if (options.missing === 'serviceWorker') delete bindings.navigator.serviceWorker;
+  else if (options.missing) delete bindings.window[options.missing];
+  bindings.Notification = bindings.window.Notification;
   const useNotifications = new Function(...Object.keys(bindings), compiled + '\nreturn exports.useNotifications;')(...Object.values(bindings));
   const scope = effectScope();
   const app = scope.run(() => useNotifications(() => authenticated.value, threadId => opened.push(threadId)));
   t.after(() => scope.stop());
-  return { ...app, calls, authenticated, permissions: () => permissions, removed: () => removed, opened, listeners, registrationScopes, statusWaiters, register, registered,
+  return { ...app, calls, authenticated, permissions: () => permissions, removed: () => removed, opened, listeners, document, registrationScopes, statusWaiters, register, registered,
     setHidden: hidden => { document.hidden = hidden; document.dispatchEvent(new Event('visibilitychange')); },
     subscriptionReads: () => registered.pushManager.getSubscription.mock.callCount(),
     deferSubscriptionRead() {
@@ -78,6 +89,58 @@ function fixture(t, desktop = '', account = '', options = {}) {
     dispose: () => scope.stop(),
     receive: (data, ports = []) => listeners.get('message')?.({ data, ports }) };
 }
+
+for (const options of [{ secure: false }, { missing: 'serviceWorker' }, { missing: 'PushManager' }, { missing: 'Notification' }]) {
+  test(`${options.missing ? '缺少 ' + options.missing : '非安全上下文'} 时，首次连接、重登和回前台都不申请权限或注册通知`, async t => {
+    const f = fixture(t, '', '', { ...options, authenticated: false });
+    f.authenticated.value = true;
+    await setImmediate();
+    assert.equal(f.supported, false);
+    assert.equal(f.enabled.value, false);
+    assert.equal(f.busy.value, false);
+    assert.equal(f.listeners.has('message'), options.missing !== 'serviceWorker');
+    await f.toggle();
+    await f.sendTest();
+    assert.equal(f.enabled.value, false);
+    assert.equal(f.busy.value, false);
+    assert.equal(f.error.value, '');
+    f.authenticated.value = false;
+    f.authenticated.value = true;
+    f.setHidden(true);
+    f.setHidden(false);
+    await setImmediate();
+    assert.equal(f.enabled.value, false);
+    assert.equal(f.busy.value, false);
+    assert.equal(f.error.value, '');
+    assert.equal(f.notice.value, '');
+    assert.equal(f.permissions(), 0);
+    assert.equal(f.registrationScopes.length, 0);
+    assert.equal(f.register.mock.callCount(), 0);
+    assert.equal(f.subscriptionReads(), 0);
+    assert.deepEqual(f.calls, []);
+  });
+}
+
+test('缺少推送能力时已有 Worker 仍只确认本账号本电脑的点击，登录后再打开对话', async t => {
+  const f = fixture(t, 'office', 'current', { authenticated: false, missing: 'PushManager' });
+  const acknowledgements = [];
+  const ports = [{ postMessage: value => acknowledgements.push(value) }];
+  const click = { type: 'codex-open-thread', threadId: 'target', desktop: 'office', account: 'current' };
+  f.receive({ ...click, account: 'former' }, ports);
+  f.receive({ ...click, desktop: 'laptop' }, ports);
+  assert.deepEqual(acknowledgements, []);
+  f.receive(click, ports);
+  await nextTick();
+  assert.deepEqual(acknowledgements, [true]);
+  assert.deepEqual(f.opened, []);
+  f.authenticated.value = true;
+  await nextTick();
+  assert.deepEqual(f.opened, ['target']);
+  assert.equal(f.permissions(), 0);
+  assert.equal(f.registrationScopes.length, 0);
+  assert.equal(f.register.mock.callCount(), 0);
+  assert.deepEqual(f.calls, []);
+});
 
 test('列表页无需选中对话即可开启所有通知，测试和关闭也不提交对话编号', async t => {
   const f = fixture(t);
@@ -401,6 +464,41 @@ for (const connected of [true, false]) {
   });
 }
 
+test('后台首次登录只打开一次通知目标，回前台才核对最新订阅', async t => {
+  const f = fixture(t, 'office', 'current', {
+    authenticated: false, hidden: true, endpoint: 'https://web.push.apple.com/previous', deferStatus: true,
+  });
+  f.receive({ type: 'codex-open-thread', desktop: 'office', account: 'current', threadId: 'target' });
+  await nextTick();
+  assert.deepEqual(f.opened, []);
+  f.authenticated.value = true;
+  await setImmediate();
+  assert.deepEqual(f.opened, ['target']);
+  assert.equal(f.enabled.value, undefined);
+  assert.equal(f.busy.value, false);
+  assert.equal(f.registrationScopes.length, 0);
+  assert.equal(f.subscriptionReads(), 0);
+  assert.deepEqual(f.calls, []);
+
+  f.setSubscription('https://web.push.apple.com/current');
+  f.setHidden(false);
+  f.setHidden(false);
+  await setImmediate();
+  assert.equal(f.busy.value, true);
+  assert.equal(f.subscriptionReads(), 1);
+  assert.deepEqual(f.calls, [['/api/notifications/status', { subscription: f.getSubscription().toJSON() }]]);
+  f.statusWaiters[0].resolve({ enabled: true, error: '' });
+  await setImmediate();
+  assert.equal(f.enabled.value, true);
+  assert.equal(f.busy.value, false);
+  assert.deepEqual(f.registrationScopes, ['/relay-push/current/office/']);
+  assert.equal(f.subscriptionReads(), 2);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.permissions(), 0);
+  assert.equal(f.register.mock.callCount(), 0);
+  assert.deepEqual(f.opened, ['target']);
+});
+
 test('同电脑旧账号窗口排在前面时只回退一次，保留后方窗口的聊天，切回匹配账号可重试', async t => {
   const data = { desktop: 'office', account: 'current', threadId: 'same-id' };
   const old = fixture(t, 'office', 'former');
@@ -516,6 +614,33 @@ test('首次核对完成前，注册、订阅读取和状态请求三个阶段�
   await f.toggle();
   assert.deepEqual(f.calls.map(([url]) => url), ['/api/notifications/status', '/api/notifications/unsubscribe']);
   assert.equal(f.removed(), 1);
+});
+
+test('首次读取订阅时同页重新登录，迟到的旧订阅不提交给新会话', async t => {
+  const f = fixture(t, '', '', { authenticated: false, endpoint: 'https://web.push.apple.com/old', deferStatus: true });
+  const previous = f.deferSubscriptionRead();
+  f.authenticated.value = true;
+  await setImmediate();
+  assert.equal(f.subscriptionReads(), 1);
+  assert.deepEqual(f.calls, []);
+
+  f.authenticated.value = false;
+  f.setSubscription('https://web.push.apple.com/current');
+  f.authenticated.value = true;
+  await setImmediate();
+  assert.equal(f.statusWaiters.length, 1);
+  previous.resolve();
+  await setImmediate();
+  assert.deepEqual(f.calls, [['/api/notifications/status', { subscription: f.getSubscription().toJSON() }]]);
+  assert.equal(f.statusWaiters[0].signal.aborted, false);
+  assert.equal(f.enabled.value, undefined);
+  assert.equal(f.busy.value, true);
+  f.statusWaiters[0].resolve({ enabled: true, error: '' });
+  await setImmediate();
+  assert.equal(f.enabled.value, true);
+  assert.equal(f.busy.value, false);
+  assert.equal(f.subscriptionReads(), 3);
+  assert.equal(f.permissions(), 0);
 });
 
 test('首次核对失败后点击只重查，明确关闭后再点击才请求授权', async t => {
@@ -1171,6 +1296,54 @@ for (const scope of [undefined, '/', '/relay-push/current/', '/relay-push/other/
   });
 }
 
+test('同账号同页换机只保留新电脑的可见性监听，根注册换回专属注册后只核对一次', async t => {
+  const old = fixture(t, 'office', 'current', { endpoint: 'https://web.push.apple.com/office', deferStatus: true });
+  const visibilityListeners = () => getEventListeners(old.document, 'visibilitychange').length;
+  await confirmInitialStatus(old, true);
+  assert.equal(visibilityListeners(), 1);
+  old.dispose();
+  assert.equal(visibilityListeners(), 0);
+
+  const readRoot = t.mock.fn();
+  const options = {
+    document: old.document,
+    registration: { scope: 'https://mobile.example/', active: true, pushManager: { getSubscription: readRoot } },
+    endpoint: 'https://web.push.apple.com/laptop', deferStatus: true,
+  };
+  const current = fixture(t, 'laptop', 'current', options);
+  await setImmediate();
+  assert.equal(visibilityListeners(), 1);
+  assert.equal(current.enabled.value, false);
+  assert.equal(current.busy.value, false);
+  assert.equal(current.subscriptionReads(), 0);
+  assert.deepEqual(current.calls, []);
+
+  current.setHidden(true);
+  options.registration = current.registered;
+  current.setHidden(false);
+  current.setHidden(false);
+  await setImmediate();
+  assert.equal(current.enabled.value, undefined);
+  assert.equal(current.busy.value, true);
+  assert.equal(current.subscriptionReads(), 1);
+  assert.deepEqual(current.calls, [['/api/notifications/status', { subscription: current.getSubscription().toJSON() }]]);
+  current.statusWaiters[0].resolve({ enabled: true, error: '' });
+  await setImmediate();
+  const scope = '/relay-push/current/laptop/';
+  assert.deepEqual(current.registrationScopes, [scope, scope]);
+  assert.equal(readRoot.mock.callCount(), 0);
+  assert.equal(current.register.mock.callCount(), 0);
+  assert.equal(current.permissions(), 0);
+  assert.equal(current.subscriptionReads(), 2);
+  assert.equal(current.calls.length, 1);
+  assert.equal(current.enabled.value, true);
+  assert.equal(current.busy.value, false);
+  assert.equal(old.calls.length, 1);
+  assert.equal(old.enabled.value, true);
+  current.dispose();
+  assert.equal(visibilityListeners(), 0);
+});
+
 test('专属注册读取失败只重查，创建被拒后保留提示，手动重试不借用根订阅', async t => {
   const lookup = Promise.withResolvers();
   const read = t.mock.fn();
@@ -1676,22 +1849,151 @@ test('通知已确认但尚未导航时同页退出并重登，不打开旧登�
   assert.deepEqual(f.opened, ['same-id']);
 });
 
-test('登录过程中保留最新通知目标，在初始化地址恢复后定位', async t => {
-  const f = fixture(t);
-  f.authenticated.value = false;
+test('登录前同页换机，旧电脑的迟到通知不覆盖新电脑已确认的目标', async t => {
+  const old = fixture(t, 'office', 'current', { authenticated: false });
+  const message = { type: 'codex-open-thread', desktop: 'office', account: 'current', threadId: 'office-chat' };
+  const acknowledgements = [];
+  const ports = [{ postMessage: value => acknowledgements.push(value) }];
+  old.receive(message, ports);
+  await nextTick();
+  assert.deepEqual(acknowledgements, [true]);
+  assert.deepEqual(old.opened, []);
+  assert.equal(old.busy.value, false);
+  old.dispose();
+
+  const registration = Promise.withResolvers();
+  const current = fixture(t, 'laptop', 'current', {
+    document: old.document, authenticated: false, registrationReady: registration.promise,
+  });
+  current.receive({ ...message, desktop: 'laptop', threadId: 'laptop-chat' }, ports);
+  await nextTick();
+  assert.deepEqual(acknowledgements, [true, true]);
+  current.receive({ ...message, threadId: 'late-office-chat' }, ports);
+  await nextTick();
+  assert.deepEqual(current.opened, []);
+  assert.deepEqual(current.registrationScopes, []);
+
+  current.authenticated.value = true;
+  await nextTick();
+  assert.deepEqual(current.registrationScopes, ['/relay-push/current/laptop/']);
+  assert.equal(current.busy.value, true);
+  assert.deepEqual(current.opened, ['laptop-chat']);
+  registration.resolve();
+  await setImmediate();
+  assert.deepEqual(acknowledgements, [true, true]);
+  assert.deepEqual(old.registrationScopes, []);
+  assert.deepEqual(old.opened, []);
+  assert.deepEqual(current.opened, ['laptop-chat']);
+  assert.equal(current.busy.value, false);
+  assert.deepEqual(current.calls, []);
+});
+
+test('首次登录前不查询订阅，恢复地址后立即打开最新通知目标，不等状态回执', async t => {
+  const f = fixture(t, '', '', { authenticated: false, endpoint: 'https://web.push.apple.com/existing', deferStatus: true });
+  f.setHidden(true);
+  f.setHidden(false);
+  await f.toggle();
+  await f.sendTest();
   f.receive({ type: 'codex-open-thread', threadId: 'first-notice' });
   await nextTick();
   f.receive({ type: 'codex-open-thread', threadId: 'latest-notice' });
   await nextTick();
   assert.deepEqual(f.opened, []);
+  assert.equal(f.permissions(), 0);
+  assert.equal(f.registrationScopes.length, 0);
+  assert.equal(f.subscriptionReads(), 0);
+  assert.deepEqual(f.calls, []);
   f.authenticated.value = true;
   f.opened.push('restored-old-url');
   await nextTick();
   assert.deepEqual(f.opened, ['restored-old-url', 'latest-notice']);
+  await setImmediate();
+  assert.equal(f.busy.value, true);
+  assert.equal(f.registrationScopes.length, 1);
+  assert.equal(f.subscriptionReads(), 1);
+  assert.deepEqual(f.calls, [['/api/notifications/status', { subscription: f.getSubscription().toJSON() }]]);
+  f.statusWaiters[0].resolve({ enabled: true, error: '' });
+  await setImmediate();
+  assert.equal(f.enabled.value, true);
+  assert.equal(f.busy.value, false);
+  assert.equal(f.permissions(), 0);
+  assert.deepEqual(f.opened, ['restored-old-url', 'latest-notice']);
+});
+
+for (const stage of ['注册', '订阅']) {
+  test(`同账号切换电脑后，旧实例回前台时发起的${stage}读取迟到，不干扰新电脑核对通知`, async t => {
+    const options = {};
+    const old = fixture(t, 'office', 'current', options);
+    await setImmediate();
+    assert.equal(old.enabled.value, false);
+    old.setHidden(true);
+    old.setSubscription('https://web.push.apple.com/office');
+    const pending = stage === '注册' ? Promise.withResolvers() : old.deferSubscriptionRead();
+    if (stage === '注册') options.registrationReady = pending.promise;
+    old.setHidden(false);
+    await setImmediate();
+    // 已确认开关的普通前台核对不阻止切换电脑。
+    assert.equal(old.busy.value, false);
+    assert.deepEqual(old.registrationScopes, ['/relay-push/current/office/', '/relay-push/current/office/']);
+    const reads = stage === '注册' ? 1 : 2;
+    assert.equal(old.subscriptionReads(), reads);
+    assert.deepEqual(old.calls, []);
+
+    old.dispose();
+    const current = fixture(t, 'laptop', 'current', {
+      hidden: true, endpoint: 'https://web.push.apple.com/laptop', deferStatus: true,
+    });
+    current.setHidden(false);
+    await setImmediate();
+    assert.equal(current.statusWaiters.length, 1);
+    pending.resolve();
+    await setImmediate();
+    assert.equal(old.registrationScopes.length, 2);
+    assert.equal(old.subscriptionReads(), reads);
+    assert.deepEqual(old.calls, []);
+    assert.equal(old.enabled.value, false);
+    assert.equal(current.statusWaiters[0].signal.aborted, false);
+    assert.equal(current.enabled.value, undefined);
+    assert.equal(current.busy.value, true);
+    assert.equal(current.subscriptionReads(), 1);
+    current.statusWaiters[0].resolve({ enabled: true, error: '' });
+    await setImmediate();
+    assert.deepEqual(current.registrationScopes, ['/relay-push/current/laptop/']);
+    assert.deepEqual(current.calls, [['/api/notifications/status', { subscription: current.getSubscription().toJSON() }]]);
+    assert.equal(current.subscriptionReads(), 2);
+    assert.equal(current.enabled.value, true);
+    assert.equal(current.busy.value, false);
+    assert.equal(current.error.value, '');
+  });
+}
+
+test('同账号切换电脑后旧实例复查读到已替换的订阅，不再发起补查', async t => {
+  const old = fixture(t, 'office', 'current', { endpoint: 'https://web.push.apple.com/office', deferStatus: true });
+  const previous = await startForegroundCheck(old);
+  old.setSubscription('https://web.push.apple.com/replaced');
+  const reading = old.deferSubscriptionRead();
+  previous.resolve({ enabled: false, error: '旧电脑的通知已关闭。' });
+  await setImmediate();
+  assert.equal(old.subscriptionReads(), 4);
+  assert.equal(old.busy.value, false);
+  old.dispose();
+  assert.equal(previous.signal.aborted, true);
+
+  const current = fixture(t, 'laptop', 'current', { endpoint: 'https://web.push.apple.com/laptop', deferStatus: true });
+  await confirmInitialStatus(current, false);
+  reading.resolve();
+  await setImmediate();
+  assert.equal(old.calls.length, 2);
+  assert.equal(old.enabled.value, true);
+  assert.equal(old.error.value, '');
+  assert.deepEqual(current.calls, [['/api/notifications/status', { subscription: current.getSubscription().toJSON() }]]);
+  assert.equal(current.enabled.value, false);
+  assert.equal(current.busy.value, false);
+  assert.equal(current.error.value, '');
 });
 
 for (const [desktop, account] of [['other', 'current'], ['office', 'other']]) {
-  test(`切至 ${account}/${desktop} 时取消旧前台查询，不确认旧通知或打开已排队的旧目标`, async t => {
+  test(`切至 ${account}/${desktop} 时取消旧查询，首次复查期间只确认并打开新通知一次`, async t => {
     const old = fixture(t, 'office', 'current', { endpoint: 'https://web.push.apple.com/old', deferStatus: true });
     await setImmediate();
     old.statusWaiters[0].resolve({ enabled: true, error: '' });
@@ -1704,6 +2006,7 @@ for (const [desktop, account] of [['other', 'current'], ['office', 'other']]) {
     const message = { type: 'codex-open-thread', desktop: 'office', account: 'current', threadId: 'same-id' };
     old.receive(message);
     old.dispose();
+    assert.equal(old.listeners.has('message'), false);
     assert.equal(previous.signal.aborted, true);
     const current = fixture(t, desktop, account, { endpoint: 'https://web.push.apple.com/new', deferStatus: true });
     const acknowledgements = [];
@@ -1720,11 +2023,33 @@ for (const [desktop, account] of [['other', 'current'], ['office', 'other']]) {
     assert.equal(current.busy.value, true);
     assert.equal(current.error.value, '');
     assert.deepEqual(current.registrationScopes, [`/relay-push/${account}/${desktop}/`]);
+    const reading = current.deferSubscriptionRead();
     current.statusWaiters[0].resolve({ enabled: false, error: '' });
-    current.receive({ ...message, desktop, account }, ports);
+    await setImmediate();
+    assert.equal(current.subscriptionReads(), 2);
+
+    const target = {
+      url: `https://mobile.example/?desktop=${desktop}`,
+      async focus() { return this; },
+      postMessage(data, [port]) {
+        current.receive(data, [{
+          postMessage(value) { acknowledgements.push(value); port.postMessage(value); },
+        }]);
+      },
+      navigate: () => assert.fail('当前窗口已确认通知，不应回退导航'),
+    };
+    await clickNotification([target], { desktop, account, threadId: message.threadId });
+    await nextTick();
+    assert.deepEqual(acknowledgements, [true]);
+    assert.deepEqual(current.opened, ['same-id']);
+    assert.equal(current.enabled.value, undefined);
+    assert.equal(current.busy.value, true);
+
+    reading.resolve();
     await setImmediate();
     assert.deepEqual(acknowledgements, [true]);
     assert.deepEqual(current.opened, ['same-id']);
+    assert.equal(current.subscriptionReads(), 2);
     assert.equal(current.enabled.value, false);
     assert.equal(current.busy.value, false);
     assert.equal(current.calls.length, 1);
