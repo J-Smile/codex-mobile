@@ -1810,7 +1810,23 @@ async function verifyContextReferences(page) {
     await page.getByRole('button', { name: '更多操作', exact: true }).click();
     const entry = page.getByRole('menuitem', { name: '添加上下文', exact: true });
     assert.equal(await entry.isDisabled(), false, 'catalog=false时普通文件聊天引用仍可单独开放');
-    await entry.click();
+    // 点击重试的 inline: end 会带动外层横向分页。等菜单定位后，只在菜单内滚动。
+    const item = await entry.elementHandle();
+    await item.waitForElementState('stable');
+    assert.ok(await item.evaluate(button => {
+      const menu = button.closest('#composer-menu');
+      const { offsetTop, offsetHeight } = button;
+      if (offsetTop < menu.scrollTop || offsetTop + offsetHeight > menu.scrollTop + menu.clientHeight) {
+        if (!['auto', 'scroll'].includes(getComputedStyle(menu).overflowY)) return false;
+        menu.scrollTop = offsetTop - (menu.clientHeight - offsetHeight) / 2;
+      }
+      const bounds = menu.getBoundingClientRect();
+      const rect = button.getBoundingClientRect();
+      return rect.height >= 44 && rect.top >= Math.max(0, bounds.top) && rect.bottom <= Math.min(innerHeight, bounds.bottom)
+        && rect.left >= Math.max(0, bounds.left) && rect.right <= Math.min(innerWidth, bounds.right)
+        && button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+    }), '添加上下文在菜单内完整可见，中心可点按');
+    await entry.click({ scroll: 'none' });
     const sheet = page.getByRole('dialog', { name: '添加上下文', exact: true });
     await sheet.getByRole('textbox', { name: /搜索.*文件.*聊天/ }).fill(query);
     if (scenario.contextFailure) await sheet.getByRole('alert').filter({ hasText: '隔离文件查询暂时失败' }).waitFor();
