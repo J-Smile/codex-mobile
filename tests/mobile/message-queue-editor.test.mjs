@@ -566,6 +566,41 @@ async function startCopy(t) {
   return { app, clipboard, copying, copyText, select };
 }
 
+test('立即发送超时后编辑已追加的消息，409 自动重读同版仍保留引用和改稿，不重发或投递主稿', async t => {
+  const reference = '[引用](codex://threads/source)\n\n';
+  const initial = { revision: 'r1', messages: [{ id: 'b', prompt: reference + '原稿' }] };
+  const conflict = '这条消息已经提交，请先刷新并移除队列项。';
+  const calls = [];
+  const { app, props } = await setupQueueWithRequests(t, (url, { method = 'GET', body }) => {
+    const input = body ? JSON.parse(body) : null;
+    calls.push([url, method, input]);
+    if (method === 'GET') return Response.json(initial);
+    if (input.action === 'send') return Response.json({ message: '超时' }, { status: 408 });
+    return Response.json({ message: conflict }, { status: 409 });
+  });
+  props.capabilities.queueStart = true;
+  const selected = app.rows.value[0];
+  assert.equal(await app.send(selected), false);
+  assert.equal(app.canSend('b'), false);
+  app.edit(selected);
+  app.editing.value.prompt = '本地改稿';
+  await app.save();
+  await setImmediate();
+
+  assert.equal(props.error, conflict);
+  assert.deepEqual(props.queue, initial);
+  assert.equal(app.editingOpen.value, true);
+  assert.equal(app.editing.value.prompt, '本地改稿');
+  assert.equal(app.draftText.value, reference + '本地改稿');
+  const url = '/api/threads/first/queue';
+  assert.deepEqual(calls, [
+    [url, 'GET', null],
+    [url, 'POST', { action: 'send', messageId: 'b', revision: 'r1' }],
+    [url, 'POST', { action: 'edit', messageId: 'b', revision: 'r1', prompt: reference + '本地改稿' }],
+    [url, 'GET', null],
+  ]);
+});
+
 test('编辑冲突后重读失败保稿，再次读取新版须确认后才能保存', async t => {
   const initial = { revision: 'r1', messages: [{ id: 'a', prompt: '原稿' }] };
   const latest = { revision: 'r2', messages: [{ id: 'a', prompt: '[新引用](codex://threads/other)\n\n电脑改稿' }] };
