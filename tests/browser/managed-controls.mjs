@@ -440,11 +440,82 @@ async function checkEditingRequest(page, context, desktop, viewport) {
   await page.locator('.remove-image').click();
 }
 
-async function checkLongApproval(page) {
+async function checkDesktopResolution(page, composer) {
+  const approval = { id: 'desktop-approval', turnId: 'question-turn', kind: 'approval', title: '允许合成操作？', replySupported: true };
+  const question = { id: 'desktop-question', turnId: 'question-turn', kind: 'questions', title: '下一项', replySupported: true,
+    questions: [{ id: 'detail', question: '还有什么要补充？', options: [] }] };
+  const panel = page.locator('.pending-interaction');
+  const picker = panel.getByLabel('切换请求');
+  const answer = panel.getByRole('textbox', { name: '你的回复', exact: true });
+  const before = state.calls.length;
+  await composer.blur();
+  state.interactions = [approval, question]; publish();
+
+  // 先等手机发出请求，再用完整快照移除该项。放行后隔离服务按已移除的请求返回 409。
+  async function submit(id, whilePending) {
+    const url = origin + '/api/threads/' + thread.id + '/interactions/' + id;
+    const pending = Promise.withResolvers();
+    await page.route(url, async route => { await pending.promise; await route.continue(); }, { times: 1 });
+    let request;
+    try {
+      [request] = await Promise.all([page.waitForRequest(url), panel.locator('.interaction-submit').tap()]);
+      await whilePending();
+    } finally { pending.resolve(); }
+    const response = await request.response();
+    assert.equal(response.status(), 409);
+    await response.finished();
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+  }
+
+  await submit(approval.id, async () => {
+    await answer.fill('保留下一题的答案');
+    await picker.waitFor();
+    state.interactions = [question]; publish();
+    await picker.waitFor({ state: 'detached' });
+  });
+  assert.equal(await picker.count(), 0);
+  assert.equal(await answer.inputValue(), '保留下一题的答案');
+  assert.ok(await answer.evaluate(field => field === document.activeElement), '旧审批回执不打断下一题');
+  assert.equal(await panel.getByRole('alert').count(), 0);
+
+  await submit(question.id, async () => {
+    await panel.getByRole('status').filter({ hasText: '正在发送' }).waitFor();
+    state.interactions = []; publish();
+    await panel.waitFor({ state: 'detached' });
+    assert.equal(await composer.innerText(), '保留普通消息草稿');
+    await composer.fill('电脑处理后继续输入');
+  });
+  assert.equal(await panel.count(), 0, '迟到的失败不能恢复已处理的卡片');
+  assert.equal(await composer.innerText(), '电脑处理后继续输入');
+  assert.ok(await composer.evaluate(field => field === document.activeElement));
+  const replies = state.calls.slice(before).filter(call => call.path.includes('/interactions/'));
+  assert.deepEqual(replies.map(call => call.input), [{ decision: 'accept' }, { answers: { detail: ['保留下一题的答案'] } }]);
+}
+
+async function checkLongApproval(page, composer) {
   const panel = page.locator('.pending-interaction');
   const scroll = panel.locator('.interaction-scroll');
+  const draft = await composer.innerText();
   const title = '允许执行' + 'long_operation_name_'.repeat(16) + '？';
   const detail = '示例命令 ' + 'directory/'.repeat(85) + '末尾文件';
+  const waitForActions = disabled => page.waitForFunction(disabled => {
+    const visible = (element, minHeight) => {
+      const rect = element.getBoundingClientRect();
+      return rect.left >= 0 && rect.right <= innerWidth && rect.height >= minHeight
+        && [rect.top + 1, rect.bottom - 1].every(y => element.contains(document.elementFromPoint(rect.x + rect.width / 2, y)));
+    };
+    const buttons = [...document.querySelectorAll('.pending-interaction .interaction-actions button')];
+    if (buttons.length !== 2 || !buttons.every(button => button.disabled === disabled && visible(button, 44))) return false;
+    if (!disabled) return true;
+    const notice = document.querySelector('.pending-interaction .interaction-status');
+    if (!notice || !visible(notice, 1)) return false;
+    const area = notice.closest('.interaction-scroll');
+    const { right, top, bottom } = area.getBoundingClientRect();
+    return area.scrollTop === 0 && buttons.every(button => {
+      const rect = button.getBoundingClientRect();
+      return right <= rect.left && top < rect.bottom && bottom > rect.top;
+    });
+  }, disabled);
   for (const decision of ['decline', 'accept']) {
     const id = 'long-approval-' + decision;
     state.interactions = [{ id, turnId: 'question-turn', kind: 'approval', title, detail, replySupported: true,
@@ -475,17 +546,35 @@ async function checkLongApproval(page) {
       const area = element.getBoundingClientRect();
       return last.bottom > area.top && last.bottom <= area.bottom + 1;
     }), '长错误之后仍可滚到审批命令末尾');
-    await page.waitForFunction(() => {
-      const buttons = document.querySelectorAll('.pending-interaction .interaction-actions button');
-      return buttons.length === 2 && [...buttons].every(button => {
-        const rect = button.getBoundingClientRect();
-        return !button.disabled && rect.height >= 44 && rect.left >= 0 && rect.right <= innerWidth
-          && [rect.top + 1, rect.bottom - 1].every(y => button.contains(document.elementFromPoint(rect.x + rect.width / 2, y)));
-      });
-    });
+    if (decision === 'accept') {
+      const replyCount = () => state.calls.filter(call => call.method === 'POST' && call.path.includes('/interactions/')).length;
+      const before = replyCount();
+      const previous = capabilities;
+      capabilities = { ...previous, interactions: false, asyncReplies: false }; publish();
+      try {
+        await waitForActions(true);
+        assert.ok((await scroll.getByRole('status').innerText()).trim(), '禁用原因在正文顶部可读');
+        assert.equal(await error.count(), 0);
+        assert.equal(await composer.innerText(), draft);
+        for (const button of await panel.locator('.interaction-actions button').all()) {
+          const rect = await button.boundingBox();
+          await page.touchscreen.tap(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        }
+        await panel.locator('form').evaluate(form => form.requestSubmit());
+        await scroll.evaluate(element => { element.scrollTop = element.scrollHeight; });
+      } finally {
+        capabilities = previous; publish();
+      }
+      await error.waitFor();
+      assert.equal(await error.textContent(), state.formError, '恢复后重新展示原来的未投递错误');
+      assert.equal(await scroll.evaluate(element => element.scrollTop), 0, '恢复后回到原错误开头');
+      assert.equal(replyCount(), before, '禁用操作和恢复权限都不应提交审批');
+    }
+    await waitForActions(false);
     state.formError = '';
     await action.tap();
     await panel.waitFor({ state: 'hidden' });
+    assert.equal(await composer.innerText(), draft);
     const writes = state.calls.filter(call => call.path.endsWith('/interactions/' + id));
     assert.deepEqual(writes.map(call => call.input), [{ decision }, { decision }]);
   }
@@ -1736,10 +1825,11 @@ try {
       assert.equal(replies.length, 1);
       assert.deepEqual(replies[0].input.answers, { 'layout-answer': ['请保留已填写的答案。'] });
       assert.equal(await composer.innerText(), desktop ? '问题打开时仍可编辑普通草稿' : '保留普通消息草稿');
+      if (viewport === phone) await checkDesktopResolution(page, composer);
       if (viewport === landscape) {
         await composer.blur();
         await page.setViewportSize({ width: 568, height: 240 });
-        await checkLongApproval(page);
+        await checkLongApproval(page, composer);
       }
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
     finally { result.calls = state.calls; results.push(result); await context.close(); }

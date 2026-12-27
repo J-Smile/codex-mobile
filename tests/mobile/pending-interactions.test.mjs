@@ -1245,6 +1245,40 @@ test('迟到的已发送回执不能改变新聊天同ID问题的状态', async 
   assert.equal(f.events.at(-1)[1].expanded, true);
 });
 
+test('同聊天同编号只换轮次，旧回复结果未知不影响新轮次继续作答和提交', async t => {
+  const pending = Promise.withResolvers();
+  const { app, props, calls, events } = fixture(t, [question()], count => count === 1 ? pending.promise : { resolved: true });
+  app.selectOption(0);
+  app.draft.value.text.details = '上一轮答案';
+  const sending = app.submit();
+  await settled();
+  assert.equal(app.draft.value.busy, true);
+
+  props.interactions = [question({ turnId: 'turn-2' })];
+  await settled();
+  const draft = app.draft.value;
+  assert.equal(app.currentAnswered.value, false);
+  assert.equal(draft.text.details, undefined);
+  app.selectOption(1);
+  await app.changeQuestion(1);
+  draft.text.details = '本轮答案';
+
+  pending.resolve({ resolved: false, deliveryStatus: 'unknown' });
+  await sending;
+  await settled();
+  assert.equal(app.active.value.turnId, 'turn-2');
+  assert.equal(app.draft.value, draft);
+  assert.equal(draft.step, 1);
+  assert.equal(draft.deliveryStatus, undefined);
+  assert.equal(app.currentAnswered.value, true);
+  assert.deepEqual(events.at(-1)[1], { pending: true, expanded: true });
+
+  await app.submit();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(JSON.parse(calls[1].body), { answers: { choice: ['排队'], details: ['本轮答案'] } });
+  assert.equal(app.active.value, undefined);
+});
+
 test('HTTP 在途释放普通输入，下一问题优先，完成后待确认请求可收起', async t => {
   let complete;
   const entry = question();
@@ -1266,7 +1300,7 @@ test('HTTP 在途释放普通输入，下一问题优先，完成后待确认请
   await f.app.submit(); assert.equal(f.calls.length, 1);
 });
 
-test('审批发送中释放普通输入并禁止重复提交，失败定位错误，重试成功清理且旧快照不复活', async t => {
+test('审批发送中禁止重复提交，允许操作明确未投递后可改为拒绝，成功后旧快照不复活', async t => {
   const approval = { id: 'command', turnId: 'turn', kind: 'approval', title: '允许执行此命令？', replySupported: true };
   let reject;
   const f = fixture(t, [approval], count => count === 1
@@ -1288,11 +1322,125 @@ test('审批发送中释放普通输入并禁止重复提交，失败定位错�
   assert.equal(f.app.draft.value.error, '未投递，请重试');
   assert.equal(f.app.inactive.value, false);
   assert.deepEqual(f.events.at(-1)[1], { pending: true, expanded: true });
-  await f.app.submit(); await settled();
-  assert.deepEqual(f.calls.map(call => JSON.parse(call.body)), [{ decision: 'accept' }, { decision: 'accept' }]);
+  assert.equal(f.calls.length, 1, '未投递后不自动执行在途时点击的拒绝');
+  await f.app.submit('decline'); await settled();
+  assert.deepEqual(f.calls.map(call => JSON.parse(call.body)), [{ decision: 'accept' }, { decision: 'decline' }]);
   assert.deepEqual(f.events.at(-1)[1], { pending: false, expanded: false });
   f.props.interactions = [{ ...approval }]; await settled();
   assert.equal(f.app.active.value, undefined);
+});
+
+test('两轮同编号审批都在途，旧轮成功不关闭新审批或允许重复提交', async t => {
+  const approval = { id: 'command', turnId: 'turn-1', kind: 'approval', title: '确认命令', replySupported: true };
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const { app, props, calls, events } = fixture(t, [approval], count => count === 1 ? first.promise : second.promise);
+  const accepting = app.submit('accept');
+  props.interactions = [{ ...approval, turnId: 'turn-2' }];
+  await settled();
+  const declining = app.submit('decline');
+  assert.equal(calls.length, 2);
+
+  first.resolve({ resolved: true });
+  await accepting;
+  await settled();
+  assert.equal(app.active.value.turnId, 'turn-2');
+  assert.equal(app.draft.value.busy, true);
+  assert.deepEqual(events.at(-1)[1], { pending: true, expanded: false });
+  const repeated = app.submit('accept');
+  assert.deepEqual(calls.map(call => JSON.parse(call.body)), [{ decision: 'accept' }, { decision: 'decline' }]);
+
+  second.resolve({ resolved: true });
+  await Promise.all([declining, repeated]);
+  await settled();
+  assert.equal(app.active.value, undefined);
+  assert.deepEqual(events.at(-1)[1], { pending: false, expanded: false });
+});
+
+test('在线只核对异步问题时，旧审批明确未投递也要等共享控制核实才能重试', async t => {
+  const approval = { id: 'command', turnId: 'turn', kind: 'approval', title: '确认命令', replySupported: true };
+  const entry = question({ source: 'async-message', skipSupported: false });
+  const pending = Promise.withResolvers();
+  const { app, props, calls, events } = fixture(t, [approval], count => {
+    if (count === 1) return pending.promise;
+    if (count === 2) return { resolved: false, deliveryStatus: 'accepted' };
+    return { resolved: true };
+  });
+  const sending = app.submit('decline');
+  await settled();
+  props.ready = 'async';
+  props.interactions = [entry];
+  await settled();
+  assert.equal(app.active.value.id, entry.id);
+  app.selectOption(1);
+  await app.changeQuestion(1);
+  app.draft.value.text.details = '继续处理';
+
+  pending.reject(Object.assign(new Error('审批未投递'), { outcome: 'not-dispatched' }));
+  await sending; await settled();
+  assert.equal(app.active.value.id, entry.id);
+  assert.equal(app.replyNotice.value, '');
+  assert.equal(app.inactive.value, false);
+
+  await app.selectRequest({ target: { value: approval.id } });
+  assert.equal(app.active.value.id, approval.id);
+  assert.equal(app.checking.value, true);
+  assert.deepEqual(events.at(-1)[1], { pending: true, expanded: false });
+  await app.submit('accept');
+  assert.equal(calls.length, 1, '主动选中待核对的审批也不能投递决定');
+
+  await app.selectRequest({ target: { value: entry.id } });
+  assert.equal(app.question.value.id, 'details');
+  assert.equal(app.draft.value.text.details, '继续处理');
+  assert.deepEqual(events.at(-1)[1], { pending: true, expanded: true });
+  app.advance();
+  await settled();
+  assert.equal(app.active.value.id, approval.id);
+  assert.equal(app.checking.value, true);
+  assert.equal(app.inactive.value, true);
+  assert.deepEqual(events.at(-1)[1], { pending: true, expanded: false });
+  await app.submit('decline');
+  assert.equal(calls.length, 2);
+
+  props.ready = true;
+  props.interactions = [{ ...approval }];
+  await settled();
+  assert.equal(app.replyNotice.value, '审批未投递');
+  assert.equal(app.inactive.value, false);
+  assert.equal(calls.length, 2, '核实后不自动重发审批');
+  await app.submit('decline'); await settled();
+  assert.deepEqual(calls.map(call => [call.url, JSON.parse(call.body)]), [
+    ['/api/threads/isolated-chat/interactions/command', { decision: 'decline' }],
+    ['/api/threads/isolated-chat/interactions/request-1', { answers: { choice: ['排队'], details: ['继续处理'] } }],
+    ['/api/threads/isolated-chat/interactions/command', { decision: 'decline' }],
+  ]);
+  assert.equal(app.active.value, undefined);
+});
+
+test('审批在途时失去回复权限，恢复权限不能把未知结果当成未投递', async t => {
+  const approval = { id: 'command', turnId: 'turn', kind: 'approval', title: '确认命令', replySupported: true, deliveryStatus: null };
+  const pending = Promise.withResolvers();
+  const { app, props, calls, events } = fixture(t, [approval], () => pending.promise);
+  const sending = app.submit('accept');
+  await settled();
+  props.disabled = true;
+  await settled();
+  assert.equal(app.draft.value.busy, true);
+  pending.reject(Object.assign(new Error('审批结果待核对'), { outcome: 'unknown' }));
+  await sending; await settled();
+  assert.equal(app.draft.value.deliveryStatus, 'unknown');
+
+  // 仅恢复权限，原快照的 null 早于这次审批。
+  props.disabled = false;
+  await settled();
+  assert.equal(app.draft.value.busy, false);
+  assert.equal(app.draft.value.deliveryStatus, 'unknown');
+  assert.deepEqual(events.at(-1)[1], { pending: true, expanded: false });
+  await app.submit('decline');
+  assert.deepEqual(calls.map(call => JSON.parse(call.body)), [{ decision: 'accept' }]);
+  props.interactions = [];
+  await settled();
+  assert.equal(app.active.value, undefined);
 });
 
 test('表单必填项留空时可拒绝，明确未投递后可改为填写并确认', async t => {
@@ -1600,11 +1748,11 @@ test('恢复可答后聚焦收起按钮，迟到的拒绝失败不换卡、不�
   assert.deepEqual(JSON.parse(calls[0].body), { decision: 'decline' });
 });
 
-test('审批明确未投递后重试同一决定，原问题的题号、选择和草稿不变', async t => {
+test('审批明确未投递后临时禁用，恢复后手动重试同一决定，原问题的题号、选择和草稿不变', async t => {
   for (const decision of ['decline', 'accept']) {
     const entry = question();
     const approval = { id: 'approval', kind: 'approval', title: '确认操作', replySupported: true };
-    const { app, calls } = fixture(t, [entry, approval], count => {
+    const { app, calls, props } = fixture(t, [entry, approval], count => {
       if (count === 1) throw Object.assign(new Error('审批未投递'), { outcome: 'not-dispatched' });
       return { resolved: true };
     });
@@ -1614,7 +1762,21 @@ test('审批明确未投递后重试同一决定，原问题的题号、选择�
     draft.text.details = '保留第二题草稿';
     for (let attempt = 0; attempt < 2; attempt++) {
       await app.selectRequest({ target: { value: approval.id } });
-      if (attempt) assert.equal(app.replyNotice.value, '审批未投递');
+      if (attempt) {
+        assert.equal(app.replyNotice.value, '审批未投递');
+        props.unavailableReason = '当前连接暂时无法审批';
+        props.interactions = [{ ...entry }, { ...approval }];
+        props.disabled = true;
+        await settled();
+        assert.equal(app.replyNotice.value, props.unavailableReason);
+        await app.submit(decision);
+        assert.equal(calls.length, 1, '禁用期间不投递决定');
+        props.interactions = [{ ...entry }, { ...approval }];
+        props.disabled = false;
+        await settled();
+        assert.equal(app.replyNotice.value, '审批未投递');
+        assert.equal(calls.length, 1, '恢复权限不自动重试');
+      }
       await app.submit(decision);
       await settled();
       assert.equal(app.active.value.id, entry.id);
@@ -1765,6 +1927,34 @@ test('手机提交途中电脑已回答跳过的题，明确未投递后重试�
   assert.equal(calls.length, 2);
   assert.deepEqual(JSON.parse(calls[1].body), { answers });
   assert.equal(app.active.value, undefined);
+});
+
+test('电脑先从完整快照移除在途问题，迟到回执不能恢复卡片或锁住普通输入', async t => {
+  for (const late of [{ resolved: true }, { resolved: false }, { outcome: 'not-dispatched' }]) {
+    const entry = question();
+    const pending = Promise.withResolvers();
+    const { app, props, calls, events } = fixture(t, [entry], () => pending.promise);
+    app.selectOption(0);
+    app.draft.value.text.details = '手机已填写';
+    const sending = app.submit();
+    await settled();
+    const draft = app.replies.drafts[entry.id];
+    assert.equal(draft.busy, true);
+
+    props.interactions = [];
+    await settled();
+    assert.equal(app.replies.drafts[entry.id], undefined);
+    assert.deepEqual(events.at(-1)[1], { pending: false, expanded: false });
+    app.afterClose();
+    if (late.outcome) pending.reject(Object.assign(new Error('电脑已处理'), late));
+    else pending.resolve(late);
+    await sending; await settled();
+    assert.equal(draft.busy, false);
+    assert.equal(app.active.value, undefined);
+    assert.equal(app.draft.value, undefined);
+    assert.deepEqual(events.at(-1)[1], { pending: false, expanded: false });
+    assert.equal(calls.length, 1);
+  }
 });
 
 test('SSE accepted 先于迟到回执不降级，HTTP busy 只随请求结束', async t => {
