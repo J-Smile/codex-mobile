@@ -42,6 +42,7 @@ function installDesktopFixture() {
   const initialFailures = new Set();
   if (params.has('panel-failure')) initialFailures.add('set_workspace_panel');
   if (params.has('workspace-failure')) initialFailures.add('open_workspace');
+  const workspacePanelFailure = params.has('workspace-failure') && params.has('panel-failure');
   if (params.has('autostart-failure')) initialFailures.add('get_autostart');
   if (params.has('status-failure')) initialFailures.add('status');
   const fixture = window.updateFixture = {
@@ -78,6 +79,8 @@ function installDesktopFixture() {
       } else if (command === 'status') failure = fixture.statusError ?? '合成状态读取失败';
       else if (command === 'get_autostart') failure = '合成自启状态读取失败';
       else if (command === 'set_workspace_theme') failure = '合成外观同步失败';
+      else if (workspacePanelFailure && command === 'open_workspace') failure = '合成本机工作区打开失败，请重试。';
+      else if (workspacePanelFailure && command === 'set_workspace_panel') failure = '合成设置面板打开失败，请重试。';
       else if (command === 'start_service') failure = '合成服务启动失败';
       else if (command === 'link_relay_desktop') failure = '合成二维码生成失败';
       else failure = '合成保存失败，请重试。';
@@ -2258,6 +2261,22 @@ try {
   assert.deepEqual(await panelRequests(), [true], '首次打开本机失败后，返回聊天应重试打开本机');
   assert.equal(await workspaceError.textContent(), '');
   results.push({ id: 'HOST-071', scenario: 'initial-local-workspace-failure-mounts-settings-and-allows-keyboard-retry', status: 'passed' });
+
+  await settings.goto(origin + '/?workspace-failure&panel-failure');
+  await settings.locator('#connection-page').waitFor();
+  assert.equal(await workspaceError.isVisible(), true);
+  assert.match(await workspaceError.textContent(), /合成本机工作区打开失败/);
+  assert.match(await workspaceError.textContent(), /设置面板打开失败/);
+  assert.equal(await settings.locator('#open-home[aria-current="page"]').isEnabled(), true);
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'open-chat');
+  assert.equal(errors.length, 0, '设置面板失败不能产生未处理拒绝');
+  await settings.keyboard.press('Enter');
+  await settings.locator('#management').waitFor({ state: 'hidden' });
+  assert.deepEqual(await settings.evaluate(() => window.updateFixture.requests
+    .filter(item => item.command === 'open_workspace').map(item => item.args.target)), ['local', 'local']);
+  assert.deepEqual(await panelRequests(), [true], '双失败只尝试一次面板切换');
+  assert.equal(await workspaceError.textContent(), '');
+  results.push({ id: 'HOST-071-panel', scenario: 'initial-local-and-panel-failure-mounts-settings-and-allows-keyboard-retry', status: 'passed' });
 
   await settings.goto(origin);
   await settings.locator('.boot').waitFor({ state: 'detached' });

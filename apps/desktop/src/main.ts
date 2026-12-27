@@ -469,9 +469,18 @@ async function openWorkspace(destination: { target: 'local'; threadId?: string }
   } catch (error) {
     // 远程失败由宿主通知发起切换的聊天页，保留当前工作区。
     if (destination.target === 'remote') return;
-    workspaceFailed(error);
-    await request('set_workspace_panel', { open: true });
+    let panelError: unknown;
+    try {
+      await request('set_workspace_panel', { open: true });
+    } catch (failure) {
+      panelError = failure;
+    }
     if (element('management').hidden) renderPage('settings');
+    if (panelError) {
+      workspaceFailed(new Error(`${errorMessage(error)}；设置面板打开失败：${errorMessage(panelError)}`));
+    } else {
+      workspaceFailed(error);
+    }
   } finally {
     openingWorkspace.value = false;
     renderWorkspace();
