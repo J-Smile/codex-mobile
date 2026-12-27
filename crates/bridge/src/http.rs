@@ -1692,7 +1692,8 @@ impl Bridge {
                 // 推送回执与聊天流并行；只保留一份最新快照，其他完成记录沿原历史通知补齐。
                 previous=snapshot;
             }
-            // 流已退出，通知收尾期间重连也不再读取这条聊天的目标。
+            // 通知只需已保存的快照，先释放本流的正文和目标订阅。
+            drop(live);
             drop(release_goals);
             // 订阅关闭后仍完成已开始的通知，沿原工作生命周期处理服务退出。
             if let Some(notification) = notification {

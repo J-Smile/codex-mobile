@@ -1061,10 +1061,42 @@ async fn slow_push_does_not_block_next_turn_or_queue_and_survives_stream_close()
     }
     // 不先停止服务，避免全局取消掩盖旧聊天在通知收尾期间的目标重读。
     assert_eq!(app.goals.reconnects.receiver_count(), 1);
+    let mut reader = app.desktop.subscribe(id);
     drop(response);
     tokio::time::timeout(Duration::from_secs(2), app.goals.reconnects.closed())
         .await
         .expect("旧聊天应在慢推送放行前退出目标订阅");
+
+    // 另一位读者仍能收到队列更新，最后一位离开后才由原有闲置检查退订。
+    assert_eq!(
+        reader.borrow().queue.as_ref().unwrap()["messages"][0]["id"],
+        "queued-after-completion"
+    );
+    mock.queues.lock().await.remove(id);
+    mock.broadcasts
+        .send(json!({"method":"thread/queue/changed","params":{"threadId":id}}))
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        reader.wait_for(|view| {
+            view.queue
+                .as_ref()
+                .is_some_and(|queue| queue["messages"] == json!([]))
+        }),
+    )
+    .await
+    .expect("旧事件流关闭不能中断其他读者")
+    .unwrap();
+    assert_eq!(mock.count("thread/unsubscribe").await, 0);
+    drop(reader);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while mock.count("thread/unsubscribe").await == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("慢推送不应阻止无人阅读的聊天退订");
+    assert_eq!(mock.count("thread/unsubscribe").await, 1);
 
     let current = client
         .get(format!("{base}/api/threads/{other}/events"))
