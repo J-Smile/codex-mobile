@@ -803,27 +803,26 @@ async function createGoal(input: GoalInput, onCreated: (threadId: string) => voi
 
 function managedThread(result: { threadId: string; title?: string; pinned?: boolean; read?: boolean; archived?: boolean; deleted?: boolean }) {
   const target = managementThread.value;
+  const current = selectedThread.value;
+  const isCurrent = current?.id === result.threadId;
+  const leaveCurrent = isCurrent && (result.deleted || result.archived || result.read === false);
   const changes: Partial<DesktopThread> = {};
   if (result.archived !== undefined) changes.archived = result.archived;
   if (result.deleted || result.archived !== undefined) removeCatalogThread(result.threadId);
-  if (result.title !== undefined) {
-    changes.title = result.title;
-    updateCatalogThread({ id: result.threadId, title: result.title });
-    if (search.value.trim() && !result.title.toLowerCase().includes(search.value.trim().toLowerCase())) searchCatalog.removeCatalogThread(result.threadId);
-  }
-  if (result.pinned !== undefined) {
-    changes.pinnedIndex = result.pinned ? 1 : undefined;
-    updateCatalogThread({ id: result.threadId, pinnedIndex: changes.pinnedIndex });
-  }
+  if (result.title !== undefined) changes.title = result.title;
+  if (result.pinned !== undefined) changes.pinnedIndex = result.pinned ? 1 : undefined;
   if (result.read !== undefined) updateCatalogThread({ id: result.threadId, isUnread: !result.read });
-  const current = selectedThread.value;
-  if (current?.id === result.threadId) {
-    if (result.deleted || result.archived || result.read === false) {
-      openProjects();
-      selectedId.value = '';
-      selectedThread.value = null;
-      updateAddress('');
-    } else updateThread({ ...current, ...changes });
+  // 正文保留时由 updateThread 一并写入目录，其他聊天只合并回执字段。
+  if (isCurrent && !leaveCurrent) updateThread({ ...current, ...changes });
+  else if (result.title !== undefined || result.pinned !== undefined) updateCatalogThread({ id: result.threadId, ...changes });
+  if (result.title !== undefined && search.value.trim() && !result.title.toLowerCase().includes(search.value.trim().toLowerCase())) {
+    searchCatalog.removeCatalogThread(result.threadId);
+  }
+  if (leaveCurrent) {
+    openProjects();
+    selectedId.value = '';
+    selectedThread.value = null;
+    updateAddress('');
   }
   // 通知打断后可能已重开同一聊天。返回列表时为新面板保留目标，已确认删除的聊天除外。
   if (target?.id === result.threadId) {

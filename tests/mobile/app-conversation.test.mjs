@@ -660,6 +660,53 @@ test('搜索推送更新后移出管理目标，保留最后的名称和置顶�
   assert.equal(app.managementThread.value.pinnedIndex, undefined);
 });
 
+test('当前聊天改名每个目录只写一次，移出搜索前同步新名，重开的面板保留搜索行字段', t => {
+  const app = fixture(t, assert.fail);
+  const current = { id: 'child', title: '旧词 正文', updatedAt: 10, pinnedIndex: 3 };
+  const row = { id: current.id, title: '旧词 目录', isUnread: true, pinnedIndex: 0 };
+  app.selectedThread.value = current;
+  app.threads.value = [row];
+  app.archiveCatalog.threads.value = [{ ...row, archived: true }];
+  app.searchOpen.value = true;
+  app.search.value = '旧词';
+  app.searchCatalog.threads.value = [row];
+  app.manageFromList(row, assert.fail);
+  app.closeManagement();
+  app.manageFromList(row, assert.fail);
+  const latest = { ...row, updatedAt: 20 };
+  app.searchCatalog.threads.value = [latest];
+  const titles = [];
+  t.after(watch(app.searchCatalog.threads, rows => titles.push(rows[0]?.title), { flush: 'sync' }));
+  const writes = [app.normalCatalog, app.archiveCatalog, app.searchCatalog].map(catalog => t.mock.method(catalog, 'updateCatalogThread'));
+
+  const title = '新名称';
+  app.managedThread({ threadId: current.id, title });
+  assert.deepEqual(writes.map(write => write.mock.callCount()), [1, 1, 1]);
+  assert.deepEqual(app.selectedThread.value, { ...current, title });
+  assert.deepEqual(app.threads.value, [{ ...row, ...current, title }]);
+  assert.deepEqual(app.archiveCatalog.threads.value, [{ ...row, ...current, archived: true, title }]);
+  assert.deepEqual(titles, [title, undefined]);
+  assert.deepEqual(app.managementThread.value, { ...latest, title });
+});
+
+test('当前聊天置顶和取消置顶各写一次并各自刷新，保留目录行序和独有字段', t => {
+  const app = fixture(t, assert.fail);
+  const other = { id: 'other', title: '另一聊天' };
+  const current = app.selectedThread.value;
+  const catalogs = [app.normalCatalog, app.archiveCatalog, app.searchCatalog];
+  for (const catalog of catalogs) catalog.threads.value = [other, { id: current.id, title: '目录旧名', updatedAt: 5 }];
+  const writes = catalogs.map(catalog => t.mock.method(catalog, 'updateCatalogThread'));
+  const refreshes = catalogs.map(catalog => t.mock.method(catalog, 'refresh'));
+  for (const pinned of [true, false]) {
+    app.managedThread({ threadId: current.id, pinned });
+    const updated = { ...current, pinnedIndex: pinned ? 1 : undefined };
+    assert.deepEqual(app.selectedThread.value, updated);
+    for (const catalog of catalogs) assert.deepEqual(catalog.threads.value, [other, { ...updated, updatedAt: 5 }]);
+  }
+  assert.deepEqual(writes.map(write => write.mock.callCount()), [2, 2, 2]);
+  for (const refresh of refreshes) assert.deepEqual(refresh.mock.calls.map(call => call.arguments), [[true], [true]]);
+});
+
 for (const [label, title, shouldRemain] of [
   ['不匹配时移除 A', '新词 A', false],
   ['匹配时保留 A', '旧词 新词 A', true],
@@ -729,6 +776,8 @@ for (const [label, title, expectedIds] of [
     });
     app.managedThread({ threadId: a.id, title });
     assert.equal(app.managementOpen.value, true);
+    assert.deepEqual(app.threads.value, [{ ...a, title }, b]);
+    assert.equal(app.selectedThread.value.title, b.title);
     assert.equal(app.managementThread.value.id, b.id);
     assert.equal(app.managementThread.value.title, b.title);
     assert.deepEqual(ids(app.searchCatalog.threads.value), expectedIds);
