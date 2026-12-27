@@ -1418,6 +1418,35 @@ try {
         assert.deepEqual(state.windows.slice(normalReturnStart).map(entry => [entry.projectId, entry.archived, entry.query, entry.unassigned]), [
           ['old', false, '', false],
         ], '返回普通列表只重开原项目目录订阅');
+
+        // 原项目往返验完后，单独从空归档切到全部项目。
+        await page.keyboard.press('Enter');
+        await returnArchive.waitFor();
+        await projectFilter.press('Enter');
+        await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button').filter({ hasText: '空项目' }).click();
+        await page.locator('.project-filter:focus').waitFor();
+        await list.getByText('没有已归档聊天', { exact: true }).waitFor();
+        const emptyArchiveStart = state.windows.length;
+        await page.keyboard.press('Tab');
+        assert.ok(await allProjects.evaluate(button => button === document.activeElement), '从归档空项目筛选进入查看全部项目');
+        try {
+          await page.keyboard.down('Enter');
+          await firstRow.getByText(archivedRows[0].title, { exact: true }).waitFor();
+          assert.ok(await projectFilter.evaluate(button => {
+            const box = button.getBoundingClientRect();
+            return button === document.activeElement && button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+          }), '键盘查看全部归档后回焦项目筛选且原位能点中');
+          await page.keyboard.down('Enter');
+        } finally { await page.keyboard.up('Enter'); }
+        assert.equal(await projectFilter.getAttribute('aria-expanded'), 'false', '按住 Enter 不重开归档项目筛选');
+        assert.equal(await projectFilter.innerText(), '全部项目');
+        await returnArchive.press('Enter');
+        await list.getByText('隔离聊天 451', { exact: true }).waitFor();
+        await statusBar.getByText('待同步', { exact: true }).waitFor({ state: 'detached' });
+        assert.equal(await projectFilter.innerText(), '历史项目');
+        assert.deepEqual(state.windows.slice(emptyArchiveStart).map(entry => [entry.projectId, entry.archived, entry.query, entry.unassigned]), [
+          [null, true, '', false], ['old', false, '', false],
+        ], '仅归档切到全部项目，返回普通列表仍只订阅一次历史项目');
       } else {
         const sendNotification = threadId => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'codex-open-thread', threadId } }));
         const waitForNotifiedChat = title => page.waitForFunction(expected => {
