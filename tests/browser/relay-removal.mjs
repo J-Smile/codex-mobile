@@ -129,6 +129,52 @@ async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false)
   } finally { await context.close(); sourceDesktopId = undefined; }
 }
 
+async function verifySameNameDesktop(browser, viewport) {
+  const [a, b] = ['a'.repeat(64), 'b'.repeat(64)];
+  sourceDesktopId = undefined;
+  desktops = [{ id: a, name: '同名电脑', online: true }, { id: b, name: '同名电脑', online: true }];
+  const labels = ['同名电脑 · aaaaaaaa', '同名电脑 · bbbbbbbb'];
+  const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
+  const page = await context.newPage();
+  page.on('pageerror', error => errors.push(String(error)));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const selectionKey = 'codex-mobile-active-desktop:synthetic-account';
+  try {
+    await page.goto(origin);
+    await page.getByRole('button', { name: `移除 ${labels[0]}`, exact: true }).waitFor();
+    assert.deepEqual(await page.locator('.relay-device-choice strong').allTextContents(), labels);
+    await page.getByRole('button', { name: `移除 ${labels[1]}`, exact: true }).click();
+    await page.getByText(`从云账号移除「${labels[1]}」后，所有客户端都将断开这台电脑，它也不能再访问账号中的其他电脑。再次访问时需要重新扫码绑定。电脑上的聊天和文件保留。`, { exact: true }).waitFor();
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    await page.evaluate(async ({ rows, selectionKey }) => {
+      await new Promise((resolve, reject) => {
+        const open = indexedDB.open('codex-mobile-relay:synthetic-account');
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction('desktops', 'readwrite');
+          for (const { id, name } of rows) tx.objectStore('desktops').put({
+            id, name, publicKey: id, phone: { publicKey: new Uint8Array(32), secretKey: new Uint8Array(32) },
+          });
+          tx.oncomplete = () => { db.close(); resolve(); };
+          tx.onabort = () => reject(tx.error);
+        };
+      });
+      localStorage.setItem(selectionKey, rows[0].id);
+    }, { rows: desktops, selectionKey });
+    await page.reload();
+    await page.getByText(labels[0], { exact: true }).waitFor();
+    await page.getByRole('button', { name: '切换电脑', exact: true }).click();
+    const sheet = page.getByRole('dialog', { name: '切换电脑' });
+    assert.deepEqual(await sheet.locator('.relay-device-choice strong').allTextContents(), labels);
+    assert.equal(await sheet.getByRole('button', { name: labels[0], exact: true }).getAttribute('aria-current'), 'true');
+    results.push({ id: 'UI172-1', viewport, sameNameDesktopLabels: labels, passed: true });
+  } finally {
+    await context.close();
+    sourceDesktopId = undefined;
+  }
+}
+
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
 try {
@@ -398,6 +444,7 @@ try {
     await verifyOfflineDesktop(browser, viewport);
     results.push({viewport,passed:true,removes,offlineSelection:true});
   }
+  for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }, { width: 874, height: 402 }]) await verifySameNameDesktop(browser, viewport);
   const desktopViewport = { width: 1440, height: 900 };
   await verifyOfflineDesktop(browser, desktopViewport, true);
   results.push({ id: 'RELAY-010', viewport: desktopViewport, passed: true, desktopWorkspace: true });

@@ -13,6 +13,11 @@ export interface AccountDirectory {
   desktops: { id: string; name: string; online: boolean; publicKey?: string }[];
 }
 
+export function formatDesktopName(name: string, id: string, desktops: readonly { id: string; name: string }[]) {
+  if (!desktops.some(desktop => desktop.id !== id && desktop.name === name)) return name;
+  return `${name} · ${id.slice(0, 8)}`;
+}
+
 export async function readAccount(signal?: AbortSignal): Promise<AccountDirectory | undefined> {
   const response = await fetch(accountPath, { cache: 'no-store', signal });
   if (response.status === 401) return;

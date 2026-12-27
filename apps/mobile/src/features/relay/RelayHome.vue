@@ -15,7 +15,7 @@ import DesktopPicker, { preventRepeatedPickerEnter } from './DesktopPicker.vue';
 import RelayServerLatency from './RelayServerLatency.vue';
 import RelayWelcomePreview from './RelayWelcomePreview.vue';
 import { requestDesktopApproval } from './desktopApproval';
-import { accountChangeKey, accountPath, readAccount, type AccountDirectory, forgetDesktop, grantDesktopAccess, linkDesktop, loadDesktops, readPairingInvitation, removeAccountDesktop, saveDesktop, type Desktop, type PairingInvitation, type PairingTarget } from './devices';
+import { accountChangeKey, accountPath, formatDesktopName, readAccount, type AccountDirectory, forgetDesktop, grantDesktopAccess, linkDesktop, loadDesktops, readPairingInvitation, removeAccountDesktop, saveDesktop, type Desktop, type PairingInvitation, type PairingTarget } from './devices';
 import { createPasskey, signInWithPasskey, signUpWithPasskey, supportsPasskeys } from './passkeys';
 import { useRelayLatency } from './useRelayLatency';
 import { useDesktopAccess } from './useDesktopAccess';
@@ -80,13 +80,17 @@ const deviceRows = computed(() => {
     status: statusKnown.value ? (online ? '在线' : '离线') : '状态未知',
   }));
 });
+function desktopLabel(id: string, name: string) {
+  const desktops = account.value?.desktops.filter(device => device.id !== account.value?.sourceDesktopId) || [];
+  return formatDesktopName(name, id, desktops);
+}
 const desktopPickerMessage = computed(() => {
   const message = error.value || accountError.value;
   if (message || active.value) return message;
   const id = new URL(location.href).searchParams.get('desktop');
   const target = account.value?.desktops.find(item => item.id === id);
   if (!target || connectionDesktops.value.some(item => item.id === id)) return '';
-  return `请在已配对的手机上打开 Codex Mobile，同步「${target.name}」的互访权限。`;
+  return `请在已配对的手机上打开 Codex Mobile，同步「${desktopLabel(target.id, target.name)}」的互访权限。`;
 });
 const desktopStatus = computed(() => {
   const row = account.value?.desktops.find(item => item.id === active.value?.id);
@@ -418,7 +422,7 @@ async function add(value: string | PairingInvitation = link.value, confirmed = f
     if (invitation.version === 2) {
       approvalRequest = new AbortController();
       await requestDesktopApproval(invitation, desktop.phone, name, approvalRequest.signal, code => {
-        approval.value = { name: desktop.name, code };
+        approval.value = { name: desktopLabel(desktop.id, desktop.name), code };
       });
     } else {
       if (invitation.version === 3) {
@@ -679,7 +683,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <App v-if="active" ref="workspaceApp" :initial-session="initialSession" :desktop-workspace="desktopWorkspace" :desktop-name="active.name" :desktop-status="desktopStatus" :device-picker-open="pickerOpen || scanOpen || !!binding || pairing" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened" />
+  <App v-if="active" ref="workspaceApp" :initial-session="initialSession" :desktop-workspace="desktopWorkspace" :desktop-name="desktopLabel(active.id, active.name)" :desktop-status="desktopStatus" :device-picker-open="pickerOpen || scanOpen || !!binding || pairing" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened" />
   <main v-else-if="!desktopWorkspace" class="login-screen relay-entry" :class="{ 'relay-welcome': showingWelcome, 'relay-directory': account }">
     <section class="login-card relay-card">
       <header class="relay-intro">
@@ -705,7 +709,7 @@ onUnmounted(() => {
             <div class="relay-device-list">
               <RelayDeviceRow v-for="{ id, name, paired, online, status } in deviceRows" :key="id"
                 :access-state="paired && accessState(paired)"
-                :name="name" :paired="!!paired" :online="online" :status="status" :latency="desktopLatency.get(id)" :disabled="changingAccount || pairing || !!removing"
+                :name="desktopLabel(id, name)" :paired="!!paired" :online="online" :status="status" :latency="desktopLatency.get(id)" :disabled="changingAccount || pairing || !!removing"
                 :confirm-removal="remove === id" :removing="removing" @select="selectDesktop({ id, name }, paired)"
                 @toggle-removal="toggleRemoval(id, $event)" @cancel-removal="cancelRemoval" @forget="paired && forget(paired)" @remove-account="removeFromAccount(id)" />
             </div>
@@ -766,7 +770,7 @@ onUnmounted(() => {
   <NativeSheet v-else-if="account || binding" :open="pickerOpen || !!binding" :labelledby="binding ? 'binding-title' : 'desktop-picker-title'" panel-class="settings-modal app-settings"
     @keydown.enter="active && !binding && preventRepeatedPickerEnter($event)" @close="closePicker">
     <template v-if="binding">
-      <div class="modal-heading"><h2 id="binding-title">绑定「{{ binding?.name }}」</h2><button class="icon-button" type="button" aria-label="取消绑定" @click="closePicker"><Close /></button></div>
+      <div class="modal-heading"><h2 id="binding-title">绑定「{{ binding && desktopLabel(binding.id, binding.name) }}」</h2><button class="icon-button" type="button" aria-label="取消绑定" @click="closePicker"><Close /></button></div>
       <p class="relay-binding-description">绑定到{{ accountLabel || '你的账号' }}后，手机可以访问这台电脑，账号中的电脑也可以互相访问对话和文件。</p>
       <p class="muted">仅绑定你信任的电脑。之后可在手机的电脑列表中移除，立即撤销双向访问。</p>
       <button class="primary-button relay-primary" type="button" @click="binding && add(binding, true)">确认绑定并允许互访</button>
@@ -781,7 +785,7 @@ onUnmounted(() => {
       <div v-if="deviceRows.length" class="relay-device-list">
         <RelayDeviceRow v-for="{ id, name, paired, online, status } in deviceRows" :key="id"
           :access-state="paired && accessState(paired)"
-          :name="name" :paired="!!paired" :online="online" :status="status" :latency="desktopLatency.get(id)" :current="id === active?.id"
+          :name="desktopLabel(id, name)" :paired="!!paired" :online="online" :status="status" :latency="desktopLatency.get(id)" :current="id === active?.id"
           :disabled="pairing || changingAccount || !!removing" :confirm-removal="remove === id" :removing="removing"
           @select="selectDesktop({ id, name }, paired)" @toggle-removal="toggleRemoval(id, $event)" @cancel-removal="cancelRemoval"
           @forget="paired && forget(paired)" @remove-account="removeFromAccount(id)" />
@@ -792,7 +796,7 @@ onUnmounted(() => {
           <button class="primary-button relay-primary" type="button" :disabled="pairing || changingAccount || !!removing" :aria-busy="pairing"
             @keydown.enter="preventRepeatedPickerEnter" @click="scanOpen = true">
             <Loading v-if="pairing" class="is-spin" aria-hidden="true" /><FullScreen v-else aria-hidden="true" />
-            {{ pairing ? '正在连接电脑…' : pairingTarget ? '扫码配对「' + pairingTarget.name + '」' : '扫码添加电脑' }}
+            {{ pairing ? '正在连接电脑…' : pairingTarget ? '扫码配对「' + desktopLabel(pairingTarget.id, pairingTarget.name) + '」' : '扫码添加电脑' }}
           </button>
           <details class="relay-link-disclosure">
             <summary>使用连接链接<ArrowDown aria-hidden="true" /></summary>

@@ -11,6 +11,7 @@ import { relayLinkAccountError } from '../../apps/mobile/src/features/conversati
 import { RelayConnection } from '../../apps/mobile/src/features/relay/connection.ts';
 import { useDesktopAccess } from '../../apps/mobile/src/features/relay/useDesktopAccess.ts';
 import { useRelayLatency } from '../../apps/mobile/src/features/relay/useRelayLatency.ts';
+import { formatDesktopName } from '../../apps/mobile/src/features/relay/devices.ts';
 
 function relayScriptAst(component) {
   const source = fs.readFileSync(new URL(`../../apps/mobile/src/features/relay/${component}.vue`, import.meta.url), 'utf8');
@@ -19,7 +20,7 @@ function relayScriptAst(component) {
 }
 
 const ast = relayScriptAst('RelayHome');
-const methods = ['initialize', 'retryInitialization', 'updateVisibility', 'attachDesktop', 'switchRemote', 'choose', 'directoryUrl', 'closePicker', 'openPicker', 'notifiedThreadOpened',
+const methods = ['desktopLabel', 'initialize', 'retryInitialization', 'updateVisibility', 'attachDesktop', 'switchRemote', 'choose', 'directoryUrl', 'closePicker', 'openPicker', 'notifiedThreadOpened',
   'selectDesktop', 'scanForDesktop', 'closeScan', 'resetPairingTarget', 'incomingLink', 'add', 'removeFromAccount', 'signOut'];
 const actionsSource = stripTypeScriptTypes(ast.statements.filter(node => ts.isFunctionDeclaration(node) ? methods.includes(node.name?.text)
   : ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => ['connectionDesktops', 'desktopPickerMessage', 'desktopStatus', 'pairingSession'].includes(entry.name.getText(ast))))
@@ -37,6 +38,18 @@ const pickerActions = stripTypeScriptTypes(pickerAst.statements.filter(node => {
   if (ts.isFunctionDeclaration(node)) return ['cancelRetry', 'refresh', 'receive'].includes(node.name?.text);
   return ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && node.expression.expression.getText(pickerAst) === 'watch';
 }).map(node => node.getText(pickerAst)).join('\n'));
+
+test('同名电脑仅附稳定短标识，唯一名称保留原文案', () => {
+  const desktops = [
+    { id: 'a'.repeat(64), name: '同名电脑' },
+    { id: 'b'.repeat(64), name: '同名电脑' },
+    { id: 'c'.repeat(64), name: '唯一电脑' },
+  ];
+  assert.equal(formatDesktopName(desktops[0].name, desktops[0].id, desktops), '同名电脑 · aaaaaaaa');
+  assert.equal(formatDesktopName(desktops[1].name, desktops[1].id, desktops), '同名电脑 · bbbbbbbb');
+  assert.equal(formatDesktopName(desktops[2].name, desktops[2].id, desktops), '唯一电脑');
+  assert.equal(formatDesktopName('同名电脑', desktops[0].id, [desktops[0]]), '同名电脑');
+});
 
 test('只有可见列表和显示延迟的电脑参与测速，互访同步和失败提示不抢占探测', () => {
   const setup = ast.statements.find(node => ts.isVariableStatement(node) && node.getText(ast).includes('useRelayLatency('));
@@ -516,7 +529,7 @@ function pickerFixture(t, { hidden = false, computers } = {}) {
   const document = Object.assign(new EventTarget(), { hidden });
   const window = new EventTarget();
   const requests = [];
-  const bindings = { props, document, window, watch, computed, ref, shallowRef, navigateDesktopHost: path => requests.push(path) };
+  const bindings = { props, document, window, watch, computed, ref, shallowRef, formatDesktopName, navigateDesktopHost: path => requests.push(path) };
   const refresh = scope.run(() => new Function(...Object.keys(bindings), pickerActions + '\nreturn refresh;')(...Object.values(bindings)));
   return {
     props, requests, document, window, refresh,
@@ -651,7 +664,7 @@ function fixture(url, pairedIds = ['current', 'previous'], pairingBindings) {
     controller: {}, register: async () => { throw new Error('已有控制器时不应阻塞进入聊天'); },
   });
   const desktopWorkspace = new URL(url).searchParams.get('workspace') === 'desktop';
-  const bindings = { ...state, computed, nextTick, location, history, props: { desktopWorkspace }, workspaceIdentity: desktopWorkspace ? {} : undefined,
+  const bindings = { ...state, computed, nextTick, formatDesktopName, location, history, props: { desktopWorkspace }, workspaceIdentity: desktopWorkspace ? {} : undefined,
     window: { isSecureContext: true }, navigator: { serviceWorker: worker },
     request: async path => { sessions.push([state.active.value.id, path]); return sessionReplies.shift() ?? { capabilities: {} }; },
     selectionKey: id => 'active:' + id, localStorage: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key) },
