@@ -1546,9 +1546,37 @@ test('旧回调不干扰新听写的停止计时，结束超时后回焦和关�
   assert.equal(notice.value, timeoutNotice);
   assert.ok(vm.runInNewContext(canDismiss, bindings));
   assert.equal(imageNotice(), '图片格式错误');
-  vm.runInNewContext(dismiss, bindings);
-  assert.equal(notice.value, '');
-  assert.equal(imageNotice(), '图片格式错误');
+  const close = new EventTarget();
+  const document = { activeElement: close };
+  const focused = [];
+  const microphone = { focus: options => focused.push(['麦克风', options.preventScroll]) };
+  const plus = { focus: options => focused.push(['加号', options.preventScroll]) };
+  const voiceButton = { value: microphone };
+  assert.match(app, /<button[^>]*ref="voiceButton"[^>]*class="voice-button /);
+  const onDismiss = vm.runInNewContext(selectScript(appScript, [], [dismiss]) + '\n' + dismiss, {
+    ...bindings, document, voiceButton, composerPlus: { value: plus },
+  });
+  close.addEventListener('click', onDismiss);
+
+  function dismissNotice(detail) {
+    voice.error.value = timeoutNotice;
+    close.dispatchEvent(Object.assign(new Event('click'), { detail }));
+    assert.equal(notice.value, '');
+    assert.equal(imageNotice(), '图片格式错误');
+  }
+  dismissNotice(0);
+  voiceButton.value = undefined;
+  dismissNotice(0);
+  voiceButton.value = { ...microphone, disabled: true };
+  dismissNotice(0);
+  assert.deepEqual(focused, [['麦克风', true], ['加号', true], ['加号', true]]);
+
+  voiceButton.value = microphone;
+  dismissNotice(1);
+  document.activeElement = plus;
+  dismissNotice(0);
+  assert.equal(focused.length, 3, '触控或已主动移焦时不抢焦点');
+  assert.equal(instances.length, 2);
   assert.equal(first.aborts, 0);
   assert.equal(second.aborts, 1);
   assert.equal(draft(), 'A 初始草稿 第一段 第二段');

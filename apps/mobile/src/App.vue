@@ -368,6 +368,7 @@ const controlSpring = computed(() => reduceMotion.value
   ? { duration: 0 } : { type: 'spring' as const, visualDuration: .22, bounce: .12 });
 const closedComposerMenu = computed(() => ({ opacity: 0, y: reduceMotion.value ? 0 : 8, scale: reduceMotion.value ? 1 : .97 }));
 const composerPlus = ref<HTMLButtonElement>();
+const voiceButton = ref<HTMLButtonElement>();
 const chatMenu = ref(false);
 const desktopPanelMedia = props.desktopWorkspace ? matchMedia('(min-width: 1180px)') : undefined;
 const wideDesktop = ref(desktopPanelMedia?.matches ?? false);
@@ -928,6 +929,15 @@ watch([composerMenu, chatMenu], ([composerOpen, chatOpen], _, cleanup) => {
   observer.observe(menu);
   cleanup(() => observer.disconnect());
 }, { flush: 'post' });
+
+function dismissVoiceError(event: MouseEvent) {
+  if (event.detail === 0 && event.currentTarget === document.activeElement) {
+    const microphone = voiceButton.value;
+    const target = microphone && !microphone.disabled ? microphone : composerPlus.value;
+    target?.focus({ preventScroll: true });
+  }
+  voice.error.value = '';
+}
 
 function toggleVoice() {
   if (voice.busy.value) voice.stop();
@@ -2962,7 +2972,7 @@ onUnmounted(() => {
               :aria-activedescendant="inline ? contextPicker?.activeOption : undefined" :aria-autocomplete="desktopWorkspace ? 'list' : undefined"
               @blur="shortcuts.dismiss" @click="shortcuts.dismiss(); voice.clear(); composer?.focus()" @focus="voice.cancel" @beforeinput="voice.clear" @compositionstart="voice.clear(); markDraftEdited()" @paste="pasteImages" @update:model-value="onComposerInput" @keydown="onKeydown" />
             <p v-if="attachments.error.value || imageErrors" class="image-upload-error" role="alert">{{ attachments.error.value || '有图片尚未上传，请重试或移除后发送。' }}</p>
-            <div v-if="voiceNotice" :class="['voice-notice', { 'voice-error': !!voice.error.value }]" role="status"><span v-if="voice.busy.value" class="voice-dot"></span><span>{{ voiceNotice }}</span><button v-if="voice.error.value" type="button" class="voice-dismiss" aria-label="关闭语音提示" @click="voice.error.value = ''"><Close /></button></div>
+            <div v-if="voiceNotice" :class="['voice-notice', { 'voice-error': !!voice.error.value }]" role="status"><span v-if="voice.busy.value" class="voice-dot"></span><span>{{ voiceNotice }}</span><button v-if="voice.error.value" type="button" class="voice-dismiss" aria-label="关闭语音提示" @click="dismissVoiceError"><Close /></button></div>
           </div>
           <div ref="toolbar" class="composer-toolbar" @mousedown.prevent="shortcuts.dismiss">
             <div class="composer-left">
@@ -2975,7 +2985,7 @@ onUnmounted(() => {
               <ModelSettings ref="modelPicker" :desktop="desktopWorkspace" :key="draftKey" v-model:selection="modelSelection"
                 :thread="selectedThread" :new-thread="newChat" :refresh="previewRefresh" :sending="sending"
                 :connected="!!capabilities.modelSelection && composerConnected" />
-              <button v-if="!voiceInMenu" type="button" class="voice-button icon-button" :class="{ recording: voice.busy.value }" :aria-label="voiceButtonLabel" :aria-pressed="voice.busy.value" :disabled="sending" @click="toggleVoice"><Close v-if="voice.phase.value === 'starting' || voice.phase.value === 'stopping'" /><VideoPause v-else-if="voice.phase.value === 'listening'" /><component v-else :is="desktopWorkspace ? Mic : Microphone" /></button>
+              <button v-if="!voiceInMenu" ref="voiceButton" type="button" class="voice-button icon-button" :class="{ recording: voice.busy.value }" :aria-label="voiceButtonLabel" :aria-pressed="voice.busy.value" :disabled="sending" @click="toggleVoice"><Close v-if="voice.phase.value === 'starting' || voice.phase.value === 'stopping'" /><VideoPause v-else-if="voice.phase.value === 'listening'" /><component v-else :is="desktopWorkspace ? Mic : Microphone" /></button>
               <ComposerSendButton :key="draftKey" :action="composerAction" :desktop="desktopWorkspace"
                 :choice="view === 'chat' && shouldQueue && hasMessage && !!capabilities.queueStart && !queueBusy && !stopping"
                 @stop="stopTurn" @send="send" />
