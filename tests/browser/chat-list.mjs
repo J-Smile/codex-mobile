@@ -313,12 +313,14 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
 try {
-  for (const { entry = 'mobile', hasTouch = entry === 'mobile', shortCatalog = false, ...viewport } of [
+  for (const { entry = 'mobile', hasTouch = entry === 'mobile', shortCatalog = false, firstPageRetry = false, ...viewport } of [
     { width: 320, height: 360, shortCatalog: true }, { width: 932, height: 240, entry: 'pc', shortCatalog: true },
     { width: 880, height: 210, entry: 'desktop', shortCatalog: true },
     { width: 881, height: 210, entry: 'desktop', hasTouch: true, shortCatalog: true },
     { width: 402, height: 874 }, { width: 874, height: 402 }, { width: 568, height: 320 },
     { width: 1366, height: 768, entry: 'pc' }, { width: 1280, height: 900, entry: 'desktop' },
+    { width: 390, height: 844, firstPageRetry: true }, { width: 1440, height: 900, entry: 'pc', firstPageRetry: true },
+    { width: 1280, height: 800, entry: 'desktop', firstPageRetry: true },
   ]) {
     const desktop = entry === 'desktop';
     // 短横屏同时验证归档补页，其他尺寸保留原有的单页归档。
@@ -333,10 +335,50 @@ try {
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     const result = { viewport, entry, desktop, status: 'passed', requests: state.windows };
     try {
+      if (firstPageRetry) state.pageGate = Promise.withResolvers();
       await page.goto(origin + (desktop ? '/?workspace=desktop&client=native' : '/'));
       const list = page.locator('.navigation-pane .browser-list');
       const firstRow = list.locator('.browser-thread').first();
       const footer = page.locator('.navigation-footer');
+      if (firstPageRetry) {
+        const retry = list.getByRole('button', { name: '重试', exact: true });
+        const label = page.locator('.navigation-pane .catalog-label');
+        for (const archived of [false, true]) {
+          if (archived) {
+            state.pageGate = Promise.withResolvers();
+            await page.getByRole('button', { name: '已归档', exact: true }).press('Enter');
+          }
+          state.pageGate.resolve(false);
+          await retry.waitFor();
+          assert.equal(await label.innerText(), archived ? '已归档' : '最近活动');
+          await retry.focus();
+          for (const recover of [false, true]) {
+            state.pageGate = Promise.withResolvers();
+            await page.keyboard.down('Enter');
+            await retry.waitFor({ state: 'detached' });
+            await list.getByText('正在读取聊天…', { exact: true }).waitFor();
+            await page.keyboard.down('Enter');
+            assert.ok(await label.evaluate(el => el === document.activeElement), '首页重试等待时焦点在当前目录状态');
+            state.pageGate.resolve(recover);
+            if (recover) await firstRow.waitFor();
+            else await retry.waitFor();
+            await page.keyboard.down('Enter');
+            await page.keyboard.up('Enter');
+            assert.ok(await label.evaluate(el => el === document.activeElement), '首页再失败或恢复后，按住 Enter 仍停在目录状态');
+            if (!recover) {
+              await page.keyboard.press('Tab');
+              assert.ok(await retry.evaluate(el => el === document.activeElement), '再失败后从目录状态按 Tab 继续重试');
+            }
+          }
+        }
+        const requests = state.calls.filter(call => call.path === '/api/events')
+          .map(call => Object.fromEntries(new URLSearchParams(call.query))).filter(params => params.scope === 'catalog');
+        const normal = { scope: 'catalog', parts: '1', window: 'recent', limit: '50' };
+        const archive = { ...normal, archived: 'true', window: '1' };
+        assert.deepEqual(requests, [normal, normal, normal, archive, archive, archive], '两个目录各首读一次、重试两次，持键不改范围或增加订阅');
+        assert.equal(state.threadStreams, 0, '首页重试和恢复后按住 Enter 不打开聊天');
+        continue;
+      }
       await firstRow.waitFor();
       async function checkDirectoryTargets(safe) {
         const listBox = await list.boundingBox();
