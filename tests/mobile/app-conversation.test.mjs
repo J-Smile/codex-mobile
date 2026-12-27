@@ -340,6 +340,35 @@ test('历史窗口补文件数时不读取更早的轮次 ID，部分轮按条�
   assert.equal(cached[981].items[0].text, '原文');
 });
 
+test('无缓存首屏复用唯一轮次数组，追加正文不回写原快照', t => {
+  const app = fixture(t, assert.fail);
+  app.selectedId.value = 'parent';
+  const frame = snapshot(4, 6, 'before-4');
+  frame.turns[2].items = [{ id: 'answer', type: 'agentMessage', text: '开' }];
+  app.applySnapshot(frame, true);
+  assert.equal(app.turns.value, frame.turns);
+  assert.equal(app.historyCursor.value, 'before-4');
+  assert.equal(app.arrivingTurns.size, 0);
+  app.applyUpdate({ connection: 'live', textAppends: [{ turnId: 'turn-6', itemId: 'answer', offset: 1, text: '始' }] });
+  assert.equal(app.turns.value[2].items[0].text, '开始');
+  assert.equal(frame.turns[2].items[0].text, '开');
+});
+
+test('无缓存首屏的重复轮次保留顺序并合并局部正文', t => {
+  const app = fixture(t, assert.fail);
+  app.selectedId.value = 'parent';
+  const frame = snapshot(4, 6, 'before-4');
+  const [first, middle, last] = frame.turns;
+  const prompt = { id: 'prompt', type: 'userMessage', text: '问题' };
+  const answer = { id: 'answer', type: 'agentMessage', text: '修订' };
+  middle.items = [prompt, { ...answer, text: '原文' }];
+  const partial = { ...middle, itemsPartial: true, items: [answer] };
+  app.applySnapshot({ ...frame, turns: [first, partial, middle, last] }, true);
+  assert.deepEqual(ids(app.turns.value), ids(frame.turns));
+  assert.deepEqual(app.turns.value[1].items, [prompt, answer]);
+  assert.equal(app.turns.value[1].itemsPartial, false);
+});
+
 test('快照长度和首尾轮次一样，中间重复或换序仍按已有顺序去重', t => {
   const app = fixture(t, assert.fail);
   app.selectedId.value = 'parent';

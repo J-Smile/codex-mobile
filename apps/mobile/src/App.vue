@@ -1971,6 +1971,11 @@ function applySnapshot(snapshot: StreamSnapshot, initial = false) {
     for (let i = 0; i < snapshot.turns.length; i++) {
       merged[start + i] = mergeTurn(cached[start + i]!, snapshot.turns[i]!);
     }
+  } else if (initial && !cached.length) {
+    // 首窗没有旧正文要合并，只有重复轮次需要按原顺序合并条目。
+    const ids = new Set<string>();
+    for (const turn of snapshot.turns) ids.add(turn.id);
+    merged = ids.size === snapshot.turns.length ? snapshot.turns : mergeTurns(cached, snapshot.turns);
   } else merged = mergeTurns(cached, snapshot.turns);
   const added = merged.length - cached.length;
   const markArrivals = !initial && snapshot.connection === 'live' && added > 0;
