@@ -2874,7 +2874,8 @@ onUnmounted(() => {
           <button v-if="loginFailureStatus !== 401" type="button" class="primary-button" @click="initializeConnection()">重试连接</button>
         </div>
         <template v-else>
-          <button type="button" class="primary-button scan-entry" :disabled="loggingIn" @click="scanOpen = true"><FullScreen aria-hidden="true" />扫码连接</button>
+          <button type="button" class="primary-button scan-entry" :disabled="loggingIn"
+            @keydown.enter="preventRepeatedPickerEnter" @click="scanOpen = true"><FullScreen aria-hidden="true" />扫码连接</button>
           <form class="desktop-key-form" :aria-busy="loggingIn" @submit.prevent="login()">
             <label for="pair-key">连接密钥</label>
             <input id="pair-key" v-model="loginKey" type="password" autocomplete="off" placeholder="粘贴桌面密钥" :readonly="loggingIn" :aria-invalid="loginFailureStatus === 401" :aria-describedby="loginError ? 'login-error' : undefined" />

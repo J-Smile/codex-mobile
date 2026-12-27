@@ -710,7 +710,8 @@ onUnmounted(() => {
                 @toggle-removal="toggleRemoval(id, $event)" @cancel-removal="cancelRemoval" @forget="paired && forget(paired)" @remove-account="removeFromAccount(id)" />
             </div>
           </section>
-          <button class="primary-button relay-primary" type="button" :disabled="pairing || changingAccount || !!removing" :aria-busy="pairing" @click="scanForDesktop">
+          <button class="primary-button relay-primary" type="button" :disabled="pairing || changingAccount || !!removing" :aria-busy="pairing"
+            @keydown.enter="preventRepeatedPickerEnter" @click="scanForDesktop">
             <Loading v-if="pairing" class="is-spin" aria-hidden="true" /><FullScreen v-else aria-hidden="true" />{{ pairing ? '正在连接电脑…' : '添加电脑' }}
           </button>
           <button class="text-button" type="button" @click="openPicker()">使用连接链接</button>
@@ -739,7 +740,8 @@ onUnmounted(() => {
             :aria-expanded="showOtherLogin" aria-controls="cloud-other-login" @click="showOtherLogin = !showOtherLogin"><span>其他登录方式</span><ArrowDown aria-hidden="true" /></button>
           <Transition name="relay-options">
             <div v-show="showOtherLogin" id="cloud-other-login" class="relay-login relay-login-alternatives" :inert="!showOtherLogin">
-              <button class="secondary-button" type="button" :disabled="changingAccount || pairing" @click="scanOpen = true"><FullScreen aria-hidden="true" />扫码登录旧账号</button>
+              <button class="secondary-button" type="button" :disabled="changingAccount || pairing"
+                @keydown.enter="preventRepeatedPickerEnter" @click="scanOpen = true"><FullScreen aria-hidden="true" />扫码登录旧账号</button>
               <button v-if="passkeysSupported" class="text-button relay-login-toggle" type="button" :disabled="changingAccount || pairing"
                 :aria-expanded="showLoginKey" aria-controls="cloud-key-form" @click="revealLoginKey"><span>使用网页登录密钥</span><ArrowDown aria-hidden="true" /></button>
               <form v-show="showLoginKey" id="cloud-key-form" class="relay-login" @submit.prevent="signIn('key')">
@@ -787,7 +789,8 @@ onUnmounted(() => {
       <div class="relay-picker-actions">
         <DesktopApprovalStatus v-if="approval" v-bind="approval" @cancel="cancelWithFeedback" />
         <template v-else>
-          <button class="primary-button relay-primary" type="button" :disabled="pairing || changingAccount || !!removing" :aria-busy="pairing" @click="scanOpen = true">
+          <button class="primary-button relay-primary" type="button" :disabled="pairing || changingAccount || !!removing" :aria-busy="pairing"
+            @keydown.enter="preventRepeatedPickerEnter" @click="scanOpen = true">
             <Loading v-if="pairing" class="is-spin" aria-hidden="true" /><FullScreen v-else aria-hidden="true" />
             {{ pairing ? '正在连接电脑…' : pairingTarget ? '扫码配对「' + pairingTarget.name + '」' : '扫码添加电脑' }}
           </button>

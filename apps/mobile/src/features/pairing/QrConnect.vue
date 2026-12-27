@@ -155,6 +155,10 @@ function close() {
   emit('close');
 }
 
+function preventRepeatedEnter(event: KeyboardEvent) {
+  if (event.repeat && !event.isComposing && event.keyCode !== 229) event.preventDefault();
+}
+
 function onVisibility() {
   if (document.hidden && (cameraReady.value || starting.value || readingImage.value)) pauseCamera();
 }
@@ -181,7 +185,8 @@ onBeforeUnmount(releaseResources);
     <section class="scanner-sheet">
       <div class="modal-heading scanner-heading">
         <h2 id="scan-title">{{ login ? '扫码登录' : '扫码连接' }}</h2>
-        <button class="icon-button scanner-close" type="button" aria-label="关闭扫码" autofocus @click="close"><Close /></button>
+        <button class="icon-button scanner-close" type="button" aria-label="关闭扫码" autofocus
+          @keydown.enter="preventRepeatedEnter" @click="close"><Close /></button>
       </div>
       <p v-if="target" id="scan-description" class="scanner-intro">扫描「{{ target.name }}」上通过「手机扫码连接」显示的二维码。</p>
       <p v-else id="scan-description" class="scanner-intro">{{ relay ? '在电脑端点「手机扫码连接」，扫描显示的二维码。' : '扫描桌面程序中显示的局域网二维码。' }}</p>

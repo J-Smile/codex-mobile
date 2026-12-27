@@ -17,7 +17,9 @@ function preventRepeatedRemovalEnter(event: KeyboardEvent) {
   <div class="relay-device-entry">
     <div class="relay-device-row" :class="{ 'is-current': current }">
       <button class="relay-device-choice" type="button" :aria-label="name" :aria-describedby="statusId"
-        :aria-current="current ? 'true' : undefined" :disabled="disabled" @click="$emit('select')">
+        :aria-current="current ? 'true' : undefined" :disabled="disabled"
+        @keydown.enter="!desktopWorkspace && !paired && $event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()"
+        @click="$emit('select')">
         <span class="relay-device-symbol" aria-hidden="true"><Monitor /></span>
         <span class="relay-device-copy">
           <strong>{{ name }}</strong>
