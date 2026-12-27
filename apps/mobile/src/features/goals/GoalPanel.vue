@@ -358,7 +358,7 @@ async function changeGoal(action: GoalAction, options: RequestInit) {
     :panel-class="anchor ? 'goal-panel' : 'settings-modal goal-panel'" :label="anchor ? '目标' : undefined"
     @close="emit('close')" @after-close="emit('after-close')">
     <section ref="goalContent" class="goal-content" :class="{ 'settings-modal': anchor }" @focusin="revealFocus">
-    <header class="modal-heading"><h2 :id="titleId">目标</h2><button ref="closeButton" type="button" class="icon-button" aria-label="关闭目标" :disabled="!!busy" @click="emit('close')"><Close /></button></header>
+    <header class="modal-heading"><h2 :id="titleId">目标</h2><button ref="closeButton" type="button" class="icon-button" aria-label="关闭目标" :disabled="!!busy" @keydown.enter="preventRepeatedEnter" @click="emit('close')"><Close /></button></header>
     <p v-if="loading" class="goal-description" role="status">{{ threadId ? '正在读取目标…' : '正在连接目标服务…' }}</p>
     <div v-else-if="!ready" class="goal-read-error">
       <p ref="feedback" class="error-text" role="alert" tabindex="-1">{{ loadError }}</p>

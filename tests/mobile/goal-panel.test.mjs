@@ -31,6 +31,27 @@ function focusControl(doc, dialog = null) {
   return control;
 }
 
+function retryWithHeldEnter(f, retry) {
+  const doc = { activeElement: null };
+  const close = focusControl(doc);
+  f.app.closeButton.value = close;
+  const reading = retry.props.onClick();
+  const header = f.renderPanel().children.find(node => node.type === 'header');
+  const button = header.children.at(-1).props;
+  assert.equal(button['aria-label'], '关闭目标');
+  assert.equal(button.disabled, false);
+  assert.equal(doc.activeElement, close);
+  for (const repeat of [true, false]) {
+    const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat });
+    button.onKeydown(event);
+    assert.equal(event.defaultPrevented, repeat, '仅阻止按住 Enter 产生的重复点击');
+  }
+  assert.equal(doc.activeElement, close);
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.events, []);
+  return reading;
+}
+
 function mountObjective(f, doc) {
   const form = f.renderPanel().children.flatMap(panelElements).at(-1);
   assert.equal(form.type, 'form');
@@ -451,7 +472,7 @@ for (const anchor of [undefined, {}]) {
       assert.equal(error.props.class, 'goal-read-error');
       const retryButton = error.children.at(-1);
       assert.equal(retryButton.children.at(-1).children, '重新读取目标');
-      const reading = retryButton.props.onClick();
+      const reading = retryWithHeldEnter(f, retryButton);
       await act();
       retry.resolve({ goal: goal() });
       await reading;
@@ -1098,7 +1119,7 @@ test('新聊天重连目标服务只恢复项目目标草稿，手动提交才�
   const last = () => f.renderPanel().children.flatMap(panelElements).at(-1);
   const retry = last().children.at(-1);
   assert.equal(retry.children.at(-1).children, '重新连接目标服务');
-  const reading = retry.props.onClick();
+  const reading = retryWithHeldEnter(f, retry);
   assert.equal(last().children, '正在连接目标服务…');
   await f.app.save();
   service.resolve({ ready: true });
