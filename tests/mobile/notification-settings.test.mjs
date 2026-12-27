@@ -244,12 +244,24 @@ test('开启回执丢失只补查一次，电脑确认开启后清除回执错�
   assert.equal(f.permissions(), 1);
 });
 
-for (const outcome of ['电脑仍关闭', '补查失败']) {
-  test(`开启回执丢失且${outcome}，首次登记和手动重试共用一份浏览器订阅`, async t => {
+for (const { outcome, change } of [
+  { outcome: '电脑仍关闭' },
+  { outcome: '补查失败' },
+  { outcome: '补查失败', change: '同地址换密钥' },
+  { outcome: '补查失败', change: '更换地址' },
+]) {
+  const expectation = change ? `${change}后先核对再手动登记新订阅` : '首次登记和手动重试共用一份浏览器订阅';
+  test(`开启回执丢失且${outcome}，${expectation}`, async t => {
     const submit = t.mock.fn();
     submit.mock.mockImplementationOnce(() => { throw new Error('开启回执丢失。'); });
     const f = fixture(t, 'office', 'current', { deferStatus: true, onSubscribe: submit });
     const create = t.mock.method(f.registered.pushManager, 'subscribe');
+    if (change) {
+      create.mock.mockImplementationOnce(async () => {
+        f.setSubscription('https://web.push.apple.com/original', { p256dh: 'key', auth: 'original' });
+        return f.getSubscription();
+      });
+    }
     await setImmediate();
     await f.toggle();
     await setImmediate();
@@ -265,19 +277,47 @@ for (const outcome of ['电脑仍关闭', '补查失败']) {
     assert.equal(f.busy.value, false);
     assert.equal(f.error.value, outcome === '电脑仍关闭' ? '开启回执丢失。' : '状态核对失败。');
     assert.equal(submit.mock.callCount(), 1);
+
+    const body = { subscription: original.toJSON() };
+    const expected = [
+      ['/api/notifications/key', null], ['/api/notifications/subscribe', body],
+      ['/api/notifications/status', body],
+    ];
+    let current = original;
+    if (change) {
+      const sameEndpoint = change === '同地址换密钥';
+      const keys = body.subscription.keys;
+      if (sameEndpoint) f.setSubscription(original.endpoint, { ...keys, auth: 'replacement' });
+      else f.setSubscription('https://web.push.apple.com/replacement', keys);
+      current = f.getSubscription();
+      const checking = f.toggle();
+      await setImmediate();
+      expected.push(['/api/notifications/status', { subscription: current.toJSON() }]);
+      assert.deepEqual(f.calls, expected);
+      assert.equal(f.enabled.value, undefined);
+      assert.equal(f.busy.value, true);
+      assert.equal(f.error.value, '');
+
+      const mismatch = '通知订阅不匹配，请重新开启。';
+      if (sameEndpoint) f.statusWaiters[1].reject(Object.assign(new Error(mismatch), { status: 400 }));
+      else f.statusWaiters[1].resolve({ enabled: false, error: '' });
+      await checking;
+      assert.equal(f.enabled.value, false);
+      assert.equal(f.busy.value, false);
+      assert.equal(f.error.value, sameEndpoint ? mismatch : '');
+      assert.equal(submit.mock.callCount(), 1);
+    }
+
     const retry = f.toggle();
     await f.toggle();
     await retry;
-    assert.equal(f.permissions(), 2);
+    assert.equal(f.permissions(), change ? 3 : 2);
     assert.equal(create.mock.callCount(), 1);
-    assert.equal(f.getSubscription(), original);
+    assert.equal(f.getSubscription(), current);
     assert.equal(f.removed(), 0);
     assert.deepEqual(submit.mock.calls.map(call => call.arguments[0]), ['POST', 'POST']);
-    const body = { subscription: original.toJSON() };
-    assert.deepEqual(f.calls, [
-      ['/api/notifications/key', null], ['/api/notifications/subscribe', body],
-      ['/api/notifications/status', body], ['/api/notifications/subscribe', body],
-    ]);
+    expected.push(['/api/notifications/subscribe', { subscription: current.toJSON() }]);
+    assert.deepEqual(f.calls, expected);
     assert.equal(f.enabled.value, true);
     assert.equal(f.busy.value, false);
     assert.equal(f.error.value, '');
