@@ -139,6 +139,10 @@ fn message_model_omits_defaults_and_rejects_unsupported_input_before_sending() {
     }
 }
 
+fn notification_subscription(public_key: &Value) -> Value {
+    json!({"endpoint":"https://web.push.apple.com/isolated-fixture","keys":{"p256dh":public_key,"auth":URL_SAFE_NO_PAD.encode([7u8;16])}})
+}
+
 #[tokio::test]
 async fn saved_notifications_reuse_keys_and_follow_repaired_sessions() {
     let temp = tempfile::tempdir().unwrap();
@@ -147,40 +151,55 @@ async fn saved_notifications_reuse_keys_and_follow_repaired_sessions() {
     let public_key = fresh.public_key();
     let saved_keys = fs::read(directory.join("push-keys.json")).unwrap();
     drop(fresh);
-    let subscription = json!({"endpoint":"https://web.push.apple.com/isolated-fixture","keys":{"p256dh":public_key,"auth":URL_SAFE_NO_PAD.encode([7u8;16])}});
+    let subscription = notification_subscription(&public_key);
     let expires = codex_mobile_bridge::now_ms() + 60_000;
-    fs::write(directory.join("push-subscriptions.json"), json!([
-        {"subscription":subscription,"owner":"old-session","expiresAt":expires,"origin":"https://phone.example","threadIds":["old-chat"],"lastError":""},
+    let path = directory.join("push-subscriptions.json");
+    fs::write(&path, json!([
+        {"subscription":subscription,"owner":"old-session","expiresAt":expires,"origin":"https://phone.example","threadIds":["old-chat"],"lastError":"未送达"},
         {"subscription":{"endpoint":"https://web.push.apple.com/expired"},"owner":"expired-session","expiresAt":1}
     ]).to_string()).unwrap();
     let notifications = Notifications::open(directory.clone()).unwrap();
     assert_eq!(notifications.public_key(), public_key);
+    let read_saved = || -> Value { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
+    let enabled = json!({"enabled":true,"error":"未送达"});
+    // 即使归属和有效期相同，启动后首次核对也要写回旧数据的清理结果。
+    assert_eq!(
+        notifications
+            .status(&subscription, "old-session", expires)
+            .await
+            .unwrap(),
+        enabled
+    );
+    let migrated = read_saved();
+    assert_eq!(migrated.as_array().unwrap().len(), 1);
+    assert!(migrated[0].get("threadIds").is_none());
+    assert!(migrated[0]["enabledAt"].as_i64().unwrap() > 0);
     assert_eq!(
         notifications
             .status(&subscription, "new-session", expires)
             .await
             .unwrap(),
-        json!({"enabled":true,"error":""})
+        enabled
     );
+    let disk = read_saved();
+    assert_eq!(disk[0]["owner"], "new-session");
+    assert_eq!(disk[0]["lastError"], "未送达");
+    assert_eq!(disk[0]["enabledAt"], migrated[0]["enabledAt"]);
     notifications
         .remove_for_owner("old-session", None)
         .await
         .unwrap();
     assert!(notifications.has_subscriptions().await);
-    let disk: Value =
-        serde_json::from_slice(&fs::read(directory.join("push-subscriptions.json")).unwrap())
-            .unwrap();
-    assert_eq!(disk.as_array().unwrap().len(), 1);
-    assert_eq!(disk[0]["owner"], "new-session");
-    assert!(disk[0].get("threadIds").is_none());
-    assert!(disk[0]["enabledAt"].as_i64().unwrap() > 0);
+    assert_eq!(read_saved(), disk);
     let mut mismatched = subscription.clone();
     mismatched["keys"]["auth"] = json!(URL_SAFE_NO_PAD.encode([8u8; 16]));
-    let error = notifications
-        .status(&mismatched, "other", expires)
-        .await
-        .unwrap_err();
-    assert_eq!(error.status, 400);
+    for owner in ["new-session", "other"] {
+        let error = notifications
+            .status(&mismatched, owner, expires)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 400);
+    }
     notifications
         .remove_for_owner("new-session", None)
         .await
@@ -199,7 +218,6 @@ async fn saved_notifications_reuse_keys_and_follow_repaired_sessions() {
 
     // 登记回执丢失后，同一地址重试或更换密钥都应保留首次启用时间。
     drop(notifications);
-    let path = directory.join("push-subscriptions.json");
     let mut previous = disk;
     previous[0]["enabledAt"] = json!(1234);
     fs::write(&path, previous.to_string()).unwrap();
@@ -211,7 +229,7 @@ async fn saved_notifications_reuse_keys_and_follow_repaired_sessions() {
             .await
             .unwrap();
         assert_eq!(result, json!({"enabled":true}));
-        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let saved = read_saved();
         assert_eq!(saved.as_array().unwrap().len(), 1);
         assert_eq!(&saved[0]["subscription"], current);
         assert_eq!(saved[0]["owner"], owner);
@@ -240,6 +258,48 @@ async fn saved_notifications_reuse_keys_and_follow_repaired_sessions() {
         .find(|entry| entry["subscription"] == moved)
         .unwrap();
     assert!(added["enabledAt"].as_i64().unwrap() >= started);
+}
+
+#[tokio::test]
+async fn notification_status_skips_saved_entries_and_retries_failed_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("push-subscriptions.json");
+    let temporary = path.with_extension("json.tmp");
+    let notifications = Notifications::open(temp.path().to_path_buf()).unwrap();
+    let subscription = notification_subscription(&notifications.public_key());
+    let owner = "relay:fixture";
+    let origin = "https://phone.example";
+    notifications
+        .add(&subscription, owner, i64::MAX, origin)
+        .await
+        .unwrap();
+
+    // 用目录占住临时文件路径，只有需要写盘的查询才会失败。
+    let status = |expires| notifications.status(&subscription, owner, expires);
+    let enabled = json!({"enabled":true,"error":""});
+    fs::create_dir(&temporary).unwrap();
+    assert_eq!(status(i64::MAX).await.unwrap(), enabled);
+    let expires = codex_mobile_bridge::now_ms() + 60_000;
+    status(expires).await.unwrap_err();
+    fs::remove_dir(&temporary).unwrap();
+    assert_eq!(status(expires).await.unwrap(), enabled);
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved[0]["expiresAt"], expires);
+
+    // 另一条订阅登记失败后，原订阅同值核对也要重试整表保存。
+    let mut other = subscription.clone();
+    other["endpoint"] = json!("https://web.push.apple.com/isolated-other");
+    fs::create_dir(&temporary).unwrap();
+    assert_eq!(status(expires).await.unwrap(), enabled);
+    notifications
+        .add(&other, owner, expires, origin)
+        .await
+        .unwrap_err();
+    fs::remove_dir(&temporary).unwrap();
+    assert_eq!(status(expires).await.unwrap(), enabled);
+    let saved: Vec<Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved.len(), 2);
+    assert!(saved.iter().any(|entry| entry["subscription"] == other));
 }
 
 #[tokio::test]

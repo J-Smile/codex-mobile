@@ -19,6 +19,7 @@ mod tests;
 
 struct State {
     entries: HashMap<String, Value>,
+    entries_saved: bool,
     turns: HashMap<String, HashMap<String, String>>,
     completed: HashSet<String>,
 }
@@ -101,17 +102,22 @@ impl Notifications {
             keys,
             state: Mutex::new(State {
                 entries,
+                // 启动时可能已清理过期订阅或补齐旧字段，首次核对仍需保存。
+                entries_saved: false,
                 turns: HashMap::new(),
                 completed: HashSet::new(),
             }),
             client,
         })
     }
-    fn save(&self, state: &State) -> Result<()> {
+    fn save(&self, state: &mut State) -> Result<()> {
+        state.entries_saved = false;
         write_private(
             &self.directory.join("push-subscriptions.json"),
             &serde_json::to_vec(&state.entries.values().collect::<Vec<_>>())?,
-        )
+        )?;
+        state.entries_saved = true;
+        Ok(())
     }
     pub fn public_key(&self) -> Value {
         self.keys["publicKey"].clone()
@@ -128,6 +134,7 @@ impl Notifications {
         let subscription = validate(subscription)?;
         let endpoint = subscription["endpoint"].as_str().unwrap();
         let mut state = self.state.lock().await;
+        let entries_saved = state.entries_saved;
         let Some(entry) = state
             .entries
             .get_mut(endpoint)
@@ -138,11 +145,13 @@ impl Notifications {
         if entry["subscription"]["keys"] != subscription["keys"] {
             return Err(BridgeError::invalid("通知订阅不匹配，请重新开启。"));
         }
-        entry["owner"] = json!(owner);
-        entry["expiresAt"] = json!(expires);
-        let error = entry["lastError"].as_str().unwrap_or("").to_string();
-        self.save(&state)?;
-        Ok(json!({"enabled":true,"error":error}))
+        let status = json!({"enabled":true,"error":entry["lastError"].as_str().unwrap_or("")});
+        if !entries_saved || entry["owner"] != owner || entry["expiresAt"] != expires {
+            entry["owner"] = json!(owner);
+            entry["expiresAt"] = json!(expires);
+            self.save(&mut state)?;
+        }
+        Ok(status)
     }
     pub async fn add(
         &self,
@@ -163,7 +172,7 @@ impl Notifications {
             .and_then(|e| e["enabledAt"].as_i64())
             .unwrap_or_else(crate::now_ms);
         state.entries.insert(endpoint,json!({"subscription":subscription,"owner":owner,"expiresAt":expires,"origin":origin,"enabledAt":enabled,"lastError":""}));
-        self.save(&state)?;
+        self.save(&mut state)?;
         Ok(json!({"enabled":true}))
     }
     pub(crate) async fn clear_lan(&self) -> Result<()> {
@@ -190,7 +199,7 @@ impl Notifications {
             state.turns.clear();
             state.completed.clear();
         }
-        self.save(&state)?;
+        self.save(&mut state)?;
         Ok(json!({"enabled":false,"remaining":0}))
     }
     async fn send(&self, entry: &Value, notice: &Value) -> Result<()> {
@@ -246,7 +255,7 @@ impl Notifications {
                     "系统推送未送达，请发送测试通知检查。"
                 });
             }
-            self.save(&state)?;
+            self.save(&mut state)?;
         }
         if succeeded {
             Ok(())
