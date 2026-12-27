@@ -572,6 +572,37 @@ test('同聊天重开时同路径配置已更新，新增同名来源后按新�
   assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'hooks']);
 });
 
+test('同一聊天首次审核返回 404，导航能力补齐不自动重查，手动重读不重放导航', async t => {
+  let available = false;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (!available) return Response.json({ message: '找不到这条 Codex 聊天。' }, { status: 404 });
+    if (url.endsWith('/open')) return Response.json({ ok: true });
+    const source = { label: '项目 Hooks', path: '/fixture/.codex/hooks.json', config: { hooks: { SessionStart: [] } } };
+    return Response.json({ ...configuration, sources: [source] });
+  });
+  const { app, props, show, render, calls } = fixture(t, apiRequest, { desktopSupported: false });
+  show();
+  await setImmediate();
+  const missing = await render();
+  assert.match(missing, /找不到这条 Codex 聊天。.*重新读取配置/s);
+  assert.doesNotMatch(missing, /hook-empty|在电脑审阅/);
+
+  // 同聊快照补齐能力，桥接也已能找到聊天。组件只接收变化的导航能力。
+  available = true;
+  props.desktopSupported = true;
+  await vue.nextTick();
+  assert.match(await render(), /重新读取配置.*在电脑审阅/s);
+  assert.deepEqual(calls, ['/api/threads/isolated-chat/hooks']);
+
+  await app.openDesktop();
+  assert.match(await render(), /重新读取配置.*已打开电脑上的对话/s);
+  await app.load();
+  const recovered = await render();
+  assert.match(recovered, /项目 Hooks.*SessionStart.*\/fixture\/\.codex\/hooks\.json/s);
+  assert.doesNotMatch(recovered, /找不到这条 Codex 聊天|重新读取配置|hook-empty/);
+  assert.deepEqual(calls, ['/api/threads/isolated-chat/hooks', '/api/threads/isolated-chat/open', '/api/threads/isolated-chat/hooks']);
+});
+
 test('同聊天完整退场后重开读取失败，手动重读同一路径只展示新配置', async t => {
   const path = '/fixture/project/hooks.json';
   let source = { label: '项目', path, config: { hooks: { Stop: [{ command: 'old-only ' + 'x'.repeat(4096) }] } } };
