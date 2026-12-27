@@ -79,6 +79,6 @@ export const goalStatusLabels: Record<GoalStatus, string> = {
   paused: '已暂停',
   blocked: '等待处理',
   usageLimited: '用量受限',
-  budgetLimited: '预算已用完',
+  budgetLimited: '因预算暂停',
   complete: '已完成',
 };

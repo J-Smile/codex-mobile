@@ -70,7 +70,7 @@ function formInput(): GoalInput {
   return input;
 }
 
-function focusIfIdle(target: HTMLElement, temporaryFocus?: HTMLButtonElement) {
+function focusIfIdle(target: HTMLElement, temporaryFocus?: HTMLElement) {
   const doc = target.ownerDocument;
   const active = doc?.activeElement;
   // 只接管临时焦点和按钮禁用后退回的焦点，保留用户已选的其他控件。
@@ -101,10 +101,8 @@ function revealFocus() {
 function restoreEntryFocus(previous?: HTMLElement) {
   if (!previous) return;
   void nextTick(() => {
-    if (previous.isConnected || !props.open || !editButton.value || typeof document === 'undefined') return;
-    const active = document.activeElement;
-    if (active && active !== document.body && active !== previous) return;
-    editButton.value.focus({ preventScroll: true });
+    if (previous.isConnected || !props.open || !editButton.value) return;
+    focusIfIdle(editButton.value, previous);
   });
 }
 
@@ -270,6 +268,7 @@ async function setStatus(status: 'active' | 'paused') {
     || (status === 'active' ? !canResume.value : goal.value.status !== 'active')) return;
   const threadId = props.threadId;
   const lifetime = reader;
+  const previousFocus = focusedGoalElement();
   busy.value = status === 'active' ? 'resuming' : 'pausing';
   actionError.value = '';
   try {
@@ -278,6 +277,7 @@ async function setStatus(status: 'active' | 'paused') {
     goal.value = state.goal;
     completedGoal.value = state.completedGoal ?? null;
     emit('changed', { threadId, ...state });
+    restoreEntryFocus(previousFocus);
   } catch (failure) {
     if (!lifetime?.signal.aborted) {
       actionError.value = (failure as Error).message;

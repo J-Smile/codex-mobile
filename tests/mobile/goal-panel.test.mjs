@@ -59,16 +59,16 @@ function panelElements(node) {
 
 function mockFocusDocument(t) {
   const previous = globalThis.document;
-  globalThis.document = { activeElement: null, body: {} };
+  globalThis.document = { activeElement: null, body: {}, documentElement: {} };
   t.after(() => {
     if (previous === undefined) delete globalThis.document;
     else globalThis.document = previous;
   });
 }
 
-function focusControl(doc) {
+function focusControl(doc, dialog = null) {
   const control = vue.markRaw({
-    ownerDocument: doc, closest: () => null, matches: () => false,
+    ownerDocument: doc, closest: selector => selector === 'dialog' ? dialog : null, matches: () => false,
     focus() { doc.activeElement = control; },
   });
   return control;
@@ -85,22 +85,37 @@ function mountObjective(f, doc) {
   return field;
 }
 
-test('切换聊天后旧目标暂停回执和失败不污染新目标', async t => {
-  for (const failure of [false, true]) {
-    const pending = deferred();
-    const f = fixture(t, async (url, options) => options.method ? pending.promise
-      : { goal: goal('active', { threadId: url.includes('/other/') ? 'other' : 'chat' }) });
+test('切换聊天后旧目标暂停或结束的回执和失败不关闭面板、不解锁新操作', async t => {
+  for (const ending of [false, true]) for (const failure of [false, true]) {
+    const previous = deferred();
+    const current = deferred();
+    const f = fixture(t, (url, options) => {
+      const other = url.includes('/other/');
+      if (options.method) return other ? current.promise : previous.promise;
+      return { goal: goal('active', { threadId: other ? 'other' : 'chat' }) };
+    }, { anchor: {} });
     await settled();
-    const saving = f.app.setStatus('paused');
+    const saving = ending ? f.app.endGoal() : f.app.setStatus('paused');
     f.props.threadId = 'other';
     await settled();
-    if (failure) pending.reject(new Error('旧聊天失败'));
-    else pending.resolve({ goal: goal('paused') });
+    const pausing = f.app.setStatus('paused');
+    if (failure) previous.reject(new Error('旧聊天失败'));
+    else previous.resolve({ goal: ending ? null : goal('paused') });
     await saving;
     assert.equal(f.app.goal.value.threadId, 'other');
     assert.equal(f.app.goal.value.status, 'active');
     assert.equal(f.app.actionError.value, '');
+    assert.equal(f.app.busy.value, 'pausing');
     assert.deepEqual(f.events, []);
+    const paused = goal('paused', { threadId: 'other' });
+    current.resolve({ goal: paused });
+    await pausing;
+    assert.equal(f.app.busy.value, '');
+    assert.deepEqual(f.events, [['changed', { threadId: 'other', goal: paused }]]);
+    assert.deepEqual(f.calls.map(call => [call.method || 'GET', call.url]), [
+      ['GET', '/api/threads/chat/goal'], [ending ? 'DELETE' : 'PATCH', '/api/threads/chat/goal'],
+      ['GET', '/api/threads/other/goal'], ['PATCH', '/api/threads/other/goal'],
+    ]);
   }
 });
 
@@ -530,6 +545,105 @@ for (const anchor of [undefined, {}]) {
     }
   });
 
+  test(container + '暂停和继续成功替换按钮后回焦编辑入口，保留用户另选的正文', async t => {
+    mockFocusDocument(t);
+    const objective = focusControl(document);
+    const dialog = anchor ? null : focusControl(document);
+    const targets = [document.body, dialog ?? document.documentElement, objective];
+    for (const status of ['active', 'paused']) for (const target of targets) {
+      const response = deferred();
+      const f = fixture(t, async (_url, options) => options.method ? response.promise : { goal: goal(status) }, { anchor });
+      await settled();
+      const original = { isConnected: true };
+      const edit = focusControl(document, dialog);
+      f.app.goalContent.value = { closest: () => null, contains: node => node === original || node === objective };
+      f.app.editButton.value = edit;
+      document.activeElement = original;
+      const action = () => f.renderPanel().children.flatMap(panelElements).at(-1).children[0];
+      const button = action();
+      const pending = button.props.onClick();
+      await vue.nextTick();
+      assert.equal(action().props.disabled, true);
+      document.activeElement = target;
+      original.isConnected = false;
+      const nextStatus = status === 'active' ? 'paused' : 'active';
+      response.resolve({ goal: goal(nextStatus) });
+      await pending;
+      await vue.nextTick();
+      assert.notEqual(action().key, button.key);
+      assert.equal(action().props.disabled, false);
+      assert.equal(document.activeElement, target === objective ? objective : edit);
+      assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH']);
+      assert.deepEqual(JSON.parse(f.calls[1].body), { status: nextStatus });
+    }
+  });
+
+  test(container + '继续失败后提示紧邻操作，手动重试期间按钮禁用且不重复提交', async t => {
+    const retry = deferred();
+    const f = fixture(t, async (_url, options, count) => {
+      if (!options.method) return { goal: goal('paused') };
+      if (count === 2) throw new Error('继续失败');
+      return retry.promise;
+    }, { anchor });
+    await settled();
+    const elements = () => f.renderPanel().children.flatMap(panelElements);
+    await elements().at(-1).children[0].props.onClick();
+    const failed = elements();
+    assert.equal(failed.at(-2).props.role, 'alert');
+    assert.equal(failed.at(-2).children, '继续失败');
+    const actions = failed.at(-1);
+    assert.equal(actions.props.class, 'goal-actions');
+    const resume = actions.children[0];
+    assert.equal(resume.props.disabled, false);
+    assert.equal(f.app.goal.value.status, 'paused');
+    assert.deepEqual(f.events, []);
+    const recovering = resume.props.onClick();
+    const duplicate = resume.props.onClick();
+    const pending = elements();
+    assert.ok(!pending.some(node => node.props?.role === 'alert'));
+    assert.ok(pending.at(-1).children.every(button => button.props.disabled));
+    assert.equal(f.calls.length, 3);
+    retry.resolve({ goal: goal('active') });
+    await Promise.all([recovering, duplicate]);
+    assert.deepEqual(f.calls.slice(1).map(call => [call.method, JSON.parse(call.body)]), [
+      ['PATCH', { status: 'active' }], ['PATCH', { status: 'active' }],
+    ]);
+    assert.equal(f.app.goal.value.status, 'active');
+    assert.equal(f.app.busy.value, '');
+    assert.equal(elements().at(-1).children[0].props.disabled, false);
+    assert.deepEqual(f.events.map(event => event[0]), ['changed']);
+  });
+
+  test(container + '结束失败保留原目标，手动重试只发一次 DELETE，成功后保留完成记录并关闭', async t => {
+    const current = goal('active');
+    const completedGoal = goal('complete', { objective: '之前完成的目标', createdAt: 10, updatedAt: 50 });
+    const retry = deferred();
+    const f = fixture(t, (_url, options, count) => {
+      if (!options.method) return { goal: current, completedGoal };
+      if (count === 2) throw new Error('结束失败');
+      return retry.promise;
+    }, { anchor });
+    await settled();
+    const actions = () => f.renderPanel().children.flatMap(panelElements).at(-1).children;
+    await actions().at(-1).props.onClick();
+    assert.equal(f.app.actionError.value, '结束失败');
+    assert.deepEqual(f.app.shownGoal.value, current);
+    assert.deepEqual(f.events, []);
+    const end = actions().at(-1);
+    assert.equal(end.props.disabled, false);
+    const retrying = end.props.onClick();
+    const duplicate = end.props.onClick();
+    assert.ok(actions().every(button => button.props.disabled));
+    assert.equal(f.app.actionError.value, '');
+    assert.equal(f.calls.length, 3);
+    assert.deepEqual(f.events, []);
+    retry.resolve({ goal: null, completedGoal });
+    await Promise.all([retrying, duplicate]);
+    assert.deepEqual(f.calls.slice(1).map(call => [call.method, call.body]), [['DELETE', undefined], ['DELETE', undefined]]);
+    assert.deepEqual(f.app.shownGoal.value, completedGoal);
+    assert.deepEqual(f.events, [['changed', { threadId: 'chat', goal: null, completedGoal }], ['close']]);
+  });
+
   test(container + '编辑长目标时仅随焦点和尺寸变化滚动，切聊天复用观察器并跟随新输入框', async t => {
     mockFocusDocument(t);
     const f = fixture(t, url => ({ goal: goal('active', { threadId: url.includes('/other/') ? 'other' : 'chat' }) }), { anchor });
@@ -902,19 +1016,41 @@ test('预算耗尽时不可继续，提高或取消预算后仍由用户显式�
   const f = fixture(t, async (_url, options) => ({ goal: goal(options.method ? 'active' : 'budgetLimited',
     { tokensUsed: 12, tokenBudget: 1 }), completedGoal: null }));
   await settled();
+  const details = () => {
+    const elements = f.renderPanel().children.flatMap(panelElements);
+    const overview = elements.find(node => node.props?.class === 'goal-overview');
+    const metrics = elements.find(node => node.props?.class === 'goal-metrics');
+    assert.equal(overview.children[0].children, '因预算暂停');
+    assert.equal(metrics.children[0].children[1].children, '12');
+    return {
+      meter: overview.children.find(node => node.type === 'meter')?.props,
+      hint: elements.find(node => node.props?.class === 'goal-description').children,
+    };
+  };
+  const exceeded = details();
+  assert.equal(exceeded.meter.value, 1);
+  assert.equal(exceeded.meter.max, 1);
+  assert.equal(exceeded.meter['aria-label'], '已用 12 / 1 Token');
+  assert.equal(exceeded.hint, '预算已用完，调整预算后再继续。');
   assert.equal(f.app.canResume.value, false);
   f.props.goal = goal('budgetLimited', { tokensUsed: 12, tokenBudget: 12 });
   await settled();
+  assert.equal(details().meter['aria-label'], '已用 12 / 12 Token');
   await f.app.setStatus('active');
   assert.equal(f.calls.length, 1);
   f.props.goal = goal('budgetLimited', { tokensUsed: 12, tokenBudget: 1000 });
   await settled();
+  const raised = details();
+  assert.equal(raised.meter.value, 12);
+  assert.equal(raised.meter.max, 1000);
+  assert.equal(raised.hint, '预算已调整，可以继续目标。');
   assert.equal(f.app.canResume.value, true);
   assert.equal(f.calls.length, 1);
   await f.app.setStatus('active');
   assert.deepEqual(JSON.parse(f.calls.at(-1).body), { status: 'active' });
   f.props.goal = goal('budgetLimited', { tokensUsed: 12, tokenBudget: null });
   await settled();
+  assert.deepEqual(details(), { meter: undefined, hint: raised.hint });
   assert.equal(f.app.canResume.value, true);
   assert.equal(f.calls.length, 2);
   await f.app.setStatus('active');
