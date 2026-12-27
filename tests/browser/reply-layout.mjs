@@ -213,6 +213,7 @@ try {
     { viewport: { width: 402, height: 874 }, scenarios: regular },
     { viewport: { width: 874, height: 402 }, scenarios: regular },
     { viewport: { width: 1280, height: 900 }, scenarios: regular },
+    { viewport: { width: 1440, height: 900 }, scenarios: ['reply-layout-pc-keyboard'], hasTouch: false, isMobile: false },
     { viewport: { width: 568, height: 320 }, scenarios: short, shortHeight: 168 },
     { viewport: { width: 667, height: 375 }, scenarios: short, shortHeight: 198 },
     { viewport: { width: 844, height: 430 }, scenarios: ['reply-layout-keyboard-boundary'], shortHeight: 319 },
@@ -225,6 +226,7 @@ try {
    for (const scenario of scenarios) {
     const shortened = { width: viewport.width, height: shortHeight ?? Math.min(420, viewport.height - 140) };
     const newChat = scenario === 'reply-layout-new-chat-clears-view';
+    const plainPc = scenario === 'reply-layout-pc-keyboard';
     const shortQuestions = scenario === 'reply-layout-short-questions';
     const keyboardBoundary = scenario === 'reply-layout-keyboard-boundary';
     const scenarioPosts = () => calls.filter(call => call.scenario === scenario && call.viewport === viewport && call.method === 'POST');
@@ -247,7 +249,18 @@ try {
     const result = { scenario, ids: ['UI-001', 'INTERACT-001', 'INTERACT-004', 'INTERACT-005', ...(newChat ? ['SEND-001'] : [])],
       viewport, shortened, status: 'passed' };
     try {
-      await page.goto(origin + '/?' + query + 'thread=' + thread.id);
+      if (plainPc) {
+        await page.goto(origin + '/');
+        const row = page.locator('.navigation-pane .browser-thread').filter({ hasText: thread.title });
+        await row.waitFor();
+        assert.equal(page.url(), origin + '/');
+        assert.ok(await page.evaluate(() => navigator.maxTouchPoints === 0 && matchMedia('(pointer: fine)').matches
+          && !document.documentElement.matches('[data-desktop-client], [data-desktop-workspace]')), '普通 PC 网页使用键鼠，从列表进入聊天');
+        await row.click();
+        await page.waitForURL(url => url.searchParams.get('thread') === thread.id);
+      } else {
+        await page.goto(origin + '/?' + query + 'thread=' + thread.id);
+      }
       if (shortHeight) await page.addStyleTag({ content: ':root { --safe-left: 44px; --safe-right: 44px; --safe-bottom: 21px; }' });
       const dock = page.locator('.composer-dock');
       const close = page.getByRole('button', { name: '收起待回复的问题', exact: true });
@@ -357,20 +370,28 @@ try {
 
       await answer.focus();
       await page.setViewportSize(shortened);
-      await page.locator('.composer-region.keyboard-open').waitFor();
+      await page.locator(plainPc ? '.composer-region.question-mode:not(.keyboard-open) textarea:focus' : '.composer-region.keyboard-open').waitFor();
       await visibleBounds(footer, shortened, '缩短视口的问题回复栏');
-      await visibleBounds(close, shortened, '缩短视口的收起按钮', true);
+      if (plainPc) await checkTouchTarget(close, shortened, '短窗收起问题按钮');
+      else await visibleBounds(close, shortened, '缩短视口的收起按钮', true);
       await visibleBounds(submit, shortened, '缩短视口的发送按钮', true);
       await page.screenshot({ path: path.join(output, `reply-layout-short-${viewport.width}.png`) });
       await close.click();
       await waitDock(page, false);
       await page.waitForFunction(() => document.activeElement?.matches('.composer-input'));
       assert.equal(await composer.innerText(), '收起问题时编辑的普通消息草稿');
-      await visibleBounds(reopen, shortened, '缩短视口的展开按钮', true);
-      await visibleBounds(page.getByRole('button', { name: '发送消息', exact: true }), shortened, '缩短视口的普通发送按钮', true);
-      await page.screenshot({ path: path.join(output, `reply-layout-minimized-short-${viewport.width}.png`) });
-      await composer.blur();
-      await page.waitForFunction(() => !document.querySelector('.composer-region.keyboard-open'));
+      if (plainPc) {
+        await checkTouchTarget(reopen, shortened, '短窗展开问题按钮');
+        // 将光标留在行首，区分还原选区和只把焦点移回末尾。
+        await page.keyboard.press('Home');
+        assert.equal(scenarioPosts().length, 0, '键鼠收起问题和缩窗不提交草稿或答案');
+      } else {
+        await visibleBounds(reopen, shortened, '缩短视口的展开按钮', true);
+        await visibleBounds(page.getByRole('button', { name: '发送消息', exact: true }), shortened, '缩短视口的普通发送按钮', true);
+        await page.screenshot({ path: path.join(output, `reply-layout-minimized-short-${viewport.width}.png`) });
+        await composer.blur();
+        await page.waitForFunction(() => !document.querySelector('.composer-region.keyboard-open'));
+      }
       await reopen.click();
       await waitDock(page, true);
       assert.equal(await answer.inputValue(), '收起和键盘变化后仍保留这份合成答案');
@@ -398,23 +419,30 @@ try {
         await checkTouchTarget(submit, shortened, '短屏重试发送按钮');
         assert.equal(scenarioPosts().length, 1, '收起、重新展开和键盘变化不重发回复');
         await submit.tap();
+      } else if (plainPc) {
+        await answer.click();
+        await page.setViewportSize(shortened);
+        await page.keyboard.press('Tab');
+        await checkTouchTarget(page.locator('.composer-region:not(.keyboard-open) .interaction-submit:focus'), shortened, '短窗 Tab 聚焦的重试按钮');
+        assert.equal(scenarioPosts().length, 1, '移动焦点不重发回复');
+        await page.keyboard.press('Enter');
       } else {
         await submit.click();
       }
       await waitDock(page, false);
       await page.locator('.pending-interactions.has-pending').waitFor({ state: 'hidden' });
       assert.equal(await composer.innerText(), '收起问题时编辑的普通消息草稿');
-      if (isMobile) {
+      if (isMobile || plainPc) {
         await page.locator('.pending-interaction').waitFor({ state: 'detached' });
         await page.locator('.composer-input:focus').waitFor();
         // 直接向当前焦点输入，避免重新聚焦掩盖问题面板退场时丢失的焦点。
-        await page.keyboard.insertText('，继续写');
-        assert.equal(await composer.innerText(), '收起问题时编辑的普通消息草稿，继续写');
+        await page.keyboard.insertText(plainPc ? '这是' : '，继续写');
+        assert.equal(await composer.innerText(), plainPc ? '这是收起问题时编辑的普通消息草稿' : '收起问题时编辑的普通消息草稿，继续写');
         await visibleBounds(composer, shortened, '回复成功后的普通输入框');
         await checkTouchTarget(page.getByRole('button', { name: '发送消息', exact: true }), shortened, '回复成功后的普通发送按钮');
       }
       const writes = scenarioPosts();
-      assert.equal(writes.length, 2, '仅点击回复两次；收起、展开、缩短视口不提交消息');
+      assert.equal(writes.length, 2, '仅主动提交和重试各一次，收起、展开、缩短视口不提交消息');
       for (const call of writes) {
         assert.equal(call.path, `/api/threads/${thread.id}/interactions/${interaction.id}`);
         assert.equal(call.contract, '2');
