@@ -279,6 +279,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
         knownSubscription = undefined;
       } else {
         if (!subscription) {
+          knownSubscription = undefined;
           const { publicKey } = await request<{ publicKey: string }>('/api/notifications/key');
           if (!isCurrentLogin(login)) return;
           subscription = await worker.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: applicationKey(publicKey) });
@@ -312,7 +313,8 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
       if (!worker || !subscription) {
         knownSubscription = undefined;
         enabled.value = false;
-        throw new Error('订阅已失效，请重新开启通知。');
+        error.value = '订阅已失效，请重新开启通知。';
+        return;
       }
       if (!sameSubscription(knownSubscription, subscription.toJSON())) return refreshStatus(true);
       await request('/api/notifications/test', { method: 'POST', body: JSON.stringify({ endpoint: subscription.endpoint }) });
