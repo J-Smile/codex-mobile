@@ -2138,12 +2138,17 @@ async function send(immediate = false) {
 
 async function sendMessage(prompt: string, mode: MessageMode, images: UploadedImage[] = [], selection: MessageModel = {}, steer = false) {
   const threadId = selectedId.value;
+  const bridgeQueue = mode === 'queue' && capabilities.value.bridgeQueue;
+  // 代排队列自身报错时，电脑会拒绝新入队。单次读取或行操作失败不影响新消息。
+  if (bridgeQueue && queueState.value?.bridgeQueue && queueState.value.error) {
+    throw new Error('请先核对原电脑队列中的消息。');
+  }
   // 原生纯文字回执仅含目标聊天。带图与直连输入携带可与正式消息对应的客户端 ID。
   const receiptOnly = !!capabilities.value.native && !images.length;
   let requestId = '';
   try {
     const result = await submissions.sendMessage(threadId, { prompt, images: images.map(image => image.id), mode,
-      ...(mode === 'queue' && capabilities.value.bridgeQueue ? { bridgeQueue: true } : {}),
+      ...(bridgeQueue ? { bridgeQueue: true } : {}),
       ...(steer ? { steer: true } : {}), ...selection },
       id => {
         requestId = id;

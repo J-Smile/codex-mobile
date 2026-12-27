@@ -1884,6 +1884,35 @@ test('仅文字连接由目标电脑托管，保留原聊天身份且不做即�
   assert.equal(calls[0].bridgeQueue, true);
   assert.equal(app.pendingMessages.value.length, 0);
 });
+test('电脑代排报错时主稿和委派都保留，队列恢复后仍需手动提交', async t => {
+  const app = fixture(t, async () => ({ queued: true }));
+  Object.assign(app.capabilities.value, { native: true, bridgeQueue: true, delegation: true });
+  const messages = [{ id: 'original', prompt: '已排队' }];
+  app.queueState.value = { revision: 'failed', bridgeQueue: true, messages, error: '投递失败' };
+  const { calls } = app.submissions;
+  await app.send();
+  assert.equal(app.error.value, '请先核对原电脑队列中的消息。');
+  app.openDelegation();
+  const task = { mode: 'queue', prompt: delegationPrompt('检查修改') };
+  await app.delegate(task);
+  assert.equal(app.delegationError.value, '请先核对原电脑队列中的消息。');
+  assert.equal(app.delegationOpen.value, true);
+  assert.equal(app.draft.value, '未发送的草稿');
+  assert.equal(app.sending.value, false);
+  assert.deepEqual(calls, []);
+
+  app.queueState.value = { revision: 'cleared', bridgeQueue: true, messages: [], error: null };
+  app.queueError.value = '读取队列超时，请刷新重试。';
+  await nextTick();
+  assert.deepEqual(calls, []);
+  await app.delegate(task);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.mode, 'queue');
+  assert.equal(calls[0].body.bridgeQueue, true);
+  assert.equal(calls[0].body.prompt, task.prompt);
+  assert.equal(app.delegationOpen.value, false);
+  assert.equal(app.delegationError.value, '');
+});
 for (const bridgeQueue of [true, false]) {
   test((bridgeQueue ? '电脑代排' : '官方队列') + '仅在明确选择立即发送时追加，保留已有队列', async t => {
     const calls = [];
@@ -1893,7 +1922,8 @@ for (const bridgeQueue of [true, false]) {
     });
     app.capabilities.value = { native: true, queue: true, bridgeQueue, send: true, queueStart: true };
     app.turns.value = [{ id: 'running', status: 'inProgress', items: [] }];
-    app.queueState.value = { revision: 'before', messages: [{ id: 'original', prompt: '已排队' }] };
+    app.queueState.value = { revision: 'before', messages: [{ id: 'original', prompt: '已排队' }],
+      bridgeQueue, error: bridgeQueue ? '投递失败' : null };
     app.queueBusy.value = true;
     await app.send(true);
     assert.equal(calls.length, 0);
