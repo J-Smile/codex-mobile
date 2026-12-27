@@ -71,7 +71,7 @@
   background: transparent;
 }
 .desktop-workspace .navigation-range { grid-column: 1 / -1; margin: 0; padding-top: 4px; border-top: 1px solid var(--border); }
-.desktop-workspace .navigation-range > button { min-height: 30px; padding-inline: 8px; color: var(--muted); font-size: 12px; font-weight: 500; border-radius: 6px; }
+.desktop-workspace .navigation-range > button { min-height: 30px; padding: 0 8px; color: var(--muted); font-size: 12px; font-weight: 500; border-radius: 6px; }
 .desktop-workspace .list-heading { font-size: 13px; font-weight: 400; color: var(--muted); padding-inline: 8px; }
 .desktop-workspace .thread-button { border-radius: 8px; padding-block: 4px; color: var(--text); }
 .desktop-workspace .thread-button[aria-current="true"] { background: var(--workspace-item, var(--selected)); box-shadow: inset 0 0 0 1px var(--border), var(--workspace-shadow, none); }
