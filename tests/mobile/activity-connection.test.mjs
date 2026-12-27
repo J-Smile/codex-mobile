@@ -326,12 +326,12 @@ function replyMarkdown(render) {
   return { text, deferred };
 }
 
-function historyTurn(t, items, readItem = requestItem) {
+function historyTurn(t, items, readItem = requestItem, copyText) {
   const initialTurn = { id: 'older', status: 'completed', items };
   const measuring = new Set();
   let notify;
   const TurnView = loadView(t, 'TurnView', {
-    requestItem: readItem, useDisclosure: useConversationDisclosure,
+    requestItem: readItem, copyText, useDisclosure: useConversationDisclosure,
     ResizeObserver: class {
       constructor(callback) { notify = entry => callback([entry], this); }
       observe(element) { measuring.add(element); }
@@ -1692,6 +1692,58 @@ test('活动和文件摘要共用同版详情，一处重试成功清除两处�
   assert.equal(summary.app.item.value.changes[0].diff, '+第二版');
 });
 
+function keydown(control, options) {
+  const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat: true }, options);
+  control.onKeydown(event);
+  return event.defaultPrevented;
+}
+function enter(control, repeat = false) {
+  // 仅未被阻止的 Enter 会继续触发原生点击。
+  const prevented = keydown(control, { repeat });
+  assert.equal(prevented, repeat);
+  if (!prevented) return control.onClick({ preventDefault() {} });
+}
+
+test('消息、回复、命令输出和文件改动按住 Enter 只复制一次，失败后松开可重试', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const writes = [];
+  const { render, elements } = historyTurn(t, [
+    userMessage('问题', '补充'),
+    { id: 'cmd', type: 'commandExecution', command: 'pwd', status: 'completed', aggregatedOutput: '输出' },
+    { id: 'answer', type: 'agentMessage', text: '回复' },
+    { id: 'file', type: 'fileChange', status: 'completed', changes: [{ path: 'old.ts', kind: 'delete', diff: '-旧行' }] },
+  ], requestItem, async text => {
+    writes.push(text);
+    if (writes.length === 1) throw new Error('剪贴板暂不可用');
+  });
+  await render(true);
+  for (const summary of elements.summary.filter(node => node.onClick)) enter(summary);
+  await vue.nextTick();
+
+  const byLabel = label => elements.button.find(button => button['aria-label'] === label);
+  const output = elements.button.find(button => button.children.some(child => child.text === '复制输出'));
+  for (const [button, text] of [
+    [byLabel('复制消息'), '问题\n补充'], [byLabel('复制回复'), '回复'],
+    [output, '输出'], [byLabel('复制文件改动'), '-旧行'],
+  ]) {
+    assert.ok(button, text);
+    assert.equal(keydown(button, { isComposing: true }), false);
+    assert.equal(keydown(button, { keyCode: 229 }), false);
+    assert.equal(keydown(button, { key: ' ' }), false);
+    await enter(button);
+    enter(button, true);
+    assert.deepEqual(writes, [text]);
+    await enter(button);
+    enter(button, true);
+    assert.deepEqual(writes, [text, text]);
+    t.mock.timers.tick(1500);
+    await vue.nextTick();
+    enter(button, true);
+    await button.onClick();
+    assert.deepEqual(writes.splice(0), [text, text, text]);
+  }
+});
+
 test('按住 Enter 展开工具或重试时不重复折叠，失败后松开再按仍能重试', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
   const requests = mockItemRequests(t);
@@ -1700,18 +1752,6 @@ test('按住 Enter 展开工具或重试时不重复折叠，失败后松开再�
   await render(true, 402, { ...initialTurn, status: 'inProgress' });
   const summary = elements.summary[0];
   summary.focus = () => { document.activeElement = summary; };
-
-  function keydown(control, options) {
-    const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat: true }, options);
-    control.onKeydown(event);
-    return event.defaultPrevented;
-  }
-  function enter(control, repeat = false) {
-    // 仅未被阻止的 Enter 会继续触发原生点击。
-    const prevented = keydown(control, { repeat });
-    if (!prevented) control.onClick({ preventDefault() {} });
-    assert.equal(prevented, repeat);
-  }
 
   enter(summary);
   await vue.nextTick();

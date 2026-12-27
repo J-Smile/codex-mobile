@@ -37,7 +37,7 @@ const open = computed({ get: () => expandedByUser.value ?? props.initiallyExpand
 const contentId = useId();
 const summary = ref<HTMLElement>();
 const detailsOpen = ref(false);
-function preventToolEnterRepeat(event: KeyboardEvent) {
+function preventRepeatedEnter(event: KeyboardEvent) {
   if (event.repeat && !event.isComposing && event.keyCode !== 229) event.preventDefault();
 }
 function syncDetails(event: Event) {
@@ -233,21 +233,21 @@ async function copy(value: string) {
       </div>
       <button v-if="detailError && deferred" ref="retryButton" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
       <Transition name="pending-label" mode="out-in"><span v-if="item.pending" :key="item.pendingLabel || '正在发送…'" class="message-pending">{{ item.pendingLabel || '正在发送…' }}</span></Transition>
-      <div v-if="userCopy && !item.pending" class="message-actions"><button type="button" :aria-label="copied ? '已复制消息' : '复制消息'" @click="copy(userCopy)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><button v-if="quote" type="button" aria-label="引用到草稿" title="引用选中文字或整条消息" @mousedown.prevent @click="quoteMessage($event, userCopy)"><TextQuote /></button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
+      <div v-if="userCopy && !item.pending" class="message-actions"><button type="button" :aria-label="copied ? '已复制消息' : '复制消息'" @keydown.enter="preventRepeatedEnter" @click="copy(userCopy)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><button v-if="quote" type="button" aria-label="引用到草稿" title="引用选中文字或整条消息" @mousedown.prevent @click="quoteMessage($event, userCopy)"><TextQuote /></button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
     </div>
   </article>
   <article v-else-if="item.type === 'agentMessage' || item.type === 'plan'" :tabindex="deferred ? -1 : undefined" :class="['agent-row', { 'agent-progress': item.phase === 'commentary', 'agent-plan': item.type === 'plan' }]">
     <p v-if="completionTitle !== undefined" class="completion-status" role="status">{{ completionTitle }}</p>
     <MdPreview v-else :id="'md-' + item.id" :deferred="deferred && detailReady" :model-value="displayText" :format-links="markdown" :theme="theme" assistant :streaming="streaming" :live="live" :arrive="arrive" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
     <button v-if="detailError && deferred" ref="retryButton" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
-    <div v-if="displayText && !streaming" class="message-actions"><button type="button" :aria-label="copied ? '已复制回复' : '复制回复'" @click="copy(displayText)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><button v-if="quote" type="button" aria-label="引用到草稿" title="引用选中文字或整条消息" @mousedown.prevent @click="quoteMessage($event, displayText)"><TextQuote /></button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
+    <div v-if="displayText && !streaming" class="message-actions"><button type="button" :aria-label="copied ? '已复制回复' : '复制回复'" @keydown.enter="preventRepeatedEnter" @click="copy(displayText)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><button v-if="quote" type="button" aria-label="引用到草稿" title="引用选中文字或整条消息" @mousedown.prevent @click="quoteMessage($event, displayText)"><TextQuote /></button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
   </article>
   <article v-else-if="item.type === 'imageView'" class="agent-row">
     <img :src="mediaUrl(assetUrl(item.path))" class="result-image" alt="Codex 输出图片" loading="lazy" role="button" tabindex="0" aria-label="查看 Codex 输出图片" aria-haspopup="dialog" />
   </article>
   <div v-else-if="inactiveFile" class="file-path inactive-file" :title="inactiveFile.path">{{ fileChangeLabel(inactiveFile) }} {{ label }}</div>
   <details v-else-if="item.type !== 'reasoning' && item.type !== 'steered'" class="tool-card" :open="detailsOpen" :data-expanded="!!open" @toggle="syncDetails">
-    <summary ref="summary" :aria-expanded="!!open" :aria-controls="contentId" @keydown.enter="preventToolEnterRepeat" @click.prevent="open = !open">
+    <summary ref="summary" :aria-expanded="!!open" :aria-controls="contentId" @keydown.enter="preventRepeatedEnter" @click.prevent="open = !open">
       <span class="tool-icon"><Warning v-if="!awaitingSync && itemFailed(props.item)" /><ActivityIcon v-else :kind="awaitingSync ? 'connection' : activityIconKind(item)" /></span>
       <span :class="['tool-title', { failed: toolStatus === '失败', 'execution-sheen': active && live && itemRunning(props.item) }]" :title="props.changePath || label"><span v-if="activityPrefix" class="activity-prefix">{{ activityPrefix }}</span><span :class="{ 'changed-file-name': change }">{{ label }}</span></span>
       <span v-if="change?.additions != null" class="file-counts"><span class="lines-added">+{{ change.additions }}</span><span class="lines-removed">−{{ change.deletions }}</span></span>
@@ -257,11 +257,11 @@ async function copy(value: string) {
     <div class="tool-body">
       <p v-if="duration" class="muted small">耗时 {{ duration }}</p>
       <p v-if="loading" class="muted small" role="status">正在读取输出…</p>
-      <p v-if="detailError" class="error-text" role="alert">{{ detailError }} <button ref="retryButton" class="text-button" @keydown.enter="preventToolEnterRepeat" @click="retry++">重试</button></p>
+      <p v-if="detailError" class="error-text" role="alert">{{ detailError }} <button ref="retryButton" class="text-button" @keydown.enter="preventRepeatedEnter" @click="retry++">重试</button></p>
       <template v-if="detailReady">
         <template v-if="item.type === 'commandExecution'">
           <div class="tool-section-label">执行命令</div><pre>{{ item.command }}</pre>
-          <div class="output-heading"><span class="tool-section-label">终端输出</span><button class="text-button copy-button" @click="copy(commandOutput)"><CopyDocument />{{ copied ? '已复制' : '复制输出' }}</button></div>
+          <div class="output-heading"><span class="tool-section-label">终端输出</span><button class="text-button copy-button" @keydown.enter="preventRepeatedEnter" @click="copy(commandOutput)"><CopyDocument />{{ copied ? '已复制' : '复制输出' }}</button></div>
           <p v-if="copyError" class="error-text" role="alert">{{ copyError }}</p>
           <pre class="command-output">{{ commandOutput || (awaitingSync ? '等待连接同步…' : itemRunning(item) ? '等待输出…' : '无输出') }}</pre>
           <div class="tool-meta"><span v-if="item.cwd">{{ item.cwd }}</span><span v-if="item.exitCode != null">退出码 {{ item.exitCode }}</span></div>
@@ -273,7 +273,7 @@ async function copy(value: string) {
                 @keydown.enter="$event.repeat && $event.preventDefault()">{{ entry.path.split(/[\\/]/).at(-1) }}</button>
               <span v-else class="file-path" :title="entry.path">{{ entry.path.split(/[\\/]/).at(-1) }}</span>
               <span v-if="entry.additions != null && entry.deletions != null" class="file-counts"><span class="lines-added">+{{ entry.additions }}</span><span class="lines-removed">−{{ entry.deletions }}</span></span>
-              <button type="button" class="text-button copy-button" aria-label="复制文件改动" @click="copy((typeof entry.diff === 'string' ? entry.diff : entry.diff?.text) || pretty(entry.kind))"><CopyDocument /><span v-if="copied">已复制</span></button>
+              <button type="button" class="text-button copy-button" aria-label="复制文件改动" @keydown.enter="preventRepeatedEnter" @click="copy((typeof entry.diff === 'string' ? entry.diff : entry.diff?.text) || pretty(entry.kind))"><CopyDocument /><span v-if="copied">已复制</span></button>
             </div>
             <p v-if="copyError" class="error-text" role="alert">{{ copyError }}</p>
             <FileDiff :source-line="sourceLine" :add-quote="quote && item.status === 'completed' ? (number, line, removed, comment) => quoteLine(entry.path, number, line, removed, comment) : undefined" :text="(typeof entry.diff === 'string' ? entry.diff : entry.diff?.text) || pretty(entry.kind)" />
