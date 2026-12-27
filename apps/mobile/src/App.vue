@@ -395,6 +395,7 @@ const contextSearchFirst = ref(true);
 const delegationOpen = ref(false);
 const delegationError = ref('');
 const delegationSource = ref('');
+const delegationParts = computed(() => splitDraftContext(delegationSource.value));
 let delegationRevision = 0;
 const interactions = ref<PendingInteraction[]>([]);
 const interactionReplies = ref(new InteractionReplyState());
@@ -2141,13 +2142,12 @@ async function delegate(request: DelegationRequest) {
   // 丢失回执后核对仍可能在途，此时用户已经能重开面板或继续编辑。
   const revision = delegationRevision;
   const isCurrent = () => selectedId.value === threadId && delegationOpen.value && revision === delegationRevision;
-  const source = delegationSource.value;
   const images = attachments.readyImages(threadId);
-  const sent = captureDraft(images, source);
+  const sent = captureDraft(images, delegationSource.value);
   delegationError.value = '';
   notice.value = '';
   try {
-    const queued = await sendMessage(composeDraftContext(splitDraftContext(source).contexts, request.prompt) + sent.annotations, request.mode, images, sent.selection, request.mode === 'now');
+    const queued = await sendMessage(composeDraftContext(delegationParts.value.contexts, request.prompt) + sent.annotations, request.mode, images, sent.selection, request.mode === 'now');
     clearSubmittedDraft(sent);
     if (isCurrent()) {
       if (subagentInputRejected.value) error.value = '';
@@ -2728,7 +2728,7 @@ onUnmounted(() => {
         </div></div>
       </div>
     </section>
-    <AgentDelegation :anchor="desktopAnchor" v-if="selectedId && capabilities.send && capabilities.delegation" :open="delegationOpen" :targets="delegationTargets" :queue-supported="!!capabilities.queue" :initial-task="splitDraftContext(delegationSource).text" :busy="sending" :error="delegationError" :unavailable="delegationUnavailable" @edit="markDelegationEdited" @submit="delegate" @close="closeDelegation" @after-close="restoreComposerFocus" />
+    <AgentDelegation :anchor="desktopAnchor" v-if="selectedId && capabilities.send && capabilities.delegation" :open="delegationOpen" :targets="delegationTargets" :queue-supported="!!capabilities.queue" :initial-task="delegationParts.text" :busy="sending" :error="delegationError" :unavailable="delegationUnavailable" @edit="markDelegationEdited" @submit="delegate" @close="closeDelegation" @after-close="restoreComposerFocus" />
     <NativeSheet :open="!!reviewedFile" labelledby="review-file-heading" style="--sheet-width: 860px" @close="reviewTarget = undefined" @after-close="reviewClosed">
       <section v-if="reviewedFile" class="review-file" @click="openConversationLink">
         <header class="modal-heading"><h2 id="review-file-heading">本轮编辑记录</h2><button class="icon-button" aria-label="返回审阅摘要" type="button" @click="reviewTarget = undefined"><Close /></button></header>

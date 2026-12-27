@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import { compileScript, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
+import { submissionFixture } from '../fixtures/submission.mjs';
+import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
+import { useImageAttachments } from '../../apps/mobile/src/features/composer/useImageAttachments.ts';
 import { delegationPrompt } from '../../apps/mobile/src/features/composer/subagentDelegation.ts';
 
 function fixture(t, file, initialProps, request = async () => ({})) {
@@ -44,6 +48,332 @@ test('unavailable delegation keeps the task and target editable, then submits af
   assert.equal(f.events[0][0], 'submit');
   assert.deepEqual(f.events[0][1], { prompt: delegationPrompt('继续检查手机页面', target), mode: 'queue', target });
 });
+
+function delegationImage(id) {
+  return Response.json({ id, name: '同名.png', url: '/api/images/' + id, size: 3, type: 'image/png' });
+}
+
+// 只取页面的委派链路，让面板和附件复用实际的提交判断与请求组装。
+function delegationFixture(t, respond) {
+  const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8');
+  const ast = ts.createSourceFile('App.ts', parse(source).descriptor.scriptSetup.content, ts.ScriptTarget.Latest, true);
+  const methods = new Set(['submissionContext', 'openDelegation', 'markDelegationEdited', 'closeDelegation', 'delegate',
+    'captureDraft', 'clearSubmittedDraft', 'sendMessage', 'markDraftEdited', 'insertContext', 'removeContext', 'closeContext']);
+  const fields = new Set(['pendingSends', 'sending', 'resuming', 'newChat', 'composerMenu', 'notice', 'pendingMessages',
+    'draftKey', 'draft', 'draftEdits', 'draftParts', 'draftText', 'contextOpen', 'attachments', 'modelSelection',
+    'error', 'directSubagentInputError', 'subagentInputRejected',
+    'canReference', 'canDelegate', 'delegationOpen', 'delegationSource', 'delegationParts', 'delegationError', 'delegationRevision', 'delegationUnavailable']);
+  const script = stripTypeScriptTypes(ast.statements.filter(node => ts.isFunctionDeclaration(node)
+    ? methods.has(node.name?.text)
+    : ts.isVariableStatement(node) && node.declarationList.declarations.some(entry =>
+      fields.has(entry.name.getText(ast)) || entry.initializer?.text === 'attachments'))
+    .map(node => node.getText(ast)).join('\n'));
+
+  const submissions = submissionFixture(t, respond, [], key => page.submissionContext(key));
+  submissions.operationsReady.value = true;
+  const bindings = {
+    ref: vue.ref, computed: vue.computed, nextTick: vue.nextTick, composeDraftContext, splitDraftContext, submissions,
+    selectedId: vue.ref('parent'), drafts: vue.reactive({ parent: '原稿' }), modelDrafts: {}, streamStatus: vue.ref('connected'), authenticated: vue.ref(true),
+    capabilities: vue.ref({ native: true, send: true, delegation: true, images: true, queue: true, contextReferences: true }), firstTurnPending: vue.ref(false),
+    voice: { busy: vue.ref(false) }, useImageAttachments, shortcuts: { consume() {} }, scrollBottom() {}, resizeComposer() {},
+  };
+  const setup = new Function(...Object.keys(bindings), script + '\nreturn { attachments, capabilities, draft, insertContext, removeContext, '
+    + 'voice, draftText, canReference, canDelegate, openDelegation, closeDelegation, delegationOpen, '
+    + 'delegationParts, delegationUnavailable, delegationError, sending, delegate, submissionContext };');
+  const page = submissions.scope.run(() => setup(...Object.values(bindings)));
+
+  const target = { id: 'child', name: '检查', path: '/root/check', status: '已完成' };
+  const panel = fixture(t, 'composer/AgentDelegation.vue', {
+    open: page.delegationOpen, targets: [target], queueSupported: true,
+    initialTask: vue.computed(() => page.delegationParts.value.text),
+    busy: page.sending, unavailable: page.delegationUnavailable, error: page.delegationError,
+  });
+  function submit(request) {
+    assert.equal(panel.app.canSubmit.value, true);
+    assert.deepEqual(panel.events, []);
+    panel.app.submit();
+    assert.deepEqual(panel.events, [['submit', request]]);
+    return page.delegate(panel.events.shift()[1]);
+  }
+  async function close() {
+    panel.app.close();
+    assert.deepEqual(panel.events.shift(), ['close']);
+    page.closeDelegation();
+    await vue.nextTick();
+    assert.equal(panel.props.open, false);
+  }
+  return { page, panel, target, submissions, submit, close };
+}
+
+async function delegationWithImages(t, ...moreUploads) {
+  const { page, panel, target, submissions, submit, close } = delegationFixture(t, () => ({ queued: true }));
+  const { attachments } = page;
+  const file = new File(['png'], '同名.png', { type: 'image/png' });
+  const uploads = [delegationImage('kept'), ...moreUploads];
+  // submissionFixture 负责恢复 fetch，文件请求单独模拟，消息仍由它记录。
+  const submitFetch = globalThis.fetch;
+  globalThis.fetch = (url, init) => url === '/api/images' ? Promise.resolve(uploads.shift()) : submitFetch(url, init);
+  await attachments.add([file]);
+  assert.equal(page.canDelegate.value, true);
+  page.openDelegation();
+  await vue.nextTick();
+  const task = '检查图片并汇总差异';
+  function fillTask() {
+    panel.app.task.value = task;
+    panel.app.targetId.value = target.id;
+    panel.app.mode.value = 'queue';
+  }
+  fillTask();
+  assert.equal(panel.app.canSubmit.value, true);
+
+  function assertDraft() {
+    assert.equal(panel.props.open, true);
+    assert.equal(panel.props.busy, false);
+    assert.equal(panel.app.task.value, task);
+    assert.equal(panel.app.targetId.value, target.id);
+    assert.equal(panel.app.mode.value, 'queue');
+  }
+  function assertBlocked(reason) {
+    assertDraft();
+    assert.equal(panel.app.canSubmit.value, false);
+    assert.match(panel.app.unavailableReason.value, reason);
+    panel.app.submit();
+    assert.deepEqual(panel.events, []);
+  }
+  async function submitOnce(expectedImages) {
+    await vue.nextTick();
+    assertDraft();
+    assert.deepEqual(submissions.calls, []);
+    const request = { prompt: delegationPrompt(task, target), mode: 'queue', target };
+    const pending = submit(request);
+    assert.equal(panel.props.busy, true);
+    assert.equal(panel.app.canSubmit.value, false);
+    panel.app.submit();
+    assert.deepEqual(panel.events, []);
+    await pending;
+    assert.equal(submissions.calls.length, 1);
+    const [message] = submissions.calls;
+    assert.equal(message.method, 'POST');
+    assert.equal(message.url, '/api/threads/parent/messages');
+    assert.equal(message.body.prompt, request.prompt);
+    assert.equal(message.body.mode, 'queue');
+    assert.deepEqual(message.body.images, expectedImages);
+    assert.equal(panel.props.busy, false);
+    assert.equal(panel.props.error, '');
+    assert.equal(panel.props.open, false);
+    assert.deepEqual(attachments.images.value, []);
+  }
+  return { page, attachments, panel, file, fillTask, close, assertBlocked, submitOnce };
+}
+
+for (const action of ['重试', '移除']) {
+  test('委派面板打开后图片上传失败，' + action + '后只在手动确认时向原聊天提交最新附件', async t => {
+    const { attachments, file, assertBlocked, submitOnce } = await delegationWithImages(t,
+      Response.json({ message: '上传失败' }, { status: 503 }), delegationImage('retried'));
+    const uploading = attachments.add([file]);
+    assertBlocked(/图片上传完成/);
+    await uploading;
+    assertBlocked(/重试或移除/);
+    const failedId = attachments.images.value[1].id;
+    if (action === '重试') {
+      const retry = attachments.retry(failedId);
+      assertBlocked(/图片上传完成/);
+      await retry;
+    } else {
+      attachments.remove(failedId);
+    }
+    await submitOnce(action === '重试' ? ['kept', 'retried'] : ['kept']);
+  });
+}
+
+for (const action of ['恢复图片能力', '关闭面板并移除原图']) {
+  test('委派仅撤回图片能力时保留原图和任务，' + action + '后须手动提交', async t => {
+    const { page, attachments, panel, fillTask, close, assertBlocked, submitOnce } = await delegationWithImages(t);
+    page.capabilities.value = { ...page.capabilities.value, images: false };
+    await vue.nextTick();
+    assert.equal(page.canDelegate.value, true);
+    assertBlocked(/不支持图片发送/);
+    assert.deepEqual(attachments.readyImages().map(image => image.id), ['kept']);
+
+    if (action === '恢复图片能力') {
+      page.capabilities.value = { ...page.capabilities.value, images: true };
+      await submitOnce(['kept']);
+    } else {
+      // 图片操作在主输入区。主动关闭后重开按主稿初始化，须重新指定任务和执行者。
+      await close();
+      assert.deepEqual(attachments.readyImages().map(image => image.id), ['kept']);
+      attachments.remove('kept');
+      assert.equal(page.canDelegate.value, true);
+      page.openDelegation();
+      await vue.nextTick();
+      assert.equal(panel.app.task.value, '原稿');
+      assert.equal(panel.app.targetId.value, '');
+      assert.equal(panel.app.mode.value, 'now');
+      fillTask();
+      assert.equal(page.capabilities.value.images, false);
+      await submitOnce([]);
+    }
+  });
+}
+
+for (const change of ['执行者', '处理时间']) {
+  test('带引用的长任务多次改写后只改选' + change + '，手动提交一次并保留最新任务与选择', async t => {
+    const mode = change === '执行者' ? 'queue' : 'now';
+    const { page, panel, target: first, submissions, submit } = delegationFixture(t, () => ({ queued: mode === 'queue' }));
+    const second = { ...first, id: 'other', path: '/root/other/check' };
+    panel.props.targets = [first, second];
+    const references = '[讨论](codex://threads/discussion)\n[index.ts](</fixture/src/index.ts>)';
+    const details = '\n逐行核对输入和输出，保留原有顺序。'.repeat(100);
+    page.draft.value = references + '\n\n原稿' + details;
+    page.openDelegation();
+    await vue.nextTick();
+    assert.equal(panel.app.task.value, '原稿' + details);
+
+    panel.app.targetId.value = first.id;
+    panel.app.mode.value = 'queue';
+    panel.app.task.value = '第一次改写' + details;
+    await vue.nextTick();
+    assert.equal(panel.app.canSubmit.value, true);
+    assert.equal(panel.app.target.value.id, first.id);
+    const task = '最终任务' + details + '\n仅汇总差异。';
+    panel.app.task.value = task;
+    await vue.nextTick();
+    if (change === '执行者') panel.app.targetId.value = second.id;
+    else panel.app.mode.value = 'now';
+    await vue.nextTick();
+    assert.deepEqual(submissions.calls, []);
+
+    const target = change === '执行者' ? second : first;
+    const prompt = delegationPrompt(task, target);
+    await submit({ prompt, mode, target });
+    assert.equal(submissions.calls.length, 1);
+    const [{ method, url, body }] = submissions.calls;
+    assert.equal(method, 'POST');
+    assert.equal(url, '/api/threads/parent/messages');
+    assert.equal(body.prompt, references + '\n\n' + prompt);
+    assert.ok(body.prompt.includes('子对话 ID：' + target.id + '）'));
+    assert.ok(body.prompt.endsWith('\n' + task));
+    assert.equal(body.mode, mode);
+    assert.equal(body.steer, mode === 'now' ? true : undefined);
+    assert.equal(panel.props.open, false);
+  });
+}
+
+test('听写中面板提交和直接委派均被阻止，结束后手动提交面板改稿并保留听写终稿', async t => {
+  const { page, panel, target, submissions, submit } = delegationFixture(t, () => ({ queued: false }));
+  const reference = '[讨论](codex://threads/discussion)';
+  page.voice.busy.value = true;
+  page.draft.value = reference + '\n\n原稿 听写初版';
+  page.openDelegation();
+  await vue.nextTick();
+  assert.equal(panel.app.task.value, '原稿 听写初版');
+
+  const task = '只核对第二节的修改。';
+  const request = { prompt: delegationPrompt(task, target), mode: 'now', target };
+  panel.app.task.value = task;
+  panel.app.targetId.value = target.id;
+  page.draftText.value = '原稿 听写终稿';
+  await vue.nextTick();
+  assert.match(panel.app.unavailableReason.value, /请先结束语音输入/);
+  assert.equal(panel.app.canSubmit.value, false);
+  panel.app.submit();
+  assert.deepEqual(panel.events, []);
+  await page.delegate(request);
+  assert.match(panel.props.error, /请先结束语音输入/);
+  assert.deepEqual(submissions.calls, []);
+
+  page.voice.busy.value = false;
+  await vue.nextTick();
+  assert.equal(panel.props.open, true);
+  assert.equal(panel.app.task.value, task);
+  assert.deepEqual(submissions.calls, []);
+  await submit(request);
+  assert.equal(submissions.calls.length, 1);
+  const [{ method, url, body }] = submissions.calls;
+  assert.equal(method, 'POST');
+  assert.equal(url, '/api/threads/parent/messages');
+  assert.equal(body.prompt, reference + '\n\n' + request.prompt);
+  assert.equal(panel.props.open, false);
+  assert.equal(page.draft.value, reference + '\n\n原稿 听写终稿');
+});
+
+for (const late of [false, true]) {
+  test('委派明确未投递后主动关闭并更换引用，重开只手动提交新引用，' + (late ? '旧核对不打断新提交' : '旧错误不再显示'), async t => {
+    const lookup = Promise.withResolvers();
+    const retry = Promise.withResolvers();
+    t.after(() => {
+      lookup.resolve({ operations: [] });
+      retry.resolve({ queued: false });
+    });
+    const replies = [
+      Response.json({ message: '首次未送达', outcome: 'not-dispatched' }, { status: 409 }),
+      lookup.promise, retry.promise,
+    ];
+    const { page, panel, submissions, submit, close } = delegationFixture(t, () => replies.shift());
+    const { calls } = submissions;
+    const original = '[讨论](codex://threads/discussion)';
+    const replacement = '[index.ts](</fixture/src/index.ts>)';
+    const request = { prompt: delegationPrompt('原稿'), mode: 'now', target: undefined };
+    page.insertContext(original);
+    page.openDelegation();
+    await vue.nextTick();
+    const first = submit(request);
+    if (late) {
+      await new Promise(resolve => setImmediate(resolve));
+    } else {
+      lookup.resolve({ operations: [] });
+      await first;
+    }
+    assert.equal(submissions.notDispatched.has('parent'), true);
+    assert.equal(panel.props.open, true);
+    assert.equal(panel.props.error, late ? '' : '首次未送达');
+    assert.equal(calls[0].body.prompt, original + '\n\n' + request.prompt);
+    assert.equal(page.draft.value, original + '\n\n原稿');
+
+    const originalParts = page.delegationParts.value;
+    await close();
+    page.removeContext(original);
+    assert.equal(page.canReference.value, true);
+    page.insertContext(replacement);
+    assert.equal(page.delegationParts.value, originalParts);
+    assert.equal(page.canDelegate.value, true);
+    page.openDelegation();
+    await vue.nextTick();
+    assert.equal(panel.props.open, true);
+    assert.equal(panel.props.error, '');
+    assert.equal(panel.app.task.value, '原稿');
+    assert.equal(page.draft.value, replacement + '\n\n原稿');
+    assert.deepEqual(calls.map(call => [call.method, call.url]), [
+      ['POST', '/api/threads/parent/messages'], ['GET', '/api/operations'],
+    ]);
+
+    const second = submit(request);
+    assert.equal(calls[2].method, 'POST');
+    assert.equal(calls[2].url, calls[0].url);
+    assert.equal(calls[2].body.prompt, replacement + '\n\n' + request.prompt);
+    const id = calls[2].body.requestId;
+    assert.ok(id && calls[0].body.requestId);
+    assert.notEqual(id, calls[0].body.requestId);
+    if (late) {
+      lookup.resolve({ operations: [] });
+      await first;
+    }
+    assert.equal(panel.props.busy, true);
+    assert.equal(panel.props.open, true);
+    assert.equal(panel.props.error, '');
+    assert.equal(page.draft.value, replacement + '\n\n原稿');
+    assert.equal(submissions.notDispatched.has('parent'), false);
+    assert.equal(submissions.messageReceipts.has('parent'), false);
+
+    retry.resolve({ queued: false });
+    await second;
+    assert.equal(submissions.messageReceipts.get('parent')?.requestId, id);
+    assert.equal(panel.props.busy, false);
+    assert.equal(panel.props.open, false);
+    assert.equal(page.draft.value, '');
+    assert.equal(calls.length, 3);
+  });
+}
 
 test('委派失败后离线或只剩同名子对话时不能重试，原目标重排恢复后仍按原任务排队', async t => {
   const target = { id: 'one', name: '检查', path: '/root/a/检查', status: '已完成' };
