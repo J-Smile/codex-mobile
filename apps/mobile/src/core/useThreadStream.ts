@@ -62,7 +62,15 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
     positionsByList.set(result, positions);
     return result;
   }
-  const values = new Map(turns.map((turn) => [turn.id, turn]));
+  // 状态更新沿用紧凑增量的轮次位置。首次建表时直接为新数组建索引。
+  const originalPositions = positionsByList.get(toRaw(turns));
+  let result = turns.slice();
+  let turnPositions = originalPositions ?? indexEntries(result);
+  if (turnPositions.size !== result.length) {
+    // 重复编号仍保留第一次出现的位置和最后一份内容。
+    result = Array.from(turnPositions.values(), index => turns[index]!);
+    turnPositions = indexEntries(result);
+  }
   const changes = new Map<string, Map<string, ThreadItem>>();
   function changesFor(turnId: string) {
     let items = changes.get(turnId);
@@ -75,12 +83,14 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
   for (const { turnId, item } of update.updates || []) changesFor(turnId).set(item.id, item);
   for (const append of update.textAppends || []) {
     const items = changesFor(append.turnId);
-    const turn = values.get(append.turnId);
+    const index = turnPositions.get(append.turnId);
+    const turn = index === undefined ? undefined : result[index];
     const base = items.get(append.itemId) ?? (turn && findStreamEntry(turn.items, append.itemId));
     items.set(append.itemId, appendText(base, append.offset, append.text));
   }
   for (const { itemOrder, ...meta } of update.turns) {
-    const current = values.get(meta.id);
+    const turnIndex = turnPositions.get(meta.id) ?? result.length;
+    const current = result[turnIndex];
     const sameMeta = current && Object.entries(meta).every(([key, value]) => current[key as keyof Turn] === value);
     const replacements = changes.get(meta.id);
     // 轮次结束可能同时带来最后一段正文。顺序对齐后只替换窗口内的条目，保留已读前缀。
@@ -99,7 +109,7 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
           }
           items[index] = item;
         }
-        if (!sameMeta || items !== current.items) values.set(meta.id, { ...current, ...meta, items });
+        if (!sameMeta || items !== current.items) result[turnIndex] = { ...current, ...meta, items };
         continue;
       }
     }
@@ -114,9 +124,15 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
     }
     // 未变化的轮次保留引用，避免流式输出使已完成的正文与执行分组重新计算。
     if (sameMeta && ordered.length === current.items.length && ordered.every((item, index) => item === current.items[index])) continue;
-    values.set(meta.id, { ...current, ...meta, items: ordered });
+    if (!current) {
+      // 新轮才复制位置表，不能把新增位置写回旧快照。
+      if (turnPositions === originalPositions) turnPositions = new Map(originalPositions);
+      turnPositions.set(meta.id, turnIndex);
+    }
+    result[turnIndex] = { ...current, ...meta, items: ordered };
   }
-  return [...values.values()];
+  positionsByList.set(result, turnPositions);
+  return result;
 }
 
 export function useThreadStream(options: {

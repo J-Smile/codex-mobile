@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { effectScope, nextTick, ref } from 'vue';
 import { bindRelayDesktop } from '../../apps/mobile/src/transport.ts';
-import { mergeStreamUpdate, useThreadStream, StreamBaselineError } from '../../apps/mobile/src/core/useThreadStream.ts';
+import { findStreamEntry, mergeStreamUpdate, useThreadStream, StreamBaselineError } from '../../apps/mobile/src/core/useThreadStream.ts';
 
 const settle = async () => { await new Promise((resolve) => setImmediate(resolve)); await nextTick(); };
 
@@ -68,6 +68,46 @@ test('连续紧凑正文复用条目索引，保留历史引用并在坏基线�
     { turnId: 'turn', itemId: 'missing', offset: 0, text: '缺口' },
   ] }), StreamBaselineError);
   assert.equal(turns[0].items.at(-1).text, '🙂'.repeat(100));
+});
+
+test('千轮历史中从正文追加切到状态变化和新轮，审阅与下一次追加沿用各自的轮次位置', () => {
+  let reads = 0;
+  const history = Array.from({ length: 1000 }, (_, i) => ({ get id() { reads++; return 'old-' + i; }, items: [] }));
+  const current = { id: 'current', status: 'inProgress', items: [{ id: 'answer', type: 'agentMessage', text: '' }] };
+  const append = { turnId: 'current', itemId: 'answer', offset: 0, text: '甲' };
+  const active = mergeStreamUpdate([...history, current], { textAppends: [append] });
+  reads = 0;
+  const window = { id: 'current', status: 'completed', itemOrder: ['answer'] };
+  const completed = mergeStreamUpdate(active, { turns: [window], updates: [],
+    textAppends: [{ ...append, offset: 1, text: '乙' }] });
+  assert.equal(completed.at(-1).items[0].text, '甲乙');
+  assert.equal(active.at(-1).status, 'inProgress');
+  const next = { id: 'next', status: 'inProgress', itemOrder: ['reply'] };
+  const update = { turns: [next, window], updates: [{ turnId: 'next', item: { id: 'reply', type: 'agentMessage', text: '丙' } }] };
+  const withNext = mergeStreamUpdate(completed, update);
+  assert.equal(withNext.at(-2), completed.at(-1));
+  assert.equal(findStreamEntry(completed, 'next'), undefined);
+  assert.equal(findStreamEntry(withNext, 'next'), withNext.at(-1));
+  const continued = mergeStreamUpdate(withNext, { textAppends: [{ turnId: 'next', itemId: 'reply', offset: 1, text: '丁' }] });
+  assert.equal(continued.at(-1).items[0].text, '丙丁');
+  assert.equal(findStreamEntry(continued, 'old-998'), history[998]);
+  assert.equal(reads, 0, '轮次状态、追加新轮和原位置查找都不重读旧轮次编号');
+});
+
+test('状态更新合并重复轮次时按首次位置保留最后一份正文，新增轮次只占一个位置', () => {
+  const first = { id: 'a', items: [] };
+  const middle = { id: 'b', items: [] };
+  const last = { id: 'a', items: [{ id: 'answer', type: 'agentMessage', text: '正文' }] };
+  const next = { id: 'c', status: 'inProgress', itemOrder: [] };
+  const merged = mergeStreamUpdate([first, middle, last], {
+    turns: [next, { id: 'a', itemOrder: ['answer'] }, { ...next, status: 'completed' }], updates: [],
+    textAppends: [{ turnId: 'a', itemId: 'answer', offset: 2, text: '已补齐' }],
+  });
+  assert.deepEqual(merged.map(turn => turn.id), ['a', 'b', 'c']);
+  assert.equal(findStreamEntry(merged, 'a').items[0].text, '正文已补齐');
+  assert.equal(findStreamEntry(merged, 'b'), middle);
+  assert.equal(findStreamEntry(merged, 'c').status, 'completed');
+  assert.equal(last.items[0].text, '正文');
 });
 
 test('紧凑追加后轮末状态和最后一段正文复用已读前缀，窗口换序、截尾和更正仍按新内容合并', () => {
