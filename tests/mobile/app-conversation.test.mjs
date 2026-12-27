@@ -23,6 +23,8 @@ const source = pageSource.split('<script setup lang="ts">')[1].split('</script>'
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
 const methods = new Set(['mergeTurns', 'cancelHistory', 'reconcilePending', 'applySnapshot', 'applyUpdate', 'loadOlder', 'activateConversation', 'openProjects', 'send', 'sendMessage', 'resumeTurn', 'scrollBottom', 'onScroll', 'canReloadApp', 'prepareDeviceSwitch', 'preserveBeforeReload', 'submissionContext', 'submissionReason']);
 const declarations = new Set(['turns', 'view', 'afterSearchClosed', 'historyRequest', 'historyGap', 'restoringFrame', 'bottomScroll', 'bottomScrollKey', 'visibleConnectionError', 'visibleError', 'directSubagentInputError', 'subagentInputRejected', 'retryMessages', 'pendingSends', 'sending', 'draftKey', 'draft', 'hasMessage', 'active', 'resumableTurn', 'composerAction', 'conversationHistory', 'firstTurnPending', 'createdThread', 'createdDrafts', 'sendDisabledReason']);
+methods.add('needsItemOverlapSearch');
+methods.add('mergeTurn');
 methods.add('captureDraft');
 methods.add('saveDrafts');
 methods.add('insertContext');
@@ -289,6 +291,56 @@ test('多处补页按后一轮定位，重叠和重复轮次不改变原有顺�
   assert.deepEqual(ids(app.mergeTurns(merged, [...turns(3, 6), ...turns(4, 7)])), ids(merged));
 });
 
+test('历史窗口补文件数时不读取更早的轮次 ID，部分轮按条目拼接，整轮仍接收更正', t => {
+  const app = fixture(t, assert.fail);
+  app.selectedId.value = 'parent';
+  let prefixReads = 0;
+  const prefix = turns(1, 980).map(({ id, ...turn }) => ({ ...turn, get id() { prefixReads++; return id; } }));
+  const tail = turns(981, 1000);
+  const first = { id: 'first', type: 'agentMessage', text: '已读' };
+  const original = { id: 'reply', type: 'agentMessage', text: '原文' };
+  tail[0].items = [first, original];
+  tail[1].items = [{ ...original, id: 'answer' }];
+  tail[1].plan = { steps: [{ step: '核对', status: 'completed' }] };
+  tail[1].modelReroute = { fromModel: 'requested', toModel: 'actual', reason: 'service reason' };
+  const history = { thread: { id: 'parent' }, connection: 'history' };
+  app.applySnapshot({ ...history, turns: [...prefix, ...tail], nextCursor: null }, true);
+  const cached = app.turns.value;
+  const next = turns(981, 1000);
+  next[0].itemsPartial = true;
+  next[0].items = [{ ...original, text: '更正' }];
+  next[1].items = [{ ...tail[1].items[0], text: '修订' }];
+  prefixReads = 0;
+  app.applySnapshot({ ...history, turns: next, nextCursor: 'before-981', changedFileCount: 0 });
+  assert.equal(prefixReads, 0);
+  assert.equal(app.changedFileCount.value, 0);
+  assert.equal(app.turns.value[979], prefix.at(-1));
+  assert.deepEqual(app.turns.value[980].items, [first, ...next[0].items]);
+  assert.equal(app.turns.value[980].itemsPartial, false);
+  assert.equal(app.turns.value[981].items, next[1].items);
+  assert.equal(app.turns.value[981].plan, tail[1].plan);
+  assert.equal(app.turns.value[981].modelReroute, tail[1].modelReroute);
+  assert.equal(app.turns.value.at(-1), next.at(-1));
+  assert.equal(cached[980].items[1].text, '原文');
+  assert.equal(cached[981].items[0].text, '原文');
+});
+
+test('快照长度和首尾轮次一样，中间重复或换序仍按已有顺序去重', t => {
+  const app = fixture(t, assert.fail);
+  app.selectedId.value = 'parent';
+  app.applySnapshot(snapshot(1, 4, null), true);
+  const [first, second, third, fourth] = turns(1, 4);
+  const updated = { ...second, status: 'interrupted' };
+  const frame = snapshot(1, 4, null);
+  app.applySnapshot({ ...frame, turns: [first, updated, second, fourth] });
+  assert.deepEqual(ids(app.turns.value), ids(frame.turns));
+  assert.equal(app.turns.value[1], updated);
+  app.applySnapshot({ ...frame, turns: [first, third, second, fourth] });
+  assert.deepEqual(ids(app.turns.value), ids(frame.turns));
+  assert.equal(app.turns.value[1], second);
+  assert.equal(app.arrivingTurns.size, 0);
+});
+
 test('重连窗口完全错开时不逐轮重扫历史，只补一次缺页且不重播旧回复', async t => {
   const requests = [];
   const app = fixture(t, async url => { requests.push(url); return page(1000, 1001, null); });
@@ -309,14 +361,14 @@ test('完整首帧只做合并，末尾窗口重连或追加一轮时不额外�
   let reads = 0;
   const history = turns(1, 1000).map(({ id, ...turn }) => ({ ...turn, get id() { reads++; return id; } }));
   for (const frame of [snapshot(1, 1000, null), snapshot(981, 1000, 'before-981'), snapshot(981, 1001, 'before-981')]) {
+    const appended = frame.turns.at(-1).id === 'turn-1001';
     reads = 0;
-    app.mergeTurns(history, frame.turns);
+    if (appended) app.mergeTurns(history, frame.turns);
     const mergeReads = reads;
     reads = 0;
     app.turns.value = history;
-    const appended = frame.turns.at(-1).id === 'turn-1001';
     app.applySnapshot(frame, !appended);
-    assert.ok(reads - mergeReads <= (frame.nextCursor ? frame.turns.length : 0), `合并外又读取了 ${reads - mergeReads} 次缓存轮次 ID`);
+    assert.ok(reads <= mergeReads + frame.turns.length, `窗口有 ${frame.turns.length} 轮，通用合并外读取了 ${reads - mergeReads} 次缓存轮次 ID`);
     assert.equal(app.turns.value.length, appended ? 1001 : 1000);
     assert.deepEqual([...app.arrivingTurns], appended ? ['turn-1001'] : []);
   }
@@ -728,6 +780,32 @@ test('轮次补页和重连保留已收到的计划及模型通知，更新和�
 
 const page = (from, through, nextCursor) => ({ thread: { id: 'parent', title: '父对话' }, turns: turns(from, through), nextCursor });
 
+test('部分历史轮从缓存首条开始时不扫描后续条目 ID，仍接收等长更正和截短', t => {
+  const app = fixture(t, assert.fail);
+  let reads = 0;
+  const entries = text => Array.from({ length: 40 }, (_, index) => ({
+    get id() {
+      if (index > 0) reads++;
+      return 'item-' + index;
+    },
+    type: 'agentMessage', text: index === 20 ? text : '正文',
+  }));
+  const history = items => ({ thread: { id: 'child' }, connection: 'history', nextCursor: 'before',
+    turns: [{ id: 'long', status: 'completed', itemsPartial: true, items }] });
+  app.applySnapshot(history(entries('原文')), true);
+  const cached = app.turns.value[0];
+  reads = 0;
+  app.applySnapshot({ ...history(entries('更正')), changedFileCount: 2 });
+  assert.equal(reads, 0);
+  assert.equal(app.turns.value[0].items[20].text, '更正');
+  assert.equal(cached.items[20].text, '原文');
+  app.applySnapshot(history(entries('更正').slice(0, 21)));
+  assert.equal(app.turns.value[0].items.length, 21);
+  assert.equal(app.turns.value[0].itemsPartial, true);
+  assert.equal(app.loadingHistory.value, false);
+  assert.equal(app.changedFileCount.value, 2);
+});
+
 test('同轮大窗口重连缺口判断只扫描一次旧条目，保留历史并启动原补页', t => {
   let oldIdReads = 0;
   const cached = Array.from({ length: 1000 }, (_, index) => ({
@@ -868,18 +946,169 @@ test('补页等待期间首条临时消息被正式消息替换，保留实时�
   assert.deepEqual(app.turns.value.at(-1).items, [confirmed, reply]);
 });
 
+function partialTurnSnapshot(ids, nextCursor) {
+  return { thread: { id: 'child' }, connection: 'live', nextCursor, turns: [{
+    id: 'long', status: 'inProgress', itemsPartial: true,
+    items: ids.map(id => ({ id, type: 'agentMessage', text: id })),
+  }] };
+}
+
+test('首条不变的部分轮快照替换条目后，紧凑增量按新位置续写并拒绝已移除的旧 ID', t => {
+  const { app, sources } = conversationStreamFixture(t);
+  const source = sources[0];
+  source.emit('snapshot', partialTurnSnapshot(['a', 'b', 'c', 'd'], 'before-a'));
+  source.emit('update', { connection: 'live', textAppends: [{ turnId: 'long', itemId: 'b', offset: 1, text: '旧' }] });
+  const previous = app.turns.value[0].items;
+  assert.equal(previous[1].text, 'b旧');
+
+  // 能力变化触发完整快照。新顺序稳定后，紧凑追加的旧位置和新位置恰好等长。
+  const snapshot = partialTurnSnapshot(['a', 'c', 'd', 'e'], 'before-a');
+  snapshot.capabilities = { threadReadState: true };
+  source.emit('snapshot', snapshot);
+  source.emit('update', { connection: 'live', textAppends: [{ turnId: 'long', itemId: 'c', offset: 1, text: '新' }] });
+  const current = app.turns.value;
+  assert.deepEqual(current[0].items.map(item => item.text), ['a', 'c新', 'd', 'e']);
+  assert.deepEqual(previous.map(item => item.text), ['a', 'b旧', 'c', 'd']);
+
+  // 反例：已移除的 b 与现在占据同一位置的 c 都长两字，不能只凭偏移接受旧增量。
+  source.emit('update', { connection: 'live', textAppends: [{ turnId: 'long', itemId: 'b', offset: 2, text: '错' }] });
+  assert.equal(app.turns.value, current);
+  assert.equal(current[0].items[1].text, 'c新');
+  assert.ok(source.closed);
+  assert.equal(sources.length, 2);
+  assert.equal(app.streamStatus.value, 'connecting');
+});
+
+test('部分轮仅更新条目顺序时能返回保留行，原行被截去则等它恢复后再返回', async t => {
+  const { app, sources } = conversationStreamFixture(t);
+  const source = sources[0];
+  const snapshot = partialTurnSnapshot(['a', 'hit', 'read', 'tail'], 'before-a');
+  source.emit('snapshot', snapshot);
+  await nextTick();
+
+  // 默认夹具每轮只挂首行。这里按实时条目模拟同轮正文行，截去的行也随之卸载。
+  const list = app.scroller.value;
+  list.clientHeight = 100;
+  const [turn] = list.querySelectorAll();
+  const [row] = turn.querySelectorAll();
+  list.querySelectorAll = () => {
+    const rows = app.turns.value[0].items.map(({ id }, index) => ({
+      ...row, dataset: { historyRow: id },
+      getBoundingClientRect() {
+        const top = index * 60 - list.scrollTop;
+        return { top, bottom: top + 60, height: 60 };
+      },
+    }));
+    return [{
+      ...turn, querySelectorAll: () => rows,
+      querySelector: selector => rows.find(entry => selector === `[data-history-row="${entry.dataset.historyRow}"]`),
+    }];
+  };
+  async function update(itemOrder, updates = []) {
+    source.emit('update', { connection: 'live', thread: snapshot.thread, interactions: [], updates, textAppends: [],
+      turns: [{ id: 'long', status: 'inProgress', itemsPartial: true, itemOrder }] });
+    await nextTick();
+    assert.deepEqual(ids(app.turns.value[0].items), itemOrder);
+  }
+
+  function checkReturn(place) {
+    app.returnToReading();
+    assert.equal(app.restoreCalls.at(-1)[2].row?.dataset.historyRow, place.rowId);
+    assert.deepEqual(captureReadingPlace(list), place);
+    assert.equal(app.stickToBottom.value, false);
+    assert.equal(app.returnPlace.value, undefined);
+    assert.equal(app.notice.value, '');
+  }
+
+  list.scrollTop = 128;
+  app.locateMessage('long', 'hit');
+  const place = app.returnPlace.value;
+  assert.equal(place.rowId, 'read');
+  await update(['a', 'hit', 'read']);
+  assert.equal(app.currentReadingPlace().rowId, 'hit');
+  checkReturn(place);
+
+  app.locateMessage('long', 'hit');
+  const hitTop = list.scrollTop;
+  await update(['a', 'hit']);
+  app.returnToReading();
+  assert.equal(list.scrollTop, hitTop);
+  assert.equal(app.currentReadingPlace().rowId, 'hit');
+  assert.deepEqual(app.returnPlace.value, place);
+  assert.equal(app.notice.value, '正文仍在加载，请稍后重试。');
+  assert.equal(app.historyCursor.value, 'before-a');
+
+  await update(['a', 'hit', 'read'], [{ turnId: 'long', item: snapshot.turns[0].items[2] }]);
+  checkReturn(place);
+  assert.equal(sources.length, 1);
+  assert.ok(!source.closed);
+});
+
+test('同轮重连缺口要等新快照包含已读条目才取消补页', async t => {
+  const pending = deferred();
+  const signals = [];
+  const app = fixture(t, (_, { signal }) => {
+    signals.push(signal);
+    return pending.promise;
+  });
+  app.applySnapshot(partialTurnSnapshot(['a'], null), true);
+  app.applySnapshot(partialTurnSnapshot(['d', 'e'], 'before-d'), true);
+  app.applySnapshot(partialTurnSnapshot(['c', 'd', 'e'], 'before-c'), true);
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].aborted, false);
+  assert.deepEqual(ids(app.capture().turns[0].items), ['a']);
+
+  app.applySnapshot(partialTurnSnapshot(['a', 'b', 'c', 'd', 'e'], null), true);
+  assert.equal(signals[0].aborted, true);
+  pending.reject(new Error('旧补页已取消'));
+  await settled();
+  assert.equal(app.historyError.value, '');
+  assert.equal(app.loadingHistory.value, false);
+  assert.deepEqual(ids(app.capture().turns[0].items), ['a', 'b', 'c', 'd', 'e']);
+});
+
+test('同轮缺口补回一页后失败，末尾历史快照只补文件数时从失败游标重试到已读条目', async t => {
+  const cursors = [];
+  const retry = deferred();
+  const app = fixture(t, async url => {
+    cursors.push(new URL(url, 'https://example.test').searchParams.get('cursor'));
+    if (cursors.length === 1) return partialTurnSnapshot(['e', 'f'], 'before-e');
+    if (cursors.length === 2) throw new Error('同轮补页失败');
+    if (cursors.length === 3) return retry.promise;
+    assert.fail('已补到原条目，不应继续读取更早页');
+  });
+  app.applySnapshot(partialTurnSnapshot(['a', 'b'], 'before-a'), true);
+  const history = { ...partialTurnSnapshot(['g', 'h'], 'before-g'), connection: 'history' };
+  app.applySnapshot(history, true);
+  await settled();
+  assert.equal(app.historyError.value, '同轮补页失败');
+  assert.equal(app.loadingHistory.value, false);
+  assert.deepEqual(ids(app.capture().turns[0].items), ['a', 'b']);
+
+  app.applySnapshot({ ...structuredClone(history), changedFileCount: 0 });
+  assert.deepEqual(cursors, ['before-g', 'before-e', 'before-e']);
+  assert.equal(app.changedFileCount.value, 0);
+  assert.equal(app.loadingHistory.value, true);
+  assert.equal(app.historyError.value, '');
+  assert.deepEqual(ids(app.capture().turns[0].items), ['a', 'b']);
+  retry.resolve(partialTurnSnapshot(['b', 'c', 'd'], 'before-b'));
+  await settled();
+  assert.equal(cursors.length, 3);
+  assert.equal(app.historyCursor.value, 'before-a');
+  assert.equal(app.loadingHistory.value, false);
+  assert.equal(app.historyError.value, '');
+  assert.deepEqual(ids(app.capture().turns[0].items), ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']);
+});
+
 test('同轮补页时实时窗口在首条之前插入消息，补页后仍按实时顺序显示', async t => {
   const pending = deferred();
   const app = fixture(t, () => pending.promise);
-  const item = id => ({ id, type: 'agentMessage', text: id });
-  const window = (ids, nextCursor) => ({ thread: { id: 'child' }, connection: 'live', nextCursor,
-    turns: [{ id: 'long', status: 'inProgress', itemsPartial: true, items: ids.map(item) }] });
-  app.applySnapshot(window(['a'], null), true);
-  app.applySnapshot(window(['d', 'e'], 'before-d'), true);
+  app.applySnapshot(partialTurnSnapshot(['a'], null), true);
+  app.applySnapshot(partialTurnSnapshot(['d', 'e'], 'before-d'), true);
   app.applyUpdate({ connection: 'live', thread: { id: 'child' },
     turns: [{ id: 'long', status: 'inProgress', itemsPartial: true, itemOrder: ['c', 'd', 'e'] }],
-    updates: [{ turnId: 'long', item: item('c') }] });
-  pending.resolve(window(['a', 'b'], null));
+    updates: [{ turnId: 'long', item: { id: 'c', type: 'agentMessage', text: 'c' } }] });
+  pending.resolve(partialTurnSnapshot(['a', 'b'], null));
   await settled();
   assert.deepEqual(ids(app.turns.value[0].items), ['a', 'b', 'c', 'd', 'e']);
 });
@@ -1931,6 +2160,65 @@ test('切回聊天第一帧已有缓存正文，文件数只根据所属聊天�
   assert.equal(app.changedFileCount.value, undefined);
 });
 
+for (const [fileCount, resize] of [[0, false], [3, true]]) {
+  test(`历史快照首次补入文件数 ${fileCount}${resize ? ' 并同帧排版' : ''}，保留上翻原行，正文更正及新增轮次仍生效`, async t => {
+    const { app, sources: [source] } = conversationStreamFixture(t);
+    const rows = turns(1, 10).map(turn => ({
+      ...turn, items: [{ id: 'row-' + turn.id, type: 'agentMessage', text: '原文' }],
+    }));
+    // 保持未读和标记能力，区分历史与实时快照。每次 emit 都经过 JSON 往返。
+    const history = { connection: 'history', thread: { id: 'child', isUnread: true },
+      capabilities: { threadReadState: true }, turns: rows.slice(0, 8) };
+    source.emit('snapshot', history);
+    await nextTick();
+    assert.equal(app.changedFileCount.value, undefined);
+    const list = app.scroller.value;
+    list.scrollTop = list.scrollHeight - list.clientHeight;
+    app.onScroll();
+    app.beginReadingScroll({ deltaY: -800 });
+    list.scrollTop -= 800;
+    app.onScroll();
+    app.captureHistoryAnchor();
+    app.restoreHistoryAnchor();
+    const place = captureReadingPlace(list);
+    assert.equal(place.turnId, 'turn-3');
+    assert.equal(app.restoreCalls.length, 1);
+
+    const queryTurn = t.mock.method(list, 'querySelector');
+    history.changedFileCount = fileCount;
+    source.emit('snapshot', history);
+    if (resize) app.onViewportResize(false);
+    await settled();
+    assert.equal(app.changedFileCount.value, fileCount);
+    assert.equal(queryTurn.mock.callCount(), 1, '快照单独到达或与同帧排版合并都只核对一次轮次节点');
+    assert.equal(app.restoreCalls.length, 1);
+    assert.deepEqual(captureReadingPlace(list), place);
+    assert.equal(app.stickToBottom.value, false);
+    assert.equal(app.newOutput.value, true);
+    assert.equal(app.markThreadRead.mock.callCount(), 0);
+    assert.equal(app.arrivingTurns.size, 0);
+
+    history.turns[2].items[0].text = '更正';
+    source.emit('snapshot', history);
+    await nextTick();
+    assert.equal(app.turns.value[2].items[0].text, '更正', 'ID、字数和文件数不变也要更新正文');
+    assert.equal(app.restoreCalls.length, 1, '同尺寸更正保留已恢复的原行');
+    history.turns.push(rows[8]);
+    source.emit('snapshot', history);
+    await settled();
+    assert.equal(app.restoreCalls.length, 2, '正文高度改变后重新定位');
+    assert.deepEqual(captureReadingPlace(list), place);
+    assert.equal(app.markThreadRead.mock.callCount(), 0);
+    assert.equal(app.arrivingTurns.size, 0);
+
+    source.emit('snapshot', { ...history, connection: 'live', turns: rows });
+    await settled();
+    assert.equal(app.markThreadRead.mock.callCount(), 1);
+    assert.deepEqual([...app.arrivingTurns], ['turn-10']);
+    assert.deepEqual(captureReadingPlace(list), place);
+  });
+}
+
 test('跨聊天优先恢复条目，失去条目回到同轮，失去轮次使用原滚动位置', async t => {
   const app = fixture(t, () => assert.fail('恢复现有阅读内容无需读取历史'));
   const initial = { ...saved(), turns: turns(1, 9), scrollTop: 562 };
@@ -2441,6 +2729,40 @@ test('连续补页中切换聊天，即使游标相同，旧页失败也不能�
   assert.equal(app.scroller.value.scrollTop, 240 + 5 * 240);
 });
 
+for (const first of [11, 10]) {
+  test(`第二页补齐前重连，${first === 11 ? '已缓存首轮保留请求和失败重试' : '向前覆盖一轮后忽略旧失败'}`, async t => {
+    const previous = deferred(), current = deferred();
+    const requests = [];
+    const app = fixture(t, (url, { signal }) => {
+      requests.push({ cursor: url.split('cursor=')[1], signal });
+      if (requests.length === 1) return page(11, 15, 'before-11');
+      return requests.length === 2 ? previous.promise : current.promise;
+    });
+    await app.activateConversation('parent', 'project', { ...saved(), turns: turns(3, 8) });
+    app.applySnapshot(snapshot(16, 20, 'before-16'));
+    await settled();
+    assert.equal(requests.length, 2);
+    app.applySnapshot(snapshot(first, 21, 'before-' + first));
+    assert.equal(requests[1].signal.aborted, first === 10);
+    previous.reject(new Error('第二页读取失败'));
+    await settled();
+    assert.equal(app.historyError.value, first === 11 ? '第二页读取失败' : '');
+    assert.equal(app.loadingHistory.value, first === 10);
+    assert.deepEqual(ids(app.capture().turns), ids(turns(3, 8)));
+
+    const retry = app.loadOlder();
+    assert.deepEqual(requests.map(entry => entry.cursor), ['before-16', 'before-11', 'before-' + first]);
+    assert.equal(app.historyError.value, '');
+    current.resolve(page(8, first - 1, 'before-8'));
+    await retry;
+    await settled();
+    assert.deepEqual(ids(app.turns.value), ids(turns(3, 21)));
+    assert.equal(app.loadingHistory.value, false);
+    assert.equal(app.historyCursor.value, 'before-3');
+    assert.equal(app.scroller.value.scrollTop, 582);
+  });
+}
+
 test('补页失败保留已读缓存，重连快照沿未完成游标继续，重复轮次保持顺序', async t => {
   const requests = [];
   let failed = false;
@@ -2468,23 +2790,34 @@ test('补页失败保留已读缓存，重连快照沿未完成游标继续，�
   assert.equal(app.historyError.value, '');
 });
 
-test('手动重试更早消息清除历史提示，保留其他操作错误', async t => {
-  const attempts = [];
-  const app = fixture(t, async url => {
-    attempts.push(url);
-    if (attempts.length === 1) throw new Error('历史读取失败');
-    return page(1, 2, null);
+for (const fromList of [false, true]) {
+  test(`${fromList ? '从列表重进后' : '原地'}手动重试更早消息清除历史提示，保留其他操作错误和阅读行`, async t => {
+    const attempts = [];
+    const app = fixture(t, async url => {
+      attempts.push(url);
+      if (attempts.length === 1) throw new Error('历史读取失败');
+      return page(1, 2, null);
+    });
+    const frame = { ...saved(), turns: turns(3, 10) };
+    await app.activateConversation('parent', 'project', frame);
+    app.error.value = '另一个操作未完成';
+    const loading = app.loadOlder();
+    if (fromList) app.openProjects();
+    await loading;
+    if (fromList) await app.activateConversation('parent', 'project', app.capture());
+    assert.equal(app.historyError.value, '历史读取失败');
+    assert.equal(app.historyCursor.value, 'before-3');
+    assert.equal(app.scroller.value.scrollTop, frame.scrollTop);
+    await Promise.all([app.loadOlder(), app.loadOlder()]);
+    assert.equal(app.historyError.value, '');
+    assert.equal(app.error.value, '另一个操作未完成');
+    assert.deepEqual(ids(app.turns.value), ids(turns(1, 10)));
+    assert.equal(app.scroller.value.scrollTop, frame.scrollTop + 2 * 240);
+    assert.equal(app.readingTurn.value, 'turn-5');
+    assert.equal(app.historyCursor.value, null);
+    assert.deepEqual(attempts, ['/api/threads/parent/history?items=1&parts=1&cursor=before-3', '/api/threads/parent/history?items=1&parts=1&cursor=before-3']);
   });
-  await app.activateConversation('parent', 'project', saved());
-  app.error.value = '另一个操作未完成';
-  await app.loadOlder();
-  assert.equal(app.historyError.value, '历史读取失败');
-  await app.loadOlder();
-  assert.equal(app.historyError.value, '');
-  assert.equal(app.error.value, '另一个操作未完成');
-  assert.deepEqual(ids(app.turns.value), ids(turns(1, 5)));
-  assert.deepEqual(attempts, ['/api/threads/parent/history?items=1&parts=1&cursor=before-3', '/api/threads/parent/history?items=1&parts=1&cursor=before-3']);
-});
+}
 
 test('补页时又收到无重叠的最新快照，取消旧读取并一直补到原缓存边界', async t => {
   const first = deferred();
@@ -2521,7 +2854,11 @@ for (const complete of [true, false]) {
     const fresh = complete ? snapshot(5, 10, 'before-5') : snapshot(7, 10, 'before-7');
     const answer = { id: 'reply', type: 'agentMessage', text: '已更新' };
     fresh.turns.find(turn => turn.id === 'turn-7').items = [answer];
+    const scanNewer = t.mock.method(fresh.turns, 'some');
+    const scanOlder = t.mock.method(fresh.turns, 'findIndex');
     app.applySnapshot(fresh, true);
+    assert.equal(scanNewer.mock.callCount(), 0, '复用合并时找出的重叠轮次');
+    assert.equal(scanOlder.mock.callCount(), 0, '缺少旧轮或没有已读条目时不重扫窗口');
     assert.equal(requests[0].signal.aborted, true);
     assert.equal(app.loadingHistory.value, !complete);
     if (complete) assert.deepEqual(ids(app.capture().turns), ids(turns(3, 10)));

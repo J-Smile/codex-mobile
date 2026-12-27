@@ -24,7 +24,7 @@ for (const name of ['pickerSource', 'creationProjects', 'creationLoading', 'crea
 const selected = ast.statements.filter((node) => {
   if (ts.isExpressionStatement(node)) return node.getText(ast).startsWith('watch(projectPickerOpen,');
   if (ts.isFunctionDeclaration(node) && node.name?.text === 'chooseCreationSource') return true;
-  if (ts.isFunctionDeclaration(node)) return ['markDraftEdited', 'captureDraft', 'clearSubmittedDraft', 'submitNewChat', 'createChat', 'restoreCreation', 'submissionContext', 'submissionReason', 'send', 'sendMessage', 'applySnapshot'].includes(node.name?.text);
+  if (ts.isFunctionDeclaration(node)) return ['markDraftEdited', 'captureDraft', 'clearSubmittedDraft', 'submitNewChat', 'createChat', 'restoreCreation', 'submissionContext', 'submissionReason', 'send', 'sendMessage', 'needsItemOverlapSearch', 'mergeTurn', 'applySnapshot'].includes(node.name?.text);
   return ts.isVariableStatement(node) && node.declarationList.declarations.some((entry) => declarations.has(entry.name.getText(ast)));
 }).map((node) => node.getText(ast)).join('\n');
 const compiled = ts.transpileModule(selected, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;

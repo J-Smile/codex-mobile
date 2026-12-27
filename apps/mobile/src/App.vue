@@ -1719,6 +1719,26 @@ async function readVisibleThread(thread: DesktopThread) {
   } finally { markingRead.delete(thread.id); }
 }
 
+// 部分轮从缓存首条开始时，没有要保留的前缀，也不会在这两段之间产生缺口。
+function needsItemOverlapSearch(current: Turn, turn: Turn) {
+  return current.items.length > 0 && current.items[0]!.id !== turn.items[0]?.id;
+}
+
+function mergeTurn(current: Turn, turn: Turn): Turn {
+  if (turn.itemsPartial) {
+    const merged = { ...current, ...turn, itemsPartial: !!current.itemsPartial };
+    if (!needsItemOverlapSearch(current, turn)) return merged;
+    const incoming = new Set(turn.items.map(item => item.id));
+    const overlap = current.items.findIndex(item => incoming.has(item.id));
+    merged.items = [...(overlap < 0 ? current.items : current.items.slice(0, overlap)), ...turn.items];
+    return merged;
+  }
+  if ((current.plan && turn.plan === undefined) || (current.modelReroute && turn.modelReroute === undefined)) {
+    return { ...turn, plan: turn.plan ?? current.plan, modelReroute: turn.modelReroute ?? current.modelReroute };
+  }
+  return turn;
+}
+
 function mergeTurns(earlier: Turn[], later: Turn[]) {
   // 补页可能跨过多个已知轮次。按后邻插入，避免每插一轮都查找并搬移整段历史。
   type Entry = { turn: Turn; previous?: Entry };
@@ -1744,15 +1764,7 @@ function mergeTurns(earlier: Turn[], later: Turn[]) {
       continue;
     }
     next = entry;
-    const current = entry.turn;
-    if (turn.itemsPartial) {
-      const incoming = new Set(turn.items.map(item => item.id));
-      const overlap = current.items.findIndex(item => incoming.has(item.id));
-      entry.turn = { ...current, ...turn, itemsPartial: !!current.itemsPartial,
-        items: [...(overlap < 0 ? current.items : current.items.slice(0, overlap)), ...turn.items] };
-    } else if ((current.plan && turn.plan === undefined) || (current.modelReroute && turn.modelReroute === undefined)) {
-      entry.turn = { ...turn, plan: turn.plan ?? current.plan, modelReroute: turn.modelReroute ?? current.modelReroute };
-    } else entry.turn = turn;
+    entry.turn = mergeTurn(entry.turn, turn);
   }
   const result: Turn[] = [];
   for (let entry = end.previous; entry; entry = entry.previous) result.push(entry.turn);
@@ -1793,9 +1805,9 @@ function historyBoundary(page: Turn[], gap: HistoryGap) {
 
 function syncHistoryGap(snapshot: StreamSnapshot, overlap: Map<string, Turn>) {
   const gap = historyGap;
-  const coversNewer = gap && snapshot.turns.some(turn => turn.id === gap.newerId);
-  // 新窗口已经覆盖缺口两端，迟到的旧补页不能再覆盖刚收到的正文。
-  if (coversNewer && historyBoundary(snapshot.turns, gap) >= 0) {
+  const coversNewer = gap && overlap.has(gap.newerId);
+  // 缺口两端的轮次都已缓存。新窗口同时包含两端时，仍要核对旧轮的已读条目。
+  if (coversNewer && overlap.has(gap.olderId) && (!gap.olderItemId || historyBoundary(snapshot.turns, gap) >= 0)) {
     cancelHistoryLoad();
     return;
   }
@@ -1803,7 +1815,7 @@ function syncHistoryGap(snapshot: StreamSnapshot, overlap: Map<string, Turn>) {
   const first = snapshot.turns[0]!;
   const cached = overlap.get(first.id);
   if (cached) {
-    if (!first.itemsPartial || !cached.items.length) return;
+    if (!first.itemsPartial || !needsItemOverlapSearch(cached, first)) return;
     const cachedIds = new Set(cached.items.map(item => item.id));
     if (first.items.some(item => cachedIds.has(item.id))) return;
   } else if (!coversNewer && overlap.size) return;
@@ -1843,17 +1855,29 @@ function reconcilePending(source: Turn[] | StreamUpdate | HistoryPage = turns.va
 }
 
 function applySnapshot(snapshot: StreamSnapshot, initial = false) {
-  if (!turns.value.length && snapshot.nextCursor !== undefined) historyCursor.value = snapshot.nextCursor;
-  const merged = mergeTurns(turns.value, snapshot.turns);
-  const added = merged.length - turns.value.length;
+  const cached = turns.value;
+  if (!cached.length && snapshot.nextCursor !== undefined) historyCursor.value = snapshot.nextCursor;
+  // 缓存已按轮次去重。末尾逐一对齐时只省去整段历史的索引，正文仍逐轮合并。
+  const start = cached.length - snapshot.turns.length;
+  const aligned = start >= 0 && snapshot.turns.every((turn, index) => turn.id === cached[start + index]!.id);
+  let merged: Turn[];
+  if (aligned) {
+    merged = cached.slice();
+    for (let i = 0; i < snapshot.turns.length; i++) {
+      merged[start + i] = mergeTurn(cached[start + i]!, snapshot.turns[i]!);
+    }
+  } else merged = mergeTurns(cached, snapshot.turns);
+  const added = merged.length - cached.length;
   const markArrivals = !initial && snapshot.connection === 'live' && added > 0;
-  const checkGap = turns.value.length > 0 && !!(snapshot.nextCursor || historyGap);
+  // 已对齐的首轮只有条目不全时才可能出现新缺口，已有缺口仍按原边界核对。
+  const canOpenGap = snapshot.nextCursor && (!aligned || snapshot.turns[0]?.itemsPartial);
+  const checkGap = cached.length > 0 && !!(canOpenGap || historyGap);
   if (snapshot.turns.length && (checkGap || markArrivals)) {
     // 合并按 ID 去重，剩余数量等于新增轮数时，已经找齐新窗口与缓存的交集。
     const missing = new Set(snapshot.turns.map(turn => turn.id));
     const overlap = new Map<string, Turn>();
-    for (let i = turns.value.length - 1; i >= 0 && missing.size > added; i--) {
-      const turn = turns.value[i]!;
+    for (let i = cached.length - 1; i >= 0 && missing.size > added; i--) {
+      const turn = cached[i]!;
       const id = turn.id;
       if (missing.delete(id)) overlap.set(id, turn);
     }
