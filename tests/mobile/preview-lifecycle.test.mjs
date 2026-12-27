@@ -1418,13 +1418,18 @@ test('草稿标注定位只测一次图片宽高，画布变化后重新约束�
 
   const notes = await openDraft(thumbnails[0]);
   assert.deepEqual(notes.map(button => button['aria-pressed']), [true, false, false]);
-  preview.zoom(2);
   const { offsetWidth, offsetHeight } = preview.image;
   const reads = { width: 0, height: 0 };
   Object.defineProperties(preview.image, {
     offsetWidth: { get() { reads.width++; return offsetWidth; } },
     offsetHeight: { get() { reads.height++; return offsetHeight; } },
   });
+  preview.zoom(2);
+  const centered = preview.transform;
+  observers[0].notify();
+  assert.equal(nextFrame(), 1);
+  assert.equal(preview.transform, centered);
+  assert.deepEqual(reads, { width: 0, height: 0 });
   notes[1].onClick();
   await vue.nextTick();
   assert.deepEqual(reads, { width: 1, height: 1 });

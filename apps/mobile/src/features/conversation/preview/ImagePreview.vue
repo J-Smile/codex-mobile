@@ -91,7 +91,10 @@ function showNote(note: ImageNote, index: number) {
 
 function constrain() {
   if (!image.value || !stage.value) return;
-  transform.value = constrainImage(transform.value,
+  const current = transform.value;
+  // 居中位置始终在允许范围内，画布尺寸改变后也一样。
+  if (current.x === 0 && current.y === 0) return;
+  transform.value = constrainImage(current,
     { width: image.value.offsetWidth, height: image.value.offsetHeight },
     { width: stage.value.clientWidth, height: stage.value.clientHeight });
 }
