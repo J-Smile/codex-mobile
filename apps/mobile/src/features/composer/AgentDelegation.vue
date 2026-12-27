@@ -49,6 +49,17 @@ function targetLabel({ name, path, id }: SubagentTarget, view: 'option' | 'detai
   return view === 'option' ? name + ' · ' + path : path;
 }
 
+let openingEnterPending = false;
+function releaseOpeningEnter() {
+  openingEnterPending = false;
+}
+
+function onTaskEnter(event: KeyboardEvent) {
+  // 面板异步挂载时可能收不到入口的松键，任务框内重新按下就恢复连续换行。
+  if (!event.repeat) releaseOpeningEnter();
+  else if (openingEnterPending && !event.isComposing && event.keyCode !== 229) event.preventDefault();
+}
+
 function revealTask() {
   if (taskField.value?.matches(':focus')) taskField.value.scrollIntoView({ block: 'nearest' });
 }
@@ -78,6 +89,7 @@ watch(() => props.error, error => {
 }, { flush: 'post' });
 
 watch(() => props.open, (open) => {
+  openingEnterPending = open;
   if (!open) return;
   task.value = props.initialTask;
   targetId.value = '';
@@ -97,7 +109,8 @@ watch(() => props.open, (open) => {
         <form :aria-busy="busy" @input="emit('edit')" @submit.prevent="submit">
           <label for="delegation-task">任务内容</label>
           <textarea id="delegation-task" ref="taskField" v-model="task" class="delegation-task" :disabled="busy" rows="4" required autofocus
-            aria-describedby="delegation-hint" placeholder="交给它什么任务？" @focus="revealTask"></textarea>
+            aria-describedby="delegation-hint" placeholder="交给它什么任务？" @focus="revealTask"
+            @keydown.enter="onTaskEnter" @keyup.enter="releaseOpeningEnter" @blur="releaseOpeningEnter"></textarea>
           <div class="delegation-options">
             <div v-memo="[targets, targetId, busy]" class="delegation-field-row">
               <label for="delegation-target">执行者</label>
