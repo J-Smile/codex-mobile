@@ -62,7 +62,7 @@ async function checkSearchReturn(page, original, close) {
   assert.deepEqual(state.windows.slice(before), [original], '取消搜索仅恢复一次原范围和页数的目录订阅');
 }
 
-async function checkShortScreenSearch(page, viewport, list) {
+async function checkShortScreenSearch(page, viewport, list, openEmptySearch) {
   // 只压缩可视视口，保留布局高度，模拟软键盘升降。先测命中，避免定位器自动滚动掩盖遮挡。
   async function setVisibleHeight(height) {
     await page.evaluate(value => {
@@ -156,6 +156,65 @@ async function checkShortScreenSearch(page, viewport, list) {
   await filter.tap();
   await picker.getByRole('button', { name: '全部项目', exact: true }).tap();
   await page.locator('.project-filter:focus').waitFor();
+  await firstRow.getByText(rows[0].title, { exact: true }).waitFor();
+
+  // 快捷键从目录中段进入，取消时应回到原行，随后直接从这里继续补页。
+  const original = state.windows.at(-1);
+  const before = state.windows.length;
+  await list.evaluate(el => { el.scrollTop = 640; });
+  await list.locator('[data-row-index="10"]').focus();
+  await checkFocusedRow(list, rows[10].title);
+  const top = await list.evaluate(el => el.scrollTop);
+  assert.ok(top > 0);
+  await openEmptySearch();
+  await search.fill('隔离聊天');
+  await firstMatch.getByText(rows[0].title, { exact: true }).waitFor();
+  await search.press('ArrowDown');
+  await checkFocusedRow(matches, rows[0].title);
+
+  // 换词会关闭旧连接。在页面内暂存已经解析的补页错误，确保它确实送到旧订阅。
+  const lateError = await page.evaluateHandle(() => {
+    const pending = {};
+    const dispatch = EventTarget.prototype.dispatchEvent;
+    EventTarget.prototype.dispatchEvent = function (event) {
+      if (event.type !== 'scope-error' || !event.data.includes('暂时无法搜索')) return dispatch.call(this, event);
+      EventTarget.prototype.dispatchEvent = dispatch;
+      pending.deliver = () => this.dispatchEvent(event);
+      return true;
+    };
+    return pending;
+  });
+  state.searchGate = Promise.withResolvers();
+  await page.keyboard.press('End');
+  state.searchGate.resolve(false);
+  await page.waitForFunction(pending => !!pending.deliver, lateError);
+  state.searchGate = undefined;
+  await checkFocusedRow(matches, rows[49].title);
+  const nextQuery = '隔离聊天 45';
+  const nextMatches = rows.filter(row => row.title.includes(nextQuery));
+  await search.fill(nextQuery);
+  await setVisibleHeight(112);
+  await matches.getByText(nextMatches[1].title, { exact: true }).waitFor();
+  await search.press('ArrowDown');
+  await page.keyboard.press('End');
+  await checkHit(matches.locator('.browser-thread:focus').filter({ hasText: nextMatches.at(-1).title }));
+  await setVisibleHeight(0);
+  await checkFocusedRow(matches, nextMatches.at(-1).title);
+  const readingTop = await matches.evaluate(el => el.scrollTop);
+  assert.ok(readingTop > 0);
+  await lateError.evaluate(pending => pending.deliver());
+  await lateError.dispose();
+  await checkFocusedRow(matches, nextMatches.at(-1).title);
+  assert.equal(await search.inputValue(), nextQuery);
+  const visibleTitles = await matches.locator('.thread-title').allTextContents();
+  assert.ok(visibleTitles.every(title => title.includes(nextQuery)), '旧词补页失败不混入旧结果');
+  assert.equal(await matches.evaluate(el => el.scrollTop), readingTop);
+  assert.equal(await retry.count(), 0, '旧词补页失败不在新结果中显示重试');
+  assert.deepEqual(state.windows.slice(before).map(entry => [entry.query, entry.limit]),
+    [['隔离聊天', 50], ['隔离聊天', 100], [nextQuery, 50]], '旧失败不重新订阅或扩大新词窗口');
+  await checkSearchReturn(page, original, () => page.getByRole('button', { name: '取消搜索' }).tap());
+  await checkFocusedRow(list, rows[10].title);
+  assert.equal(await list.evaluate(el => el.scrollTop), top, '收键盘并取消搜索后保留原目录位置');
 }
 
 const server = http.createServer((request, response) => {
@@ -337,8 +396,12 @@ try {
         await page.keyboard.press('Tab');
         assert.ok(await retry.evaluate(button => {
           const box = button.getBoundingClientRect();
-          return document.activeElement === button && button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
-        }), '末行按 Tab 到达可见的重试按钮');
+          const area = button.closest('.browser-list').getBoundingClientRect();
+          return document.activeElement === button && box.width >= 44 && box.height >= 44
+            && box.top >= Math.max(0, area.top) && box.bottom <= Math.min(innerHeight, area.bottom)
+            && box.left >= Math.max(0, area.left) && box.right <= Math.min(innerWidth, area.right)
+            && button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+        }), '末行按 Tab 到达完整可见且能点中的重试按钮');
         if (entry === 'pc') {
           // 补页已明确失败，临时离开列表再回来仍应等待手动重试。
           const retryPosition = await scrollTop();
@@ -484,7 +547,6 @@ try {
         const safe = { left: 44, right: 44, bottom: 24 };
         await page.addStyleTag({ content: `:root { --safe-left: ${safe.left}px; --safe-right: ${safe.right}px; --safe-bottom: ${safe.bottom}px; }` });
         const footer = page.locator('.navigation-footer');
-        await checkShortScreenSearch(page, viewport, list);
         for (const archived of [false, true]) {
           if (archived) await page.getByRole('button', { name: '已归档', exact: true }).tap();
           await firstRow.getByText((archived ? archivedRows : rows)[0].title, { exact: true }).waitFor();
@@ -505,7 +567,7 @@ try {
           }
           if (!archived) {
             result.shortLandscape = { listHeight: listBox.height, firstRowHeight: firstBox.height, footerTop: footerBox.y };
-            await firstRow.focus();
+            await checkShortScreenSearch(page, viewport, list, openEmptySearch);
             await checkPagingRetry(list);
             await checkPagingFromFooter();
           }
