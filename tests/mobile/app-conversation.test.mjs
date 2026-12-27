@@ -4922,8 +4922,12 @@ test('浏览器历史替换未打开的搜索结果，只恢复目标正文，�
   assert.equal(app.searchOpen.value, false);
 });
 
-for (const desktop of [false, true]) {
-  test(`搜索结果实际打开后返回列表，${desktop ? '桌面关闭搜索并清空查询' : '手机保留关键词且不主动弹键盘'}`, async t => {
+for (const { label, desktop = false, moveFocus = false } of [
+  { label: '手机保留关键词且不主动弹键盘，取消后回焦搜索入口' },
+  { label: '手机取消搜索退场时主动移焦，关闭后不回抢焦点', moveFocus: true },
+  { label: '桌面关闭搜索并清空查询', desktop: true },
+]) {
+  test(`搜索结果实际打开后返回列表，${label}`, async t => {
     const app = fixture(t, assert.fail);
     app.props.desktopWorkspace = desktop;
     app.openProjects();
@@ -4936,7 +4940,21 @@ for (const desktop of [false, true]) {
     await app.activateConversation('', 'project');
     assert.equal(app.searchOpen.value, !desktop);
     assert.equal(app.search.value, desktop ? '' : '目标');
-    if (!desktop) assert.equal(app.searchAutofocus.value, false);
+    if (desktop) return;
+    assert.equal(app.searchAutofocus.value, false);
+
+    const toggle = new app.HTMLButtonElement();
+    app.searchToggle.value = toggle;
+    app.document.activeElement = app.document.body;
+    app.closeSearch();
+    await nextTick();
+    assert.equal(toggle.focus.mock.callCount(), 0, '退场结束前不提前回焦');
+    const other = { closest: () => null };
+    if (moveFocus) app.document.activeElement = other;
+    app.finishSearchClose();
+    await nextTick();
+    assert.deepEqual(toggle.focus.mock.calls.map(call => call.arguments), moveFocus ? [] : [[{ preventScroll: true }]]);
+    if (moveFocus) assert.equal(app.document.activeElement, other);
   });
 }
 
