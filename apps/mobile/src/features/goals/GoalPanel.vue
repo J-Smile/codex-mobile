@@ -38,6 +38,14 @@ const closeButton = ref<HTMLButtonElement>();
 const editButton = ref<HTMLButtonElement>();
 const feedback = ref<HTMLElement>();
 const shownGoal = computed(() => goal.value || completedGoal.value);
+// 进度推送会替换整个目标。先取出单项数值，让未变化的指标沿用原格式化文本。
+function metricText(field: 'tokensUsed' | 'tokenBudget' | 'timeUsedSeconds') {
+  const metric = computed(() => shownGoal.value?.[field]);
+  return computed(() => metric.value?.toLocaleString('zh-CN'));
+}
+const tokensUsedText = metricText('tokensUsed');
+const tokenBudgetText = metricText('tokenBudget');
+const timeUsedText = metricText('timeUsedSeconds');
 const editingExisting = computed(() => !!goal.value && goal.value.status !== 'complete');
 const showStartGoal = computed(() => !formOpen.value && !editingExisting.value);
 const canResume = computed(() => !!goal.value && (['paused', 'blocked', 'usageLimited'].includes(goal.value.status)
@@ -45,6 +53,7 @@ const canResume = computed(() => !!goal.value && (['paused', 'blocked', 'usageLi
 const budgetNumber = computed(() => tokenBudget.value === '' ? null : Number(tokenBudget.value));
 const budgetValid = computed(() => budgetNumber.value === null || (Number.isSafeInteger(budgetNumber.value)
   && budgetNumber.value > 0 && budgetNumber.value <= MAX_TOKEN_BUDGET));
+const invalidBudgetHint = computed(() => `请输入 1 至 ${MAX_TOKEN_BUDGET.toLocaleString('zh-CN')} 的整数，或留空不设预算。`);
 const canSave = computed(() => formOpen.value && ready.value && !props.waitingForTurn && !loading.value && !busy.value && !!objective.value.trim() && budgetValid.value
   && !!(props.threadId || props.createGoal));
 let reader: AbortController | undefined;
@@ -160,12 +169,13 @@ async function load(preserveDraft = false, submitted?: GoalInput) {
   }
 }
 
-watch([() => props.open, () => props.threadId], ([open, threadId]) => {
-  if (creatingThread && open && threadId === creatingThreadId) return;
+// 关闭时停止跟随聊天切换，空字符串仍表示已打开的新聊天。
+watch(() => props.open ? props.threadId : null, threadId => {
+  if (creatingThread && threadId === creatingThreadId) return;
   reader?.abort();
   creatingThread = false;
   busy.value = '';
-  if (!open) return;
+  if (threadId === null) return;
   goal.value = liveGoal.value ?? null;
   completedGoal.value = liveCompleted.value ?? null;
   formOpen.value = false;
@@ -329,12 +339,12 @@ async function endGoal() {
           <p class="goal-objective" tabindex="0">{{ shownGoal.objective }}</p>
           <meter v-if="shownGoal.tokenBudget !== null" class="goal-budget"
             :max="shownGoal.tokenBudget" :value="Math.min(shownGoal.tokensUsed, shownGoal.tokenBudget)"
-            :aria-label="'已用 ' + shownGoal.tokensUsed.toLocaleString('zh-CN') + ' / ' + shownGoal.tokenBudget.toLocaleString('zh-CN') + ' Token'" />
+            :aria-label="'已用 ' + tokensUsedText + ' / ' + tokenBudgetText + ' Token'" />
         </div>
         <dl class="goal-metrics">
-          <div><dt>已用 Token</dt><dd>{{ shownGoal.tokensUsed.toLocaleString('zh-CN') }}</dd></div>
-          <div><dt>Token 预算</dt><dd>{{ shownGoal.tokenBudget == null ? '未设置' : shownGoal.tokenBudget.toLocaleString('zh-CN') }}</dd></div>
-          <div><dt>已用时间</dt><dd>{{ shownGoal.timeUsedSeconds.toLocaleString('zh-CN') }} 秒</dd></div>
+          <div><dt>已用 Token</dt><dd>{{ tokensUsedText }}</dd></div>
+          <div><dt>Token 预算</dt><dd>{{ tokenBudgetText ?? '未设置' }}</dd></div>
+          <div><dt>已用时间</dt><dd>{{ timeUsedText }} 秒</dd></div>
         </dl>
         <p v-if="goal?.status === 'budgetLimited'" class="goal-description">{{ canResume ? '预算已调整，可以继续目标。' : '预算已用完，调整预算后再继续。' }}</p>
         <p v-else-if="goal?.status === 'usageLimited'" class="goal-description">用量恢复后可以继续目标。</p>
@@ -354,7 +364,7 @@ async function endGoal() {
         <textarea :id="titleId + '-objective'" ref="objectiveInput" :autofocus="!!anchor" v-model="objective" rows="4" :disabled="!!busy" required placeholder="描述希望达成的结果" />
         <label :for="titleId + '-budget'">Token 预算<span class="goal-optional">选填</span></label>
         <input :id="titleId + '-budget'" v-model="tokenBudget" type="number" min="1" :max="MAX_TOKEN_BUDGET" step="1" inputmode="numeric" :disabled="!!busy" :aria-invalid="!budgetValid" :aria-describedby="titleId + '-budget-hint'" placeholder="不设预算" />
-        <p :id="titleId + '-budget-hint'" class="goal-description">{{ budgetValid ? editingExisting ? '留空会取消当前预算。' : '留空不设置 Token 预算。' : '请输入 1 至 ' + MAX_TOKEN_BUDGET.toLocaleString('zh-CN') + ' 的整数，或留空不设预算。' }}</p>
+        <p :id="titleId + '-budget-hint'" class="goal-description">{{ budgetValid ? editingExisting ? '留空会取消当前预算。' : '留空不设置 Token 预算。' : invalidBudgetHint }}</p>
         <div class="goal-form-actions">
           <button type="submit" class="primary-button" :disabled="!canSave"><Loading v-if="busy === 'saving'" class="is-spin" />{{ busy === 'saving' ? '正在保存…' : editingExisting ? '保存目标' : '设置目标' }}</button>
           <button type="button" class="text-button" :disabled="!!busy" @click="cancelEdit">取消</button>

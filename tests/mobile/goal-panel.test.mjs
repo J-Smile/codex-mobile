@@ -1080,6 +1080,14 @@ test('无当前目标时从普通草稿预填，输入后父级草稿变化不�
   f.props.initialObjective = '父级草稿变化';
   await settled();
   assert.equal(f.app.objective.value, '用户正在修改的目标');
+  f.props.open = false;
+  f.props.initialObjective = undefined;
+  await settled();
+  f.props.open = true;
+  f.props.initialObjective = '关闭后更新的普通消息\n保留第二行';
+  await settled();
+  assert.equal(f.app.formOpen.value, true);
+  assert.equal(f.app.objective.value, '关闭后更新的普通消息\n保留第二行');
 });
 
 test('桌面状态实时更新操作能力，保持正在编辑的内容，完成记录不可暂停或继续', async t => {
@@ -1152,19 +1160,25 @@ test('预算耗尽时不可继续，提高或取消预算后仍由用户显式�
   assert.equal(f.calls.length, 3);
 });
 
-test('关闭时不遍历目标进度，重开后继续跟随实时状态', async t => {
+test('关闭时不跟随聊天切换或遍历目标进度，重开后跟随当前聊天', async t => {
   let reads = 0;
-  const f = fixture(t, async () => ({ goal: goal() }));
+  const selectedId = vue.ref('previous');
+  const readThreadId = t.mock.fn(() => selectedId.value);
+  const f = fixture(t, async () => ({ goal: goal('active', { threadId: selectedId.value }) }),
+    { threadId: vue.computed(readThreadId) });
   await settled();
   f.props.open = false;
   await settled();
+  readThreadId.mock.resetCalls();
+  selectedId.value = 'chat';
   f.props.goal = { ...goal(), get tokensUsed() { reads++; return 3200; } };
   await settled();
+  assert.equal(readThreadId.mock.callCount(), 0);
   assert.equal(reads, 0);
   assert.equal(f.calls.length, 1);
   f.props.open = true;
   await settled();
-  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.calls.map(call => call.url), ['/api/threads/previous/goal', '/api/threads/chat/goal']);
   f.props.goal = goal('paused', { tokensUsed: 4200 });
   await settled();
   assert.equal(f.app.shownGoal.value.tokensUsed, 4200);
@@ -1175,12 +1189,14 @@ test('关闭时不遍历目标进度，重开后继续跟随实时状态', async
   assert.equal(f.app.formOpen.value, false);
 });
 
-test('仅改聊天标题带来的同值目标推送，在读取期间和之后均不覆盖新的完成记录', async t => {
+test('改名时同值推送不覆盖完成记录，重开后详情采用读取期间推送的最新用量', async t => {
   for (const anchor of [undefined, {}]) {
     const read = deferred();
+    const reopenRead = deferred();
     const previous = goal('complete', { objective: '上次完成的目标' });
     const completed = goal('complete', { updatedAt: 300 });
-    const f = fixture(t, () => read.promise, { anchor, goal: goal(), completedGoal: previous });
+    const f = fixture(t, (_url, _options, count) => count === 1 ? read.promise : reopenRead.promise,
+      { anchor, goal: goal(), completedGoal: previous });
     f.props.goal = goal();
     f.props.completedGoal = { ...previous };
     await settled();
@@ -1193,24 +1209,84 @@ test('仅改聊天标题带来的同值目标推送，在读取期间和之后�
     assert.deepEqual(f.app.shownGoal.value, completed);
     assert.equal(f.calls.length, 1);
     assert.deepEqual(f.events, []);
+
+    Object.assign(f.props, { open: false, goal: undefined, completedGoal: undefined });
+    await settled();
+    const onReopen = goal('complete', { objective: '关闭期间完成的目标', createdAt: 400, updatedAt: 500 });
+    Object.assign(f.props, { open: true, goal: null, completedGoal: onReopen });
+    await settled();
+    assert.equal(f.app.loading.value, true);
+    assert.deepEqual(f.app.shownGoal.value, onReopen);
+
+    const latest = { ...onReopen, tokensUsed: 1800, updatedAt: 600 };
+    f.props.completedGoal = latest;
+    await settled();
+    reopenRead.resolve({ goal: null, completedGoal: onReopen });
+    await settled();
+    const overview = f.renderPanel().children.flatMap(panelElements).find(node => node.props?.class === 'goal-overview');
+    assert.equal(overview.children.find(node => node.type === 'meter').props.value, latest.tokensUsed);
+
+    f.props.completedGoal = undefined;
+    await settled();
+    assert.deepEqual(f.app.shownGoal.value, latest);
+    f.props.completedGoal = null;
+    await settled();
+    assert.equal(f.app.shownGoal.value, null);
+    assert.deepEqual(f.events, []);
   }
 });
 
 test('仅更新使用时间或 Token 也同步进度，更新完成记录不回退当前目标', async t => {
   const f = fixture(t, async () => ({ goal: goal('paused') }), { goal: goal() });
   await settled();
+  const format = t.mock.method(Number.prototype, 'toLocaleString');
+  const render = count => {
+    format.mock.resetCalls();
+    const elements = f.renderPanel().children.flatMap(panelElements);
+    assert.equal(format.mock.callCount(), count);
+    return elements;
+  };
+  const checkDetails = (count, used, budget, seconds) => {
+    const elements = render(count);
+    const overview = elements.find(node => node.props?.class === 'goal-overview');
+    const meter = overview.children.find(node => node.type === 'meter');
+    const metrics = elements.find(node => node.props?.class === 'goal-metrics');
+    assert.deepEqual(metrics.children.map(row => row.children[1].children), [used, budget, seconds + ' 秒']);
+    assert.equal(meter?.props['aria-label'], budget === '未设置' ? undefined : `已用 ${used} / ${budget} Token`);
+  };
   f.props.completedGoal = goal('complete');
   await settled();
   assert.equal(f.app.shownGoal.value.status, 'paused');
+  checkDetails(3, '1,234', '5,000', 65);
   f.props.goal = goal('active', { timeUsedSeconds: 90 });
   await settled();
   assert.equal(f.app.shownGoal.value.timeUsedSeconds, 90);
+  checkDetails(1, '1,234', '5,000', 90);
   f.props.goal.tokensUsed = 1500;
   await settled();
   assert.equal(f.app.shownGoal.value.tokensUsed, 1500);
+  checkDetails(1, '1,500', '5,000', 90);
+  f.props.goal.updatedAt++;
+  await settled();
+  checkDetails(0, '1,500', '5,000', 90);
+
+  await f.app.edit();
+  f.app.tokenBudget.value = 0;
+  render(1);
+  f.app.objective.value = '目标长正文\n'.repeat(80);
+  render(0);
+  f.props.goal.tokenBudget = 0;
+  await settled();
+  render(0);
+  await f.app.cancelEdit();
+  checkDetails(1, '1,500', '0', 90);
+  f.props.goal.tokenBudget = null;
+  await settled();
+  checkDetails(0, '1,500', '未设置', 90);
   f.props.goal = null;
   await settled();
   assert.equal(f.app.shownGoal.value.status, 'complete');
+  checkDetails(3, '1,234', '5,000', 65);
   assert.equal(f.app.canResume.value, false);
   assert.equal(f.calls.length, 1);
 });
