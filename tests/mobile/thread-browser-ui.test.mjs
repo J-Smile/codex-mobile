@@ -26,7 +26,7 @@ function rowButton(index) {
 
 function fixture(t, overrides = {}) {
   const previous = globalThis.document;
-  globalThis.document = { body: {}, activeElement: null };
+  globalThis.document = Object.assign(new EventTarget(), { body: {}, activeElement: null });
   const catalog = { visiblePinIndex: thread => thread.pinnedIndex, threads: vue.shallowRef(entries()), statuses: vue.shallowRef(),
     nextCursor: vue.ref('next'), loading: vue.ref(false), error: vue.ref(''), stale: vue.ref(false), pending: vue.ref(), position: vue.ref(0), resetVersion: vue.ref(0),
     load() { loaded++; }, refresh() { refreshed++; }, setBrowsing() {}, applyPending() {} };
@@ -843,6 +843,34 @@ test('桌面管理快捷键只打开目标聊天的面板，旧结果和手机�
   open('F10', true);
   assert.equal(intercepted, 2);
   assert.deepEqual(f.emitted.map(([event, target]) => [event, target]), [['manage', thread], ['manage', thread]]);
+});
+
+test('鼠标移出目录后松开或取消只解除按压保护，行内焦点和滚动位置仍保护顺序', async t => {
+  const f = fixture(t);
+  let browsing;
+  f.catalog.setBrowsing = value => { browsing = value; };
+  const row = rowButton(0);
+  f.element.contains = target => target === row;
+  await vue.nextTick();
+  row.focus();
+  f.app.setPressed(true, 'mouse');
+  document.activeElement = document.body;
+  f.app.updateBrowsing();
+  assert.equal(browsing, true, '鼠标按住时即使焦点已移出也保持原序');
+  document.dispatchEvent(Object.assign(new Event('pointerup'), { pointerType: 'mouse' }));
+  assert.equal(browsing, false, '在目录外松开后允许顶部列表采用下一份新顺序');
+
+  row.focus();
+  f.app.setPressed(true, 'mouse');
+  document.dispatchEvent(Object.assign(new Event('pointercancel'), { pointerType: 'mouse' }));
+  assert.equal(browsing, true, '取消按压不解除行内焦点保护');
+  document.activeElement = document.body;
+  f.element.scrollTop = 128;
+  f.app.onScroll();
+  assert.equal(browsing, true, '离开列表但仍有滚动距离时保留原序');
+  f.element.scrollTop = 0;
+  f.app.onScroll();
+  assert.equal(browsing, false, '取消按压后回到顶部可恢复排序');
 });
 
 test('右键松开落在管理遮罩上，焦点离开顶部列表后允许目录更新', async t => {

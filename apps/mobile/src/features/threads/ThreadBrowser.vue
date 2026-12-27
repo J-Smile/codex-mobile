@@ -118,8 +118,25 @@ let pullStart: { x: number; y: number } | undefined;
 function updateBrowsing() {
   props.catalog.setBrowsing(scrollTop.value > 4 || pressed || !!list.value?.contains(document.activeElement));
 }
-function setPressed(value: boolean) {
-  pressed = value;
+function releaseMouse(event: PointerEvent) {
+  if (event.pointerType === 'mouse') setPressed(false);
+}
+function clearPress() {
+  pressed = false;
+  document.removeEventListener('pointerup', releaseMouse, { capture: true });
+  document.removeEventListener('pointercancel', releaseMouse, { capture: true });
+}
+onBeforeUnmount(clearPress);
+function setPressed(value: boolean, pointerType?: string) {
+  if (pressed === value) return;
+  if (value) {
+    pressed = true;
+    // 鼠标可能在列表外松开。只在按住期间监听，不捕获指针或改变行点击目标。
+    if (pointerType === 'mouse' && !props.searchMode) {
+      document.addEventListener('pointerup', releaseMouse, { capture: true });
+      document.addEventListener('pointercancel', releaseMouse, { capture: true });
+    }
+  } else clearPress();
   updateBrowsing();
 }
 function scrollRowIntoView(element: HTMLElement, index: number, height = element.clientHeight, top = element.scrollTop) {
@@ -343,7 +360,7 @@ watch([resetVersion, stale, () => stale.value && !!error.value], () => {
 watch([() => rows.value.length, rowHeight], () => { if (props.active) void nextTick(onScroll); });
 watch(() => props.active, active => {
   if (!active) {
-    pressed = false;
+    clearPress();
     // Tab 滚到重试按钮后可能立即打开搜索，停用前记下尚未收到滚动通知的位置。
     if (list.value?.clientHeight) scrollTop.value = list.value.scrollTop;
     return;
@@ -386,7 +403,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
           <time v-if="previewThread.updatedAt">{{ relativeTime(previewThread.updatedAt) }}</time></footer>
       </aside>
     </Teleport>
-    <div ref="list" class="browser-list" :aria-busy="loading || (stale && !error)" @scroll.passive="onScroll()" @focusin="updateBrowsing" @focusout="nextTick(updateBrowsing)" @pointerdown="setPressed(true)" @pointerup="setPressed(false)" @pointercancel="setPressed(false)" @touchstart.passive="pullBegin" @touchend.passive="pullEnd" @touchcancel.passive="pullStart = undefined; setPressed(false)">
+    <div ref="list" class="browser-list" :aria-busy="loading || (stale && !error)" @scroll.passive="onScroll()" @focusin="updateBrowsing" @focusout="nextTick(updateBrowsing)" @pointerdown="setPressed(true, $event.pointerType)" @pointerup="setPressed(false)" @pointercancel="setPressed(false)" @touchstart.passive="pullBegin" @touchend.passive="pullEnd" @touchcancel.passive="pullStart = undefined; setPressed(false)">
       <p v-if="waitingForQuery" class="browser-status">输入聊天名称</p>
       <!-- 保持虚拟列表总高度，避免替换可见行时浏览器把滚动位置截短。 -->
       <nav v-else aria-label="聊天列表" :class="{ 'results-stale': stale }" :inert="stale" :style="{ height: rows.length * rowHeight + 'px', paddingTop: start * rowHeight + 'px' }">
