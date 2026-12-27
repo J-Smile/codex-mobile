@@ -97,6 +97,27 @@ test('未编辑时跟随同一聊天改名，已有输入不被推送覆盖，�
   assert.deepEqual(f.calls, [{ url: '/api/threads/chat/manage?action=rename', input: { title: '新名称' } }]);
 });
 
+test('原名含首尾空白时，未编辑或推送与草稿相同不提交，手动去掉空白后可保存', async t => {
+  const f = fixture(t, call => ({ threadId: 'chat', ...call.input }));
+  f.props.thread = { id: 'chat', title: '　原名  ' };
+  await vue.nextTick();
+  assert.equal(f.app.title.value, '　原名  ');
+  assert.deepEqual(buttonStates(await f.render(), ['保存名称']), { 保存名称: '禁用' });
+  await f.app.apply('rename');
+
+  f.app.title.value = '  新名　';
+  f.props.thread = { id: 'chat', title: '  新名　' };
+  await vue.nextTick();
+  await f.app.apply('rename');
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.events, []);
+
+  f.app.title.value = '新名';
+  assert.deepEqual(buttonStates(await f.render(), ['保存名称']), { 保存名称: '可用' });
+  await f.app.apply('rename');
+  assert.deepEqual(f.calls, [{ url: '/api/threads/chat/manage?action=rename', input: { title: '新名' } }]);
+});
+
 test('改名按去空白后的码点校验，超限保留原文，修正后完整提交第 200 个字符', async t => {
   const f = fixture(t, call => ({ threadId: 'chat', ...call.input }));
   const title = '甲'.repeat(199) + '😀';

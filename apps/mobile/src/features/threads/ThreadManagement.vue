@@ -46,7 +46,8 @@ const deleteButton = ref<HTMLButtonElement>();
 const cancelButton = ref<HTMLButtonElement>();
 let generation = 0;
 const canRename = computed(() => props.connected && props.capabilities.threadRename && !busy.value
-  && !composingTitle.value && !!trimmedTitle.value && trimmedTitle.value !== target.value?.title && !titleTooLong.value);
+  && !composingTitle.value && title.value !== target.value?.title
+  && !!trimmedTitle.value && trimmedTitle.value !== target.value?.title && !titleTooLong.value);
 watch(() => props.open ? props.thread?.id : undefined, () => {
   generation++;
   if (props.open) resetForm();
