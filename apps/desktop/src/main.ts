@@ -149,12 +149,15 @@ async function showRestartReminder() {
   // 先让设置页或操作按钮恢复焦点，关闭提醒时才能回到原位。
   await nextTick();
   if (element('management').hidden || !state?.sync.restartRequired || reminder.open) return;
-  const trigger = document.activeElement;
-  if (trigger?.closest('#connection-issues')) {
-    reminder.addEventListener('close', () => {
-      if (document.activeElement === document.body && trigger.closest('[hidden]')) element('connection-summary').focus();
-    }, { once: true });
-  }
+  const trigger = element('connection-issues').querySelector<HTMLElement>(':focus');
+  // 旧的 close 可能在重开后才送达，保留本次入口直到提醒真正关闭。
+  reminder.onclose = () => {
+    if (reminder.open || !trigger) return;
+    const focused = document.activeElement;
+    if (focused !== document.body && focused !== trigger && !reminder.contains(focused)) return;
+    const target = trigger.closest('[hidden]') ? element('connection-summary') : trigger;
+    if (focused !== target) target.focus();
+  };
   reminder.showModal();
 }
 function renderAutostart() {
