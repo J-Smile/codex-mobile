@@ -122,6 +122,38 @@ test('末条续写跳过同位置的旧回复，同 ID 换成未收齐的标记�
   assert.deepEqual(changed, [appended[1]]);
 });
 
+test('末条续写复用连续工具组，组内变化和尾部追加不改写原组', () => {
+  let reads = 0;
+  const tools = Array.from({ length: 15 }, (_, index) => ({
+    id: 'tool-' + index, type: 'commandExecution',
+    get status() { reads++; return 'completed'; },
+  }));
+  const reply = { id: 'reply', type: 'agentMessage', text: '正文' };
+  const original = conversationBlocks([...tools, reply], [], 'thread');
+  Object.freeze(original[0].items);
+  reads = 0;
+  const continued = { ...reply, text: '正文续写' };
+  const appended = conversationBlocks([...tools, continued], original, 'thread');
+  assert.equal(appended[0], original[0]);
+  assert.equal(appended[1].items[0], continued);
+  assert.ok(reads <= tools.length * 2, '每条至多判断一次是否运行中');
+
+  const extra = { id: 'extra', type: 'commandExecution', status: 'completed' };
+  const extended = conversationBlocks([...tools, { id: 'hidden', type: 'reasoning' }, extra, reply], original, 'thread');
+  assert.deepEqual(extended[0].items, [...tools, extra]);
+  assert.equal(extended[1], original[1]);
+  const changed = [tools[0], { ...tools[1], status: 'running' }, ...tools.slice(2)];
+  const mixed = conversationBlocks(changed, original);
+  assert.equal(mixed.length, 1);
+  for (const previous of [original, mixed]) {
+    const split = conversationBlocks(changed, previous, 'thread');
+    assert.deepEqual(split.map(block => block.items.length), [1, 1, 13]);
+    assert.deepEqual(split.flatMap(block => block.items), changed);
+  }
+  const shorter = [tools[0], tools[2], tools[1]];
+  assert.deepEqual(conversationBlocks(shorter, original, 'process')[0].items, shorter);
+});
+
 test('执行组按子线程计数，启动和完成事件不重复计算', () => {
   const started = { id: 'start', type: 'subAgentActivity', kind: 'started', agentThreadId: 'child-a', agentPath: '/root/research' };
   const completed = { ...started, id: 'end', kind: 'completed' };

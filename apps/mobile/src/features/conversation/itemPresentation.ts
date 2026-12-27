@@ -151,7 +151,8 @@ export function isVisibleConversationItem(item: ThreadItem) {
 
 export function conversationBlocks(items: ThreadItem[], previousBlocks: ConversationBlock[] = [], presentation?: 'thread' | 'process') {
   const blocks: ConversationBlock[] = [];
-  for (const item of items) {
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index]!;
     // 增量合并会替换变化的记录。同位置的原回复已确认可见，无需再检查全文。
     const aligned = previousBlocks[blocks.length];
     if (item.type === 'agentMessage' && aligned && aligned.items[0] === item) {
@@ -164,8 +165,24 @@ export function conversationBlocks(items: ThreadItem[], previousBlocks: Conversa
     const previous = blocks.at(-1);
     const sameActivity = type === 'activity' && previous?.type === 'activity'
       && (presentation === undefined || itemRunning(item) === itemRunning(previous.items.at(-1)!));
-    if (sameActivity || (type === 'images' && previous?.type === 'images')) previous!.items.push(item);
-    else blocks.push({ id: item.id, type, items: [item] });
+    if (previous && (sameActivity || (type === 'images' && previous.type === 'images'))) {
+      // 组尾追加时，已复用的旧组不能就地扩写。
+      if (previous === previousBlocks[blocks.length - 1]) {
+        blocks[blocks.length - 1] = { ...previous, items: [...previous.items, item] };
+      } else previous.items.push(item);
+      continue;
+    }
+    // 连续原项按引用核对。默认视图可混排运行状态，切换到正文或过程时仍须确认组内状态一致。
+    if (type === 'activity' && aligned?.type === type && aligned.items.length > 1 && aligned.items[0] === item) {
+      const running = presentation !== undefined && itemRunning(item);
+      if (aligned.items.every((entry, offset) => entry === items[index + offset]
+        && (offset === 0 || presentation === undefined || itemRunning(entry) === running))) {
+        blocks.push(aligned);
+        index += aligned.items.length - 1;
+        continue;
+      }
+    }
+    blocks.push({ id: item.id, type, items: [item] });
   }
   // 只追加正文时复用未变化的分组，避免重新渲染其摘要和已展开的工具列表。
   if (!previousBlocks.length) return blocks.length ? blocks : previousBlocks;
