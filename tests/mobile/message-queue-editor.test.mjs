@@ -69,9 +69,9 @@ async function setupQueueWithRequests(t, fetch, { desktop = false } = {}) {
       if (event === 'reload') reading = queue.reload();
     },
   });
-  function reloadQueue() {
+  function reloadQueue(event) {
     const before = events.length;
-    app.reload();
+    app.reload(event);
     assert.equal(events[before], 'reload');
     return reading;
   }
@@ -617,12 +617,86 @@ test('换位丢失焦点后回到菜单继续导航，原焦点仍在、已移�
   assert.equal(focus.mock.callCount(), 1);
 });
 
-test('打开队列编辑后，移动端状态留在面板且桌面沿列表入口', () => {
-  assert.match(source, /<p v-if="loading && \(desktop \|\| !editingOpen\)" class="muted small" role="status">/);
-  assert.match(source, /<p v-if="error && \(desktop \|\| !editingOpen\)" class="queue-error small" role="alert">/);
-  assert.match(source, /<p v-if="error && !desktop" role="alert" class="queue-error">[\s\S]*<button v-if="!desktop" type="button" class="text-button"[^>]*@click="reload">重新读取<\/button>/);
-  assert.match(source, /<p v-else-if="!desktop && loading" class="muted small" role="status">/);
+test('列表和编辑面板互斥展示读取状态，手动重读期间保留同一按钮且不响应长按', () => {
+  const notices = source.match(/<p v-if="\(error \|\| loading\) && !?showEditorStatus"[\s\S]*?<\/p>/g);
+  assert.equal(notices.length, 2);
+  assert.match(notices[0], /&& !showEditorStatus"/);
+  assert.match(notices[1], /&& showEditorStatus"/);
+  for (const notice of notices) {
+    assert.match(notice, /:role="error \? 'alert' : undefined"/);
+    assert.match(notice, /role="status".*正在读取队列…/);
+    assert.match(notice, /<button v-if="error \|\| retrying"[^>]*:disabled="busy" :aria-disabled="loading \|\| undefined"/);
+    assert.match(notice, /@keydown.enter="\$event.repeat && \$event.preventDefault\(\)" @click="reload">重新读取/);
+  }
 });
+
+for (const { name, desktop = false, editing = false, empty = false, disabled = false, move = false, detail = 0, target } of [
+  { name: '有消息时回到队列', target: 'queue' },
+  { name: '空队列回到普通输入区', empty: true, target: 'composer' },
+  { name: '手机编辑时目标被取走仍回到本地稿', editing: true, empty: true, target: 'editor' },
+  { name: '桌面编辑时从列表回到本地稿', desktop: true, editing: true, target: 'editor' },
+  { name: '正文禁用时留在编辑表单', editing: true, disabled: true, target: 'form' },
+  { name: '已移焦时不返回普通输入区', empty: true, move: true },
+  { name: '触屏重读不唤起正文键盘', editing: true, detail: 1 },
+]) {
+  test(`队列重读失败可原位再试，成功后${name}`, async t => {
+    const original = { id: 'a', prompt: '[引用](codex://threads/source)\n\n原稿' };
+    const retry = Promise.withResolvers();
+    const requests = [];
+    const { app, props, events, reloadQueue } = await setupQueueWithRequests(t, async (_, options) => {
+      requests.push(options.method ?? 'GET');
+      if (requests.length === 1) return Response.json({ revision: 'r1', messages: [original] });
+      if (requests.length === 2) return Response.json({ message: '重读失败' }, { status: 503 });
+      return retry.promise;
+    }, { desktop });
+    assert.equal(app.showEditorStatus.value, false);
+    if (editing) {
+      app.edit(app.rows.value[0]);
+      app.editing.value.prompt = '本地改稿';
+      await setImmediate();
+    }
+    props.disabled = disabled;
+    props.actions.acceptError('读取失败');
+    const ownerDocument = {};
+    const button = { ownerDocument };
+    ownerDocument.activeElement = button;
+    const event = { currentTarget: button, detail };
+    const focused = [];
+    app.queueViewport.value = { focus() { focused.push('queue'); } };
+    app.editor.value = {
+      disabled, focus() { focused.push('editor'); },
+      form: { focus() { focused.push('form'); } },
+    };
+    await reloadQueue(event);
+    assert.equal(props.error, '重读失败');
+    assert.deepEqual(focused, []);
+    assert.deepEqual(events, ['reload']);
+    assert.equal(app.retrying.value, undefined);
+    const pending = reloadQueue(event);
+    await vue.nextTick();
+    assert.equal(props.error, '');
+    assert.equal(props.loading, true);
+    assert.ok(app.retrying.value);
+    assert.equal(app.showEditorStatus.value, editing && !desktop);
+    props.actions.acceptError('期间到达的错误');
+    app.reload(event);
+    if (move) ownerDocument.activeElement = 'other';
+    retry.resolve(Response.json({ revision: 'r2', messages: empty ? [] : [original] }));
+    await pending;
+    assert.equal(props.error, '');
+    assert.equal(props.loading, false);
+    assert.deepEqual(requests, ['GET', 'GET', 'GET']);
+    assert.deepEqual(events, target === 'composer' ? ['reload', 'reload', 'edited'] : ['reload', 'reload']);
+    assert.deepEqual(focused, target && target !== 'composer' ? [target] : []);
+    assert.equal(app.retrying.value, undefined);
+    if (editing) {
+      assert.equal(app.editingOpen.value, true);
+      assert.equal(app.editing.value.revision, 'r1');
+      assert.equal(app.draftText.value, '[引用](codex://threads/source)\n\n本地改稿');
+      assert.equal(app.showRecovery.value, true);
+    }
+  });
+}
 
 async function startCopy(t) {
   const clipboard = Promise.withResolvers();

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, Teleport, nextTick, ref, watch, type FunctionalComponent } from 'vue';
+import { computed, h, Teleport, nextTick, ref, shallowRef, watch, type FunctionalComponent } from 'vue';
 import { ArrowDown as Expand, Close, CopyDocument, Loading } from '@element-plus/icons-vue';
 import { ArrowDown, ArrowUp, Ellipsis, ListEnd, Pencil, Send, Trash2 } from '@lucide/vue';
 import type { QueuedMessage, QueueSnapshot } from '../../types';
@@ -72,9 +72,28 @@ function edit(message: QueuedMessage) {
   editingOpen.value = true;
 }
 function closeEditor() { if (!props.busy) editingOpen.value = false; }
-function reload() {
-  if (props.error && !props.busy && !props.loading) emit('reload');
+const showEditorStatus = computed(() => !props.desktop && editingOpen.value);
+const retrying = shallowRef<{ trigger?: HTMLButtonElement }>();
+function reload(event?: MouseEvent) {
+  if (!props.error || props.busy || props.loading || retrying.value) return;
+  const button = event?.currentTarget as HTMLButtonElement | null;
+  const trigger = event?.detail === 0 && button && button.ownerDocument.activeElement === button ? button : undefined;
+  retrying.value = { trigger };
+  emit('reload');
 }
+watch([retrying, () => props.loading], ([retry, loading]) => {
+  if (!retry || loading) return;
+  retrying.value = undefined;
+  // 失败沿用原按钮。成功时在按钮卸载前交接焦点，保留用户已移到别处的焦点。
+  const { trigger } = retry;
+  if (!trigger || props.error || !props.queue || trigger.ownerDocument.activeElement !== trigger) return;
+  if (editingOpen.value) {
+    const field = editor.value;
+    if (field?.disabled) field.form?.focus();
+    else field?.focus();
+  } else if (props.queue.messages.length || props.queue.error) queueViewport.value?.focus({ preventScroll: true });
+  else emit('edited');
+});
 const draftText = computed(() => {
   const draft = editing.value;
   return draft ? composeDraftContext(draft.contexts, draft.prompt) : '';
@@ -199,10 +218,14 @@ function onMenuToggle() {
 </script>
 
 <template>
-  <section v-if="rows.length || loading || error || queue?.error" ref="queueViewport" class="message-queue" :class="{ 'desktop-queue': desktop }" aria-label="待执行消息">
+  <section v-if="rows.length || loading || error || queue?.error" ref="queueViewport" class="message-queue" :class="{ 'desktop-queue': desktop }" tabindex="-1" aria-label="待执行消息">
     <p v-if="queue?.error" class="queue-error small" role="alert">{{ queue.error }}</p>
-    <p v-if="loading && (desktop || !editingOpen)" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</p>
-    <p v-if="error && (desktop || !editingOpen)" class="queue-error small" role="alert">{{ error }} <button type="button" class="text-button" :disabled="busy || loading" @click="reload">重新读取</button></p>
+    <p v-if="(error || loading) && !showEditorStatus" class="queue-error small" :role="error ? 'alert' : undefined">
+      <span v-if="loading" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</span>
+      {{ error }}
+      <button v-if="error || retrying" type="button" class="text-button" :disabled="busy" :aria-disabled="loading || undefined"
+        @keydown.enter="$event.repeat && $event.preventDefault()" @click="reload">重新读取</button>
+    </p>
     <ol class="queue-list" :inert="desktop && editingOpen">
       <li v-for="(message, index) in rows" :key="message.id" class="queue-row">
         <ListEnd class="queue-row-icon" aria-hidden="true" />
@@ -239,7 +262,7 @@ function onMenuToggle() {
   <component v-if="!desktop || editingOpen && editorHost" :is="desktop ? DesktopQueueEditor : NativeSheet"
     v-bind="desktop ? {} : { open: editingOpen, labelledby: 'queue-edit-title', panelClass: 'settings-modal', dismissible: !busy }"
     @close="closeEditor" @after-close="editing = undefined">
-    <form v-if="editing" class="queue-edit-form" :class="{ 'desktop-editor': desktop }" aria-labelledby="queue-edit-title" :aria-busy="busy" @keydown.esc="desktop && !$event.isComposing && closeEditor()" @submit.prevent="save">
+    <form v-if="editing" class="queue-edit-form" :class="{ 'desktop-editor': desktop }" tabindex="-1" aria-labelledby="queue-edit-title" :aria-busy="busy" @keydown.esc="desktop && !$event.isComposing && closeEditor()" @submit.prevent="save">
       <header class="modal-heading"><h2 id="queue-edit-title">编辑待执行消息</h2><button type="button" class="icon-button" aria-label="关闭队列编辑" :disabled="busy" @click="closeEditor"><Close /></button></header>
       <div v-if="editing.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in editing.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
       <textarea ref="editor" v-model="editing.prompt" aria-label="待执行内容" class="queue-editor" :disabled="disabled || busy" autofocus />
@@ -257,11 +280,12 @@ function onMenuToggle() {
         <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
         <textarea v-if="copyResult === 'selectDraft'" ref="manualCopy" class="queue-editor" aria-label="手动复制的完整修改" readonly rows="2" :value="draftText" />
       </div>
-      <p v-if="error && !desktop" role="alert" class="queue-error">
+      <p v-if="(error || loading) && showEditorStatus" class="queue-error" :role="error ? 'alert' : undefined">
+        <span v-if="!error" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</span>
         {{ error }}
-        <button v-if="!desktop" type="button" class="text-button" :disabled="busy || loading" @click="reload">重新读取</button>
+        <button v-if="error || retrying" type="button" class="text-button" :disabled="busy" :aria-disabled="loading || undefined"
+          @keydown.enter="$event.repeat && $event.preventDefault()" @click="reload">重新读取</button>
       </p>
-      <p v-else-if="!desktop && loading" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</p>
       <div class="queue-edit-actions"><button type="button" class="secondary-button" :disabled="busy" @click="closeEditor">取消</button>
       <button type="submit" class="primary-button" :disabled="!canEdit || !editingMessage || editingChanged"><Loading v-if="busy" class="is-spin" />{{ busy ? '正在保存…' : '保存' }}</button></div>
     </form>
@@ -283,6 +307,8 @@ function onMenuToggle() {
 .queue-actions .icon-button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .queue-error { color: var(--muted); }
 .queue-error .text-button { min-height: 44px; }
+.queue-error .text-button[aria-disabled="true"] { cursor: default; opacity: .4; }
+.message-queue:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .queue-edit-form { display: flex; flex-direction: column; gap: 16px; }
 .desktop-editor {
   min-height: 0; max-height: 45dvh; overflow: auto; overscroll-behavior: contain;
