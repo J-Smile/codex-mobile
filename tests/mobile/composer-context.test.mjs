@@ -61,20 +61,23 @@ function contextEditor(draftKey, drafts) {
   const source = page.split('<script setup lang="ts">')[1].split('</script>')[0];
   const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
   const script = ast.statements.filter(node => {
-    if (ts.isFunctionDeclaration(node)) return ['insertContext', 'removeContext', 'closeContext', 'markDraftEdited', 'saveDrafts', 'onKeydown'].includes(node.name?.text);
+    if (ts.isFunctionDeclaration(node)) return ['insertContext', 'removeContext', 'restoreComposerFocus', 'closeContext', 'markDraftEdited', 'saveDrafts', 'onKeydown'].includes(node.name?.text);
     return ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => ['turns', 'draft', 'draftEdits', 'draftParts', 'draftText', 'shortcuts', 'draftWatcher'].includes(entry.name.getText(ast)));
   });
   const writes = [];
   const carets = [];
+  const document = { body: {} };
+  const composer = ref({ setCaret: offset => carets.push(offset), focus() { document.activeElement = this; } });
   const bindings = {
     computed, draftKey, drafts, composeDraftContext, splitDraftContext, contextOpen: ref(true),
-    useComposerShortcuts, composer: ref({ setCaret: offset => carets.push(offset) }), contextPicker: ref(), canReference: ref(true),
+    useComposerShortcuts, composer, contextPicker: ref(), canReference: ref(true),
+    nextTick, document, view: ref('chat'), newChat: ref(false), interactionState: ref({ expanded: false }), resizeComposer() {},
     props: { desktopWorkspace: true }, selectedId: draftKey, draftImages: ref([]), voice: { busy: ref(false) }, shallowRef,
     watch, toRaw, draftsStorageKey: 'drafts', sessionStorage: { setItem: (_, value) => writes.push(JSON.parse(value)[draftKey.value]) },
   };
   const editor = vm.runInNewContext(stripTypeScriptTypes(script.map(node => node.getText(ast)).join('\n')) +
     '\n({ draft, draftParts, draftText, insertContext, removeContext, onKeydown, state: { shortcuts, turns, contextOpen, sessionStorage } })', bindings);
-  return { page, ...editor, carets, writes };
+  return { page, ...editor, carets, writes, document, composer };
 }
 
 test('行内新增只保存最终草稿，开头露出的引用按原顺序去重，存储失败保留内存稿', async () => {
@@ -113,6 +116,17 @@ test('行内新增只保存最终草稿，开头露出的引用按原顺序去�
   assert.equal(writes.at(-1), [file, chat, '', '前 后！'].join('\n'));
 });
 
+function contextTags({ page, draftParts, removeContext }) {
+  // 只渲染已添加的上下文，共用页面的标签模板和移除事件。
+  const template = page.match(/<div\b[^>]*aria-label="已添加的上下文"[\s\S]*?<\/div>/)[0];
+  const render = compile(template, { isCustomElement: tag => tag === 'Close' });
+  const cache = [];
+  const tags = () => render({ draftParts: draftParts.value, removeContext }, cache);
+  const rows = () => tags().children[0].children;
+  const removeButton = row => row.children.find(child => child.type === 'button').props;
+  return { tags, rows, removeButton };
+}
+
 test('正文编辑复用引用，行内去重、移除同名文件与切聊粘贴保留各自路径和正文', async () => {
   const tab = '[预览 \\[UI\\]](plugin://browser@openai-bundled?mention=tab-v1&browserId=work&tabId=tab&title=%E9%A2%84%E8%A7%88&url=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1%26c%3D2)';
   const file = '[index.ts](</project/src/index.ts>)';
@@ -125,14 +139,9 @@ test('正文编辑复用引用，行内去重、移除同名文件与切聊粘�
   assert.deepEqual(parts.contexts.map(entry => entry.label), ['预览 [UI]', 'index.ts', '检查 C:\\work\\[UI] 目录', 'index.ts']);
   assert.equal(parts.text, body);
 
-  const { page, draft, draftParts, draftText, insertContext, removeContext, carets, state } = contextEditor(draftKey, drafts);
-  // 只渲染已添加的上下文，共用页面的标签模板和移除事件。
-  const template = page.match(/<div\b[^>]*aria-label="已添加的上下文"[\s\S]*?<\/div>/)[0];
-  const render = compile(template, { isCustomElement: tag => tag === 'Close' });
-  const cache = [];
-  const tags = () => render({ draftParts: draftParts.value, removeContext }, cache);
-  const rows = () => tags().children[0].children;
-  const removeButton = row => row.children.find(child => child.type === 'button').props;
+  const editor = contextEditor(draftKey, drafts);
+  const { draft, draftParts, draftText, insertContext, carets, state } = editor;
+  const { tags, rows, removeButton } = contextTags(editor);
   const initialTags = tags();
   const originalContexts = draftParts.value.contexts;
   const start = body.indexOf('请');
@@ -174,6 +183,66 @@ test('正文编辑复用引用，行内去重、移除同名文件与切聊粘�
   assert.equal(button['aria-label'], '移除 index.ts');
   button.onClick();
   assert.equal(draft.value, '新稿');
+});
+
+test('键盘移除引用后优先聚焦下一项，再取上一项，移除最后一项回到正文，按住回车不连删', async () => {
+  const first = '[index.ts](</a/index.ts>)';
+  const middle = '[讨论](codex://threads/review)';
+  const last = '[index.ts](</b/index.ts>)';
+  const body = '保留正文\n继续写';
+  const editor = contextEditor(ref('chat'), reactive({ chat: [first, middle, last, '', body].join('\n') }));
+  const { document, composer, draft, writes } = editor;
+  const { rows, removeButton } = contextTags(editor);
+  const buttons = rows().map(() => ({ isConnected: true, focus() { document.activeElement = this; } }));
+  const tag = target => target && { querySelector: () => target };
+  buttons[1].focus();
+  for (const [index, expected, saved] of [
+    [1, buttons[2], [first, last, '', body].join('\n')],
+    [1, buttons[0], first + '\n\n' + body],
+    [0, composer.value, body],
+  ]) {
+    const action = removeButton(rows()[index]);
+    const button = buttons[index];
+    assert.equal(document.activeElement, button);
+    button.parentElement = { nextElementSibling: tag(buttons[index + 1]), previousElementSibling: tag(buttons[index - 1]) };
+    for (const repeat of [false, true]) {
+      const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat });
+      action.onKeydown(event);
+      assert.equal(event.defaultPrevented, repeat);
+    }
+    action.onClick({ currentTarget: button });
+    buttons.splice(index, 1);
+    document.activeElement = document.body;
+    await nextTick();
+    assert.equal(document.activeElement, expected);
+    assert.equal(draft.value, saved);
+  }
+  assert.equal(writes.length, 3);
+});
+
+test('移除引用时按钮未聚焦、更新前主动移焦或切稿都不抢焦点', async () => {
+  const file = '[文件](</src/index.ts>)';
+  const draftKey = ref('chat');
+  const { draft, document, removeContext } = contextEditor(draftKey, reactive({ other: '另一份草稿' }));
+  const button = { parentElement: {} };
+  const other = {};
+  for (const [before, after, key] of [
+    [document.body, document.body, 'chat'],
+    [button, button, 'chat'],
+    [button, other, 'chat'],
+    [button, document.body, 'other'],
+  ]) {
+    draft.value = file + '\n\n原稿';
+    document.activeElement = before;
+    removeContext(file, { currentTarget: button });
+    assert.equal(document.activeElement, before);
+    assert.equal(draft.value, '原稿');
+    document.activeElement = after;
+    draftKey.value = key;
+    await nextTick();
+    assert.equal(document.activeElement, after);
+  }
+  assert.equal(draft.value, '另一份草稿');
 });
 
 test('正文首行是引用或普通链接时，连续编辑、移除最后一个标签和切稿后的显示与保存值重读一致', () => {

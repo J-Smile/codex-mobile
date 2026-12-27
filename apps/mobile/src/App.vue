@@ -2339,8 +2339,18 @@ function insertContext(mention: string) {
   closeContext();
 }
 
-function removeContext(mention: string) {
+function removeContext(mention: string, event?: MouseEvent) {
+  const key = draftKey.value;
+  const button = event?.currentTarget as HTMLButtonElement | undefined;
+  const tag = button && button === document.activeElement ? button.parentElement : null;
   draft.value = composeDraftContext(draftParts.value.contexts.filter((entry) => entry.mention !== mention), draftText.value);
+  if (!tag) return;
+  const adjacent = (tag.nextElementSibling ?? tag.previousElementSibling)?.querySelector('button');
+  void nextTick(() => {
+    if (key !== draftKey.value || document.activeElement !== document.body) return;
+    if (adjacent?.isConnected) adjacent.focus();
+    else restoreComposerFocus();
+  });
 }
 
 function markDraftEdited(key = draftKey.value) {
@@ -2918,7 +2928,12 @@ onUnmounted(() => {
               </div>
               </TransitionGroup>
             </ImagePreview>
-            <div v-if="draftParts.contexts.length" v-memo="[draftParts.contexts]" class="composer-contexts" aria-label="已添加的上下文"><span v-for="entry in draftParts.contexts" :key="entry.mention" class="composer-context"><span>{{ entry.label }}</span><button type="button" :aria-label="'移除 ' + entry.label" @click="removeContext(entry.mention)"><Close /></button></span></div>
+            <div v-if="draftParts.contexts.length" v-memo="[draftParts.contexts]" class="composer-contexts" aria-label="已添加的上下文">
+              <span v-for="entry in draftParts.contexts" :key="entry.mention" class="composer-context">
+                <span>{{ entry.label }}</span>
+                <button type="button" :aria-label="'移除 ' + entry.label" @keydown.enter="$event.repeat && $event.preventDefault()" @click="removeContext(entry.mention, $event)"><Close /></button>
+              </span>
+            </div>
             <div v-if="quoteSources.length" class="composer-contexts" aria-label="引用来源">
               <button v-for="(source, i) in quoteSources" :key="i" class="quote-source" type="button" :title="source.label" @click="showSource(source)">查看来源 · {{ source.label }}</button>
             </div>
