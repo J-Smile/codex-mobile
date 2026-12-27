@@ -78,6 +78,13 @@ function resetForm() {
   confirmingDelete.value = false;
 }
 
+function preventRepeatedHandleEnter(event: KeyboardEvent) {
+  if (!event.repeat || event.isComposing || event.keyCode === 229) return;
+  if (event.target instanceof HTMLButtonElement && event.target.classList.contains('native-sheet-handle')) {
+    event.preventDefault();
+  }
+}
+
 function afterClose() {
   target.value = null;
   pendingText.value = undefined;
@@ -126,7 +133,7 @@ async function apply(action: Action) {
 
 <template>
   <NativeSheet :open="open" :labelledby="titleId" :dismissible="!busy" :closedby="busy ? 'none' : undefined"
-    panel-class="settings-modal thread-management" @close="emit('close')" @after-close="afterClose">
+    panel-class="settings-modal thread-management" @keydown.enter="preventRepeatedHandleEnter" @close="emit('close')" @after-close="afterClose">
     <section>
       <p class="management-title">{{ displayTitle }}</p>
       <header class="modal-heading"><h2 :id="titleId">管理聊天</h2><button type="button" class="icon-button" aria-label="关闭聊天管理" :disabled="!!busy" @click="emit('close')"><Close /></button></header>

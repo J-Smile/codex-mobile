@@ -1282,9 +1282,22 @@ try {
         await page.getByRole('dialog', { name: '选择项目', exact: true }).waitFor();
         await page.evaluate(sendNotification, 'fixture-1');
         await waitForNotifiedChat('隔离聊天 2');
-        await page.getByRole('button', { name: '对话更多操作' }).click();
-        await page.getByRole('menuitem', { name: '管理聊天' }).click();
-        await page.getByRole('dialog', { name: '管理聊天' }).waitFor();
+        const moreTrigger = page.getByRole('button', { name: '对话更多操作' });
+        const manageItem = page.getByRole('menuitem', { name: '管理聊天' });
+        await moreTrigger.click();
+        await manageItem.focus();
+        await page.keyboard.down('Enter');
+        await management.locator('.native-sheet-handle:focus').waitFor();
+        await page.keyboard.down('Enter');
+        await page.keyboard.up('Enter');
+        assert.ok(await managementContent.evaluate(panel => !panel.inert && !!panel.querySelector('.native-sheet-handle:focus')),
+          '按住 Enter 打开聊天管理时，关闭抓手保留焦点且面板仍可操作');
+        await page.keyboard.press('Enter');
+        await managementContent.waitFor({ state: 'detached' });
+        assert.ok(await moreTrigger.evaluate(button => button === document.activeElement), '松开再按 Enter 关闭后回到对话更多操作');
+        await moreTrigger.click();
+        await manageItem.click();
+        await management.waitFor();
         await page.evaluate(sendNotification, 'fixture-2');
         await waitForNotifiedChat('隔离聊天 3');
         await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
