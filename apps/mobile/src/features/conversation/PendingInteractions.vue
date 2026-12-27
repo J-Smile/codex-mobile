@@ -141,6 +141,23 @@ function canRefocusRequest(key: string, previous: Element | null | undefined) {
   return !focused || focused === document?.body || focused === previous;
 }
 
+function preventRepeatedEnter(event: KeyboardEvent) {
+  if (event.repeat && !event.isComposing && event.keyCode !== 229) event.preventDefault();
+}
+
+async function clearBoolean(event: MouseEvent, name: string) {
+  const current = draft.value;
+  if (!current) return;
+  const button = event.currentTarget as HTMLButtonElement;
+  const selected = event.detail === 0 && button.ownerDocument.activeElement === button
+    ? button.closest('fieldset')?.querySelector<HTMLInputElement>('input[type=radio]:checked')
+    : null;
+  delete current.fields[name];
+  if (!selected) return;
+  await nextTick();
+  if (canRefocusRequest(current.requestKey, button)) selected.focus();
+}
+
 async function expand() {
   // 工作区刚选中另一项时，模板引用和 draft 仍属于上一张卡片。
   const current = active.value && replies.drafts[active.value.id];
@@ -295,7 +312,7 @@ function advance() {
           <span :id="prefix + '-title'">{{ checking ? checkingLabel || '正在核对请求' : '正在发送…' }} · {{ entry.kind === 'questions' ? '问题' : entry.title }}</span>
         </div>
         <button v-else-if="minimized" ref="reopen" type="button" class="interaction-reopen" :aria-expanded="false"
-          @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="expand">
+          @keydown.enter="preventRepeatedEnter" @click="expand">
           <ChatDotRound /><span :id="prefix + '-title'">{{ draft.deliveryStatus ? deliveryLabel : entry.kind === 'questions' ? '有问题待回复' : entry.title }}</span><ArrowDown />
         </button>
         <div v-else class="interaction-heading">
@@ -363,12 +380,13 @@ function advance() {
           <p v-if="entry.message" class="interaction-message">{{ entry.message }}</p>
           <pre v-if="entry.detail" class="interaction-detail">{{ entry.detail }}</pre>
           <template v-if="entry.kind === 'form'">
-            <fieldset v-for="(field, fieldIndex) in entry.fields" :key="field.name" :disabled="inactive">
+            <fieldset v-for="(field, fieldIndex) in entry.fields" :key="field.name" :disabled="inactive"
+              @keydown.enter="field.type === 'boolean' && !field.required && draft.fields[field.name] === undefined && preventRepeatedEnter($event)">
               <legend>{{ field.label }}<span v-if="!field.required" class="field-optional">（选填）</span></legend>
               <p v-if="field.description" class="field-description">{{ field.description }}</p>
               <p v-if="fieldRule(field)" :id="prefix + '-rule-' + fieldIndex" class="field-description field-rule">{{ fieldRule(field) }}</p>
               <template v-if="field.type === 'boolean'">
-                <button v-if="!field.required && draft.fields[field.name] !== undefined" type="button" class="text-button" @click="delete draft.fields[field.name]">清除选择</button>
+                <button v-if="!field.required && draft.fields[field.name] !== undefined" type="button" class="text-button" @click="clearBoolean($event, field.name)">清除选择</button>
                 <label class="interaction-choice"><input v-model="draft.fields[field.name]" type="radio" :name="prefix + entry.id + field.name" :value="true" :required="field.required" /><span>是</span></label>
                 <label class="interaction-choice"><input v-model="draft.fields[field.name]" type="radio" :name="prefix + entry.id + field.name" :value="false" :required="field.required" /><span>否</span></label>
               </template>

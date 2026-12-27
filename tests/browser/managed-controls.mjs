@@ -3164,6 +3164,8 @@ try {
       state.interactions = [{ id: 'rules', kind: 'form', title: '填写发布目标', message: '', replySupported: true, fields: [
         { name: 'targets', label: '目标', description: '', type: 'array', required: true, options: ['a', 'b', 'c', 'd'], minItems: 2, maxItems: 3 },
         { name: 'label', label: '标识', description: '使用小写英文字母', type: 'string', required: true, pattern: '^[a-z]+$' },
+        { name: 'enabled', label: '启用', description: '', type: 'boolean', required: true },
+        { name: 'notify', label: '通知成员', description: '', type: 'boolean', required: false },
       ] }]; publish();
       const targets = page.getByLabel('目标', { exact: true });
       await targets.waitFor();
@@ -3172,17 +3174,40 @@ try {
       const hintId = await targets.getAttribute('aria-describedby');
       assert.ok(hintId && await page.locator('[id=' + JSON.stringify(hintId) + ']').count() === 1);
       await targets.selectOption(['a']); await page.getByLabel('标识', { exact: true }).fill('valid');
+      await page.getByRole('group', { name: '启用', exact: true }).getByRole('radio', { name: '是' }).check();
+      const notify = page.getByRole('group', { name: /通知成员/ });
+      const no = notify.getByRole('radio', { name: '否' });
+      const clear = notify.getByRole('button', { name: '清除选择' });
+      await no.check();
       state.formError = '“目标”至少选择 2 项。';
       await page.getByRole('button', { name: '确认', exact: true }).click();
       await page.getByRole('alert').filter({ hasText: state.formError }).waitFor();
       assert.equal(await page.getByLabel('标识', { exact: true }).inputValue(), 'valid');
       assert.deepEqual(await targets.evaluate(element => [...element.selectedOptions].map(option => option.value)), ['a']);
       await targets.selectOption(['a', 'b']); state.formError = '';
+      await no.focus();
+      await page.keyboard.press('Shift+Tab');
+      assert.ok(await clear.evaluate(button => document.activeElement === button));
+      await page.keyboard.down('Enter');
+      await clear.waitFor({ state: 'detached' });
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      assert.ok(await no.evaluate(input => document.activeElement === input), '清除后焦点留在同字段原选项');
+      assert.equal(await notify.getByRole('radio', { checked: true }).count(), 0);
+      assert.equal(state.calls.filter(call => call.path.endsWith('/interactions/rules')).length, 1, '按住 Enter 不重试提交');
+      await page.keyboard.press('Space');
+      assert.ok(await no.isChecked(), '松开 Enter 后可重新选择否');
+      await page.keyboard.press('Shift+Tab');
+      await page.keyboard.press('Space');
+      await clear.waitFor({ state: 'detached' });
       await page.screenshot({ path: path.join(output, `form-rules-${viewport.width}.png`), animations: 'disabled' });
       await page.getByRole('button', { name: '确认', exact: true }).click();
       await page.locator('.pending-interaction').waitFor({ state: 'hidden' });
-      const replies = state.calls.filter(call => call.path.includes('/interactions/rules'));
-      assert.deepEqual(replies.at(-1).input.content, { targets: ['a', 'b'], label: 'valid' });
+      const replies = state.calls.filter(call => call.path.endsWith('/interactions/rules'));
+      assert.deepEqual(replies.map(call => call.input), [
+        { action: 'accept', content: { targets: ['a'], label: 'valid', enabled: true, notify: false } },
+        { action: 'accept', content: { targets: ['a', 'b'], label: 'valid', enabled: true } },
+      ]);
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
     finally { result.calls = state.calls; results.push(result); await context.close(); }
   }
