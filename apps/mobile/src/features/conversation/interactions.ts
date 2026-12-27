@@ -159,8 +159,12 @@ export class InteractionReplyState {
     return this.entries.filter(entry => this.confirmed(entry) && !this.settled.has(interactionRequestKey(this.threadId, entry)));
   }
 
+  isVisible(entry: PendingInteraction) {
+    return !this.settled.has(interactionRequestKey(this.threadId, entry)) && this.drafts[entry.id]?.deliveryStatus !== 'accepted';
+  }
+
   get visible() {
-    return this.entries.filter(entry => !this.settled.has(interactionRequestKey(this.threadId, entry)) && this.drafts[entry.id]?.deliveryStatus !== 'accepted');
+    return this.entries.filter(entry => this.isVisible(entry));
   }
 
   get active() { return this.activeFrom(this.visible); }
@@ -172,7 +176,7 @@ export class InteractionReplyState {
   }
 
   select(id: string) {
-    if (!this.visible.some(entry => entry.id === id)) return;
+    if (!this.entries.some(entry => entry.id === id && this.isVisible(entry))) return;
     this.current.selectedId = id;
     this.drafts[id]!.minimized = false;
   }

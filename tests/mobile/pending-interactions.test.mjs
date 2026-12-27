@@ -1228,6 +1228,7 @@ test('原生答案接受后退出输入区，原问题未结束，旧快照与�
   assert.equal(f.app.replies.settled.size, 0);
   assert.equal(f.app.draft.value.deliveryStatus, 'accepted');
   assert.equal(f.app.draft.value.busy, false);
+  await f.app.showRequest(entry.id);
   assert.equal(f.app.draft.value.minimized, true);
   assert.equal(f.events.at(-1)[1].expanded, false);
   assert.deepEqual(questionAnswers(entry, f.app.draft.value), { choice: ['排队'], details: ['继续处理原任务'] });
@@ -1729,12 +1730,16 @@ test('审批在途自动展示下一项，开始作答后旧审批失败不切�
 
 test('拒绝审批的成功回执迟到时保留下一项的输入、焦点及滚动位置', async t => {
   const approval = { id: 'command', turnId: 'turn', kind: 'approval', title: '确认命令', replySupported: true };
+  const readApprovalTurn = t.mock.fn(() => 'turn');
+  Object.defineProperty(approval, 'turnId', { get: readApprovalTurn });
   let resolve;
   const { app, calls } = fixture(t, [approval, question()], () => new Promise(done => { resolve = done; }));
   const sending = app.submit('decline');
   await settled();
   assert.equal(app.active.value.id, 'request-1');
+  readApprovalTurn.mock.resetCalls();
   app.keepFocusedRequest();
+  assert.equal(readApprovalTurn.mock.callCount(), 0, '聚焦下一项时不重新核对在途审批的身份');
   app.draft.value.text.choice = '正在作答';
   const focus = t.mock.fn(), scroll = t.mock.fn();
   const input = {}, document = { body: {}, activeElement: input };
@@ -1744,6 +1749,8 @@ test('拒绝审批的成功回执迟到时保留下一项的输入、焦点及�
   resolve({ resolved: true });
   await sending; await settled();
   assert.deepEqual(app.replies.visible.map(item => item.id), ['request-1']);
+  await app.showRequest(approval.id);
+  assert.equal(app.replies.current.selectedId, 'request-1', '迟到的打开操作不能选中已处理审批');
   assert.equal(app.draft.value.text.choice, '正在作答');
   assert.equal(document.activeElement, input);
   assert.equal(focus.mock.callCount(), 0);
