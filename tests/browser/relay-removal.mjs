@@ -99,6 +99,7 @@ async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false)
     const sheet = page.getByRole('dialog');
     if (!desktopWorkspace) await sheet.getByText('正在同步互访', { exact: true }).waitFor();
     assert.equal(await sheet.getByRole('button', { name: '工作电脑 A', exact: true }).getAttribute('aria-current'), 'true');
+    assert.equal(await sheet.getByRole('button', { name: '刷新电脑列表' }).count(), 0, '网页和远程工作区沿用云端目录，不显示本机刷新按钮');
     await sheet.getByRole('button', { name: '备用电脑 B', exact: true }).click();
     await page.getByRole('heading', { name: '备用电脑 B' }).waitFor();
     assert.equal(new URL(page.url()).searchParams.get('desktop'), b);

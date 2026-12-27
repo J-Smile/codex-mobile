@@ -98,7 +98,7 @@ function choose(computer: Computer) {
     <div class="modal-heading">
       <h2 id="desktop-picker-title">切换电脑</h2>
       <button v-if="!computers" type="button" class="icon-button refresh" :aria-disabled="loading || undefined"
-        aria-label="刷新电脑列表" @click="refresh"><Refresh :class="{ 'is-spin': loading }" /></button>
+        aria-label="刷新电脑列表" @keydown.enter="preventRepeatedPickerEnter" @click="refresh"><Refresh :class="{ 'is-spin': loading }" /></button>
       <button class="icon-button" type="button" aria-label="关闭设备列表" @keydown.enter="preventRepeatedPickerEnter" @click="emit('close')"><Close /></button>
     </div>
     <p v-if="error || message" class="note error-text" role="alert">{{ error || message }}</p>
