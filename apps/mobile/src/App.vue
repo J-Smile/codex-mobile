@@ -1979,10 +1979,12 @@ async function send(immediate = false) {
   notice.value = '';
   try {
     await sendMessage(sent.prompt + sent.annotations, mode, images, sent.selection, immediate);
+    const textBeforeClear = selectedId.value === threadId ? draftText.value : '';
     clearSubmittedDraft(sent);
     if (selectedId.value === threadId) {
       await nextTick();
-      resizeComposer();
+      // 清空正文由监听统一测高，纯图片、只有引用或已改稿时仍需在回执后测量。
+      if (draftText.value === textBeforeClear) resizeComposer();
     }
   } catch (failure) { if ((failure as Error).name !== 'AbortError' && selectedId.value === threadId) error.value = (failure as Error).message; }
 }
@@ -2148,13 +2150,14 @@ async function delegate(request: DelegationRequest) {
   notice.value = '';
   try {
     const queued = await sendMessage(composeDraftContext(delegationParts.value.contexts, request.prompt) + sent.annotations, request.mode, images, sent.selection, request.mode === 'now');
+    const textBeforeClear = isCurrent() ? draftText.value : '';
     clearSubmittedDraft(sent);
     if (isCurrent()) {
       if (subagentInputRejected.value) error.value = '';
       if (!queued) notice.value = '已发送委派请求';
       closeDelegation();
       await nextTick();
-      resizeComposer();
+      if (draftText.value === textBeforeClear) resizeComposer();
     }
   } catch (failure) {
     if ((failure as Error).name === 'AbortError' || !isCurrent()) return;
@@ -2265,7 +2268,7 @@ function onKeydown(event: KeyboardEvent) {
   if (event.defaultPrevented) return;
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229 && !matchMedia('(pointer: coarse)').matches) {
     event.preventDefault();
-    if (!event.repeat) void send();
+    if (!event.repeat && !sendDisabledReason.value) void send();
   }
 }
 

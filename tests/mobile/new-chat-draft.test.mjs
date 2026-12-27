@@ -1,4 +1,5 @@
 import { useCreatedThread } from '../../apps/mobile/src/core/useCreatedThread.ts';
+import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 import { useImageAttachments } from '../../apps/mobile/src/features/composer/useImageAttachments.ts';
 import { submissionFixture, emptyOperations } from '../fixtures/submission.mjs';
 import test from 'node:test';
@@ -14,6 +15,8 @@ import { threadActive } from '../../apps/mobile/src/features/threads/useThreadCa
 const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
 const declarations = new Set(['retryMessages', 'pendingSends', 'sending', 'activeProject', 'draftKey', 'draft', 'draftEdits', 'modelSelection', 'creationSource', 'createdThread', 'createdDrafts', 'firstTurnPending', 'sendDisabledReason']);
+declarations.add('draftParts');
+declarations.add('draftText');
 declarations.add('shouldQueue');
 declarations.add('arrivingTurns');
 declarations.add('newChatProject');
@@ -43,7 +46,7 @@ function fixture(t, respond = async () => ({ threadId: 'created-chat' })) {
   const bindings = {
     selectedThread: ref(null), threadActive, watch,
     readRetryMessages: () => [],
-    ...state, useCreatedThread, computed, reactive, ref, crypto: webcrypto, ApiError, persistRetryMessages() {}, loadOperations:async()=>{},
+    ...state, useCreatedThread, composeDraftContext, splitDraftContext, computed, reactive, ref, crypto: webcrypto, ApiError, persistRetryMessages() {}, loadOperations:async()=>{},
     draftImages: images, hasMessage: computed(() => !!images.value.length || !!state.drafts[state.newChat.value ? 'new:project-a' : state.selectedId.value]),
     voice: { busy: ref(false) }, nextTick: async()=>{}, resizeComposer() {}, scrollBottom() {}, reconcilePending() {},
     location: { origin: 'http://localhost' }, threadUrl: (id, route) => '/api/threads/' + id + '/' + route,

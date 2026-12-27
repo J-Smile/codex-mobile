@@ -81,6 +81,7 @@ declarations.add('reviewTarget');
 declarations.add('focusAfterReview');
 declarations.add('chatPanel');
 methods.add('markDraftEdited');
+methods.add('onKeydown');
 declarations.add('draftEdits');
 declarations.add('historyAnchor');
 declarations.add('readingTimer');
@@ -91,7 +92,9 @@ const selected = ast.statements.filter(node => {
   if (ts.isVariableStatement(node)) return node.declarationList.declarations.some(entry => declarations.has(entry.name.getText(ast)));
   return ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
     && node.expression.expression.getText(ast) === 'watch'
-    && ['selectedId', 'authenticated', 'drafts', '[view, authenticated]', 'currentMessageReceipt', '() => managementCatalog.value?.threads.value'].includes(node.expression.arguments[0]?.getText(ast));
+    && ['selectedId', 'authenticated', 'drafts', '[view, authenticated]',
+      '[draftKey, draftText, view, () => interactionState.value.expanded]',
+      'currentMessageReceipt', '() => managementCatalog.value?.threads.value'].includes(node.expression.arguments[0]?.getText(ast));
 }).map(node => node.getText(ast)).join('\n');
 const script = stripTypeScriptTypes(selected);
 
@@ -122,7 +125,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
     theme: ref('light'), historyLayoutWidth: ref(390), markdownPreview: shallowRef(), markdownPreviewFailed: ref(false),
     historyCursor: ref(null), changedFileCount: ref(undefined), loadingHistory: ref(false), historyError: ref(''),
     drafts: reactive({ child: '未发送的草稿' }), draftImages: ref([]), stopping: ref(false), resuming: ref(false), streamStatus: ref('connected'), imagesUploading: ref(false), imageErrors: ref(false), queueState: ref(null),
-    voice, composer: ref(null), showDisconnect: ref(false),
+    voice, composer: ref(null), resizeComposer: t.mock.fn(), showDisconnect: ref(false),
     sessionStorage: { setItem() {} },
     pendingMessages: ref([]), interactions: ref([]), error: ref(''), connectionError: ref(''), catalogError: ref(''),
     newChat: ref(false), navigationOpen: ref(false), usageOpen: ref(false), usagePresented: ref(false), searchOpen: ref(false), returnToSearch: ref(false), searchAutofocus: ref(false), stickToBottom: ref(false), newOutput: ref(false),
@@ -164,6 +167,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   const bindings = {
     threadActive,
     shortcuts: { consume() {} },
+    matchMedia: () => ({ matches: false }),
     readRetryMessages: () => [], persistRetryMessages() {}, ApiError: class ApiError extends Error {},
     ...state, useCreatedThread, captureReadingPlace,
     restoreReadingPlace: (...args) => { restoreCalls.push(args); return restoreReadingPlace(...args); },
@@ -183,7 +187,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
     useConversationHistory: options => ({ ...options, reset() {}, loadedItem: (threadId, item) => state.detailReady.has(JSON.stringify([threadId, item.id])) ? { ...item, text: '完整正文' } : item }), showConversationLinkError: assert.fail,
     markThreadRead: async thread => { readMarks.push(thread.id); },
     toRaw, draftsStorageKey: 'fixture-drafts', saveModelDrafts: () => true,
-    updateAddress() {}, alignNavigation() {}, resizeComposer() {}, preloadMarkdownPreview: async () => {},
+    updateAddress() {}, alignNavigation() {}, preloadMarkdownPreview: async () => {},
     resumeStream: () => streamResumptions.push(state.selectedId.value),
     clearConversation: () => { state.selectedId.value = ''; state.turns.value = []; },
   };
@@ -193,7 +197,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   bindings.submissions = submissions;
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), script
-    + '\nreturn { ' + [...methods].join(', ') + ', managementThread, managementPending, normalCatalog, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, currentOperation, capture: conversationHistory.capture };')(...Object.values(bindings)));
+    + '\nreturn { ' + [...methods].join(', ') + ', managementThread, managementPending, normalCatalog, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, draftText, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, currentOperation, capture: conversationHistory.capture };')(...Object.values(bindings)));
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
@@ -863,9 +867,11 @@ test('子对话明确拒绝后留在委派面板，原草稿与本次任务分�
   assert.equal(app.draft.value, '未发送的草稿');
   assert.equal(app.draftImages.value[0].id, 'first');
   assert.equal(app.delegationUnavailable.value, '');
+  assert.equal(app.resizeComposer.mock.callCount(), 0, '委派被拒未清稿，不重复测高');
   const revised = delegationPrompt('人工调整后再提交');
   await app.delegate({ prompt: revised, mode: 'now' });
   assert.deepEqual(prompts, [prompt, revised]);
+  assert.equal(app.resizeComposer.mock.callCount(), 1, '委派成功清稿后只测高一次');
   assert.equal(app.subagentInputRejected.value, false);
   assert.equal(app.delegationOpen.value, false);
   assert.equal(app.draft.value, '');
@@ -1152,15 +1158,30 @@ test('委派按本次图片和模型投递，保留后来输入，入队不显�
   assert.deepEqual(app.draftImages.value.map(image => image.id), ['next']);
 });
 
-test('回前台核对期间按回车保留输入，不投递、不残留错误提示', async t => {
-  const app = fixture(t, assert.fail);
+test('回前台核对时回车和表单提交都保留草稿，恢复连接后再按回车才发送一次', async t => {
+  const app = fixture(t, () => ({ queued: false }));
+  const preventDefault = t.mock.fn();
   app.streamStatus.value = 'checking';
   assert.equal(app.composerAction.value.disabled, true);
+  app.onKeydown({ key: 'Enter', preventDefault });
+  assert.equal(preventDefault.mock.callCount(), 1);
   await app.send();
   app.streamStatus.value = 'connected';
+  await settled();
+  assert.deepEqual(app.submissions.calls, []);
   assert.equal(app.error.value, '');
   assert.equal(app.draft.value, '未发送的草稿');
   assert.equal(app.composerAction.value.disabled, false);
+
+  app.onKeydown({ key: 'Enter', preventDefault });
+  await settled();
+  assert.equal(preventDefault.mock.callCount(), 2);
+  assert.equal(app.submissions.calls.length, 1);
+  const [call] = app.submissions.calls;
+  assert.equal(call.method, 'POST');
+  assert.equal(call.url, '/api/threads/child/messages');
+  assert.equal(call.body.prompt, '未发送的草稿');
+  assert.equal(app.draft.value, '');
 });
 
 test('旧连接忙时不能静默改成追加，文字与图片草稿保留', async t => {
@@ -1230,8 +1251,26 @@ for (const bridgeQueue of [true, false]) {
     assert.equal(calls[0].prompt, '未发送的草稿');
     assert.equal(app.queueState.value.messages[0].id, 'original');
     assert.equal(app.draft.value, '');
+    assert.equal(app.resizeComposer.mock.callCount(), 1, '立即发送清稿后只测高一次');
   });
 }
+test('只发图片或投递途中另起新稿，回执后仍测量当前输入框一次', async t => {
+  for (const nextDraft of ['', '新的长稿\n'.repeat(200)]) {
+    const reply = deferred();
+    const app = fixture(t, () => reply.promise);
+    app.draft.value = nextDraft ? '原消息' : '';
+    app.draftImages.value = [{ id: 'photo', name: '图片', url: '/api/images/photo' }];
+    const pending = app.send();
+    if (nextDraft) app.draft.value = nextDraft;
+    await settled();
+    app.resizeComposer.mock.resetCalls();
+    reply.resolve({ accepted: true });
+    await pending;
+    assert.equal(app.draft.value, nextDraft);
+    assert.equal(app.draftImages.value.length, 0);
+    assert.equal(app.resizeComposer.mock.callCount(), 1);
+  }
+});
 test('同实例原生消息通道接入控制后，忙时提交官方队列', async t => {
   const calls = [];
   const app = fixture(t, async (url, options) => { calls.push(JSON.parse(options.body)); return { queued: true }; });
@@ -1360,7 +1399,8 @@ test('语音启动、听写或结束等待时离开聊天会释放识别，重�
         readDraft: () => app.draft.value,
         writeDraft: value => { app.draft.value = value; },
       }));
-      app = fixture(t, () => assert.fail('恢复输入不应发出请求'), voice);
+      const request = t.mock.fn();
+      app = fixture(t, request, voice);
       voice.start();
       if (phase !== 'starting') recognition.onstart();
       if (phase === 'stopping') voice.stop();
@@ -1379,6 +1419,7 @@ test('语音启动、听写或结束等待时离开聊天会释放识别，重�
       app.draft.value += '，继续输入';
       lateResult({ results: [[{ transcript: '迟到的识别' }]] });
       assert.equal(app.draft.value, '未发送的草稿，继续输入');
+      assert.equal(request.mock.callCount(), 0, '恢复输入不应发出请求');
     }
   }
 });
@@ -2421,6 +2462,38 @@ test('正式消息先于原生接受回执到达时不重新显示待同步提�
 const fileMention = '[index.ts](</fixture/src/index.ts>)';
 const chatMention = '[讨论](codex://threads/discussion)';
 
+test('移除同名文件后排队，提交保留其余引用和最后一次编辑，回执不清后续正文', async t => {
+  const response = deferred();
+  const app = fixture(t, () => response.promise);
+  app.turns.value = [{ id: 'running', status: 'inProgress', items: [] }];
+  const sibling = '[index.ts](<C:/项目 (UI)/index.ts>)';
+  app.insertContext(fileMention);
+  app.insertContext(chatMention);
+  app.insertContext(sibling);
+  app.draftText.value = '先核对两个文件';
+  app.removeContext(fileMention);
+  const text = '只看剩下的文件\n\n保留 [说明](https://example.com) 和缩进\n  第二步';
+  app.draftText.value = text;
+
+  const sending = app.send();
+  await settled();
+  const { calls } = app.submissions;
+  assert.equal(calls.length, 1);
+  const [call] = calls;
+  assert.equal(call.method, 'POST');
+  assert.equal(call.url, '/api/threads/child/messages');
+  assert.equal(call.body.mode, 'queue');
+  const prefix = chatMention + '\n' + sibling + '\n\n';
+  assert.equal(call.body.prompt, prefix + text);
+
+  app.draftText.value = '下一条指令';
+  response.resolve({ accepted: true, queued: true });
+  await sending;
+  assert.equal(app.error.value, '');
+  assert.equal(app.draft.value, prefix + '下一条指令');
+  assert.equal(calls.length, 1);
+});
+
 for (const [original, replacement] of [[fileMention, ''], [chatMention, fileMention]]) {
   test(`普通发送明确未投递后${replacement ? '把聊天换成文件' : '移除文件'}，旧核对不清除手动重试的草稿和气泡`, async t => {
     const oldLookup = deferred();
@@ -2535,6 +2608,56 @@ test('桌面入队回执无需等待队列快照即可移除本地发送气泡',
   assert.equal(app.sending.value, false);
 });
 
+for (const recover of [false, true]) {
+  test(`切到 B 再回 A 后，${recover ? '账本找回的代排回执' : '迟到的官方入队回执'}不再写入队列或清空新稿`, async t => {
+    const response = deferred();
+    const app = fixture(t, () => {
+      if (recover) throw new Error('代排响应丢失');
+      return response.promise;
+    }, undefined, () => response.promise);
+    const capabilities = { send: true, native: true, queue: true, bridgeQueue: recover };
+    app.capabilities.value = capabilities;
+    app.turns.value = [{ id: 'busy', status: 'inProgress', items: [] }];
+    const sending = app.send();
+    await settled();
+    const { calls } = app.submissions;
+    const { requestId, mode, bridgeQueue } = calls[0].body;
+    assert.equal(mode, 'queue');
+    assert.equal(bridgeQueue, recover ? true : undefined);
+
+    app.selectedId.value = 'second';
+    await settled();
+    app.selectedId.value = 'child';
+    await settled();
+    const queue = { revision: 'b'.repeat(64), messages: [{ id: 'new-row', prompt: '当前排队消息' }] };
+    app.applySnapshot({ thread: { id: 'child' }, connection: 'live', turns: [], capabilities, queue }, true);
+    app.draft.value = '切回 A 后的新稿';
+    assert.deepEqual(app.queueSnapshots, [[queue, 'child']]);
+
+    const receipt = { status: 'queued', messageId: requestId };
+    if (recover) {
+      response.resolve({ operations: [], results: [{
+        id: requestId, target: 'child', kind: 'message', phase: 'accepted',
+        receipt: { ...receipt, threadId: 'child', accepted: true, bridgeQueue: true, turnId: null },
+      }] });
+    } else {
+      response.resolve({ accepted: true, queued: true, result: receipt });
+    }
+    await sending;
+    const expected = [['POST', '/api/threads/child/messages']];
+    if (recover) {
+      expected.push(['GET', '/api/operations?ids=' + requestId]);
+      assert.deepEqual(app.submissions.messageReceipts.get('child'), { requestId, queued: true, visible: false });
+    }
+    assert.deepEqual(calls.map(call => [call.method, call.url]), expected);
+    assert.deepEqual(app.queueSnapshots, [[queue, 'child']]);
+    assert.equal(app.draft.value, '切回 A 后的新稿');
+    assert.equal(app.currentMessageReceipt.value, undefined);
+    assert.equal(app.sending.value, false);
+    assert.equal(app.error.value, '');
+  });
+}
+
 test('带图发送等待只影响本聊天，清空草稿仍可停止，切换发送不丢失原重试且更新等待所有请求', async t => {
   const first = deferred(), second = deferred(), posts = [];
   const queue = { revision: 'a'.repeat(64), messages: [] };
@@ -2622,6 +2745,7 @@ test('正文和引用同步保存到各自草稿，写入失败后刷新前重�
   app.sessionStorage.setItem = write;
   assert.equal(app.preserveBeforeReload(), true);
   assert.deepEqual(JSON.parse(saved.get('fixture-drafts')), { child: '更新后的正文', 'new:project': prompt });
+  assert.deepEqual(app.submissions.calls, []);
 });
 
 test('刷新前确认图片草稿保存成功，存储失败时保留文字与模型草稿', t => {
@@ -2634,6 +2758,7 @@ test('刷新前确认图片草稿保存成功，存储失败时保留文字与�
   assert.deepEqual(app.modelDrafts.child, { model: 'fixture-model', thinking: 'high' });
   assert.equal(app.preserveBeforeReload(), true);
   assert.equal(attempts, 2);
+  assert.deepEqual(app.submissions.calls, []);
 });
 
 test('离开底部即提供返回入口，阅读时保留位置，点击后立即恢复输出跟随', async t => {
@@ -3055,7 +3180,11 @@ for (const delegate of [false, true]) for (const outcome of ['已接受', '缺�
     app.draftImages.value[0].notes = [{ x: 30, y: 40, text: '新标注' }];
     app.markDraftEdited();
     app.draftImages.value.push({ id: 'third', url: '/api/images/third' });
-    const duplicate = app.send();
+    app.error.value = '保留聊天中已有的错误';
+    let prevented = false;
+    app.onKeydown({ key: 'Enter', preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(app.error.value, '保留聊天中已有的错误');
     assert.deepEqual(calls.map(call => call.method), ['POST', 'GET']);
     assert.equal(calls[1].url, '/api/operations?ids=' + submitted.requestId);
     if (outcome === '读取失败') lookup.reject(new Error('核对失败'));
@@ -3064,7 +3193,7 @@ for (const delegate of [false, true]) for (const outcome of ['已接受', '缺�
       id: submitted.requestId, target: 'child', kind: 'message', phase: 'accepted',
       receipt: delegate ? { status: 'queued' } : undefined,
     }] });
-    await Promise.all([pending, duplicate]);
+    await pending;
     if (outcome === '已接受') {
       assert.deepEqual(app.draftImages.value.map(image => image.id), ['first', 'third']);
     } else {

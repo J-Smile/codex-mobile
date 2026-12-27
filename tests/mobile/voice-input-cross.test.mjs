@@ -302,14 +302,14 @@ const sendSource = selectScript(appScript, ['hasMessage', 'shouldQueue', 'sendin
   ['submissionContext', 'submissionReason', 'send', 'sendMessage', 'toggleVoice', 'loadOperations']);
 
 function sendFixture(t, mode, respond) {
-  const { voice, instances, draftKey, fullDraft, captureDraft, clearSubmittedDraft } = contextFixture(t, '已有文字');
+  const { voice, instances, draftKey, fullDraft, draftText, captureDraft, clearSubmittedDraft } = contextFixture(t, '已有文字');
   const submissions = submissionFixture(t, respond, [], target => page.submissionContext(target));
   submissions.operationsReady.value = true;
   const submit = t.mock.method(submissions, 'sendMessage');
   const error = ref('');
   const page = vm.runInNewContext(sendSource + '\n({ send, sending, composerAction, sendDisabledReason, submissionContext, toggleVoice, loadOperations })', {
     computed, nextTick, watch, voice, submissions, operationsReady: submissions.operationsReady,
-    draftKey, draft: fullDraft, captureDraft, clearSubmittedDraft, selectedId: draftKey,
+    draftKey, draft: fullDraft, draftText, captureDraft, clearSubmittedDraft, selectedId: draftKey,
     newChat: ref(false), authenticated: ref(true), streamStatus: ref('connected'), firstTurnPending: ref(false),
     active: ref(mode === 'queue'), selectedThread: ref(), queueState: ref(),
     pendingSends: submissions.pendingSends, composer: ref(), resuming: ref(false), resumableTurn: ref(),

@@ -132,6 +132,11 @@ const server = http.createServer(async (request, response) => {
     if (scenario.desktopChat && url.pathname.endsWith('/item')) return json({ item: { id: url.searchParams.get('itemId'), type: 'fileChange', status: 'completed', changes: [{ path: '/fixture/project/src/main.ts', diff: '@@ -1 +1 @@\n-old\n+new', kind: { type: 'update' } }] } });
     if (url.pathname.endsWith('/events')) {
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      if (scenario.draftCheckpoint && url.searchParams.get('scope') === 'thread') {
+        scenario.draftStream = response;
+        response.write(': 等待用户续写\n\n');
+        return;
+      }
       const thread = url.pathname.includes('fixture-created')
         ? { id: 'fixture-created', title: '已创建隔离聊天', projectId: project.projectId }
         : scenario.desktopChat ? { ...source, projectId: project.projectId, cwd: project.path }
@@ -175,6 +180,7 @@ const server = http.createServer(async (request, response) => {
         ],
       })) : [];
       const snapshot = { thread, turns, nextCursor: null, connection: scenario.historyOnly ? 'history' : 'live',
+        checkpoint: scenario.draftCheckpoint,
         capabilities: { ...currentCapabilities, ...(scenario.failedCreation && thread.id === 'fixture-created' ? { send: false } : {}) },
         ...(scenario.question === 'shared' ? {} : { syncMode: 'desktop-poll' }),
         firstTurnPending: !!(scenario.restoreCreation || scenario.failedCreation) && thread.id === 'fixture-created', interactions };
@@ -275,6 +281,48 @@ async function pageFor(viewport, engine = browser) {
   page.setDefaultTimeout(12_000);
   page.on('pageerror', error => pageErrors.push({ scenario: scenario.name, width: viewport.width, message: error.message }));
   return { context, page };
+}
+
+async function verifyForegroundDraft(page) {
+  await page.goto(origin + '/?thread=' + source.id);
+  const input = page.getByRole('textbox', { name: '消息内容' });
+  const send = page.locator('.composer .send-button:enabled');
+  await input.fill('原稿');
+  await input.press('End');
+  await send.waitFor();
+  const start = calls.length;
+  const [check] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).searchParams.get('scope') === 'thread'),
+    page.evaluate(() => {
+      for (const hidden of [true, false]) {
+        Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+        document.dispatchEvent(new Event('visibilitychange'));
+      }
+      delete document.hidden;
+      window.dispatchEvent(new Event('pageshow'));
+      window.dispatchEvent(new Event('focus'));
+    }),
+  ]);
+  const params = new URL(check.url()).searchParams;
+  assert.equal(params.get('threadId'), source.id);
+  assert.equal(params.get('checkpoint'), scenario.draftCheckpoint);
+  assert.equal(await page.getByRole('button', { name: '发送消息', exact: true }).isDisabled(), true);
+  await page.keyboard.insertText('，继续写');
+  await page.keyboard.press('Enter');
+  assert.equal(await input.innerText(), '原稿，继续写');
+  scenario.draftStream.write('event: ready\ndata: ' + JSON.stringify({ connection: 'live', checkpoint: scenario.draftCheckpoint }) + '\n\n');
+  await send.waitFor();
+  assert.equal(await input.evaluate(field => field === document.activeElement), true);
+  const messages = () => calls.slice(start).filter(call => call.method === 'POST' && call.path.endsWith('/messages'));
+  assert.deepEqual(messages(), []);
+
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('.composer-input')?.innerText === '');
+  const checks = calls.slice(start).filter(call => call.path === '/api/operations' || call.path === '/api/threads/' + source.id + '/events'
+    || (call.path === '/api/events' && new URLSearchParams(call.query).get('scope') === 'thread'));
+  assert.deepEqual(checks.map(call => call.path), ['/api/events']);
+  assert.deepEqual(messages().map(call => [call.path, call.input.prompt]),
+    [['/api/threads/' + source.id + '/messages', '原稿，继续写']]);
 }
 
 async function verifyConnectionRecovery(page) {
@@ -2110,6 +2158,7 @@ try {
       { name: 'conversation-find-return', ids: [], conversationFind: true, hasTouch: viewport.width < 900 },
       ...(viewport.width >= 900 ? [{ name: 'desktop-conversation-rail', ids: [], conversationFind: true, desktopLayout: true, hasTouch: false }] : []),
       { name: 'history-back-to-filtered-list', ids: ['RELAY-008'], historyReturn: true },
+      ...(viewport.width >= 900 ? [{ name: 'foreground-draft-enter', ids: ['SEND-003'], draftCheckpoint: 'draft:1', hasTouch: false }] : []),
       { name: 'connection-recovery-preserves-unknown', ids: ['READ-003', 'READ-006', 'OPS-004'], connectionRecovery: true, historyReturn: true, local: true, terminal: 'unknown' },
       { name: 'composer-menu-over-markdown', ids: ['UI-005'], composerMenu: true },
       ...(viewport.width >= 900 ? [{ name: 'composer-menu-pc-focus', ids: ['UI-005'], composerMenu: true, hasTouch: false }] : []),
@@ -2121,7 +2170,8 @@ try {
       const { context, page } = await pageFor(viewport, item.stickyCode ? webkitBrowser : browser);
       const result = { scenario: item.name, ids: [...item.ids, 'UI-001'], viewport, status: 'passed' };
       try {
-        if (item.connectionRecovery) await verifyConnectionRecovery(page);
+        if (item.draftCheckpoint) await verifyForegroundDraft(page);
+        else if (item.connectionRecovery) await verifyConnectionRecovery(page);
         else if (item.conversationFind) await verifyConversationFind(page);
         else if (item.historyReturn) await verifyHistoryReturn(page);
         else if (item.composerMenu) await verifyComposerMenu(page);
