@@ -1462,6 +1462,66 @@ async fn http_hooks_reads_user_and_project_sources_without_executing_or_writing(
     server.stop().await.unwrap();
 }
 
+#[tokio::test]
+async fn http_hooks_use_saved_project_but_open_requires_current_local_ownership() {
+    let fixture = Fixture::new();
+    let saved = fixture.temp.path().join("saved-project");
+    let live = fixture.temp.path().join("live-project");
+    for (project, marker) in [(&saved, "saved-marker"), (&live, "live-marker")] {
+        let directory = project.join(".codex");
+        std::fs::create_dir_all(&directory).unwrap();
+        let config = json!({"Stop":[{"hooks":[{"type":"command","command":marker}]}]});
+        std::fs::write(directory.join("hooks.json"), config.to_string()).unwrap();
+    }
+    rusqlite::Connection::open(fixture.paths.codex_home.join("state_5.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT INTO threads (id,title,cwd,history_mode,source) VALUES (?,'合成历史',?,'paginated','vscode')",
+            rusqlite::params![CHAT, saved.to_string_lossy()],
+        )
+        .unwrap();
+    let (server, peer, _, client, cookie) = start(&fixture).await;
+    peer.reads.lock().await.get_mut(CHAT).unwrap()["thread"]["cwd"] = json!(live);
+    let url = format!("http://{}/api/threads/{CHAT}/hooks", server.address);
+    let open = || post(&server, &client, &cookie, &format!("threads/{CHAT}/open")).json(&json!({}));
+
+    let (status, hooks) = result(client.get(&url).header("cookie", &cookie)).await;
+    assert_eq!(status, 200, "{hooks}");
+    let sources = hooks["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["path"], json!(saved.join(".codex/hooks.json")));
+    assert_eq!(
+        sources[0]["config"]["Stop"][0]["hooks"][0]["command"],
+        "saved-marker"
+    );
+    assert_eq!(peer.count("navigate_to_codex_page").await, 0);
+
+    let (status, response) = result(open()).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(peer.count("navigate_to_codex_page").await, 1);
+    let calls = peer.calls.lock().await;
+    let navigation = calls
+        .iter()
+        .find(|call| call["params"]["tool"] == "navigate_to_codex_page")
+        .unwrap();
+    assert_eq!(navigation["params"]["hostId"], "local");
+    assert_eq!(navigation["params"]["threadId"], CHAT);
+    assert_eq!(navigation["params"]["arguments"]["threadId"], CHAT);
+    drop(calls);
+
+    // 同一聊天仍有本地历史，导航必须重新核对实时归属。
+    peer.reads.lock().await.get_mut(CHAT).unwrap()["thread"]["hostId"] = json!("foreign");
+    let (status, reread) = result(client.get(&url).header("cookie", &cookie)).await;
+    assert_eq!(status, 200, "{reread}");
+    assert_eq!(reread["sources"], hooks["sources"]);
+    let reads = peer.count("read_thread").await;
+    let (status, response) = result(open()).await;
+    assert_eq!(status, 403, "{response}");
+    assert!(peer.count("read_thread").await > reads);
+    assert_eq!(peer.count("navigate_to_codex_page").await, 1);
+    server.stop().await.unwrap();
+}
+
 // CONTROL-009：普通引用独立于全局目录能力，项目路径只能来自已确认的来源。
 #[tokio::test]
 async fn http_context_references_preserve_auth_source_and_project_boundaries() {
