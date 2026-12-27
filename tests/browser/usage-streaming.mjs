@@ -1077,6 +1077,41 @@ try {
     assert.deepEqual(fixture.calls.slice(beforeRetry), [overviewRequest], '按住 Enter 不会连续重试失败的概览读取');
     await checkPollingFocus(retryUsage, 10_000, overviewRequest, false, refresh);
     assert.equal(await retryUsage.count(), 0);
+    const scroll = pane.locator('.usage-scroll');
+    async function openUsageWithEnter(backButton, before) {
+      fixture.pendingRead = Promise.withResolvers();
+      await page.keyboard.down('Enter');
+      await backButton.waitFor();
+      await waitForUsageCall(before + 1);
+      assert.ok(await refresh.isDisabled() && await backButton.evaluate(button => button === document.activeElement),
+        '单聊首读期间焦点已在对应的顶栏返回键');
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      assert.ok(await backButton.isVisible() && await backButton.evaluate(button => button === document.activeElement),
+        '按住 Enter 进入单聊不会立即返回');
+      const period = pane.getByLabel('用量时间范围');
+      await page.keyboard.press('Tab');
+      assert.ok(await period.evaluate(el => el === document.activeElement), '从返回键按 Tab 到时间范围');
+      fixture.pendingRead.resolve(false);
+      await pane.locator('.usage-total-focus').waitFor();
+      delete fixture.pendingRead;
+      assert.ok(await period.evaluate(el => el === document.activeElement), '单聊回包不抢回主动移开的焦点');
+      await page.keyboard.press('Shift+Tab');
+      assert.ok(await backButton.evaluate(button => button === document.activeElement), '按 Shift+Tab 回到对应的返回键');
+    }
+    // 六组从排行进入，两组保留第二页再次打开。每组都从第二页按住 Enter 进入一次。
+    if (!specimen.directTab) {
+      const backToOverview = pane.getByRole('button', { name: '返回用量概览', exact: true });
+      await sample.focus();
+      const rankingPosition = await scroll.evaluate(el => el.scrollTop);
+      const beforeRankingDetail = fixture.calls.length;
+      await openUsageWithEnter(backToOverview, beforeRankingDetail);
+      await page.keyboard.press('Enter');
+      await sample.waitFor();
+      assert.ok(await sample.evaluate(el => el === document.activeElement), '松开再按 Enter 返回排行原行');
+      assert.ok(Math.abs(await scroll.evaluate(el => el.scrollTop) - rankingPosition) <= 1, '返回排行保持原滚动位置');
+      assert.deepEqual(fixture.calls.slice(beforeRankingDetail).map(call => call.threadId), ['sample'], '排行进入只读一次单聊，返回不重读概览');
+    }
     const viewAll = pane.getByRole('button', { name: '查看全部', exact: true });
     const beforeList = fixture.calls.length;
     fixture.status = 'indexing';
@@ -1205,15 +1240,12 @@ try {
     assert.equal(await pane.locator('.usage-thread-list li').count(), 2);
     assert.ok(await loadMore.isEnabled(), '当前快照的第二页仍可续读');
     assert.equal(await pane.getByRole('alert').count(), 0);
-    const scroll = pane.locator('.usage-scroll');
     const second = pane.locator('button[data-usage-thread="second"]');
     await second.scrollIntoViewIfNeeded();
     await second.focus();
     const listPosition = await scroll.evaluate(el => el.scrollTop);
     const beforeDetail = fixture.calls.length;
-    await page.keyboard.press('Enter');
-    await pane.locator('.usage-total-focus').waitFor();
-    await backToList.focus();
+    await openUsageWithEnter(backToList, beforeDetail);
     await page.keyboard.down('Enter');
     await second.waitFor();
     await page.keyboard.down('Enter');
@@ -1221,10 +1253,13 @@ try {
     assert.ok(await second.evaluate(el => el === document.activeElement), '同名对话返回后按 ID 聚焦第二页原行');
     assert.ok(Math.abs(await scroll.evaluate(el => el.scrollTop) - listPosition) <= 1, '返回原行保持列表位置');
     assert.deepEqual(fixture.calls.slice(beforeDetail).map(call => call.threadId), ['second'], '同一快照返回不重查列表');
-    await second.press('Enter');
-    await pane.locator('.usage-total-focus').waitFor();
-    await backToList.click();
-    assert.ok(await second.evaluate(el => el === document.activeElement), '松开后再次按 Enter 仍可打开并返回原行');
+    if (specimen.directTab) {
+      await second.press('Enter');
+      await pane.locator('.usage-total-focus').waitFor();
+      await backToList.click();
+      assert.ok(await second.evaluate(el => el === document.activeElement), '松开后再次按 Enter 仍可打开并返回原行');
+      assert.deepEqual(fixture.calls.slice(beforeDetail).map(call => call.threadId), ['second', 'second'], '第二次进入只读同一行一次');
+    }
     if (workspace) await search.fill('　 ');
     await checkPollingFocus(refresh, 10_000, firstList);
     const beforeFailure = fixture.calls.length;
