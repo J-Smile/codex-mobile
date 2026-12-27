@@ -7,6 +7,7 @@ import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
 import { preview } from '../fixtures/markdown-preview.mjs';
+import { previewFile } from '../../apps/mobile/src/features/conversation/preview/filePreview.ts';
 import { flushPendingMarkdown, markdownStreamRenderDelay } from '../../apps/mobile/src/features/conversation/preview/markdownRenderThrottle.ts';
 import { requestItem } from '../../apps/mobile/src/api.ts';
 import { quoteKey, useConversationHistory, useConversationItemDetail } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
@@ -52,6 +53,7 @@ function loadView(t, component, {
       useConversationDisclosure: () => vue.ref(),
       useConversationItemDetail: useItemDetail,
     };
+    if (name === './preview/filePreview') return { previewFile };
     if (name === './preview/MarkdownPreview.vue') return { __esModule: true, default: 'md-preview' };
     if (name === '@element-plus/icons-vue') return { CopyDocument: 'copy-icon', ArrowDown: 'down-icon' };
     if (name === '@lucide/vue') return { TextQuote: 'quote-icon' };
@@ -1495,6 +1497,29 @@ test('工具运行时合并读取，同一版本完成立即补取，失败重�
   await vue.nextTick();
   assert.deepEqual(calls, ['v1', 'v2', 'v2']);
   assert.equal(app.commandOutput.value, 'v2');
+});
+
+test('同一编辑只显示文件名的路径不读详情，可展开的路径仍按需读取并复用', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const item = { id: 'mixed', type: 'fileChange', status: 'completed', detailsAvailable: true, detailVersion: 'v1',
+    changes: [{ path: 'report.pdf' }, { path: 'main.ts' }] };
+  const view = fixture(t, 'ItemView', { item, changePath: 'report.pdf', initiallyExpanded: true }, requestItem);
+  t.mock.timers.tick(0);
+  assert.equal(requests.length, 0);
+  assert.equal(view.app.label.value, 'report.pdf');
+
+  view.props.changePath = 'main.ts';
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests.map(entry => [entry.itemId, entry.version]), [['mixed', 'v1']]);
+  await requests[0].respond({ item: { changes: [item.changes[0], { path: 'main.ts', diff: '+更新' }] } });
+  const activity = view.setup({ item, changePath: 'main.ts' });
+  activity.app.open.value = true;
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  assert.equal(requests.length, 1);
+  assert.equal(activity.app.changes.value[0].diff, '+更新');
 });
 
 test('活动和文件摘要共用同版详情，一处重试成功清除两处错误并取消另一处排队读取', async t => {

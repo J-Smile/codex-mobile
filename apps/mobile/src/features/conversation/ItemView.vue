@@ -56,6 +56,8 @@ const detailReady = computed(() => !props.item.detailsAvailable
   || (!!detail.value && savedDetail.version.value === props.item.detailVersion));
 const creationRequest = computed(() => chatCreationRequestText(item.value));
 const change = computed(() => props.item.changes?.find((entry: { path: string }) => entry.path === props.changePath));
+const inactiveFile = computed(() => change.value && previewFile(change.value.path)?.kind === 'disabled' ? change.value : undefined);
+const canReadDetails = () => props.item.detailsAvailable && !inactiveFile.value;
 const changes = computed(() => (item.value.changes || [])
   .filter((entry: { path: string }) => !props.changePath || entry.path === props.changePath)
   .map((entry: { path: string; kind?: string | { type?: string }; diff?: string | { text?: string }; additions?: number; deletions?: number }) => ({ ...entry,
@@ -68,7 +70,7 @@ let disposed = false;
 // 流式更新合并到同一个读取流程，执行结束时立即补取最终输出。
 function scheduleDetails() {
   clearTimeout(detailTimer);
-  if (disposed || props.panelHidden || !props.threadId || !props.item.detailsAvailable || (!deferred.value && !open.value)
+  if (disposed || props.panelHidden || !props.threadId || !canReadDetails() || (!deferred.value && !open.value)
     || loading.value || savedDetail.version.value === props.item.detailVersion) return;
   const delay = itemRunning(props.item) ? Math.max(0, 250 - (Date.now() - lastRequestAt)) : 0;
   detailTimer = setTimeout(loadDetails, delay);
@@ -100,7 +102,7 @@ watch([...detailIdentity, detailReady], () => {
   if (detailReady.value) clearTimeout(detailTimer);
 });
 // 同版尾段追加会替换消息对象，不应触发失败详情的隐式重试。
-watch([() => props.panelHidden, ...detailIdentity, open, deferred, () => props.item.detailsAvailable, () => props.item.status, retry], (_, [wasHidden]) => {
+watch([() => props.panelHidden, ...detailIdentity, open, deferred, canReadDetails, () => props.item.status, retry], (_, [wasHidden]) => {
   if (open.value) detailsOpen.value = true;
   // 重开浮层保留同版失败，仍由用户手动重试。
   if (wasHidden && detailError.value) return;
@@ -230,7 +232,7 @@ async function copy(value: string) {
   <article v-else-if="item.type === 'imageView'" class="agent-row">
     <img :src="mediaUrl(assetUrl(item.path))" class="result-image" alt="Codex 输出图片" loading="lazy" role="button" tabindex="0" aria-label="查看 Codex 输出图片" aria-haspopup="dialog" />
   </article>
-  <div v-else-if="change && previewFile(change.path)?.kind === 'disabled'" class="file-path inactive-file" :title="change.path">{{ fileChangeLabel(change) }} {{ label }}</div>
+  <div v-else-if="inactiveFile" class="file-path inactive-file" :title="inactiveFile.path">{{ fileChangeLabel(inactiveFile) }} {{ label }}</div>
   <details v-else-if="item.type !== 'reasoning' && item.type !== 'steered'" class="tool-card" :open="detailsOpen" :data-expanded="!!open" @toggle="syncDetails">
     <summary ref="summary" :aria-expanded="!!open" :aria-controls="contentId" @click.prevent="open = !open">
       <span class="tool-icon"><Warning v-if="!awaitingSync && itemFailed(props.item)" /><ActivityIcon v-else :kind="awaitingSync ? 'connection' : activityIconKind(item)" /></span>
