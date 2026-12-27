@@ -34,6 +34,7 @@ const searchTerm = computed(() => search.value.trim());
 const searchPending = ref(false);
 const searchInput = ref<HTMLInputElement>();
 const refreshButton = ref<HTMLButtonElement>();
+const backButton = ref<HTMLButtonElement>();
 const threadsTab = ref<HTMLButtonElement>();
 const retryButton = ref<HTMLButtonElement>();
 const scroller = ref<HTMLElement>();
@@ -369,14 +370,22 @@ function viewAllThreads(event: MouseEvent) {
   selectTab('threads');
   if (event.detail === 0) threadsTab.value?.focus({ preventScroll: true });
 }
-function openThread(entry: UsageThread) {
-  savedGlobal.value = captureView();
+function openThread(entry: UsageThread, event?: MouseEvent) {
+  const focusBack = event?.detail === 0 && event.currentTarget === document.activeElement;
+  const parent = captureView();
+  savedGlobal.value = parent;
   resetData();
   threadId.value = entry.threadId;
   threadTitle.value = entry.title;
   tab.value = 'overview';
   if (scroller.value) scroller.value.scrollTop = 0;
   void load();
+  if (!focusBack) return;
+  void nextTick(() => {
+    if (canLoad() && savedGlobal.value === parent && threadId.value === entry.threadId && document.activeElement === document.body) {
+      backButton.value?.focus({ preventScroll: true });
+    }
+  });
 }
 function showAll(event?: MouseEvent) {
   const saved = savedGlobal.value;
@@ -464,7 +473,8 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
   <section class="usage-pane" aria-label="Codex 用量" :inert="!visible">
     <div class="usage-page">
       <header class="usage-header">
-        <button v-if="!embedded || hasParent" class="icon-button" :aria-label="backLabel" @click="embedded ? back() : emit('back')"><ArrowLeft /></button>
+        <button v-if="!embedded || hasParent" ref="backButton" class="icon-button" :aria-label="backLabel"
+          @keydown.enter="preventRepeatedEnter" @click="embedded ? back() : emit('back')"><ArrowLeft /></button>
         <h1>Token 用量</h1>
         <select v-model="period" aria-label="用量时间范围" @change="changePeriod"><option value="today">今天</option><option value="7d">近 7 天</option><option value="30d">近 30 天</option><option value="all">全部时间</option></select>
         <button ref="refreshButton" class="icon-button" aria-label="刷新用量" :disabled="pending && !checkingUsage"
@@ -546,7 +556,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
                   </section>
                   <section v-if="!threadId" aria-label="高用量对话">
                     <div class="usage-section-heading"><h2>用量最多的对话</h2><button class="text-button" @click="viewAllThreads">查看全部<ArrowRight /></button></div>
-                    <ul class="usage-thread-list"><li v-for="entry in data.topThreads || []" :key="entry.threadId"><button :data-usage-thread="entry.threadId" @keydown.enter="preventRepeatedEnter" @click="openThread(entry)"><span class="usage-thread-name"><strong>{{ entry.title }}</strong><small v-if="entry.lastRecordedAt">{{ timestamp(entry.lastRecordedAt) }}</small></span><span class="usage-thread-value" :title="integer(entry.metrics?.totalTokens)">{{ compact(entry.metrics?.totalTokens) }}</span><ArrowRight /></button></li></ul>
+                    <ul class="usage-thread-list"><li v-for="entry in data.topThreads || []" :key="entry.threadId"><button :data-usage-thread="entry.threadId" @keydown.enter="preventRepeatedEnter" @click="openThread(entry, $event)"><span class="usage-thread-name"><strong>{{ entry.title }}</strong><small v-if="entry.lastRecordedAt">{{ timestamp(entry.lastRecordedAt) }}</small></span><span class="usage-thread-value" :title="integer(entry.metrics?.totalTokens)">{{ compact(entry.metrics?.totalTokens) }}</span><ArrowRight /></button></li></ul>
                     <p v-if="!data.topThreads?.length" class="usage-caption">暂无对话排行，可从对话明细查看已有记录。</p>
                   </section>
                 </div>
@@ -564,7 +574,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
           </div>
           <ul class="usage-thread-list" v-memo="[entries]">
             <li v-for="entry in entries" :key="entry.threadId" v-memo="[entry.title, entry.lastRecordedAt, entry.metrics?.totalTokens]">
-              <button :data-usage-thread="entry.threadId" @keydown.enter="preventRepeatedEnter" @click="openThread(entry)">
+              <button :data-usage-thread="entry.threadId" @keydown.enter="preventRepeatedEnter" @click="openThread(entry, $event)">
                 <span class="usage-thread-name">
                   <strong>{{ entry.title }}</strong>
                   <small>{{ entry.metrics ? entry.lastRecordedAt ? timestamp(entry.lastRecordedAt) : '已记录用量' : '历史明细不可用' }}</small>

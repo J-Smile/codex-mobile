@@ -63,7 +63,7 @@ function fixture(t, respond, initialProps = {}) {
   }
   const scope = effectScope();
   const view = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { tab, period, selectedDate, search, searchInput, threadsTab, sessions, scroller, chartScroller, days, focusedDay, chartTabDate, moveDayFocus, hasUnknownDays, entries, nextCursor, canLoadMore, moreLoading, threadId, backLabel, scopeLabel, showAll, listError, appendError, failure, pending, checkingUsage, listLoading, listLoaded, data, listData, stale, error, listHasUpdates, compact, integer, selectDate, selectTab, openThread, back, changePeriod, changeSearch, loadThreads, load, refreshUsage, visibilityChanged };')(...Object.values(bindings)));
+    + '\nreturn { tab, period, selectedDate, search, searchInput, threadsTab, sessions, scroller, chartScroller, days, focusedDay, chartTabDate, moveDayFocus, hasUnknownDays, entries, nextCursor, canLoadMore, moreLoading, threadId, backButton, backLabel, scopeLabel, showAll, listError, appendError, failure, pending, checkingUsage, listLoading, listLoaded, data, listData, stale, error, listHasUpdates, compact, integer, selectDate, selectTab, openThread, back, changePeriod, changeSearch, loadThreads, load, refreshUsage, visibilityChanged };')(...Object.values(bindings)));
   view.scroller.value = { scrollTop: 0, querySelector: () => null };
   view.chartScroller.value = { scrollLeft: 0 };
   const unmount = () => { cleanup.splice(0).forEach(fn => fn()); scope.stop(); };
@@ -510,6 +510,36 @@ test('桌面侧栏切回全局同一聊天详情，直达入口的同地址迟�
   assert.deepEqual(f.entries.value.map(row => row.threadId), ['T1', 'T2', 'T3']);
 });
 
+test('第二页同名明细进入单聊首读时只聚焦一次返回键，移焦后失败不抢回，返回保留明细位置', async t => {
+  const read = Promise.withResolvers();
+  const f = fixture(t, url => url.startsWith('/api/threads/') ? read.promise : response(url), { embedded: true });
+  f.props.visible = true; await settle();
+  f.selectTab('threads'); await settle();
+  await f.loadThreads(true);
+  assert.equal(f.entries.value[0].title, f.entries.value[1].title);
+  f.scroller.value.scrollTop = 120;
+  const before = f.calls.length;
+  const focused = [];
+  f.backButton.value = { focus(options) { focused.push(options); } };
+  const row = {};
+  f.document.activeElement = row;
+  f.openThread(f.entries.value[1], { detail: 0, currentTarget: row });
+  f.document.activeElement = f.document.body;
+  await nextTick();
+  assert.deepEqual(focused, [{ preventScroll: true }]);
+  assert.equal(f.threadId.value, 'T2');
+  assert.equal(new URL(f.calls.at(-1).url, 'http://fixture').pathname, '/api/threads/T2/usage');
+  assert.equal(f.backLabel.value, '返回用量对话列表');
+  const period = {};
+  f.document.activeElement = period;
+  read.reject(new Error('单聊读取失败')); await settle();
+  assert.equal(f.calls.length, before + 1);
+  assert.equal(f.document.activeElement, period);
+  assert.equal(focused.length, 1);
+  assert.equal(f.back(), true); await settle();
+  assert.equal(f.scroller.value.scrollTop, 120);
+});
+
 for (const scenario of [
   { label: '键盘激活且焦点丢失', detail: 0, expected: true },
   { label: '点按激活', detail: 1, expected: false },
@@ -518,6 +548,21 @@ for (const scenario of [
   { label: '键盘激活后暂停面板', detail: 0, paused: true, expected: false },
   { label: '键盘激活后面板隐藏', detail: 0, hidden: true, expected: false },
 ]) {
+  test(`从排行进入单聊后${scenario.label}时接续顶栏返回键`, async t => {
+    const f = fixture(t);
+    f.props.visible = true; await settle();
+    const focused = [];
+    f.backButton.value = { focus(options) { focused.push(options); } };
+    const row = {};
+    f.document.activeElement = scenario.held === false ? {} : row;
+    f.openThread(f.data.value.topThreads[0], { detail: scenario.detail, currentTarget: row });
+    f.document.activeElement = scenario.moved ? {} : f.document.body;
+    if (scenario.paused) f.props.paused = true;
+    if (scenario.hidden) f.props.visible = false;
+    await settle();
+    assert.deepEqual(focused, scenario.expected ? [{ preventScroll: true }] : []);
+  });
+
   test(`聊天直达用量查看全部后${scenario.label}时接续对话明细页签`, async t => {
     const f = fixture(t, undefined, { initialThreadId: 'T1', returnToChat: true });
     f.props.visible = true; await settle();
