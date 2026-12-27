@@ -147,6 +147,40 @@ test('可主动切换多个请求并保留各自答案，提交时仍让位且�
   assert.equal(state.drafts[second.id].text.details, '第二项');
 });
 
+test('批量刷新重排只沿用原请求已接受的题，保留选择并清理消失的草稿', () => {
+  const state = new InteractionReplyState();
+  let reads = 0;
+  const batch = () => Array.from({ length: 24 }, (_, index) => ({
+    ...question({ source: 'async-message' }),
+    get id() { reads++; return `request-${index}`; },
+  }));
+  const previous = batch();
+  for (const entry of previous.slice(0, 3)) entry.questions[0].deliveryStatus = 'accepted';
+  state.sync('chat', previous);
+  state.select('request-0');
+  const draft = state.drafts['request-0'];
+  draft.text.details = '继续填写';
+  state.drafts['request-1'].text.details = '旧轮次';
+  state.drafts['request-2'].text.details = '旧来源';
+
+  const incoming = batch();
+  incoming[1].turnId = 'turn-2';
+  delete incoming[2].source;
+  incoming.pop();
+  reads = 0;
+  state.sync('chat', incoming.reverse());
+  assert.ok(reads <= (previous.length + incoming.length) * 6, `批量刷新读取了 ${reads} 次请求 ID`);
+  assert.equal(state.entries[0].id, 'request-22');
+  assert.equal(state.active.id, 'request-0');
+  assert.equal(state.drafts['request-0'], draft);
+  assert.deepEqual(questionAnswers(state.active, draft), { details: ['继续填写'] });
+  for (const id of ['request-1', 'request-2']) {
+    const entry = state.entries.find(value => value.id === id);
+    assert.deepEqual(questionAnswers(entry, state.drafts[id]), { choice: [], details: [] });
+  }
+  assert.equal(state.drafts['request-23'], undefined);
+});
+
 test('a removed request closes immediately and cannot be submitted from its departing panel', () => {
   const state = new InteractionReplyState(), entry = question();
   state.sync('thread-a', [entry]);

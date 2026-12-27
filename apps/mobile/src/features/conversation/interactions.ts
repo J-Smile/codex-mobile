@@ -109,22 +109,34 @@ export class InteractionReplyState {
     // 切换时的空列表不是请求已结束，等真实快照再清理旧草稿。
     if (!ready) return;
     const previous = this.entries;
-    this.current.entries = entries.filter(entry => this.confirmed(entry)).map(entry => {
-      const old = previous.find(value => interactionRequestKey(threadId, value) === interactionRequestKey(threadId, entry));
-      if (!this.drafts[entry.id] || !old?.questions?.some(question => question.deliveryStatus === 'accepted')) return entry;
-      return { ...entry, questions: entry.questions?.map(question => old.questions?.some(value => value.id === question.id && value.deliveryStatus === 'accepted')
-        ? { ...question, deliveryStatus: 'accepted' as const } : question) };
-    });
-    for (const entry of this.entries) {
+    // 单题接受状态按完整请求匹配，题号和收起判断仍取同 ID 的首项。
+    const previousByKey = new Map<string, PendingInteraction>();
+    const previousById = new Map<string, PendingInteraction>();
+    for (const entry of previous) {
+      const key = interactionRequestKey(threadId, entry);
+      if (!previousByKey.has(key)) previousByKey.set(key, entry);
+      if (!previousById.has(entry.id)) previousById.set(entry.id, entry);
+    }
+
+    const next: PendingInteraction[] = [];
+    for (let entry of entries) {
+      if (!this.confirmed(entry)) continue;
       const requestKey = interactionRequestKey(threadId, entry);
       const draft = this.drafts[entry.id];
+      const accepted = previousByKey.get(requestKey)?.questions?.filter(question => question.deliveryStatus === 'accepted');
+      if (draft && accepted?.length) {
+        const acceptedIds = new Set(accepted.map(question => question.id));
+        entry = { ...entry, questions: entry.questions?.map(question => acceptedIds.has(question.id)
+          ? { ...question, deliveryStatus: 'accepted' } : question) };
+      }
+      next.push(entry);
       const deferReply = editing && entry.replySupported;
       if (draft?.requestKey === requestKey) {
         if (entry.deliveryStatus !== undefined && draft.deliveryStatus !== 'accepted' && draft.deliveryStatus !== (entry.deliveryStatus ?? undefined)) {
           draft.deliveryStatus = entry.deliveryStatus ?? undefined;
           draft.minimized = !!entry.deliveryStatus || deferReply;
         }
-        const old = previous.find(value => value.id === entry.id);
+        const old = previousById.get(entry.id);
         if (deferReply && old?.replySupported === false) draft.minimized = true;
         if (entry.source === 'async-message') {
           const selected = old && replyQuestions(old)[draft.step]?.id;
@@ -134,11 +146,13 @@ export class InteractionReplyState {
       }
       this.drafts[entry.id] = { requestKey, choices: {}, text: {}, skipped: {}, fields: {}, step: 0, minimized: !!entry.deliveryStatus || deferReply, busy: false, error: '', deliveryStatus: entry.deliveryStatus ?? undefined };
     }
-    if (ready === 'async') this.current.entries.push(...previous.filter(entry => !this.confirmed(entry)));
+    if (ready === 'async') next.push(...previous.filter(entry => !this.confirmed(entry)));
+    this.current.entries = next;
+    const retainedIds = new Set(next.map(entry => entry.id));
     for (const id of Object.keys(this.drafts)) {
-      if (!this.entries.some(entry => entry.id === id)) delete this.drafts[id];
+      if (!retainedIds.has(id)) delete this.drafts[id];
     }
-    if (!this.entries.some(entry => entry.id === this.current.selectedId)) this.current.selectedId = '';
+    if (!retainedIds.has(this.current.selectedId)) this.current.selectedId = '';
   }
 
   get pending() {
