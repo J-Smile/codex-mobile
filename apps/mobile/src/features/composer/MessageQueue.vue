@@ -19,6 +19,8 @@ const emit = defineEmits<{ reload: []; edited: [] }>();
 const DesktopQueueEditor: FunctionalComponent = (_, { slots }) => h(Teleport, { to: props.editorHost }, slots);
 DesktopQueueEditor.inheritAttrs = false;
 const queueViewport = ref<HTMLElement>();
+const deletingWithKeyboard = ref(false);
+const showQueue = computed(() => !!(props.queue?.messages.length || props.loading || props.error || props.queue?.error || deletingWithKeyboard.value));
 const { menu, anchor, showMenu, closeMenu, closeMenuOnEscape } = useComposerMenu(queueViewport);
 const menuMessage = ref('');
 const menuIndex = computed(() => menuMessage.value ? rows.value.findIndex(message => message.id === menuMessage.value) : -1);
@@ -74,11 +76,13 @@ function edit(message: QueuedMessage) {
 function closeEditor() { if (!props.busy) editingOpen.value = false; }
 const showEditorStatus = computed(() => !props.desktop && editingOpen.value);
 const retrying = shallowRef<{ trigger?: HTMLButtonElement }>();
+function keyboardTrigger(event?: MouseEvent) {
+  const button = event?.currentTarget as HTMLButtonElement | null;
+  return event?.detail === 0 && button && button.ownerDocument.activeElement === button ? button : undefined;
+}
 function reload(event?: MouseEvent) {
   if (!props.error || props.busy || props.loading || retrying.value) return;
-  const button = event?.currentTarget as HTMLButtonElement | null;
-  const trigger = event?.detail === 0 && button && button.ownerDocument.activeElement === button ? button : undefined;
-  retrying.value = { trigger };
+  retrying.value = { trigger: keyboardTrigger(event) };
   emit('reload');
 }
 watch([retrying, () => props.loading], ([retry, loading]) => {
@@ -183,11 +187,23 @@ async function keepEditing(event?: MouseEvent) {
   field.focus({ preventScroll: true });
   field.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
 }
-function remove(messageId: string) {
+async function remove(messageId: string, event?: MouseEvent) {
   if (locked.value) return;
   const message = props.queue?.messages.find(row => row.id === messageId);
   if (!message || message.sending) return;
-  return props.actions.remove(messageId);
+  const viewport = keyboardTrigger(event) ? queueViewport.value : undefined;
+  const threadId = props.threadId;
+  if (viewport) {
+    // 在按钮禁用、菜单关闭前移焦。实时快照可能先清空列表，保留区域直到删除结果返回。
+    deletingWithKeyboard.value = true;
+    viewport.focus({ preventScroll: true });
+  }
+  const removed = await props.actions.remove(messageId);
+  if (!viewport) return removed;
+  deletingWithKeyboard.value = false;
+  if (removed && props.threadId === threadId && props.queue && !showQueue.value
+    && queueViewport.value === viewport && viewport.ownerDocument.activeElement === viewport) emit('edited');
+  return removed;
 }
 function move(offset: -1 | 1) {
   const index = menuIndex.value;
@@ -240,7 +256,7 @@ function onMenuToggle() {
 </script>
 
 <template>
-  <section v-if="rows.length || loading || error || queue?.error" ref="queueViewport" class="message-queue" :class="{ 'desktop-queue': desktop }" tabindex="-1" aria-label="待执行消息" @keyup.enter="releaseEditorEnter">
+  <section v-if="showQueue" ref="queueViewport" class="message-queue" :class="{ 'desktop-queue': desktop }" tabindex="-1" aria-label="待执行消息" @keyup.enter="releaseEditorEnter">
     <p v-if="queue?.error" class="queue-error small" role="alert">{{ queue.error }}</p>
     <p v-if="(error || loading) && !showEditorStatus" class="queue-error small" :role="error ? 'alert' : undefined">
       <span v-if="loading" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</span>
@@ -264,7 +280,7 @@ function onMenuToggle() {
         <div class="queue-actions">
           <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="!canSend(message.id)" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="send(message)"><Send aria-hidden="true" /><span>立即发送</span></button>
           <button v-if="capabilities?.queueEdit" type="button" class="icon-button" :disabled="!canEdit" title="编辑消息" :aria-label="'编辑第 ' + (index + 1) + ' 条消息'" @keydown.enter="trackEditorEnter" @click="edit(message)"><Pencil /></button>
-          <button v-if="desktop || !capabilities?.queueEdit" type="button" class="icon-button" :disabled="locked || message.sending" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="remove(message.id)"><Trash2 /></button>
+          <button v-if="desktop || !capabilities?.queueEdit" type="button" class="icon-button" :disabled="locked || message.sending" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="remove(message.id, $event)"><Trash2 /></button>
           <button v-if="capabilities?.queueEdit || capabilities?.queueReorder && rows.length > 1" type="button" class="icon-button" :disabled="capabilities.queueEdit ? locked || message.sending : !canReorder" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><Ellipsis /></button>
         </div>
       </li>
@@ -277,7 +293,7 @@ function onMenuToggle() {
         <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="!canEdit" @keydown.enter="trackEditorEnter" @click="edit(menuRow)"><Pencil />编辑消息</button>
         <button v-if="capabilities?.queueReorder && menuIndex > 0" type="button" role="menuitem" :disabled="!canReorder" @click="move(-1)"><ArrowUp />上移消息</button>
         <button v-if="capabilities?.queueReorder && menuIndex < rows.length - 1" type="button" role="menuitem" :disabled="!canReorder" @click="move(1)"><ArrowDown />下移消息</button>
-        <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="locked || menuRow.sending" @click="remove(menuMessage); closeMenu()"><Trash2 />删除消息</button>
+        <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="locked || menuRow.sending" @click="remove(menuMessage, $event); closeMenu()"><Trash2 />删除消息</button>
       </template>
     </div>
   </Teleport>

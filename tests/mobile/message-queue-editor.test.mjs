@@ -525,8 +525,8 @@ for (const status of [503, 409]) {
     assert.equal(app.canEdit.value, false);
     assert.equal(app.canReorder.value, false);
     assert.equal(app.locked.value, false);
-    assert.match(source, /:disabled="locked \|\| message\.sending"[^>]*@click="remove\(message\.id\)"/);
-    assert.match(source, /:disabled="locked \|\| menuRow\.sending"[^>]*@click="remove\(menuMessage\); closeMenu\(\)"/);
+    assert.match(source, /:disabled="locked \|\| message\.sending"[^>]*@click="remove\(message\.id, \$event\)"/);
+    assert.match(source, /:disabled="locked \|\| menuRow\.sending"[^>]*@click="remove\(menuMessage, \$event\); closeMenu\(\)"/);
 
     const deleting = app.remove('target');
     assert.equal(props.busy, true);
@@ -541,6 +541,88 @@ for (const status of [503, 409]) {
     assert.equal(props.queue.messages[1].prompt, '替补行');
     assert.equal(props.busy, false);
     assert.equal(props.error, '删除结果待核实');
+  });
+}
+
+function queueDeleteControls(app) {
+  const ownerDocument = {};
+  const button = { ownerDocument };
+  ownerDocument.activeElement = button;
+  const viewport = vue.markRaw({ ownerDocument, focus() { ownerDocument.activeElement = this; } });
+  app.queueViewport.value = viewport;
+  return { ownerDocument, button, viewport };
+}
+
+for (const { name, desktop = false, remaining = false, error = '', conflict = false, composer = false } of [
+  { name: '行内删除后还有消息', desktop: true, remaining: true },
+  { name: '菜单删除末条后队列仍有提示', error: '请核对队列' },
+  { name: '菜单删除冲突，补读空队列后显示错误', conflict: true },
+  { name: '行内删除末条后回到普通输入区', desktop: true, composer: true },
+  { name: '菜单删除末条后回到普通输入区', composer: true },
+]) {
+  test(`键盘删除先聚焦队列，${name}`, async t => {
+    const other = { id: 'b', prompt: '另一条' };
+    const updated = { revision: 'r2', messages: remaining ? [other] : [], error };
+    const pending = Promise.withResolvers();
+    const writes = [];
+    const { app, props, events } = await setupQueueWithRequests(t, async (_, options) => {
+      if (options.method === 'POST') {
+        writes.push(JSON.parse(options.body));
+        return pending.promise;
+      }
+      if (writes.length) return Response.json(updated);
+      return Response.json({ revision: 'r1', messages: [{ id: 'a', prompt: '待删除' }, ...updated.messages] });
+    }, { desktop });
+    if (!desktop) {
+      app.openMenu('a', { currentTarget: {} });
+      await vue.nextTick();
+    }
+    const { ownerDocument, button, viewport } = queueDeleteControls(app);
+    const deleting = app.remove(desktop ? 'a' : app.menuMessage.value, { currentTarget: button, detail: 0 });
+    assert.equal(ownerDocument.activeElement, viewport);
+    assert.equal(props.busy, true);
+    if (!desktop && !conflict) props.actions.acceptSnapshot(updated, 'first');
+    await vue.nextTick();
+    assert.equal(app.showQueue.value, true, '实时快照先清空列表时仍保留焦点所在区域');
+    assert.deepEqual(events, []);
+    pending.resolve(conflict ? Response.json({ message: '删除失败' }, { status: 409 }) : Response.json(updated));
+    assert.equal(await deleting, !conflict);
+    assert.equal(app.showQueue.value, !composer);
+    assert.deepEqual(writes, [{ action: 'delete', messageId: 'a', revision: 'r1' }]);
+    assert.equal(props.error, conflict ? '删除失败' : '');
+    assert.deepEqual(events, composer ? ['edited'] : []);
+    if (!composer) assert.equal(ownerDocument.activeElement, viewport);
+  });
+}
+
+for (const { name, detail = 0, focused = true, move = false, switchThread = false } of [
+  { name: '触摸删除', detail: 1 },
+  { name: '删除入口未持焦', focused: false },
+  { name: '删除期间主动移焦', move: true },
+  { name: '删除期间切聊', switchThread: true },
+]) {
+  test(`${name}时末条回执不抢焦点`, async t => {
+    const pending = Promise.withResolvers();
+    const props = vue.reactive({
+      threadId: 'first', queue: { messages: [{ id: 'a', prompt: '待删除' }] },
+      actions: { remove: () => pending.promise },
+    });
+    const emit = t.mock.fn();
+    const app = setupQueue(t, props, { emit });
+    const { ownerDocument, button, viewport } = queueDeleteControls(app);
+    const other = {};
+    if (!focused) ownerDocument.activeElement = other;
+    const deleting = app.remove('a', { currentTarget: button, detail });
+    if (detail || !focused) assert.equal(ownerDocument.activeElement, focused ? button : other);
+    else assert.equal(ownerDocument.activeElement, viewport);
+    if (move) ownerDocument.activeElement = other;
+    if (switchThread) props.threadId = 'second';
+    const beforeResult = ownerDocument.activeElement;
+    props.queue = { messages: [] };
+    pending.resolve(true);
+    await deleting;
+    assert.equal(emit.mock.callCount(), 0);
+    assert.equal(ownerDocument.activeElement, beforeResult);
   });
 }
 
