@@ -48,6 +48,7 @@ const detail = savedDetail.detail;
 const detailError = ref('');
 const loading = ref(false);
 const retry = ref(0);
+const retryButton = ref<HTMLButtonElement>();
 const deferred = computed(() => !!props.item.deferredText || !!props.item.deferredBody);
 const item = computed(() => props.item.detailsAvailable
   ? presentedItem(props.item, detail.value, savedDetail.version.value) : props.item);
@@ -87,6 +88,11 @@ async function loadDetails() {
   const current = () => !disposed && threadId === props.threadId && itemId === props.item.id && version === props.item.detailVersion;
   lastRequestAt = Date.now();
   loading.value = true;
+  // 运行中的重试可能延后发出，只在撤下按钮前接住仍留在这里的焦点。
+  if (retryButton.value && document.activeElement === retryButton.value) {
+    const target = summary.value ?? retryButton.value.closest('article');
+    target?.focus({ preventScroll: true });
+  }
   detailError.value = '';
   try {
     const result = await requestItem(threadId, itemId, version);
@@ -209,7 +215,7 @@ async function copy(value: string) {
 </script>
 
 <template>
-  <article v-if="item.type === 'userMessage' || creationRequest !== undefined" class="user-row">
+  <article v-if="item.type === 'userMessage' || creationRequest !== undefined" class="user-row" :tabindex="deferred ? -1 : undefined">
     <div :class="['user-bubble', 'user-message', { 'chat-creation-request': creationRequest !== undefined }]">
       <div v-if="creationRequest !== undefined" class="creation-request-label">{{ item.name === 'create_thread' ? '创建聊天请求' : '用户追加消息' }}</div>
       <div v-for="(answer, index) in userReply.answers" :key="index" class="question-reply">
@@ -222,15 +228,15 @@ async function copy(value: string) {
       <div v-if="userImages.length" class="user-attachments">
         <img v-for="(image, index) in userImages" :key="index" :src="mediaUrl(image)" class="result-image" alt="消息图片" loading="lazy" role="button" tabindex="0" aria-label="查看消息图片" aria-haspopup="dialog" />
       </div>
-      <button v-if="detailError && deferred" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
+      <button v-if="detailError && deferred" ref="retryButton" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
       <Transition name="pending-label" mode="out-in"><span v-if="item.pending" :key="item.pendingLabel || '正在发送…'" class="message-pending">{{ item.pendingLabel || '正在发送…' }}</span></Transition>
       <div v-if="userCopy && !item.pending" class="message-actions"><button type="button" :aria-label="copied ? '已复制消息' : '复制消息'" @click="copy(userCopy)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><button v-if="quote" type="button" aria-label="引用到草稿" title="引用选中文字或整条消息" @mousedown.prevent @click="quoteMessage($event, userCopy)"><TextQuote /></button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
     </div>
   </article>
-  <article v-else-if="item.type === 'agentMessage' || item.type === 'plan'" :class="['agent-row', { 'agent-progress': item.phase === 'commentary', 'agent-plan': item.type === 'plan' }]">
+  <article v-else-if="item.type === 'agentMessage' || item.type === 'plan'" :tabindex="deferred ? -1 : undefined" :class="['agent-row', { 'agent-progress': item.phase === 'commentary', 'agent-plan': item.type === 'plan' }]">
     <p v-if="completionTitle !== undefined" class="completion-status" role="status">{{ completionTitle }}</p>
     <MdPreview v-else :id="'md-' + item.id" :deferred="deferred && detailReady" :model-value="displayText" :format-links="markdown" :theme="theme" assistant :streaming="streaming" :live="live" :arrive="arrive" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
-    <button v-if="detailError && deferred" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
+    <button v-if="detailError && deferred" ref="retryButton" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
     <div v-if="displayText && !streaming" class="message-actions"><button type="button" :aria-label="copied ? '已复制回复' : '复制回复'" @click="copy(displayText)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><button v-if="quote" type="button" aria-label="引用到草稿" title="引用选中文字或整条消息" @mousedown.prevent @click="quoteMessage($event, displayText)"><TextQuote /></button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
   </article>
   <article v-else-if="item.type === 'imageView'" class="agent-row">
@@ -248,7 +254,7 @@ async function copy(value: string) {
     <div class="tool-body">
       <p v-if="duration" class="muted small">耗时 {{ duration }}</p>
       <p v-if="loading" class="muted small" role="status">正在读取输出…</p>
-      <p v-if="detailError" class="error-text" role="alert">{{ detailError }} <button class="text-button" @click="retry++">重试</button></p>
+      <p v-if="detailError" class="error-text" role="alert">{{ detailError }} <button ref="retryButton" class="text-button" @click="retry++">重试</button></p>
       <template v-if="detailReady">
         <template v-if="item.type === 'commandExecution'">
           <div class="tool-section-label">执行命令</div><pre>{{ item.command }}</pre>
@@ -295,6 +301,7 @@ async function copy(value: string) {
 </style>
 
 <style scoped>
+article:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 .question-reply + .question-reply { margin-top: 14px; }
 .question-reply blockquote { margin: 0 0 8px; padding-inline-start: 10px; border-inline-start: 2px solid var(--border); color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 .message-actions { display: flex; align-items: center; gap: 6px; margin-top: 6px; color: var(--muted); font-size: 12px; }

@@ -605,7 +605,14 @@ try {
     assert.ok(await offset() < -100, '详情失败时保留当前命中位置');
     const target = ['/api/threads/' + thread.id + '/item', 'original', version];
     assert.deepEqual(reads, [target], '返回原行不能隐式重试');
-    await Promise.all([page.waitForRequest(/\/item\?/), retry.click()]);
+    await retry.scrollIntoViewIfNeeded();
+    await retry.focus();
+    const retryOffset = await offset();
+    await Promise.all([page.waitForRequest(/\/item\?/), page.keyboard.press('Enter')]);
+    await retry.waitFor({ state: 'detached' });
+    assert.ok(await original.evaluate(row => row === document.activeElement && row.matches(':focus-visible')
+      && getComputedStyle(row).outlineStyle !== 'none'), '重试按钮撤下时本条回复保留可见的键盘焦点');
+    assert.ok(Math.abs(await offset() - retryOffset) <= 2, '重试不移动正在阅读的回复');
     await back.click();
     assert.ok(await back.isVisible() && await pending.isVisible(), '同版重试在途不能消耗返回记录');
     // 同一轮上方的内容变高，回到旧 scrollTop 或只还原整轮都应被识别。

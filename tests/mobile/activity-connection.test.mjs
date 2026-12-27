@@ -1265,9 +1265,14 @@ test('多段用户消息总量超限但预览完整，重试成功清除错误�
   assert.equal(view.app.detailError.value, '正文暂未保存');
   assert.equal(view.app.detailReady.value, false);
   assert.equal(userBubble(view).text, text);
+  const article = { focus: t.mock.fn() };
+  assert.equal(view.render().props.tabindex, -1);
+  view.app.retryButton.value = { closest: selector => selector === 'article' ? article : null };
+  document.activeElement = view.app.retryButton.value;
   userBubble(view).retry.props.onClick();
   await vue.nextTick();
   t.mock.timers.tick(0);
+  assert.deepEqual(article.focus.mock.calls.map(call => call.arguments), [[{ preventScroll: true }]]);
   assert.equal(userBubble(view).retry, undefined);
   await requests[1].respond({ item: full });
   view.props.item = structuredClone(item);
@@ -1656,6 +1661,34 @@ test('活动和文件摘要共用同版详情，一处重试成功清除两处�
   t.mock.timers.tick(250);
   assert.deepEqual(requests.map(request => request.version), ['v1', 'v1', 'v2']);
   assert.equal(summary.app.item.value.changes[0].diff, '+第二版');
+});
+
+test('工具重试只在发出时接住仍在按钮上的焦点，移焦或收起后不抢回', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  const requests = mockItemRequests(t);
+  const item = { id: 'cmd', type: 'commandExecution', status: 'inProgress', detailsAvailable: true, detailVersion: 'v1' };
+  const { app } = fixture(t, 'ItemView', { item, initiallyExpanded: true }, requestItem);
+  const focus = t.mock.fn();
+  app.summary.value = { focus };
+  t.mock.timers.tick(0);
+  for (const action of ['移焦', '持焦', '收起']) {
+    await requests.at(-1).respond({ message: '输出读取失败' }, 404);
+    assert.equal(app.detailError.value, '输出读取失败');
+    app.retryButton.value = {};
+    document.activeElement = app.retryButton.value;
+    app.retry.value++;
+    await vue.nextTick();
+    t.mock.timers.tick(249);
+    if (action === '移焦') document.activeElement = {};
+    if (action === '收起') app.open.value = false;
+    await vue.nextTick();
+    t.mock.timers.tick(1);
+    if (action !== '收起') assert.equal(app.detailError.value, '');
+    assert.equal(focus.mock.callCount(), action === '移焦' ? 0 : 1);
+  }
+  assert.deepEqual(focus.mock.calls[0].arguments, [{ preventScroll: true }]);
+  assert.deepEqual(requests.map(entry => entry.version), ['v1', 'v1', 'v1']);
+  assert.equal(app.detailError.value, '输出读取失败');
 });
 
 test('运行中换版立即清除旧错误，限频等待后仍保留当前版本的真实失败', async t => {
