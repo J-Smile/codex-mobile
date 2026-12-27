@@ -67,7 +67,7 @@ function fixture(t, respond = async () => ({ threadId: 'created-chat' })) {
   Object.assign(bindings, { submissions, recoveredCreations: submissions.recoveredCreations, operationsReady: submissions.operationsReady, unresolvedOperations: submissions.unresolvedOperations });
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { submissionContext, createChat, restoreCreation, recoveredCreations, send, applySnapshot, arrivingTurns, draft, draftKey, attachments, markDraftEdited, modelSelection, sending, creationSource, createdDrafts, firstTurnPending, chooseCreationSource, projectPickerOpen, filterProjects, projectQuery };')(...Object.values(bindings)));
+    + '\nreturn { submissionContext, createChat, restoreCreation, recoveredCreations, send, applySnapshot, arrivingTurns, draft, draftKey, draftEdits, attachments, markDraftEdited, modelSelection, sending, creationSource, createdDrafts, firstTurnPending, chooseCreationSource, projectPickerOpen, filterProjects, projectQuery };')(...Object.values(bindings)));
   readContext = app.submissionContext;
   t.after(() => scope.stop());
   return { ...state, ...app, requests, cleared, opened, images, readChecks, unresolvedOperations: submissions.unresolvedOperations };
@@ -320,6 +320,52 @@ test('查看已创建聊天后首轮未确认，返回同项目也不能再次�
   assert.equal(app.recoveredCreations.value.length, 0);
   assert.equal(app.drafts['new:project-a'], '后来编辑的草稿');
 });
+
+const referenceBody = '\n[讨论](codex://threads/review)\n\n检查这两处引用';
+const originalDraft = '[入口](</src/index.ts>)' + referenceBody;
+const changedDraft = '[入口](</other/index.ts>)' + referenceBody;
+for (const { name, edits, expected } of [
+  { name: '未改稿时清空原项目草稿', edits: [], expected: '' },
+  { name: '只换同名引用地址时保留新路径', edits: [changedDraft], expected: changedDraft },
+  { name: '换址再换回时保留整份重编稿', edits: [changedDraft, originalDraft], expected: originalDraft },
+]) {
+  test(`普通建聊首轮确认，${name}`, async t => {
+    const app = fixture(t, async () => ({ threadId: 'created-chat', firstTurnAccepted: false }));
+    app.capabilities.value.create = true;
+    app.creationSource.value = 'chosen-source';
+    app.images.value = [];
+    const key = 'new:project-a';
+    app.draft.value = originalDraft;
+    const submittedEdit = app.draftEdits.get(key);
+    assert.ok(submittedEdit);
+    await app.createChat();
+    assert.equal(app.firstTurnPending.value, true);
+    assert.equal(app.drafts[key], originalDraft);
+
+    app.newChat.value = true;
+    for (const value of edits) {
+      app.draft.value = value;
+      assert.equal(app.drafts[key], value);
+    }
+    const currentEdit = app.draftEdits.get(key);
+    assert.ok(currentEdit);
+    if (edits.length) assert.notEqual(currentEdit, submittedEdit);
+    const sent = app.createdDrafts.get('created-chat');
+    assert.equal(sent.key, key);
+    assert.equal(sent.prompt, originalDraft);
+    assert.equal(sent.edit, submittedEdit);
+
+    app.restoreCreation(app.recoveredCreations.value[0]);
+    app.applySnapshot({ ...liveCreationSnapshot(), firstTurnPending: false }, true);
+    assert.equal(app.drafts[key], expected);
+    assert.equal(app.draftEdits.get(key), edits.length ? currentEdit : undefined);
+    assert.equal(app.createdDrafts.size, 0);
+    assert.equal(app.recoveredCreations.value.length, 0);
+    assert.deepEqual(app.requests.map(({ url, options, body }) => [options.method, url, body.prompt]), [
+      ['POST', '/api/threads', originalDraft],
+    ]);
+  });
+}
 
 test('首轮字段缺失或无法核对时不清草稿图片和创建身份', async t => {
   const app = fixture(t, async () => ({ threadId: 'created-chat', firstTurnAccepted: false }));
