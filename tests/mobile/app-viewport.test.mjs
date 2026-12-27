@@ -909,6 +909,54 @@ test('切题失焦后立即转后台，回到题目正文时即使可视高度�
   assert.deepEqual(app.resizes, [true, false, false]);
 });
 
+test('后台转横屏后先恢复问题按钮，主输入在稳定帧前接焦仍能识别同步缩高的键盘', t => {
+  for (const refocusBeforeSettle of [true, false]) {
+    const app = fixture(t);
+    const button = { matches: () => false };
+    const composer = { isContentEditable: true };
+    app.resize(390, 844);
+    app.document.activeElement = { matches: selector => selector.includes('textarea') };
+    app.resize(390, 420);
+    app.moveFocus(button);
+    app.setHidden(true);
+    app.resize(844, 198, 'landscape-primary', 198, false);
+    app.window.dispatchEvent(new Event('orientationchange'));
+    app.setHidden(false);
+    app.flush();
+    assert.equal(app.document.activeElement, button);
+    assert.equal(app.keyboardOpen.value, false);
+    assert.equal(app.styles.size, 0);
+
+    // pageshow 比恢复首帧晚，问题收起归还焦点时布局高度和可视高度仍同为 198px。
+    app.window.dispatchEvent(new Event('pageshow'));
+    app.flush();
+    if (!refocusBeforeSettle) {
+      app.fireTimer(350);
+      app.flush();
+    }
+    app.window.scrollY = 12;
+    app.moveFocus(composer);
+    app.flush();
+    assert.equal(app.keyboardOpen.value, refocusBeforeSettle, '稳定后仍未回焦就应采用当前窗口高度');
+    assert.equal(app.shortKeyboardViewport.value, refocusBeforeSettle);
+    assert.equal(app.styles.get('--safe-bottom-visible'), refocusBeforeSettle ? '0px' : undefined);
+    app.fireTimer(350);
+    app.flush();
+    assert.equal(app.document.activeElement, composer);
+    assert.equal(app.shortKeyboardViewport.value, refocusBeforeSettle);
+    assert.deepEqual(app.resizes, [true, false, true], '同高回焦不重新对齐聊天');
+    assert.equal(app.documentScrolls.length, refocusBeforeSettle ? 0 : 1, '键盘重新展开时不抢先滚动文档');
+
+    app.resize(844, 390);
+    assert.equal(app.styles.size, 0);
+    assert.equal(app.shortKeyboardViewport.value, false);
+    assert.deepEqual(app.documentScrolls, [{ top: 0, behavior: 'instant' }]);
+    app.resize(844, 294);
+    assert.equal(app.shortKeyboardViewport.value, true, '收起后再次缩短 96px 可重启紧凑布局');
+    assert.equal(app.styles.get('--safe-bottom-visible'), '0px');
+  }
+});
+
 test('带输入焦点回前台时沿用相同几何，键盘随后无 resize 收起也能恢复安全区', t => {
   const app = fixture(t);
   app.resize(390, 844);

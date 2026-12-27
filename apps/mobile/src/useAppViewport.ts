@@ -16,7 +16,7 @@ export function useAppViewport(options: {
   let previousViewport: { width: number; restingWidth: number; restingHeight: number } | undefined;
   let beforeWidthChange: { width: number; height: number } | undefined;
   let frame = 0, settleTimer = 0;
-  let closingKeyboard = false;
+  let keyboardTransition: 'closing' | 'resuming' | undefined;
   let appliedHeight: number | undefined;
   let appliedTop: number | undefined;
 
@@ -76,7 +76,8 @@ export function useAppViewport(options: {
     const baseline = touch.matches ? Math.max(layoutHeight, restingHeight) : layoutHeight;
     // 触屏键盘在横屏会分两次各缩短约 96px，等到超过 100px 会漏掉第一段。
     const keyboardThreshold = visibleHeight + 96;
-    let open = !!(editing || closingKeyboard) && baseline >= keyboardThreshold;
+    const shortened = baseline >= keyboardThreshold;
+    let open = shortened && (!!editing || keyboardTransition === 'closing');
     if (open) {
       restingHeight = baseline;
     } else if (touch.matches && editing && returningHeight >= keyboardThreshold) {
@@ -89,9 +90,12 @@ export function useAppViewport(options: {
       applyGeometry(visibleHeight, top);
     } else {
       restingWidth = nextWidth;
-      restingHeight = layoutHeight;
+      // 回前台时焦点可能晚于首帧。先撤下键盘样式，等高度恢复或稳定帧再更新基准。
+      if (keyboardTransition !== 'resuming' || !shortened) {
+        restingHeight = layoutHeight;
+        keyboardTransition = undefined;
+      }
       beforeWidthChange = undefined;
-      closingKeyboard = false;
       clearGeometry();
       // 只归位固定外壳所在的文档，正文和输入框各自保留滚动位置。
       if (window.scrollY && options.hasFixedShell()) window.scrollTo({ top: 0, behavior: 'instant' });
@@ -120,12 +124,12 @@ export function useAppViewport(options: {
     }
     if (hidden) return;
     // 旋转可能发生在失焦后的收键盘动画中，保留过渡状态直到高度恢复或稳定帧。
-    if (event.type !== 'orientationchange') {
-      closingKeyboard = event.type === 'focusout' && keyboardOpen.value;
+    if (keyboardOpen.value && event.type !== 'orientationchange') {
+      keyboardTransition = event.type === 'focusout' ? 'closing' : 'resuming';
     }
     schedule();
     // 回前台或失焦时，WebKit 可能要到转场结束才给出最终尺寸，且没有后续 resize。
-    settleTimer = window.setTimeout(() => { closingKeyboard = false; schedule(); }, 350);
+    settleTimer = window.setTimeout(() => { keyboardTransition = undefined; schedule(); }, 350);
   }
 
   onMounted(() => {
