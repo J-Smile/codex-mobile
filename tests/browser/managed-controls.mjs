@@ -1600,7 +1600,9 @@ try {
       }] }];
       await page.goto(address);
       const activity = page.locator('.conversation .tool-card[data-history-row="activity:attachment-link"]');
-      await activity.locator('summary').click();
+      const activitySummary = activity.locator('summary');
+      const childLink = activity.getByRole('link', { name: /attachment-child/ });
+      await activitySummary.click();
       const imagePicker = page.getByLabel('选择发送的图片', { exact: true });
       const alert = page.locator('.image-upload-error[role="alert"]');
       const retry = page.getByRole('button', { name: '重试上传：synthetic.png', exact: true });
@@ -1620,9 +1622,10 @@ try {
       await retry.waitFor();
       assert.equal(await alert.innerText(), uploadError);
       assert.ok(await page.getByRole('button', { name: '发送消息', exact: true }).isDisabled(), '上传失败时不能提交半份草稿');
-      await activity.getByRole('link', { name: /attachment-child/ }).click();
+      await childLink.click();
       await page.waitForURL(url => url.searchParams.get('thread') === 'attachment-child');
       await page.getByRole('heading', { name: 'Mobile 新建验收', exact: true }).waitFor();
+      assert.equal(await activitySummary.getAttribute('aria-expanded'), 'false', '同编号活动不继承原聊天的展开选择');
       assert.equal(await alert.count(), 0, '子对话不继承原聊天的上传失败');
       await field.fill('子对话仅文字');
       await imagePicker.setInputFiles({ name: 'invalid.bmp', mimeType: 'image/bmp', buffer: Buffer.from('BM') });
@@ -1631,6 +1634,8 @@ try {
       await send.waitFor();
       await page.goBack();
       await retry.waitFor();
+      await childLink.waitFor();
+      assert.equal(await activitySummary.getAttribute('aria-expanded'), 'true', '返回原聊天后展开的子对话入口仍可见');
       assert.equal(await field.innerText(), '原聊天附图');
       assert.equal(await alert.innerText(), uploadError, '子对话的格式提示不能遮住原聊天的上传失败');
       assert.equal(uploads, 1, '切换和无效选图都不触发上传');
@@ -1640,6 +1645,7 @@ try {
       assert.equal(await alert.count(), 0);
       await page.goForward();
       await alert.waitFor();
+      assert.equal(await activitySummary.getAttribute('aria-expanded'), 'false', '前进后子对话仍保留自己的收起状态');
       assert.equal(await field.innerText(), '子对话仅文字');
       assert.equal(await alert.innerText(), selectionError, '原聊天重试成功不清除子对话的提示');
       assert.equal(await page.locator('.draft-image').count(), 0);
