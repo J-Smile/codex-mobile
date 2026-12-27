@@ -177,8 +177,13 @@ async function load(manual = false) {
     const url = threadId.value ? threadUrl(threadId.value, 'usage') : '/api/usage';
     const result = await readUsage<UsageOverview>(url + '?' + query(), { signal: pendingRequest.signal });
     if (pendingRequest.signal.aborted || generation !== version) return;
-    if (focusedDay.value && !result.daily.some(day => day.date === focusedDay.value)) focusedDay.value = '';
+    const focusRemoved = focusedDay.value && !result.daily.some(day => day.date === focusedDay.value);
+    if (focusRemoved) focusedDay.value = '';
     data.value = result;
+    if (focusRemoved) void nextTick(() => {
+      if (!canLoad() || document.activeElement !== document.body) return;
+      chartScroller.value?.querySelector<HTMLButtonElement>('button[tabindex="0"]')?.focus({ preventScroll: true });
+    });
   } catch (failure) {
     if (!pendingRequest.signal.aborted && generation === version) {
       error.value = (failure as Error).message;

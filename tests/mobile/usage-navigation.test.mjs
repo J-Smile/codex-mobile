@@ -1250,14 +1250,33 @@ test('日趋势方向键跨过无记录日期，刷新移除焦点图柱后优�
   }
   assert.equal(f.calls.length, before);
   assert.equal(f.selectedDate.value, '2026-12-04');
-  await f.load();
+  const restored = [];
+  f.chartScroller.value.querySelector = selector => {
+    assert.equal(selector, 'button[tabindex="0"]');
+    const date = f.chartTabDate.value;
+    return { focus(options) {
+      assert.equal(options.preventScroll, true);
+      restored.push(date);
+      f.focusedDay.value = date;
+    } };
+  };
+  await f.load(); await settle();
   assert.equal(f.chartTabDate.value, '2026-12-02');
+  assert.deepEqual(restored, []);
   dates = ['2026-12-01', '2026-12-04'];
-  await f.load();
-  assert.equal(f.chartTabDate.value, '2026-12-04');
+  await f.load(); await settle();
+  assert.deepEqual(restored, ['2026-12-04']);
   dates = ['2026-12-01'];
-  await f.load();
-  assert.equal(f.chartTabDate.value, '2026-12-01');
+  await f.load(); await settle();
+  assert.deepEqual(restored, ['2026-12-04', '2026-12-01']);
+  const otherControl = {};
+  f.document.activeElement = otherControl;
+  dates = ['2026-12-02'];
+  await f.load(); await settle();
+  assert.equal(f.document.activeElement, otherControl);
+  assert.equal(f.chartTabDate.value, '2026-12-02');
+  assert.equal(restored.length, 2, '焦点已移到其他控件时不抢回');
+  assert.equal(f.calls.length, before + 4, '回焦不额外发起查询');
 });
 
 test('图柱仅拆分可核对的输入输出，合计不符和缺失明细都显示灰柱提示', async t => {
