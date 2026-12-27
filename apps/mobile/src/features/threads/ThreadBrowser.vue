@@ -263,12 +263,15 @@ async function focusRow(index: number) {
   const row = rows.value[index];
   if (!element || !row) return false;
   const expectedFocus = document.activeElement;
+  const fromRetry = expectedFocus === retryButton.value;
   const height = element.clientHeight;
   const top = scrollRowIntoView(element, index, height);
   if (props.active && height) syncViewport(element, height, top);
   await nextTick();
   if (document.activeElement !== expectedFocus && document.activeElement !== document.body) return true;
   if (!props.active || stale.value || rows.value[index]?.id !== row.id) return false;
+  // 错误区换成较矮的加载提示后，浏览器可能已调低滚动位置。回焦前同步，避免迟到的滚动事件取消预览。
+  if (fromRetry) scrollTop.value = element.scrollTop;
   const button = element.querySelector<HTMLButtonElement>('[data-row-index="' + index + '"]');
   button?.focus({ preventScroll: true });
   return !!button && document.activeElement === button;

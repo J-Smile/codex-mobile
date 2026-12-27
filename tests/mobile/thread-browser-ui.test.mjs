@@ -683,6 +683,46 @@ test('普通目录键盘重试补页回到原末行，点击、首屏重试和�
   assert.deepEqual(requests, [false, false, true, false], '回焦不重复加载');
 });
 
+test('桌面补页重试收短错误区，浏览器调整滚动位置后仍显示末行键盘预览', async t => {
+  const f = fixture(t, { desktop: true });
+  f.catalog.threads.value = entries(100);
+  f.catalog.retryFromStart = vue.ref(false);
+  f.catalog.error.value = '补页失败';
+  f.catalog.load = () => {
+    f.catalog.loading.value = true;
+    f.catalog.error.value = '';
+  };
+  await vue.nextTick();
+  await vue.nextTick();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const retry = vue.markRaw({});
+  f.app.retryButton.value = retry;
+  document.activeElement = retry;
+  const last = rowButton(99);
+  last.matches = selector => selector === ':focus-visible' && document.activeElement === last;
+  last.getBoundingClientRect = () => ({ right: 240, top: 756 });
+  last.addEventListener('focus', event => f.app.schedulePreview(event, 'chat-99'));
+  f.element.querySelector = selector => selector === '[data-row-index="99"]' ? last : null;
+
+  const bottom = f.element.scrollHeight - f.element.clientHeight;
+  f.element.scrollTop = bottom + 110;
+  f.app.retry({ detail: 0, currentTarget: retry });
+  // 重试按钮卸载，剩下加载提示和底部留白。浏览器先修正位置，稍后才通知滚动。
+  f.app.retryButton.value = undefined;
+  document.activeElement = document.body;
+  f.element.scrollTop = bottom + 56;
+  await vue.nextTick();
+  assert.equal(document.activeElement, last);
+  assert.equal(f.catalog.position.value, bottom + 56);
+  f.app.onScroll();
+  t.mock.timers.runAll();
+  assert.equal(f.app.previewThread.value?.id, 'chat-99');
+
+  f.element.scrollTop -= 32;
+  f.app.onScroll();
+  assert.equal(f.app.preview.value, undefined, '主动滚动仍收起末行预览');
+});
+
 test('换词重试按钮禁用或随快照移除时，键盘焦点回到搜索框', async t => {
   const f = fixture(t, { searchMode: true, query: '新词' });
   const retry = vue.markRaw({});
