@@ -714,7 +714,14 @@ try {
         assert.equal(state.threadStreams, 0, '管理快捷键和回焦不打开聊天正文');
 
         // 普通网页从刚回焦的第二项进入聊天，按住 Enter 返回时不能顺带取消搜索。
+        const focusedResult = resultsList.locator('.browser-thread:focus');
+        await focusedResult.hover();
+        const halfRow = await focusedResult.evaluate(row => row.offsetHeight / 2);
+        await page.mouse.wheel(0, halfRow);
+        await page.waitForFunction(top => document.querySelector('.search-catalog .browser-list')?.scrollTop >= top, halfRow);
+        await checkFocusedRow(resultsList, second.title);
         const searchTop = await resultsList.evaluate(el => el.scrollTop);
+        assert.ok(searchTop > 0, '选聊前搜索结果已滚离顶部');
         await Promise.all([
           page.waitForResponse(response => new URL(response.url()).pathname === '/api/threads/' + second.id + '/events'),
           page.keyboard.press('Enter'),
@@ -733,6 +740,7 @@ try {
           ]);
           await cancel.waitFor();
           await resultsList.getByText(second.title, { exact: true }).waitFor();
+          await page.waitForFunction(top => document.querySelector('.search-catalog .browser-list')?.scrollTop === top, searchTop);
           await page.keyboard.down('Enter');
         } finally { await page.keyboard.up('Enter'); }
         assert.ok(await cancel.isVisible(), '按住 Enter 返回后仍停在取消搜索按钮');
