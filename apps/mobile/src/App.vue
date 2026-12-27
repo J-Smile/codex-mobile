@@ -999,18 +999,18 @@ function loadOperations() {
   const check = submissions.loadOperations();
   operationCheck = check;
   return check.finally(() => {
-    if (operationCheck !== check) return;
-    operationCheck = undefined;
-    operationRetryFocus.value = undefined;
+    if (operationCheck === check) operationCheck = undefined;
   });
 }
 
 function retryOperations(event: MouseEvent, source: 'chat' | 'catalog') {
-  if (source === 'chat' && currentOperation.value) return loadOperations();
-  if (!operationsError.value) return;
+  const takeover = source === 'chat' && currentOperation.value;
+  if (!takeover && !operationsError.value) return;
   // 核对开始会清空错误。只保留键盘触发的原按钮，移焦后不再主动回焦。
-  if (event.detail === 0 && event.currentTarget === document.activeElement) operationRetryFocus.value = source;
-  return loadOperations();
+  operationRetryFocus.value = !takeover && event.detail === 0 && event.currentTarget === document.activeElement ? source : undefined;
+  return loadOperations().finally(() => {
+    if (!operationCheck) operationRetryFocus.value = undefined;
+  });
 }
 
 function onPageVisibility() {
