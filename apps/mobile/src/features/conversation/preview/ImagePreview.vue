@@ -21,6 +21,7 @@ async function openImage(event: MouseEvent | KeyboardEvent) {
   const target = event.target;
   if (!(target instanceof HTMLImageElement) || target.getAttribute('role') !== 'button' || selected.value) return;
   event.preventDefault();
+  if ('key' in event && event.key === 'Enter' && event.repeat) return;
   target.focus({ preventScroll: true });
   status.value = 'loading';
   reset();
@@ -184,7 +185,8 @@ onBeforeUnmount(release);
             <button type="button" class="icon-button" aria-label="放大图片" :disabled="status !== 'ready' || transform.scale >= MAX_IMAGE_SCALE" @click="zoom(transform.scale * 1.5)"><ZoomIn /></button>
             <button type="button" class="text-button image-preview-reset" :disabled="status !== 'ready' || transform.scale === 1" @click="reset">还原</button>
           </div>
-          <button type="button" class="icon-button image-preview-close" aria-label="关闭图片预览" autofocus @click="close"><Close /></button>
+          <button type="button" class="icon-button image-preview-close" aria-label="关闭图片预览" autofocus
+            @keydown.enter="$event.repeat && $event.preventDefault()" @click="close"><Close /></button>
         </header>
         <div ref="stage" class="image-preview-stage" :class="{ 'image-preview-zoomed': transform.scale > 1 }"
           @pointerdown.prevent="pointerDown" @pointermove="pointerMove" @pointerup="pointerEnd" @pointercancel="pointerEnd" @lostpointercapture="pointerEnd"

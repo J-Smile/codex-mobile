@@ -541,13 +541,13 @@ async function checkEditingRequest(page, context, desktop, viewport) {
     if (scenario !== 'preview') {
       await page.route(upload, route => route.fulfill({ status: 503, json: { message: '合成图片上传失败' } }), { times: 1 });
       await pickImage();
-      await retry.waitFor();
+      await retry.focus();
     }
     const pending = Promise.withResolvers();
     await page.route(upload, async route => { await pending.promise; await route.continue(); }, { times: 1 });
     let original;
     try {
-      await Promise.all([page.waitForRequest(upload), scenario === 'preview' ? pickImage() : retry.press('Enter')]);
+      await Promise.all([page.waitForRequest(upload), scenario === 'preview' ? pickImage() : page.keyboard.down('Enter')]);
       await page.locator('.draft-image .image-state').waitFor();
       original = await thumbnail.elementHandle();
       assert.match(await original.getAttribute('data-image-id'), /^upload-/);
@@ -556,9 +556,13 @@ async function checkEditingRequest(page, context, desktop, viewport) {
         await preview.locator('img').waitFor();
         await page.keyboard.press('Escape');
         await preview.waitFor({ state: 'detached' });
+      } else {
+        await page.keyboard.down('Enter');
+        assert.equal(await preview.count(), 0, '按住重试键不会误开回焦的图片');
       }
       assert.ok(await original.evaluate(img => document.activeElement === img), '关闭预览或键盘重试后，上传完成前已回到缩略图');
       if (scenario === 'move') {
+        await page.keyboard.up('Enter');
         await composer.focus();
         assert.ok(await composer.evaluate(field => document.activeElement === field), '重试仍在等待响应时已转到输入框');
       }
@@ -572,7 +576,25 @@ async function checkEditingRequest(page, context, desktop, viewport) {
       // 使用当前焦点发送按键，避免 locator.press 自动聚焦掩盖入口失焦。
       assert.ok(await thumbnail.evaluate(img => document.activeElement === img),
         scenario === 'preview' ? '先关闭预览再上传成功，焦点仍在原入口' : '键盘重试成功后焦点仍在原入口');
-      await page.keyboard.press('Enter');
+      if (scenario === 'retry') {
+        await page.keyboard.down('Enter');
+        assert.equal(await preview.count(), 0, '上传换 ID 后仍不响应重试键的重复按下');
+        await page.keyboard.up('Enter');
+      }
+      await page.keyboard.down('Enter');
+      const closePreview = preview.getByRole('button', { name: '关闭图片预览' });
+      await closePreview.waitFor();
+      assert.ok(await closePreview.evaluate(button => button === document.activeElement), '打开预览后聚焦关闭按钮');
+      await page.keyboard.down('Enter');
+      assert.ok(await preview.isVisible(), '按住打开键不会立即关闭预览');
+      await page.keyboard.up('Enter');
+      await page.keyboard.down('Enter');
+      await preview.waitFor({ state: 'detached' });
+      assert.ok(await thumbnail.evaluate(img => document.activeElement === img), '松开重按关闭后回到缩略图');
+      await page.keyboard.down('Enter');
+      assert.equal(await preview.count(), 0, '按住关闭键不会重新打开图片');
+      await page.keyboard.up('Enter');
+      await page.keyboard.press('Space');
       await preview.locator('img').waitFor();
       await page.keyboard.press('Escape');
       await preview.waitFor({ state: 'detached' });

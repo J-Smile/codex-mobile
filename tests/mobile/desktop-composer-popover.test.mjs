@@ -18,7 +18,7 @@ function fixture() {
     name => name === 'vue' ? vue : {}, module, module.exports, document);
   const props = { open: true, anchor: {}, dismissible: true };
   const events = [];
-  const panel = module.exports.default.setup(props, { emit: event => events.push(event) });
+  const panel = module.exports.default.setup(props, { expose() {}, emit: event => events.push(event) });
   const field = { focus: () => { document.activeElement = field; } };
   const open = () => {
     props.open = true;
