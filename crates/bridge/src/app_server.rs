@@ -3,6 +3,7 @@ use crate::{transport::Pipe, BridgeError, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
@@ -363,16 +364,12 @@ impl AppServerConnection {
         *self.shared.mcp_tools.lock().unwrap() = Some(catalog);
         Ok(())
     }
-    pub(crate) fn tool_catalog(&self) -> Value {
+    pub(crate) fn tool_catalog(&self) -> Cow<'_, Value> {
         if self.is_native() {
-            self.initialized.clone()
+            Cow::Borrowed(&self.initialized)
         } else {
-            self.shared
-                .mcp_tools
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or(Value::Null)
+            let catalog = self.shared.mcp_tools.lock().unwrap().clone();
+            Cow::Owned(catalog.unwrap_or(Value::Null))
         }
     }
     pub(crate) fn has_mcp_tools(&self) -> bool {
