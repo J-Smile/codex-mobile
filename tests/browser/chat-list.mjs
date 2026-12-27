@@ -670,6 +670,39 @@ try {
         assert.equal(await input.inputValue(), query);
         assert.deepEqual(state.windows.slice(beforeSearch).map(window => window.query), [query], '管理开合不重新订阅搜索');
         assert.equal(state.threadStreams, 0, '管理快捷键和回焦不打开聊天正文');
+
+        // 普通网页从刚回焦的第二项进入聊天，按住 Enter 返回时不能顺带取消搜索。
+        const searchTop = await resultsList.evaluate(el => el.scrollTop);
+        await Promise.all([
+          page.waitForResponse(response => new URL(response.url()).pathname === '/api/threads/' + second.id + '/events'),
+          page.keyboard.press('Enter'),
+        ]);
+        await page.locator('.chat-header').getByText(second.title, { exact: true }).waitFor();
+        const beforeReturn = state.windows.length;
+        const cancel = page.getByRole('dialog', { name: '搜索聊天', exact: true }).locator('.search-close:focus');
+        await page.getByRole('button', { name: '返回项目与聊天', exact: true }).focus();
+        try {
+          await Promise.all([
+            page.waitForResponse(response => {
+              const url = new URL(response.url());
+              return url.pathname === '/api/events' && url.searchParams.get('query') === query;
+            }),
+            page.keyboard.down('Enter'),
+          ]);
+          await cancel.waitFor();
+          await resultsList.getByText(second.title, { exact: true }).waitFor();
+          await page.keyboard.down('Enter');
+        } finally { await page.keyboard.up('Enter'); }
+        assert.ok(await cancel.isVisible(), '按住 Enter 返回后仍停在取消搜索按钮');
+        assert.equal(await input.inputValue(), query);
+        assert.deepEqual(state.windows.slice(beforeReturn), [state.windows[beforeSearch]], '返回只恢复一次同词搜索');
+        result.searchReturn = { query, before: searchTop, after: await resultsList.evaluate(el => el.scrollTop) };
+        assert.equal(result.searchReturn.after, searchTop);
+        await checkSearchReturn(page, state.windows[beforeSearch - 1], () => page.keyboard.press('Enter'));
+        await page.locator('#global-search-title').waitFor({ state: 'detached' });
+        result.searchReturn.focusAfterCancel = await page.evaluate(() => document.activeElement.matches('.navigation-search-launch') ? '搜索入口' : document.activeElement.tagName);
+        assert.equal(result.searchReturn.focusAfterCancel, '搜索入口', '松开再按 Enter 取消后回到搜索入口');
+        assert.equal(state.threadStreams, 1, '选聊往返只打开一次正文');
         // 全置顶从首屏开始。标题持焦时新页保留普通行，应用更新后才按新分组收起。
         const beforePins = state.windows.length;
         state.pinAll = true;
