@@ -62,8 +62,7 @@ function contextEditor(draftKey, drafts) {
   const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
   const script = ast.statements.filter(node => {
     if (ts.isFunctionDeclaration(node)) return ['insertContext', 'removeContext', 'closeContext', 'markDraftEdited', 'saveDrafts', 'onKeydown'].includes(node.name?.text);
-    if (ts.isExpressionStatement(node)) return node.getText(ast).startsWith('watch(drafts, saveDrafts,');
-    return ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => ['turns', 'draft', 'draftEdits', 'draftParts', 'draftText', 'shortcuts'].includes(entry.name.getText(ast)));
+    return ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => ['turns', 'draft', 'draftEdits', 'draftParts', 'draftText', 'shortcuts', 'draftWatcher'].includes(entry.name.getText(ast)));
   });
   const writes = [];
   const carets = [];

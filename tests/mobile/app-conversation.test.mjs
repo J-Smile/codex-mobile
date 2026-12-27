@@ -103,6 +103,7 @@ methods.add('markDraftEdited');
 methods.add('onKeydown');
 methods.add('stopTurn');
 declarations.add('draftEdits');
+declarations.add('draftWatcher');
 declarations.add('historyAnchor');
 declarations.add('readingTimer');
 declarations.add('readingScroll');
@@ -112,7 +113,7 @@ const selected = ast.statements.filter(node => {
   if (ts.isVariableStatement(node)) return node.declarationList.declarations.some(entry => declarations.has(entry.name.getText(ast)));
   return ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
     && node.expression.expression.getText(ast) === 'watch'
-    && ['selectedId', 'authenticated', 'drafts', '[view, authenticated]', '[chatPane, chatTopbar, composerRegion]',
+    && ['selectedId', 'authenticated', '[view, authenticated]', '[chatPane, chatTopbar, composerRegion]',
       '[draftKey, draftText, view, () => interactionState.value.expanded]',
       'currentMessageReceipt', '() => managementCatalog.value?.threads.value'].includes(node.expression.arguments[0]?.getText(ast));
 }).map(node => node.getText(ast)).join('\n');

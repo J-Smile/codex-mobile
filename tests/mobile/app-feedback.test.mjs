@@ -4,16 +4,16 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { stripTypeScriptTypes } from 'node:module';
-import { computed, nextTick, ref } from 'vue';
+import { computed, nextTick, reactive, ref, toRaw, watch } from 'vue';
 import { ApiError, threadUrl } from '../../apps/mobile/src/api.ts';
 import { submissionFixture, emptyOperations } from '../fixtures/submission.mjs';
 
 const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
-const methods = new Set(['login', 'disconnectBrowser', 'clearConversation', 'stopTurn', 'openDesktop']);
+const methods = new Set(['login', 'disconnectBrowser', 'clearConversation', 'saveDrafts', 'stopTurn', 'openDesktop']);
 const script = stripTypeScriptTypes(ast.statements.filter(node =>
   ts.isFunctionDeclaration(node) ? methods.has(node.name?.text)
-    : ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => entry.name.getText(ast) === 'runningTurn'))
+    : ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => ['runningTurn', 'draftWatcher'].includes(entry.name.getText(ast))))
   .map(node => node.getText(ast)).join('\n'));
 
 function fixture(t, request) {
@@ -26,17 +26,19 @@ function fixture(t, request) {
     connectionError: ref(''), composerMenu: ref(false), chatMenu: ref(false), contextOpen: ref(false), notice: ref(''),
     interactionReplies: ref(new InteractionReplyState()), interactions: ref([{ id: 'question' }]), interactionState: ref({ expanded: true, pending: true }),
     delegationOpen: ref(false), projectPickerOpen: ref(true), threads: ref([{ id: 'fixture-chat' }]),
-    pendingMessages: ref([]), drafts: { 'fixture-chat': '保留的草稿' }, modelDrafts: { 'fixture-chat': {model:'selected-model'} },
+    pendingMessages: ref([]), drafts: reactive({ 'fixture-chat': '保留的草稿' }), modelDrafts: { 'fixture-chat': {model:'selected-model'} },
   };
   const cleared = [];
+  const draftWrites = [];
   let entries = 0;
   const submissions = submissionFixture(t, call => emptyOperations(call.url));
   submissions.operationsReady.value = true;
   const bindings = { ...state, computed, InteractionReplyState, submissions, request, ApiError, threadUrl, nextTick, enterApp: async () => { entries++; },
+    watch, toRaw, draftsStorageKey: 'fixture-drafts', sessionStorage: { setItem: (_, value) => draftWrites.push(JSON.parse(value)) },
     voice: { clear: () => cleared.push('voice') }, conversationHistory: { clear: () => cleared.push('history') },
     goalDrafts: { clear() {} }, createdDrafts: new Map(), draftEdits: new Map(), attachments: { clearAll: () => cleared.push('attachments') } };
   const actions = new Function(...Object.keys(bindings), script + '\nreturn { login, disconnectBrowser, stopTurn, openDesktop };')(...Object.values(bindings));
-  return { ...state, ...actions, submissions, cleared, get entries() { return entries; } };
+  return { ...state, ...actions, submissions, cleared, draftWrites, get entries() { return entries; } };
 }
 
 test('连接请求等待时显示忙碌，重复提交不重发，失败保留密钥并可再次连接', async t => {
@@ -70,6 +72,10 @@ test('断开失败在设置内保留错误与草稿，重试成功后才清理�
   const f = fixture(t, () => ++calls === 1 ? new Promise((_, fail) => { reject = fail; }) : Promise.resolve({ ok: true }));
   const first = f.disconnectBrowser();
   assert.equal(f.disconnecting.value, true);
+  const referenced = '[讨论](codex://threads/review)\n\n引用稿';
+  f.drafts['new:project'] = referenced;
+  assert.deepEqual(f.draftWrites, [{ 'fixture-chat': '保留的草稿', 'new:project': referenced }]);
+  f.draftWrites.length = 0;
   await f.disconnectBrowser();
   assert.equal(calls, 1);
   reject(new ApiError('暂时无法断开，请重试', 503));
@@ -79,6 +85,8 @@ test('断开失败在设置内保留错误与草稿，重试成功后才清理�
   assert.equal(f.settingsOpen.value, true);
   assert.equal(f.authenticated.value, true);
   assert.equal(f.drafts['fixture-chat'], '保留的草稿');
+  assert.equal(f.drafts['new:project'], referenced);
+  assert.deepEqual(f.draftWrites, []);
   assert.deepEqual(f.interactionState.value, { expanded: true, pending: true });
   assert.deepEqual(f.cleared, ['voice']);
   assert.equal(f.submissions.operationsReady.value, true);
@@ -90,6 +98,9 @@ test('断开失败在设置内保留错误与草稿，重试成功后才清理�
   assert.equal(f.changedFileCount.value, undefined);
   assert.deepEqual(f.interactionState.value, { expanded: false, pending: false });
   assert.deepEqual(f.drafts, {});
+  assert.deepEqual(f.draftWrites, [{}]);
+  f.drafts['another-chat'] = '新草稿';
+  assert.deepEqual(f.draftWrites, [{}, { 'another-chat': '新草稿' }]);
   assert.deepEqual(f.cleared, ['voice', 'voice', 'history', 'attachments']);
   assert.equal(f.submissions.operationsReady.value, false);
 });

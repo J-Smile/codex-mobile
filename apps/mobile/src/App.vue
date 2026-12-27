@@ -979,7 +979,7 @@ function saveDrafts() {
   try { sessionStorage.setItem(draftsStorageKey, JSON.stringify(toRaw(drafts))); return true; }
   catch { return false; }
 }
-watch(drafts, saveDrafts, { deep: true, flush: 'sync' });
+const draftWatcher = watch(drafts, saveDrafts, { deep: true, flush: 'sync' });
 function readModelDrafts(): Record<string, MessageModel> {
   try {
     const saved = JSON.parse(sessionStorage.getItem(modelDraftsStorageKey) || '{}');
@@ -1077,7 +1077,9 @@ async function disconnectBrowser() {
     pendingMessages.value = [];
     loginKey.value = '';
     draftEdits.clear();
+    draftWatcher.pause();
     for (const id of Object.keys(drafts)) delete drafts[id];
+    draftWatcher.resume();
     for (const id of Object.keys(modelDrafts)) delete modelDrafts[id];
     authenticated.value = false;
   } catch (failure) {
