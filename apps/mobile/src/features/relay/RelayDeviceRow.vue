@@ -7,6 +7,10 @@ defineProps<{ name: string; status: string; online: boolean; paired: boolean; la
 defineEmits<{ select: []; toggleRemoval: [event: MouseEvent]; cancelRemoval: []; forget: []; removeAccount: [] }>();
 const statusId = useId();
 const removalId = useId();
+
+function preventRepeatedRemovalEnter(event: KeyboardEvent) {
+  if (event.repeat && !event.isComposing && event.keyCode !== 229) event.preventDefault();
+}
 </script>
 
 <template>
@@ -30,7 +34,7 @@ const removalId = useId();
       </button>
       <button v-if="!desktopWorkspace" class="icon-button relay-device-remove" type="button" :disabled="disabled"
         :aria-label="'移除 ' + name" :aria-expanded="!!confirmRemoval" :aria-controls="removalId"
-        @click="$emit('toggleRemoval', $event)"><Close /></button>
+        @keydown.enter="preventRepeatedRemovalEnter" @click="$emit('toggleRemoval', $event)"><Close /></button>
     </div>
     <div v-if="confirmRemoval && !desktopWorkspace" :id="removalId" class="relay-remove">
       <p class="muted">从云账号移除「{{ name }}」后，所有客户端都将断开这台电脑，它也不能再访问账号中的其他电脑。再次访问时需要重新扫码绑定。电脑上的聊天和文件保留。</p>
