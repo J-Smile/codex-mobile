@@ -1590,7 +1590,14 @@ impl Bridge {
             let mut checkpoint_context = context;
             let epoch = view.epoch.clone();
             let mut previous_owner = view.owner;
-            let mut previous=Arc::new(initial);let mut previous_revision=view.revision;let mut text_positions=text_positions_for_snapshot(&previous);let mut previous_error=view.error.clone();let mut previous_queue=view.queue;let mut previous_queue_error=view.queue_error;let mut heartbeat=tokio::time::interval(Duration::from_secs(15));heartbeat.tick().await;
+            let mut previous = Arc::new(initial);
+            let mut previous_revision = view.revision;
+            let mut text_positions: Option<TextPositions> = None;
+            let mut previous_error = view.error.clone();
+            let mut previous_queue = view.queue;
+            let mut previous_queue_error = view.queue_error;
+            let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+            heartbeat.tick().await;
             let mut notification: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = None;
             let mut pending_notification: Option<Arc<Value>> = None;
             loop{
@@ -1622,7 +1629,12 @@ impl Bridge {
                         .flatten()
                 };
                 if let Some((revision, update)) = text_update {
-                    if needs_baseline || apply_text_update(Arc::make_mut(&mut previous), &update, &text_positions) {
+                    let can_forward = needs_baseline || {
+                        let positions = text_positions
+                            .get_or_insert_with(|| text_positions_for_snapshot(&previous));
+                        apply_text_update(Arc::make_mut(&mut previous), &update, positions)
+                    };
+                    if can_forward {
                         previous_revision = revision;
                         let mut update = update.as_ref().clone();
                         if resumable { update["checkpoint"] = json!(format!("{epoch}:{revision}:{checkpoint_context}")); }
@@ -1651,6 +1663,8 @@ impl Bridge {
                     }
                     continue;
                 }
+                // 以下路径都会替换正文快照，首次应用紧凑增量时再按新快照定位。
+                text_positions = None;
                 let source = view.snapshot.as_deref().unwrap_or(&history);
                 let mut snapshot = this.enrich(&thread, source.clone(), &view).await;
                 // 换连接后从当前来源重新定位，不把上一连接补入的条目带进新窗口。
@@ -1663,7 +1677,10 @@ impl Bridge {
                     checkpoint_context = self::checkpoint_context(&snapshot);
                     if resumable { snapshot["checkpoint"] = json!(format!("{epoch}:{}:{checkpoint_context}", view.revision)); }
                     if sender.send(Ok(event("snapshot",&snapshot))).await.is_err(){break;}
-                    needs_baseline=false;previous_revision=view.revision;text_positions=text_positions_for_snapshot(&snapshot);previous=Arc::new(snapshot);continue;
+                    needs_baseline = false;
+                    previous_revision = view.revision;
+                    previous = Arc::new(snapshot);
+                    continue;
                 }
                 let notification_snapshot = item_window
                     .then(|| Arc::new(Notifications::observation_snapshot(&snapshot)));
@@ -1682,7 +1699,6 @@ impl Bridge {
                 let snapshot=Arc::new(snapshot);
                 pending_notification=Some(notification_snapshot.unwrap_or_else(||snapshot.clone()));
                 previous_revision=view.revision;
-                text_positions=text_positions_for_snapshot(&snapshot);
                 if needs_baseline || snapshot["capabilities"]!=previous["capabilities"] || snapshot["firstTurnPending"]!=previous["firstTurnPending"] || snapshot["syncError"]!=previous["syncError"] {
                     if sender.send(Ok(event("snapshot",&snapshot))).await.is_err(){break;}
                     needs_baseline=false;
