@@ -1829,8 +1829,9 @@ try {
   for (const [viewport, colorScheme] of [[{ width: 880, height: 580 }, 'dark'], [{ width: 1440, height: 900 }, 'light'], [{ width: 2048, height: 1080 }, 'light']]) {
     Object.assign(capabilities, { native: true, queue: true, queueEdit: true, queueReorder: true, queueStart: true });
     const prompt = '请继续检查当前项目的界面与构建结果，保留已有修改，并把需要我处理的内容列出来。'.repeat(4);
+    const queuedImages = viewport.width === 880 ? ['/fixture/queued.png', '/fixture/2.png', '/fixture/3.png'] : ['/fixture/queued.png'];
     state = { calls: [], streams: new Map(), interactions: [], turns: [{ id: 'desktop-active', status: 'inProgress', items: [{ id: 'desktop-answer', type: 'agentMessage', text: '正在核对当前项目。' }] }],
-      queue: { revision: 'desktop', messages: [{ id: 'desktop-first', prompt, status: 'queued', attachmentCount: 1, images: ['/fixture/queued.png'] }, { id: 'desktop-second', prompt: '第二条待执行消息', status: 'queued' }] } };
+      queue: { revision: 'desktop', messages: [{ id: 'desktop-first', prompt, status: 'queued', attachmentCount: queuedImages.length, images: queuedImages }, { id: 'desktop-second', prompt: '第二条待执行消息', status: 'queued' }] } };
     const context = await browser.newContext({ viewport, colorScheme, hasTouch: viewport.width === 880, serviceWorkers: 'block', reducedMotion: 'reduce' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     const page = await context.newPage(); page.setDefaultTimeout(12000);
@@ -1940,9 +1941,25 @@ try {
       assert.equal(await editor.evaluate(el => !!el.closest('.composer-dock')), true);
       assert.equal(await page.locator('dialog[open]').count(), 0);
       assert.equal(await composer.isVisible(), false);
+      await page.locator('.desktop-editor .queue-editor:focus').waitFor();
       await editor.fill('取消这次编辑');
-      await editor.press('Escape');
-      await editor.waitFor({ state: 'hidden' });
+      if (viewport.width === 880) {
+        const form = page.locator('.composer-dock .desktop-editor');
+        await page.setViewportSize({ width: viewport.width, height: 360 });
+        assert.equal(await form.locator('.queued-images img').count(), queuedImages.length);
+        assert.ok(await editor.evaluate(focusedAndReachable), '多图编辑器缩窗后正文仍持焦且可点击');
+        await page.keyboard.press('Tab');
+        assert.ok(await form.getByRole('button', { name: '取消', exact: true }).evaluate(focusedAndReachable),
+          'Tab 越过图片后取消按钮持焦且可点击');
+        assert.ok(await form.evaluate(element => element.scrollTop > 0), '短窗编辑器已滚动到操作区');
+        await page.keyboard.press('Enter');
+        await editor.waitFor({ state: 'hidden' });
+        assert.ok(await composer.evaluate(focusedAndReachable), '取消后普通输入框恢复焦点且未被编辑器遮挡');
+        await page.setViewportSize(viewport);
+      } else {
+        await editor.press('Escape');
+        await editor.waitFor({ state: 'hidden' });
+      }
       assert.equal(await composer.innerText(), '保留的桌面草稿');
       assert.equal(state.queue.messages[1].prompt, prompt);
       await page.getByRole('button', { name: '编辑第 2 条消息', exact: true }).click();
@@ -1953,7 +1970,7 @@ try {
       await page.locator('dialog[open]').waitFor({ state: 'hidden' });
       assert.equal(await composer.innerText(), '保留的桌面草稿');
       assert.equal(state.queue.messages[1].prompt, '编辑后的桌面消息');
-      assert.deepEqual(state.queue.messages[1].images, ['/fixture/queued.png']);
+      assert.deepEqual(state.queue.messages[1].images, queuedImages);
       await page.getByRole('button', { name: '第 2 条消息更多操作', exact: true }).click();
       await composer.click();
       await menu.waitFor({ state: 'hidden' });
