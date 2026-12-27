@@ -195,6 +195,27 @@ async fn saved_notifications_reuse_keys_and_follow_repaired_sessions() {
         fs::read(directory.join("push-keys.json")).unwrap(),
         saved_keys
     );
+
+    // 固定旧启用时间，模拟首次登记回执丢失后用同一订阅重试。
+    drop(notifications);
+    let path = directory.join("push-subscriptions.json");
+    let mut previous = disk;
+    previous[0]["enabledAt"] = json!(1234);
+    fs::write(&path, previous.to_string()).unwrap();
+    let notifications = Notifications::open(directory).unwrap();
+    let owner = "retry-session";
+    for _ in 0..2 {
+        let result = notifications
+            .add(&subscription, owner, expires, "https://phone.example")
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"enabled":true}));
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.as_array().unwrap().len(), 1);
+        assert_eq!(saved[0]["subscription"], subscription);
+        assert_eq!(saved[0]["owner"], owner);
+        assert_eq!(saved[0]["enabledAt"], previous[0]["enabledAt"]);
+    }
 }
 
 #[tokio::test]
