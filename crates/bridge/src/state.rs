@@ -262,9 +262,12 @@ impl ItemWindow {
                 start = (turn_index, 0);
             }
             for (item_index, item) in items.iter().enumerate().rev() {
+                if count == WINDOW_ITEMS || (bytes > 0 && bytes >= WINDOW_BYTES) {
+                    break 'window;
+                }
                 let size = json_byte_len(item);
                 // 单个超大条目仍完整可读；软预算不能静默截断正文。
-                if count == WINDOW_ITEMS || (bytes > 0 && bytes + size > WINDOW_BYTES) {
+                if bytes > 0 && bytes + size > WINDOW_BYTES {
                     break 'window;
                 }
                 bytes += size;
