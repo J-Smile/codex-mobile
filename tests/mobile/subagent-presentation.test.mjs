@@ -746,6 +746,10 @@ test('同 ID 活动换版后按新接收顺序展示同名目标，状态表顺�
 function subagentDetailCard(t, summary, threadId) {
   const card = vue.createSSRApp({}).runWithContext(() => subagentActivityView(summary, itemViewComponent, threadId));
   t.after(() => card.scope.stop());
+  return subagentCardControls(card);
+}
+
+function subagentCardControls(card) {
   // 直接检查展开插槽，只有当前版详情就绪时才应生成子任务节点。
   const panel = () => card.render().children.find(node => node.type === collapseMotion);
   const body = () => panel().children.default()[0];
@@ -954,6 +958,117 @@ function subagentDraftPage(current, browser, emit) {
   )(selectedId, selectedProjectId, browser, emit, setConversationAddress, vue);
 }
 
+function subagentNavigation(t, summary) {
+  const browser = new EventTarget();
+  browser.location = new URL(conversationLink('parent'), 'https://example.test/');
+  setConversationAddress(browser.location, 'parent', 'work');
+  const previous = [];
+  const next = [];
+  function move(from, to) {
+    to.push({ state: browser.history.state, url: browser.location.href });
+    const entry = from.pop();
+    browser.history.replaceState(entry.state, '', entry.url);
+    browser.dispatchEvent(new Event('popstate'));
+  }
+  browser.history = {
+    replaceState(state, _, url) { this.state = state; browser.location.href = url; },
+    pushState(state, _, url) {
+      next.length = 0;
+      previous.push({ state: this.state, url: browser.location.href });
+      this.replaceState(state, '', url);
+    },
+    back() { move(previous, next); },
+    forward() { move(next, previous); },
+  };
+  class Anchor {
+    constructor(href) { this.href = href; }
+    closest() { return this; }
+    hasAttribute() { return false; }
+  }
+  const original = { window: globalThis.window, Element: globalThis.Element };
+  const scope = vue.effectScope();
+  Object.assign(globalThis, { window: browser, Element: Anchor });
+  t.after(() => {
+    scope.stop();
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  });
+  const events = [];
+  const parent = { threadId: 'parent', projectId: 'work', thread: { title: '父聊天' }, turns: [{ items: [summary] }] };
+  const current = vue.shallowRef(parent);
+  const page = subagentDraftPage(current, browser, (...args) => events.push(args));
+  const options = {
+    capture: () => current.value,
+    onLinkError: page.showConversationLinkError,
+    activate(threadId, projectId, saved) {
+      current.value = saved || { threadId, projectId, thread: null, turns: [] };
+    },
+  };
+  function click(navigation, href) {
+    const event = { target: new Anchor(href), button: 0, preventDefault() { this.defaultPrevented = true; } };
+    navigation.openLink(event);
+    assert.equal(event.defaultPrevented, true);
+  }
+  return { scope, browser, previous, current, parent, page, events, options, click };
+}
+
+test('父子聊天分别操作同编号活动，前进和后退独立恢复展开状态与草稿', async t => {
+  const item = { id: 'attachment-link', type: 'subAgentActivity', kind: 'started', agentThreadId: 'attachment-child' };
+  const { scope, browser, current, page, options, click } = subagentNavigation(t, item);
+  let navigation;
+  let active;
+  // 和页面一样按聊天重挂卡片，展开状态由上层真实的会话历史提供。
+  const Activity = {
+    setup() {
+      const { threadId, turns } = current.value;
+      active = subagentCardControls(subagentActivityView(turns[0].items[0], itemViewComponent, threadId));
+      return () => null;
+    },
+  };
+  const host = {};
+  const app = vue.createRenderer({
+    createComment: () => ({}), insert() {}, remove() {}, parentNode: () => host, nextSibling: () => null,
+  }).createApp({
+    setup() {
+      navigation = conversationHistory.useConversationHistory(options);
+      return () => vue.h(Activity, { key: current.value.threadId });
+    },
+  });
+  scope.run(() => vue.onScopeDispose(() => app.unmount()));
+  app.mount(host);
+
+  page.draft.value = '保留父稿';
+  await active.clickSummary(true);
+  const view = subagentActivityView(active.activity().props.item);
+  t.after(() => view.scope.stop());
+  click(navigation, subagentActivityRows(view)[0].href);
+  assert.equal(current.value.threadId, item.agentThreadId);
+  // 子聊天的首个快照复用活动编号，但指向自己的下级任务。
+  current.value = { ...current.value, turns: [{ items: [{ ...item, agentThreadId: 'grandchild' }] }] };
+  await vue.nextTick();
+  assert.equal(active.panel().props.open, false);
+  assert.equal(page.draft.value, '');
+  page.draft.value = '子页独立草稿';
+  await active.clickSummary(true);
+
+  assert.equal(navigation.back(), true);
+  await vue.nextTick();
+  assert.equal(page.draft.value, '保留父稿');
+  assert.equal(active.panel().props.open, true);
+  await active.clickSummary(false);
+  browser.history.forward();
+  await vue.nextTick();
+  assert.equal(page.draft.value, '子页独立草稿');
+  assert.equal(active.panel().props.open, true);
+  assert.equal(active.activity().props.item.agentThreadId, 'grandchild');
+  assert.equal(navigation.back(), true);
+  await vue.nextTick();
+  assert.equal(page.draft.value, '保留父稿');
+  assert.equal(active.panel().props.open, false);
+});
+
 test('详情重试后异账号链接报错不切稿，未找到的子任务仍可打开并在无快照时返回父稿', async t => {
   const summary = {
     id: 'wait-missing', type: 'collabAgentToolCall', tool: 'wait', status: 'completed',
@@ -996,57 +1111,13 @@ test('详情重试后异账号链接报错不切稿，未找到的子任务仍�
   assert.equal(link.linkLabel, '打开子对话 · 核对 · missing');
   assert.equal(link.href, '/?desktop=desk#thread=missing');
 
-  const browser = new EventTarget();
-  browser.location = new URL('https://example.test/?desktop=desk#thread=parent&project=work');
-  const previous = [];
-  browser.history = {
-    replaceState(state, _, url) { this.state = state; browser.location.href = url; },
-    pushState(state, _, url) {
-      previous.push({ state: this.state, url: browser.location.href });
-      this.replaceState(state, '', url);
-    },
-    back() {
-      const entry = previous.pop();
-      this.replaceState(entry.state, '', entry.url);
-      browser.dispatchEvent(new Event('popstate'));
-    },
-  };
-  class Anchor {
-    constructor(href) { this.href = href; }
-    closest() { return this; }
-    hasAttribute() { return false; }
-  }
-  const original = { window: globalThis.window, Element: globalThis.Element };
-  const scope = vue.effectScope();
-  Object.assign(globalThis, { window: browser, Element: Anchor });
-  t.after(() => {
-    scope.stop();
-    for (const [key, value] of Object.entries(original)) {
-      if (value === undefined) delete globalThis[key];
-      else globalThis[key] = value;
-    }
-  });
-  const events = [];
-  const parent = { threadId: 'parent', projectId: 'work', thread: { title: '父聊天' }, turns: [{ items: [summary] }] };
-  const current = vue.shallowRef(parent);
-  const page = subagentDraftPage(current, browser, (...args) => events.push(args));
-  const navigation = scope.run(() => conversationHistory.useConversationHistory({
-    capture: () => current.value,
-    onLinkError: page.showConversationLinkError,
-    activate(threadId, projectId, saved) {
-      current.value = saved || { threadId, projectId, thread: null, turns: [] };
-    },
-  }));
-  function click(href) {
-    const event = { target: new Anchor(href), button: 0, preventDefault() { this.defaultPrevented = true; } };
-    navigation.openLink(event);
-    assert.equal(event.defaultPrevented, true);
-  }
+  const { scope, browser, previous, current, parent, page, events, options, click } = subagentNavigation(t, summary);
+  const navigation = scope.run(() => conversationHistory.useConversationHistory(options));
 
   page.draft.value = '原稿';
   const depth = previous.length;
   // 活动本身不附带账号，单独模拟同页收到带有其他账号的链接。
-  click(link.href + '&account=former');
+  click(navigation, link.href + '&account=former');
   assert.equal(events.length, 1);
   assert.equal(events[0][0], 'chooseDesktop');
   assert.match(events[0][1], /另一个账号/);
@@ -1056,7 +1127,7 @@ test('详情重试后异账号链接报错不切稿，未找到的子任务仍�
   assert.equal(page.draft.value, '原稿');
   page.draft.value = '报错后继续编辑的父稿';
 
-  click(link.href);
+  click(navigation, link.href);
   assert.equal(current.value.threadId, 'missing');
   assert.equal(browser.location.hash, '#thread=missing&project=work');
   assert.equal(navigation.canGoBack.value, true);
