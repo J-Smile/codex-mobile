@@ -413,6 +413,89 @@ try {
     await context.close();
     nextCursor = null; historyPage = undefined;
   }
+  for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }, { width: 1440, height: 900 }]) {
+    const desktop = viewport.width === 1440;
+    const context = await browser.newContext({ viewport, reducedMotion: 'reduce', serviceWorkers: 'block' });
+    const page = await context.newPage();
+    page.on('pageerror', error => errors.push(error.message));
+    const full = '原行完整正文。\n\n'.repeat(24) + '重试正文到齐';
+    const version = 'text:reading-v1';
+    const items = Array.from({ length: 36 }, (_, index) => ({ id: 'reading-' + index, type: 'agentMessage', text: '阅读样例 ' + index }));
+    items[0] = { id: 'first-question', type: 'userMessage', content: [{ type: 'text', text: '首条提问' }] };
+    items[5] = { id: 'original', type: 'agentMessage', text: '原行预览', detailsAvailable: true, detailVersion: version,
+      deferredText: { version, length: full.length, tail: '' } };
+    items[23] = { id: 'destination', type: 'userMessage', content: [{ type: 'text', text: '跳转目标' }] };
+    turns = [{ id: 'reading-turn', status: 'completed', items }];
+    const reads = [];
+    const release = Promise.withResolvers();
+    await page.route(/\/item\?/, async route => {
+      const url = new URL(route.request().url());
+      reads.push([url.pathname, url.searchParams.get('itemId'), url.searchParams.get('version')]);
+      if (reads.length === 1) return route.fulfill({ status: 404, json: { message: '详情读取失败' } });
+      await release.promise;
+      await route.fulfill({ json: { item: { id: 'original', type: 'agentMessage', text: full } } });
+    });
+    await page.goto(origin + '/?' + (desktop ? 'workspace=desktop&client=native&' : '') + 'thread=' + thread.id);
+    const original = page.locator('[data-history-row="original"]');
+    const retry = original.getByRole('button', { name: '重新读取完整消息' });
+    await retry.waitFor();
+    await page.locator('#md-reading-35').getByText('阅读样例 35', { exact: true }).waitFor();
+    await page.waitForFunction(() => {
+      const element = document.querySelector('.conversation-scroll');
+      return element.scrollTop > 0 && element.scrollHeight - element.clientHeight - element.scrollTop <= 1;
+    });
+    // 让原行跨过视口顶边，避免把相邻行或整轮误当作返回目标。
+    const offset = () => original.evaluate(row => row.getBoundingClientRect().top - row.closest('.conversation-scroll').getBoundingClientRect().top);
+    const withinTurn = () => original.evaluate(row => row.getBoundingClientRect().top - row.closest('[data-history-turn]').getBoundingClientRect().top);
+    await original.evaluate(row => {
+      const list = row.closest('.conversation-scroll');
+      list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top + 12;
+    });
+    await page.getByRole('button', { name: '回到最新消息' }).waitFor();
+    const before = await offset();
+    const start = await withinTurn();
+    assert.ok(Math.abs(before + 12) <= 1);
+    if (desktop) {
+      await page.getByRole('button', { name: '定位提问 跳转目标', exact: true }).click();
+    } else {
+      await page.getByRole('button', { name: '对话更多操作', exact: true }).click();
+      await page.getByRole('menuitem', { name: '查找当前对话', exact: true }).click();
+      const search = page.getByRole('searchbox', { name: '搜索对话内容' });
+      await search.fill('跳转目标');
+      await search.press('Enter');
+    }
+    const hit = page.locator('[data-history-row="destination"].reading-hit');
+    const back = page.getByRole('button', { name: '回到刚才' });
+    const pending = page.getByText('正文仍在加载，请稍后重试。', { exact: true });
+    await hit.waitFor();
+    await back.click();
+    await pending.waitFor();
+    assert.ok(await offset() < -100, '详情失败时保留当前命中位置');
+    const target = ['/api/threads/' + thread.id + '/item', 'original', version];
+    assert.deepEqual(reads, [target], '返回原行不能隐式重试');
+    await Promise.all([page.waitForRequest(/\/item\?/), retry.click()]);
+    await back.click();
+    assert.ok(await back.isVisible() && await pending.isVisible(), '同版重试在途不能消耗返回记录');
+    // 同一轮上方的内容变高，回到旧 scrollTop 或只还原整轮都应被识别。
+    stream.write('event: update\ndata: ' + JSON.stringify({ connection: 'live', updates: [
+      { turnId: 'reading-turn', item: { ...items[2], text: '前文补齐。\n\n'.repeat(4) + '前文已更新' } },
+    ] }) + '\n\n');
+    await page.locator('#md-reading-2').getByText('前文已更新', { exact: true }).waitFor();
+    assert.ok(await withinTurn() > start + 2);
+    release.resolve();
+    await original.getByText('重试正文到齐', { exact: true }).waitFor();
+    await hit.scrollIntoViewIfNeeded();
+    assert.ok(await offset() < -100, '再次返回前仍在原行下方');
+    await back.click();
+    await back.waitFor({ state: 'detached' });
+    await pending.waitFor({ state: 'hidden' });
+    await hit.waitFor({ state: 'detached' });
+    const after = await offset();
+    assert.ok(Math.abs(after - before) <= 2, '详情重试成功后按原行偏移返回');
+    assert.deepEqual(reads, [target, target]);
+    results.push({ feature: 'return-after-detail-retry', viewport, desktop, before, after, reads: reads.length, passed: true });
+    await context.close();
+  }
   for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }]) {
     const context = await browser.newContext({ viewport, reducedMotion: 'reduce', serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] });
     const page = await context.newPage();
