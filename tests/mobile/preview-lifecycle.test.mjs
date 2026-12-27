@@ -761,28 +761,58 @@ test('HTML 沙箱失焦后按 Escape 关闭，重开另一记录时旧沙箱不�
 });
 
 test('同聊天正文、审阅和附件入口快速换源后，旧回调不抢 B 的焦点或位置', async t => {
-  const { preview, document, requests, fileButton, nextFrame } = fixture(t, 'FilePreview', { theme: 'light' });
-  const headingA = { scrollIntoView() { assert.fail('旧来源不应滚动'); } };
-  const headingB = { scrolls: 0, scrollIntoView() { this.scrolls++; } };
-  const openerA = fileButton('/a/main.ts', headingA);
-  const openerB = fileButton('/b/main.ts', headingB);
-  await preview.open('/a/main.ts', { name: 'main.ts', kind: 'text', line: 2 }, openerA);
-  const old = requests[0];
-  preview.close();
-  await preview.open('/b/main.ts', { name: 'main.ts', kind: 'text', line: 1 }, openerB);
-  assert.equal(old.signal.aborted, true);
-  const current = requests[1];
-  current.resolve('B 当前正文');
-  old.resolve('A 迟到正文');
-  await setImmediate();
-  assert.deepEqual(preview.content.value, { kind: 'text', text: 'B 当前正文' });
-  assert.equal(preview.error.value, '');
-  assert.equal(nextFrame(), 0);
-  document.activeElement = document.body;
-  preview.close();
-  assert.equal(nextFrame(), 1);
-  assert.equal(document.activeElement, openerB);
-  assert.equal(headingB.scrolls, 1);
+  for (const entry of ['正文', '审阅', '附件']) {
+    const { filePreview, document, requests, nextFrame, scrolls, renderedText, Element, markdown,
+      fileEntry, openConversationLink } = conversationLinkFixture(t);
+    const preview = filePreview.value;
+    const headings = [];
+    const path = 'b/main.ts#L1';
+    let current;
+    if (entry === '正文') {
+      const link = markdown('[正文](' + path + ')');
+      current = new Element(/^\[正文\]\((.+)\)$/.exec(link)[1]);
+    } else if (entry === '审阅') {
+      current = fileEntry({ id: 'B', type: 'fileChange' }, path, headings);
+    } else {
+      current = fileEntry({ id: '附件' }, path);
+    }
+    const previous = fileEntry({ id: 'A', type: 'fileChange' }, 'a/main.ts#L2', headings);
+    openConversationLink({ target: previous });
+    await vue.nextTick();
+    assert.equal(preview.selected.line, 2);
+    preview.close();
+    openConversationLink({ target: current });
+    await vue.nextTick();
+    assert.equal(preview.selected.line, 1);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].signal.aborted, true);
+    assert.equal(requests[1].url, current.button.dataset.filePreview);
+    requests[1].resolve('B 当前正文');
+    await setImmediate();
+    assert.equal(preview.error, '');
+    const row = renderedText.find(node => node.text === 'B 当前正文' && node.parent['data-target-line']);
+    assert.ok(row);
+    assert.equal(scrolls.length, 1);
+    const body = scrolls.pop();
+    assert.equal(body, row.parent.parent);
+    assert.equal(body.parent, preview.dialog);
+
+    body.scrollTop = 120;
+    preview.closeButton.focus();
+    requests[0].resolve('A\n迟到正文');
+    await setImmediate();
+    assert.deepEqual(preview.content, { kind: 'text', text: 'B 当前正文' });
+    assert.equal(preview.error, '');
+    assert.equal(nextFrame(), 0);
+    assert.equal(document.activeElement, preview.closeButton);
+    assert.equal(body.scrollTop, 120);
+    assert.deepEqual(scrolls, []);
+    assert.deepEqual(headings, []);
+    preview.close();
+    assert.equal(nextFrame(), 1);
+    assert.equal(document.activeElement, current.button);
+    assert.deepEqual(headings, entry === '审阅' ? ['B'] : []);
+  }
 });
 
 test('文件媒体未报错也未主动关闭时直接切聊天，移除来源并只重置一次音视频', async t => {
