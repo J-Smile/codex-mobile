@@ -79,7 +79,7 @@ export function useImageAttachments(options: { draftKey: () => string }) {
       return false;
     }
   }
-  watch(serializedDrafts, saveDrafts, { flush: 'sync' });
+  const draftWatcher = watch(serializedDrafts, saveDrafts, { flush: 'sync' });
 
   async function upload(key: string, entry: DraftImage, file: File) {
     if (disposed) return;
@@ -152,7 +152,10 @@ export function useImageAttachments(options: { draftKey: () => string }) {
   }
 
   function clearAll() {
+    // 逐稿取消上传、回收预览，只在全部清空后同步保存一次。
+    draftWatcher.pause();
     for (const key of Object.keys(drafts)) clear(key);
+    draftWatcher.resume();
     selectionErrors.clear();
     storageError.value = '';
   }

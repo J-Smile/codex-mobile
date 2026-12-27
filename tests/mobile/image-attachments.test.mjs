@@ -238,6 +238,31 @@ test('首张上传时移除待传的第二张，切稿后其余图片仍按原�
   assert.deepEqual(JSON.parse(saved.get('codex-mobile-image-drafts')), { 'chat-a': expected });
 });
 
+test('退出时多份图片草稿只写一次空表，重新选图后标注仍同步保存', async t => {
+  const readBlob = globalThis.fetch;
+  let count = 0;
+  const { attachments, key, saved } = fixture(t, async () => Response.json(image('abc'[count++])));
+  await attachments.add([photo()]);
+  const firstPreview = attachments.images.value[0].previewUrl;
+  key.value = 'chat-b';
+  await attachments.add([photo()]);
+  const second = attachments.images.value[0];
+  const readName = t.mock.fn(() => image('b').name);
+  Object.defineProperty(second, 'name', { get: readName });
+  const write = t.mock.method(localStorage, 'setItem');
+
+  attachments.clearAll();
+  assert.equal(readName.mock.callCount(), 0, '清第一份草稿时不重新序列化第二份');
+  assert.deepEqual(write.mock.calls.map(call => call.arguments), [['codex-mobile-image-drafts', '{}']]);
+  await assert.rejects(readBlob(firstPreview), TypeError);
+  await assert.rejects(readBlob(second.previewUrl), TypeError);
+
+  await attachments.add([photo()]);
+  const notes = [{ x: 10, y: 20, text: '检查这里' }];
+  attachments.images.value[0].notes = notes;
+  assert.deepEqual(JSON.parse(saved.get('codex-mobile-image-drafts')), { 'chat-b': [{ ...image('c'), notes }] });
+});
+
 test('退出清理各稿选图提示和图片，取消后台重试、当前和后续上传', async t => {
   const signals = [];
   const pending = Promise.withResolvers();
