@@ -558,6 +558,79 @@ test('搜索推送更新后移出管理目标，保留最后的名称和置顶�
   assert.equal(app.managementThread.value.pinnedIndex, undefined);
 });
 
+for (const [label, title, shouldRemain] of [
+  ['不匹配时移除 A', '新词 A', false],
+  ['匹配时保留 A', '旧词 新词 A', true],
+]) {
+  test(`搜索中改名成功后${label}，关闭回焦只读取当前结果`, async t => {
+    const app = fixture(t, assert.fail);
+    const a = { id: 'A', title: '旧词 A' };
+    const b = { id: 'B', title: '旧词 B' };
+    app.searchOpen.value = true;
+    app.search.value = '旧词';
+    app.threads.value = [a, b];
+    app.searchCatalog.threads.value = [a, b];
+    const rows = [];
+    let fallbackFocus = 0;
+    app.searchToggle.value = { focus: () => fallbackFocus++ };
+    app.manageFromList(a, async () => {
+      rows.push(app.searchCatalog.threads.value.map(thread => thread.id));
+      return app.searchCatalog.threads.value.some(thread => thread.id === a.id);
+    });
+    app.document.activeElement = app.document.body;
+    app.closeManagement();
+    app.managedThread({ threadId: a.id, title });
+    app.finishManagementClose();
+    await nextTick();
+
+    assert.equal(app.threads.value.find(thread => thread.id === a.id)?.title, title);
+    assert.deepEqual(app.searchCatalog.threads.value.map(thread => thread.id), shouldRemain ? ['A', 'B'] : ['B']);
+    assert.deepEqual(rows, [shouldRemain ? ['A', 'B'] : ['B']]);
+    assert.equal(fallbackFocus, shouldRemain ? 0 : 1);
+  });
+}
+
+for (const [label, title, shouldRemain] of [
+  ['匹配查询', '新词 A', true],
+  ['不匹配查询', '旧词 A', false],
+]) {
+  test(`通知打断后 B 在搜索中管理，A 迟到${label}仍只保留 B 的面板和回焦`, async t => {
+    const app = fixture(t, assert.fail);
+    const a = { id: 'A', title: '旧词 新词 A' };
+    const b = { id: 'B', title: '新词 B' };
+    app.threads.value = [a, b];
+    app.searchOpen.value = true;
+    app.search.value = '新词';
+    app.searchCatalog.threads.value = [a, b];
+    const oldRestores = [];
+    app.manageFromList(a, async () => { oldRestores.push('A'); return true; });
+    app.openNotifiedThread(b.id);
+    await nextTick();
+    app.finishSearchClose();
+    await nextTick();
+    assert.equal(app.selectedId.value, b.id);
+
+    app.toggleSearch();
+    app.search.value = '新词';
+    app.searchCatalog.threads.value = [a, b];
+    const newRestores = [];
+    app.manageFromList(b, async () => { newRestores.push(app.searchCatalog.threads.value.map(thread => thread.id)); return true; });
+    app.managedThread({ threadId: a.id, title });
+    assert.equal(app.managementOpen.value, true);
+    assert.equal(app.managementThread.value.id, b.id);
+    assert.equal(app.managementThread.value.title, b.title);
+    assert.deepEqual(app.searchCatalog.threads.value.map(thread => thread.id), shouldRemain ? ['A', 'B'] : ['B']);
+    assert.deepEqual(oldRestores, []);
+
+    app.document.activeElement = app.document.body;
+    app.closeManagement();
+    app.finishManagementClose();
+    await nextTick();
+    assert.deepEqual(newRestores, [['B']]);
+    assert.equal(app.managementThread.value, null);
+  });
+}
+
 for (const [action, result] of [['归档', { archived: true }], ['标为未读', { read: false }]]) {
   test(`通知打断后重开同一聊天的管理面板，迟到的${action}回执返回列表并保留有效目标`, async t => {
     const app = fixture(t, assert.fail);
@@ -1806,6 +1879,43 @@ for (const followLatest of [true, false]) {
       assert.equal(app.readingTurn.value, 'turn-5');
       assert.equal(captureReadingPlace(list).rowId, 'turn-5-row');
     }
+    assert.equal(sources.length, 2);
+    assert.ok(sources[0].closed && !source.closed);
+  });
+}
+
+for (const activelyReading of [false, true]) {
+  test(`首份隐藏快照与首段增量同帧到达时${activelyReading ? '主动上翻优先于跟随帧' : '仍跟随到正文底部'}`, async t => {
+    const { app, sources } = conversationStreamFixture(t);
+    const list = app.scroller.value;
+    const history = turns(3, 19).map(turn => ({
+      ...turn, items: [{ id: turn.id + '-row', type: 'agentMessage', text: turn.id }],
+    }));
+    const current = { id: 'turn-20', status: 'inProgress', items: [] };
+    await app.activateConversation('parent', 'project');
+    const source = sources[1];
+    source.emit('snapshot', {
+      thread: { id: 'parent', title: '父对话' }, connection: 'live', checkpoint: 'same-frame', nextCursor: 'before-20',
+      turns: [...history, { ...current, items: [{ id: 'internal', type: 'reasoning' }, { id: 'answer', type: 'agentMessage', text: ' ' }] }],
+    });
+    const initialHeight = list.scrollHeight;
+    let readingTop = 0;
+    if (activelyReading) {
+      list.scrollTop = initialHeight - list.clientHeight;
+      app.onScroll();
+      app.beginReadingScroll({ deltaY: -120 });
+      list.scrollTop -= 120;
+      app.onScroll();
+      readingTop = list.scrollTop;
+    }
+    Object.defineProperty(list, 'scrollHeight', { get: () => initialHeight + 900 });
+    const tail = app.turns.value.at(-1);
+    source.emit('update', { connection: 'live', textAppends: [{ turnId: tail.id, itemId: 'answer', offset: 1, text: '首段正文' }] });
+    await settled();
+    assert.equal(app.turns.value.at(-1).items.filter(isVisibleConversationItem)[0]?.text, ' 首段正文');
+    assert.equal(app.stickToBottom.value, !activelyReading);
+    assert.equal(app.newOutput.value, activelyReading);
+    assert.equal(list.scrollTop, activelyReading ? readingTop : list.scrollHeight);
     assert.equal(sources.length, 2);
     assert.ok(sources[0].closed && !source.closed);
   });
