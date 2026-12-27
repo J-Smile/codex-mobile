@@ -309,6 +309,12 @@ function replyPreviewProps(render) {
   return render().children.find(node => node.type === 'md-preview').props;
 }
 
+function notifyReplyRendered(render) {
+  const props = replyPreviewProps(render);
+  assert.equal(typeof props.onRendered, 'function', 'Markdown 预览夹具必须保存排版完成回调');
+  props.onRendered();
+}
+
 function bindReplyPreview(t, view) {
   const input = () => replyPreviewProps(view.render);
   const initial = input();
@@ -420,8 +426,7 @@ function historyTurn(t, items, readItem = requestItem, copyText) {
     await vue.nextTick();
     for (const preview of elements['md-preview']) {
       if (!preview.parent) continue;
-      assert.equal(typeof preview.onRendered, 'function', 'Markdown 预览夹具必须提供排版完成通知');
-      preview.onRendered();
+      if (typeof preview.onRendered === 'function') preview.onRendered();
     }
     await vue.nextTick();
   };
@@ -1158,6 +1163,9 @@ test('长正文重试中换版只补读新版，同版追加不自动重试，�
   assert.equal(replyAction(render, '复制回复'), undefined);
   props.streaming = false;
   await vue.nextTick();
+  assert.equal(replyAction(render, '复制回复'), undefined, '结束流式后仍需等待本次排版完成');
+  notifyReplyRendered(render);
+  assert.ok(replyAction(render, '复制回复'), '排版完成后才能复制当前预览');
   assert.deepEqual(replyMarkdown(render), { text: preview, deferred: false });
   replyAction(render, '复制回复').props.onClick();
   assert.deepEqual(copied, [preview]);
@@ -1167,6 +1175,10 @@ test('长正文重试中换版只补读新版，同版追加不自动重试，�
   assert.equal(app.displayText.value, expected);
   assert.deepEqual(replyMarkdown(render), { text: expected, deferred: true });
   assert.equal(retryButton(render().children), undefined);
+  await vue.nextTick();
+  assert.equal(replyAction(render, '复制回复'), undefined, '全文变化后要等待重新排版');
+  notifyReplyRendered(render);
+  assert.ok(replyAction(render, '复制回复'), '全文排版完成后才能复制最新正文');
   replyAction(render, '复制回复').props.onClick();
   assert.deepEqual(copied, [preview, expected]);
   assert.equal(app.detailError.value, '');
@@ -1198,10 +1210,17 @@ test('长回复重试时引用当前预览，全文返回不追加引用，再�
   retryButton(render().children).props.onClick();
   await vue.nextTick();
   t.mock.timers.tick(0);
+  assert.equal(replyAction(render, '引用到草稿'), undefined, '重试中的正文尚未排版时不能引用');
+  notifyReplyRendered(render);
+  assert.ok(replyAction(render, '引用到草稿'), '排版完成后才能引用当前预览');
   quote();
   assert.deepEqual(quotes, [['isolated-chat', 'answer', '回复', prefix]]);
   await requests[1].respond({ item: { text: full } });
   assert.equal(quotes.length, 1, '补齐详情不能再次向草稿投递');
+  await vue.nextTick();
+  assert.equal(replyAction(render, '引用到草稿'), undefined, '正文变化后要等待重新排版');
+  notifyReplyRendered(render);
+  assert.ok(replyAction(render, '引用到草稿'));
 
   selection = { isCollapsed: false, anchorNode: textNode, focusNode: textNode, toString: () => '  末尾🙂  ' };
   quote();
