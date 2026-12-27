@@ -111,7 +111,8 @@ function add() {
 
 <template>
   <p v-if="visible && sourceLine && sourceIndex < 0" role="status">此记录中未找到原行，草稿保留了摘录。</p>
-  <pre v-memo="[rows, visible && !!addQuote, sourceIndex, selectedIndex]" class="diff-output" :tabindex="addQuote ? -1 : 0" aria-label="文件改动详情"><code ref="code" @keydown="move"><span
+  <pre class="diff-output" :tabindex="visible && (!addQuote || firstLine < 0) ? 0 : -1" aria-label="文件改动详情"><code
+    ref="code" v-memo="[rows, visible && !!addQuote, sourceIndex, selectedIndex]" @keydown="move"><span
     v-for="(entry, index) in rows" :key="index" v-memo="[entry, visible && !!addQuote, index === sourceIndex, selectedIndex === index]"
     :class="['diff-line', 'diff-' + entry.kind, { 'quoted-line': index === sourceIndex }]" :data-line="entry.number"><button
       v-if="visible && addQuote && entry.number != null" type="button" class="line-quote" :data-line="entry.number"

@@ -1160,6 +1160,35 @@ test('批注能力恢复后主动改选行号沿用输入，旧行恢复时不�
   assert.deepEqual(calls, [[2, '+新行', false, '确认新行']]);
 });
 
+test('可批注差异没有行号时 Tab 进入滚动区，换版和重开后只保留当前入口', t => {
+  const panel = disclosure('DETAILS');
+  panel.toggle(true);
+  const header = '+++ b/' + '长路径/'.repeat(64) + '文件\n@@ -7 +8 @@';
+  const f = fixture(t, { text: header, addQuote: () => true }, panel);
+  let tree = f.render();
+  assert.equal(lineButtons(tree).length, 0);
+  assert.deepEqual(tabStops(tree).map(node => node.props.class), ['diff-output']);
+
+  f.props.text = header + '\n-old\n+new';
+  tree = f.render();
+  assert.deepEqual(tabStops(tree), [lineButtons(tree)[0]]);
+  f.props.text = 'update';
+  assert.deepEqual(tabStops(f.render()).map(node => node.props.class), ['diff-output']);
+
+  panel.toggle(false);
+  assert.deepEqual(tabStops(f.render()), []);
+  f.props.text = '+首行\n+第二行';
+  panel.toggle(true);
+  tree = f.render();
+  assert.deepEqual(tabStops(tree), [lineButtons(tree)[0]]);
+
+  panel.toggle(false);
+  assert.deepEqual(tabStops(f.render()), []);
+  f.props.addQuote = undefined;
+  panel.toggle(true);
+  assert.deepEqual(tabStops(f.render()).map(node => node.props.class), ['diff-output']);
+});
+
 test('实际模板在大文件头尾跨无行号段头与多段导航，只有一个可达 Tab 入口', t => {
   const head = Array.from({ length: 1024 }, (_, index) => '+头' + (index + 1));
   const tail = Array.from({ length: 1024 }, (_, index) => '+尾' + (index + 1));
