@@ -1014,16 +1014,14 @@ function subagentNavigation(t, summary) {
   return { scope, browser, previous, current, parent, page, events, options, click };
 }
 
-test('父子聊天分别操作同编号活动，前进和后退独立恢复展开状态与草稿', async t => {
-  const item = { id: 'attachment-link', type: 'subAgentActivity', kind: 'started', agentThreadId: 'attachment-child' };
-  const { scope, browser, current, page, options, click } = subagentNavigation(t, item);
-  let navigation;
-  let active;
-  // 和页面一样按聊天重挂卡片，展开状态由上层真实的会话历史提供。
+function subagentHistoryCards(t, item) {
+  const history = subagentNavigation(t, item);
+  const { scope, current, options } = history;
+  // 和页面一样按聊天重挂卡片，展开状态和详情由上层真实的会话历史提供。
   const Activity = {
     setup() {
       const { threadId, turns } = current.value;
-      active = subagentCardControls(subagentActivityView(turns[0].items[0], itemViewComponent, threadId));
+      history.active = subagentCardControls(subagentActivityView(turns[0].items[0], itemViewComponent, threadId));
       return () => null;
     },
   };
@@ -1032,41 +1030,114 @@ test('父子聊天分别操作同编号活动，前进和后退独立恢复展�
     createComment: () => ({}), insert() {}, remove() {}, parentNode: () => host, nextSibling: () => null,
   }).createApp({
     setup() {
-      navigation = conversationHistory.useConversationHistory(options);
+      history.navigation = conversationHistory.useConversationHistory(options);
       return () => vue.h(Activity, { key: current.value.threadId });
     },
   });
   scope.run(() => vue.onScopeDispose(() => app.unmount()));
   app.mount(host);
+  return history;
+}
+
+test('父子聊天分别操作同编号活动，前进和后退独立恢复展开状态与草稿', async t => {
+  const item = { id: 'attachment-link', type: 'subAgentActivity', kind: 'started', agentThreadId: 'attachment-child' };
+  const history = subagentHistoryCards(t, item);
+  const { browser, current, page, navigation, click } = history;
 
   page.draft.value = '保留父稿';
-  await active.clickSummary(true);
-  const view = subagentActivityView(active.activity().props.item);
+  await history.active.clickSummary(true);
+  const view = subagentActivityView(history.active.activity().props.item);
   t.after(() => view.scope.stop());
   click(navigation, subagentActivityRows(view)[0].href);
   assert.equal(current.value.threadId, item.agentThreadId);
   // 子聊天的首个快照复用活动编号，但指向自己的下级任务。
   current.value = { ...current.value, turns: [{ items: [{ ...item, agentThreadId: 'grandchild' }] }] };
   await vue.nextTick();
-  assert.equal(active.panel().props.open, false);
+  assert.equal(history.active.panel().props.open, false);
   assert.equal(page.draft.value, '');
   page.draft.value = '子页独立草稿';
-  await active.clickSummary(true);
+  await history.active.clickSummary(true);
 
   assert.equal(navigation.back(), true);
   await vue.nextTick();
   assert.equal(page.draft.value, '保留父稿');
-  assert.equal(active.panel().props.open, true);
-  await active.clickSummary(false);
+  assert.equal(history.active.panel().props.open, true);
+  await history.active.clickSummary(false);
   browser.history.forward();
   await vue.nextTick();
   assert.equal(page.draft.value, '子页独立草稿');
-  assert.equal(active.panel().props.open, true);
-  assert.equal(active.activity().props.item.agentThreadId, 'grandchild');
+  assert.equal(history.active.panel().props.open, true);
+  assert.equal(history.active.activity().props.item.agentThreadId, 'grandchild');
   assert.equal(navigation.back(), true);
   await vue.nextTick();
   assert.equal(page.draft.value, '保留父稿');
-  assert.equal(active.panel().props.open, false);
+  assert.equal(history.active.panel().props.open, false);
+});
+
+test('从子聊天返回后父活动已换版，迟到的旧详情不覆盖父子各自的终态和链接，也不重复读取', async t => {
+  const summary = {
+    id: 'wait', type: 'collabAgentToolCall', tool: 'wait', status: 'completed',
+    detailsAvailable: true, detailVersion: 'v1', receiverThreadIds: ['child'],
+  };
+  const previous = Promise.withResolvers();
+  const requests = [];
+  const parentRead = '/api/threads/parent/item?itemId=wait&version=';
+  const childRead = '/api/threads/child/item?itemId=wait&version=v1';
+  function result(id, status, message) {
+    return Response.json({ item: { agentsStates: { [id]: { status, message } } } });
+  }
+  t.mock.method(globalThis, 'fetch', async url => {
+    requests.push(url);
+    if (url === parentRead + 'v1') return previous.promise;
+    if (url === childRead) return result('grandchild', 'interrupted', '子页中断');
+    return result('next-child', 'completed', '父页新结果');
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const history = subagentHistoryCards(t, summary);
+  const { browser, current, navigation, click } = history;
+  function rows() {
+    assert.equal(history.active.panel().props.open, true);
+    const view = subagentActivityView(history.active.activity().props.item);
+    t.after(() => view.scope.stop());
+    return subagentActivityRows(view).map(row => [row.status, row.message, row.href]);
+  }
+
+  await history.active.clickSummary(true);
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests, [parentRead + 'v1']);
+  assert.equal(history.active.activity(), undefined);
+  // 等待详情尚未显示链接，从同页已有的启动活动进入子聊天。
+  const started = subagentActivityView({ id: 'start', type: 'subAgentActivity', kind: 'started', agentThreadId: 'child' });
+  t.after(() => started.scope.stop());
+  click(navigation, subagentActivityRows(started)[0].href);
+  current.value = { ...current.value, turns: [{ items: [{ ...summary, receiverThreadIds: ['grandchild'] }] }] };
+  await vue.nextTick();
+  await history.active.clickSummary(true);
+  t.mock.timers.tick(0);
+  await setImmediate();
+  const childRows = [['已中断', '子页中断', '/?thread=grandchild']];
+  assert.deepEqual(rows(), childRows);
+
+  assert.equal(navigation.back(), true);
+  await vue.nextTick();
+  // 父卡片恢复展开，排队的读取发出前收到同一活动的新版摘要。
+  assert.equal(history.active.panel().props.open, true);
+  assert.equal(history.active.activity(), undefined, '父页恢复同号同版摘要时不显示子页详情');
+  history.active.card.props.item = { ...summary, detailVersion: 'v2', receiverThreadIds: ['next-child'] };
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  await setImmediate();
+  const parentRows = [['已完成', '父页新结果', '/?thread=next-child']];
+  assert.deepEqual(rows(), parentRows);
+  previous.resolve(result('child', 'errored', '父页旧错误'));
+  await setImmediate();
+  t.mock.timers.tick(250);
+  assert.deepEqual(rows(), parentRows);
+  browser.history.forward();
+  await vue.nextTick();
+  t.mock.timers.tick(250);
+  assert.deepEqual(rows(), childRows);
+  assert.deepEqual(requests, [parentRead + 'v1', childRead, parentRead + 'v2']);
 });
 
 test('详情重试后异账号链接报错不切稿，未找到的子任务仍可打开并在无快照时返回父稿', async t => {
