@@ -1295,9 +1295,138 @@ test('审批发送中释放普通输入并禁止重复提交，失败定位错�
   assert.equal(f.app.active.value, undefined);
 });
 
+test('表单必填项留空时可拒绝，明确未投递后可改为填写并确认', async t => {
+  const form = { id: 'form', turnId: 'turn', kind: 'form', title: '确认信息', replySupported: true,
+    fields: [{ name: 'target', type: 'string', label: '目标', required: true, options: ['a', 'b'] }] };
+  const pending = Promise.withResolvers();
+  const { app, calls } = fixture(t, [form], count => count === 1 ? pending.promise : { resolved: true });
+  const declining = app.submit('decline');
+  await settled();
+  app.advance();
+  assert.equal(calls.length, 1);
+  assert.equal(JSON.parse(calls[0].body).action, 'decline');
+
+  pending.reject(Object.assign(new Error('拒绝未投递'), { outcome: 'not-dispatched' }));
+  await declining; await settled();
+  assert.equal(app.replyNotice.value, '拒绝未投递');
+  app.draft.value.fields.target = 'b';
+  app.advance();
+  await settled();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(JSON.parse(calls[1].body), { action: 'accept', content: { target: 'b' } });
+  assert.equal(app.active.value, undefined);
+});
+
+test('两份表单使用同名多选字段，迟到的校验错误只留在原表单，改选后各自提交', async t => {
+  const first = { id: 'first', turnId: 'turn', kind: 'form', title: '第一组目标', replySupported: true,
+    fields: [{ name: 'targets', type: 'array', label: '目标', required: true, options: ['a', 'b', 'c'], minItems: 2 }] };
+  const second = { ...first, id: 'second', title: '第二组目标' };
+  const pending = Promise.withResolvers();
+  const { app, calls } = fixture(t, [first, second], count => count === 1 ? pending.promise : { resolved: true });
+  app.draft.value.fields.targets = ['a'];
+  const sending = app.submit();
+  await settled();
+  assert.equal(app.active.value.id, second.id);
+  assert.equal(app.draft.value.fields.targets, undefined);
+  app.keepFocusedRequest();
+  app.draft.value.fields.targets = ['b', 'c'];
+
+  pending.reject(Object.assign(new Error('“目标”至少选择 2 项。'), { outcome: 'not-dispatched' }));
+  await sending; await settled();
+  assert.equal(app.active.value.id, second.id);
+  assert.equal(app.replyNotice.value, '');
+  assert.equal(calls.length, 1);
+  await app.submit(); await settled();
+  assert.equal(app.active.value.id, first.id);
+  assert.equal(app.replyNotice.value, '“目标”至少选择 2 项。');
+  assert.deepEqual(app.draft.value.fields.targets, ['a']);
+
+  app.draft.value.fields.targets = ['a', 'c'];
+  await app.submit(); await settled();
+  assert.deepEqual(calls.map(call => [call.url, JSON.parse(call.body)]), [
+    ['/api/threads/isolated-chat/interactions/first', { action: 'accept', content: { targets: ['a'] } }],
+    ['/api/threads/isolated-chat/interactions/second', { action: 'accept', content: { targets: ['b', 'c'] } }],
+    ['/api/threads/isolated-chat/interactions/first', { action: 'accept', content: { targets: ['a', 'c'] } }],
+  ]);
+  assert.equal(app.active.value, undefined);
+});
+
+test('同聊天同编号表单换轮，迟到旧回执不覆盖新表单草稿', async t => {
+  const first = { id: 'form', turnId: 'turn-1', kind: 'form', title: '第一轮确认', replySupported: true,
+    fields: [{ name: 'target', type: 'string', label: '目标', required: true }] };
+  const second = { ...first, turnId: 'turn-2', title: '第二轮确认' };
+  const pending = Promise.withResolvers();
+  const { app, props, calls } = fixture(t, [first], count => count === 1 ? pending.promise : { resolved: true });
+  app.draft.value.fields.target = '旧值';
+  const stale = app.submit();
+  await settled();
+  assert.equal(calls.length, 1);
+
+  props.interactions = [second];
+  await settled();
+  assert.equal(app.active.value.id, 'form');
+  assert.equal(app.draft.value.fields.target, undefined);
+  app.draft.value.fields.target = '新值';
+  await app.submit();
+  await settled();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(JSON.parse(calls[1].body), { action: 'accept', content: { target: '新值' } });
+  assert.equal(app.active.value, undefined);
+
+  pending.reject(Object.assign(new Error('旧表单未投递'), { outcome: 'not-dispatched' }));
+  await stale;
+  await settled();
+  assert.equal(app.replies.drafts.form.fields.target, '新值');
+  assert.equal(app.replies.drafts.form.error, '');
+  assert.equal(app.active.value, undefined);
+});
+
+test('同聊天不同编号表单在途时切换并修改新草稿，旧失败不抢焦且不阻止提交', async t => {
+  const first = { id: 'first', turnId: 'turn', kind: 'form', title: '第一项确认', replySupported: true,
+    fields: [{ name: 'target', type: 'string', label: '目标', required: true }] };
+  const second = { ...first, id: 'second', title: '第二项确认' };
+  const pending = Promise.withResolvers();
+  const { app, props, calls } = fixture(t, [first], count => count === 1 ? pending.promise : { resolved: true });
+  app.draft.value.fields.target = '旧草稿';
+  const stale = app.submit();
+  await settled();
+  props.interactions = [first, second];
+  await settled();
+  await app.selectRequest({ target: { value: second.id } });
+  app.draft.value.fields.target = '新草稿';
+
+  const focused = [], scrolls = [], input = {};
+  app.panel.value = vue.markRaw({ ownerDocument: { activeElement: input }, scrollHeight: 320, scrollTo: options => scrolls.push(options) });
+  app.responseBody.value = {
+    focus: options => focused.push(options),
+    scrollTo: options => scrolls.push(options),
+    scrollIntoView: options => scrolls.push(options),
+    closest: () => null,
+  };
+  pending.reject(Object.assign(new Error('旧请求未投递'), { outcome: 'not-dispatched' }));
+  await stale;
+  await settled();
+  assert.equal(app.active.value.id, second.id);
+  assert.equal(app.draft.value.fields.target, '新草稿');
+  assert.equal(app.replyNotice.value, '');
+  assert.deepEqual(focused, []);
+  assert.deepEqual(scrolls, []);
+  assert.equal(calls.length, 1);
+
+  await app.submit();
+  await settled();
+  assert.deepEqual(JSON.parse(calls[1].body), { action: 'accept', content: { target: '新草稿' } });
+  assert.equal(app.replies.drafts.first.error, '旧请求未投递');
+  assert.equal(app.active.value.id, first.id);
+});
+
 test('表单失败后撤销回复权限，优先展示当前限制，恢复后保留错误和原值供重试', async t => {
   const form = { id: 'form', turnId: 'turn', kind: 'form', title: '确认信息', replySupported: true,
-    fields: [{ name: 'enabled', type: 'boolean', label: '启用', required: false }] };
+    fields: [
+      { name: 'enabled', type: 'boolean', label: '启用', required: false },
+      { name: 'retries', type: 'integer', label: '重试次数', required: true, minimum: 0 },
+      { name: 'note', type: 'string', label: '备注', required: false },
+    ] };
   const f = fixture(t, [form], count => {
     if (count === 1) throw Object.assign(new Error('明确未投递'), { outcome: 'not-dispatched' });
     return { resolved: true };
@@ -1309,6 +1438,8 @@ test('表单失败后撤销回复权限，优先展示当前限制，恢复后�
     scrollIntoView: options => scrolls.push(options.block),
   };
   f.app.draft.value.fields.enabled = false;
+  f.app.draft.value.fields.retries = 0;
+  f.app.draft.value.fields.note = '首次备注';
   await f.app.submit(); await settled();
   assert.equal(f.app.replyNotice.value, '明确未投递');
   f.props.unavailableReason = '请在电脑上处理';
@@ -1321,12 +1452,50 @@ test('表单失败后撤销回复权限，优先展示当前限制，恢复后�
   f.props.disabled = false; await settled();
   assert.equal(f.app.replyNotice.value, '明确未投递');
   assert.equal(f.events.at(-1)[1].expanded, true);
+  f.app.draft.value.fields.note = '';
   await f.app.submit(); await settled();
   assert.deepEqual(f.calls.map(call => JSON.parse(call.body)), [
-    { action: 'accept', content: { enabled: false } },
-    { action: 'accept', content: { enabled: false } },
+    { action: 'accept', content: { enabled: false, retries: 0, note: '首次备注' } },
+    { action: 'accept', content: { enabled: false, retries: 0 } },
   ]);
   assert.equal(f.app.active.value, undefined);
+});
+
+test('表单收起过程中撤销权限不滚动，重新展开才定位限制提示，恢复权限后保留草稿', async t => {
+  const form = { id: 'form', kind: 'form', title: '确认信息', replySupported: true,
+    fields: [{ name: 'target', type: 'string', label: '目标', required: true }] };
+  const { app, props, calls, events } = fixture(t, [form]);
+  const scrolls = [];
+  app.panel.value = { ownerDocument: { activeElement: null }, scrollTop: 24, scrollHeight: 320 };
+  app.responseBody.value = {
+    focus: t.mock.fn(),
+    closest: () => app.minimized.value ? app.panel.value : null,
+    scrollTo: options => scrolls.push(options.top),
+    scrollIntoView: options => scrolls.push(options.block),
+  };
+  app.draft.value.fields.target = '原目标';
+  app.minimize();
+  await settled();
+
+  // 收起动画结束前正文仍挂载，权限变化不能带动短屏滚动。
+  props.unavailableReason = '请在电脑上处理';
+  props.disabled = true;
+  await settled();
+  assert.equal(app.panel.value.scrollTop, 24);
+  assert.deepEqual(scrolls, []);
+
+  await app.expand();
+  assert.equal(app.replyNotice.value, props.unavailableReason);
+  assert.deepEqual(scrolls, [0, 'nearest']);
+  assert.equal(app.panel.value.scrollTop, 320);
+  assert.deepEqual(events.at(-1)[1], { pending: true, expanded: false });
+  app.advance();
+  props.disabled = false;
+  await settled();
+  assert.equal(calls.length, 0);
+  assert.deepEqual(events.at(-1)[1], { pending: true, expanded: true });
+  await app.submit();
+  assert.deepEqual(calls.map(call => JSON.parse(call.body)), [{ action: 'accept', content: { target: '原目标' } }]);
 });
 
 test('审批在途自动展示下一项，开始作答后旧审批失败不切回、聚焦或滚动当前问题', async t => {
