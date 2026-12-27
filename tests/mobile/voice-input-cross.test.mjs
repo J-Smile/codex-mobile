@@ -4,9 +4,13 @@ import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import vm from 'node:vm';
 import ts from 'typescript';
-import { computed, effectScope, nextTick, reactive, ref, shallowRef, watch } from 'vue';
+import { computed, effectScope, nextTick, proxyRefs, reactive, ref, shallowRef, watch } from 'vue';
 import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
+import { useImageAttachments } from '../../apps/mobile/src/features/composer/useImageAttachments.ts';
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
+import { InteractionReplyState } from '../../apps/mobile/src/features/conversation/interactions.ts';
+import { emptyOperations, submissionFixture } from '../fixtures/submission.mjs';
+import { trackTransitionTimers } from '../fixtures/voice-input.mjs';
 
 const app = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8');
 
@@ -38,7 +42,8 @@ function fixture(t, draft = ref('A 初始草稿'), context = ref('chat-a')) {
     readDraft: () => draft.value,
     writeDraft: value => { writes.push(value); draft.value = value; },
   }));
-  t.after(() => scope.stop());
+  const dispose = () => scope.stop();
+  t.after(dispose);
   return {
     voice,
     instances,
@@ -46,6 +51,7 @@ function fixture(t, draft = ref('A 初始草稿'), context = ref('chat-a')) {
     draft: () => draft.value,
     setDraft: value => { draft.value = value; },
     setContext: value => { context.value = value; },
+    dispose,
   };
 }
 
@@ -55,7 +61,9 @@ function setupScript(component) {
 }
 
 const appScript = setupScript(app);
-const focusHandler = app.match(/<PlainTextInput\b[^>]*ref="composer"[^>]*@focus="voice\.(\w+)"/)[1];
+const composerTag = app.match(/<PlainTextInput\b[^>]*ref="composer"[^>]*>/)[0];
+const focusHandler = composerTag.match(/@focus="voice\.(\w+)"/)[1];
+const beforeInputHandler = composerTag.match(/@beforeinput="voice\.(\w+)"/)[1];
 
 function selectScript(ast, declarations, methods, watchers = []) {
   return stripTypeScriptTypes(ast.statements.filter(node => {
@@ -67,6 +75,556 @@ function selectScript(ast, declarations, methods, watchers = []) {
 
 // 只模拟旧发送的确认时机，草稿引用、编辑标记和清稿条件沿用页面实现。
 const draftSource = selectScript(appScript, ['draft', 'draftParts', 'draftText', 'draftEdits'], ['markDraftEdited', 'captureDraft', 'clearSubmittedDraft']);
+const contextMethods = selectScript(appScript, [], ['insertContext', 'removeContext', 'closeContext']);
+
+function contextFixture(t, initialDraft) {
+  const scope = effectScope();
+  const shortcuts = { consume: t.mock.fn() };
+  const page = scope.run(() => vm.runInNewContext(
+    draftSource + '\n' + contextMethods + `
+      ({ draft, draftKey, draftParts, draftText, markDraftEdited, captureDraft, clearSubmittedDraft,
+        insertContext, removeContext, contextOpen })`, {
+      computed, ref, reactive, composeDraftContext, splitDraftContext,
+      draftKey: ref('chat-a'), drafts: reactive({ 'chat-a': initialDraft }),
+      contextOpen: ref(true), shortcuts, attachments: { clear() {} }, modelDrafts: {}, modelSelection: ref({}),
+    }));
+  const speech = fixture(t, page.draftText, page.draftKey);
+  t.after(() => scope.stop());
+  return { ...page, ...speech, fullDraft: page.draft, shortcuts };
+}
+
+test('长稿听写按正文更新批次测高，重复片段不重测，失焦时保留滚动位置', async t => {
+  const source = selectScript(appScript, ['voice'], ['resizeComposer'], ['watch([draftKey, draftText,']);
+  const original = '长稿正文\n'.repeat(1024);
+  const draftKey = ref('chat-a');
+  const drafts = reactive({ 'chat-a': original });
+  const measured = [];
+  const field = {
+    style: {}, scrollTop: 48, clientHeight: 160,
+    get scrollHeight() {
+      measured.push(drafts['chat-a']);
+      // 模拟临时调整高度时浏览器改变滚动位置。
+      this.scrollTop = 0;
+      return 640;
+    },
+  };
+  const scope = effectScope();
+  t.after(() => scope.stop());
+  const options = scope.run(() => vm.runInNewContext(draftSource + '\n' + source + '\nvoice', {
+    computed, watch, nextTick, draftKey, drafts, composeDraftContext, splitDraftContext, useVoiceInput: options => options,
+    view: ref('chat'), interactionState: ref({ expanded: false }), composer: shallowRef({ element: field }),
+    document: { activeElement: null }, getComputedStyle: () => ({ maxHeight: '160px' }),
+  }));
+  const { voice, instances } = fixture(t, computed({ get: options.readDraft, set: options.writeDraft }), draftKey);
+  voice.start();
+  const recognition = instances[0];
+  recognition.onstart();
+  for (const batch of [['初', '初稿'], ['修订'], ['修订']]) {
+    for (const transcript of batch) recognition.result(0, { transcript, isFinal: false });
+    // 先等正文监听，再等监听安排的测高。
+    await nextTick();
+    await nextTick();
+  }
+  recognition.onend();
+  assert.deepEqual(measured, [original + '初稿', original + '修订']);
+  assert.equal(field.style.height, '160px');
+  assert.equal(field.scrollTop, 48);
+});
+
+test('空稿和以换行结尾的原稿在听写修订和停止补全时都不多加空格', t => {
+  for (const original of ['', '原稿\n']) {
+    const { voice, instances, writes, fullDraft } = contextFixture(t, original);
+    voice.start();
+    const recognition = instances[0];
+    recognition.onstart();
+    recognition.result(0, { transcript: '初稿', isFinal: false });
+    recognition.result(0, { transcript: '修订', isFinal: false });
+    voice.stop();
+    assert.equal(voice.phase.value, 'stopping');
+    recognition.result(0, { transcript: '修订完成', isFinal: true });
+    recognition.onend();
+    assert.deepEqual(writes, [original + '初稿', original + '修订', original + '修订完成']);
+    assert.equal(fullDraft.value, original + '修订完成');
+  }
+});
+
+test('听写中插入或移除上下文，重复结果不重写，修订终稿替换临时文字并保留最新引用', t => {
+  const added = '[新引用](plugin://new-context)';
+  const removed = '[旧引用](plugin://old-context)';
+  for (const operation of ['insert', 'remove']) {
+    const initial = operation === 'insert' ? '原稿' : composeDraftContext([{ mention: removed }], '原稿');
+    const { voice, instances, writes, fullDraft, draftText, draftParts, insertContext, removeContext, contextOpen, shortcuts } = contextFixture(t, initial);
+    voice.start();
+    const recognition = instances[0];
+    recognition.onstart();
+    recognition.result(0, { transcript: '补充', isFinal: false });
+    const lateResult = recognition.onresult;
+
+    if (operation === 'insert') insertContext(added);
+    else removeContext(removed);
+    lateResult({ results: [[{ transcript: '补充' }]] });
+
+    const contexts = operation === 'insert' ? [{ mention: added }] : [];
+    assert.deepEqual(draftParts.value.contexts.map(entry => entry.mention), contexts.map(entry => entry.mention));
+    assert.equal(draftText.value, '原稿 补充');
+    assert.equal(fullDraft.value, composeDraftContext(contexts, '原稿 补充'));
+    assert.deepEqual(writes, ['原稿 补充']);
+    assert.equal(contextOpen.value, operation === 'insert' ? false : true);
+    assert.equal(shortcuts.consume.mock.callCount(), operation === 'insert' ? 1 : 0);
+
+    recognition.result(0, { transcript: '补正说明', isFinal: true });
+    recognition.onend();
+    assert.equal(draftText.value, '原稿 补正说明');
+    assert.equal(fullDraft.value, composeDraftContext(contexts, '原稿 补正说明'));
+    assert.deepEqual(writes, ['原稿 补充', '原稿 补正说明']);
+  }
+});
+
+test('委派面板编辑不受主稿听写修订影响，收起回焦后保留最新转写和引用并忽略迟到结果', async t => {
+  const tag = app.match(/<AgentDelegation\b[^>]*>/)[0];
+  const initialTask = tag.match(/:initial-task="([^"]+)"/)[1];
+  const afterClose = tag.match(/@after-close="(\w+)"/)[1];
+  const pageSource = selectScript(appScript, [
+    'composerMenu', 'delegationOpen', 'delegationSource', 'delegationRevision', 'delegationError',
+  ], ['openDelegation', 'markDelegationEdited', 'closeDelegation', afterClose]);
+  const panel = setupScript(readFileSync(new URL('../../apps/mobile/src/features/composer/AgentDelegation.vue', import.meta.url), 'utf8'));
+  const panelSource = selectScript(panel, ['task', 'targetId', 'mode'], [], ['watch(() => props.open,']);
+  const contexts = [{ mention: '[引用](plugin://example)' }];
+
+  for (const ended of [true, false]) {
+    const { voice, instances, fullDraft, writes } = contextFixture(t, composeDraftContext(contexts, '原稿'));
+    const focus = t.mock.fn(() => voice[focusHandler]());
+    const page = vm.runInNewContext(pageSource + `
+      ({ delegationOpen, delegationSource, openDelegation, closeDelegation, afterClose: ${afterClose} })`, {
+      ref, nextTick, voice, draft: fullDraft, capabilities: ref({ send: true, delegation: true }),
+      view: ref('chat'), interactionState: ref({ expanded: false }), newChat: ref(false), composer: ref({ focus }), resizeComposer() {},
+    });
+    const props = {
+      get open() { return page.delegationOpen.value; },
+      get initialTask() { return vm.runInNewContext(initialTask, { splitDraftContext, delegationSource: page.delegationSource.value }); },
+    };
+    const scope = effectScope();
+    t.after(() => scope.stop());
+    const task = scope.run(() => vm.runInNewContext(panelSource + '\ntask', { ref, watch, props }));
+
+    voice.start();
+    const recognition = instances[0];
+    recognition.onstart();
+    recognition.result(0, { transcript: '初版', isFinal: false });
+    const lateResult = recognition.onresult;
+    page.openDelegation();
+    await nextTick();
+    assert.equal(task.value, '原稿 初版');
+    task.value = '面板手改任务';
+
+    const revision = ended ? '终稿' : '修订片段';
+    recognition.result(0, { transcript: revision, isFinal: ended });
+    if (ended) recognition.onend();
+    await nextTick();
+    assert.equal(task.value, '面板手改任务');
+    assert.equal(fullDraft.value, composeDraftContext(contexts, '原稿 ' + revision));
+
+    page.closeDelegation();
+    await nextTick();
+    page.afterClose();
+    assert.equal(focus.mock.callCount(), 1);
+    assert.equal(voice.phase.value, 'idle');
+    assert.equal(recognition.aborts, ended ? 0 : 1);
+    lateResult({ results: [[{ transcript: '迟到改写' }]] });
+    assert.deepEqual(writes, ['原稿 初版', '原稿 ' + revision]);
+    assert.equal(fullDraft.value, composeDraftContext(contexts, '原稿 ' + revision));
+  }
+});
+
+test('语音忙碌时拒绝正文和审阅引用，结束后手动引用一次并按来源回焦', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const source = selectScript(appScript, ['notice', 'focusAfterReview'],
+    ['focusQuote', 'reviewClosed', 'restoreComposerFocus'], ['provide(quoteKey,', 'watch(notice,']);
+  const contexts = [{ mention: '[已有上下文](plugin://existing)' }];
+  for (const review of [false, true]) {
+    const { voice, instances, draftText, fullDraft } = contextFixture(t, composeDraftContext(contexts, '原稿'));
+    const focus = t.mock.fn(() => voice[focusHandler]());
+    const setCaret = t.mock.fn();
+    const reviewTarget = ref(review ? { turnId: 'turn', path: 'a.ts' } : undefined);
+    const scope = effectScope();
+    t.after(() => scope.stop());
+    let quote;
+    const { notice, reviewClosed } = scope.run(() => vm.runInNewContext(
+      source + '\n({ notice, reviewClosed })', {
+        ref, watch, nextTick, setTimeout, clearTimeout, voice, draftText, quoteKey: Symbol(), provide(_, handler) { quote = handler; },
+        selectedId: ref('chat-a'), view: ref('chat'), editingQueue: ref(false), chatMenu: ref(false),
+        turns: ref([{ id: 'turn', items: [{ id: 'row' }] }]), reviewTarget, reviewedFile: reviewTarget,
+        composer: ref({ focus, setCaret }), newChat: ref(false), interactionState: ref({ expanded: false }),
+        resizeComposer() {},
+      }));
+    const label = review ? 'a.ts · 第 2 行' : '回复';
+    const comment = review ? '请说明' : '';
+    const add = () => quote('chat-a', 'row', label, '摘录', comment);
+    voice.start();
+    const recognition = instances[0];
+    for (const phase of ['starting', 'listening', 'stopping']) {
+      if (phase === 'listening') recognition.result(0, { transcript: '补充', isFinal: false });
+      if (phase === 'stopping') voice.stop();
+      assert.equal(add(), false);
+      await nextTick();
+      assert.equal(voice.phase.value, phase);
+      assert.equal(voice.error.value, '');
+      assert.match(notice.value, /请先结束队列编辑或语音输入/);
+      assert.equal(!!reviewTarget.value, review);
+      assert.equal(focus.mock.callCount(), 0);
+      assert.equal(setCaret.mock.callCount(), 0);
+      assert.equal(fullDraft.value, composeDraftContext(contexts, phase === 'starting' ? '原稿' : '原稿 补充'));
+    }
+
+    recognition.onend();
+    await nextTick();
+    assert.equal(fullDraft.value, composeDraftContext(contexts, '原稿 补充'));
+    assert.equal(add(), true);
+    await nextTick();
+    if (review) {
+      assert.equal(reviewTarget.value, undefined);
+      assert.equal(focus.mock.callCount(), 0);
+      reviewClosed();
+    }
+    const expected = '原稿 补充\n\n> ' + label + ' · 轮次 turn · 记录 row\n> 摘录\n\n' + comment;
+    assert.equal(fullDraft.value, composeDraftContext(contexts, expected));
+    assert.equal(focus.mock.callCount(), 1);
+    assert.equal(setCaret.mock.callCount(), 1);
+    assert.equal(setCaret.mock.calls[0].arguments[0], expected.length);
+    t.mock.timers.tick(3_499);
+    assert.match(notice.value, /请先结束队列编辑或语音输入/);
+    t.mock.timers.tick(1);
+    assert.equal(notice.value, '');
+  }
+});
+
+const sendSource = selectScript(appScript, ['hasMessage', 'shouldQueue', 'sending', 'sendDisabledReason', 'composerAction', 'operationCheck'],
+  ['submissionContext', 'submissionReason', 'send', 'sendMessage', 'toggleVoice', 'loadOperations']);
+
+function sendFixture(t, mode, respond) {
+  const { voice, instances, draftKey, fullDraft, captureDraft, clearSubmittedDraft } = contextFixture(t, '已有文字');
+  const submissions = submissionFixture(t, respond, [], target => page.submissionContext(target));
+  submissions.operationsReady.value = true;
+  const submit = t.mock.method(submissions, 'sendMessage');
+  const error = ref('');
+  const page = vm.runInNewContext(sendSource + '\n({ send, sending, composerAction, sendDisabledReason, submissionContext, toggleVoice, loadOperations })', {
+    computed, nextTick, watch, voice, submissions, operationsReady: submissions.operationsReady,
+    draftKey, draft: fullDraft, captureDraft, clearSubmittedDraft, selectedId: draftKey,
+    newChat: ref(false), authenticated: ref(true), streamStatus: ref('connected'), firstTurnPending: ref(false),
+    active: ref(mode === 'queue'), selectedThread: ref(), queueState: ref(),
+    pendingSends: submissions.pendingSends, composer: ref(), resuming: ref(false), resumableTurn: ref(),
+    capabilities: ref({ send: true, queue: true, queueStart: true }), queueBusy: ref(false), stopping: ref(false),
+    draftImages: ref([]), imagesUploading: ref(false), imageErrors: ref(false), attachments: { readyImages: () => [] },
+    pendingMessages: ref([]), error, notice: ref(''), scrollBottom() {}, resizeComposer() {},
+  });
+  return { page, voice, instances, fullDraft, submissions, submit, error };
+}
+
+for (const [mode, label] of [['now', '发送消息'], ['queue', '加入队列']]) {
+  test(`听写启动、识别和结束等待时均阻止${label}，结束后手动提交一次最新草稿`, async t => {
+    const { page, voice, instances, fullDraft, submissions, submit, error } = sendFixture(t, mode, () => ({ queued: mode === 'queue' }));
+    voice.start();
+    const recognition = instances[0];
+    for (const phase of ['starting', 'listening', 'stopping']) {
+      if (phase === 'listening') {
+        recognition.onstart();
+        recognition.result(0, { transcript: '临时文字' });
+      }
+      if (phase === 'stopping') voice.stop();
+      assert.equal(voice.phase.value, phase);
+      assert.equal(page.composerAction.value.label, label);
+      assert.equal(page.composerAction.value.disabled, true);
+      assert.match(page.sendDisabledReason.value, /请先结束语音输入/);
+      await page.send();
+      if (mode === 'queue') await page.send(true);
+      assert.equal(submit.mock.callCount(), 0);
+      assert.equal(submissions.calls.length, 0);
+      assert.equal(fullDraft.value, phase === 'starting' ? '已有文字' : '已有文字 临时文字');
+    }
+
+    recognition.result(0, { transcript: '听写终稿', isFinal: true });
+    assert.equal(page.composerAction.value.disabled, true);
+    recognition.onend();
+    await nextTick();
+    assert.equal(page.composerAction.value.disabled, false);
+    assert.equal(fullDraft.value, '已有文字 听写终稿');
+    assert.equal(submit.mock.callCount(), 0);
+    assert.equal(submissions.calls.length, 0);
+    const sending = page.send();
+    assert.equal(fullDraft.value, '已有文字 听写终稿');
+    await sending;
+    assert.equal(error.value, '');
+    assert.equal(submit.mock.callCount(), 1);
+    assert.equal(submissions.calls.length, 1);
+    const [call] = submissions.calls;
+    assert.equal(call.method, 'POST');
+    assert.equal(call.url, '/api/threads/chat-a/messages');
+    assert.equal(call.body.mode, mode);
+    assert.equal(call.body.prompt, '已有文字 听写终稿');
+    assert.equal(fullDraft.value, '');
+  });
+}
+
+test('结束听写时权限失败，迟到的结束回调不发送，手动发送只提交一次保留的正文', async t => {
+  const { page, voice, instances, fullDraft, submissions, submit } = sendFixture(t, 'now', () => ({ queued: false }));
+  page.toggleVoice();
+  const recognition = instances[0];
+  recognition.onstart();
+  recognition.result(0, { transcript: '已录入内容', isFinal: true });
+  page.toggleVoice();
+  assert.equal(voice.phase.value, 'stopping');
+  const lateEnd = recognition.onend;
+  recognition.onerror({ error: 'not-allowed' });
+  assert.equal(page.composerAction.value.disabled, false);
+  lateEnd();
+  await nextTick();
+  assert.equal(fullDraft.value, '已有文字 已录入内容');
+  assert.equal(submit.mock.callCount(), 0);
+  assert.equal(submissions.calls.length, 0);
+
+  await page.send();
+  assert.equal(submit.mock.callCount(), 1);
+  assert.equal(submissions.calls.length, 1);
+  const [call] = submissions.calls;
+  assert.equal(call.method, 'POST');
+  assert.equal(call.body.mode, 'now');
+  assert.equal(call.body.prompt, '已有文字 已录入内容');
+  assert.equal(fullDraft.value, '');
+});
+
+for (const cancel of [true, false]) {
+  test(`运行中聊天从空稿听写，${cancel ? '取消等待' : '确认结束'}后保留正文并可手动排队一次`, async t => {
+    const { page, voice, instances, fullDraft, submissions, submit } = sendFixture(t, 'queue', () => ({ queued: true }));
+    fullDraft.value = '';
+    page.toggleVoice();
+    const recognition = instances[0];
+    recognition.onstart();
+    assert.equal(page.composerAction.value.kind, 'stop');
+
+    recognition.result(0, { transcript: '首段', isFinal: false });
+    assert.equal(fullDraft.value, '首段');
+    assert.equal(page.composerAction.value.kind, 'send');
+    assert.equal(page.composerAction.value.label, '加入队列');
+    assert.equal(page.composerAction.value.disabled, true);
+    page.toggleVoice();
+    assert.equal(voice.phase.value, 'stopping');
+    assert.equal(page.composerAction.value.disabled, true);
+    if (cancel) page.toggleVoice();
+    else {
+      recognition.result(0, { transcript: '完整正文', isFinal: true });
+      recognition.onend();
+    }
+
+    await nextTick();
+    const expected = cancel ? '首段' : '完整正文';
+    assert.equal(voice.busy.value, false);
+    assert.equal(fullDraft.value, expected);
+    assert.equal(page.composerAction.value.label, '加入队列');
+    assert.equal(page.composerAction.value.disabled, false);
+    assert.equal(submit.mock.callCount(), 0);
+    assert.equal(submissions.calls.length, 0);
+    await page.send();
+    assert.equal(submit.mock.callCount(), 1);
+    assert.equal(submissions.calls.length, 1);
+    const [call] = submissions.calls;
+    assert.equal(call.method, 'POST');
+    assert.equal(call.body.mode, 'queue');
+    assert.equal(call.body.prompt, expected);
+    assert.equal(fullDraft.value, '');
+    assert.equal(page.composerAction.value.kind, 'stop');
+  });
+}
+
+test('运行中聊天停止听写后收到补全，手动立即发送只提交一次带引用的终稿', async t => {
+  const { page, voice, instances, fullDraft, submissions, submit, error } = sendFixture(t, 'queue', () => ({ queued: false }));
+  const original = '[原引用](codex://threads/source)\n\n已有文字';
+  fullDraft.value = original;
+  page.toggleVoice();
+  const recognition = instances[0];
+  recognition.onstart();
+  recognition.result(0, { transcript: '临时文字', isFinal: false });
+  page.toggleVoice();
+  assert.equal(voice.phase.value, 'stopping');
+  recognition.result(0, { transcript: '听写终稿', isFinal: true });
+  recognition.onend();
+  await nextTick();
+  assert.equal(page.composerAction.value.label, '加入队列');
+  assert.equal(page.composerAction.value.disabled, false);
+  assert.equal(fullDraft.value, original + ' 听写终稿');
+  assert.equal(submit.mock.callCount(), 0);
+
+  await page.send(true);
+  assert.equal(error.value, '');
+  assert.equal(submit.mock.callCount(), 1);
+  assert.equal(submissions.calls.length, 1);
+  const [call] = submissions.calls;
+  assert.equal(call.method, 'POST');
+  assert.equal(call.url, '/api/threads/chat-a/messages');
+  assert.equal(call.body.prompt, original + ' 听写终稿');
+  assert.equal(call.body.mode, 'now');
+  assert.equal(call.body.steer, true);
+  assert.equal(fullDraft.value, '');
+});
+
+for (const accepted of [true, false]) {
+  test(accepted ? '发送回执核对中开始听写，迟到确认保留新稿' : '确认未投递后开始听写，手动重试只追加一次新文字', async t => {
+    const checking = Promise.withResolvers();
+    const lookup = Promise.withResolvers();
+    t.after(() => lookup.resolve({ operations: [], results: [] }));
+    const { page, instances, fullDraft, submissions, error } = sendFixture(t, 'now', call => {
+      if (call.method === 'GET') { checking.resolve(); return lookup.promise; }
+      if (call.body.prompt === '已有文字') return Response.json({ message: '回执丢失' }, { status: 503 });
+      return { queued: false };
+    });
+    const original = page.send();
+    assert.equal(page.sending.value, true);
+    await Promise.race([checking.promise, original]);
+    const { calls } = submissions;
+    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[0].body.prompt, '已有文字');
+    const id = calls[0].body.requestId;
+    assert.equal(calls[1].url, '/api/operations?ids=' + id);
+    assert.equal(page.sending.value, false);
+    const operation = { id, target: 'chat-a', kind: 'message' };
+    if (!accepted) {
+      lookup.resolve({ operations: [], results: [{ ...operation, phase: 'not-dispatched' }] });
+      await original;
+      assert.equal(submissions.notDispatched.has('chat-a'), true);
+    }
+
+    page.toggleVoice();
+    const recognition = instances[0];
+    recognition.onstart();
+    recognition.result(0, { transcript: '补充' });
+    if (accepted) {
+      lookup.resolve({ operations: [], results: [{ ...operation, phase: 'accepted' }] });
+      await original;
+      assert.equal(submissions.messageReceipts.get('chat-a').requestId, id);
+      assert.equal(error.value, '');
+    }
+    assert.equal(fullDraft.value, '已有文字 补充');
+    recognition.result(0, { transcript: '补充', isFinal: true });
+    recognition.onend();
+    assert.equal(fullDraft.value, '已有文字 补充');
+    assert.equal(calls.length, 2);
+    if (!accepted) {
+      await page.send();
+      assert.equal(calls.length, 3);
+      assert.equal(calls[2].method, 'POST');
+      assert.notEqual(calls[2].body.requestId, id);
+      assert.equal(calls[2].body.prompt, '已有文字 补充');
+      assert.equal(submissions.notDispatched.has('chat-a'), false);
+      assert.equal(fullDraft.value, '');
+    }
+  });
+}
+
+test('听写终稿明确未投递后再补一句，手动重发保留原引用和两轮终稿', async t => {
+  const replies = [
+    Response.json({ message: 'App Server 连接失败', outcome: 'not-dispatched' }, { status: 503 }),
+    { queued: false },
+  ];
+  const { page, instances, fullDraft, submissions, submit, error } = sendFixture(t, 'now',
+    call => call.method === 'GET' ? emptyOperations(call.url) : replies.shift());
+  const { calls, notDispatched } = submissions;
+  const original = '[原引用](codex://threads/source)\n\n已有文字';
+  fullDraft.value = original;
+  page.toggleVoice();
+  const first = instances[0];
+  first.onstart();
+  first.result(0, { transcript: '第一句。', isFinal: true });
+  first.onend();
+  const sent = original + ' 第一句。';
+  assert.equal(fullDraft.value, sent);
+  assert.equal(calls.length, 0);
+  await page.send();
+  assert.equal(calls[0].body.prompt, sent);
+  assert.equal(notDispatched.has('chat-a'), true);
+  assert.equal(fullDraft.value, sent);
+
+  page.toggleVoice();
+  const second = instances[1];
+  second.onstart();
+  second.result(0, { transcript: '临时补充', isFinal: false });
+  second.result(0, { transcript: '第二句。', isFinal: true });
+  second.onend();
+  await nextTick();
+  const revised = sent + ' 第二句。';
+  assert.equal(fullDraft.value, revised);
+  assert.equal(page.composerAction.value.disabled, false);
+  assert.equal(submit.mock.callCount(), 1);
+  assert.equal(calls.length, 2);
+
+  await page.send();
+  assert.deepEqual(calls.map(call => [call.method, call.url]), [
+    ['POST', '/api/threads/chat-a/messages'],
+    ['GET', '/api/operations'],
+    ['POST', '/api/threads/chat-a/messages'],
+  ]);
+  assert.notEqual(calls[2].body.requestId, calls[0].body.requestId);
+  assert.equal(calls[2].body.prompt, revised);
+  assert.equal(notDispatched.has('chat-a'), false);
+  assert.equal(error.value, '');
+  assert.equal(fullDraft.value, '');
+});
+
+test('听写中首次核对失败，结束听写后仍阻止重发，手动查回原回执保留转写和引用', async t => {
+  const checking = Promise.withResolvers();
+  const lookup = Promise.withResolvers();
+  t.after(() => lookup.resolve({ operations: [], results: [] }));
+  let accepted;
+  const { page, voice, instances, fullDraft, submissions, submit, error } = sendFixture(t, 'now', call => {
+    if (call.method === 'POST') throw new Error('回执丢失');
+    if (accepted) return { operations: [], results: [accepted] };
+    checking.resolve();
+    return lookup.promise;
+  });
+  const prompt = '[原引用](codex://threads/source)\n\n已有文字';
+  fullDraft.value = prompt;
+  const original = page.send();
+  await Promise.race([checking.promise, original]);
+  const { calls, operationsReady, operationsError, messageReceipts } = submissions;
+  const id = calls[0].body.requestId;
+  const query = '/api/operations?ids=' + id;
+  assert.equal(calls[0].body.prompt, prompt);
+  assert.equal(calls[1].url, query);
+  assert.equal(page.sending.value, false);
+  page.toggleVoice();
+  const recognition = instances[0];
+  recognition.onstart();
+  recognition.result(0, { transcript: '补充', isFinal: false });
+  lookup.reject(new Error('首次核对失败'));
+  await original;
+  assert.equal(operationsReady.value, false);
+  assert.equal(messageReceipts.has('chat-a'), false);
+  assert.match(operationsError.value, /无法核对/);
+  assert.equal(error.value, '回执丢失');
+  assert.equal(voice.phase.value, 'listening');
+  assert.equal(fullDraft.value, prompt + ' 补充');
+
+  recognition.result(0, { transcript: '补充完成', isFinal: true });
+  recognition.onend();
+  assert.equal(voice.busy.value, false);
+  assert.equal(page.composerAction.value.disabled, true);
+  assert.match(page.sendDisabledReason.value, /重新核对/);
+  await page.send();
+  assert.equal(submit.mock.callCount(), 1);
+  assert.equal(calls.length, 2);
+  assert.equal(fullDraft.value, prompt + ' 补充完成');
+
+  accepted = { id, target: 'chat-a', kind: 'message', phase: 'accepted' };
+  await page.loadOperations();
+  assert.deepEqual(calls.map(call => [call.method, call.url]), [
+    ['POST', '/api/threads/chat-a/messages'],
+    ['GET', query],
+    ['GET', query],
+  ]);
+  assert.equal(messageReceipts.get('chat-a').requestId, id);
+  assert.equal(error.value, '');
+  assert.equal(operationsError.value, '');
+  assert.equal(page.composerAction.value.disabled, false);
+  assert.equal(fullDraft.value, prompt + ' 补充完成');
+});
 
 function submittedDraft(t) {
   const { draft, draftText, captureDraft, clearSubmittedDraft } = vm.runInNewContext(
@@ -126,8 +684,37 @@ test('旧发送回执先清稿时首个非空识别另起新稿，后续补全�
   }
 });
 
+const plainInput = readFileSync(new URL('../../apps/mobile/src/features/composer/PlainTextInput.vue', import.meta.url), 'utf8');
+const editorScript = setupScript(plainInput);
+const editorSource = selectScript(editorScript, ['composing'], ['text', 'onInput', 'onCompositionEnd']);
+const inputHandler = composerTag.match(/@input="(\w+)"/)[1];
+const pageInput = selectScript(appScript, [], [inputHandler]);
+const editorStart = plainInput.match(/@compositionstart="([^"]+)"/)[1];
+const composerStart = composerTag.match(/@compositionstart="([^"]+)"/)[1];
+
+function editFixture(t) {
+  const speech = contextFixture(t, 'A 初始草稿');
+  const { voice, draftText, markDraftEdited } = speech;
+  const field = { textContent: '' };
+  const onComposerInput = vm.runInNewContext(pageInput + '\n' + inputHandler, {
+    voice, draftText, composer: ref(), props: { desktopWorkspace: false }, capabilities: ref({}),
+  });
+  const editor = vm.runInNewContext(editorSource + `
+    ({ onInput, onCompositionEnd, onCompositionStart() { ${editorStart}; ${composerStart} } })`, {
+    element: shallowRef(field), empty: ref(false), props: { multiline: true }, voice, markDraftEdited,
+    emit(event, value) {
+      if (event === 'update:modelValue') draftText.value = value;
+      if (event === 'input') {
+        assert.equal(draftText.value, field.textContent);
+        onComposerInput(value);
+      }
+    },
+  });
+  return { ...speech, editor, field };
+}
+
 test('仅收到 input 时先更新草稿再取消语音，迟到回调不能覆盖手动输入', t => {
-  const { voice, instances, writes, draft, setDraft } = fixture(t);
+  const { voice, instances, writes, draft, editor, field } = editFixture(t);
   voice.start();
   const recognition = instances[0];
   recognition.onstart();
@@ -135,8 +722,8 @@ test('仅收到 input 时先更新草稿再取消语音，迟到回调不能覆�
   const lateResult = recognition.onresult;
   const lateEnd = recognition.onend;
   const lateError = recognition.onerror;
-  setDraft(draft() + '手动输入');
-  voice.clear();
+  field.textContent = draft() + '手动输入';
+  editor.onInput({ data: '手动输入', isComposing: false });
   lateResult({ results: [[{ transcript: '迟到语音' }]] });
   lateEnd();
   lateError({ error: 'network' });
@@ -147,8 +734,111 @@ test('仅收到 input 时先更新草稿再取消语音，迟到回调不能覆�
   assert.equal(recognition.aborts, 1);
 });
 
+const pasteHandler = composerTag.match(/@paste="(\w+)"/)[1];
+const pagePaste = selectScript(appScript, [], [pasteHandler]) + '\n' + pasteHandler;
+const editorPaste = selectScript(editorScript, [], ['onPaste']) + '\nonPaste';
+
+function pasteFixture(voice, add) {
+  const paste = vm.runInNewContext(pagePaste, { voice, attachments: { add } });
+  return vm.runInNewContext(editorPaste, {
+    props: { multiline: true },
+    emit(event, value) { if (event === 'paste') paste(value); },
+  });
+}
+
+test('听写中粘贴图片保留最新文字，上传失败和重试期间旧识别不能改稿或打断新听写', async t => {
+  const initial = '[原引用](codex://threads/source)\n\n原稿';
+  const { voice, instances, writes, fullDraft, draftKey } = contextFixture(t, initial);
+  const scope = effectScope();
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => null, setItem() {} } });
+  t.after(() => {
+    scope.stop();
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
+    else delete globalThis.localStorage;
+  });
+  const attachments = scope.run(() => useImageAttachments({ draftKey: () => draftKey.value }));
+  const file = new File(['png'], '粘贴.png', { type: 'image/png' });
+  const id = 'a'.repeat(32) + '.png';
+  const uploaded = { id, name: file.name, size: file.size, type: file.type, url: '/api/images/' + id };
+  const responses = [Response.json({ message: '上传失败' }, { status: 503 }), Response.json(uploaded)];
+  const upload = t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  const add = t.mock.fn(files => {
+    assert.equal(voice.busy.value, false);
+    return attachments.add(files);
+  });
+  const onPaste = pasteFixture(voice, add);
+
+  voice.start();
+  const first = instances[0];
+  first.onstart();
+  first.result(0, { transcript: '临时' });
+  first.result(0, { transcript: '最新文字' });
+  const { onresult: lateResult, onerror: lateError, onend: lateEnd } = first;
+  const event = {
+    clipboardData: { files: [{ type: 'text/plain' }, file] },
+    preventDefault() { this.defaultPrevented = true; },
+  };
+  onPaste(event);
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(first.aborts, 1);
+  assert.equal(attachments.uploading.value, true);
+  lateResult({ results: [[{ transcript: '上传中迟到' }]] });
+  assert.equal(add.mock.callCount(), 1);
+  await add.mock.calls[0].result;
+  lateError({ error: 'network' });
+  assert.equal(voice.error.value, '');
+  assert.equal(upload.mock.callCount(), 1);
+  assert.equal(attachments.hasErrors.value, true);
+  const [failed] = attachments.images.value;
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.error, '上传失败');
+  assert.equal(attachments.error.value, '');
+  assert.equal(fullDraft.value, initial + ' 最新文字');
+
+  voice.start();
+  instances[1].onstart();
+  instances[1].result(0, { transcript: '新听写' });
+  const retry = attachments.retry(failed.id);
+  assert.equal(attachments.uploading.value, true);
+  lateEnd();
+  await retry;
+  lateResult({ results: [[{ transcript: '重试后迟到' }]] });
+  assert.equal(voice.phase.value, 'listening');
+  assert.equal(voice.error.value, '');
+  assert.equal(fullDraft.value, initial + ' 最新文字 新听写');
+  assert.deepEqual(writes, ['原稿 临时', '原稿 最新文字', '原稿 最新文字 新听写']);
+  assert.equal(upload.mock.callCount(), 2);
+  for (const call of upload.mock.calls) assert.equal(call.arguments[1].body, file);
+  assert.equal(attachments.hasErrors.value, false);
+  assert.deepEqual(attachments.readyImages(), [uploaded]);
+});
+
+test('粘贴非图片文件和纯文本都不拦截或上传，编辑文字时才中止听写', t => {
+  const { voice, instances, draft, editor, field } = editFixture(t);
+  const add = t.mock.fn();
+  const preventDefault = t.mock.fn();
+  const onPaste = pasteFixture(voice, add);
+  voice.start();
+  const first = instances[0];
+  first.onstart();
+  first.result(0, { transcript: '已听写' });
+  const lateResult = first.onresult;
+  onPaste({ clipboardData: { files: [{ type: 'text/plain' }] }, preventDefault });
+  onPaste({ clipboardData: { files: [], getData: () => '粘贴文字' }, preventDefault });
+  assert.equal(preventDefault.mock.callCount(), 0);
+  assert.equal(add.mock.callCount(), 0);
+  assert.equal(voice.phase.value, 'listening');
+  voice[beforeInputHandler]();
+  assert.equal(first.aborts, 1);
+  field.textContent = draft() + '粘贴文字';
+  editor.onInput({ inputType: 'insertFromPaste', isComposing: false });
+  lateResult({ results: [[{ transcript: '迟到转写' }]] });
+  assert.equal(draft(), 'A 初始草稿 已听写粘贴文字');
+});
+
 test('组合输入开始先取消语音，迟到回调不能改写组合中的草稿或打断下一次听写', t => {
-  const { voice, instances, writes, draft, setDraft } = fixture(t);
+  const { voice, instances, writes, draft, editor, field } = editFixture(t);
   voice.start();
   const first = instances[0];
   first.onstart();
@@ -156,21 +846,23 @@ test('组合输入开始先取消语音，迟到回调不能改写组合中的�
   const { onresult: lateResult, onerror: lateError, onend: lateEnd } = first;
   const spoken = 'A 初始草稿 语音片段';
 
-  voice.clear(); // compositionstart 先取消，此时输入框尚未提交候选词。
+  editor.onCompositionStart();
   assert.equal(first.aborts, 1);
   assert.equal(voice.busy.value, false);
   lateResult({ results: [[{ transcript: '迟到补全' }]] });
   assert.equal(draft(), spoken);
-  voice.clear(); // beforeinput
+  voice[beforeInputHandler]();
+  field.textContent = spoken + '组合';
+  editor.onInput({ data: '组合', isComposing: true });
+  assert.equal(draft(), spoken);
   lateError({ error: 'network' });
   lateEnd();
   assert.equal(voice.error.value, '');
   assert.deepEqual(writes, [spoken]);
 
-  // compositionend 先更新 v-model，再由 input 通知主页面。
   const edited = spoken + '组合词';
-  setDraft(edited);
-  voice.clear();
+  field.textContent = edited;
+  editor.onCompositionEnd({ data: '组合词', isComposing: false });
   lateResult({ results: [[{ transcript: '确认后迟到' }]] });
   assert.equal(first.aborts, 1);
   assert.equal(draft(), edited);
@@ -188,49 +880,72 @@ test('组合输入开始先取消语音，迟到回调不能改写组合中的�
   assert.equal(draft(), edited + ' 继续听写');
 });
 
-test('同项目预选来源后取消仅在回焦时中止听写，确认换来源则在回焦前隔离同键新稿', async t => {
-  const picker = selectScript(appScript, [
-    'draftKey', 'pickerSource', 'creationProjects', 'newChatProject', 'creationRequest', 'requestedCreationProject',
-    'projectQuery', 'creationLoading', 'creationError', 'returnToSearch', 'usageOpen', 'selectedThread', 'turns',
-    'historyCursor', 'changedFileCount', 'error', 'composerMenu', 'chatMenu', 'delegationOpen', 'contextOpen',
-    'interactions', 'interactionState', 'notice',
-  ], ['chooseCreationSource', 'startNewChat', 'clearConversation', 'restoreComposerFocus'], ['watch(projectPickerOpen,']);
-  const afterClose = app.match(/<NativeSheet :open="projectPickerOpen"[^>]*@after-close="newChat && (\w+)\(\)"/)[1];
+const pickerScript = selectScript(appScript, [
+  'draftKey', 'pickerSource', 'creationProjects', 'newChatProject', 'creationRequest', 'requestedCreationProject',
+  'projectQuery', 'creationLoading', 'creationError', 'returnToSearch', 'usageOpen', 'selectedThread', 'turns',
+  'historyCursor', 'changedFileCount', 'error', 'composerMenu', 'chatMenu', 'delegationOpen', 'contextOpen',
+  'interactions', 'interactionState', 'notice',
+], ['catalogMetadata', 'chooseCreationSource', 'startNewChat', 'clearConversation', 'restoreComposerFocus'], ['watch(projectPickerOpen,']);
+const pickerAfterClose = app.match(/<NativeSheet :open="projectPickerOpen"[^>]*@after-close="newChat && (\w+)\(\)"/)[1];
 
-  for (const confirm of [false, true]) {
-    const scope = effectScope();
-    t.after(() => scope.stop());
-    const page = {
-      computed, ref, shallowRef, watch, nextTick, AbortController, splitDraftContext, composeDraftContext,
-      view: ref('chat'), navigationOpen: ref(false), newChat: ref(true), selectedId: ref(''), selectedProjectId: ref('P'),
-      creationSource: ref('A'), projectPickerOpen: ref(true), capabilities: ref({ create: true }),
-      drafts: reactive({ 'new:P': '原稿' }), connectionError: ref(''), composer: ref(),
-      request: async () => ({ projects: [{ projectId: 'P' }] }),
-      conversationHistory: { reset() {} }, updateAddress() {}, resizeComposer() {},
-    };
-    const { draftKey, draftText, pickerSource } = scope.run(() => vm.runInNewContext(
-      picker + '\n' + draftSource + '\n({ draftKey, draftText, pickerSource })', page));
-    const { voice, instances, writes } = fixture(t, draftText, draftKey);
-    page.voice = voice;
-    const focus = t.mock.fn(() => voice[focusHandler]());
-    page.composer.value = { focus };
+function newChatFixture(t) {
+  const scope = effectScope();
+  t.after(() => scope.stop());
+  const page = {
+    computed, ref, shallowRef, watch, nextTick, AbortController, splitDraftContext, composeDraftContext,
+    view: ref('chat'), navigationOpen: ref(false), newChat: ref(true), selectedId: ref(''), selectedProjectId: ref('P'),
+    creationSource: ref('A'), projectPickerOpen: ref(false), capabilities: ref({ create: true }),
+    drafts: reactive({ 'new:P': '原稿' }), connectionError: ref(''), composer: ref(),
+    request: async () => ({ projects: [{ projectId: 'P' }, { projectId: 'Q' }] }),
+    conversationHistory: { reset() {} }, updateAddress() {}, resizeComposer() {},
+  };
+  const state = scope.run(() => vm.runInNewContext(
+    pickerScript + '\n' + draftSource + '\n({ draftKey, draftText, pickerSource, notice })', page));
+  const speech = fixture(t, state.draftText, state.draftKey);
+  page.voice = speech.voice;
+  const focus = t.mock.fn(() => speech.voice[focusHandler]());
+  page.composer.value = { focus };
+  return { page, focus, ...state, ...speech };
+}
+
+test('同项目预选来源取消或撤权时保留听写，确认切换在回焦前隔离同键新稿', async t => {
+  for (const action of ['cancel', 'confirm', 'restore']) {
+    const confirm = action !== 'cancel';
+    const { page, focus, voice, instances, writes, draftKey, draftText, pickerSource, notice } = newChatFixture(t);
     voice.start();
     const first = instances[0];
     first.onstart();
     first.result(0, { transcript: '片段' });
     const { onresult: lateResult, onerror: lateError, onend: lateEnd } = first;
+    page.startNewChat();
+    await nextTick();
+    assert.equal(page.projectPickerOpen.value, true);
+    assert.equal(pickerSource.value, 'A');
     await page.chooseCreationSource('B');
     assert.equal(pickerSource.value, 'B');
     assert.equal(page.creationSource.value, 'A');
     assert.equal(voice.phase.value, 'listening');
     assert.equal(draftKey.value, 'new:P');
 
+    if (action === 'restore') {
+      page.catalogMetadata(undefined, { create: false });
+      page.startNewChat('P');
+      assert.match(notice.value, /桌面新建聊天/);
+      assert.equal(page.projectPickerOpen.value, true);
+      assert.equal(page.creationSource.value, 'A');
+      assert.equal(draftKey.value, 'new:P');
+      assert.equal(draftText.value, '原稿 片段');
+      assert.equal(voice.phase.value, 'listening');
+      assert.equal(first.aborts, 0);
+      page.catalogMetadata(undefined, { create: true });
+    }
     if (confirm) page.startNewChat('P');
     else page.projectPickerOpen.value = false;
     assert.equal(page.projectPickerOpen.value, false);
     assert.equal(page.creationSource.value, confirm ? 'B' : 'A');
     assert.equal(draftKey.value, 'new:P');
     assert.equal(draftText.value, '原稿 片段');
+    assert.equal(notice.value, '');
     assert.equal(focus.mock.callCount(), 0);
     assert.equal(first.aborts, confirm ? 1 : 0);
     if (confirm) {
@@ -242,7 +957,7 @@ test('同项目预选来源后取消仅在回焦时中止听写，确认换来�
       assert.equal(draftText.value, '原稿 补全');
     }
 
-    page[afterClose]();
+    page[pickerAfterClose]();
     assert.equal(focus.mock.callCount(), 1);
     assert.equal(first.aborts, 1);
     lateResult({ results: [[{ transcript: '回焦后迟到' }]] });
@@ -255,8 +970,47 @@ test('同项目预选来源后取消仅在回焦时中止听写，确认换来�
   }
 });
 
-test('切换到另一草稿再回原聊天时，旧会话回调不能重复插入', t => {
-  const { voice, instances, draft, setDraft, setContext } = fixture(t);
+test('新建聊天跨项目再返回原项目，旧听写不能借恢复的草稿键覆盖正文', async t => {
+  const { page, voice, instances, writes, draftKey, draftText } = newChatFixture(t);
+  voice.start();
+  const first = instances[0];
+  first.onstart();
+  const { onresult: lateResult, onerror: lateError, onend: lateEnd } = first;
+  page.startNewChat();
+  await page.chooseCreationSource('B');
+  page.startNewChat('Q');
+  assert.equal(first.aborts, 1);
+  assert.equal(draftKey.value, 'new:Q');
+  page[pickerAfterClose]();
+  draftText.value = 'Q 的正文';
+  lateResult({ results: [[{ transcript: 'P 迟到' }]] });
+  assert.equal(draftText.value, 'Q 的正文');
+
+  page.startNewChat();
+  await page.chooseCreationSource('A');
+  page.startNewChat('P');
+  assert.equal(draftKey.value, 'new:P');
+  assert.equal(draftText.value, '原稿');
+  page[pickerAfterClose]();
+  assert.equal(voice.start(), true);
+  const second = instances[1];
+  second.onstart();
+  lateResult({ results: [[{ transcript: '返回 P 后迟到' }]] });
+  lateError({ error: 'network' });
+  lateEnd();
+  assert.equal(voice.phase.value, 'listening');
+  assert.equal(voice.error.value, '');
+  second.result(0, { transcript: '新听写', isFinal: true });
+  second.onend();
+  assert.deepEqual(writes, ['原稿 新听写']);
+  assert.equal(draftText.value, '原稿 新听写');
+  assert.equal(page.drafts['new:Q'], 'Q 的正文');
+});
+
+const pendingScript = setupScript(readFileSync(new URL('../../apps/mobile/src/features/conversation/PendingInteractions.vue', import.meta.url), 'utf8'));
+
+test('切换聊天后旧回焦不打断新听写，手动编辑和返回原聊天不受迟到结果影响', async t => {
+  const { voice, instances, writes, draft, setDraft, setContext, draftKey } = contextFixture(t, 'A 初始草稿');
   voice.start();
   const first = instances[0];
   first.onstart();
@@ -265,11 +1019,31 @@ test('切换到另一草稿再回原聊天时，旧会话回调不能重复插�
   const lateEnd = first.onend;
   const lateError = first.onerror;
 
+  // A 的问题已解决，排队的回焦执行前切换到 B。
+  const restore = t.mock.fn(() => voice[focusHandler]());
+  vm.runInNewContext(selectScript(pendingScript, [], ['returnFocus']) + '\nreturnFocus()', {
+    nextTick, returnToEditor: restore, props: { get threadId() { return draftKey.value; } }, panel: ref(), active: ref(),
+  });
   setContext('chat-b');
   voice.clear();
   setDraft('B 用户输入');
+  assert.equal(voice.start(), true);
+  const other = instances[1];
+  other.onstart();
+  await nextTick();
+  assert.equal(restore.mock.callCount(), 0);
+  assert.equal(voice.phase.value, 'listening');
+  other.result(0, { transcript: '补充', isFinal: false });
+  const lateOtherResult = other.onresult;
+  voice[beforeInputHandler]();
+  setDraft(draft() + '，手动编辑');
+  lateOtherResult({ results: [[{ transcript: 'B 迟到终稿' }]] });
+  assert.equal(other.aborts, 1);
+  assert.equal(draft(), 'B 用户输入 补充，手动编辑');
+
   setContext('chat-a');
   voice.clear();
+  assert.equal(draft(), 'A 初始草稿 A 语音');
   setDraft('A 返回后的新输入');
   lateResult({ results: [[{ transcript: 'A 迟到重复' }]] });
   lateEnd();
@@ -279,36 +1053,42 @@ test('切换到另一草稿再回原聊天时，旧会话回调不能重复插�
   assert.equal(draft(), 'A 返回后的新输入');
 
   voice.start();
-  const second = instances[1];
-  second.onstart();
+  instances[2].onstart();
   lateResult({ results: [[{ transcript: '旧会话再次重复' }]] });
   assert.equal(voice.phase.value, 'listening');
   assert.equal(draft(), 'A 返回后的新输入');
+  assert.deepEqual(writes, ['A 初始草稿 A 语音', 'B 用户输入 补充']);
 });
 
+const [, showImageError, imageMessage] = app.match(/<p v-if="([^"]+)" class="image-upload-error"[^>]*>\s*\{\{([^}]+)\}\}\s*<\/p>/);
+const noticeSource = selectScript(appScript, ['voiceNotice'], []) + `
+  ({ notice: voiceNotice, imageNotice: () => (${showImageError}) ? (${imageMessage}) : '' })`;
+
 test('问题展开中止旧听写，收起回焦保留独立的语音和附件错误', async t => {
-  const panel = readFileSync(new URL('../../apps/mobile/src/features/conversation/PendingInteractions.vue', import.meta.url), 'utf8');
-  const panelScript = selectScript(setupScript(panel),
-    ['minimized', 'inactive', 'returnToEditor', 'panel', 'responseBody', 'replying'],
-    ['expand', 'canRefocusRequest', 'minimize', 'returnFocus'], ['watch([active, minimized,']);
-  const page = selectScript(appScript, ['voiceNotice'], [], ['watch(() => interactionState.value.expanded,']);
-  const imageAlert = app.match(/<p v-if="([^"]+)" class="image-upload-error"/)[1];
+  const panelScript = selectScript(pendingScript,
+    ['entry', 'draft', 'active', 'checking', 'minimized', 'inactive', 'returnToEditor', 'panel', 'responseBody', 'replying', 'requestPicker'],
+    ['expand', 'canRefocusRequest', 'minimize', 'returnFocus', 'selectRequest'],
+    ['watch([active, () => replies.threadId]', 'watch([active, minimized,']);
+  const expansionWatch = selectScript(appScript, [], [], ['watch(() => interactionState.value.expanded,']);
   assert.match(app, /<PendingInteractions\b[^>]*@state="interactionState = \$event"/);
 
   const { voice, instances, writes, draft } = fixture(t);
   const scope = effectScope();
   t.after(() => scope.stop());
   const interactionState = ref({ expanded: false, pending: false });
-  const attachments = { error: ref('图片上传失败') };
+  const attachments = { error: ref('图片过大') };
   const bindings = { computed, watch, nextTick, voice, interactionState, composerMenu: ref(true), attachments, imageErrors: false, resizeComposer() {} };
-  const notice = scope.run(() => vm.runInNewContext(page + '\nvoiceNotice', bindings));
-  const answer = ref({ requestKey: 'q', minimized: true });
+  const { notice, imageNotice } = scope.run(() => vm.runInNewContext(expansionWatch + '\n' + noticeSource, bindings));
+  const replies = reactive(new InteractionReplyState());
+  replies.sync('chat-a', ['first', 'second'].map(id => ({
+    id, turnId: 'turn', kind: 'questions', title: '问题', message: '', replySupported: true,
+    questions: [{ id, header: '', question: '补充要求？', secret: false, options: [] }],
+  })), true, true);
   const restore = t.mock.fn(() => voice[focusHandler]());
   const reopen = t.mock.fn();
   let editing = false;
-  const { expand, minimize } = scope.run(() => vm.runInNewContext(panelScript + '\n({ expand, minimize })', {
-    ref, computed, watch, nextTick, checking: ref(false), active: ref({ id: 'q', replySupported: true }),
-    draft: answer, replies: { drafts: { q: answer.value } }, reopen: ref({ focus: reopen }),
+  const { expand, minimize, selectRequest, panel: panelRef } = scope.run(() => vm.runInNewContext(panelScript + '\n({ expand, minimize, selectRequest, panel })', {
+    ref, computed, watch, nextTick, replies, reopen: ref({ focus: reopen }),
     props: { threadId: 'chat-a', composer: { captureFocus: () => editing ? restore : undefined } },
     emit(event, state) { if (event === 'state') interactionState.value = state; },
   }));
@@ -322,7 +1102,7 @@ test('问题展开中止旧听写，收起回焦保留独立的语音和附件�
   assert.equal(interactionState.value.expanded, true);
   assert.equal(first.aborts, 1);
   assert.equal(notice.value, '');
-  assert.equal(vm.runInNewContext(imageAlert, bindings), '图片上传失败');
+  assert.equal(imageNotice(), '图片过大');
   minimize();
   lateResult({ results: [[{ transcript: '收起时迟到' }]] });
   lateError({ error: 'network' });
@@ -337,6 +1117,12 @@ test('问题展开中止旧听写，收起回焦保留独立的语音和附件�
   await expand();
   editing = false;
   assert.equal(voice.start(), true);
+  instances[1].onstart();
+  await selectRequest({ target: { value: 'second' } });
+  assert.equal(replies.active.id, 'second');
+  assert.equal(interactionState.value.expanded, true);
+  assert.equal(voice.phase.value, 'listening');
+  assert.equal(instances[1].aborts, 0);
   instances[1].onerror({ error: 'not-allowed' });
   const permission = notice.value;
   assert.match(permission, /未获允许/);
@@ -347,11 +1133,151 @@ test('问题展开中止旧听写，收起回焦保留独立的语音和附件�
   lateResult({ results: [[{ transcript: '回焦后迟到' }]] });
   lateError({ error: 'network' });
   assert.equal(notice.value, permission);
-  assert.equal(vm.runInNewContext(imageAlert, bindings), '图片上传失败');
+  assert.equal(imageNotice(), '图片过大');
   attachments.error.value = '';
   assert.equal(notice.value, permission);
-  assert.equal(draft(), 'A 初始草稿 已听写');
-  assert.deepEqual(writes, ['A 初始草稿 已听写']);
+  attachments.error.value = '图片格式错误';
+  editing = true;
+  await expand();
+  editing = false;
+  assert.equal(notice.value, '');
+  assert.equal(voice.start(), true);
+  instances[2].onstart();
+  const queueEditor = {};
+  const panelDocument = { body: {}, activeElement: queueEditor };
+  const section = {
+    ownerDocument: panelDocument,
+    contains: node => node === section,
+    focus() { panelDocument.activeElement = section; },
+  };
+  panelRef.value = section;
+  minimize();
+  assert.equal(instances[2].aborts, 0);
+  await nextTick();
+  assert.equal(panelDocument.activeElement, queueEditor);
+  assert.equal(restore.mock.callCount(), 1);
+  assert.equal(instances[2].aborts, 0);
+  assert.equal(voice.phase.value, 'listening');
+  instances[2].result(0, { transcript: '队列中听写' });
+  instances[2].result(0, { transcript: '队列中听写' });
+  assert.deepEqual(writes, ['A 初始草稿 已听写', 'A 初始草稿 已听写 队列中听写']);
+  assert.equal(imageNotice(), '图片格式错误');
+
+  voice.stop();
+  instances[2].onend();
+  editing = true;
+  await expand();
+  editing = false;
+  assert.equal(voice.start(), true);
+  instances[3].onstart();
+  const { onresult: lateReopenResult, onerror: lateReopenError, onend: lateReopenEnd } = instances[3];
+  panelDocument.activeElement = panelDocument.body;
+  minimize();
+  await nextTick();
+  assert.equal(restore.mock.callCount(), 2);
+  assert.equal(instances[3].aborts, 1);
+  editing = true;
+  await expand();
+  editing = false;
+  assert.equal(voice.start(), true);
+  const reopened = instances[4];
+  reopened.onstart();
+  lateReopenResult({ results: [[{ transcript: '问题重开后的旧结果' }]] });
+  lateReopenError({ error: 'network' });
+  lateReopenEnd();
+  assert.equal(voice.phase.value, 'listening');
+  assert.match(notice.value, /正在听/);
+  reopened.result(0, { transcript: '问题重开后的新听写' });
+  reopened.result(0, { transcript: '问题重开后的新听写' });
+
+  // 听写时选图提示优先。结束后清除选图提示，回焦仍应保留上传失败的提示。
+  bindings.imageErrors = true;
+  assert.equal(imageNotice(), '图片格式错误');
+  const { onresult: afterEndResult, onerror: afterEndError } = reopened;
+  voice.stop();
+  reopened.onend();
+  assert.equal(notice.value, '');
+  attachments.error.value = '';
+  const uploadNotice = imageNotice();
+  assert.match(uploadNotice, /重试或移除/);
+  panelDocument.activeElement = panelDocument.body;
+  minimize();
+  await nextTick();
+  assert.equal(restore.mock.callCount(), 3);
+  assert.equal(reopened.aborts, 0);
+  afterEndResult({ results: [[{ transcript: '回焦后迟到的补全' }]] });
+  afterEndError({ error: 'network' });
+  assert.equal(notice.value, '');
+  assert.equal(imageNotice(), uploadNotice);
+  bindings.imageErrors = false;
+  assert.equal(imageNotice(), '');
+  assert.deepEqual(writes, [
+    'A 初始草稿 已听写',
+    'A 初始草稿 已听写 队列中听写',
+    'A 初始草稿 已听写 队列中听写 问题重开后的新听写',
+  ]);
+  assert.equal(draft(), 'A 初始草稿 已听写 队列中听写 问题重开后的新听写');
+});
+
+test('桌面窄栏菜单启动听写，工具栏变宽再变窄时各阶段只保留一个语音入口', async t => {
+  const { voice, instances } = fixture(t);
+  const controls = app.match(/<button\b[^>]*@click="[^"]*toggleVoice[^"]*"[^>]*>/g);
+  assert.equal(controls.length, 2);
+  const button = controls.find(tag => tag.includes('class="voice-button '));
+  const item = controls.find(tag => tag.includes('role="menuitem"'));
+  assert.match(button, /v-if="!voiceInMenu"/);
+  assert.match(item, /v-if="voiceInMenu"/);
+  for (const control of controls) assert.match(control, /:disabled="sending"/);
+  const menuClick = item.match(/@click="([^"]+)"/)[1];
+  const buttonClick = button.match(/@click="(\w+)"/)[1];
+  const label = button.match(/:aria-label="(\w+)"/)[1];
+
+  const source = selectScript(appScript, [
+    'toolbar', 'narrowTools', 'composerMenu', 'voiceInMenu', 'voiceButtonLabel',
+  ], ['toggleVoice'], ['watch(toolbar,']);
+  const scope = effectScope();
+  t.after(() => scope.stop());
+  let resize;
+  class ResizeObserver {
+    constructor(notify) { resize = width => notify([{ contentRect: { width } }]); }
+    observe() {}
+    disconnect() {}
+  }
+  const page = proxyRefs(scope.run(() => vm.runInNewContext(
+    source + '\n({ toolbar, narrowTools, composerMenu, voiceInMenu, voiceButtonLabel, toggleVoice })',
+    { ref, computed, watch, ResizeObserver, props: { desktopWorkspace: true }, voice, composer: ref() },
+  )));
+  page.toolbar = {};
+  await nextTick();
+  resize(360);
+  assert.equal(page.voiceInMenu, true);
+  page.composerMenu = true;
+  resize(420);
+  assert.equal(page.narrowTools, false);
+  assert.equal(page.voiceInMenu, true);
+  resize(360);
+  // 菜单点击表达式按 Vue 模板的 ref 自动解包规则执行。
+  vm.runInNewContext(menuClick, page);
+  assert.equal(page.composerMenu, false);
+
+  function checkButton(expected) {
+    for (const [width, narrow] of [[360, true], [420, false], [360, true]]) {
+      resize(width);
+      assert.equal(page.narrowTools, narrow);
+      assert.equal(page.voiceInMenu, false);
+      assert.equal(page[label], expected);
+    }
+  }
+  checkButton('取消语音启动');
+  instances[0].onstart();
+  checkButton('结束语音输入');
+  page[buttonClick]();
+  checkButton('取消语音等待');
+  instances[0].onend();
+  assert.equal(page.voiceInMenu, true);
+  resize(420);
+  assert.equal(page.voiceInMenu, false);
+  assert.equal(instances.length, 1);
 });
 
 test('主动结束等待中隐藏页面，回前台编辑不受迟到结果和超时影响', t => {
@@ -402,7 +1328,7 @@ test('主动结束等待中隐藏页面，回前台编辑不受迟到结果和�
   }
 });
 
-test('自然结束后的旧回调不能改写新听写或取消、延长新一轮停止计时', t => {
+test('旧回调不干扰新听写的停止计时，结束超时后回焦和关闭语音提示保留附件错误', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { voice, instances, writes, draft } = fixture(t);
   voice.start();
@@ -436,21 +1362,66 @@ test('自然结束后的旧回调不能改写新听写或取消、延长新一�
   assert.equal(voice.phase.value, 'stopping');
   t.mock.timers.tick(1);
   assert.equal(voice.busy.value, false);
-  assert.match(voice.error.value, /结束确认超时/);
+  const timeoutNotice = voice.error.value;
+  assert.match(timeoutNotice, /结束确认超时/);
+
+  const [, canDismiss, dismiss] = app.match(/<button v-if="([^"]+)"[^>]*class="voice-dismiss"[^>]*@click="([^"]+)"/);
+  const bindings = { computed, voice, attachments: { error: ref('图片格式错误') }, imageErrors: false };
+  const { notice, imageNotice } = vm.runInNewContext(noticeSource, bindings);
+  voice[focusHandler]();
+  assert.equal(notice.value, timeoutNotice);
+  assert.ok(vm.runInNewContext(canDismiss, bindings));
+  assert.equal(imageNotice(), '图片格式错误');
+  vm.runInNewContext(dismiss, bindings);
+  assert.equal(notice.value, '');
+  assert.equal(imageNotice(), '图片格式错误');
   assert.equal(first.aborts, 0);
   assert.equal(second.aborts, 1);
   assert.equal(draft(), 'A 初始草稿 第一段 第二段');
   assert.deepEqual(writes, ['A 初始草稿 第一段', 'A 初始草稿 第一段 第二段']);
 });
 
+test('停止等待中切换聊天、卸载或收到结束确认，释放计时与监听并保留临时稿', t => {
+  const timers = trackTransitionTimers(t);
+  for (const action of ['切换聊天', '卸载', '结束确认']) {
+    const { voice, instances, writes, draft, setContext, dispose } = contextFixture(t, 'A 初始草稿');
+    voice.start();
+    const recognition = instances[0];
+    recognition.onstart();
+    recognition.result(0, { transcript: '临时文字', isFinal: false });
+    voice.stop();
+    const { onresult: lateResult, onerror: lateError, onend: lateEnd } = recognition;
+    assert.deepEqual([...timers.values()], [5_000], action);
+
+    if (action === '切换聊天') {
+      setContext('chat-b');
+      voice.clear();
+    } else if (action === '卸载') dispose();
+    else recognition.onend();
+
+    assert.equal(timers.size, 0, action);
+    assert.equal(recognition.onstart, null, action);
+    assert.equal(recognition.onresult, null, action);
+    assert.equal(recognition.onerror, null, action);
+    assert.equal(recognition.onend, null, action);
+    lateResult({ results: [[{ transcript: '迟到终稿' }]] });
+    lateError({ error: 'network' });
+    lateEnd();
+    assert.equal(timers.size, 0, action);
+    assert.equal(recognition.aborts, action === '结束确认' ? 0 : 1, action);
+    assert.equal(voice.phase.value, 'idle', action);
+    assert.equal(voice.error.value, '', action);
+    if (action === '切换聊天') {
+      assert.equal(draft(), '', action);
+      setContext('chat-a');
+    }
+    assert.equal(draft(), 'A 初始草稿 临时文字', action);
+    assert.deepEqual(writes, ['A 初始草稿 临时文字'], action);
+  }
+});
+
 test('停止中权限失败清除计时，旧回调不重复写稿或取消重试的启动计时', t => {
-  // 超时回调本身会忽略旧会话，直接检查计时器是否已被清除。
-  const timers = new Map();
-  t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
-    timers.set(callback, delay);
-    return callback;
-  });
-  t.mock.method(globalThis, 'clearTimeout', timer => timers.delete(timer));
+  const timers = trackTransitionTimers(t);
   const { voice, instances, writes, draft } = fixture(t);
   voice.start();
   const recognition = instances[0];

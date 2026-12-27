@@ -529,10 +529,7 @@ const draftText = computed({
 const voice = useVoiceInput({
   contextKey: () => draftKey.value,
   readDraft: () => draftText.value,
-  writeDraft: (text) => {
-    draftText.value = text;
-    void nextTick(resizeComposer);
-  },
+  writeDraft: (text) => { draftText.value = text; },
 });
 function resolveLoadedItem(item: ThreadItem) {
   return conversationHistory.loadedItem(selectedId.value, item);

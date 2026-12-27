@@ -45,12 +45,12 @@ export function useVoiceInput(options: {
   let session: {
     recognition: Recognition;
     context: string;
-    baseDraft?: string;
+    draftPrefix?: string;
     resultParts: string[];
     resultFinal: boolean[];
     stableText: string;
     stableCount: number;
-    lastWrittenDraft?: string;
+    lastWrittenTranscript?: string;
   } | null = null;
   let transitionTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -62,21 +62,20 @@ export function useVoiceInput(options: {
   }
 
   function cancel() {
+    const current = session;
+    if (!current) return;
     clearTimeout(transitionTimer);
     transitionTimer = undefined;
-    const current = session;
     session = null;
     phase.value = 'idle';
-    if (current) {
-      releaseRecognition(current.recognition);
-      try { current.recognition.abort(); }
-      catch { /* 已结束的识别不需要再次中止。 */ }
-    }
+    releaseRecognition(current.recognition);
+    try { current.recognition.abort(); }
+    catch { /* 已结束的识别不需要再次中止。 */ }
   }
 
   function clear() {
     cancel();
-    error.value = '';
+    if (error.value) error.value = '';
   }
 
   function waitForTransition() {
@@ -179,10 +178,15 @@ export function useVoiceInput(options: {
         // 结果列表包含全部片段，按 resultIndex 只读取变化部分并替换临时转写。
         const text = readTranscript(current, event);
         if (!text) return;
-        // 旧发送回执可能在听写启动后清稿，首个非空结果才固定本轮正文。
-        current.baseDraft ??= options.readDraft();
-        const separator = current.baseDraft && !/\s$/.test(current.baseDraft) ? ' ' : '';
-        const nextDraft = current.baseDraft + separator + text;
+        // 本轮原稿固定，听写中重复片段无需拼回全文。停止时仍要对照实际草稿判断是否续期。
+        const repeated = text === current.lastWrittenTranscript;
+        if (repeated && phase.value === 'listening') return;
+        // 旧发送回执可能在听写启动后清稿，首个非空结果才固定正文和分隔符。
+        if (current.draftPrefix === undefined) {
+          const draft = options.readDraft();
+          current.draftPrefix = draft && !/\s$/.test(draft) ? draft + ' ' : draft;
+        }
+        const nextDraft = current.draftPrefix + text;
         if (phase.value === 'starting') {
           clearTimeout(transitionTimer);
           transitionTimer = undefined;
@@ -191,9 +195,8 @@ export function useVoiceInput(options: {
           // 停止后的结果仍可能分批送达，有进展时继续等待最终确认。
           waitForTransition();
         }
-        // 浏览器可能重复发送同一临时片段，保持状态推进但跳过无变化的草稿写回。
-        if (nextDraft === current.lastWrittenDraft) return;
-        current.lastWrittenDraft = nextDraft;
+        if (repeated) return;
+        current.lastWrittenTranscript = text;
         options.writeDraft(nextDraft);
       };
       recognition.onerror = (event) => {

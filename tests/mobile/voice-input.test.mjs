@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { computed, effectScope } from 'vue';
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
+import { trackTransitionTimers } from '../fixtures/voice-input.mjs';
 
 function fixture(t, options = {}) {
   let context = 'chat-a';
@@ -45,6 +46,13 @@ function fixture(t, options = {}) {
   return { voice, instances, writes, draft: () => draft, setDraft: value => { draft = value; }, changeContext: () => { context = 'chat-b'; }, setContext: value => { context = value; }, dispose: () => scope.stop() };
 }
 
+function assertListenersReleased(recognition) {
+  assert.equal(recognition.onstart, null);
+  assert.equal(recognition.onresult, null);
+  assert.equal(recognition.onerror, null);
+  assert.equal(recognition.onend, null);
+}
+
 test('语音临时结果整体替换，保留原草稿并避免重复片段', (t) => {
   const { voice, instances, draft } = fixture(t);
   assert.equal(voice.start(), true);
@@ -64,8 +72,9 @@ test('语音临时结果整体替换，保留原草稿并避免重复片段', (t
   assert.equal(draft(), '原有草稿 打开页面查看结果。');
 });
 
-test('重复识别结果只写回一次，停止后的重复结果不改变终态草稿', (t) => {
-  const { voice, instances, writes, draft } = fixture(t);
+test('重复识别结果只写回一次，停止后按实际草稿续期且不覆盖新稿', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { voice, instances, writes, draft, setDraft } = fixture(t);
   voice.start();
   const recognition = instances[0];
   recognition.onstart();
@@ -75,10 +84,16 @@ test('重复识别结果只写回一次，停止后的重复结果不改变终�
 
   voice.stop();
   recognition.result('重复片段');
+  assert.equal(draft(), '原有草稿 重复片段');
+  t.mock.timers.tick(4_000);
+  setDraft('更新后的正文');
+  recognition.result('重复片段');
+  t.mock.timers.tick(1_000);
+  assert.equal(voice.phase.value, 'stopping');
   recognition.onend();
   assert.equal(voice.busy.value, false);
   assert.deepEqual(writes, ['原有草稿 重复片段']);
-  assert.equal(draft(), '原有草稿 重复片段');
+  assert.equal(draft(), '更新后的正文');
 });
 
 test('连续识别按变化索引保留最终片段，避免重新读取未变化历史', (t) => {
@@ -109,6 +124,48 @@ test('连续识别按变化索引保留最终片段，避免重新读取未变�
     { transcript: '查看结果', isFinal: true },
   );
   assert.equal(draft(), '原有草稿 打开页面查看结果');
+});
+
+test('稳定前缀后的临时片段缩短再整体修订，旧尾部不残留且重复快照不重写', t => {
+  const { voice, instances, draft, writes } = fixture(t);
+  voice.start();
+  const recognition = instances[0];
+  recognition.onstart();
+  const retained = [
+    { transcript: '打开', isFinal: true },
+    { transcript: '项目', isFinal: false },
+  ];
+  recognition.resultAt(0, ...retained, { transcript: '设置', isFinal: false });
+  recognition.resultAt(retained.length, ...retained);
+  assert.equal(draft(), '原有草稿 打开项目');
+  recognition.resultAt(retained.length, ...retained);
+
+  recognition.result('查看', '日志');
+  assert.equal(draft(), '原有草稿 查看日志');
+  recognition.result('查看', '日志');
+  assert.deepEqual(writes, [
+    '原有草稿 打开项目设置',
+    '原有草稿 打开项目',
+    '原有草稿 查看日志',
+  ]);
+});
+
+test('变化索引回退修订已缓存的临时片段，再次追加时只保留修订后的前缀', t => {
+  const { voice, instances, writes } = fixture(t);
+  voice.start();
+  const recognition = instances[0];
+  recognition.onstart();
+  const prefix = { transcript: '查看', isFinal: true };
+  recognition.resultAt(0, prefix, '今天');
+  recognition.resultAt(2, prefix, '今天', '的日志');
+  recognition.resultAt(1, prefix, '昨天', '的日志');
+  recognition.resultAt(3, prefix, '昨天', '的日志', '详情');
+  assert.deepEqual(writes, [
+    '原有草稿 查看今天',
+    '原有草稿 查看今天的日志',
+    '原有草稿 查看昨天的日志',
+    '原有草稿 查看昨天的日志详情',
+  ]);
 });
 
 test('重复开始不会并发录音，取消后旧回调不能覆盖新对话', (t) => {
@@ -210,24 +267,45 @@ test('不支持的浏览器和启动异常不影响文字输入', (t) => {
   assert.equal(unsupported.voice.start(), false);
   assert.match(unsupported.voice.error.value, /键盘/);
   assert.equal(unsupported.draft(), '原有草稿');
-  const failed = fixture(t, { startThrows: true });
-  assert.equal(failed.voice.start(), false);
-  assert.equal(failed.voice.busy.value, false);
-  assert.match(failed.voice.error.value, /未能启动/);
+
+  const timers = trackTransitionTimers(t);
+  const options = { startThrows: true };
+  const { voice, instances, draft, writes, setDraft } = fixture(t, options);
+  assert.equal(voice.start(), false);
+  assert.equal(voice.busy.value, false);
+  assert.match(voice.error.value, /未能启动/);
+  assert.equal(timers.size, 0);
+  const failed = instances[0];
+  assert.equal(failed.aborted, true);
+  assertListenersReleased(failed);
+  assert.equal(draft(), '原有草稿');
+  assert.deepEqual(writes, []);
+
+  setDraft('手动补写');
+  options.startThrows = false;
+  assert.equal(voice.start(), true);
+  assert.equal(voice.error.value, '');
+  assert.deepEqual([...timers.values()], [15_000]);
+  instances[1].result('重试成功');
+  assert.equal(timers.size, 0);
+  assert.equal(draft(), '手动补写 重试成功');
+  assert.deepEqual(writes, ['手动补写 重试成功']);
 });
 
+const app = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8');
+const toggle = app.match(/^function toggleVoice\(\) \{[\s\S]*?^\}/m)[0];
+const voiceButton = app.match(/<button\b[^>]*v-if="!voiceInMenu"[^>]*>/)[0];
+const voiceClickHandler = voiceButton.match(/@click="(\w+)"/)[1];
+
 test('语音按钮和窄栏菜单同步启动失败后回焦保留提示，手动编辑只清语音错误', t => {
-  const app = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8');
-  const toggle = app.match(/^function toggleVoice\(\) \{[\s\S]*?^\}/m)[0];
   const notice = app.match(/^const voiceNotice = [\s\S]*?;/m)[0];
-  const button = app.match(/<button\b[^>]*v-if="!voiceInMenu"[^>]*@click="(\w+)"/)[1];
   const menu = app.match(/<button\b[^>]*v-if="voiceInMenu"[^>]*@click="([^"]+)"/)[1];
   const editor = app.match(/<PlainTextInput\b[^>]*ref="composer"[^>]*>/)[0];
   const focusHandler = editor.match(/@focus="voice\.(\w+)"/)[1];
   const beforeInput = editor.match(/@beforeinput="voice\.(\w+)"/)[1];
 
   for (const [click, options, expected] of [
-    [button + '()', { unsupported: true }, /不支持/],
+    [voiceClickHandler + '()', { unsupported: true }, /不支持/],
     [menu, { startThrows: true }, /未能启动/],
     [menu, { onStart: recognition => recognition.onerror({ error: 'network' }) }, /连接失败/],
   ]) {
@@ -263,6 +341,41 @@ test('语音按钮和窄栏菜单同步启动失败后回焦保留提示，手�
   assert.equal(voice.busy.value, false);
   lateResult({ results: [[{ transcript: '迟到补全' }]] });
   assert.equal(draft(), '原有草稿 已识别');
+});
+
+test('结束听写后再次点击语音按钮取消等待，保留最后补全且不重复停止', t => {
+  const timers = trackTransitionTimers(t);
+  const onStop = t.mock.fn();
+  const { voice, instances, writes, draft } = fixture(t, { onStop });
+  const labelSource = app.match(/^const voiceButtonLabel = [\s\S]*?;/m)[0];
+  const labelBinding = voiceButton.match(/:aria-label="(\w+)"/)[1];
+  const { click, label } = vm.runInNewContext(
+    [toggle, labelSource, `({ click: ${voiceClickHandler}, label: ${labelBinding} })`].join('\n'),
+    { voice, computed, composer: { value: { blur() {} } } },
+  );
+
+  click();
+  const recognition = instances[0];
+  recognition.result('临时文字');
+  assert.equal(label.value, '结束语音输入');
+  click();
+  assert.equal(onStop.mock.callCount(), 1);
+  assert.equal(label.value, '取消语音等待');
+  recognition.result('最后补全');
+  const lateResult = recognition.onresult;
+  assert.deepEqual([...timers.values()], [5_000]);
+
+  click();
+  assert.equal(onStop.mock.callCount(), 1);
+  assert.equal(recognition.aborted, true);
+  assertListenersReleased(recognition);
+  assert.equal(timers.size, 0);
+  assert.equal(label.value, '语音输入');
+  lateResult({ results: [[{ transcript: '取消后迟到' }]] });
+  assert.equal(voice.busy.value, false);
+  assert.equal(voice.error.value, '');
+  assert.equal(draft(), '原有草稿 最后补全');
+  assert.deepEqual(writes, ['原有草稿 临时文字', '原有草稿 最后补全']);
 });
 
 test('启动没有任何回调时释放输入，保留草稿，迟到回调不能影响重试', (t) => {
@@ -361,6 +474,47 @@ test('同步开始、结束与错误回调不会遗留计时器或误报启动�
   assert.match(failed.voice.error.value, /连接失败/);
 });
 
+test('停止识别同步抛错时释放计时与监听，保留临时稿且旧回调不干扰立即重试', t => {
+  const timers = trackTransitionTimers(t);
+  let timersAtStop;
+  const { voice, instances, writes, draft } = fixture(t, {
+    onStop() {
+      timersAtStop = [...timers.values()];
+      throw new Error('stop failed');
+    },
+  });
+  voice.start();
+  const first = instances[0];
+  first.onstart();
+  first.resultAt(0, { transcript: '临时文字', isFinal: false });
+  const { onstart: lateStart, onresult: lateResult, onerror: lateError, onend: lateEnd } = first;
+  voice.stop();
+
+  assert.deepEqual(timersAtStop, [5_000]);
+  assert.equal(timers.size, 0);
+  assert.equal(voice.phase.value, 'idle');
+  assert.equal(first.aborted, true);
+  assertListenersReleased(first);
+  assert.equal(draft(), '原有草稿 临时文字');
+
+  assert.equal(voice.start(), true);
+  const [retryTimer] = timers.keys();
+  lateStart();
+  lateResult({ results: [[{ transcript: '迟到终稿' }]] });
+  lateError({ error: 'network' });
+  lateEnd();
+  assert.deepEqual([...timers], [[retryTimer, 15_000]]);
+  assert.equal(voice.phase.value, 'starting');
+  assert.equal(voice.error.value, '');
+  assert.deepEqual(writes, ['原有草稿 临时文字']);
+
+  instances[1].result('接着说');
+  assert.equal(voice.phase.value, 'listening');
+  assert.equal(timers.size, 0);
+  assert.equal(draft(), '原有草稿 临时文字 接着说');
+  assert.deepEqual(writes, ['原有草稿 临时文字', '原有草稿 临时文字 接着说']);
+});
+
 test('自然结束后释放识别监听，迟到回调不会再次写入草稿', (t) => {
   const { voice, instances, draft } = fixture(t);
   voice.start();
@@ -370,10 +524,7 @@ test('自然结束后释放识别监听，迟到回调不会再次写入草稿',
   recognition.result('已完成');
   recognition.onend();
   assert.equal(voice.busy.value, false);
-  assert.equal(recognition.onstart, null);
-  assert.equal(recognition.onresult, null);
-  assert.equal(recognition.onerror, null);
-  assert.equal(recognition.onend, null);
+  assertListenersReleased(recognition);
   lateResult({ results: [[{ transcript: '迟到文字' }]] });
   assert.equal(draft(), '原有草稿 已完成');
 });
