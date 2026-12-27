@@ -12,8 +12,13 @@ import { RelayConnection } from '../../apps/mobile/src/features/relay/connection
 import { useDesktopAccess } from '../../apps/mobile/src/features/relay/useDesktopAccess.ts';
 import { useRelayLatency } from '../../apps/mobile/src/features/relay/useRelayLatency.ts';
 
-const source = fs.readFileSync(new URL('../../apps/mobile/src/features/relay/RelayHome.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
-const ast = ts.createSourceFile('RelayHome.ts', source, ts.ScriptTarget.Latest, true);
+function relayScriptAst(component) {
+  const source = fs.readFileSync(new URL(`../../apps/mobile/src/features/relay/${component}.vue`, import.meta.url), 'utf8');
+  const script = source.split('<script setup lang="ts">')[1].split('</script>')[0];
+  return ts.createSourceFile(`${component}.ts`, script, ts.ScriptTarget.Latest, true);
+}
+
+const ast = relayScriptAst('RelayHome');
 const methods = ['initialize', 'retryInitialization', 'updateVisibility', 'attachDesktop', 'switchRemote', 'choose', 'directoryUrl', 'closePicker', 'openPicker', 'notifiedThreadOpened',
   'selectDesktop', 'scanForDesktop', 'closeScan', 'resetPairingTarget', 'incomingLink', 'add', 'removeFromAccount', 'signOut'];
 const actionsSource = stripTypeScriptTypes(ast.statements.filter(node => ts.isFunctionDeclaration(node) ? methods.includes(node.name?.text)
@@ -26,8 +31,7 @@ const latencySource = stripTypeScriptTypes(ast.statements.filter(node => ts.isVa
 const accountWatch = stripTypeScriptTypes(ast.statements.filter(node => ts.isFunctionDeclaration(node) ? ['canReadDirectory', 'signOut', 'directoryUrl'].includes(node.name?.text)
   : ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && node.expression.expression.getText(ast) === 'watch'
     && node.getText(ast).includes('readAccount(')).map(node => node.getText(ast)).join('\n'));
-const pickerSource = fs.readFileSync(new URL('../../apps/mobile/src/features/relay/DesktopPicker.vue', import.meta.url), 'utf8');
-const pickerAst = ts.createSourceFile('DesktopPicker.ts', pickerSource, ts.ScriptTarget.Latest, true);
+const pickerAst = relayScriptAst('DesktopPicker');
 const pickerActions = stripTypeScriptTypes(pickerAst.statements.filter(node => {
   if (ts.isVariableStatement(node)) return !['props', 'emit'].includes(node.declarationList.declarations[0].name.getText(pickerAst));
   if (ts.isFunctionDeclaration(node)) return ['cancelRetry', 'refresh', 'receive'].includes(node.name?.text);
