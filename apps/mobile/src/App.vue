@@ -144,12 +144,17 @@ const normalProjectId = ref(previousNavigation?.normalProjectId || '');
 const archivedProjectId = ref(previousNavigation?.archivedProjectId || '');
 const filterProjectId = computed({ get: () => archivedCatalog.value ? archivedProjectId.value : normalProjectId.value,
   set: (id: string) => { if (archivedCatalog.value) archivedProjectId.value = id; else normalProjectId.value = id; } });
-const filterProject = computed(() => projects.value.find(project => project.projectId === filterProjectId.value));
+const filterProject = computed(() => {
+  const id = filterProjectId.value;
+  if (!id || id === '__unassigned__') return;
+  return projects.value.find(project => project.projectId === id);
+});
 const filterOpen = ref(false);
 const projectQuery = ref('');
 const filterProjects = computed(() => {
   const query = projectQuery.value.trim().toLowerCase();
   const list = projectPickerOpen.value ? creationProjects.value : projects.value;
+  if (!query) return list;
   return list.filter(project => project.label.toLowerCase().includes(query) || project.path.toLowerCase().includes(query));
 });
 const managementOpen = ref(false);
