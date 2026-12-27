@@ -160,15 +160,15 @@ test('发送清稿只回收已发送图片的预览，剩余图片在卸载时�
   await assert.rejects(readBlob(second.previewUrl), TypeError);
 });
 
-test('上传失败保留预览并可重试，切换对话不串附件，删除会取消未完成请求', async (t) => {
+test('上传失败保留预览，连续重试只上传一次，切换对话不串附件，删除会取消未完成请求', async (t) => {
   let attempts = 0;
-  let complete;
+  let upload = Promise.withResolvers();
   let signal;
   const { attachments, key } = fixture(t, (_url, options) => {
     attempts++;
     if (attempts === 1) return Promise.resolve(Response.json({ message: '上传失败，请重试' }, { status: 503 }));
     signal = options.signal;
-    return new Promise(resolve => { complete = () => resolve(Response.json(image())); });
+    return upload.promise.then(() => Response.json(image()));
   });
   await attachments.add([photo()]);
   assert.equal(attachments.images.value[0].status, 'error');
@@ -176,23 +176,66 @@ test('上传失败保留预览并可重试，切换对话不串附件，删除�
   assert.match(attachments.images.value[0].error, /上传失败/);
   const uploadId = attachments.images.value[0].id;
   const retry = attachments.retry(uploadId);
+  const repeated = attachments.retry(uploadId);
+  const attemptsWhilePending = attempts;
   assert.equal(attachments.uploading.value, true);
   key.value = 'chat-b';
   assert.equal(attachments.uploading.value, false);
   assert.equal(attachments.hasPendingUploads.value, true);
-  complete();
-  await retry;
+  upload.resolve();
+  await Promise.all([retry, repeated]);
+  assert.equal(attemptsWhilePending, 2);
+  assert.equal(attempts, 2);
   assert.equal(attachments.images.value.length, 0);
   key.value = 'chat-a';
-  assert.equal(attachments.images.value[0].status, 'ready');
+  assert.equal(attachments.images.value.length, 1);
+  assert.deepEqual(attachments.readyImages(), [image()]);
   assert.equal(attachments.hasPendingUploads.value, false);
+  upload = Promise.withResolvers();
   const pending = attachments.add([photo()]);
   const last = attachments.images.value.at(-1);
   attachments.remove(last.id);
   assert.equal(signal.aborted, true);
-  complete();
+  upload.resolve();
   await pending;
   assert.equal(attachments.images.value.length, 1);
+});
+
+test('首张上传时移除待传的第二张，切稿后其余图片仍按原序上传并留在原稿', async t => {
+  const readBlob = globalThis.fetch;
+  const files = [photo(), photo(), photo(), photo()];
+  const firstUpload = Promise.withResolvers();
+  const uploads = [];
+  const { attachments, key, saved } = fixture(t, async (_url, { body }) => {
+    const letter = 'abcd'[files.indexOf(body)];
+    uploads.push(letter);
+    if (letter === 'a') await firstUpload.promise;
+    return Response.json(image(letter));
+  });
+
+  const pending = attachments.add(files);
+  assert.equal(attachments.images.value.length, 4);
+  assert.deepEqual(uploads, ['a']);
+  const [first, removed, third, fourth] = attachments.images.value;
+  const keptPreviews = [first.previewUrl, third.previewUrl, fourth.previewUrl];
+  const removedPreview = removed.previewUrl;
+  assert.match(removedPreview, /^blob:/);
+  assert.equal((await readBlob(removedPreview)).status, 200);
+  attachments.remove(removed.id);
+  await assert.rejects(readBlob(removedPreview), TypeError);
+  key.value = 'chat-b';
+  assert.deepEqual(uploads, ['a']);
+  firstUpload.resolve();
+  await pending;
+
+  assert.deepEqual(uploads, ['a', 'c', 'd']);
+  assert.deepEqual(attachments.images.value, []);
+  key.value = 'chat-a';
+  assert.deepEqual(attachments.images.value.map(entry => entry.previewUrl), keptPreviews);
+  for (const url of keptPreviews) assert.equal((await readBlob(url)).status, 200);
+  const expected = [image('a'), image('c'), image('d')];
+  assert.deepEqual(attachments.readyImages(), expected);
+  assert.deepEqual(JSON.parse(saved.get('codex-mobile-image-drafts')), { 'chat-a': expected });
 });
 
 test('退出清理各稿选图提示和图片，取消后台重试、当前和后续上传', async t => {
