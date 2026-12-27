@@ -61,17 +61,17 @@ const current = computed(() => {
 });
 const matchMessage = computed(() => {
   if (!open.value) return;
-  const keyword = query.value.trim().toLowerCase();
-  // 只保留当前查询。未变化的正文行沿用上次命中或未命中结果，流式追加不再扫描旧正文。
-  const matches = new WeakMap<NavigationRows[number], SearchResult | null>();
-  return (row: NavigationRows[number]) => {
+  // 换词时复用未变行的小写正文，每行只留当前词的结果。关闭查找后整张表随匹配函数释放。
+  const matches = new WeakMap<NavigationRows[number], { keyword: string; lowercase: string | undefined; result: SearchResult | null }>();
+  return (row: NavigationRows[number], keyword: string) => {
     const cached = matches.get(row);
-    if (cached !== undefined) return cached;
-    const hit = keyword ? row.text.toLowerCase().indexOf(keyword) : 0;
+    if (cached?.keyword === keyword) return cached.result;
+    const lowercase = keyword ? cached?.lowercase ?? row.text.toLowerCase() : undefined;
+    const hit = lowercase?.indexOf(keyword) ?? 0;
     const start = Math.max(0, hit - 18);
     const result = hit < 0 ? null : { ...row, before: (start ? '…' : '') + row.text.slice(start, hit),
       match: row.text.slice(hit, hit + keyword.length), after: row.text.slice(hit + keyword.length, hit + keyword.length + 120) };
-    matches.set(row, result);
+    matches.set(row, { keyword, lowercase, result });
     return result;
   };
 });
@@ -79,9 +79,10 @@ const results = computed<SearchResult[]>(previous => {
   const messages = rows.value;
   const match = matchMessage.value;
   if (!match) return [];
+  const keyword = query.value.trim().toLowerCase();
   const list: SearchResult[] = [];
   for (let index = messages.length - 1; index >= 0; index--) {
-    const result = match(messages[index]!);
+    const result = match(messages[index]!, keyword);
     if (result) list.push(result);
   }
   return previous?.length === list.length && list.every((row, index) => row === previous[index]) ? previous : list;

@@ -141,6 +141,55 @@ function trackTextReads(nav, turnId) {
   return reread;
 }
 
+test('逐字查找多条长回复时复用小写正文，按原文高亮，等长更正后重新匹配', async t => {
+  const { props, nav } = fixture(t);
+  const prefix = '甲A'.repeat(174_997);
+  const reply = (id, end) => ({ id, type: 'agentMessage', text: prefix + end });
+  const history = { id: 'old', items: [reply('a', 'ABCD01'), reply('b', 'ABCD02')] };
+  const latest = { id: 'latest', items: [reply('c', 'RePlY!')] };
+  props.turns = [history, latest];
+  await nav.find();
+  // 未命中行无需截取摘录，读取原文只发生在转小写时。
+  const reads = trackTextReads(nav, history.id);
+  for (const word of ['r', 're', 'rep', 'repl', 'reply']) {
+    nav.query.value = word;
+    await vue.nextTick();
+    assert.deepEqual(nav.results.value.map(row => row.match), ['RePlY'.slice(0, word.length)]);
+  }
+  assert.deepEqual(reads, ['b', 'a']);
+  assert.equal(nav.results.value[0].after, '!');
+
+  props.turns = [{ ...history, items: [reply('a', 'REPLY?'), history.items[1]] }, latest];
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value.map(row => [row.rowId, row.match, row.after]), [['c', 'RePlY', '!'], ['a', 'REPLY', '?']]);
+});
+
+test('切到我的提问后只查提问，关闭时释放桌面刻度仍在使用的行的小写正文', async t => {
+  const { props, nav } = fixture(t, true);
+  props.turns = [{ id: 'turn', items: [
+    { id: 'q', type: 'userMessage', content: [{ type: 'text', text: 'QUESTION' }] },
+    { id: 'a', type: 'agentMessage', text: 'REPLY' },
+  ] }];
+  await nav.find();
+  nav.query.value = 'rep';
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value.map(row => row.rowId), ['a']);
+  nav.all.value = false;
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value, []);
+  const question = nav.rows.value[0];
+  const reads = trackTextReads(nav, 'turn');
+  nav.query.value = 'reply';
+  await vue.nextTick();
+  assert.deepEqual(reads, []);
+  nav.close();
+  await vue.nextTick();
+  assert.equal(nav.prompts.value[0], question);
+  await nav.find(true);
+  assert.equal(nav.rows.value[0], question);
+  assert.deepEqual(reads, ['q']);
+});
+
 test('流式尾轮未命中时保留结果列表，命中后只增加新摘录，换词或补齐旧详情重新匹配', async t => {
   const { props, nav, details } = fixture(t);
   const old = { id: 'old', items: [message('a'), message('b')] };
