@@ -37,6 +37,10 @@ const label = computed(() => props.newThread ? previewLabel.value || '桌面默�
   : props.thread?.permissionProfile === ':workspace' || (!props.thread?.permissionProfile && props.thread?.permissionMode === 'workspaceWrite') ? '工作区访问' : '访问权限');
 
 watch([() => props.thread?.id, () => props.newThread], () => { open.value = false; });
+// 回焦到应用、关闭或入口时，同一次长按不能再次触发按钮。
+function preventRepeatedEnter(event: KeyboardEvent) {
+  if (event.repeat) event.preventDefault();
+}
 function activateTrigger(event: MouseEvent) {
   if (saving.value) return;
   (event.currentTarget as HTMLButtonElement).focus({ preventScroll: true });
@@ -103,14 +107,14 @@ async function apply() {
 
 <template>
   <button v-if="!desktop" type="button" class="permission-control permission-indicator" :class="{ 'full-access': fullAccess }" :disabled="(!newThread && !thread) || !connected" :aria-label="'访问权限：' + label" :title="'访问权限：' + label" aria-haspopup="dialog" :aria-expanded="!!presented"
-    @click="activateTrigger"><Warning v-if="fullAccess" /><Lock v-else /><span>{{ label }}</span></button>
+    @keydown.enter="preventRepeatedEnter" @click="activateTrigger"><Warning v-if="fullAccess" /><Lock v-else /><span>{{ label }}</span></button>
   <component :is="desktop ? DesktopComposerPopover : NativeSheet" :open="open" :labelledby="titleId" :dismissible="!saving"
     v-bind="desktop ? {} : { panelClass: 'settings-modal', style: '--sheet-width: 420px' }"
     @open="open = true" @close="open = false" @after-close="presented = null">
     <template #trigger>
-      <button type="button" class="permission-control permission-indicator" :class="{ 'full-access': fullAccess }" :disabled="(!newThread && !thread) || !connected" :aria-label="'访问权限：' + label" :title="'访问权限：' + label" @click="activateTrigger"><Warning v-if="fullAccess" /><Lock v-else /><span>{{ label }}</span></button>
+      <button type="button" class="permission-control permission-indicator" :class="{ 'full-access': fullAccess }" :disabled="(!newThread && !thread) || !connected" :aria-label="'访问权限：' + label" :title="'访问权限：' + label" @keydown.enter="preventRepeatedEnter" @click="activateTrigger"><Warning v-if="fullAccess" /><Lock v-else /><span>{{ label }}</span></button>
     </template>
-      <section ref="panel" :tabindex="saving ? 0 : -1">
+      <section ref="panel" :tabindex="saving ? 0 : -1" @keydown.enter="preventRepeatedEnter">
         <header class="modal-heading"><h2 :id="titleId">访问权限</h2><button ref="closeButton" class="icon-button" type="button" aria-label="关闭访问权限" :disabled="saving" @click="open = false"><Close /></button></header>
         <template v-if="presented === 'defaults' || readOnly">
           <p v-if="!desktop" class="permission-description">{{ newThread ? '新对话使用桌面默认权限。' : '手机沿用当前对话的桌面权限。' }}{{ editable === false ? '当前连接不支持修改权限，请在桌面调整。' : '创建后可在这里调整。' }}</p>

@@ -156,10 +156,19 @@ async function checkSettingsRetry(page, desktop) {
 
   // 只读说明打开后恢复修改能力，原面板应读取当前权限并提供重试。
   const permissionTrigger = page.locator('.composer .permission-control');
+  const closePermission = page.getByRole('button', { name: '关闭访问权限' });
   const unavailable = page.locator('.permission-description').filter({ hasText: /不支持修改权限|请在官方 Codex 调整权限/ });
   capabilities.settings = false; publish();
   try {
     await permissionTrigger.press('Enter');
+    await unavailable.waitFor();
+    await closePermission.focus();
+    await page.keyboard.down('Enter');
+    await page.locator('.composer .permission-control:focus[aria-expanded="false"]').waitFor();
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    assert.equal(await permissionTrigger.getAttribute('aria-expanded'), 'false', '长按关闭后不重新打开权限面板');
+    await page.keyboard.press('Enter');
     await unavailable.waitFor();
     if (desktop) {
       await permissionTrigger.click();
@@ -172,8 +181,18 @@ async function checkSettingsRetry(page, desktop) {
     await page.route(settings, fail, { times: 1 });
   } finally { capabilities.settings = true; publish(); }
   const retryPermission = page.getByRole('button', { name: '重新读取权限' });
-  await retryPermission.press('Enter');
+  const permissionMethods = [];
+  const recordPermission = request => {
+    if (new URL(request.url()).pathname === '/api/threads/' + thread.id + '/settings') permissionMethods.push(request.method());
+  };
+  await retryPermission.focus();
+  page.on('request', recordPermission);
+  await page.keyboard.down('Enter');
   await page.locator('.permission-choice input:checked:enabled').waitFor();
+  assert.ok(await closePermission.evaluate(button => button === document.activeElement));
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  assert.ok(await closePermission.evaluate(button => button === document.activeElement), '按住重读的 Enter 不误关面板');
   await page.keyboard.press('Tab');
   await page.locator('.permission-choice input:checked:focus').waitFor();
   await page.keyboard.press('ArrowUp');
@@ -182,26 +201,33 @@ async function checkSettingsRetry(page, desktop) {
   const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
   const focusedApply = page.locator('.permission-apply:focus:enabled');
   const saveError = page.getByRole('alert').filter({ hasText: '合成设置请求失败' });
-  async function rejectPermissionSave(whilePending) {
+  async function rejectPermissionSave(whilePending, afterFailure) {
     await page.keyboard.press('Tab');
     await focusedApply.waitFor();
     const pending = Promise.withResolvers();
     await page.route(settings, async route => { await pending.promise; await fail(route); }, { times: 1 });
     try {
-      await page.keyboard.press('Enter');
+      await page.keyboard.down('Enter');
       await page.getByRole('button', { name: '正在应用…', disabled: true }).waitFor();
       assert.equal(await saveError.count(), 0, '保存时清除上次错误');
       await whilePending();
     } finally { pending.resolve(); }
     await saveError.waitFor();
+    await afterFailure?.();
+    await page.keyboard.up('Enter');
   }
   await rejectPermissionSave(async () => {
     if (desktop) await permissionTrigger.click();
     await page.keyboard.press('Escape');
     assert.equal(await permissionTrigger.getAttribute('aria-expanded'), 'true');
     assert.equal(await page.locator('section:focus-within > form .permission-apply:disabled').count(), 1);
+  }, async () => {
+    await focusedApply.waitFor();
+    await page.keyboard.down('Enter');
   });
-  await focusedApply.waitFor();
+  assert.equal(await focusedApply.count(), 1, '保存失败回焦后按住 Enter 不重发');
+  page.off('request', recordPermission);
+  assert.deepEqual(permissionMethods, ['GET', 'POST']);
   await page.keyboard.press('Shift+Tab');
   assert.equal(await selected.evaluate(input => input === document.activeElement), true);
   if (desktop) {
