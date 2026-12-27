@@ -578,11 +578,13 @@ pub fn text_append(previous: &Value, item: &Value, min_offset: usize) -> Option<
     if offset < min_offset || after.len() <= before.len() || !after.starts_with(before) {
         return None;
     }
-    let mut old = previous.clone();
-    let mut new = item.clone();
-    old.as_object_mut()?.shift_remove("text");
-    new.as_object_mut()?.shift_remove("text");
-    (old == new).then(|| json!({"itemId":item["id"],"offset":offset,"text":&after[before.len()..]}))
+    let old = previous.as_object()?;
+    let new = item.as_object()?;
+    let same_fields = old.len() == new.len()
+        && old
+            .iter()
+            .all(|(key, value)| key == "text" || new.get(key) == Some(value));
+    same_fields.then(|| json!({"itemId":item["id"],"offset":offset,"text":&after[before.len()..]}))
 }
 
 #[cfg(test)]
@@ -623,6 +625,22 @@ mod window_tests {
     }
 
     #[test]
+    fn text_append_ignores_field_order_but_distinguishes_missing_and_null() {
+        let mut previous =
+            json!({"id":"answer","type":"agentMessage","text":"中🙂","phase":"commentary"});
+        let mut item =
+            json!({"phase":"commentary","text":"中🙂追加","type":"agentMessage","id":"answer"});
+        assert_eq!(
+            text_append(&previous, &item, 3),
+            Some(json!({"itemId":"answer","offset":3,"text":"追加"}))
+        );
+        item["source"] = Value::Null;
+        assert!(text_append(&previous, &item, 0).is_none());
+        previous["other"] = Value::Null;
+        assert!(text_append(&previous, &item, 0).is_none());
+    }
+
+    #[test]
     fn deferred_megabyte_body_keeps_appends_and_rejects_corrected_versions() {
         let text = "中文🙂é".repeat(100_000);
         let item = json!({"id":"answer","type":"agentMessage","text":text});
@@ -653,7 +671,9 @@ mod window_tests {
         );
         let mut corrected = json!({"turns":[{"id":"turn","items":[current]}]});
         defer_snapshot(&mut corrected, Some(&next));
-        assert_ne!(corrected["turns"][0]["items"][0]["detailVersion"], version);
+        let corrected_item = &corrected["turns"][0]["items"][0];
+        assert_ne!(corrected_item["detailVersion"], version);
+        assert!(text_append(updated, corrected_item, 0).is_none());
     }
 
     #[test]

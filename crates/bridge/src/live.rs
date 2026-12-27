@@ -492,18 +492,13 @@ impl LiveState {
     }
 
     pub(crate) fn text_update(&mut self, snapshot: &mut Value) -> Value {
-        let appends: Vec<_> = std::mem::take(&mut self.text_changes)
-            .into_values()
-            .collect();
-        for append in &appends {
-            let key = (
-                append["turnId"].as_str().unwrap().to_owned(),
-                append["itemId"].as_str().unwrap().to_owned(),
-            );
+        let mut appends = Vec::with_capacity(self.text_changes.len());
+        for (key, append) in std::mem::take(&mut self.text_changes) {
             let &(turn, item) = self.item_positions.get(&key).unwrap();
             if let Value::String(text) = &mut snapshot["turns"][turn]["items"][item]["text"] {
                 text.push_str(append["text"].as_str().unwrap());
             }
+            appends.push(append);
         }
         let updates: Vec<_> = std::mem::take(&mut self.tool_changes)
             .into_iter()
@@ -519,12 +514,16 @@ impl LiveState {
                     text.push_str(change["text"].as_str().unwrap());
                 }
                 target["detailVersion"] = source["detailVersion"].clone();
-                json!({"turnId":key.0,"item":state::summarize_item(source)})
+                let mut update = json!({});
+                update["turnId"] = Value::String(key.0);
+                update["item"] = state::summarize_item(source);
+                update
             })
             .collect();
-        let mut update = json!({"connection":"live","textAppends":appends});
+        let mut update = json!({"connection":"live"});
+        update["textAppends"] = Value::Array(appends);
         if !updates.is_empty() {
-            update["updates"] = json!(updates);
+            update["updates"] = Value::Array(updates);
         }
         update
     }
@@ -799,6 +798,7 @@ mod projection_tests {
         assert!(state.apply(&delta("\u{301}👨‍👩‍👦"), 3));
         assert!(state.has_text_update());
         let update = state.text_update(&mut snapshot);
+        assert!(update.get("updates").is_none());
         assert_eq!(update["textAppends"][0]["offset"], 3);
         assert_eq!(update["textAppends"][0]["text"], " e\u{301}👨‍👩‍👦");
         assert_eq!(snapshot, state.snapshot());
@@ -813,6 +813,43 @@ mod projection_tests {
         assert_eq!(snapshot["turns"][0]["items"][0]["text"], "官方最终更正");
         assert!(!state.apply(&delta("迟到"), 6));
         assert_eq!(snapshot, state.snapshot());
+    }
+
+    #[test]
+    fn mixed_updates_keep_first_delta_order_for_shared_item_ids_across_turns() {
+        let mut state = LiveState::default();
+        state
+            .hydrate(&json!({"thread":{"id":"chat","turns":[]}}), "generation", 0)
+            .unwrap();
+        let delta = |turn, text| {
+            json!({"method":"item/agentMessage/delta","params":{
+                "threadId":"chat","turnId":turn,"itemId":"answer","delta":text
+            }})
+        };
+        let output = json!({"method":"item/commandExecution/outputDelta","params":{
+            "threadId":"chat","turnId":"first","itemId":"command","delta":"输出"
+        }});
+        assert!(state.apply(&delta("first", "中🙂"), 1));
+        assert!(state.apply(&output, 2));
+        assert!(state.apply(&delta("second", "B"), 3));
+        let mut snapshot = state.published_snapshot();
+
+        assert!(state.apply(&delta("second", "一"), 4));
+        assert!(state.apply(&output, 5));
+        assert!(state.apply(&delta("first", "尾"), 6));
+        assert!(state.apply(&delta("second", "二"), 7));
+        let update = state.text_update(&mut snapshot);
+        assert_eq!(
+            update["textAppends"],
+            json!([
+                {"turnId":"second","itemId":"answer","offset":1,"text":"一二"},
+                {"turnId":"first","itemId":"answer","offset":3,"text":"尾"}
+            ])
+        );
+        assert_eq!(update["updates"][0]["turnId"], "first");
+        assert_eq!(update["updates"][0]["item"]["id"], "command");
+        assert_eq!(snapshot, state.snapshot());
+        assert!(!state.has_text_update());
     }
 
     #[test]
@@ -866,6 +903,7 @@ mod projection_tests {
         }
         assert!(state.has_text_update());
         let update = state.text_update(&mut snapshot);
+        assert_eq!(update["textAppends"], json!([]));
         assert_eq!(update["updates"].as_array().unwrap().len(), 1);
         assert_eq!(
             update["updates"][0]["item"]["detailVersion"],
