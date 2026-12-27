@@ -5,7 +5,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import { setImmediate } from 'node:timers/promises';
 import vm from 'node:vm';
 import ts from 'typescript';
-import { computed, effectScope, nextTick, proxyRefs, reactive, ref, shallowRef, watch } from 'vue';
+import { compile, computed, effectScope, nextTick, proxyRefs, reactive, ref, shallowRef, watch } from 'vue';
 import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 import { useImageAttachments } from '../../apps/mobile/src/features/composer/useImageAttachments.ts';
 import { useMessageQueue } from '../../apps/mobile/src/features/composer/useMessageQueue.ts';
@@ -1391,6 +1391,49 @@ test('问题展开中止旧听写，收起回焦保留独立的语音和附件�
     'A 初始草稿 已听写 队列中听写 问题重开后的新听写',
   ]);
   assert.equal(draft(), 'A 初始草稿 已听写 队列中听写 问题重开后的新听写');
+});
+
+test('关闭语音提示后回焦的麦克风和加号忽略重复 Enter，松开再按仍可操作', t => {
+  const { voice, instances } = fixture(t);
+  const source = selectScript(appScript, ['composerMenu', 'chatMenu', 'voiceButtonLabel'], ['toggleVoice', 'toggleComposerMenu']);
+  const page = proxyRefs(vm.runInNewContext(
+    source + '\n({ composerMenu, toggleComposerMenu, voice, voiceButtonLabel, toggleVoice, voiceInMenu: false, sending: false })',
+    { ref, computed, voice, composer: ref(), document: { body: {} } },
+  ));
+  function button(name) {
+    const tag = app.match(new RegExp('<button\\b[^>]*ref="' + name + '"[^>]*>'))[0];
+    return compile(tag + '</button>')(page, []).props;
+  }
+  function enter(control, repeat) {
+    const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat });
+    control.onKeydown(event);
+    // 模拟原生按钮在 Enter 未被拦截时触发的点击。
+    if (!event.defaultPrevented) control.onClick(Object.assign(new Event('click'), { detail: 0 }));
+  }
+
+  const plus = button('composerPlus');
+  enter(plus, true);
+  assert.equal(page.composerMenu, false);
+  enter(plus, false);
+  assert.equal(page.composerMenu, true);
+  plus.onClick(Object.assign(new Event('click'), { detail: 1 }));
+  assert.equal(page.composerMenu, false);
+
+  const microphone = button('voiceButton');
+  enter(microphone, true);
+  assert.equal(instances.length, 0);
+  enter(microphone, false);
+  enter(microphone, true);
+  assert.equal(voice.phase.value, 'starting');
+  instances[0].onstart();
+  enter(microphone, true);
+  assert.equal(instances[0].stopped, false);
+  enter(microphone, false);
+  enter(microphone, true);
+  assert.equal(voice.phase.value, 'stopping');
+  instances[0].onend();
+  assert.equal(voice.phase.value, 'idle');
+  assert.equal(instances.length, 1);
 });
 
 test('桌面窄栏菜单启动听写，工具栏变宽再变窄时各阶段只保留一个语音入口', async t => {
