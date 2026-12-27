@@ -74,8 +74,8 @@ watch([open, readOnly, () => props.connected], ([visible, unavailable, connected
   }
   if (props.newThread || saving.value) return;
   if (wasVisible && panel.value?.matches(':focus-within')) closeButton.value?.focus();
-  if (unavailable) settingsRequest?.abort();
-  else if (connected && (!settingsRequest || settingsRequest.signal.aborted)) void readSettings();
+  if (!connected || unavailable) settingsRequest?.abort();
+  else if (!settingsRequest || settingsRequest.signal.aborted) void readSettings();
 });
 onBeforeUnmount(() => settingsRequest?.abort());
 

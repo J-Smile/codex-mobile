@@ -1166,6 +1166,35 @@ test('无有效权限配置时保留禁用的选项并可重试，自定义权�
   assert.match(custom.footer, /disabled.*应用权限/s);
 });
 
+for (const draft of ['', 'read-only']) {
+  test('已有聊天断连后重读权限，忽略迟到结果并' + (draft ? '保留未提交选择' : '跟随最新配置'), async t => {
+    const f = permissionFixture(t);
+    await f.open();
+    f.requests[0].resolve({ permissions: { mode: 'workspace-write' } });
+    await settled();
+    if (draft) f.state.selected.value = draft;
+
+    for (let i = 1; i <= 2; i++) {
+      f.props.connected = false;
+      await settled();
+      assert.equal(f.requests.length, i);
+      assert.ok(f.requests[i - 1].signal.aborted);
+      f.props.connected = true;
+      await settled();
+      assert.equal(f.requests.length, i + 1, '每次重连只读一次');
+      assert.equal(f.state.canApply.value, false);
+    }
+    f.requests[2].resolve({ permissions: { mode: 'full-access' } });
+    await settled();
+    f.requests[1].resolve({ permissions: { mode: 'workspace-write' } });
+    await settled();
+    assert.equal(f.state.permissions.value.mode, 'full-access');
+    assert.equal(f.state.selected.value, draft || 'full-access');
+    assert.equal(f.state.canApply.value, !!draft);
+    assert.deepEqual(f.requests.map(request => request.method ?? 'GET'), ['GET', 'GET', 'GET']);
+  });
+}
+
 test('切换对话会取消读取并保持退场内容，旧响应不能选中重开后的权限', async t => {
   const f = permissionFixture(t);
   await f.open();

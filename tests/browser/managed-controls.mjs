@@ -171,7 +171,8 @@ async function checkSettingsRetry(page, desktop) {
     }
     await page.route(settings, fail, { times: 1 });
   } finally { capabilities.settings = true; publish(); }
-  await page.getByRole('button', { name: '重新读取权限' }).press('Enter');
+  const retryPermission = page.getByRole('button', { name: '重新读取权限' });
+  await retryPermission.press('Enter');
   await page.locator('.permission-choice input:checked:enabled').waitFor();
   await page.keyboard.press('Tab');
   await page.locator('.permission-choice input:checked:focus').waitFor();
@@ -219,6 +220,20 @@ async function checkSettingsRetry(page, desktop) {
   finally { capabilities.settings = true; publish(); }
   await page.locator('.permission-choice input:enabled').first().waitFor();
   assert.equal(await selected.count(), 1, '面板仍打开时保留未提交的权限选择');
+  // 只断开正文连接，宿主仍声明支持修改权限。
+  await selected.focus();
+  for (const [stream, id] of state.streams) {
+    const offline = { ...snapshot(id), connection: 'history', syncError: '合成连接中断' };
+    stream.write('event: snapshot\ndata: ' + JSON.stringify(offline) + '\n\n');
+  }
+  await page.getByText('连接已断开，恢复后可应用权限。').waitFor();
+  await page.route(settings, fail, { times: 1 });
+  publish();
+  await retryPermission.waitFor();
+  await page.locator('[aria-label="关闭访问权限"]:focus').waitFor();
+  await retryPermission.press('Enter');
+  await page.locator('.permission-apply[type="submit"]:enabled').waitFor();
+  assert.equal(await selected.count(), 1, '断连后重读失败再重试仍保留未提交的权限选择');
   await page.keyboard.press('Escape');
   await page.locator('.composer .permission-control:focus').waitFor();
   if (desktop) {
