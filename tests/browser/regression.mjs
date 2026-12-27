@@ -71,7 +71,11 @@ const server = http.createServer(async (request, response) => {
         update: scenario.update || { phase: 'idle', message: '' },
       });
     }
-    if (url.pathname === '/api/update' && scenario.idleRead) return json({ message: '等待提交回执超时' }, 408);
+    if (url.pathname === '/api/update' && scenario.updateReceived) {
+      // 直接返回 HTTP 408 可能触发浏览器重发。记下请求后不回包，等页面主动中止。
+      scenario.updateReceived.resolve();
+      return;
+    }
     if (url.pathname === '/api/update') return json({ accepted: true });
     if (url.pathname === '/api/operations') {
       if (scenario.operationFailure) return json({ message: '隔离网络失败' }, 503);
@@ -1261,6 +1265,7 @@ async function openUpgrade(page) {
 }
 
 async function verifyUpgradeTimeout(page, result) {
+  await page.clock.install();
   const reopenBeforeIdle = scenario.upgradeTimeout === 'before-idle';
   await page.goto(reopenBeforeIdle ? origin + '/?thread=' + source.id : origin);
   if (reopenBeforeIdle) await page.getByRole('button', { name: '返回项目与聊天' }).click();
@@ -1274,11 +1279,14 @@ async function verifyUpgradeTimeout(page, result) {
   const waiting = page.locator('.navigation-notice').filter({ hasText: '正在请求电脑准备升级…' });
   const unconfirmed = '未能确认电脑已收到升级请求，请重试。';
   await upgrade.waitFor();
-  // 计时器和中止信号由 desktop-upgrade.test.mjs 验证。这里控制 408 后首次回读与重开面板的顺序。
+  // 服务端收到提交后再推进页面的请求超时，首次回读仍由面板重开顺序控制。
+  scenario.updateReceived = Promise.withResolvers();
   scenario.idleRead = Promise.withResolvers();
   try {
     await Promise.all([
+      page.waitForEvent('requestfailed', request => request.url() === origin + '/api/update' && request.method() === 'POST'),
       page.waitForRequest(origin + '/api/update-settings'),
+      scenario.updateReceived.promise.then(() => page.clock.fastForward(10_000)),
       upgrade.evaluate(button => { button.click(); button.click(); }),
     ]);
     await sheet.waitFor({ state: 'hidden' });
@@ -1288,6 +1296,7 @@ async function verifyUpgradeTimeout(page, result) {
       assert.equal(await sheet.getByRole('button', { name: '正在后台升级…' }).isDisabled(), true);
     }
   } finally {
+    delete scenario.updateReceived;
     scenario.idleRead.resolve();
     delete scenario.idleRead;
   }
