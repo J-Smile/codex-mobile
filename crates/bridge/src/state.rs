@@ -424,15 +424,24 @@ pub(crate) fn visible_item(item: &Value) -> bool {
 }
 
 pub fn summarize_item(item: &Value) -> Value {
+    replacement_summary(item).unwrap_or_else(|| item.clone())
+}
+
+// 无需替换的条目留在原快照中，只有借用方需要复制原值。
+fn replacement_summary(item: &Value) -> Option<Value> {
     // 推理只公开摘要，详情标记也不能绕过过滤。
     if item["type"] == "reasoning" {
-        return json!({"id":item["id"],"type":"reasoning","summary":item.get("summary").cloned().unwrap_or(json!([]))});
+        return Some(json!({
+            "id": item["id"],
+            "type": "reasoning",
+            "summary": item.get("summary").unwrap_or(&json!([])),
+        }));
     }
     // 官方原生创建和追加使用 delegation 条目承载输入，保留原文供消息渲染。
     if item["detailsAvailable"] == true || chat_creation_input(item).is_some() {
-        return item.clone();
+        return None;
     }
-    match item["type"].as_str().unwrap_or("") {
+    Some(match item["type"].as_str().unwrap_or("") {
         "userMessage" | "agentMessage" | "plan" => select(
             item,
             &[
@@ -539,21 +548,25 @@ pub fn summarize_item(item: &Value) -> Value {
                 .unwrap_or_else(|| json!(&crate::digest(item.to_string())[..16]));
             result
         }
-    }
+    })
 }
 
 pub fn summarize_snapshot(mut snapshot: Value) -> Value {
     if let Some(turns) = snapshot["turns"].as_array_mut() {
         for turn in turns {
-            turn["items"] = Value::Array(
-                turn["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|item| visible_item(item))
-                    .map(summarize_item)
-                    .collect(),
-            );
+            let Some(items) = turn["items"].as_array_mut() else {
+                turn["items"] = json!([]);
+                continue;
+            };
+            items.retain_mut(|item| {
+                if !visible_item(item) {
+                    return false;
+                }
+                if let Some(summary) = replacement_summary(item) {
+                    *item = summary;
+                }
+                true
+            });
         }
     }
     snapshot
