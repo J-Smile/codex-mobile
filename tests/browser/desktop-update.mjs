@@ -1987,6 +1987,47 @@ try {
   }
   results.push({ id: 'HOST-055', scenario: 'reopen-discards-late-invite-confirmation-without-resetting-poll', status: 'passed' });
 
+  for (const updateFirst of [false, true]) {
+    const beforeStatus = await statusCount();
+    const beforeReopen = await settings.evaluate(() => window.updateFixture.calls.length);
+    await settings.evaluate(() => { window.updateFixture.hold = 'link_relay_desktop'; });
+    await linkPhone.click();
+    await settings.keyboard.press('Escape');
+    await settings.locator('#management').waitFor({ state: 'hidden' });
+    await settings.evaluate(fail => {
+      const fixture = window.updateFixture;
+      fixture.hold = 'status';
+      if (fail) fixture.failure = 'status';
+      fixture.finish();
+    }, updateFirst);
+    await settings.locator('#link-phone[aria-disabled="true"]').waitFor({ state: 'attached' });
+    await openSettings();
+    await settings.locator('[data-setting="updates"]').click();
+    await checkUpdate.click();
+    assert.deepEqual(await settings.evaluate(start => window.updateFixture.calls.slice(start), beforeReopen),
+      ['link_relay_desktop', 'set_workspace_panel', 'set_workspace_panel', 'status', 'check_update'],
+      '重开已在确认二维码，检查更新立即开始且不重复读取');
+    if (!updateFirst) {
+      await settings.evaluate(() => window.updateFixture.finish());
+      assert.equal(await copyRelay.evaluate(control => control.hidden), false, '确认先到时无需等待更新结束');
+      await settings.clock.runFor(2500);
+      assert.equal(await settings.locator('#update-status').innerText(), '正在检查正式版本');
+    }
+    await settings.evaluate(() => {
+      const fixture = window.updateFixture;
+      fixture.status.update = { phase: 'current', message: '当前已是最新正式版本。' };
+      fixture.resolve(structuredClone(fixture.status));
+    });
+    if (updateFirst) await settings.evaluate(() => window.updateFixture.finish());
+    assert.equal(await checkUpdate.isEnabled(), true);
+    await settings.locator('#open-home').click();
+    assert.equal(await connectionError.count(), 0, '更新结果已确认邀请时忽略之前读取的迟到错误');
+    assert.equal(await copyRelay.isVisible(), true);
+    await settings.clock.runFor(2500);
+    assert.equal(await statusCount(), beforeStatus + (updateFirst ? 2 : 3), '更新完成后保留一条轮询链');
+  }
+  results.push({ id: 'HOST-074', scenario: 'manual-update-reuses-reopened-invite-confirmation', status: 'passed' });
+
   for (const saveFails of [true, false]) {
     const beforeChange = await statusCount();
     const beforeInvite = await inviteCount();

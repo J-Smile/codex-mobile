@@ -488,7 +488,8 @@ async function run(id: string, message: string, action: () => Promise<void>) {
   trigger.closest('[data-feedback]')?.append(notice);
   feedback(message, false, notice);
   render();
-  scheduleStatus();
+  // 检查更新期间仍可轮询，沿用本页正在确认二维码的读取。
+  if (id !== 'check-update' || relayPairing?.confirmation !== 'pending') scheduleStatus();
   try {
     await action();
   } catch (error) {
