@@ -785,6 +785,12 @@ try {
       if (fixture.pendingRead) return fixture.pendingRead.promise.then(refreshing => ({ ...usageResult(args), refreshing }));
       return usageResult(args);
     }
+    async function waitForUsageCall(count) {
+      for (let attempt = 0; fixture.calls.length < count && attempt < 100; attempt++) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assert.ok(fixture.calls.length >= count, '用量请求未在预期时间内发出：' + count);
+    }
     function usageResult(args) {
       if (fixture.fail) { fixture.fail = false; throw Error('合成读取失败，请重试。'); }
       const zero = { totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0 };
@@ -969,10 +975,18 @@ try {
     assert.equal(fixture.calls.length, beforeChartRefresh + 1, '图柱回焦不重复查询');
     fixture.missingDay = undefined;
     await page.keyboard.press('Tab');
-    assert.ok(await pane.getByRole('button', { name: '查看整段时间' }).evaluate(el => el === document.activeElement));
+    const overviewClearDate = pane.getByRole('button', { name: '查看整段时间', exact: true });
+    assert.ok(await overviewClearDate.evaluate(el => el === document.activeElement));
     await page.keyboard.press('Shift+Tab');
+    const beforeSpaceClear = fixture.calls.length;
     await page.keyboard.press('Space');
     await pane.getByText('点选日期，查看当天的模型与对话', { exact: true }).waitFor();
+    await waitForUsageCall(beforeSpaceClear + 1);
+    assert.equal(fixture.calls.length, beforeSpaceClear + 1, '空格清除日期只读取一次概览');
+    assert.ok(!fixture.calls.at(-1).date && !fixture.calls.at(-1).threads, '空格清除日期不携带旧选日查询');
+    const selectedDayAfterSpace = pane.getByRole('button', { name: /2026-12-04，/ });
+    assert.ok(await selectedDayAfterSpace.evaluate(el => el === document.activeElement && el.tabIndex === 0),
+      '空格清除日期后焦点回到原图柱');
     const selectedDayBeforeHold = pane.getByRole('button', { name: /2026-12-04，/ });
     const beforeHeldDay = fixture.calls.length;
     await selectedDayBeforeHold.focus();
@@ -985,6 +999,20 @@ try {
     await page.keyboard.press('Enter');
     await pane.getByText('点选日期，查看当天的模型与对话', { exact: true }).waitFor();
     await page.keyboard.press('Enter');
+    await pane.getByText('12/4 已选中', { exact: true }).waitFor();
+    await overviewClearDate.focus();
+    const beforeHeldOverviewClear = fixture.calls.length;
+    await page.keyboard.down('Enter');
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    await pane.getByText('点选日期，查看当天的模型与对话', { exact: true }).waitFor();
+    await waitForUsageCall(beforeHeldOverviewClear + 1);
+    assert.equal(fixture.calls.length, beforeHeldOverviewClear + 1, '按住 Enter 清除日期只读取一次概览');
+    assert.ok(!fixture.calls.at(-1).date && !fixture.calls.at(-1).threads, '按住 Enter 清除日期不重新选中日期');
+    assert.ok(await selectedDayBeforeHold.evaluate(el => el === document.activeElement && el.tabIndex === 0),
+      '按住 Enter 清除日期后焦点回到当前图柱');
+    assert.equal(await bars.evaluateAll(items => items.filter(item => item.tabIndex === 0).length), 1);
+    await selectedDayBeforeHold.press('Enter');
     await pane.getByText('12/4 已选中', { exact: true }).waitFor();
     await refreshReady.waitFor();
     const retryUsage = pane.getByRole('alert').getByRole('button', { name: '重试', exact: true });
@@ -1075,6 +1103,34 @@ try {
     const firstList = fixture.calls[beforeList];
     assert.ok(firstList.threads && !firstList.cursor && firstList.period === '30d' && firstList.date === '2026-12-04');
     assert.deepEqual(fixture.calls.slice(beforeList), [firstList, firstList, firstList], '整理、自动读取失败和恢复只读取同一天的首页');
+    const listClearDate = pane.getByRole('button', { name: '查看整段时间', exact: true });
+    await listClearDate.focus();
+    const beforeHeldListClear = fixture.calls.length;
+    await page.keyboard.down('Enter');
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    await listClearDate.waitFor({ state: 'detached' });
+    await waitForUsageCall(beforeHeldListClear + 1);
+    assert.equal(fixture.calls.length, beforeHeldListClear + 1, '按住 Enter 清除日期只读取一次明细');
+    const clearedList = fixture.calls.at(-1);
+    assert.ok(clearedList.threads && clearedList.period === firstList.period && !clearedList.date
+      && !clearedList.cursor && !clearedList.search, '明细清除日期不重放旧选日或分页查询');
+    assert.ok(await threadsTab.evaluate(button => button === document.activeElement && button.getAttribute('aria-current') === 'page'),
+      '明细清除日期后焦点回到对话明细页签');
+    await pane.getByRole('button', { name: '概览', exact: true }).click();
+    await pane.getByText('点选日期，查看当天的模型与对话', { exact: true }).waitFor();
+    const restoreDay = pane.getByRole('button', { name: /2026-12-04，/ });
+    await restoreDay.click();
+    await pane.getByText('12/4 已选中', { exact: true }).waitFor();
+    await refreshReady.waitFor();
+    const beforeRestoreList = fixture.calls.length;
+    await threadsTab.click();
+    await waitForUsageCall(beforeRestoreList + 1);
+    await refreshReady.waitFor();
+    await sample.waitFor();
+    const restoredList = fixture.calls.at(-1);
+    assert.ok(restoredList.threads && restoredList.period === firstList.period && restoredList.date === firstList.date,
+      '恢复明细后保留原时间范围和选中日期');
     await page.clock.resume();
     await checkLongTitle();
     await sample.click();
