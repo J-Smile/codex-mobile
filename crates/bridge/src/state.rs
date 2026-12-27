@@ -103,12 +103,14 @@ pub(crate) fn item_at_version(mut item: Value, version: Option<&str>) -> Result<
     }
     if let Some(version) = version {
         if version.starts_with("text:") {
-            let text = item["text"]
+            let prefix_len = item["text"]
                 .as_str()
                 .and_then(|text| text_prefix(text, version))
-                .ok_or_else(|| BridgeError::new(409, "正文已更正，正在读取最新版本。"))?
-                .to_owned();
-            item["text"] = json!(text);
+                .map(str::len)
+                .ok_or_else(|| BridgeError::new(409, "正文已更正，正在读取最新版本。"))?;
+            if let Some(Value::String(text)) = item.get_mut("text") {
+                text.truncate(prefix_len);
+            }
         } else if let Some(digest) = version.strip_prefix("body:") {
             if crate::digest(summarize_item(&item).to_string()) != digest {
                 return Err(BridgeError::new(409, "消息已更正，正在读取最新版本。"));

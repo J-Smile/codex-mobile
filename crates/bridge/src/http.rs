@@ -1124,7 +1124,9 @@ impl Bridge {
                         .ok_or_else(|| BridgeError::new(404, "该输出还未保存，请稍后重试。"))?
                 };
                 let item = crate::state::item_at_version(item, version)?;
-                Ok(json_response(200, json!({"item":item})))
+                let mut body = Value::Object(serde_json::Map::new());
+                body["item"] = item;
+                Ok(json_response(200, body))
             }
             ("attachment", Method::GET | Method::HEAD) => {
                 let item_id = query.get("itemId").map(String::as_str).unwrap_or("");
