@@ -345,7 +345,15 @@ function resetPairingTarget() {
 }
 
 // 本机移除和其他设备推送的目录变更都以账号中的电脑为准。
-watch(account, current => {
+watch(account, (current, previous) => {
+  // 已登录账号失效时，未指定电脑的扫码和链接也要一起作废。
+  if (previous && previous.id !== current?.id) {
+    resetPairingTarget();
+    pickerOpen.value = false;
+    binding.value = undefined;
+    pendingPairingLink.value = undefined;
+    return;
+  }
   const target = pairingTarget.value;
   if (!target || current?.desktops.some(device => device.id === target.id)) return;
   resetPairingTarget();
@@ -368,7 +376,9 @@ function selectDesktop(target: PairingTarget, desktop?: Desktop) {
 
 async function add(value: string | PairingInvitation = link.value, confirmed = false) {
   if (props.desktopWorkspace || pairing.value || removing.value) return;
+  // 校验期间撤下旧确认，避免到期或新链接的错误被挡住。
   scanOpen.value = false;
+  binding.value = undefined;
   error.value = '';
   accountError.value = '';
   pairing.value = true;
@@ -393,7 +403,6 @@ async function add(value: string | PairingInvitation = link.value, confirmed = f
       pickerOpen.value = false;
       return;
     }
-    binding.value = undefined;
     const saved = (currentAccount ? desktops.value : await loadDesktops(accountId)).find(desktop => desktop.id === id);
     const desktop: Desktop = { id, publicKey: invitation.publicKey, name: invitation.name, phone: saved?.phone || createPhoneIdentity() };
     const name = /iPhone/i.test(navigator.userAgent) ? 'iPhone' : /iPad/i.test(navigator.userAgent) ? 'iPad'
@@ -443,17 +452,17 @@ async function add(value: string | PairingInvitation = link.value, confirmed = f
     link.value = '';
     choose(desktop, accountId);
   } catch (failure) {
-    if (typeof value === 'string' && session !== pairingSession) return;
-    if (!approvalRequest?.signal.aborted) {
-      if (account.value) error.value = (failure as Error).message;
-      else accountError.value = (failure as Error).message;
-    }
+    if (session !== pairingSession || approvalRequest?.signal.aborted) return;
+    if (account.value) {
+      error.value = (failure as Error).message;
+      if (confirmed) pickerOpen.value = true;
+    } else accountError.value = (failure as Error).message;
   } finally {
     pending?.close();
     approvalRequest = undefined;
     approval.value = undefined;
     pairing.value = false;
-    if (error.value && account.value) {
+    if (error.value || accountError.value) {
       await nextTick();
       if (session === pairingSession) (pickerOpen.value ? pickerFeedback.value : directoryFeedback.value)?.focus();
     }
@@ -467,8 +476,6 @@ function incomingLink() {
   const invitation = url.href;
   url.hash = '';
   history.replaceState(history.state, '', url.href);
-  // 新链接沿用当前扫码目标，校验期间撤下上一份未确认的邀请。
-  binding.value = undefined;
   if (account.value) pickerOpen.value = true;
   void add(invitation);
   return true;
@@ -732,7 +739,7 @@ onUnmounted(() => {
               </form>
             </div>
           </Transition>
-          <p v-if="accountError" class="relay-feedback error-text" role="alert">{{ accountError }}</p>
+          <p v-if="accountError" ref="directoryFeedback" class="relay-feedback error-text" tabindex="-1" role="alert">{{ accountError }}</p>
         </div>
       </div>
     </section>
@@ -744,7 +751,7 @@ onUnmounted(() => {
   <NativeSheet v-else-if="account || binding" :open="pickerOpen || !!binding" :labelledby="binding ? 'binding-title' : 'desktop-picker-title'" panel-class="settings-modal app-settings" @close="closePicker">
     <template v-if="binding">
       <div class="modal-heading"><h2 id="binding-title">绑定「{{ binding?.name }}」</h2><button class="icon-button" type="button" aria-label="取消绑定" @click="closePicker"><Close /></button></div>
-      <p>绑定到{{ accountLabel || '你的账号' }}后，手机可以访问这台电脑，账号中的电脑也可以互相访问对话和文件。</p>
+      <p class="relay-binding-description">绑定到{{ accountLabel || '你的账号' }}后，手机可以访问这台电脑，账号中的电脑也可以互相访问对话和文件。</p>
       <p class="muted">仅绑定你信任的电脑。之后可在手机的电脑列表中移除，立即撤销双向访问。</p>
       <button class="primary-button relay-primary" type="button" @click="binding && add(binding, true)">确认绑定并允许互访</button>
     </template>
@@ -753,7 +760,7 @@ onUnmounted(() => {
         <h2 id="desktop-picker-title">{{ active ? '切换电脑' : '电脑' }}</h2>
         <button class="icon-button" type="button" aria-label="关闭设备列表" @click="closePicker"><Close /></button>
       </div>
-      <p v-if="error" ref="pickerFeedback" class="relay-feedback relay-picker-feedback error-text" tabindex="-1" role="alert">{{ error }}</p>
+      <p v-if="error" ref="pickerFeedback" class="relay-feedback relay-picker-feedback error-text" tabindex="-1" autofocus role="alert">{{ error }}</p>
       <RelayServerLatency class="relay-picker-latency" :sample="serverLatency" />
       <div v-if="deviceRows.length" class="relay-device-list">
         <RelayDeviceRow v-for="{ id, name, paired, online, status } in deviceRows" :key="id"
@@ -850,6 +857,7 @@ onUnmounted(() => {
 .relay-directory-empty h2 { margin: 0; color: var(--text); font-size: 18px; font-weight: 600; }
 .relay-directory-empty p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.55; }
 
+.relay-binding-description { overflow-wrap: anywhere; }
 .relay-sheet-heading { margin-bottom: 10px; }
 .relay-picker-latency { margin-bottom: 10px; }
 .relay-device-list { overflow: hidden; border: 1px solid var(--border); border-radius: 14px; background: var(--page); }

@@ -116,6 +116,40 @@ async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false)
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
 try {
+  // 用隔离账号核对长名称与确认时过期，不向电脑提交配对。
+  const accountName = 'W'.repeat(48);
+  const invitation = { version: 3, name: 'M'.repeat(96), publicKey: 'ab'.repeat(32),
+    ticket: 'a'.repeat(43), claim: null, expiresAt: Date.now() + 180_000 };
+  const pairingPage = await browser.newPage();
+  pairingPage.on('pageerror', error => errors.push(String(error)));
+  try {
+    await pairingPage.clock.install();
+    await pairingPage.route('**/relay/account', route => route.fulfill({
+      json: { ...accountDirectory(), name: accountName, desktops: [] },
+    }));
+    const payload = Buffer.from(JSON.stringify(invitation)).toString('base64url');
+    await pairingPage.goto(`http://127.0.0.1:${server.address().port}/#pair=${payload}`);
+    const sheet = pairingPage.locator('.native-sheet-content');
+    await sheet.getByRole('heading', { name: `绑定「${invitation.name}」` }).waitFor();
+    await sheet.getByText(accountName).waitFor();
+    assert.equal(new URL(pairingPage.url()).hash, '');
+    const confirm = sheet.getByRole('button', { name: '确认绑定并允许互访' });
+    for (const viewport of [{ width: 320, height: 568 }, { width: 1280, height: 900 }, { width: 874, height: 402 }]) {
+      await pairingPage.setViewportSize(viewport);
+      await confirm.scrollIntoViewIfNeeded();
+      assert.ok(await sheet.evaluate(el => el.scrollWidth <= el.clientWidth + 1), `绑定说明横向溢出 ${viewport.width}`);
+    }
+    await pairingPage.clock.fastForward(181_000);
+    await confirm.click();
+    const feedback = sheet.locator('.relay-picker-feedback:focus');
+    await feedback.waitFor();
+    assert.match(await feedback.innerText(), /二维码已过期/);
+    assert.equal(await confirm.count(), 0);
+    await sheet.getByRole('button', { name: '关闭设备列表' }).click();
+    await pairingPage.getByRole('dialog').waitFor({ state: 'hidden' });
+    results.push({ pairingExpiry: true, passed: true });
+  } finally { await pairingPage.close(); }
+
   for(const viewport of [{width:402,height:874},{width:874,height:402},{width:1280,height:900}]){
     desktops=[{id:'a'.repeat(64),name:'待配对电脑',online:false},{id:'b'.repeat(64),name:'另一台电脑',online:true}];fail=true;removes=0;
     const context=await browser.newContext({viewport}),page=await context.newPage();page.on('pageerror',e=>errors.push(String(e)));

@@ -490,7 +490,7 @@ function fixture(url, pairedIds = ['current', 'previous'], pairingBindings) {
   const sessions = [], sessionReplies = [];
   const worker = { controller: {}, register: async () => { throw new Error('已有控制器时不应阻塞进入聊天'); } };
   const desktopWorkspace = new URL(url).searchParams.get('workspace') === 'desktop';
-  const bindings = { ...state, ...pairingBindings, computed, nextTick, location, history, props: { desktopWorkspace }, workspaceIdentity: desktopWorkspace ? {} : undefined,
+  const bindings = { ...state, computed, nextTick, location, history, props: { desktopWorkspace }, workspaceIdentity: desktopWorkspace ? {} : undefined,
     window: { isSecureContext: true }, navigator: { serviceWorker: worker },
     request: async path => { sessions.push([state.active.value.id, path]); return sessionReplies.shift() ?? { capabilities: {} }; },
     selectionKey: id => 'active:' + id, localStorage: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key) },
@@ -499,7 +499,7 @@ function fixture(url, pairedIds = ['current', 'previous'], pairingBindings) {
       { id: 'previous', name: '原电脑', online: false, publicKey: 'previous-key' },
     ] }),
     loadDesktops: async () => pairedIds.map(id => ({ id })), relayLinkAccountError,
-    RelayConnection: class { request() {} close() {} }, bindRelayDesktop: () => () => {}, listenForRelayMedia: () => () => {}, cancelApproval() {} };
+    RelayConnection: class { request() {} close() {} }, bindRelayDesktop: () => () => {}, listenForRelayMedia: () => () => {}, cancelApproval() {}, ...pairingBindings };
   const actions = new Function(...Object.keys(bindings),
     'let initializationFailed, activeConnection, initialSession, releaseConnection, removalTrigger, approvalRequest;\n'
     + actionsSource + (pairingBindings ? '\n' + pairingWatch : '')
@@ -635,7 +635,8 @@ async function pairingFixture(t, { url = 'https://mobile.example/?desktop=curren
   await nextTick();
   app.openPicker();
   app.selectDesktop(target);
-  return { ...app, ...bindings, target, flush, push: desktops => sources[0].send({ ...directory, desktops: [current, ...desktops] }) };
+  return { ...app, ...bindings, target, flush,
+    push: (desktops, id = directory.id) => sources[0].send({ ...directory, id, desktops: [current, ...desktops] }) };
 }
 
 test('移除失败保留指定电脑供重试，成功后解除扫码和粘贴目标，保留链接草稿', async t => {
@@ -804,6 +805,61 @@ test('新的配对链接撤下旧确认，校验失败可见，关闭再打开�
   }
 });
 
+test('核对期间邀请过期，已登录用户回到设备列表，旧账号扫码回到登录页', async t => {
+  for (const loggedIn of [true, false]) {
+    const scope = effectScope();
+    t.after(() => scope.stop());
+    const directoryFeedback = ref({ focus: t.mock.fn() }), pickerFeedback = ref({ focus: t.mock.fn() });
+    const f = scope.run(() => fixture('https://mobile.example/', [], { watch, approval: ref(), directoryFeedback, pickerFeedback }));
+    f.closePicker();
+    await f.initialize(loggedIn ? undefined : Promise.resolve(undefined));
+    f.scanOpen.value = true;
+    const invitation = { id: 'pending', version: loggedIn ? 3 : 2, accountId: 'account', expiresAt: Date.now() + 60_000 };
+    await f.add(invitation);
+    assert.deepEqual(f.binding.value, invitation);
+    f.binding.value.expiresAt = 0;
+    await f.add(f.binding.value, true);
+    assert.equal(f.binding.value, undefined);
+    assert.equal(f.pickerOpen.value, loggedIn);
+    assert.match(loggedIn ? f.error.value : f.accountError.value, /二维码已过期/);
+    assert.equal(pickerFeedback.value.focus.mock.callCount(), loggedIn ? 1 : 0);
+    assert.equal(directoryFeedback.value.focus.mock.callCount(), loggedIn ? 0 : 1);
+    assert.deepEqual(f.sessions, []);
+  }
+});
+
+test('聊天内确认添加电脑失败时可重试，通知已打开聊天时不重弹列表或覆盖新提示', async t => {
+  for (const exit of [false, true]) {
+    const pending = Promise.withResolvers();
+    const readAccount = t.mock.fn(() => pending.promise);
+    const f = await pairingFixture(t, { readAccount, createPhoneIdentity: () => ({}) });
+    f.openPicker();
+    f.scanOpen.value = true;
+    await f.add({ id: 'new', version: 3, expiresAt: Date.now() + 60_000 });
+    assert.equal(readAccount.mock.callCount(), 0);
+    const confirming = f.add(f.binding.value, true);
+    assert.equal(readAccount.mock.callCount(), 1);
+    if (exit) {
+      f.notifiedThreadOpened();
+      f.error.value = '新提示';
+    }
+    pending.reject(Error('无法读取账号'));
+    await confirming;
+    assert.equal(f.pickerOpen.value, !exit);
+    assert.equal(f.error.value, exit ? '新提示' : '无法读取账号');
+    assert.equal(f.pickerFeedback.value.focus.mock.callCount(), exit ? 0 : 1);
+    assert.equal(f.pairing.value, false);
+    assert.equal(f.link.value, '粘贴内容');
+    assert.equal(f.active.value.id, 'current');
+    if (!exit) {
+      await f.add({ id: 'retry', version: 3, expiresAt: Date.now() + 60_000 });
+      assert.equal(f.binding.value.id, 'retry');
+      assert.equal(f.error.value, '');
+      assert.equal(readAccount.mock.callCount(), 1);
+    }
+  }
+});
+
 test('目录推送保留同一电脑的扫码，移除目标时收起扫码或待确认的绑定', async t => {
   for (const confirm of [false, true]) {
     const f = await pairingFixture(t);
@@ -835,6 +891,33 @@ test('主动扫码添加新电脑时，目录推送不取消扫码或尚未入�
   assert.deepEqual(f.binding.value, invitation);
   assert.equal(f.scanOpen.value, false);
   assert.equal(f.active.value.id, 'current');
+});
+
+test('主动添加未指定电脑时账号失效，扫码、待确认和校验中的邀请都不带到登录页', async t => {
+  for (const stage of ['scan', 'confirm', 'checking']) {
+    const pending = Promise.withResolvers();
+    const f = await pairingFixture(t, { readPairingInvitation: () => pending.promise });
+    const invitation = { id: 'new', version: 3, expiresAt: Date.now() + 60_000 };
+    f.openPicker();
+    f.scanOpen.value = true;
+    if (stage === 'confirm') {
+      await f.add(invitation);
+      assert.deepEqual(f.binding.value, invitation);
+    }
+    if (stage === 'checking') f.closeScan();
+    const checking = stage === 'checking' ? f.add() : undefined;
+    f.push([f.target], 'other-account');
+    assert.equal(f.account.value, undefined);
+    assert.equal(f.scanOpen.value, false);
+    assert.equal(f.pickerOpen.value, false);
+    pending.resolve(invitation);
+    await checking;
+    assert.equal(f.binding.value, undefined);
+    assert.equal(f.pendingPairingLink.value, undefined);
+    assert.equal(f.accountError.value, '');
+    assert.equal(f.pairing.value, false);
+    assert.equal(f.pickerFeedback.value.focus.mock.callCount(), 0);
+  }
 });
 
 test('粘贴校验期间目录移除目标或关闭后重开列表，旧结果不弹确认也不覆盖新提示', async t => {
