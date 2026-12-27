@@ -114,6 +114,8 @@ test('键盘预览移出旧行不取消，同条提问更正时原位更新，�
     desktop: true, selectedId,
     recentQuestion: id => id === selectedId ? navigationMessages(turns.value, false).at(-1)?.text : undefined,
   });
+  const navigation = Object.assign(new EventTarget(), { scrollTop: 0 });
+  f.element.parentElement = { closest: selector => selector === '.navigation-content' ? navigation : null };
   await vue.nextTick();
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const previousRow = rowButton(0);
@@ -156,6 +158,23 @@ test('键盘预览移出旧行不取消，同条提问更正时原位更新，�
   f.app.onScroll();
   t.mock.timers.tick(1000);
   assert.equal(f.app.preview.value, undefined, '真实滚动取消未显示的预览');
+
+  await moveFocus();
+  navigation.scrollTop = 24;
+  navigation.dispatchEvent(new Event('scroll'));
+  t.mock.timers.tick(1000);
+  assert.equal(f.app.preview.value, undefined, '侧栏外层滚动取消等待中的预览');
+
+  await moveFocus();
+  navigation.dispatchEvent(new Event('scroll'));
+  t.mock.timers.tick(1000);
+  assert.equal(f.app.previewThread.value?.id, selectedId, '外层同位置通知保留新行预览');
+  navigation.scrollTop = 0;
+  navigation.dispatchEvent(new Event('scroll'));
+  assert.equal(f.app.preview.value, undefined, '只有外层滚动也收起已显示的预览');
+  assert.equal(document.activeElement, target);
+  assert.equal(f.catalog.position.value, 16);
+  assert.equal(f.loaded(), 0);
 
   await moveFocus();
   f.catalog.resetVersion.value++;

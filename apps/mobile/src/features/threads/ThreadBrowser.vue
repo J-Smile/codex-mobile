@@ -293,6 +293,19 @@ watch(list, (element, _, cleanup) => {
   }
   const observer = new ResizeObserver(measure); observer.observe(element);
   measure(); cleanup(() => observer.disconnect());
+
+  // 短窗下侧栏外层可以单独滚动，固定定位的预览不会随聊天行移动。
+  if (!compact.value) return;
+  const navigation = element.parentElement?.closest('.navigation-content');
+  if (!navigation) return;
+  let navigationTop = navigation.scrollTop;
+  const onNavigationScroll = () => {
+    const top = navigation.scrollTop;
+    if (top !== navigationTop) hidePreview();
+    navigationTop = top;
+  };
+  navigation.addEventListener('scroll', onNavigationScroll);
+  cleanup(() => navigation.removeEventListener('scroll', onNavigationScroll));
 }, { flush: 'post' });
 // 从页脚反向 Tab 到“继续查看”时，浏览器滚到按钮就可能触发补页。
 watch(loading, busy => {
