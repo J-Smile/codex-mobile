@@ -37,6 +37,9 @@ const open = computed({ get: () => expandedByUser.value ?? props.initiallyExpand
 const contentId = useId();
 const summary = ref<HTMLElement>();
 const detailsOpen = ref(false);
+function preventToolEnterRepeat(event: KeyboardEvent) {
+  if (event.repeat && !event.isComposing && event.keyCode !== 229) event.preventDefault();
+}
 function syncDetails(event: Event) {
   const visible = (event.target as HTMLDetailsElement).open;
   if (visible === detailsOpen.value) return;
@@ -244,7 +247,7 @@ async function copy(value: string) {
   </article>
   <div v-else-if="inactiveFile" class="file-path inactive-file" :title="inactiveFile.path">{{ fileChangeLabel(inactiveFile) }} {{ label }}</div>
   <details v-else-if="item.type !== 'reasoning' && item.type !== 'steered'" class="tool-card" :open="detailsOpen" :data-expanded="!!open" @toggle="syncDetails">
-    <summary ref="summary" :aria-expanded="!!open" :aria-controls="contentId" @click.prevent="open = !open">
+    <summary ref="summary" :aria-expanded="!!open" :aria-controls="contentId" @keydown.enter="preventToolEnterRepeat" @click.prevent="open = !open">
       <span class="tool-icon"><Warning v-if="!awaitingSync && itemFailed(props.item)" /><ActivityIcon v-else :kind="awaitingSync ? 'connection' : activityIconKind(item)" /></span>
       <span :class="['tool-title', { failed: toolStatus === '失败', 'execution-sheen': active && live && itemRunning(props.item) }]" :title="props.changePath || label"><span v-if="activityPrefix" class="activity-prefix">{{ activityPrefix }}</span><span :class="{ 'changed-file-name': change }">{{ label }}</span></span>
       <span v-if="change?.additions != null" class="file-counts"><span class="lines-added">+{{ change.additions }}</span><span class="lines-removed">−{{ change.deletions }}</span></span>
@@ -254,7 +257,7 @@ async function copy(value: string) {
     <div class="tool-body">
       <p v-if="duration" class="muted small">耗时 {{ duration }}</p>
       <p v-if="loading" class="muted small" role="status">正在读取输出…</p>
-      <p v-if="detailError" class="error-text" role="alert">{{ detailError }} <button ref="retryButton" class="text-button" @click="retry++">重试</button></p>
+      <p v-if="detailError" class="error-text" role="alert">{{ detailError }} <button ref="retryButton" class="text-button" @keydown.enter="preventToolEnterRepeat" @click="retry++">重试</button></p>
       <template v-if="detailReady">
         <template v-if="item.type === 'commandExecution'">
           <div class="tool-section-label">执行命令</div><pre>{{ item.command }}</pre>

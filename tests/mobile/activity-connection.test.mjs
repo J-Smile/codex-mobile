@@ -1692,6 +1692,62 @@ test('活动和文件摘要共用同版详情，一处重试成功清除两处�
   assert.equal(summary.app.item.value.changes[0].diff, '+第二版');
 });
 
+test('按住 Enter 展开工具或重试时不重复折叠，失败后松开再按仍能重试', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
+  const requests = mockItemRequests(t);
+  const item = { id: 'cmd', type: 'commandExecution', command: 'pwd', status: 'inProgress', detailsAvailable: true, detailVersion: 'v1' };
+  const { render, elements, initialTurn } = historyTurn(t, [item]);
+  await render(true, 402, { ...initialTurn, status: 'inProgress' });
+  const summary = elements.summary[0];
+  summary.focus = () => { document.activeElement = summary; };
+
+  function keydown(control, options) {
+    const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat: true }, options);
+    control.onKeydown(event);
+    return event.defaultPrevented;
+  }
+  function enter(control, repeat = false) {
+    // 仅未被阻止的 Enter 会继续触发原生点击。
+    const prevented = keydown(control, { repeat });
+    if (!prevented) control.onClick({ preventDefault() {} });
+    assert.equal(prevented, repeat);
+  }
+
+  enter(summary);
+  await vue.nextTick();
+  enter(summary, true);
+  await vue.nextTick();
+  assert.equal(summary['aria-expanded'], true);
+  t.mock.timers.tick(0);
+  for (const index of [0, 1]) {
+    await requests[index].respond({ message: '输出读取失败' }, 404);
+    const retry = elements.button.findLast(node => node.text === '重试');
+    for (const control of [summary, retry]) {
+      assert.equal(keydown(control, { isComposing: true }), false);
+      assert.equal(keydown(control, { keyCode: 229 }), false);
+      assert.equal(keydown(control, { key: ' ' }), false);
+    }
+    document.activeElement = vue.reactive(retry);
+    enter(retry);
+    await vue.nextTick();
+    t.mock.timers.tick(249);
+    enter(retry, true);
+    await vue.nextTick();
+    assert.equal(requests.length, index + 1);
+    t.mock.timers.tick(1);
+    assert.equal(document.activeElement, summary);
+    enter(summary, true);
+    await vue.nextTick();
+    assert.equal(summary['aria-expanded'], true);
+    assert.equal(requests.length, index + 2);
+  }
+  await requests[2].respond({ item: { ...item, aggregatedOutput: '当前输出' } });
+  enter(summary);
+  await vue.nextTick();
+  assert.equal(summary['aria-expanded'], false);
+  assert.deepEqual(requests.map(entry => entry.version), ['v1', 'v1', 'v1']);
+});
+
 test('工具重试只在发出时接住仍在按钮上的焦点，移焦或收起后不抢回', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
   const requests = mockItemRequests(t);
