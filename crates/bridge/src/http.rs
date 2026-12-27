@@ -971,18 +971,19 @@ impl Bridge {
                     .await?,
             )),
             ("history", Method::GET) => {
-                let mut page = self
-                    .enrich(
+                let (page, from_history) = self
+                    .thread_page(
                         id,
-                        self.thread_page(
-                            id,
-                            query.get("cursor").map(String::as_str),
-                            query.get("items").is_some_and(|value| value == "1"),
-                        )
-                        .await?,
-                        &LiveView::default(),
+                        query.get("cursor").map(String::as_str),
+                        query.get("items").is_some_and(|value| value == "1"),
                     )
-                    .await;
+                    .await?;
+                let view = LiveView::default();
+                let mut page = if from_history {
+                    self.finish_snapshot(id, page, &view).await
+                } else {
+                    self.enrich(id, page, &view).await
+                };
                 if query.get("parts").is_some_and(|value| value == "1") {
                     crate::state::defer_snapshot(&mut page, None);
                 }
@@ -1307,12 +1308,12 @@ impl Bridge {
         id: &str,
         cursor: Option<&str>,
         item_window: bool,
-    ) -> Result<Value> {
+    ) -> Result<(Value, bool)> {
         let page = if item_window {
             let position = cursor.map(crate::history::decode_cursor).transpose()?;
             if let Some(position) = &position {
                 if let Some(page) = self.desktop.live_page_before(id, position).await? {
-                    return Ok(page);
+                    return Ok((page, false));
                 }
             }
             self.history.item_page_before(id, position.as_ref(), None)
@@ -1320,15 +1321,18 @@ impl Bridge {
             self.history.page(id, cursor, 5)
         };
         match page {
-            Ok(page) => Ok(page),
+            Ok(page) => Ok((page, true)),
             Err(error) if error.status == 404 && cursor.is_none() => {
                 let mut snapshot = self.desktop.snapshot(id).await?;
                 snapshot["nextCursor"] = Value::Null;
-                Ok(if item_window {
-                    ItemWindow::default().snapshot(snapshot, None)
-                } else {
-                    snapshot
-                })
+                Ok((
+                    if item_window {
+                        ItemWindow::default().snapshot(snapshot, None)
+                    } else {
+                        snapshot
+                    },
+                    false,
+                ))
             }
             Err(error) => Err(error),
         }
@@ -1413,7 +1417,7 @@ impl Bridge {
         let history = if native || needs_baseline {
             Value::Null
         } else {
-            let mut page = self.thread_page(id, None, item_window).await?;
+            let (mut page, _) = self.thread_page(id, None, item_window).await?;
             if page.get("connection").is_none() {
                 page["connection"] = json!("history");
             }
@@ -1488,7 +1492,7 @@ impl Bridge {
         let history = match &view.snapshot {
             Some(snapshot) if native && !needs_baseline => Arc::clone(snapshot),
             None if native && !needs_baseline => {
-                let mut page = self.thread_page(id, None, item_window).await?;
+                let (mut page, _) = self.thread_page(id, None, item_window).await?;
                 page["connection"] = json!("history");
                 Arc::new(page)
             }
@@ -2315,6 +2319,48 @@ mod stream_tests {
         assert_eq!(serde_json::from_str::<Value>(&joined).unwrap(), original);
         assert_eq!(event("snapshot", &original).parts(false).count(), 1);
         assert_eq!(event("heartbeat", &json!({})).parts(true).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn history_get_reuses_saved_page_metadata_but_enrich_refreshes() {
+        let f = crate::test_support::Fixture::new();
+        let app = Bridge::open(f.paths.clone(), ServiceConfig::default(), false).unwrap();
+        let (page, from_history) = app.thread_page("other", None, false).await.unwrap();
+        assert!(from_history);
+        let reads = app
+            .history
+            .metadata_reads
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert!(["archived", "pinnedIndex", "isUnread", "threadSource"]
+            .iter()
+            .all(|field| page["thread"].get(*field).is_some()));
+
+        let db = rusqlite::Connection::open(f.paths.codex_home.join("state_5.sqlite")).unwrap();
+        db.execute("UPDATE threads SET archived=1 WHERE id='other'", [])
+            .unwrap();
+        let refreshed = app
+            .enrich("other", page.clone(), &LiveView::default())
+            .await;
+        assert_eq!(
+            app.history
+                .metadata_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            reads + 1,
+            "通用 enrich 仍需刷新完整页面的元数据"
+        );
+        assert_eq!(refreshed["thread"]["archived"], true);
+
+        let reused = app
+            .finish_snapshot("other", page, &LiveView::default())
+            .await;
+        assert_eq!(
+            app.history
+                .metadata_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            reads + 1,
+            "普通 GET 的落库页应复用当次元数据"
+        );
+        assert_eq!(reused["thread"]["archived"], false);
     }
 
     #[tokio::test(start_paused = true)]
