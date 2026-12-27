@@ -431,8 +431,7 @@ async fn remove_desktop(
         return Err(StatusCode::BAD_REQUEST);
     }
     let key = session_key(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let (account, _) = relay.mobile_session(key)?;
-    relay.require_manager(key)?;
+    let (account, _) = relay.require_manager(key)?;
     let mut online = relay.online.lock().unwrap();
     if !relay
         .accounts

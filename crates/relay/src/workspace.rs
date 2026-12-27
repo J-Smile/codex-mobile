@@ -1,4 +1,4 @@
-use super::{database_error, session_key, Relay, SessionKey};
+use super::{database_error, session_key, Account, Relay, SessionKey};
 use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
@@ -10,8 +10,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 impl Relay {
-    pub(crate) fn require_manager(&self, key: SessionKey) -> Result<(), StatusCode> {
-        self.mobile_session(key)?;
+    pub(crate) fn require_manager(&self, key: SessionKey) -> Result<(Account, u64), StatusCode> {
+        let session = self.mobile_session(key)?;
         if !self
             .accounts
             .is_manager_session(key)
@@ -19,7 +19,7 @@ impl Relay {
         {
             return Err(StatusCode::FORBIDDEN);
         }
-        Ok(())
+        Ok(session)
     }
 }
 
@@ -50,8 +50,7 @@ async fn grant(
         return Err(StatusCode::FORBIDDEN);
     }
     let key = session_key(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    relay.require_manager(key)?;
-    let (account, _) = relay.mobile_session(key)?;
+    let (account, _) = relay.require_manager(key)?;
     if public_key_id(&input.public_key).as_deref() != Some(&id) {
         return Err(StatusCode::BAD_REQUEST);
     }

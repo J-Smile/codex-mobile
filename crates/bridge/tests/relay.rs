@@ -298,7 +298,9 @@ async fn login(client: &Client, origin: &str, key: &str) -> String {
 #[tokio::test]
 async fn passkey_challenges_check_origin_account_and_replay() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let accounts = Accounts::open(std::path::Path::new(":memory:")).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("accounts.db");
+        let accounts = Accounts::open(&path).unwrap();
         let owner = accounts.create("Passkey owner").unwrap();
         let other = accounts.create("Other account").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -386,6 +388,26 @@ async fn passkey_challenges_check_origin_account_and_replay() {
         assert_ne!(cookie, ceremony);
         assert_eq!(finish(&session, cookie).send().await.unwrap().status(), 400);
         assert_eq!(finish(&session, cookie).send().await.unwrap().status(), 401);
+
+        // 仍有效但不再属于近期登录的管理员会话，与已过期的会话返回不同状态。
+        let db = rusqlite::Connection::open(&path).unwrap();
+        for (remaining, expected) in [(3600, 403_u16), (0, 401)] {
+            db.execute(
+                "UPDATE sessions SET expires = unixepoch() + ?1
+                 WHERE account_id = (SELECT id FROM accounts WHERE name = ?2)",
+                rusqlite::params![remaining, owner.name],
+            )
+            .unwrap();
+            assert_eq!(
+                create_options()
+                    .header("cookie", &session)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                expected
+            );
+        }
 
         let options = client
             .post(format!("{root}/sign-in/options"))
