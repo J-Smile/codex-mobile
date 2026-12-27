@@ -639,19 +639,26 @@ try {
   assert.equal(await page.locator('#apply-update').innerText(), '安装 v0.3.29 并重启');
   results.push({ id: 'UPDATE-004', scenario: 'only-ready-exposes-install', status: 'passed' });
 
-  await check.click();
-  await page.evaluate(() => {
-    const fixture = window.updateFixture;
-    fixture.status.update = { phase: 'error', message: '合成安装包校验失败' };
-    fixture.reject({ message: '合成安装包校验失败' });
-  });
-  assert.equal(await page.locator('#update-status').innerText(), '合成安装包校验失败', '检查失败立即撤下旧安装入口，无需等下一轮刷新');
-  assert.equal(await page.locator('#apply-update').isVisible(), false);
+  await check.focus();
+  try {
+    await page.keyboard.down('Enter');
+    await page.evaluate(() => {
+      const fixture = window.updateFixture;
+      fixture.status.update = { phase: 'error', message: '合成安装包校验失败' };
+      fixture.reject({ message: '合成安装包校验失败' });
+    });
+    assert.equal(await page.locator('#update-status').innerText(), '合成安装包校验失败', '检查失败立即撤下旧安装入口，无需等下一轮刷新');
+    assert.equal(await page.locator('#apply-update').isVisible(), false);
+    await check.and(page.locator(':enabled:focus')).waitFor();
+    await page.keyboard.down('Enter');
+    assert.equal(await page.evaluate(() => window.updateFixture.calls.filter(value => value === 'check_update').length), 2,
+      '检查失败后按住 Enter 不会在按钮回焦时再发起检查');
+  } finally { await page.keyboard.up('Enter'); }
   await page.clock.runFor(2500);
   assert.equal(await page.locator('#restart-reminder').isVisible(), false);
   assert.equal(await check.isEnabled(), true);
   assert.equal(await page.locator('#apply-update').isVisible(), false);
-  await check.click();
+  await check.press('Enter');
   await page.evaluate(() => {
     const fixture = window.updateFixture;
     fixture.status.update = { phase: 'current', message: '当前已是最新正式版本。' };

@@ -822,6 +822,7 @@ async function updateAutostart(enabled?: boolean) {
 }
 field('launch-on-login').addEventListener('change', () => { void updateAutostart(field('launch-on-login').checked); });
 button('retry-autostart').addEventListener('click', () => { void updateAutostart(); });
+button('check-update').addEventListener('keydown', preventHeldRelayEnter);
 on('check-update', '正在检查并准备更新…', async () => {
   try {
     state = await request<Status>('check_update');
