@@ -340,6 +340,28 @@ test('启动失败后旧帧失效，重试使用新的取景流', async () => {
   f.unmount();
 });
 
+test('已取流但视频播放失败时停止残留轨道并解绑，重试使用新视频', async t => {
+  const startup = Promise.withResolvers();
+  const f = await mount({ startup: startup.promise, relay: false });
+  const [old] = f.scanners;
+  const stop = t.mock.fn();
+  old.video.srcObject = { getTracks: () => [{ stop }] };
+  startup.reject(new Error('取景视频播放失败'));
+  await setImmediate();
+  assert.equal(stop.mock.callCount(), 1);
+  assert.equal(old.video.srcObject, null);
+  assert.equal(old.destroys, 1);
+  assert.equal(f.scanners.length, 1);
+  assert.equal(f.album.disabled, false);
+  f.retry.onClick();
+  await setImmediate();
+  assert.notEqual(f.scanners[1].video, old.video);
+  f.scanners[1].frame();
+  assert.deepEqual(f.events, [['connect', key]]);
+  f.unmount();
+  assert.equal(stop.mock.callCount(), 1);
+});
+
 test('前台取景结束后暂停并保留相册，手动重试后旧视频结束不打断新取景', async () => {
   const f = await mount({ relay: false });
   const [old] = f.scanners;

@@ -119,6 +119,12 @@ function pauseCamera(message = cameraIssue.value || '扫描已暂停，点击重
     void scanner.pause(true);
     scanner.destroy();
     scanner = undefined;
+    // qr-scanner 在 play() 失败后标记为未启动，暂停和销毁都会跳过已经绑定的流。
+    const preview = video.value;
+    if (preview?.srcObject && 'getTracks' in preview.srcObject) {
+      for (const track of preview.srcObject.getTracks()) track.stop();
+      preview.srcObject = null;
+    }
   }
 }
 
