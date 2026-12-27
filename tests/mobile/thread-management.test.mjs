@@ -598,6 +598,62 @@ test('归档推送先到而请求失败时保留草稿，手动恢复按最新�
   assert.deepEqual(f.events, [['close'], ['changed', restored]]);
 });
 
+test('通知打断归档后从正文重开同一聊天，迟到成功后能编辑新草稿并只恢复一次', async t => {
+  const archive = Promise.withResolvers();
+  const restore = Promise.withResolvers();
+  const f = fixture(t, call => call.input.archived ? archive.promise : restore.promise);
+  const url = '/api/threads/chat/manage?action=archive';
+  const request = { url, input: { archived: true } };
+  const labels = ['归档聊天', '恢复聊天'];
+  const archiving = f.app.apply('archive');
+
+  // 通知关闭面板时父级不再传目标，离场完成后从原聊天正文重新打开。
+  f.props.open = false;
+  f.props.thread = null;
+  await vue.nextTick();
+  f.app.afterClose();
+  f.props.thread = { id: 'chat', title: '正文最新名称' };
+  f.props.open = true;
+  await vue.nextTick();
+  const waiting = await f.render();
+  assert.match(waiting, /<input\b[^>]*\bdisabled\b/);
+  assert.deepEqual(buttonStates(waiting, labels), { 归档聊天: '禁用' });
+  assert.deepEqual(f.calls, [request]);
+
+  const archiveResult = { threadId: 'chat', archived: true };
+  archive.resolve(archiveResult);
+  await archiving;
+  const events = [['after-close'], ['changed', archiveResult]];
+  assert.deepEqual(f.events, events);
+  // managedThread 返回列表，保留重开时的正文目标并回传归档状态。
+  f.props.thread = { ...f.props.thread, archived: archiveResult.archived };
+  await vue.nextTick();
+  const ready = await f.render();
+  assert.match(ready, /<input\b[^>]*value="正文最新名称"/);
+  assert.doesNotMatch(ready, /<input\b[^>]*\b(disabled|readonly)\b|closedby="none"/);
+  assert.deepEqual(buttonStates(ready, labels), { 恢复聊天: '可用' });
+  f.app.title.value = '解锁后新草稿';
+  await vue.nextTick();
+  assert.equal(f.app.title.value, '解锁后新草稿');
+  assert.equal(f.app.canRename.value, true);
+  assert.deepEqual(f.calls, [request]);
+
+  const restoring = f.app.apply('archive');
+  const duplicate = f.app.apply('archive');
+  const pending = await f.render();
+  assert.match(pending, /<input\b[^>]*value="解锁后新草稿"/);
+  assert.deepEqual(buttonStates(pending, labels), { 恢复聊天: '禁用' });
+  assert.deepEqual(f.events, events);
+  const requests = [request, { url, input: { archived: false } }];
+  assert.deepEqual(f.calls, requests);
+
+  const restored = { threadId: 'chat', archived: false };
+  restore.resolve(restored);
+  await Promise.all([restoring, duplicate]);
+  assert.deepEqual(f.calls, requests);
+  assert.deepEqual(f.events, [...events, ['close'], ['changed', restored]]);
+});
+
 for (const action of ['delete', 'archive']) {
   for (const failed of [false, true]) {
     test(`A 聊天${action === 'delete' ? '删除' : '归档'}在途切到 B 后，迟到${failed ? '失败' : '成功'}不改变 B 的删除确认`, async t => {
