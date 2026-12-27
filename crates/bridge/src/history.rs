@@ -14,7 +14,7 @@ use std::{
     fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{LazyLock, Mutex},
 };
 
 const UNREAD: &str = "EXISTS (SELECT 1 FROM thread_read_receipts
@@ -137,15 +137,32 @@ fn history_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
-fn item_summary_sql() -> String {
+struct ItemQueries {
+    by_turn: String,
+    window: String,
+}
+
+static ITEM_QUERIES: LazyLock<ItemQueries> = LazyLock::new(|| {
     let fields = SUMMARY_FIELDS
         .iter()
         .map(|field| format!("'$.{field}'"))
         .chain(std::iter::once("'$.arguments.title'".into()))
         .collect::<Vec<_>>()
         .join(",");
-    format!("CASE WHEN item_type IN ('userMessage','agentMessage','plan') OR (item_type='functionCallOutput' AND json_extract(item_json,'$.name') IN ('create_thread','send_message_to_thread') AND json_extract(item_json,'$.namespace')='codex_app') THEN item_json WHEN item_type='reasoning' THEN json_object('id',item_id,'type',item_type,'summary',json_extract(item_json,'$.summary')) ELSE json_extract(item_json,{fields}) END")
-}
+    let summary = format!("CASE WHEN item_type IN ('userMessage','agentMessage','plan') OR (item_type='functionCallOutput' AND json_extract(item_json,'$.name') IN ('create_thread','send_message_to_thread') AND json_extract(item_json,'$.namespace')='codex_app') THEN item_json WHEN item_type='reasoning' THEN json_object('id',item_id,'type',item_type,'summary',json_extract(item_json,'$.summary')) ELSE json_extract(item_json,{fields}) END");
+    ItemQueries {
+        by_turn: format!(
+            "SELECT updated_at_ordinal,{summary} FROM thread_items
+             WHERE thread_id=? AND turn_id=? ORDER BY rollout_ordinal ASC"
+        ),
+        window: format!(
+            "SELECT item_id,updated_at_ordinal,{summary} FROM thread_items i
+             WHERE thread_id=? AND turn_id=? AND rollout_ordinal<=? AND {VISIBLE_ITEM}
+             ORDER BY rollout_ordinal DESC LIMIT {}",
+            crate::state::WINDOW_ITEMS + 1
+        ),
+    }
+});
 
 // 借用当前行的 JSON，保留 Row::get 读取 String 时的列类型和 UTF-8 错误。
 fn item_json_text<'row>(row: &'row rusqlite::Row<'_>, index: usize) -> rusqlite::Result<&'row str> {
@@ -754,11 +771,7 @@ impl History {
         let connection = self.history()?;
         let mut statement = connection.prepare(TURN_PAGE)?;
         let mut rows = statement.query(params![id, last_turn, limit + 1])?;
-        let mut items = connection.prepare(&format!(
-            "SELECT updated_at_ordinal,{} FROM thread_items
-             WHERE thread_id=? AND turn_id=? ORDER BY rollout_ordinal ASC",
-            item_summary_sql()
-        ))?;
+        let mut items = connection.prepare(&ITEM_QUERIES.by_turn)?;
         let mut turns = vec![];
         let mut ordinal = None;
         let mut next = None;
@@ -879,13 +892,7 @@ impl History {
         // 分别沿轮次和轮内序号倒读。多看一条判断是否还有历史，游标所在轮可能已没有更早的可见条目。
         let mut statement = transaction.prepare(TURN_PAGE)?;
         let mut rows = statement.query(params![id, last_turn, turn_limit])?;
-        let mut items = transaction.prepare(&format!(
-            "SELECT item_id,updated_at_ordinal,{} FROM thread_items i
-             WHERE thread_id=? AND turn_id=? AND rollout_ordinal<=? AND {VISIBLE_ITEM}
-             ORDER BY rollout_ordinal DESC LIMIT {}",
-            item_summary_sql(),
-            WINDOW_ITEMS + 1
-        ))?;
+        let mut items = transaction.prepare(&ITEM_QUERIES.window)?;
         let mut turns = vec![];
         let mut count = 0;
         let mut bytes = 0;
