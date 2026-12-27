@@ -6,7 +6,7 @@ import type { DesktopThread, Project } from '../../types';
 import { relativeTime, type ThreadCatalog } from './useThreadCatalog';
 
 const props = defineProps<{ catalog: ThreadCatalog; recentQuestion?: (id: string) => string | undefined; active: boolean; project?: Project | null; unassigned?: boolean; archived?: boolean; selectedId?: string; desktop?: boolean; searchMode?: boolean; query?: string; autofocus?: boolean; canCreate?: boolean; projects: Project[]; pinnedOpen?: boolean }>();
-const emit = defineEmits<{ back: []; select: [thread: DesktopThread]; manage: [thread: DesktopThread, restoreRow: () => Promise<boolean>]; create: []; all: []; 'update:query': [value: string]; 'update:pinnedOpen': [value: boolean] }>();
+const emit = defineEmits<{ back: []; select: [thread: DesktopThread]; manage: [thread: DesktopThread, restoreRow: () => Promise<boolean>]; create: []; all: [event: MouseEvent]; 'update:query': [value: string]; 'update:pinnedOpen': [value: boolean] }>();
 const { threads, nextCursor, loading, error, stale, statuses, attentionIds, pending, visiblePinIndex, position: scrollTop, resetVersion } = props.catalog;
 const list = ref<HTMLElement>();
 const searchInput = ref<HTMLInputElement>();
@@ -421,7 +421,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
         <p role="status">{{ searchMode ? '没有找到匹配的聊天' : archived ? '没有已归档聊天' : project || unassigned ? '这个项目还没有聊天' : '还没有聊天' }}</p>
         <button v-if="!searchMode && !archived && canCreate" type="button" class="secondary-button" @click="emit('create')">新聊天</button>
         <p v-else-if="!searchMode && !archived && !canCreate">请在桌面 Codex 中创建聊天。</p>
-        <button v-if="project || unassigned" type="button" class="text-button" @click="emit('all')">查看全部项目</button>
+        <button v-if="project || unassigned" type="button" class="text-button" @click="emit('all', $event)">查看全部项目</button>
       </div>
       <button v-else-if="!waitingForQuery && !stale && nextCursor && !loading" ref="loadMoreButton" class="browser-status text-button load-more" type="button" @click="catalog.load()">继续查看更早聊天</button>
       <p v-else-if="!desktop && !waitingForQuery && !stale && threads.length && !nextCursor" class="browser-status">已显示全部聊天</p>

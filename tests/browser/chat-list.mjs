@@ -1161,8 +1161,19 @@ try {
         assert.equal(result.searchReturn.focusAfterCancel, '搜索入口', '从聊天返回搜索再取消，焦点回到搜索入口');
       }
       await page.getByText('这个项目还没有聊天', { exact: true }).waitFor();
-      await page.getByRole('button', { name: '查看全部项目', exact: true }).click();
+      const allProjects = page.getByRole('button', { name: '查看全部项目', exact: true });
+      if (narrow) await allProjects.click();
+      else await allProjects.press('Enter');
       await firstRow.waitFor();
+      const projectFilter = page.locator('.project-filter');
+      assert.equal(await projectFilter.evaluate(button => button === document.activeElement), !narrow,
+        '键盘查看全部项目后回到项目筛选，点按不主动移焦');
+      if (!narrow) {
+        assert.ok(await projectFilter.evaluate(button => {
+          const rect = button.getBoundingClientRect();
+          return button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+        }), '回焦后的项目筛选能在原位点中');
+      }
       const beforePaging = state.windows.length;
       if (desktop) await firstRow.press('End');
       else await list.evaluate(element => { element.scrollTop = element.scrollHeight; });

@@ -227,6 +227,17 @@ watch(authenticated, value => {
 const markThreadRead = normalCatalog.markThreadRead;
 function refreshCatalog(reorder = false) { return currentCatalog.value.refresh(reorder); }
 function chooseFilter(id: string) { filterProjectId.value = id; filterOpen.value = false; }
+const projectFilterButton = ref<HTMLButtonElement>();
+async function showAllProjects(event: MouseEvent) {
+  const button = event.currentTarget;
+  const focused = event.detail === 0 && button instanceof HTMLButtonElement && document.activeElement === button;
+  chooseFilter('');
+  if (!focused) return;
+  await nextTick();
+  if (!button.isConnected && listVisible.value && document.activeElement === document.body) {
+    projectFilterButton.value?.focus();
+  }
+}
 function preventRepeatedFilterEnter(event: KeyboardEvent) {
   if (event.repeat && !event.isComposing && event.keyCode !== 229 && event.target instanceof HTMLButtonElement) {
     event.preventDefault();
@@ -2847,7 +2858,7 @@ onUnmounted(() => {
         </button>
         <button ref="searchToggle" type="button" class="navigation-search-launch" :aria-label="archivedCatalog ? '搜索归档聊天' : '搜索聊天'" :title="(archivedCatalog ? '搜索归档聊天' : '搜索聊天') + (desktopWorkspace ? ' (' + searchShortcutLabel + ')' : '')" :aria-expanded="searchOpen" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog" @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="toggleSearch"><component :is="desktopWorkspace ? DesktopSearch : Search" aria-hidden="true" /><span v-if="!desktopWorkspace">{{ archivedCatalog ? '搜索归档聊天' : '搜索聊天' }}</span></button>
         <button v-if="desktopWorkspace && view === 'chat'" ref="desktopSidebarCollapse" type="button" class="icon-button desktop-sidebar-toggle" aria-label="收起对话列表" title="收起对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @keydown.enter="$event.repeat && $event.preventDefault()" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
-        <div class="navigation-range"><button type="button" class="project-filter" aria-haspopup="dialog" :aria-expanded="filterOpen" @keydown.enter="preventRepeatedFilterEnter" @click="projectQuery = ''; filterOpen = true"><span>{{ filterProject?.label || (filterProjectId === '__unassigned__' ? '未分配项目' : filterProjectId ? '项目已不可用' : '全部项目') }}</span><component :is="desktopWorkspace ? ChevronDown : ArrowDown" aria-hidden="true" /></button><button v-if="!archivedCatalog" ref="archiveToggle" type="button" class="text-button" @keydown.enter="$event.repeat && $event.preventDefault()" @click="switchCatalog(true)">已归档</button></div>
+        <div class="navigation-range"><button ref="projectFilterButton" type="button" class="project-filter" aria-haspopup="dialog" :aria-expanded="filterOpen" @keydown.enter="preventRepeatedFilterEnter" @click="projectQuery = ''; filterOpen = true"><span>{{ filterProject?.label || (filterProjectId === '__unassigned__' ? '未分配项目' : filterProjectId ? '项目已不可用' : '全部项目') }}</span><component :is="desktopWorkspace ? ChevronDown : ArrowDown" aria-hidden="true" /></button><button v-if="!archivedCatalog" ref="archiveToggle" type="button" class="text-button" @keydown.enter="$event.repeat && $event.preventDefault()" @click="switchCatalog(true)">已归档</button></div>
       </header>
       <section v-if="recoveredCreations.length" class="navigation-notice operation-list" aria-label="已创建的聊天">
         <div v-for="operation in recoveredCreations" :key="operation.id">
@@ -2863,9 +2874,9 @@ onUnmounted(() => {
       </section>
       <p v-if="operationsError" class="navigation-notice muted" role="status">{{ operationsError }} <button type="button" class="text-button" @click="loadOperations">重新核对</button></p>
       <p v-if="navigationNotice && view === 'projects'" class="navigation-notice muted" role="status">{{ navigationNotice }}</p>
-      <div v-if="filterProjectId && filterProjectId !== '__unassigned__' && projects.length && !filterProject" class="navigation-notice">该项目已不可用。<button type="button" class="text-button" @click="chooseFilter('')">返回全部项目</button></div>
-      <ThreadBrowser v-if="!archivedCatalog" key="normal" :catalog="normalCatalog" :recent-question="recentQuestion" :active="listVisible" :project="filterProject" :unassigned="filterProjectId === '__unassigned__'" :selected-id="view === 'chat' ? selectedId : ''" :desktop="desktopWorkspace" :projects="projects" :can-create="!!capabilities.create" v-model:pinned-open="pinnedOpen" @select="returnToSearch = false; openThread($event)" @manage="manageFromList" @create="startNewChat()" @all="chooseFilter('')" />
-      <ThreadBrowser v-else key="archived" :catalog="archiveCatalog" :active="listVisible" archived :project="filterProject" :unassigned="filterProjectId === '__unassigned__'" :selected-id="view === 'chat' ? selectedId : ''" :desktop="desktopWorkspace" :projects="projects" @select="returnToSearch = false; openThread($event)" @manage="manageFromList" @all="chooseFilter('')" />
+      <div v-if="filterProjectId && filterProjectId !== '__unassigned__' && projects.length && !filterProject" class="navigation-notice">该项目已不可用。<button type="button" class="text-button" @click="showAllProjects">返回全部项目</button></div>
+      <ThreadBrowser v-if="!archivedCatalog" key="normal" :catalog="normalCatalog" :recent-question="recentQuestion" :active="listVisible" :project="filterProject" :unassigned="filterProjectId === '__unassigned__'" :selected-id="view === 'chat' ? selectedId : ''" :desktop="desktopWorkspace" :projects="projects" :can-create="!!capabilities.create" v-model:pinned-open="pinnedOpen" @select="returnToSearch = false; openThread($event)" @manage="manageFromList" @create="startNewChat()" @all="showAllProjects" />
+      <ThreadBrowser v-else key="archived" :catalog="archiveCatalog" :active="listVisible" archived :project="filterProject" :unassigned="filterProjectId === '__unassigned__'" :selected-id="view === 'chat' ? selectedId : ''" :desktop="desktopWorkspace" :projects="projects" @select="returnToSearch = false; openThread($event)" @manage="manageFromList" @all="showAllProjects" />
       <footer class="navigation-footer">
         <button v-if="desktopClient && view !== 'chat'" class="navigation-connection desktop-switch" type="button" aria-haspopup="dialog" :aria-expanded="localPickerOpen || !!devicePickerOpen" aria-label="切换电脑" @click="openDesktopPicker">
           <span class="connection-dot" :class="{ online: !catalogError }" aria-hidden="true"></span><span class="navigation-device" :title="navigationConnectionLabel">{{ desktopName || '本机' }}</span><ChevronDown class="desktop-switch-chevron" aria-hidden="true" />
