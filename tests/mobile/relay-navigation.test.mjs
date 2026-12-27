@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import ts from 'typescript';
 import { ref, shallowRef, computed, watch, effectScope, nextTick } from 'vue';
+import { request, threadUrl } from '../../apps/mobile/src/api.ts';
+import { bindRelayDesktop } from '../../apps/mobile/src/transport.ts';
 import { relayLinkAccountError } from '../../apps/mobile/src/features/conversation/links.ts';
 import { RelayConnection } from '../../apps/mobile/src/features/relay/connection.ts';
 import { useDesktopAccess } from '../../apps/mobile/src/features/relay/useDesktopAccess.ts';
@@ -1956,6 +1958,56 @@ test('切换在线电脑后原会话预取晚到，新电脑的会话、地址�
   assert.equal(app.saved.get('active:account'), 'previous');
   assert.equal(app.location.href, 'https://mobile.example/?workspace=desktop&client=native&desktop=previous');
   assert.deepEqual(app.sessions, [['current', '/api/session'], ['previous', '/api/session']]);
+});
+
+test('同账号切机后同一聊天的审核配置与导航各走对应连接，旧导航失败不在新电脑重放', async t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  globalThis.document = { querySelector: () => ({}) };
+  t.after(() => { if (previous) Object.defineProperty(globalThis, 'document', previous); else delete globalThis.document; });
+  t.mock.method(globalThis, 'fetch', assert.fail);
+  const hooks = threadUrl('isolated-chat', 'hooks');
+  const open = threadUrl('isolated-chat', 'open');
+  const config = command => ({
+    sources: [{ path: '/fixture/.codex/hooks.json', config: { hooks: { Stop: [{ command }] } } }],
+  });
+  const navigation = Promise.withResolvers();
+  let navigationSignal;
+  const calls = [];
+  // 从收到请求的连接取设备 ID，不能用当前选中项代替传输归属。
+  t.mock.method(RelayConnection.prototype, 'request', async function (url, { method = 'GET', signal }) {
+    const { id } = this.desktop;
+    calls.push([id, method, url]);
+    if (url === hooks) return Response.json(config(id));
+    if (id === 'B') return Response.json({ ok: true });
+    navigationSignal = signal;
+    return navigation.promise;
+  });
+  const app = retryFixture(t, 'https://mobile.example/?workspace=desktop&client=native&desktop=A', [], {
+    RelayConnection,
+    bindRelayDesktop: (...args) => {
+      const release = bindRelayDesktop(...args);
+      t.after(release);
+      return release;
+    },
+  });
+  await app.initialize(Promise.resolve({
+    id: 'account', sourceDesktopId: 'local',
+    desktops: ['A', 'B'].map(id => ({ id, name: id, online: true, publicKey: id + '-key' })),
+  }));
+  assert.deepEqual(await request(hooks), config('A'));
+  const controller = new AbortController();
+  const opening = assert.rejects(request(open, { method: 'POST', signal: controller.signal }), { name: 'AbortError' });
+  assert.equal(navigationSignal.aborted, false);
+  controller.abort();
+  assert.equal(navigationSignal.aborted, true);
+  await app.switchRemote('B');
+  const current = await request(hooks);
+  navigation.reject(new Error('原电脑连接已关闭'));
+  await opening;
+  assert.deepEqual(current, config('B'));
+  assert.deepEqual(calls, [['A', 'GET', hooks], ['A', 'POST', open], ['B', 'GET', hooks]]);
+  assert.deepEqual(await request(open, { method: 'POST' }), { ok: true });
+  assert.deepEqual(calls, [['A', 'GET', hooks], ['A', 'POST', open], ['B', 'GET', hooks], ['B', 'POST', open]]);
 });
 
 test('同账号切换电脑复用目录流，状态未知不预取，迟到的旧读取不能移除新电脑', async t => {
