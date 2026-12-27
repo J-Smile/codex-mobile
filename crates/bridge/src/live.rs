@@ -528,13 +528,13 @@ impl LiveState {
         for (turn_index, turn) in self.turns.iter().enumerate() {
             for (item_index, item) in turn["items"].as_array().into_iter().flatten().enumerate() {
                 let key = item_key(&turn["id"], &item["id"]);
-                self.item_positions
-                    .insert(key.clone(), (turn_index, item_index));
                 if item["type"] == "agentMessage" {
                     if let Some(text) = item["text"].as_str() {
-                        self.text_offsets.insert(key, text.encode_utf16().count());
+                        self.text_offsets
+                            .insert(key.clone(), text.encode_utf16().count());
                     }
                 }
+                self.item_positions.insert(key, (turn_index, item_index));
             }
         }
         self.snapshot()
