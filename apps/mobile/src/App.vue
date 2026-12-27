@@ -1267,6 +1267,24 @@ function backToPrevious() {
   if (!conversationHistory.back()) openProjects();
 }
 
+function backFromHeader(event: MouseEvent) {
+  const opener = event.currentTarget as HTMLButtonElement;
+  const row = !props.desktopWorkspace && !conversationHistory.canGoBack.value && !returnToSearch.value
+    && event.detail === 0 && document.activeElement === opener
+    ? shell.value?.querySelector<HTMLButtonElement>('.navigation-pane [data-current-thread]') : undefined;
+  backToPrevious();
+  if (!row) return;
+  // 等目录恢复原滚动位置，只接回仍完整可见的原行，不定位虚拟列表或选择邻行。
+  requestAnimationFrame(() => {
+    if (!listVisible.value || !row.isConnected || !canRestorePanelFocus(opener)) return;
+    const area = row.closest('.browser-list')?.getBoundingClientRect();
+    const box = row.getBoundingClientRect();
+    if (!area || !box.height || box.top < Math.max(0, area.top) || box.bottom > Math.min(innerHeight, area.bottom)
+      || box.left < Math.max(0, area.left) || box.right > Math.min(innerWidth, area.right)) return;
+    row.focus({ preventScroll: true });
+  });
+}
+
 async function activateConversation(threadId: string, projectId: string, saved?: ConversationFrame, thread?: DesktopThread) {
   if (!authenticated.value) return;
   if (!threadId) {
@@ -2932,7 +2950,7 @@ onUnmounted(() => {
         <header class="chat-header">
           <button v-if="desktopWorkspace && desktopSidebarCollapsed" ref="desktopSidebarExpand" type="button" class="icon-button desktop-sidebar-toggle" aria-label="展开对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @keydown.enter="$event.repeat && $event.preventDefault()" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
           <button v-if="!desktopWorkspace || conversationHistory.canGoBack.value" type="button" class="icon-button back-project" :aria-label="conversationHistory.canGoBack.value ? '返回上级对话：' + conversationHistory.parentTitle.value : '返回项目与聊天'"
-            @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="backToPrevious"><ArrowLeft aria-hidden="true" /></button>
+            @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="backFromHeader"><ArrowLeft aria-hidden="true" /></button>
           <div class="header-title">
             <div class="header-name">
               <h1 :title="selectedThread?.title">{{ newChat ? '新对话' : selectedThread?.title || 'Codex' }}</h1>

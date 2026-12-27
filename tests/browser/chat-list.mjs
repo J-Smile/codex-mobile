@@ -896,14 +896,17 @@ try {
         assert.deepEqual(scrollerAfter, scrollerBefore, '隐藏正文不重新测量滚动');
         result.hiddenChat = { changed: after !== before, scrollerBefore, scrollerAfter, taskTickBefore, taskTickAfter: state.tick, observedMs: 900 };
         state.snapshotGate = Promise.withResolvers();
-        await page.locator('.navigation-pane .browser-thread').first().click();
+        const listTop = await list.evaluate(element => element.scrollTop);
+        await firstRow.press('Enter');
         await page.locator('.header-status').getByText('正在同步对话', { exact: true }).waitFor();
         assert.equal(await page.locator('#md-list-answer').textContent(), before);
         state.snapshotGate.resolve();
         state.snapshotGate = undefined;
         await page.locator('.header-status .connection-dot.online').waitFor();
         state.waitingFlags = ['waitingOnUserInput'];
-        await page.getByRole('button', { name: '返回项目与聊天', exact: true }).click();
+        await page.getByRole('button', { name: '返回项目与聊天', exact: true }).press('Enter');
+        await checkFocusedRow(list, rows[0].title);
+        assert.equal(await list.evaluate(element => element.scrollTop), listTop, '键盘从顶栏直接返回时保留目录位置');
       }
       // 从目录进入待回答的任务，写到一半切走，再回到原任务继续作答。
       const backToList = page.getByRole('button', { name: '返回项目与聊天', exact: true });
