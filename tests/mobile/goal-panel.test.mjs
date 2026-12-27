@@ -271,6 +271,40 @@ for (const anchor of [undefined, {}]) {
     assert.deepEqual(f.events, []);
   });
 
+  for (const newGoal of [false, true]) {
+    test(container + (newGoal ? '开始新目标' : '编辑目标') + '按住 Enter 后正文不插入重复换行，松开再按和输入法仍可用', async t => {
+      const current = newGoal ? null : goal('paused');
+      const completedGoal = newGoal ? goal('complete', { objective: '已完成目标' }) : null;
+      const f = fixture(t, async () => ({ goal: current, completedGoal }), { anchor, goal: current, completedGoal });
+      await settled();
+      const elements = () => f.renderPanel().children.flatMap(panelElements);
+      const visible = elements();
+      const actions = visible.find(node => node.props?.class === 'goal-actions');
+      const button = newGoal ? visible.at(-1) : actions.children.find(node => node.props?.class === 'secondary-button');
+      const first = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat: false });
+      button.props.onKeydown(first);
+      assert.equal(first.defaultPrevented, false);
+      const editing = button.props.onClick();
+      await vue.nextTick();
+      const form = elements().at(-1);
+      const textarea = form.children.find(node => node.type === 'textarea');
+      const repeated = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat: true });
+      textarea.props.onKeydown(repeated);
+      assert.equal(repeated.defaultPrevented, true);
+      const composing = Object.assign(new Event('keydown', { cancelable: true }), {
+        key: 'Enter', repeat: true, isComposing: true, keyCode: 229,
+      });
+      textarea.props.onKeydown(composing);
+      assert.equal(composing.defaultPrevented, false);
+      f.renderPanel().props.onKeyup(Object.assign(new Event('keyup'), { key: 'Enter' }));
+      const nextEnter = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat: false });
+      textarea.props.onKeydown(nextEnter);
+      assert.equal(nextEnter.defaultPrevented, false);
+      await editing;
+      assert.equal(f.app.formOpen.value, true);
+    });
+  }
+
   test(container + '编辑回执不符后换聊天或重开，旧核对结果和错误不打断新编辑', async t => {
     for (const reopen of [false, true]) for (const failed of [false, true]) {
       const read = deferred();
