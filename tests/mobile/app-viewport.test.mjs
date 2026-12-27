@@ -999,8 +999,10 @@ test('后台转横屏后 pageshow 与 visibilitychange 先后到达，按当前�
       if (pageShowFirst) app.window.dispatchEvent(new Event('pageshow'));
       assert.equal(app.hasPendingFrame(), false, '页面仍隐藏时不测量横屏尺寸');
       assert.equal(app.pendingTimerCount(), 0);
+      const requests = app.rafRequests();
       app.setHidden(false);
       if (!pageShowFirst) app.window.dispatchEvent(new Event('pageshow'));
+      assert.equal(app.rafRequests(), requests + 1, '回前台连续事件复用同一待执行帧');
       app.flush();
       assert.equal(app.canceledTimers.length, pageShowFirst ? 0 : 1, '仅可见时迟到的 pageshow 重排稳定帧');
       assert.equal(app.pendingTimerCount(), 1);

@@ -122,8 +122,8 @@ export function useAppViewport(options: {
       schedule();
       return;
     }
-    // 连续换焦时，待执行帧会读取最新焦点和视口尺寸。
-    if (frame && (hidden || event.type !== 'focusout')) {
+    // 待执行帧会读取最新焦点和视口尺寸。隐藏时必须取消，旋转时要让方向变化重新排帧。
+    if (frame && (hidden || event.type === 'orientationchange')) {
       window.cancelAnimationFrame(frame);
       frame = 0;
     }
