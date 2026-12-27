@@ -12,7 +12,7 @@ import { mergeStreamUpdate, useThreadStream } from '../../apps/mobile/src/core/u
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
 import { threadActive } from '../../apps/mobile/src/features/threads/useThreadCatalog.ts';
 import { InteractionReplyState } from '../../apps/mobile/src/features/conversation/interactions.ts';
-import { chatCreationRequestText, isVisibleConversationItem, navigationMessages } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { chatCreationRequestText, isVisibleConversationItem, navigationMessages, turnFileChanges } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import { captureReadingPlace, restoreReadingPlace, useConversationHistory, useConversationItemDetail } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 import { delegationPrompt, subagentTargets } from '../../apps/mobile/src/features/composer/subagentDelegation.ts';
@@ -94,6 +94,9 @@ declarations.add('readingTurn');
 declarations.add('readingPendingNotice');
 declarations.add('returnPlace');
 declarations.add('reviewTarget');
+declarations.add('reviewedFile');
+declarations.add('quoteSources');
+methods.add('showSource');
 declarations.add('focusAfterReview');
 declarations.add('chatPanel');
 methods.add('markDraftEdited');
@@ -199,7 +202,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
       observe(element) { element.resize = this.notify; }
       disconnect() {}
     },
-    composeDraftContext, splitDraftContext, chatCreationRequestText, isVisibleConversationItem, navigationMessages,
+    composeDraftContext, splitDraftContext, chatCreationRequestText, isVisibleConversationItem, navigationMessages, turnFileChanges,
     location: { origin: 'https://example.test' },
     getComputedStyle: () => ({ paddingLeft: '0px' }),
     messageQueue: { acceptSnapshot: (...args) => queueSnapshots.push(args) },
@@ -226,7 +229,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   bindings.submissions = submissions;
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), script
-    + '\nreturn { ' + [...methods].join(', ') + ', view, managementThread, managementPending, canReplyToInteraction, reviewRequests, normalCatalog, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, draftText, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, currentOperation, conversationHistory, capture: conversationHistory.capture };')(...Object.values(bindings)));
+    + '\nreturn { ' + [...methods].join(', ') + ', view, managementThread, managementPending, canReplyToInteraction, reviewRequests, reviewTarget, reviewedFile, quoteSources, normalCatalog, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, draftText, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, currentOperation, conversationHistory, capture: conversationHistory.capture };')(...Object.values(bindings)));
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
@@ -989,6 +992,46 @@ test('目标面板关闭后仅在焦点空闲或回到原入口时聚焦输入�
   assert.equal(app.document.activeElement, app.composer.value);
   assert.equal(app.drafts.child, '未发送的草稿');
   assert.match(pageSource, /<GoalPanel\b[^>]*@after-close="finishGoalClose"/);
+});
+
+test('文件行引用只定位原轮的原记录，改路径或撤下后保留摘录和续写，不打开同路径的其他编辑', async t => {
+  const app = fixture(t, assert.fail);
+  app.props.desktopWorkspace = true;
+  const path = 'src/shared.ts';
+  const edit = (id, file = path) => ({
+    id, type: 'fileChange', status: 'completed', changes: [{ path: file, diff: '@@ -7 +7 @@\n-' + id + '\n+新' + id }],
+  });
+  app.turns.value = [
+    { id: 'earlier', status: 'completed', items: [edit('other')] },
+    { id: 'current', status: 'completed', items: [edit('B'), edit('A')] },
+  ];
+  const quote = '> src/shared.ts · 原第 7 行 · 轮次 current · 记录 A\n> -A\n\n请保留原始值';
+  app.draft.value = quote;
+  app.showSource(app.quoteSources.value[0]);
+  assert.deepEqual(app.reviewTarget.value, {
+    turnId: 'current', path, source: { itemId: 'A', number: 7, text: '-A' },
+  });
+  assert.equal(app.reviewedFile.value.path, path);
+  assert.deepEqual(ids(app.reviewedFile.value.items), ['B', 'A']);
+
+  app.reviewTarget.value = undefined;
+  const continuation = '\n再检查调用方';
+  app.draftText.value += continuation;
+  function checkUnavailable(message) {
+    app.showSource(app.quoteSources.value[0]);
+    assert.equal(app.notice.value, message);
+    assert.equal(app.reviewTarget.value, undefined);
+    assert.equal(app.reviewedFile.value, undefined);
+    assert.equal(app.draft.value, quote + continuation);
+  }
+
+  app.applyUpdate({ connection: 'live', updates: [{ turnId: 'current', item: edit('A', 'src/moved.ts') }] });
+  await nextTick();
+  checkUnavailable('未找到原文件记录，草稿保留了原摘录。');
+  app.applyUpdate({ connection: 'live', thread: { id: 'child' },
+    turns: [{ id: 'current', status: 'completed', itemOrder: ['B'] }], updates: [] });
+  await nextTick();
+  checkUnavailable('原记录已变化或尚未加载，草稿保留了原摘录。');
 });
 
 test('轮次补页和重连保留已收到的计划及模型通知，更新和清空仍以新事件为准', t => {
