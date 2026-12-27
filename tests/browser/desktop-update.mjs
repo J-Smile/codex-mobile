@@ -27,6 +27,17 @@ async function desktopContext() {
   await context.addInitScript(installDesktopFixture);
   return context;
 }
+async function checkHeldPhoneEnter(target) {
+  const page = target.page();
+  const focused = target.and(page.locator(':focus'));
+  try {
+    await page.keyboard.down('Enter');
+    await focused.waitFor();
+    await page.keyboard.down('Enter');
+    assert.ok(await focused.isVisible(), '按住 Enter 不激活刚刚回焦的手机操作');
+  } finally { await page.keyboard.up('Enter'); }
+}
+
 function installDesktopFixture() {
   const status = {
     version: '0.3.28', service: { running: true, error: null },
@@ -1167,18 +1178,18 @@ try {
   });
   await settings.clock.runFor(2500);
   const beforeRevoke = await statusCount();
-  await settings.keyboard.press('Enter');
-  assert.equal(await confirmSecond.evaluate(button => button === document.activeElement), true);
+  await checkHeldPhoneEnter(confirmSecond);
+  assert.deepEqual(await revokeCalls(), [], '长按撤销不能越过二次确认');
   assert.equal(await settings.locator('#connection-dot.connected').count(), 0, '本地确认不能恢复过期的连接标识');
   await settings.keyboard.press('Tab');
   assert.equal(await cancelRevoke.evaluate(button => button === document.activeElement), true);
-  await settings.keyboard.press('Enter');
-  assert.equal(await secondPhone.evaluate(button => button === document.activeElement), true);
+  await checkHeldPhoneEnter(secondPhone);
   assert.equal(await connectionError.innerText(), '配对列表状态读取失败');
   assert.deepEqual(await revokeCalls(), [], '进入确认并取消不发出撤销命令');
   results.push({ id: 'HOST-033', scenario: 'same-name-phone-confirm-cancel-preserves-status-error-and-focus', status: 'passed' });
 
-  await settings.keyboard.press('Enter');
+  await checkHeldPhoneEnter(confirmSecond);
+  assert.deepEqual(await revokeCalls(), [], '松开再按仍然只进入确认');
   await settings.evaluate(() => {
     window.updateFixture.hold = 'revoke_relay_phone';
     window.updateFixture.failure = 'revoke_relay_phone';
@@ -1193,11 +1204,12 @@ try {
   assert.equal(await cancelRevoke.isEnabled(), true);
   assert.match(await settings.locator('.phones-section #notice').innerText(), /合成保存失败/);
   assert.equal(await connectionError.innerText(), '配对列表状态读取失败', '撤销失败没有返回新的桌面状态');
-  await settings.keyboard.press('Enter');
-  assert.deepEqual(await revokeCalls(), [phoneIds[1], phoneIds[1]]);
+  const remainingPhone = pairedPhones.getByRole('button', { name: '撤销 同名手机', exact: true });
+  await checkHeldPhoneEnter(remainingPhone);
+  assert.deepEqual(await revokeCalls(), [phoneIds[1], phoneIds[1]], '独立重试仅再提交原手机的完整 ID 一次');
   assert.deepEqual(await settings.evaluate(() => window.updateFixture.status.relay.phones.map(phone => phone.id)), [phoneIds[0]]);
   assert.deepEqual(await pairedPhones.locator('strong').allTextContents(), ['同名手机']);
-  assert.equal(await pairedPhones.getByRole('button', { name: '撤销 同名手机', exact: true }).evaluate(button => button === document.activeElement), true);
+  assert.equal(await cancelRevoke.count(), 0, '重试成功后不进入相邻手机的撤销确认');
   assert.equal(await statusCount(), beforeRevoke);
   assert.equal(await settings.locator('#connection-summary').innerText(), '本机已连接', '成功撤销返回的新宿主状态可恢复连接摘要');
   assert.equal(await connectionError.count(), 0);
@@ -1213,7 +1225,8 @@ try {
   const revokeNotice = settings.locator('.phones-section #notice');
   assert.deepEqual(await pairedPhones.locator('strong').allTextContents(), ['同名手机 · aaaaaaaa', '同名手机 · bbbbbbbb']);
   await secondPhone.click();
-  await settings.keyboard.press('Enter');
+  await checkHeldPhoneEnter(confirmSecond);
+  assert.deepEqual(await revokeCalls(), [...beforeFailedRevoke, phoneIds[1]], '撤销被拒后按住 Enter 不自动重试');
   assert.equal(await revokeNotice.innerText(), '合成撤销被拒');
   assert.equal(await confirmSecond.evaluate(button => button === document.activeElement), true);
   const readsBeforeInsertion = await statusCount();
@@ -1689,7 +1702,9 @@ try {
   });
   await settings.clock.runFor(2500);
   await settings.getByRole('button', { name: '撤销 隔离手机', exact: true }).click();
-  await settings.getByRole('button', { name: '确认撤销 隔离手机', exact: true }).click();
+  const invitesBeforeRevoke = await inviteCount();
+  await checkHeldPhoneEnter(linkPhone);
+  assert.equal(await inviteCount(), invitesBeforeRevoke, '撤销最后一台手机后按住 Enter 不触发二维码操作');
   assert.equal(await settings.locator('.phones-section #notice').innerText(), '配对已撤销。');
   await settings.evaluate(() => { window.updateFixture.failure = 'link_relay_desktop'; });
   await linkPhone.click();

@@ -654,6 +654,11 @@ element('relay-form').addEventListener('submit', event => {
     feedback(state.relay.url ? '云连接已保存。' : '云连接已关闭。', false, element('relay-notice'));
   });
 });
+function preventHeldPhoneEnter(event: KeyboardEvent) {
+  if (event.key === 'Enter' && event.repeat && !event.isComposing && event.keyCode !== 229) event.preventDefault();
+}
+element('relay-phones').addEventListener('keydown', preventHeldPhoneEnter);
+button('link-phone').addEventListener('keydown', preventHeldPhoneEnter);
 button('link-phone').addEventListener('click', () => {
   if (relayPairing?.confirmation === 'pending') return;
   const relay = state?.relay;
