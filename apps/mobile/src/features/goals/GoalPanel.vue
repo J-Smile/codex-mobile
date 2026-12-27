@@ -70,9 +70,20 @@ function formInput(): GoalInput {
   return input;
 }
 
-async function focusFeedback(lifetime?: AbortController) {
+function focusIfIdle(target: HTMLElement, temporaryFocus?: HTMLButtonElement) {
+  const doc = target.ownerDocument;
+  const active = doc?.activeElement;
+  // 只接管临时焦点和按钮禁用后退回的焦点，保留用户已选的其他控件。
+  if (active && active !== doc.body && active !== doc.documentElement && active !== temporaryFocus
+    && active !== target.closest('dialog') && !active.matches(':disabled')) return;
+  target.focus({ preventScroll: true });
+}
+
+async function focusFeedback(lifetime?: AbortController, retryFocus?: HTMLButtonElement) {
   await nextTick();
-  if (props.open && (!lifetime || (reader === lifetime && !lifetime.signal.aborted))) feedback.value?.focus({ preventScroll: true });
+  const message = feedback.value;
+  if (!props.open || !message || reader !== lifetime || lifetime?.signal.aborted) return;
+  focusIfIdle(message, retryFocus);
 }
 
 function focusedGoalElement() {
@@ -82,10 +93,15 @@ function focusedGoalElement() {
     ? active as HTMLElement : undefined;
 }
 
+function revealFocus() {
+  const active = focusedGoalElement();
+  active?.scrollIntoView({ block: active === feedback.value ? 'start' : 'nearest', inline: 'nearest' });
+}
+
 function restoreEntryFocus(previous?: HTMLElement) {
   if (!previous) return;
   void nextTick(() => {
-    if (!props.open || !editButton.value || typeof document === 'undefined') return;
+    if (previous.isConnected || !props.open || !editButton.value || typeof document === 'undefined') return;
     const active = document.activeElement;
     if (active && active !== document.body && active !== previous) return;
     editButton.value.focus({ preventScroll: true });
@@ -94,7 +110,8 @@ function restoreEntryFocus(previous?: HTMLElement) {
 
 async function load(preserveDraft = false, submitted?: GoalInput) {
   if (!props.open) return;
-  if (preserveDraft && loadError.value) closeButton.value?.focus();
+  const retryFocus = preserveDraft && loadError.value ? closeButton.value : undefined;
+  retryFocus?.focus();
   reader?.abort();
   const controller = new AbortController();
   reader = controller;
@@ -135,7 +152,11 @@ async function load(preserveDraft = false, submitted?: GoalInput) {
   } finally {
     if (!controller.signal.aborted) {
       loading.value = false;
-      if (loadError.value) await focusFeedback(controller);
+      if (loadError.value || actionError.value) await focusFeedback(controller, retryFocus);
+      else if (submitted && !formOpen.value) {
+        await nextTick();
+        if (!controller.signal.aborted && props.open && editButton.value) focusIfIdle(editButton.value);
+      }
     }
   }
 }
@@ -153,30 +174,36 @@ watch([() => props.open, () => props.threadId], ([open, threadId]) => {
 }, { immediate: true });
 watch(liveGoal, value => {
   if (value === undefined) return;
-  const previousFocus = focusedGoalElement();
+  const previous = shownGoal.value;
+  const couldResume = canResume.value;
   goal.value = value;
-  if (value?.status === 'complete' && ready.value && busy.value !== 'saving') {
+  if (formOpen.value) {
+    if (value?.status !== 'complete' || !ready.value || busy.value === 'saving') return;
+    // 上个目标的用量补齐时，保留正在填写的新目标。
+    if (previous?.status === 'complete' && value.createdAt === previous.createdAt
+      && matchesGoal(value, previous.threadId, previous)) return;
     formOpen.value = false;
-    restoreEntryFocus(previousFocus);
-  } else if (value === null && !formOpen.value) restoreEntryFocus(previousFocus);
+  } else if (previous?.status === value?.status && couldResume === canResume.value) return;
+  restoreEntryFocus(focusedGoalElement());
 });
 watch(liveCompleted, value => {
   if (value !== undefined) completedGoal.value = value;
 });
-watch(objectiveInput, (field, _, cleanup) => {
-  if (!props.open || !field) return;
-  if (props.anchor && !actionError.value) field.focus({ preventScroll: true });
-  // 键盘分段升起时，已聚焦的输入框仍可能被遮住。
-  const panel = field.closest('.settings-modal');
+watch(objectiveInput, field => {
+  if (props.open && props.anchor && field && !actionError.value) focusIfIdle(field, closeButton.value);
+}, { flush: 'post' });
+// 键盘分段升降或浮层缩小时，错误提示和后续操作也需要留在视野内。
+watch([goalContent, () => props.open], ([content, open], _, cleanup) => {
+  if (!open) return;
+  const panel = content?.closest('.settings-modal');
   if (!panel) return;
-  const observer = new ResizeObserver(() => {
-    panel.querySelector('textarea:focus, input:focus')?.scrollIntoView({ block: 'nearest' });
-  });
+  const observer = new ResizeObserver(revealFocus);
   observer.observe(panel);
   cleanup(() => observer.disconnect());
 }, { flush: 'post' });
+// 桌面浮层异步挂载时，错误可能先于提示节点到达。
 watch(feedback, message => {
-  if (props.open) message?.focus({ preventScroll: true });
+  if (message) void focusFeedback(reader);
 }, { flush: 'post' });
 onBeforeUnmount(() => reader?.abort());
 
@@ -202,7 +229,7 @@ async function save() {
   const threadId = props.threadId;
   const lifetime = reader;
   const creating = !threadId;
-  const settingGoal = !editingExisting.value;
+  let needsReadback = !editingExisting.value;
   const input = formInput();
   busy.value = 'saving';
   creatingThread = creating;
@@ -215,7 +242,11 @@ async function save() {
         method: 'PATCH', body: JSON.stringify({ ...input, ...(!editingExisting.value ? { status: 'active' } : {}) }),
       });
       if (lifetime?.signal.aborted) return;
-      if (!matchesGoal(state.goal || state.completedGoal, threadId, input)) throw new Error('目标尚未确认，请重新读取目标。');
+      if (!matchesGoal(state.goal || state.completedGoal, threadId, input)) {
+        // 写入期间收到的进度更新可能仍是旧内容，编辑已有目标时也要回读核对。
+        needsReadback = true;
+        throw new Error('目标尚未确认，请核对目标内容和预算。');
+      }
       goal.value = state.goal;
       completedGoal.value = state.completedGoal ?? null;
       emit('changed', { threadId, ...state });
@@ -224,7 +255,7 @@ async function save() {
   } catch (failure) {
     if (lifetime?.signal.aborted) return;
     actionError.value = (failure as Error).message;
-    if (settingGoal && props.threadId) {
+    if (needsReadback && props.threadId) {
       creatingThread = false;
       busy.value = '';
       await load(true, input);
@@ -283,7 +314,7 @@ async function endGoal() {
   <component :is="anchor ? DesktopComposerPopover : NativeSheet" :anchor="anchor" :open="open" :labelledby="titleId" :dismissible="!busy"
     :panel-class="anchor ? 'goal-panel' : 'settings-modal goal-panel'" :label="anchor ? '目标' : undefined"
     @close="emit('close')" @after-close="emit('after-close')">
-    <section ref="goalContent" class="goal-content" :class="{ 'settings-modal': anchor }" @focusin="($event.target as HTMLElement).scrollIntoView({ block: 'nearest' })">
+    <section ref="goalContent" class="goal-content" :class="{ 'settings-modal': anchor }" @focusin="revealFocus">
     <header class="modal-heading"><h2 :id="titleId">目标</h2><button ref="closeButton" type="button" class="icon-button" aria-label="关闭目标" :disabled="!!busy" @click="emit('close')"><Close /></button></header>
     <p v-if="loading" class="goal-description" role="status">{{ threadId ? '正在读取目标…' : '正在连接目标服务…' }}</p>
     <div v-else-if="!ready" class="goal-read-error">
@@ -291,7 +322,6 @@ async function endGoal() {
       <button type="button" class="secondary-button" @click="load(true)"><Refresh />重新读取目标</button>
     </div>
     <template v-else>
-      <p v-if="actionError" ref="feedback" class="error-text" role="alert" tabindex="-1">{{ actionError }}</p>
       <template v-if="shownGoal && !formOpen">
         <div class="goal-overview">
           <p class="goal-status" :data-status="shownGoal.status" role="status">{{ goalStatusLabels[shownGoal.status] }}</p>
@@ -308,13 +338,14 @@ async function endGoal() {
         <p v-if="goal?.status === 'budgetLimited'" class="goal-description">{{ canResume ? '预算已调整，可以继续目标。' : '预算已用完，调整预算后再继续。' }}</p>
         <p v-else-if="goal?.status === 'usageLimited'" class="goal-description">用量恢复后可以继续目标。</p>
         <p v-else-if="goal?.status === 'blocked'" class="goal-description">处理阻碍后，可以继续这个目标。</p>
-        <div v-if="goal && goal.status !== 'complete'" class="goal-actions" :aria-busy="!!busy">
-          <button v-if="goal.status === 'active'" type="button" class="primary-button" :disabled="!!busy" @click="setStatus('paused')"><Loading v-if="busy === 'pausing'" class="is-spin" /><VideoPause v-else />{{ busy === 'pausing' ? '正在暂停…' : '暂停目标' }}</button>
-          <button v-else-if="canResume" type="button" class="primary-button" :disabled="!!busy" @click="setStatus('active')"><Loading v-if="busy === 'resuming'" class="is-spin" /><VideoPlay v-else />{{ busy === 'resuming' ? '正在继续…' : '继续目标' }}</button>
-          <button ref="editButton" type="button" class="secondary-button" :disabled="!!busy" @click="edit()"><EditPen />编辑目标</button>
-          <button type="button" class="text-button goal-end" :disabled="!!busy" @click="endGoal">{{ busy === 'ending' ? '正在结束…' : '结束目标' }}</button>
-        </div>
       </template>
+      <p v-if="actionError" ref="feedback" class="error-text" role="alert" tabindex="-1">{{ actionError }}</p>
+      <div v-if="!formOpen && editingExisting" class="goal-actions" :aria-busy="!!busy">
+        <button v-if="goal?.status === 'active'" type="button" class="primary-button" :disabled="!!busy" @click="setStatus('paused')"><Loading v-if="busy === 'pausing'" class="is-spin" /><VideoPause v-else />{{ busy === 'pausing' ? '正在暂停…' : '暂停目标' }}</button>
+        <button v-else-if="canResume" type="button" class="primary-button" :disabled="!!busy" @click="setStatus('active')"><Loading v-if="busy === 'resuming'" class="is-spin" /><VideoPlay v-else />{{ busy === 'resuming' ? '正在继续…' : '继续目标' }}</button>
+        <button ref="editButton" type="button" class="secondary-button" :disabled="!!busy" @click="edit()"><EditPen />编辑目标</button>
+        <button type="button" class="text-button goal-end" :disabled="!!busy" @click="endGoal">{{ busy === 'ending' ? '正在结束…' : '结束目标' }}</button>
+      </div>
       <button v-if="showStartGoal" ref="editButton" type="button" class="primary-button goal-new" :disabled="!!busy" @click="edit(true)">开始新目标</button>
       <form v-if="formOpen" :aria-busy="busy === 'saving'" @submit.prevent="save">
         <p v-if="waitingForTurn" class="goal-description" role="status">聊天已创建，正在确认首条消息。</p>
@@ -334,13 +365,14 @@ async function endGoal() {
 </template>
 
 <style scoped>
+.goal-content { --goal-available-height: var(--reka-popover-content-available-height, var(--app-height, 100dvh)); }
 .goal-description { margin: 8px 0 16px; color: var(--muted); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
 .goal-overview { margin-bottom: 12px; padding: 14px; border-radius: 14px; background: var(--panel); }
 .goal-status { display: flex; align-items: center; gap: 7px; margin: 0 0 6px; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .goal-status::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .goal-status[data-status="active"] { color: var(--signal); }
 .goal-status[data-status="complete"] { color: var(--online); }
-.goal-objective { max-height: clamp(3lh, 24dvh, 8lh); overflow-y: auto; margin: 0; font-size: 17px; font-weight: 600; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.goal-objective { max-height: clamp(3lh, calc(var(--goal-available-height) * .24), 8lh); overflow-y: auto; margin: 0; font-size: 17px; font-weight: 600; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 .goal-budget { display: block; width: 100%; height: 8px; margin-top: 12px; }
 .goal-budget::-webkit-meter-bar { background: var(--page); border: 0; }
 .goal-budget::-webkit-meter-optimum-value { background: var(--signal); }
@@ -355,13 +387,13 @@ async function endGoal() {
 .goal-actions .text-button, .goal-form-actions .text-button { min-height: 44px; font-size: 14px; }
 .goal-end { color: var(--error); }
 .goal-content textarea {
-  display: block; width: 100%; padding: 12px; border: 1px solid var(--border); border-radius: 12px;
+  display: block; width: 100%; max-height: var(--editor-height); padding: 12px; border: 1px solid var(--border); border-radius: 12px;
   background: var(--panel); color: var(--text); font: inherit; font-size: 16px; line-height: 1.5; resize: vertical;
 }
 /* 预留面板顶距、抓手和焦点描边，标题固定时另留出标题高度。 */
 .native-sheet-content .goal-content textarea {
-  --editor-height: max(50px, calc(var(--app-height, 100dvh) - var(--safe-top-visible) - 64px - var(--goal-scroll-start, 6px)));
-  min-height: min(112px, var(--editor-height)); max-height: var(--editor-height);
+  --editor-height: max(50px, calc(var(--goal-available-height) - var(--safe-top-visible) - 64px - var(--goal-scroll-start, 6px)));
+  min-height: min(112px, var(--editor-height));
 }
 .goal-content :is(textarea, input) { caret-color: var(--text); }
 .goal-content :is(textarea, input, .goal-objective, .error-text):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
@@ -369,21 +401,28 @@ async function endGoal() {
 .goal-content :is(.primary-button, .secondary-button) > svg { width: 16px; height: 16px; flex: none; }
 .goal-form-actions { margin-top: 20px; }
 .goal-content :is(button, textarea, input, .goal-objective, .error-text) { scroll-margin-block: var(--goal-scroll-start, 6px) 6px; }
-.goal-content .error-text { max-height: min(6lh, calc(var(--app-height, 100dvh) * .24)); overflow-y: auto; scroll-margin-bottom: 74px; }
+.goal-content .error-text {
+  max-height: clamp(2lh, calc(var(--goal-available-height) * .24), 6lh);
+  overflow-y: auto;
+}
 @media (min-height: 451px) {
   .native-sheet-content .goal-content { --goal-scroll-start: 60px; }
 }
 /* Reka 的定位层接收浮层作用域标记，尺寸与滚动落在目标内容区。 */
 .composer-popover .goal-content {
   width: min(480px, var(--reka-popover-trigger-width), 100vw - 24px);
-  max-height: var(--reka-popover-content-available-height);
+  max-height: var(--goal-available-height);
   overflow: auto; overscroll-behavior: contain;
   padding: 12px 18px 16px; border: 1px solid var(--border); border-radius: 16px;
   background: var(--page); box-shadow: var(--sheet-shadow);
 }
 .composer-popover .goal-content form > label { margin: 10px 0 6px; }
 .composer-popover .goal-content form :is(textarea, input) { padding: 8px 10px; font-size: 14px; }
-.composer-popover .goal-content textarea { min-height: 84px; }
+.composer-popover .goal-content textarea {
+  /* 扣除浮层上下边框和两侧各 6px 的焦点滚动留白。 */
+  --editor-height: max(44px, calc(var(--goal-available-height) - 14px));
+  min-height: min(84px, var(--editor-height));
+}
 .composer-popover .goal-content input { min-height: 40px; }
 .composer-popover .goal-form-actions { margin-top: 12px; }
 .composer-popover .goal-form-actions .primary-button { min-height: 40px; padding: 8px; font-size: 14px; }

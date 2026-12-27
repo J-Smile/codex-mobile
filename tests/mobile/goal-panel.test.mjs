@@ -2,14 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { setImmediate } from 'node:timers/promises';
-import { compileScript, parse } from '@vue/compiler-sfc';
+import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
 import * as goals from '../../apps/mobile/src/features/goals/goals.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/goals/GoalPanel.vue', import.meta.url), 'utf8');
-const script = compileScript(parse(source).descriptor, { id: 'goal-panel-test' }).content;
-const compiled = ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
+const { descriptor } = parse(source);
+const id = 'goal-panel-test';
+const script = compileScript(descriptor, { id });
+const template = compileTemplate({
+  id, filename: 'GoalPanel.vue', source: descriptor.template.content, compilerOptions: { bindingMetadata: script.bindings },
+});
+const compiled = ts.transpileModule(script.content + '\n' + template.code, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 const goal = (status = 'active', changes = {}) => ({ threadId: 'chat', objective: '完成手机目标', status, tokenBudget: 5000,
   tokensUsed: 1234, timeUsedSeconds: 65, createdAt: 100, updatedAt: 200, ...changes });
 const settled = async () => { await vue.nextTick(); await setImmediate(); await vue.nextTick(); };
@@ -22,7 +27,12 @@ function fixture(t, responder, overrides = {}) {
   const props = vue.reactive({ open: true, threadId: 'chat', ...overrides });
   const calls = [], events = [], cleanup = [];
   const module = { exports: {} };
-  new Function('require', 'module', 'exports', compiled)(name => {
+  const observers = new Map();
+  new Function('require', 'module', 'exports', 'ResizeObserver', compiled)(name => {
+    if (name === '../../components/NativeSheet.vue') return { __esModule: true, default: {} };
+    if (name === '@element-plus/icons-vue') return {
+      Close: 'close-icon', Refresh: 'refresh-icon', EditPen: 'edit-icon', Loading: 'loading-icon', VideoPause: 'pause-icon', VideoPlay: 'play-icon',
+    };
     if (name === 'vue') return { ...vue, useId: () => 'goal-test', onBeforeUnmount: callback => cleanup.push(callback) };
     if (name === './goals') return goals;
     if (name === '../../api') return {
@@ -30,11 +40,49 @@ function fixture(t, responder, overrides = {}) {
       request: async (url, options = {}) => { calls.push({ url, ...options }); return responder(url, options, calls.length); },
     };
     return {};
-  }, module, module.exports);
+  }, module, module.exports, class {
+    constructor(notify) { this.notify = notify; }
+    observe(panel) { this.panel = panel; observers.set(panel, this.notify); }
+    disconnect() { observers.delete(this.panel); }
+  });
   const scope = vue.effectScope();
   const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit: (...event) => events.push(event) }));
   t.after(() => { cleanup.forEach(callback => callback()); scope.stop(); });
-  return { props, app, calls, events };
+  const renderPanel = () => module.exports.render({}, [], props, vue.proxyRefs(app)).children.default()[0];
+  return { props, app, calls, events, renderPanel, observers };
+}
+
+function panelElements(node) {
+  if (node.type === vue.Fragment) return node.children.flatMap(panelElements);
+  return node.type === vue.Comment ? [] : [node];
+}
+
+function mockFocusDocument(t) {
+  const previous = globalThis.document;
+  globalThis.document = { activeElement: null, body: {} };
+  t.after(() => {
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
+  });
+}
+
+function focusControl(doc) {
+  const control = vue.markRaw({
+    ownerDocument: doc, closest: () => null, matches: () => false,
+    focus() { doc.activeElement = control; },
+  });
+  return control;
+}
+
+function mountObjective(f, doc) {
+  const form = f.renderPanel().children.flatMap(panelElements).at(-1);
+  assert.equal(form.type, 'form');
+  const textarea = form.children.find(node => node.type === 'textarea');
+  assert.equal(textarea.props.autofocus, !!f.props.anchor);
+  assert.equal(textarea.props.disabled, false);
+  const field = focusControl(doc);
+  f.app.objectiveInput.value = field;
+  return field;
 }
 
 test('切换聊天后旧目标暂停回执和失败不污染新目标', async t => {
@@ -120,6 +168,51 @@ for (const anchor of [undefined, {}]) {
 
 for (const anchor of [undefined, {}]) {
   const container = anchor ? '桌面浮层' : '手机和普通网页面板';
+  test(container + '同聊天重开读取也失败，旧重试和进度推送保留新错误及焦点，手动重读才恢复', async t => {
+    for (const failed of [false, true]) {
+      const retry = deferred();
+      const current = goal('paused', { tokensUsed: 1800, updatedAt: 300 });
+      const f = fixture(t, async (_url, _options, count) => {
+        if (count === 1) throw new Error('首次读取失败');
+        if (count === 2) return retry.promise;
+        if (count === 3) throw new Error('重开读取失败');
+        return { goal: current };
+      }, { anchor, goal: goal() });
+      await settled();
+      const reading = f.app.load(true);
+      f.props.open = false;
+      await settled();
+      f.props.open = true;
+      await settled();
+      assert.equal(f.app.loadError.value, '重开读取失败');
+      const focus = [];
+      f.app.feedback.value = { focus() { focus.push('重开错误'); } };
+      f.app.closeButton.value = { focus() { focus.push('关闭目标'); } };
+      await settled();
+
+      f.props.goal = current;
+      await settled();
+      if (failed) retry.reject(new Error('旧重试失败'));
+      else retry.resolve({ goal: goal() });
+      await reading;
+      assert.equal(f.app.ready.value, false);
+      const error = f.renderPanel().children.flatMap(panelElements).at(-1);
+      assert.equal(error.props.class, 'goal-read-error');
+      assert.equal(error.children[0].children, '重开读取失败');
+      assert.deepEqual(focus, ['重开错误']);
+      assert.equal(f.calls.length, 3);
+
+      await error.children.at(-1).props.onClick();
+      await settled();
+      assert.equal(f.app.ready.value, true);
+      assert.equal(f.app.loadError.value, '');
+      assert.deepEqual(f.app.shownGoal.value, current);
+      assert.deepEqual(focus, ['重开错误', '关闭目标']);
+      assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'GET', 'GET', 'GET']);
+      assert.deepEqual(f.events, []);
+    }
+  });
+
   test(container + '重试再次失败时聚焦新的读取错误', async t => {
     const retry = deferred();
     const f = fixture(t, async (_url, _options, count) => {
@@ -144,10 +237,260 @@ for (const anchor of [undefined, {}]) {
   });
 }
 
+test('桌面首次展示空表单时保留浮层的自动聚焦入口，先显示关闭按钮时接续聚焦', async t => {
+  for (const loadingFirst of [false, true]) {
+    const response = deferred();
+    const f = fixture(t, () => response.promise, { anchor: {} });
+    const trigger = { matches: () => false };
+    const doc = { activeElement: trigger, body: {} };
+    if (loadingFirst) {
+      const close = vue.markRaw({ matches: () => false });
+      f.app.closeButton.value = close;
+      doc.activeElement = close;
+    }
+    response.resolve({ goal: null });
+    await settled();
+    const field = mountObjective(f, doc);
+    await vue.nextTick();
+    // 触发器仍持有焦点时，后续由浮层的 open-auto-focus 选择带 autofocus 的输入框。
+    assert.equal(doc.activeElement, loadingFirst ? field : trigger);
+  }
+});
+
 for (const anchor of [undefined, {}]) {
   const container = anchor ? '桌面浮层' : '手机和普通网页面板';
-  test(container + '目标被明确清空后暂停或结束失败仍显示错误', async t => {
+  test(container + '点击编辑后原按钮移除，焦点进入预填的目标输入框', async t => {
+    const current = goal('paused');
+    const f = fixture(t, async () => ({ goal: current }), { anchor });
+    await settled();
+    const actions = f.renderPanel().children.flatMap(panelElements).at(-1);
+    const button = actions.children.find(node => node.props?.class === 'secondary-button');
+    const editing = button.props.onClick();
+    const doc = { body: {} };
+    doc.activeElement = doc.body;
+    const field = mountObjective(f, doc);
+    await editing;
+    await vue.nextTick();
+    assert.equal(doc.activeElement, field);
+    assert.equal(f.app.objective.value, current.objective);
+    assert.equal(f.app.tokenBudget.value, String(current.tokenBudget));
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.events, []);
+  });
+
+  test(container + '编辑回执不符后换聊天或重开，旧核对结果和错误不打断新编辑', async t => {
+    for (const reopen of [false, true]) for (const failed of [false, true]) {
+      const read = deferred();
+      const threadId = reopen ? 'chat' : 'other';
+      const current = goal('paused', { threadId, objective: '新面板目标' });
+      const f = fixture(t, (_url, _options, count) => {
+        if (count <= 2) return { goal: goal() };
+        if (count === 3) return read.promise;
+        return { goal: current };
+      }, { anchor });
+      await settled();
+      await f.app.edit();
+      f.app.objective.value = '上次提交';
+      const saving = f.app.save();
+      await settled();
+      assert.equal(f.app.loading.value, true);
+      assert.equal(f.calls[2].signal.aborted, false);
+      if (reopen) {
+        f.props.open = false;
+        await settled();
+        f.props.open = true;
+      } else f.props.threadId = threadId;
+      await settled();
+      assert.equal(f.calls[2].signal.aborted, true);
+      const doc = { body: {}, activeElement: null };
+      const editing = f.app.edit();
+      const field = mountObjective(f, doc);
+      await editing;
+      await vue.nextTick();
+      f.app.objective.value = '本次未提交';
+      f.app.tokenBudget.value = '7200';
+      assert.equal(doc.activeElement, field);
+
+      if (failed) read.reject(new Error('旧核对失败'));
+      else read.resolve({ goal: goal('active', { objective: '上次提交' }) });
+      await saving;
+      assert.deepEqual(f.app.shownGoal.value, current);
+      assert.equal(f.app.objective.value, '本次未提交');
+      assert.equal(f.app.tokenBudget.value, '7200');
+      assert.equal(f.app.canSave.value, true);
+      assert.equal(f.app.loadError.value, '');
+      assert.equal(f.app.actionError.value, '');
+      assert.equal(doc.activeElement, field);
+      assert.deepEqual(f.events, []);
+      assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'GET', 'GET']);
+      assert.equal(f.calls[3].url, '/api/threads/' + threadId + '/goal');
+    }
+  });
+
+  test(container + '自动核对失败后手动重读，同聊天重开后旧回执和进度推送不打断新编辑', async t => {
+    for (const failed of [false, true]) {
+      const retry = deferred();
+      const original = goal();
+      const submitted = goal('active', { objective: '上次提交', updatedAt: 300 });
+      const f = fixture(t, async (_url, _options, count) => {
+        if (count === 3) throw new Error('自动核对失败');
+        if (count === 4) return retry.promise;
+        if (count === 6) throw new Error('本次保存失败');
+        return { goal: original };
+      }, { anchor, goal: original });
+      await settled();
+      await f.app.edit();
+      f.app.objective.value = submitted.objective;
+      await f.app.save();
+      assert.equal(f.app.loadError.value, '自动核对失败');
+      const error = f.renderPanel().children.flatMap(panelElements).at(-1);
+      assert.equal(error.props.class, 'goal-read-error');
+      const reading = error.children.at(-1).props.onClick();
+      assert.equal(f.calls[3].signal.aborted, false);
+      f.props.open = false;
+      await settled();
+      assert.equal(f.calls[3].signal.aborted, true);
+      f.props.open = true;
+      await settled();
+
+      await f.app.edit();
+      f.app.objective.value = '本次修改';
+      f.app.tokenBudget.value = '7200';
+      await f.app.save();
+      assert.equal(f.app.actionError.value, '本次保存失败');
+      const doc = { body: {}, activeElement: null };
+      const field = mountObjective(f, doc);
+      f.app.feedback.value = focusControl(doc);
+      await settled();
+      assert.equal(doc.activeElement, f.app.feedback.value);
+      field.focus();
+
+      // 上一次提交的进度仍可更新详情，但不能确认重开后的编辑。
+      const progress = { ...submitted, tokensUsed: 1800, updatedAt: 400 };
+      f.props.goal = progress;
+      await settled();
+      if (failed) retry.reject(new Error('旧重读失败'));
+      else retry.resolve({ goal: submitted });
+      await reading;
+      await settled();
+      assert.deepEqual(f.app.shownGoal.value, progress);
+      assert.equal(f.app.objective.value, '本次修改');
+      assert.equal(f.app.tokenBudget.value, '7200');
+      assert.equal(f.app.canSave.value, true);
+      assert.equal(f.app.loadError.value, '');
+      const elements = f.renderPanel().children.flatMap(panelElements);
+      assert.equal(elements.at(-2).props.role, 'alert');
+      assert.equal(elements.at(-2).children, '本次保存失败');
+      assert.equal(elements.at(-1).type, 'form');
+      assert.equal(doc.activeElement, field);
+      assert.deepEqual(f.events, []);
+      assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'GET', 'GET', 'GET', 'PATCH']);
+    }
+  });
+
+  test(container + '保存、回读、暂停、结束或重试失败时只接管退回的焦点', async t => {
+    for (const operation of ['save', 'readback', 'pause', 'end', 'retry']) for (const moved of [false, true]) {
+      const response = deferred();
+      const doc = { body: {}, activeElement: null };
+      const close = focusControl(doc);
+      const other = { matches: () => false };
+      const feedback = vue.markRaw({
+        ownerDocument: doc, closest: () => null, matches: () => false,
+        focus: t.mock.fn(() => { doc.activeElement = feedback; }),
+      });
+      const f = fixture(t, async (_url, options, count) => {
+        if (count === 1) {
+          if (operation === 'retry') throw new Error('首次读取失败');
+          return { goal: operation === 'readback' ? null : goal() };
+        }
+        if (operation === 'readback' && options.method) throw new Error('保存未确认');
+        return response.promise;
+      }, { anchor });
+      await settled();
+      f.app.closeButton.value = close;
+      if (operation === 'save') await f.app.edit();
+      if (operation === 'readback') f.app.objective.value = '保留新稿';
+      let pending;
+      if (operation === 'retry') pending = f.app.load(true);
+      else if (operation === 'pause') pending = f.app.setStatus('paused');
+      else if (operation === 'end') pending = f.app.endGoal();
+      else pending = f.app.save();
+      await settled();
+      if (operation === 'retry') assert.equal(doc.activeElement, close);
+      if (moved) doc.activeElement = operation === 'readback' ? close : other;
+      else if (operation === 'save') doc.activeElement = { matches: selector => selector === ':disabled' };
+      else if (operation !== 'retry') doc.activeElement = doc.body;
+      const selected = doc.activeElement;
+      if (operation === 'readback') response.resolve({ goal: null });
+      else response.reject(new Error('请求失败'));
+      f.app.feedback.value = feedback;
+      await pending;
+      await settled();
+      assert.equal(doc.activeElement, moved ? selected : feedback, operation);
+      assert.equal(feedback.focus.mock.callCount(), moved ? 0 : 1, operation);
+      assert.equal(f.app.busy.value, '');
+      assert.deepEqual(f.calls.map(call => call.method || 'GET'), operation === 'readback'
+        ? ['GET', 'PATCH', 'GET'] : ['GET', operation === 'end' ? 'DELETE' : operation === 'retry' ? 'GET' : 'PATCH']);
+      assert.deepEqual(f.events, []);
+    }
+  });
+
+  test(container + '重读成功显示新目标表单时只在桌面接管临时焦点，保留用户另选的控件', async t => {
+    for (const position of ['close', 'body', 'other']) {
+      const retry = deferred();
+      const f = fixture(t, async (_url, _options, count) => {
+        if (count === 1) throw new Error('读取失败');
+        return retry.promise;
+      }, { anchor, initialObjective: '待设置目标' });
+      await settled();
+      const doc = { body: {}, activeElement: null };
+      const close = focusControl(doc);
+      f.app.closeButton.value = close;
+      const error = f.renderPanel().children.flatMap(panelElements).at(-1);
+      const reading = error.children.at(-1).props.onClick();
+      assert.equal(doc.activeElement, close);
+      if (position === 'body') doc.activeElement = doc.body;
+      if (position === 'other') doc.activeElement = { matches: () => false };
+      const selected = doc.activeElement;
+      retry.resolve({ goal: null, completedGoal: null });
+      await reading;
+      const field = mountObjective(f, doc);
+      assert.equal(f.app.objective.value, '待设置目标');
+      await vue.nextTick();
+      assert.equal(doc.activeElement, anchor && position !== 'other' ? field : selected, position);
+      assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'GET']);
+      assert.deepEqual(f.events, []);
+    }
+  });
+
+  test(container + '读取失败只允许显式重读，成功后暂停和结束仍由用户触发', async t => {
     for (const operation of ['pause', 'end']) {
+      const retry = deferred();
+      const f = fixture(t, async (_url, options, count) => {
+        if (count === 1) throw new Error('读取失败');
+        if (count === 2) return retry.promise;
+        return { goal: options.method === 'DELETE' ? null : goal('paused') };
+      }, { anchor, goal: goal() });
+      await settled();
+      const act = () => operation === 'pause' ? f.app.setStatus('paused') : f.app.endGoal();
+      await act();
+      assert.equal(f.calls.length, 1);
+      const error = f.renderPanel().children.flatMap(panelElements).at(-1);
+      assert.equal(error.props.class, 'goal-read-error');
+      const reading = error.children.at(-1).props.onClick();
+      await act();
+      retry.resolve({ goal: goal() });
+      await reading;
+      assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'GET']);
+      assert.deepEqual(f.events, []);
+      await act();
+      assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'GET', operation === 'pause' ? 'PATCH' : 'DELETE']);
+    }
+  });
+
+  test(container + '清空后暂停或结束失败，提示紧邻开始入口，历史详情不打断键盘顺序', async t => {
+    const history = goal('complete', { objective: '历史目标'.repeat(80) });
+    for (const operation of ['pause', 'end']) for (const completed of [null, history]) {
       const pending = deferred();
       const message = operation === 'pause' ? '暂停失败' : '结束失败';
       const f = fixture(t, async (_url, options) => options.method
@@ -161,18 +504,151 @@ for (const anchor of [undefined, {}]) {
       await settled();
       focus.length = 0;
       f.props.goal = null;
-      f.props.completedGoal = null;
+      f.props.completedGoal = completed;
       await settled();
       pending.reject(new Error(message));
       await action;
-      assert.equal(f.app.shownGoal.value, null);
+      assert.deepEqual(f.app.shownGoal.value, completed);
       assert.equal(f.app.actionError.value, message);
       assert.equal(f.app.ready.value, true);
       assert.equal(f.app.busy.value, '');
       assert.deepEqual(focus, ['操作错误']);
+      const elements = f.renderPanel().children.flatMap(panelElements);
+      assert.equal(elements.some(node => node.props?.class === 'goal-overview'), !!completed);
+      const error = elements.at(-2);
+      const start = elements.at(-1);
+      assert.equal(error.props.role, 'alert');
+      assert.equal(error.children, message);
+      assert.equal(start.children, '开始新目标');
+      assert.equal(start.props.disabled, false);
+      await start.props.onClick();
+      assert.equal(f.app.formOpen.value, true);
+      assert.equal(f.app.actionError.value, '');
+      assert.equal(f.app.objective.value, '');
       assert.equal(f.calls.length, 2);
       assert.deepEqual(f.events, []);
     }
+  });
+
+  test(container + '编辑长目标时仅随焦点和尺寸变化滚动，切聊天复用观察器并跟随新输入框', async t => {
+    mockFocusDocument(t);
+    const f = fixture(t, url => ({ goal: goal('active', { threadId: url.includes('/other/') ? 'other' : 'chat' }) }), { anchor });
+    const sheet = {};
+    const content = vue.markRaw({
+      closest() { return anchor ? this : sheet; },
+      contains(element) { return element === f.app.objectiveInput.value; },
+    });
+    // 同一容器重复注册会覆盖映射，单看观察器数量无法发现。
+    const observe = t.mock.method(f.observers, 'set');
+    f.app.goalContent.value = content;
+    await settled();
+    const resize = () => f.observers.get(anchor ? content : sheet)();
+    const edit = async () => {
+      const editing = f.app.edit();
+      const field = mountObjective(f, document);
+      t.mock.method(field, 'focus');
+      field.scrollIntoView = t.mock.fn(options => assert.equal(options.block, 'nearest'));
+      await editing;
+      await vue.nextTick();
+      assert.equal(document.activeElement, field);
+      f.renderPanel().props.onFocusin();
+      assert.equal(field.scrollIntoView.mock.callCount(), 1);
+      return field;
+    };
+
+    const field = await edit();
+    const form = f.renderPanel().children.flatMap(panelElements).at(-1);
+    const update = form.children.find(node => node.type === 'textarea').props['onUpdate:modelValue'];
+    const draft = '目标长正文\n'.repeat(80);
+    for (const value of [draft, draft + '末行']) {
+      update(value);
+      await vue.nextTick();
+      assert.equal(f.app.objective.value, value);
+      assert.equal(field.scrollIntoView.mock.callCount(), 1);
+    }
+    for (const count of [2, 3]) {
+      resize();
+      assert.equal(field.scrollIntoView.mock.callCount(), count);
+    }
+    assert.equal(f.app.objective.value, draft + '末行');
+    assert.equal(document.activeElement, field);
+    assert.equal(field.focus.mock.callCount(), 1);
+
+    f.props.threadId = 'other';
+    f.app.objectiveInput.value = undefined;
+    document.activeElement = document.body;
+    await settled();
+    resize();
+    assert.equal(field.scrollIntoView.mock.callCount(), 3);
+    const nextField = await edit();
+    resize();
+    assert.equal(nextField.scrollIntoView.mock.callCount(), 2);
+    assert.equal(field.scrollIntoView.mock.callCount(), 3);
+    assert.equal(observe.mock.callCount(), 1);
+    f.props.open = false;
+    await settled();
+    assert.equal(f.observers.size, 0);
+  });
+
+  test(container + '键盘或窗口缩放后滚动当前焦点，移出或关闭后不干预', async t => {
+    const completedGoal = goal('complete', { objective: '已完成的长目标\n'.repeat(80) });
+    const f = fixture(t, async () => ({ goal: null, completedGoal }), { anchor });
+    await settled();
+    mockFocusDocument(t);
+    const scrolls = [];
+    const error = vue.markRaw({ focus() {}, scrollIntoView(options) { scrolls.push(['错误', options.block]); } });
+    const start = { scrollIntoView(options) { scrolls.push(['开始', options.block]); } };
+    const input = { scrollIntoView(options) { scrolls.push(['输入', options.block]); } };
+    const objective = { scrollIntoView(options) { scrolls.push(['正文', options.block]); } };
+    const sheet = {};
+    const content = vue.markRaw({
+      closest(selector) {
+        assert.equal(selector, '.settings-modal');
+        return anchor ? this : sheet;
+      },
+      contains(element) { return [error, start, input, objective].includes(element); },
+    });
+    f.app.goalContent.value = content;
+    f.app.feedback.value = error;
+    f.app.actionError.value = '未能结束目标'.repeat(80);
+    await settled();
+    const resize = f.observers.get(anchor ? content : sheet);
+    document.activeElement = error;
+    f.renderPanel().props.onFocusin();
+    resize();
+    document.activeElement = start;
+    resize();
+    document.activeElement = input;
+    resize();
+    document.activeElement = { scrollIntoView() { assert.fail('不应滚动面板外的控件'); } };
+    resize();
+    assert.deepEqual(scrolls, [['错误', 'start'], ['错误', 'start'], ['开始', 'nearest'], ['输入', 'nearest']]);
+    f.props.open = false;
+    await settled();
+    assert.equal(f.observers.size, 0);
+
+    // 手机快速重开时面板可保留原节点，桌面浮层关闭后重新挂载。
+    f.app.feedback.value = undefined;
+    if (anchor) f.app.goalContent.value = undefined;
+    f.props.open = true;
+    await settled();
+    if (anchor) {
+      assert.equal(f.observers.size, 0);
+      f.app.goalContent.value = vue.markRaw({ ...content });
+      await settled();
+    }
+    assert.equal(f.observers.size, 1);
+    assert.equal(f.app.actionError.value, '');
+    const overview = f.renderPanel().children.flatMap(panelElements).find(node => node.props?.class === 'goal-overview');
+    const body = overview.children.find(node => node.props?.class === 'goal-objective');
+    assert.equal(body.children, completedGoal.objective);
+    assert.equal(body.props.tabindex, '0');
+    document.activeElement = objective;
+    const resizeAfterOpen = f.observers.get(anchor ? f.app.goalContent.value : sheet);
+    resizeAfterOpen();
+    assert.deepEqual(scrolls.at(-1), ['正文', 'nearest']);
+    assert.equal(f.calls.length, 2);
+    assert.deepEqual(f.events, []);
   });
 }
 
@@ -300,23 +776,38 @@ test('只清空预算时，写入回执和自动核对均返回原预算不能�
 test('手动核对可由读取结果或读取期间的新推送确认修改后的目标，无需再次写入', async t => {
   const pendingGoal = { objective: '原目标', tokenBudget: 5000 };
   const confirmed = goal('active', { objective: '修改后的目标', tokenBudget: 5000 });
-  for (const pushed of [false, true]) {
+  const previous = goal('active', pendingGoal);
+  for (const editing of [false, true]) for (const pushed of [false, true]) {
     const read = deferred();
     const f = fixture(t, async (_url, options, count) => {
-      if (count === 1) return { goal: null };
-      if (options.method) throw new Error('写入未确认');
+      if (count === 1) return { goal: editing ? previous : null };
+      if (options.method) {
+        if (editing) return { goal: previous };
+        throw new Error('写入未确认');
+      }
       if (count === 3) throw new Error('自动核对失败');
       return read.promise;
-    }, { pendingGoal });
+    }, editing ? {} : { pendingGoal });
     await settled();
+    if (editing) await f.app.edit();
     f.app.objective.value = '  修改后的目标  ';
     await f.app.save();
-    const checking = f.app.load(true);
+    assert.equal(f.app.loadError.value, '自动核对失败');
+    assert.equal(f.app.objective.value, '  修改后的目标  ');
+    const error = f.renderPanel().children.flatMap(panelElements).at(-1);
+    assert.equal(error.props.class, 'goal-read-error');
+    const doc = { activeElement: null, body: {} };
+    const close = focusControl(doc);
+    f.app.closeButton.value = close;
+    const checking = error.children.at(-1).props.onClick();
+    assert.equal(doc.activeElement, close);
     if (pushed) f.props.goal = confirmed;
     await settled();
     assert.equal(f.app.canSave.value, false);
-    read.resolve({ goal: pushed ? goal('active', pendingGoal) : confirmed });
+    f.app.editButton.value = focusControl(doc);
+    read.resolve({ goal: pushed ? previous : confirmed });
     await checking;
+    assert.equal(doc.activeElement, close);
     assert.equal(f.app.formOpen.value, false);
     assert.equal(f.app.actionError.value, '');
     assert.deepEqual(f.events, [['changed', { threadId: 'chat', goal: confirmed, completedGoal: null }]]);
@@ -493,6 +984,40 @@ test('仅更新使用时间或 Token 也同步进度，更新完成记录不回�
   assert.equal(f.calls.length, 1);
 });
 
+test('旧完成记录补齐进度时保留新目标和失败提示，另一条目标完成仍回到详情', async t => {
+  const previous = goal('complete');
+  for (const anchor of [undefined, {}]) for (const current of [null, previous]) {
+    const f = fixture(t, async (_url, options) => {
+      if (options.method) throw new Error('设置失败');
+      return { goal: current, completedGoal: previous };
+    }, { anchor, goal: current, completedGoal: previous });
+    await settled();
+    await f.app.edit(true);
+    f.app.objective.value = '  下一目标  ';
+    f.app.tokenBudget.value = '7200';
+    await f.app.save();
+    const progress = { ...previous, tokensUsed: 4321, timeUsedSeconds: 90, updatedAt: 300 };
+    f.props.goal = progress;
+    f.props.completedGoal = progress;
+    await settled();
+    assert.equal(f.app.formOpen.value, true);
+    assert.equal(f.app.objective.value, '  下一目标  ');
+    assert.equal(f.app.tokenBudget.value, '7200');
+    assert.equal(f.app.actionError.value, '设置失败');
+    assert.equal(f.app.canSave.value, true);
+    await f.app.cancelEdit();
+    assert.deepEqual(f.app.shownGoal.value, progress);
+    assert.equal(f.app.actionError.value, '');
+    await f.app.edit(true);
+    f.props.goal = { ...progress, createdAt: 400, updatedAt: 500 };
+    await settled();
+    assert.equal(f.app.formOpen.value, false);
+    assert.equal(f.app.shownGoal.value.createdAt, 400);
+    assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'GET']);
+    assert.deepEqual(f.events, []);
+  }
+});
+
 test('目标在其他端被清空且没有完成记录时可手动开始新目标，正在编辑的表单不被重置', async t => {
   for (const anchor of [undefined, {}]) {
     const f = fixture(t, async () => ({ goal: goal() }), { anchor, goal: goal(), initialObjective: '当前草稿' });
@@ -519,26 +1044,55 @@ test('目标在其他端被清空且没有完成记录时可手动开始新目�
 
 for (const anchor of [undefined, {}]) {
   const container = anchor ? '桌面浮层' : '手机和普通网页面板';
-  test(container + '目标入口被替换时只从面板内焦点恢复', async t => {
-    for (const transition of ['clear', 'complete']) for (const moved of [false, true]) {
-      const f = fixture(t, async () => ({ goal: goal(), completedGoal: null }), { anchor, goal: goal() });
+  test(container + '目标清空、完成或耗尽预算时只恢复已被移除的面板内焦点', async t => {
+    for (const transition of ['clear', 'complete', 'exhausted']) for (const focusTarget of ['removed', 'retained', 'outside']) {
+      const exhausted = transition === 'exhausted';
+      const initial = exhausted ? goal('budgetLimited') : goal();
+      const f = fixture(t, (_url, options) => {
+        if (options.method) throw new Error('保存修改失败');
+        return { goal: initial, completedGoal: null };
+      }, { anchor, goal: initial });
       await settled();
+      if (transition === 'complete') {
+        await f.app.edit();
+        f.app.objective.value = '未保存编辑';
+        await f.app.save();
+        assert.equal(f.app.formOpen.value, true);
+        assert.equal(f.app.actionError.value, '保存修改失败');
+      }
       const previousDocument = globalThis.document;
-      const inside = {};
+      const inside = { isConnected: true };
       const outside = {};
-      const focus = [];
-      const start = { focus() { focus.push('开始新目标'); } };
-      globalThis.document = { activeElement: moved ? outside : inside, body: {} };
+      const focus = t.mock.fn();
+      globalThis.document = { activeElement: focusTarget === 'outside' ? outside : inside, body: {} };
       try {
-        f.app.goalContent.value = { contains(value) { return value === inside; } };
-        f.app.editButton.value = start;
-        f.app.formOpen.value = transition === 'complete';
-        if (transition === 'complete') f.app.objective.value = '未保存编辑';
-        f.props.goal = transition === 'clear' ? null : goal('complete');
+        f.app.goalContent.value = { closest() { return null; }, contains(value) { return value === inside; } };
+        f.app.editButton.value = { focus };
+        if (exhausted) {
+          assert.equal(f.app.canResume.value, true);
+          f.props.goal = goal('budgetLimited', { tokensUsed: 5000 });
+        } else f.props.goal = transition === 'clear' ? null : goal('complete');
+        await vue.nextTick();
+        if (focusTarget === 'removed') {
+          inside.isConnected = false;
+          document.activeElement = document.body;
+        }
         await settled();
-        assert.equal(f.app.showStartGoal.value, true);
-        assert.deepEqual(focus, moved ? [] : ['开始新目标']);
-        if (transition === 'complete') assert.equal(f.app.objective.value, '未保存编辑');
+        assert.equal(f.app.showStartGoal.value, !exhausted);
+        assert.equal(f.app.canResume.value, false);
+        assert.equal(focus.mock.callCount(), focusTarget === 'removed' ? 1 : 0);
+        if (transition === 'complete') {
+          assert.equal(f.app.objective.value, '未保存编辑');
+          const elements = f.renderPanel().children.flatMap(panelElements);
+          assert.equal(elements.at(-2).children, '保存修改失败');
+          assert.equal(elements.at(-1).children, '开始新目标');
+          await elements.at(-1).props.onClick();
+          assert.equal(f.app.actionError.value, '');
+          assert.equal(f.app.objective.value, '');
+          assert.equal(f.app.tokenBudget.value, '');
+        }
+        assert.deepEqual(f.calls.map(call => call.method || 'GET'), transition === 'complete' ? ['GET', 'PATCH'] : ['GET']);
+        assert.deepEqual(f.events, []);
       } finally {
         if (previousDocument === undefined) delete globalThis.document;
         else globalThis.document = previousDocument;
@@ -588,6 +1142,101 @@ test('读取中的桌面新状态不会被较早的接口结果覆盖', async t 
   assert.equal(f.app.canResume.value, true);
 });
 
+test('编辑已有目标只清空预算，写入返回旧进度时只回读一次，按回读结果收起或保留原稿', async t => {
+  for (const anchor of [undefined, {}]) for (const outcome of ['unconfirmed', 'confirmed', 'moved']) {
+    const confirmed = outcome !== 'unconfirmed';
+    const current = goal('paused');
+    const progress = { ...current, timeUsedSeconds: current.timeUsedSeconds + 1 };
+    const read = deferred();
+    const f = fixture(t, async (_url, _options, count) => {
+      if (count === 1) return { goal: current };
+      if (count === 2) return { goal: progress };
+      return read.promise;
+    }, { anchor });
+    await settled();
+    await f.app.edit();
+    f.app.tokenBudget.value = '';
+    const form = () => f.renderPanel().children.flatMap(panelElements).at(-1);
+    const submit = form().props.onSubmit;
+    const saving = submit({ preventDefault() {} });
+    assert.ok(form().children.at(-1).children.every(button => button.props.disabled));
+    await submit({ preventDefault() {} });
+    await settled();
+    assert.equal(f.app.loading.value, true);
+    assert.equal(f.app.canSave.value, false);
+    assert.deepEqual(f.events, []);
+    const doc = { body: {}, activeElement: null };
+    const selected = outcome === 'moved' ? focusControl(doc) : doc.body;
+    doc.activeElement = selected;
+    const edit = focusControl(doc);
+    if (confirmed) f.app.editButton.value = edit;
+    read.resolve({ goal: confirmed ? { ...progress, tokenBudget: null } : progress });
+    await saving;
+    assert.equal(doc.activeElement, outcome === 'confirmed' ? edit : selected);
+    assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'GET']);
+    assert.deepEqual(JSON.parse(f.calls[1].body), { objective: current.objective, tokenBudget: null });
+    assert.equal(f.app.formOpen.value, !confirmed);
+    assert.equal(f.app.shownGoal.value.status, 'paused');
+    if (confirmed) {
+      assert.equal(f.app.actionError.value, '');
+      assert.deepEqual(f.events.map(([name]) => name), ['changed']);
+      assert.equal(f.events[0][1].goal.tokenBudget, null);
+    } else {
+      assert.match(f.app.actionError.value, /尚未确认/);
+      assert.equal(f.app.tokenBudget.value, '');
+      assert.ok(form().children.at(-1).children.every(button => !button.props.disabled));
+      assert.deepEqual(f.events, []);
+    }
+  }
+});
+
+test('编辑回读确认目标已完成，开始新目标后取消回到完成详情和原入口', async t => {
+  const completedGoal = goal('complete', { objective: '修改后已完成', updatedAt: 300 });
+  for (const anchor of [undefined, {}]) for (const current of [null, completedGoal]) {
+    const read = deferred();
+    const f = fixture(t, (_url, _options, count) => count < 3 ? { goal: goal() } : read.promise,
+      { anchor, initialObjective: '聊天草稿' });
+    await settled();
+    await f.app.edit();
+    f.app.objective.value = completedGoal.objective;
+    const saving = f.app.save();
+    await settled();
+    assert.equal(f.app.loading.value, true);
+    const doc = { body: {}, activeElement: null };
+    const start = focusControl(doc);
+    f.app.editButton.value = start;
+    read.resolve({ goal: current, completedGoal });
+    await saving;
+    const last = () => f.renderPanel().children.flatMap(panelElements).at(-1);
+    assert.equal(last().children, '开始新目标');
+    assert.equal(last().props.disabled, false);
+    assert.equal(doc.activeElement, start);
+    assert.equal(f.app.actionError.value, '');
+    assert.deepEqual(f.app.shownGoal.value, completedGoal);
+
+    const editing = last().props.onClick();
+    f.app.editButton.value = undefined;
+    doc.activeElement = doc.body;
+    const field = mountObjective(f, doc);
+    await editing;
+    await vue.nextTick();
+    assert.equal(doc.activeElement, field);
+    assert.equal(f.app.objective.value, '聊天草稿');
+    assert.equal(f.app.tokenBudget.value, '');
+    const cancel = last().children.at(-1).children.at(-1);
+    assert.equal(cancel.children, '取消');
+    const cancelling = cancel.props.onClick();
+    const restored = focusControl(doc);
+    f.app.editButton.value = restored;
+    await cancelling;
+    assert.equal(doc.activeElement, restored);
+    assert.equal(last().children, '开始新目标');
+    assert.deepEqual(f.app.shownGoal.value, completedGoal);
+    assert.deepEqual(f.events, [['changed', { threadId: 'chat', goal: current, completedGoal }]]);
+    assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'GET']);
+  }
+});
+
 test('编辑预算空白明确清空，保存失败保留表单且成功后同步状态', async t => {
   let writes = 0;
   const f = fixture(t, async (_url, options) => {
@@ -605,6 +1254,7 @@ test('编辑预算空白明确清空，保存失败保留表单且成功后同�
   assert.equal(f.app.formOpen.value, true);
   assert.equal(f.events.length, 0);
   await f.app.save();
+  assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'PATCH']);
   assert.deepEqual(JSON.parse(f.calls.at(-1).body), { objective: '更新后的目标', tokenBudget: null });
   assert.equal(f.events[0][0], 'changed');
   assert.equal(f.events[0][1].goal.tokenBudget, null);
