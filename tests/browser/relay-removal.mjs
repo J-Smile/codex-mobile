@@ -4,6 +4,7 @@ import http from 'node:http';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
+import QRCode from 'qrcode';
 
 const root=path.resolve('dist/mobile'), output=path.resolve(process.argv[2]);
 let desktops, fail, removes;
@@ -149,6 +150,94 @@ try {
     await pairingPage.getByRole('dialog').waitFor({ state: 'hidden' });
     results.push({ pairingExpiry: true, passed: true });
   } finally { await pairingPage.close(); }
+
+  for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }]) {
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    const current = { id: 'a'.repeat(64), name: '工作电脑 A', online: true, publicKey: 'a'.repeat(64) };
+    const target = { id: 'b'.repeat(64), name: '备用电脑 B', online: true };
+    desktops = [current, target];
+    const page = await browser.newPage({ viewport, reducedMotion: 'reduce' });
+    page.on('pageerror', error => errors.push(String(error)));
+    const pairingRequests = [];
+    page.on('request', request => {
+      const { pathname } = new URL(request.url());
+      if (request.method() !== 'POST' || !pathname.startsWith('/relay/')) return;
+      if (pathname !== `/relay/mobile/${current.id}/session`) pairingRequests.push(pathname);
+    });
+    try {
+      await page.goto(origin);
+      await page.getByRole('button', { name: current.name, exact: true }).waitFor();
+      await page.evaluate(({ id, name, publicKey }) => new Promise((resolve, reject) => {
+        const open = indexedDB.open('codex-mobile-relay:synthetic-account');
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction('desktops', 'readwrite');
+          tx.objectStore('desktops').put({ id, name, publicKey, phone: { publicKey: new Uint8Array(32), secretKey: new Uint8Array(32) } });
+          tx.oncomplete = () => { db.close(); resolve(); };
+          tx.onabort = () => reject(tx.error);
+        };
+      }), current);
+      await Promise.all([
+        page.waitForRequest(`${origin}/relay/mobile/${current.id}/session`),
+        page.goto(`${origin}/?desktop=${current.id}`),
+      ]);
+      const heading = page.getByRole('heading', { name: current.name, exact: true });
+      const switcher = page.getByRole('button', { name: '切换电脑', exact: true });
+      const sheet = page.getByRole('dialog', { name: '切换电脑' });
+      const choice = sheet.getByRole('button', { name: target.name, exact: true });
+      await heading.waitFor();
+      assert.equal(await page.evaluate(() => document.visibilityState), 'visible');
+      await page.evaluate(() => {
+        window.cameraStarts = 0;
+        navigator.mediaDevices.getUserMedia = async () => {
+          window.cameraStarts++;
+          throw new DOMException('模拟拒绝取景', 'NotAllowedError');
+        };
+      });
+      await switcher.click();
+      await choice.getByText('待配对').waitFor();
+      // 静态资源经 Service Worker 转发，在上下文拦住首次组件导入，保留真实扫码库。
+      const pending = Promise.withResolvers();
+      await page.context().route(/\/assets\/QrConnect-[^/]+\.js$/, route => pending.resolve(route), { times: 1 });
+      await choice.click();
+      const timeout = AbortSignal.timeout(10_000);
+      timeout.addEventListener('abort', () => pending.reject(new Error('未拦到首次 QrConnect 脚本请求')));
+      const script = await pending.promise;
+      await sheet.getByRole('button', { name: `扫码配对「${target.name}」` }).waitFor();
+      assert.equal(await page.locator('.scanner-backdrop').count(), 0);
+      await sheet.getByRole('button', { name: '关闭设备列表' }).click();
+      await sheet.waitFor({ state: 'hidden' });
+      await script.continue();
+      // 等同一模块完成求值和 Vue 更新，避免在下载刚放行时就断言没有弹窗。
+      await page.evaluate(async url => {
+        await import(url);
+        await new Promise(requestAnimationFrame);
+      }, script.request().url());
+      assert.equal(await heading.isVisible(), true);
+      assert.equal(await switcher.getAttribute('aria-expanded'), 'false');
+      assert.equal(new URL(page.url()).searchParams.get('desktop'), current.id);
+      assert.equal(await page.evaluate(() => localStorage.getItem('codex-mobile-active-desktop:synthetic-account')), current.id);
+      assert.equal(await page.locator('.scanner-backdrop, #binding-title').count(), 0);
+      assert.equal(await page.evaluate(() => window.cameraStarts), 0);
+      assert.deepEqual(pairingRequests, []);
+
+      await switcher.click();
+      await choice.click();
+      const scanner = page.getByRole('dialog', { name: '扫码连接' });
+      await scanner.getByRole('button', { name: '重试相机' }).waitFor();
+      assert.ok(await page.evaluate(() => window.cameraStarts > 0));
+      const other = { ...invitation, name: '其他电脑 C', expiresAt: Date.now() + 180_000 };
+      const payload = Buffer.from(JSON.stringify(other)).toString('base64url');
+      await scanner.getByLabel('选择二维码图片').setInputFiles({
+        name: 'other.png', mimeType: 'image/png', buffer: await QRCode.toBuffer(`${origin}/#pair=${payload}`),
+      });
+      await scanner.getByText(`请扫描「${target.name}」的云连接二维码。`).waitFor();
+      assert.equal(await page.locator('#binding-title').count(), 0);
+      assert.deepEqual(pairingRequests, []);
+      results.push({ viewport, pairingImportCancelled: true, wrongDesktopRejected: true, passed: true });
+    } finally { await page.close(); }
+  }
 
   for(const viewport of [{width:402,height:874},{width:874,height:402},{width:1280,height:900}]){
     desktops=[{id:'a'.repeat(64),name:'待配对电脑',online:false},{id:'b'.repeat(64),name:'另一台电脑',online:true}];fail=true;removes=0;
