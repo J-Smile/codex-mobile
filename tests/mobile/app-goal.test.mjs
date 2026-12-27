@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { computed, effectScope, reactive, ref, nextTick, watch } from 'vue';
-import { request, threadUrl } from '../../apps/mobile/src/api.ts';
+import { ApiError, request, threadUrl } from '../../apps/mobile/src/api.ts';
 import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 import { useImageAttachments } from '../../apps/mobile/src/features/composer/useImageAttachments.ts';
 import { goalStatusLabels, matchesGoal, useGoalDrafts } from '../../apps/mobile/src/features/goals/goals.ts';
@@ -404,6 +404,81 @@ test('带引用建聊只预填正文，首轮提示保留引用，目标确认�
   f.applyGoal({ threadId: 'other', goal: goal('paused', { threadId: 'other' }) });
   assert.equal(f.goalSummary.value.objective, input.objective);
   assert.equal(f.updateCatalogThread.mock.callCount(), 1);
+});
+
+for (const { phase, expected, blocked } of [
+  { phase: 'not-dispatched', expected: '明确未投递时只按新稿创建并设置一次' },
+  { phase: 'unknown', expected: '结果未知时提示核对，不重复创建', blocked: /此前操作结果尚未确认/ },
+  { phase: 'accepted', expected: '查到已创建时提示查看原聊天，不重复创建', blocked: /聊天已创建，请先查看原聊天/ },
+]) test('目标建聊请求失败后改稿并手动重试，' + expected, async t => {
+  let firstId;
+  const f = goalCreationFixture(t, call => {
+    if (call.method === 'PATCH') return { goal: goal('active', { threadId: 'created', ...call.body }) };
+    if (!firstId) {
+      firstId = call.body.requestId;
+      throw new ApiError('未收到建聊回执', 503, phase === 'not-dispatched' ? phase : undefined);
+    }
+    return { threadId: 'created', firstTurnAccepted: false };
+  }, {
+    operations: url => {
+      if (phase === 'not-dispatched') return emptyOperations(url);
+      const operation = { id: firstId, kind: 'create', target: 'new:project', phase };
+      if (phase === 'accepted') return { operations: [], results: [
+        { ...operation, receipt: { threadId: 'created', firstTurnAccepted: false } },
+      ] };
+      return { operations: [operation], results: [operation] };
+    },
+  });
+  const panel = openGoalPanel(t, f);
+  await settled();
+  panel.app.objective.value = '核对目录';
+  panel.app.tokenBudget.value = '5000';
+  await panel.app.save();
+  assert.ok(firstId);
+  assert.deepEqual(f.calls.map(call => [call.method, call.url]), [
+    ['GET', '/api/goal-service'], ['POST', '/api/threads'],
+    ['GET', phase === 'not-dispatched' ? '/api/operations' : '/api/operations?ids=' + firstId],
+  ]);
+  assert.equal(panel.app.actionError.value, '未收到建聊回执');
+  assert.equal(panel.app.objective.value, '核对目录');
+  assert.equal(panel.app.tokenBudget.value, '5000');
+  assert.equal(panel.app.canSave.value, true);
+  assert.deepEqual(panel.events, []);
+  assert.equal(f.selectedId.value, '');
+  assert.equal(f.draft.value, '原草稿');
+  assert.equal(f.clear.mock.callCount(), 0);
+
+  panel.app.objective.value = '只检查当前项目';
+  panel.app.tokenBudget.value = '6000';
+  const saving = panel.app.save();
+  await settled();
+  if (blocked) {
+    assert.equal(f.calls.length, 3);
+    await saving;
+    assert.match(panel.app.actionError.value, blocked);
+    assert.equal(panel.app.objective.value, '只检查当前项目');
+    assert.equal(panel.app.tokenBudget.value, '6000');
+    assert.deepEqual(panel.events, []);
+    assert.equal(f.selectedId.value, '');
+    assert.equal(f.draft.value, '原草稿');
+    assert.equal(f.clear.mock.callCount(), 0);
+    return;
+  }
+
+  assert.deepEqual(f.calls.slice(3).map(call => [call.method, call.url]), [['POST', '/api/threads']]);
+  assert.ok(f.calls[3].body.requestId);
+  assert.notEqual(f.calls[3].body.requestId, firstId);
+  assert.match(f.calls[3].body.prompt, /\n只检查当前项目$/);
+  assert.equal(panel.props.waitingForTurn, true);
+  assert.equal(f.drafts['new:project'], '原草稿');
+  f.createdThread.observe({ thread: { id: 'created' }, connection: 'live', firstTurnPending: false, capabilities: { goals: true } });
+  await saving;
+  assert.deepEqual(f.calls.slice(4), [
+    { method: 'PATCH', url: '/api/threads/created/goal', body: { objective: '只检查当前项目', tokenBudget: 6000, status: 'active' } },
+  ]);
+  assert.deepEqual(panel.events, [['close']]);
+  assert.equal(f.drafts['new:project'], '');
+  assert.equal(f.clear.mock.callCount(), 1);
 });
 
 test('建聊回执绑定失败，首轮确认前刷新后按原编号恢复草稿，查看原聊天只补写目标', async t => {
