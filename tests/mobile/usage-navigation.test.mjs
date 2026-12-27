@@ -1627,6 +1627,56 @@ test('多页返回只读一次首页，新快照不混入旧页，手动刷新�
   assert.equal(f.listHasUpdates.value, true);
 });
 
+test('同日第 31 条升到榜首，旧游标返回空页后按新首页续读，不漏掉原第 30 条', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const rows = Array.from({ length: 30 }, (_, index) => {
+    const threadId = 'T' + String(index + 1).padStart(2, '0');
+    return { threadId, title: threadId, metrics };
+  });
+  const promoted = {
+    threadId: 'T31', title: 'T31',
+    metrics: { ...metrics, inputTokens: metrics.inputTokens + 1, totalTokens: metrics.totalTokens + 1 },
+  };
+  const generatedAt = '2026-12-05T00:00:01Z';
+  let reordered = false;
+  const f = fixture(t, url => {
+    const { pathname, searchParams } = new URL(url, 'http://fixture');
+    if (pathname !== '/api/usage/threads') return response(url);
+    if (!reordered) return response(url, { items: rows, nextCursor: 'after-T30' });
+    // 同日游标仍有效，T31 已排到旧边界之前，T30 之后没有记录。
+    const cursor = searchParams.get('cursor');
+    if (cursor === 'after-T30') return response(url, { generatedAt, items: [] });
+    if (cursor === 'after-T29') return response(url, { generatedAt, items: [rows.at(-1)] });
+    return response(url, { generatedAt, items: [promoted, ...rows.slice(0, 29)], nextCursor: 'after-T29' });
+  });
+  f.props.visible = true; await settle();
+  f.selectTab('threads'); await settle();
+  const home = f.calls.at(-1).url;
+  assert.equal(new URL(home, 'http://fixture').searchParams.get('limit'), '30');
+  const before = f.calls.length;
+
+  reordered = true;
+  await f.loadThreads(true);
+  assert.equal(f.entries.value, rows);
+  assert.equal(f.listHasUpdates.value, true);
+  assert.equal(f.canLoadMore.value, false);
+  assert.equal(f.nextCursor.value, 'after-T30');
+  await f.loadThreads(true);
+  t.mock.timers.tick(9_999); await settle();
+  assert.deepEqual(f.calls.slice(before).map(call => call.url), [home + '&cursor=after-T30']);
+
+  t.mock.timers.tick(1); await settle();
+  assert.equal(f.listData.value.generatedAt, generatedAt);
+  assert.equal(f.listHasUpdates.value, false);
+  assert.equal(f.entries.value.at(-1).threadId, 'T29');
+  assert.equal(f.nextCursor.value, 'after-T29');
+  assert.equal(f.canLoadMore.value, true);
+  await f.loadThreads(true);
+  assert.deepEqual(f.calls.slice(before).map(call => call.url), [home + '&cursor=after-T30', home, home + '&cursor=after-T29']);
+  assert.deepEqual(f.entries.value, [promoted, ...rows]);
+  assert.equal(f.nextCursor.value, null);
+});
+
 test('多页定时检查遇到后台整理，同一快照完成后恢复十秒轮询并沿原游标续页', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let refreshing = false;
