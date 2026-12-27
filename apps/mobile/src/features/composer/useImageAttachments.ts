@@ -109,17 +109,21 @@ export function useImageAttachments(options: { draftKey: () => string }) {
     const key = options.draftKey();
     if (disposed || !key) return;
     selectionErrors.delete(key);
+    const current = drafts[key];
     const additions: { entry: DraftImage; file: File }[] = [];
     for (const file of selected) {
-      if (drafts[key]?.length >= 20) { selectionErrors.set(key, '每条消息最多添加 20 张图片。'); break; }
+      if ((current?.length ?? 0) + additions.length >= 20) { selectionErrors.set(key, '每条消息最多添加 20 张图片。'); break; }
       if (file.size > maxImageBytes) { selectionErrors.set(key, '每张图片不能超过 20 MB。'); continue; }
       if (file.type && !supportedTypes.has(file.type)) { selectionErrors.set(key, '请选择 PNG、JPEG、WebP 或 GIF 图片。'); continue; }
-      drafts[key] ||= [];
-      const current = drafts[key]!;
-      current.push({ id: 'upload-' + crypto.randomUUID(), name: file.name, size: file.size, type: file.type,
+      const entry = reactive<DraftImage>({ id: 'upload-' + crypto.randomUUID(), name: file.name, size: file.size, type: file.type,
         url: '', previewUrl: URL.createObjectURL(file), status: 'uploading' });
-      additions.push({ entry: current[current.length - 1]!, file });
+      additions.push({ entry, file });
     }
+    if (!additions.length) return;
+    // 一次加入整批预览，避免同步持久化监听逐张扫描所有草稿。
+    const entries = additions.map(({ entry }) => entry);
+    if (current) current.push(...entries);
+    else drafts[key] = entries;
     // 手机相册常含大图，逐张上传避免同时占满连接和服务端缓冲。
     for (const { entry, file } of additions) if (drafts[key]?.includes(entry)) await upload(key, entry, file);
   }

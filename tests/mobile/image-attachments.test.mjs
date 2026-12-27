@@ -81,12 +81,16 @@ test('多图草稿只在可恢复内容改变时同步写入，批量清稿保�
     writes.push(JSON.parse(value)['chat-a'] || []);
     persist(key, value);
   };
-  await attachments.add([photo(), photo(), photo()]);
-  assert.deepEqual(writes, [[image('a')], [image('a'), image('b')], [image('a'), image('b'), image('c')]]);
+  await attachments.add([photo()]);
   const first = attachments.images.value[0];
   const name = first.name;
   let reads = 0;
   Object.defineProperty(first, 'name', { get() { reads++; return name; } });
+  const adding = attachments.add([photo(), photo()]);
+  assert.equal(reads, 1, '同一批预览加入时只扫描一次已有图片');
+  await adding;
+  assert.deepEqual(writes, [[image('a')], [image('a'), image('b')], [image('a'), image('b'), image('c')]]);
+  reads = 0;
   key.value = 'new:empty';
   await attachments.add([unsupported()]);
   assert.match(attachments.error.value, /PNG/);

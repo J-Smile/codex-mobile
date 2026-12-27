@@ -2164,19 +2164,27 @@ function captureDraft(images = attachments.readyImages(), prompt = draft.value) 
   const notes = images.flatMap((image, index) => (image.notes || []).map((note, i) =>
     '图片 ' + (index + 1) + ' 标注 ' + (i + 1) + '（距左 ' + note.x + '%，距顶 ' + note.y + '%）' + note.text));
   const annotations = notes.length ? '\n\n' + notes.join('\n') : '';
-  return { key, prompt, annotations, edit: draftEdits.get(key), images: images.map(image => image.id), selection: modelSelection.value };
+  const submittedImages = images.map(({ id, notes }) => ({ id, notes }));
+  return { key, prompt, annotations, edit: draftEdits.get(key), images: submittedImages, selection: modelSelection.value };
 }
 function clearSubmittedDraft(sent: ReturnType<typeof captureDraft>) {
-  if (draftEdits.get(sent.key) === sent.edit && drafts[sent.key] === sent.prompt) {
+  const edited = draftEdits.get(sent.key) !== sent.edit;
+  if (!edited && drafts[sent.key] === sent.prompt) {
     drafts[sent.key] = '';
     draftEdits.delete(sent.key);
   }
-  attachments.clear(sent.key, sent.images);
+  let images = sent.images;
+  if (edited && images.length) {
+    // ImageNotes 保存时替换整组标注，旧回执只能清掉仍是提交时版本的图片。
+    const current = new Map(attachments.readyImages(sent.key).map(image => [image.id, image.notes]));
+    images = images.filter(image => current.has(image.id) && current.get(image.id) === image.notes);
+  }
+  attachments.clear(sent.key, images.map(image => image.id));
   if (modelDrafts[sent.key] === sent.selection) delete modelDrafts[sent.key];
 }
 function submitNewChat(sent: ReturnType<typeof captureDraft>, prompt: string, started?: (id: string) => void) {
   return submissions.createChat(creationSource.value, selectedProjectId.value, {
-    prompt: prompt + sent.annotations, images: sent.images, ...sent.selection,
+    prompt: prompt + sent.annotations, images: sent.images.map(image => image.id), ...sent.selection,
   }, started);
 }
 async function createChat() {

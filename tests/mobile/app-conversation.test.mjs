@@ -2748,6 +2748,87 @@ test('目标条目稳定移除后回到幸存轮次，重复恢复不再次定�
   assert.equal(app.restoreCalls.length, after, '同一尺寸和内容不重复执行阅读定位');
 });
 
+for (const delegate of [false, true]) for (const outcome of ['已接受', '缺少记录', '读取失败']) {
+  const expected = outcome === '已接受' ? '只清理未改图片' : '保留全部图片并阻止重发';
+  test(`${delegate ? '排队委派' : '普通发送'}核对期间重标原图并新增图片，${outcome}时${expected}`, async t => {
+    const lookup = deferred();
+    t.after(() => lookup.resolve({ operations: [], results: [] }));
+    const app = fixture(t, () => { throw new Error('回执丢失'); }, undefined, () => lookup.promise);
+    app.draftImages.value = [
+      { id: 'first', url: '/api/images/first', notes: [{ x: 10, y: 20, text: '原标注' }] },
+      { id: 'second', url: '/api/images/second' },
+    ];
+    if (delegate) {
+      app.capabilities.value.delegation = true;
+      app.openDelegation();
+    }
+    const pending = delegate ? app.delegate({ prompt: delegationPrompt('核对图片'), mode: 'queue' }) : app.send();
+    await settled();
+    const { calls } = app.submissions;
+    const submitted = calls[0].body;
+    assert.deepEqual(submitted.images, ['first', 'second']);
+    assert.match(submitted.prompt, /原标注$/);
+    assert.equal(app.sending.value, false);
+    if (delegate) app.closeDelegation();
+    app.draftImages.value[0].notes = [{ x: 30, y: 40, text: '新标注' }];
+    app.markDraftEdited();
+    app.draftImages.value.push({ id: 'third', url: '/api/images/third' });
+    const duplicate = app.send();
+    assert.deepEqual(calls.map(call => call.method), ['POST', 'GET']);
+    assert.equal(calls[1].url, '/api/operations?ids=' + submitted.requestId);
+    if (outcome === '读取失败') lookup.reject(new Error('核对失败'));
+    else if (outcome === '缺少记录') lookup.resolve(emptyOperations(calls[1].url));
+    else lookup.resolve({ operations: [], results: [{
+      id: submitted.requestId, target: 'child', kind: 'message', phase: 'accepted',
+      receipt: delegate ? { status: 'queued' } : undefined,
+    }] });
+    await Promise.all([pending, duplicate]);
+    if (outcome === '已接受') {
+      assert.deepEqual(app.draftImages.value.map(image => image.id), ['first', 'third']);
+    } else {
+      if (outcome === '读取失败') assert.equal(app.submissions.operationsReady.value, false);
+      else assert.equal(app.currentOperation.value.id, submitted.requestId);
+      assert.equal(app.composerAction.value.disabled, true);
+      await app.send();
+      assert.deepEqual(app.draftImages.value.map(image => image.id), ['first', 'second', 'third']);
+    }
+    assert.equal(app.draftImages.value[0].notes[0].text, '新标注');
+    assert.equal(app.draft.value, '未发送的草稿');
+    assert.equal(calls.length, 2);
+  });
+}
+
+test('明确未投递后移除首图并重标第二张，手动重试按剩余图片重新编号', async t => {
+  const replies = [
+    Response.json({ message: '未送达', outcome: 'not-dispatched' }, { status: 409 }),
+    { queued: false },
+  ];
+  const app = fixture(t, () => replies.shift());
+  app.draft.value = '请核对';
+  app.draftImages.value = [
+    { id: 'first', url: '/api/images/first', notes: [{ x: 1, y: 2, text: '移除这张' }] },
+    { id: 'second', url: '/api/images/second', notes: [{ x: 3, y: 4, text: '旧短评' }] },
+  ];
+  await app.send();
+  const { calls, notDispatched } = app.submissions;
+  assert.equal(notDispatched.has('child'), true);
+  assert.deepEqual(app.draftImages.value.map(image => image.id), ['first', 'second']);
+  assert.deepEqual(calls[0].body.images, ['first', 'second']);
+  assert.match(calls[0].body.prompt, /图片 2 标注 1（距左 3%，距顶 4%）旧短评$/);
+
+  app.attachments.clear('child', ['first']);
+  app.draftImages.value[0].notes = [{ x: 20, y: 30, text: '新短评' }];
+  app.markDraftEdited();
+  assert.deepEqual(calls.map(call => call.method), ['POST', 'GET']);
+  await app.send();
+  assert.deepEqual(calls.map(call => call.method), ['POST', 'GET', 'POST']);
+  assert.notEqual(calls[2].body.requestId, calls[0].body.requestId);
+  assert.deepEqual(calls[2].body.images, ['second']);
+  assert.equal(calls[2].body.prompt, '请核对\n\n图片 1 标注 1（距左 20%，距顶 30%）新短评');
+  assert.deepEqual(app.draftImages.value, []);
+  assert.equal(app.draft.value, '');
+});
+
 test('图片短评按附件和标注的顺序随原图发出，不覆盖正文', async t => {
   const sent = [];
   const app = fixture(t, async (_, options) => { sent.push(JSON.parse(options.body)); return { accepted: true }; });

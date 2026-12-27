@@ -1,4 +1,5 @@
 import { useCreatedThread } from '../../apps/mobile/src/core/useCreatedThread.ts';
+import { useImageAttachments } from '../../apps/mobile/src/features/composer/useImageAttachments.ts';
 import { submissionFixture, emptyOperations } from '../fixtures/submission.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -63,7 +64,7 @@ function fixture(t, respond = async () => ({ threadId: 'created-chat' })) {
   Object.assign(bindings, { submissions, recoveredCreations: submissions.recoveredCreations, operationsReady: submissions.operationsReady, unresolvedOperations: submissions.unresolvedOperations });
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { submissionContext, createChat, restoreCreation, recoveredCreations, send, applySnapshot, arrivingTurns, draft, draftKey, modelSelection, sending, creationSource, createdDrafts, firstTurnPending, chooseCreationSource, projectPickerOpen, filterProjects, projectQuery };')(...Object.values(bindings)));
+    + '\nreturn { submissionContext, createChat, restoreCreation, recoveredCreations, send, applySnapshot, arrivingTurns, draft, draftKey, attachments, markDraftEdited, modelSelection, sending, creationSource, createdDrafts, firstTurnPending, chooseCreationSource, projectPickerOpen, filterProjects, projectQuery };')(...Object.values(bindings)));
   readContext = app.submissionContext;
   t.after(() => scope.stop());
   return { ...state, ...app, requests, cleared, opened, images, readChecks, unresolvedOperations: submissions.unresolvedOperations };
@@ -193,6 +194,36 @@ test('纯图新建携带图片和明确选择，首轮确认只清理本次提�
   assert.equal(app.drafts['new:project-a'], '之后补充的内容');
   assert.deepEqual(app.modelDrafts['new:project-a'], {model:'next-model'});
   assert.equal(app.createdDrafts.size, 0);
+});
+
+test('首轮迟到确认只清理原项目未改的图片，重标原图仍能从存储恢复', async t => {
+  const app = fixture(t, async () => ({ threadId: 'created-chat', firstTurnAccepted: false }));
+  app.capabilities.value.create = true;
+  app.creationSource.value = 'chosen-source';
+  const images = ['a', 'b'].map(letter => {
+    const id = letter.repeat(32) + '.png';
+    return { id, name: '截图.png', url: '/api/images/' + id, size: 12, type: 'image/png' };
+  });
+  localStorage.setItem('codex-mobile-image-drafts', JSON.stringify({ 'new:project-a': images }));
+  const scope = effectScope();
+  t.after(() => scope.stop());
+  const open = () => scope.run(() => useImageAttachments({ draftKey: () => app.draftKey.value }));
+  Object.assign(app.attachments, open());
+  await app.createChat();
+  assert.deepEqual(app.requests[0].body.images, images.map(image => image.id));
+  assert.equal(app.requests[0].body.prompt, '检查手机布局');
+  assert.equal(app.firstTurnPending.value, true);
+  app.newChat.value = true;
+  const notes = [{ x: 10, y: 20, text: '首轮之后的补充' }];
+  app.attachments.images.value[0].notes = notes;
+  app.markDraftEdited();
+  app.newChat.value = false;
+  app.applySnapshot({ ...liveCreationSnapshot(), firstTurnPending: false }, true);
+  assert.equal(app.createdDrafts.size, 0);
+  assert.equal(app.requests.length, 1);
+  assert.equal(app.drafts['new:project-a'], '检查手机布局');
+  assert.deepEqual(app.attachments.readyImages(), []);
+  assert.deepEqual(open().readyImages('new:project-a'), [{ ...images[0], notes }]);
 });
 
 test('共享控制首轮确认同样结束创建恢复并清理原草稿', async t => {
