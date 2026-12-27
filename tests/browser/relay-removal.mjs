@@ -240,12 +240,14 @@ try {
       results.push({ viewport, pairingImportCancelled: true, wrongDesktopRejected: true, passed: true });
 
       // 只替换取流入口，由实际扫码库负责播放、停轨和解绑视频。
-      await page.evaluate(() => {
+      const tracks = await page.evaluateHandle(() => {
+        const acquired = [];
         navigator.mediaDevices.getUserMedia = async () => {
           const canvas = document.createElement('canvas');
           const context = canvas.getContext('2d');
           const stream = canvas.captureStream(5);
           const [track] = stream.getVideoTracks();
+          acquired.push(track);
           function draw() {
             if (track.readyState === 'ended') return;
             context.fillRect(0, 0, canvas.width, canvas.height);
@@ -254,15 +256,35 @@ try {
           draw();
           return stream;
         };
+        return acquired;
       });
+      const trackStates = () => tracks.evaluate(items => items.map(track => track.readyState));
+      const readyVideo = scanner.locator('.scanner-preview.is-ready video');
+      await retryCamera.click();
+      await readyVideo.waitFor();
+      assert.deepEqual(await trackStates(), ['live']);
+      const [picker] = await Promise.all([
+        page.waitForEvent('filechooser'),
+        scanner.getByRole('button', { name: '从相册选择' }).click(),
+      ]);
+      assert.deepEqual(await trackStates(), ['ended'], '打开相册时已经停轨');
+      await picker.setFiles([]);
+      await retryCamera.waitFor();
+      assert.deepEqual(await trackStates(), ['ended'], '空选择返回后等待用户手动重试');
+
       for (const start of [retryCamera, scanTarget]) {
         await start.click();
         // 停止时库会从流中移除轨道，须在取景中保留原轨道才能核实它已结束。
-        const preview = await scanner.locator('.scanner-preview.is-ready video').evaluateHandle(video => ({
+        const preview = await readyVideo.evaluateHandle(video => ({
           video, track: video.srcObject.getVideoTracks()[0],
         }));
         assert.ok(await preview.evaluate(({ video }) => !video.paused && video.videoWidth > 0));
         assert.equal(await preview.evaluate(({ track }) => track.readyState), 'live');
+        if (start === retryCamera) {
+          const tracksAfterRetry = await trackStates();
+          assert.deepEqual(tracksAfterRetry, ['ended', 'live'], '手动重试只取一次新流');
+          results.push({ viewport, emptyAlbumRetry: true, tracksAfterRetry, passed: true });
+        }
         await scanner.getByRole('button', { name: '关闭扫码' }).click();
         await scanner.waitFor({ state: 'detached' });
         assert.equal(await preview.evaluate(({ track }) => track.readyState), 'ended');
@@ -272,6 +294,7 @@ try {
         assert.equal(await page.locator('#binding-title').count(), 0);
         assert.deepEqual(pairingRequests, []);
       }
+      await tracks.dispose();
       results.push({ viewport, scannerTracksStopped: true, passed: true });
     } finally { await page.close(); }
   }
