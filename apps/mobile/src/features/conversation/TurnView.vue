@@ -99,7 +99,9 @@ function rendered(itemId?: string) {
       <p v-if="rerouteReason">{{ rerouteReason }}</p>
     </div>
     <div v-if="planSteps.length" class="turn-plan">
-      <button ref="planToggle" type="button" class="turn-plan-toggle" :aria-expanded="!!planExpanded" :aria-controls="planId" @click="planExpanded = !planExpanded">
+      <button ref="planToggle" type="button" class="turn-plan-toggle" :aria-expanded="!!planExpanded" :aria-controls="planId"
+        @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()"
+        @click="planExpanded = !planExpanded">
         <span class="turn-plan-label"><span>执行计划 · 已完成 {{ completedSteps }}/{{ planSteps.length }}</span><span v-if="currentStep" class="turn-plan-current">{{ currentStep.step }}</span></span>
         <ArrowDown aria-hidden="true" :class="{ expanded: planExpanded }" />
       </button>
