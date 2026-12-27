@@ -39,8 +39,10 @@ const selectedIndex = computed(() => {
   if (!visible.value) return -1;
   const original = line.value;
   if (!original) return -1;
+  const currentRows = rows.value;
   let match = -1;
-  for (const [index, row] of rows.value.entries()) {
+  for (let index = 0; index < currentRows.length; index += 1) {
+    const row = currentRows[index];
     if (row.number !== original.number || row.text !== original.text) continue;
     if (match >= 0) return -1;
     match = index;
