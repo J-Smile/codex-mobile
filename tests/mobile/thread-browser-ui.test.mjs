@@ -223,6 +223,38 @@ test('返回普通列表保留中段位置，按新提示打开待回答聊天�
   assert.deepEqual(f.emitted, [['select', waiting]]);
 });
 
+test('Tab 滚到补页重试后先停用再收到滚动通知，返回保留位置且不自动重试', async t => {
+  const f = fixture(t, { desktop: true });
+  await vue.nextTick();
+  const height = f.element.clientHeight;
+  const bottom = f.element.scrollHeight - height;
+  f.element.scrollTop = bottom;
+  f.app.onScroll();
+  assert.equal(f.loaded(), 1);
+  f.catalog.error.value = '补页失败';
+  await vue.nextTick();
+  assert.equal(f.catalog.position.value, bottom);
+
+  // 首次 Tab 滚到错误区，通知还没到就打开搜索。再次打开时列表已隐藏，读到的高度和位置都为零。
+  const retryTop = bottom + 134;
+  for (const [clientHeight, scrollTop] of [[height, retryTop], [0, 0]]) {
+    f.element.clientHeight = clientHeight;
+    f.element.scrollTop = scrollTop;
+    f.props.active = false;
+    await vue.nextTick();
+    assert.equal(f.catalog.position.value, retryTop, clientHeight ? '停用前保存实际位置' : '隐藏时不覆盖上次位置');
+
+    f.element.scrollTop = 0;
+    f.app.onScroll();
+    f.element.clientHeight = height;
+    f.props.active = true;
+    await vue.nextTick();
+    await vue.nextTick();
+    assert.equal(f.element.scrollTop, retryTop, '迟到的滚动通知不改变返回位置');
+    assert.equal(f.loaded(), 1, '返回底部仍等待手动重试');
+  }
+});
+
 test('应用更新回顶后立即核对浏览状态，不等待下一次滚动事件', async t => {
   const f = fixture(t);
   let browsing;
