@@ -1133,6 +1133,16 @@ try {
     assert.equal(fixture.calls.length - beforeFailure, 1, '首次手动刷新只读一次');
     assert.ok(await second.isVisible(), '手动刷新失败后保留第二页');
     const beforeReopen = fixture.calls.length;
+    const shortReturn = surface === 'web' || (mobile && width === 874);
+    let safeArea;
+    if (shortReturn) {
+      if (mobile) safeArea = await page.addStyleTag({ content: ':root { --safe-bottom: 21px; }' });
+      await page.setViewportSize({ width: mobile ? width : 932, height: 240 });
+      await page.waitForFunction(() => {
+        const button = document.querySelector('.usage-navigation-button');
+        return button.getBoundingClientRect().bottom > button.closest('.navigation-content').getBoundingClientRect().bottom;
+      });
+    }
     if (desktop) {
       await page.locator('[data-setting="home"]').click();
     } else {
@@ -1150,6 +1160,16 @@ try {
       assert.ok(await pane.evaluate(el => el.inert), '按住 Enter 返回不会再次打开用量');
     }
     await pane.waitFor({ state: 'hidden' });
+    if (shortReturn) {
+      assert.ok(await usageButton.evaluate((button, inset) => {
+        const box = button.getBoundingClientRect();
+        const area = button.closest('.navigation-content').getBoundingClientRect();
+        return document.activeElement === button && box.top >= area.top && box.bottom <= area.bottom - inset
+          && button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+      }, mobile ? 21 : 0), '缩窗后键盘返回，目录用量入口仍持焦、位于安全区内且能点中');
+      await safeArea?.evaluate(element => element.remove());
+      await page.setViewportSize({ width, height });
+    }
     await page.clock.fastForward(10_000);
     assert.equal(fixture.calls.length, beforeReopen, '离开用量后不继续核对列表');
     let pendingThreadRefresh;

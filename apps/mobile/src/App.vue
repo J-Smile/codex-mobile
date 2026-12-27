@@ -1224,8 +1224,16 @@ async function closeUsage() {
 
   await nextTick();
   if (usageOpen.value || !canRestorePanelFocus(focused)) return;
-  const trigger = usageThreadId.value && view.value === 'chat' ? chatMenuTrigger : usageNavigationButton;
-  trigger.value?.focus({ preventScroll: true });
+  const trigger = usageThreadId.value && view.value === 'chat' ? chatMenuTrigger.value : usageNavigationButton.value;
+  if (!trigger) return;
+  trigger.focus({ preventScroll: true });
+  // 用量页打开期间可能缩窗。只滚动目录外层，避免打断横向返回。
+  if (trigger !== usageNavigationButton.value || document.activeElement !== trigger) return;
+  const navigation = trigger.closest('.navigation-content');
+  if (!navigation) return;
+  const safeBottom = Number.parseFloat(getComputedStyle(trigger).getPropertyValue('--safe-bottom-visible')) || 0;
+  const overflow = trigger.getBoundingClientRect().bottom + safeBottom - navigation.getBoundingClientRect().bottom;
+  if (overflow > 0) navigation.scrollTop += Math.ceil(overflow);
 }
 
 function backToPrevious() {
