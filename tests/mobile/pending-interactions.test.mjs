@@ -209,9 +209,18 @@ const source = readFileSync(new URL('../../apps/mobile/src/features/conversation
 const script = compileScript(parse(source).descriptor, { id: 'pending-interactions-test' }).content;
 const compiled = ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 const settled = async () => { await vue.nextTick(); await setImmediate(); await vue.nextTick(); };
+class AnswerTextarea {
+  style = {};
+  get scrollHeight() {
+    // 已设的高度也会撑开滚动区，删字后须先恢复自动高度才能量到较小值。
+    return Math.max(this.contentHeight, Number.parseInt(this.style.height, 10) || 0);
+  }
+}
+
 function fixture(t, entries, responder = async () => ({ resolved: true }), initialProps = {}) {
   const props = vue.reactive({ threadId: 'isolated-chat', interactions: entries, ...initialProps });
   const calls = [], events = [], module = { exports: {} };
+  const observers = new Map();
   new Function('require', 'module', 'exports', 'HTMLTextAreaElement', 'ResizeObserver', compiled)(name => {
     if (name === 'vue') return { ...vue, useId: () => 'questions-test' };
     if (name === './interactions') return interactions;
@@ -220,11 +229,15 @@ function fixture(t, entries, responder = async () => ({ resolved: true }), initi
       request: async (url, options) => { calls.push({ url, ...options }); return responder(calls.length); },
     };
     return {};
-  }, module, module.exports, class HTMLTextAreaElement {}, class ResizeObserver { observe() {} disconnect() {} });
+  }, module, module.exports, AnswerTextarea, class ResizeObserver {
+    constructor(notify) { this.notify = notify; }
+    observe(panel) { this.panel = panel; observers.set(panel, this.notify); }
+    disconnect() { observers.delete(this.panel); }
+  });
   const scope = vue.effectScope();
   const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit: (...event) => events.push(event) }));
   t.after(() => scope.stop());
-  return { props, app, calls, events, scope };
+  return { props, app, calls, events, scope, observers };
 }
 
 test('请求到达保留编辑，主动展开后收起或电脑解决会恢复来源；切聊天放弃旧焦点', async t => {
@@ -389,6 +402,42 @@ test('转只读移除作答框后恢复普通输入，恢复可答时等待主�
   assert.equal(calls.length, 0);
 });
 
+test('提交中快照归还普通输入焦点，结果未知禁止重发，明确未投递可恢复原答案', async t => {
+  for (const deliveryStatus of ['unknown', null]) {
+    const entry = question();
+    const { app, props, calls, document, editor, restoreEditor } = await openQuestionFromEditor(t, [entry]);
+    app.selectOption(1);
+    await app.changeQuestion(1);
+    app.draft.value.text.details = '原来的补充';
+    props.interactions = [{ ...entry, replySupported: false, deliveryStatus: 'dispatching' }];
+    await settled();
+    assert.equal(app.deliveryLabel.value, '回复正在提交');
+    assert.equal(document.activeElement, editor);
+    await app.submit();
+    assert.equal(calls.length, 0);
+
+    props.interactions = [{ ...entry, replySupported: deliveryStatus === null, deliveryStatus }];
+    await settled();
+    assert.equal(restoreEditor.mock.callCount(), 1);
+    assert.equal(document.activeElement, editor);
+    assert.equal(app.minimized.value, true);
+    assert.equal(calls.length, 0);
+    await app.expand();
+    assert.equal(app.minimized.value, false);
+    if (deliveryStatus === 'unknown') {
+      assert.equal(app.deliveryLabel.value, '回复结果待确认');
+      await app.submit();
+      assert.equal(calls.length, 0);
+    } else {
+      assert.equal(app.question.value.id, 'details');
+      await app.submit();
+      assert.deepEqual(calls.map(call => JSON.parse(call.body)), [
+        { answers: { choice: ['排队'], details: ['原来的补充'] } },
+      ]);
+    }
+  }
+});
+
 test('桌面处理另一项后，持焦选择器卸载只回到同一卡片，保持原题和草稿', async t => {
   for (const mode of ['展开', '收起', '发送中', '已移焦', '换卡', '不可交互']) {
     const entry = question();
@@ -501,16 +550,32 @@ test('工作区打开目标请求可从页面主体回焦，换聊天后不展�
   assert.equal(document.activeElement, editor);
 });
 
-test('连接恢复时正在编辑，保留原请求答案并等待主动展开', async t => {
-  const f = fixture(t, [question()]);
-  f.app.draft.value.text.details = '保留答案';
-  f.props.disabled = true; await settled();
-  f.props.composer = { isEditing: () => true };
-  f.props.disabled = false; await settled();
-  assert.equal(f.app.minimized.value, true);
-  assert.equal(f.events.at(-1)[1].expanded, false);
-  assert.equal(f.app.draft.value.text.details, '保留答案');
-  assert.equal(f.calls.length, 0);
+test('回复权限撤销时归还普通输入焦点，恢复后主动展开才继续原题', async t => {
+  const entry = question();
+  const { app, props, calls, events, document, editor, restoreEditor } = await openQuestionFromEditor(t, [entry]);
+  app.selectOption(1);
+  await app.changeQuestion(1);
+  app.draft.value.text.details = '保留答案';
+  app.customInput();
+  // 模拟作答框被禁用后焦点退到页面主体的情况。
+  vue.watch(() => props.disabled, () => { document.activeElement = document.body; }, { flush: 'post', once: true });
+  props.disabled = true;
+  await settled();
+  assert.equal(document.activeElement, editor);
+  assert.equal(events.at(-1)[1].expanded, false);
+  app.advance();
+
+  props.disabled = false;
+  await settled();
+  assert.equal(restoreEditor.mock.callCount(), 1);
+  assert.equal(document.activeElement, editor);
+  assert.equal(app.minimized.value, true);
+  assert.equal(events.at(-1)[1].expanded, false);
+  await app.expand();
+  assert.equal(events.at(-1)[1].expanded, true);
+  assert.equal(app.question.value.id, 'details');
+  assert.deepEqual(questionAnswers(entry, app.draft.value), { choice: ['排队'], details: ['保留答案'] });
+  assert.equal(calls.length, 0);
 });
 
 test('组件切换聊天等待真实快照时保留草稿，返回后恢复并清理已结束请求', async t => {
@@ -642,6 +707,109 @@ test('inert 问题卡切题时不聚焦或滚动', async t => {
   assert.equal(f.app.draft.value.choices.choice, 0);
   assert.deepEqual(focused, []);
   assert.deepEqual(scrolled, []);
+});
+
+test('长答案限制输入框高度，删短后重新测量并保留自填内容', async t => {
+  const { app, calls } = fixture(t, [question()]);
+  const field = vue.markRaw(new AnswerTextarea());
+  field.contentHeight = 180;
+  app.answerInput.value = field;
+  app.draft.value.text.choice = '多行回答\n'.repeat(8);
+  app.customInput();
+  await settled();
+  assert.equal(field.style.height, '96px');
+
+  field.contentHeight = 44;
+  app.draft.value.text.choice = '精简回答';
+  await settled();
+  assert.equal(field.style.height, '44px');
+  assert.deepEqual(questionAnswers(app.active.value, app.draft.value).choice, ['精简回答']);
+  assert.equal(calls.length, 0);
+});
+
+test('键盘未收起时移焦到列表再返回同卡，分段回调只滚动重新持焦的自填框', async t => {
+  const { app, props, observers, calls, scope } = fixture(t, [question()]);
+  const scrolls = [];
+  const focus = t.mock.fn(function () { document.activeElement = this; });
+  const fields = {
+    choice: { focus, scrollIntoView: () => scrolls.push('choice') },
+    details: { focus, scrollIntoView: () => scrolls.push('details') },
+  };
+  const document = { body: {}, activeElement: fields.choice };
+  const chat = { inert: false };
+  const panel = vue.markRaw({
+    ownerDocument: document,
+    closest: selector => selector === '[inert]' && chat.inert ? chat : null,
+    querySelector(selector) {
+      const field = fields[app.question.value.id];
+      return selector.includes(':focus') && document.activeElement !== field ? null : field;
+    },
+  });
+  app.panel.value = panel;
+  props.keyboardOpen = true;
+  app.draft.value.text.choice = '保留自填答案';
+  app.customInput();
+  app.keepFocusedRequest();
+  await settled();
+  observers.get(panel)();
+
+  const search = {};
+  chat.inert = true;
+  document.activeElement = search;
+  observers.get(panel)();
+  assert.equal(document.activeElement, search);
+  chat.inert = false;
+  document.activeElement = document.body;
+  observers.get(panel)();
+  assert.deepEqual(scrolls, ['choice']);
+  assert.equal(focus.mock.callCount(), 0);
+
+  await app.changeQuestion(1);
+  document.activeElement = fields.details;
+  app.keepFocusedRequest();
+  observers.get(panel)();
+  assert.deepEqual(scrolls, ['choice', 'details']);
+  assert.equal(document.activeElement, fields.details);
+  assert.equal(app.draft.value.text.choice, '保留自填答案');
+  // 新建聊天会直接卸载问题面板，不能依赖收键盘事件清理监听。
+  scope.stop();
+  assert.equal(observers.size, 0);
+  assert.equal(calls.length, 0);
+});
+
+test('键盘分段升起只滚动当前卡片的持焦输入，换卡和收键盘后停止监听旧卡', async t => {
+  const { app, props, observers, calls } = fixture(t, [question()]);
+  const scrolls = [];
+  let focused = { scrollIntoView: options => scrolls.push(['第一张', options]) };
+  const first = vue.markRaw({ querySelector: () => focused });
+  app.panel.value = first;
+  props.keyboardOpen = true;
+  app.keepFocusedRequest();
+  await settled();
+  observers.get(first)();
+  focused = null;
+  observers.get(first)();
+  assert.equal(scrolls.length, 1);
+
+  const field = { scrollIntoView: options => scrolls.push(['第二张', options]) };
+  const second = vue.markRaw({ querySelector: () => field });
+  props.interactions = [question({ id: 'next' })];
+  app.panel.value = second;
+  await settled();
+  assert.equal(observers.has(first), false);
+  app.keepFocusedRequest();
+  assert.equal(app.replying.value, true);
+  observers.get(second)();
+  assert.deepEqual(scrolls, [
+    ['第一张', { block: 'nearest', inline: 'nearest' }],
+    ['第二张', { block: 'nearest', inline: 'nearest' }],
+  ]);
+
+  props.keyboardOpen = false;
+  await settled();
+  assert.equal(observers.size, 0);
+  assert.equal(app.replying.value, false);
+  assert.equal(calls.length, 0);
 });
 
 test('短屏切题时外层问题卡滚到卡底，保留第一题选择', async t => {
