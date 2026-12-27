@@ -7,13 +7,13 @@ test('委派目标从原生事件去重，保留名称并采用最新生命周�
   const started = { id: 'start', type: 'subAgentActivity', kind: 'started', agentThreadId: 'child', agentPath: '/root/research' };
   const waiting = { id: 'wait', type: 'collabAgentToolCall', tool: 'wait', status: 'completed', receiverThreadIds: ['child'] };
   const finished = { id: 'finish', type: 'subAgentActivity', kind: 'completed', agentThreadId: 'child' };
-  assert.deepEqual(subagentTargets([started, waiting]), [
+  assert.deepEqual(subagentTargets([{ items: [started, waiting] }]), [
     { id: 'child', name: 'research', path: '/root/research', status: '已启动' },
   ]);
-  assert.deepEqual(subagentTargets([started, waiting, finished]), [
+  assert.deepEqual(subagentTargets([{ items: [started, waiting] }, { items: [finished] }]), [
     { id: 'child', name: 'research', path: '/root/research', status: '已完成' },
   ]);
-  assert.deepEqual(subagentTargets([{ id: 'other', type: 'agentMessage', text: '回复' }]), []);
+  assert.deepEqual(subagentTargets([{ items: [{ id: 'other', type: 'agentMessage', text: '回复' }] }]), []);
 });
 
 test('正文连续更新时不重复解析未变化的执行者，替换同 ID 的协作条目后立即采用新状态', () => {
@@ -28,7 +28,7 @@ test('正文连续更新时不重复解析未变化的执行者，替换同 ID �
   };
   for (let i = 0; i < 10; i++) {
     const message = { id: 'reply', type: 'agentMessage', text: '进度 ' + i };
-    assert.deepEqual(subagentTargets([...history, wait, message]), [
+    assert.deepEqual(subagentTargets([{ items: history }, { items: [wait, message] }]), [
       { id: 'child', name: 'check', path: '/root/check', status: '执行中' },
     ]);
   }
@@ -36,8 +36,8 @@ test('正文连续更新时不重复解析未变化的执行者，替换同 ID �
   assert.equal(stateReads, 1);
 
   const finished = { id: wait.id, type: wait.type, agentsStates: { child: { status: 'completed' } } };
-  assert.equal(subagentTargets([...history, finished])[0].status, '已完成');
-  assert.equal(subagentTargets(history)[0].status, '已启动');
+  assert.equal(subagentTargets([{ items: history }, { items: [finished] }])[0].status, '已完成');
+  assert.equal(subagentTargets([{ items: history }])[0].status, '已启动');
   assert.equal(pathReads, history.length);
 });
 
@@ -51,7 +51,7 @@ test('流快照替换同 ID 条目时重新解析新对象，未变化对象继�
     },
   };
   const initial = [{ id: 'parent', status: 'inProgress', items: [waiting] }];
-  assert.equal(subagentTargets(initial[0].items)[0].status, '执行中');
+  assert.equal(subagentTargets(initial)[0].status, '执行中');
   assert.equal(stateReads, 1);
 
   const completed = {
@@ -66,10 +66,10 @@ test('流快照替换同 ID 条目时重新解析新对象，未变化对象继�
     updates: [{ turnId: 'parent', item: completed }],
   });
   assert.notEqual(updated.items[0], waiting);
-  assert.equal(subagentTargets(updated.items)[0].status, '已完成');
+  assert.equal(subagentTargets([updated])[0].status, '已完成');
   assert.equal(stateReads, 2);
 
-  assert.equal(subagentTargets([waiting])[0].status, '执行中');
+  assert.equal(subagentTargets(initial)[0].status, '执行中');
   assert.equal(stateReads, 2);
 });
 
@@ -88,26 +88,26 @@ test('执行者失败与恢复采用新状态，无状态的后续快照不覆�
   };
   const placeholder = { id: 'wait-4', type: 'collabAgentToolCall', receiverThreadIds: ['child'] };
 
-  assert.deepEqual(subagentTargets([running, failed]), [
+  assert.deepEqual(subagentTargets([{ items: [running, failed] }]), [
     { id: 'child', name: 'check', path: '/root/check', status: '执行失败' },
   ]);
-  assert.equal(subagentTargets([running, failed, placeholder])[0].status, '执行失败');
-  assert.equal(subagentTargets([running, failed, recovered, placeholder])[0].status, '执行中');
+  assert.equal(subagentTargets([{ items: [running, failed] }, { items: [placeholder] }])[0].status, '执行失败');
+  assert.equal(subagentTargets([{ items: [running, failed] }, { items: [recovered, placeholder] }])[0].status, '执行中');
 });
 
 test('同名执行者更新路径时保留首次出现顺序和完整 ID，旧结果与原条目不被改写', () => {
   const first = { id: 'a', type: 'subAgentActivity', kind: 'started', agentThreadId: 'thread-0001', agentPath: '/root/a/检查' };
   const second = { ...first, id: 'b', agentThreadId: 'thread-0002', agentPath: '/root/b/检查' };
-  const before = subagentTargets([first, second]);
+  const before = subagentTargets([{ items: [first, second] }]);
   const moved = { ...first, id: 'move', kind: 'completed', agentPath: '/root/new/复核' };
   const wait = { id: 'wait', type: 'collabAgentToolCall', receiverThreadIds: [second.agentThreadId, first.agentThreadId] };
-  const after = subagentTargets([first, second, moved, wait]);
+  const after = subagentTargets([{ items: [first, second] }, { items: [moved, wait] }]);
   assert.deepEqual(after, [
     { id: 'thread-0001', name: '复核', path: moved.agentPath, status: '已完成' },
     { id: 'thread-0002', name: '检查', path: second.agentPath, status: '已启动' },
   ]);
   assert.deepEqual(before[0], { id: 'thread-0001', name: '检查', path: '/root/a/检查', status: '已启动' });
-  assert.deepEqual(subagentTargets([first, second]), before);
+  assert.deepEqual(subagentTargets([{ items: [first, second] }]), before);
 });
 
 test('同名子对话按 ID 区分，重复和空接收者不增加选项，状态更新保留各自完整路径', () => {
@@ -116,7 +116,7 @@ test('同名子对话按 ID 区分，重复和空接收者不增加选项，状�
   const second = { ...first, id: 'b', agentThreadId: 'two', agentPath: '/root/b/' + name };
   const update = { id: 'wait', type: 'collabAgentToolCall', receiverThreadIds: ['two', '', 'two'],
     agentsStates: { one: { status: 'completed' }, two: { status: 'running' } } };
-  const targets = subagentTargets([first, second, { id: 'missing', type: 'subAgentActivity' }, update]);
+  const targets = subagentTargets([{ items: [first, second] }, { items: [{ id: 'missing', type: 'subAgentActivity' }, update] }]);
   assert.deepEqual(targets, [
     { id: 'one', name, path: first.agentPath, status: '已完成' },
     { id: 'two', name, path: second.agentPath, status: '执行中' },

@@ -304,6 +304,36 @@ test('首屏和无效增量不标记新回复，实时快照与增量只标记�
   assert.deepEqual([...app.arrivingTurns], ['turn-4', 'next']);
 });
 
+for (const desktop of [false, true]) {
+  test(`${desktop ? '桌面常驻子对话' : '手机委派'}列表在正文增量期间复用，执行者信息或顺序变化时更新`, t => {
+    const app = fixture(t, assert.fail);
+    app.props.desktopWorkspace = desktop;
+    app.dockedChatPanel.value = desktop;
+    app.delegationOpen.value = !desktop;
+    const first = { id: 'a', type: 'subAgentActivity', kind: 'started', agentThreadId: 'one', agentPath: '/a/检查' };
+    const second = { ...first, id: 'b', agentThreadId: 'two', agentPath: '/b/检查' };
+    const update = (items, text = '') => {
+      app.turns.value = [{ id: 'parent', status: 'inProgress', items: [...items, { id: 'reply', type: 'agentMessage', text }] }];
+      return app.delegationTargets.value;
+    };
+    const initial = update([first, second]);
+    assert.deepEqual(ids(initial), ['one', 'two']);
+    for (let i = 1; i <= 10; i++) assert.equal(update([first, second], '正文增量 ' + i), initial);
+    assert.equal(update([{ ...first }, { ...second }]), initial);
+    const moved = { ...first, agentPath: '/new/检查' };
+    assert.equal(update([moved, second])[0].path, moved.agentPath);
+    const finished = { ...moved, kind: 'completed' };
+    assert.equal(update([finished, second])[0].status, '已完成');
+    assert.deepEqual(ids(update([second, finished])), ['two', 'one']);
+    assert.deepEqual(ids(update([second, { ...finished, agentThreadId: 'three' }])), ['two', 'three']);
+    const renamed = { id: 'wait', type: 'collabAgentToolCall', agentsStates: {
+      three: { name: '复核', agentPath: finished.agentPath, status: 'completed' },
+    } };
+    assert.equal(update([second, renamed])[1].name, '复核');
+    assert.equal(initial[0].status, '已启动');
+  });
+}
+
 test('手机收起委派面板后不扫描历史，重开和桌面面板显示最新子对话', t => {
   const app = fixture(t, assert.fail);
   let reads = 0;

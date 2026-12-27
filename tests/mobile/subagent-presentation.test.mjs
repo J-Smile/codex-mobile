@@ -366,13 +366,13 @@ test('同轮补回同名旧活动后，增量保留两个目标，按版本展�
   assert.deepEqual(group.items, [first, second, summary]);
   assert.equal(activitySummary(group.items), '调用了 2 个子智能体');
   assert.equal(itemLabel(group.items.at(-1)), '已结束等待');
-  assert.deepEqual(subagentTargets(group.items).map(agent => agent.status), ['已启动', '已启动']);
+  assert.deepEqual(subagentTargets([{ items: group.items }]).map(agent => agent.status), ['已启动', '已启动']);
 
   const detail = presentedItem(group.items.at(-1), { ...wait, status: 'completed', agentsStates: {
     [a]: { status: 'errored', message: '检查失败' }, [b]: { status: 'completed', message: '已检查' },
   } }, 'v2');
   assert.equal(itemLabel(detail), '已结束等待 · 1 项未成功');
-  assert.deepEqual(subagentTargets([first, second, detail]).map(agent => [agent.id, agent.path, agent.status]), [
+  assert.deepEqual(subagentTargets([{ items: [first, second, detail] }]).map(agent => [agent.id, agent.path, agent.status]), [
     [a, first.agentPath, '执行失败'], [b, second.agentPath, '已完成'],
   ]);
   const entries = subagentDetails(detail);
@@ -424,7 +424,7 @@ test('发送失败或等待中断仅更新调用摘要，不推断子任务结�
   const send = { id: 'send', type: 'collabAgentToolCall', tool: 'sendInput', status: 'failed', receiverThreadIds: ['child'], detailsAvailable: true };
   assert.equal(itemLabel(send), '向子智能体发送消息失败');
   assert.equal(itemLabel({ ...send, tool: 'sendMessage' }), '向子智能体发送消息失败');
-  assert.deepEqual(subagentTargets([finished, send]), subagentTargets([finished]));
+  assert.deepEqual(subagentTargets([{ items: [finished, send] }]), subagentTargets([{ items: [finished] }]));
   assert.equal(subagentDetails(send)[0].action, '打开子对话');
   assert.equal(itemLabel({ ...send, tool: 'wait' }), '等待子智能体失败');
   assert.equal(itemLabel({ ...send, tool: 'wait', status: 'interrupted' }), '等待子智能体已中断');

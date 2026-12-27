@@ -1,4 +1,4 @@
-import type { ThreadItem } from '../../types';
+import type { ThreadItem, Turn } from '../../types';
 import { isSubagentItem, subagents } from '../conversation/subagentPresentation.ts';
 
 export interface SubagentTarget {
@@ -17,9 +17,9 @@ export interface DelegationRequest {
 // 流更新会替换变化的条目。只复用原条目的解析结果，同 ID 的新快照仍需重新读取。
 const agentsByItem = new WeakMap<ThreadItem, ReturnType<typeof subagents>>();
 
-export function subagentTargets(items: ThreadItem[]): SubagentTarget[] {
+export function subagentTargets(turns: Turn[]): SubagentTarget[] {
   const targets = new Map<string, SubagentTarget>();
-  for (const item of items) {
+  for (const turn of turns) for (const item of turn.items) {
     if (!isSubagentItem(item)) continue;
     let agents = agentsByItem.get(item);
     if (!agents) {

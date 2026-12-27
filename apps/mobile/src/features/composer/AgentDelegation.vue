@@ -96,7 +96,7 @@ watch(() => props.open, (open) => {
               <select id="delegation-target" v-model="targetId" :disabled="busy" :aria-describedby="target ? 'delegation-detail' : undefined">
                 <option value="">新建子智能体</option>
                 <option v-if="targetId && !target" :value="targetId" disabled>请重新选择执行者</option>
-                <optgroup v-if="targets.length" label="已有子智能体">
+                <optgroup v-if="targets.length" v-memo="[targets]" label="已有子智能体">
                   <option v-for="agent in targets" :key="agent.id" :value="agent.id">{{ targetLabel(agent, 'option') }} · {{ agent.status }}</option>
                 </optgroup>
               </select><ArrowDown aria-hidden="true" />

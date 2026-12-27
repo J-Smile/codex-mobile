@@ -96,7 +96,40 @@ test('委派失败后离线或只剩同名子对话时不能重试，原目标�
   assert.equal(vue.toRaw(f.events[1][1].target), restored);
 });
 
-test('重名执行者按完整路径区分，同路径或无路径时选项和详情显示完整 ID', t => {
+test('执行者快照移除当前选项后保留当前委派草稿，改选新执行者才使用新 ID', async t => {
+  const first = { id: 'one', name: '检查', path: '/root/one/检查', status: '已完成' };
+  const second = { id: 'two', name: '检查', path: '/root/two/检查', status: '执行中' };
+  const f = fixture(t, 'composer/AgentDelegation.vue', {
+    open: true, targets: [first, second], initialTask: '原稿', busy: false, error: '原委派失败', unavailable: '', queueSupported: true,
+  });
+  const task = '继续检查当前页面\n保留原任务内容';
+  f.app.task.value = task;
+  f.app.targetId.value = first.id;
+  f.app.mode.value = 'queue';
+
+  f.props.targets = [second];
+  await vue.nextTick();
+  assert.equal(f.app.task.value, task);
+  assert.equal(f.app.mode.value, 'queue');
+  assert.equal(f.props.error, '原委派失败');
+  assert.equal(f.app.targetId.value, first.id);
+  assert.equal(f.app.target.value, undefined);
+  assert.equal(f.app.canSubmit.value, false);
+  f.app.submit();
+  assert.deepEqual(f.events, []);
+
+  f.app.targetId.value = second.id;
+  await vue.nextTick();
+  assert.equal(vue.toRaw(f.app.target.value), second);
+  assert.equal(f.app.canSubmit.value, true);
+  f.app.submit();
+  assert.equal(f.events.length, 1);
+  assert.deepEqual(f.events[0][1], { prompt: delegationPrompt(task, second), mode: 'queue', target: second });
+  assert.match(f.events[0][1].prompt, /子对话 ID：two/);
+  assert.doesNotMatch(f.events[0][1].prompt, /子对话 ID：one/);
+});
+
+test('重名执行者按路径或完整 ID 区分，选中项重排改名后按最新快照提交', t => {
   const first = { id: 'thread-01', name: '检查', path: '/root/red/team/检查', status: '已启动' };
   const second = { ...first, id: 'thread-02', path: '/root/blue/team/检查' };
   const f = fixture(t, 'composer/AgentDelegation.vue', { open: true, targets: [first, second], initialTask: '' });
@@ -109,6 +142,26 @@ test('重名执行者按完整路径区分，同路径或无路径时选项和�
   f.props.targets = [first, { ...second, path: first.path }];
   assert.deepEqual(options(), ['检查 · thread-01', '检查 · thread-02']);
   assert.equal(detail(), '/root/red/team/检查 · thread-01');
+
+  const moved = { ...first, path: '/root/green/team/检查', status: '执行中' };
+  f.props.targets = [second, moved];
+  assert.deepEqual(options(), ['检查 · /root/blue/team/检查', '检查 · /root/green/team/检查']);
+  assert.equal(detail(), moved.path);
+  assert.equal(f.app.target.value.status, '执行中');
+
+  const renamed = { ...moved, name: '复核', status: '已完成' };
+  f.props.targets = [second, renamed];
+  assert.deepEqual(options(), ['检查', '复核']);
+  assert.equal(detail(), renamed.path);
+  assert.equal(f.app.targetId.value, first.id);
+  assert.equal(vue.toRaw(f.app.target.value), renamed);
+  const task = '复核最新结果';
+  f.app.task.value = task;
+  f.app.submit();
+  assert.deepEqual(f.events, [['submit', { prompt: delegationPrompt(task, renamed), mode: 'now', target: renamed }]]);
+  assert.equal(vue.toRaw(f.events[0][1].target), renamed);
+  assert.ok(f.events[0][1].prompt.includes(renamed.path));
+  assert.match(f.events[0][1].prompt, /子对话 ID：thread-01/);
 
   f.props.targets = [{ ...first, path: '' }, second];
   assert.deepEqual(options(), ['检查 · thread-01', '检查 · /root/blue/team/检查']);

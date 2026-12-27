@@ -975,7 +975,12 @@ const composerAction = computed(() => active.value && !hasMessage.value
 const delegationTargets = computed<SubagentTarget[]>(previous => {
   // 收起动画沿用最后一帧，关闭期间不订阅正文变化。桌面常驻面板仍需实时更新。
   if (!delegationOpen.value && !(props.desktopWorkspace && (dockedChatPanel.value || chatMenu.value))) return previous ?? [];
-  return subagentTargets(turns.value.flatMap(turn => turn.items));
+  const targets = subagentTargets(turns.value);
+  // 正文增量不应让委派选项和桌面子对话列表反复更新。
+  return previous?.length === targets.length && targets.every((target, index) => {
+    const before = previous[index];
+    return target.id === before.id && target.name === before.name && target.path === before.path && target.status === before.status;
+  }) ? previous : targets;
 });
 const visiblePending = computed(() => pendingMessages.value.filter((message) => message.threadId === selectedId.value));
 const pendingBubbles = computed(() => visiblePending.value.filter(message => !message.receiptOnly));
@@ -2559,7 +2564,8 @@ onUnmounted(() => {
                 :live="livePresentation" :pending="interactionReplies.threadId === selectedId ? interactionReplies.visible.filter(entry => interactionReplies.confirmed(entry)) : []"
                 @request="chatMenu = false; pendingPanel?.showRequest($event)" @locate="locateMessage" @file="(turnId, path) => reviewTarget = { turnId, path }" />
             </KeepAlive>
-            <nav v-if="desktopWorkspace && selectedId && (dockedChatPanel || chatMenu) && delegationTargets.length" class="chat-panel-threads" aria-label="子对话" @click="openConversationLink">
+            <nav v-if="desktopWorkspace && selectedId && (dockedChatPanel || chatMenu) && delegationTargets.length"
+              v-memo="[delegationTargets]" class="chat-panel-threads" aria-label="子对话" @click="openConversationLink">
               <h2>子对话</h2>
               <a v-for="agent in delegationTargets" :key="agent.id" :href="conversationLink(agent.id)" :title="agent.path || agent.name">
                 <MessageSquare aria-hidden="true" /><span>{{ agent.name }}</span><small>{{ agent.status }}</small>
