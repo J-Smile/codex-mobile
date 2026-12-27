@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, useId, watch } from 'vue';
+import { nextTick, onBeforeUnmount, reactive, ref, shallowRef, useId, watch } from 'vue';
 import { ArrowRight, Close, Connection, Loading, Monitor } from '@element-plus/icons-vue';
 import { request, threadUrl } from '../../api';
 import NativeSheet from '../../components/NativeSheet.vue';
@@ -20,12 +20,20 @@ const openingDesktop = ref(false);
 const openedDesktop = ref(false);
 const error = ref('');
 const desktopError = ref('');
-const data = shallowRef<HookReviewData | null>(null);
-const sourceRows = computed(() => {
-  const sources = data.value?.sources ?? [];
+const data = shallowRef<ReturnType<typeof prepareReview> | null>(null);
+const formatted = reactive(new Map<HookSource, string>());
+const closeButton = ref<HTMLButtonElement>();
+const desktopButton = ref<HTMLButtonElement>();
+let opener: HTMLButtonElement | undefined;
+let controller: AbortController | undefined;
+let desktopController: AbortController | undefined;
+let desktopNavigationComplete = false;
+
+// 摘要和原配置一起释放，退场后无需再次渲染才能清理。
+function prepareReview(result: HookReviewData) {
   const labelCounts = new Map<string, number>();
-  for (const { label } of sources) labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
-  return sources.map((source, index) => {
+  for (const { label } of result.sources) labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+  const sources = result.sources.map((source, index) => {
     const hooks = source.config.hooks;
     return {
       source,
@@ -34,14 +42,8 @@ const sourceRows = computed(() => {
       eventNames: hooks && typeof hooks === 'object' ? Object.keys(hooks).join(' · ') : '',
     };
   });
-});
-const formatted = reactive(new Map<HookSource, string>());
-const closeButton = ref<HTMLButtonElement>();
-const desktopButton = ref<HTMLButtonElement>();
-let opener: HTMLButtonElement | undefined;
-let controller: AbortController | undefined;
-let desktopController: AbortController | undefined;
-let desktopNavigationComplete = false;
+  return { ...result, sources };
+}
 
 function revealDesktopButton() {
   if (desktopNavigationComplete && open.value && desktopButton.value?.matches(':focus')) desktopButton.value.scrollIntoView({ block: 'nearest' });
@@ -58,7 +60,7 @@ async function load() {
   data.value = null;
   try {
     const result = await request<HookReviewData>(threadUrl(props.threadId, 'hooks'), { signal: pending.signal });
-    if (!pending.signal.aborted) data.value = result;
+    if (!pending.signal.aborted) data.value = prepareReview(result);
   } catch (failure) { if (!pending.signal.aborted) error.value = (failure as Error).message; }
   finally {
     if (controller !== pending || pending.signal.aborted) return;
@@ -68,8 +70,8 @@ async function load() {
   }
 }
 watch(() => props.threadId, () => {
-  opener = undefined;
   open.value = false;
+  clearReview();
 });
 function clearDesktopFeedback() {
   openingDesktop.value = false;
@@ -97,16 +99,19 @@ function show(event: MouseEvent) {
   open.value = true;
   emit('open');
 }
-function afterClose() {
+function clearReview() {
+  opener = undefined;
   loading.value = false;
   error.value = '';
   clearDesktopFeedback();
   data.value = null;
   formatted.clear();
+}
+function afterClose() {
   // 父组件会聚焦当前聊天输入框，换聊天或已有新焦点时保留用户的位置。
   const trigger = opener;
-  opener = undefined;
   if (!trigger) return;
+  clearReview();
   const { activeElement, body } = trigger.ownerDocument;
   if (activeElement === body || activeElement === trigger) emit('after-close');
 }
@@ -144,12 +149,12 @@ async function openDesktop() {
   <NativeSheet :open="open" :labelledby="titleId" panel-class="settings-modal" style="--sheet-width: 560px" @close="open = false" @after-close="afterClose">
       <section class="hook-sheet">
         <header class="modal-heading"><h2 :id="titleId">审核钩子</h2><button ref="closeButton" type="button" class="icon-button" aria-label="关闭审核钩子" @click="open = false"><Close /></button></header>
-        <p class="hook-description">这里展示本机配置，信任状态和审批请在电脑上确认。</p>
+        <p class="hook-description">配置来自所选电脑。信任状态和审批请在电脑上确认。</p>
         <p v-if="loading" class="hook-description" role="status">正在读取 Hooks 配置…</p>
         <template v-else-if="data">
           <p v-if="!data.sources.length && !data.issues.length" class="hook-description hook-empty" role="status">本次读取未返回 Hooks 配置。</p>
           <div v-if="data.sources.length" class="hook-sources">
-            <details v-for="{ source, pathId, sameName, eventNames } in sourceRows" :key="pathId" class="hook-source" @toggle="showConfig(source, $event)">
+            <details v-for="{ source, pathId, sameName, eventNames } in data.sources" :key="pathId" class="hook-source" @toggle="showConfig(source, $event)">
               <summary>
                 <span>
                   <strong>{{ source.label }}</strong>
