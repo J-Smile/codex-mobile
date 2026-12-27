@@ -13,6 +13,7 @@ const syntheticImage = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC
 const imageId = 'b'.repeat(32) + '.png';
 const savedId = 'saved-operation-0001';
 const source = { id: 'fixture-chat', title: '隔离来源聊天', status: 'idle' };
+const longHookCommand = 'fixture-1 ' + 'x'.repeat(4096);
 const project = { projectId: 'fixture-project', label: '隔离项目', path: '/fixture/project' };
 const referencedChat = { id: 'fixture-reference-chat', title: '参考 [聊天]', cwd: project.path, status: 'idle' };
 const referencedFile = { id: '/fixture/project/UI [review].vue', kind: 'file', label: 'UI [review].vue',
@@ -188,7 +189,7 @@ const server = http.createServer(async (request, response) => {
       if (scenario.messageHandoff) scenario.publishMessages = items => response.write('event: snapshot\ndata: ' + JSON.stringify({
         ...snapshot, turns: [{ id: 'handoff-turn', status: 'completed', items }],
       }) + '\n\n');
-      if (scenario.desktopChat || (scenario.conversationFind && scenario.desktopLayout)) {
+      if (scenario.desktopChat || scenario.lateHooks || (scenario.conversationFind && scenario.desktopLayout)) {
         scenario.desktopStream = response;
         scenario.desktopSnapshot = snapshot;
       }
@@ -211,7 +212,11 @@ const server = http.createServer(async (request, response) => {
       const sources = [{ label: '合成项目配置', path: '/fixture/project/.codex/hooks.json', config: { hooks: { SessionStart: [] } } }];
       if (scenario.lateHooks) {
         await scenario.lateHooks.promise;
-        for (let i = 1; i <= 16; i++) sources.push({ ...sources[0], label: '合成项目的长路径配置来源 '.repeat(3) + i, path: '/fixture/' + i + '/.codex/hooks.json' });
+        for (let i = 1; i <= 16; i++) sources.push({
+          label: i <= 2 ? '同名项目配置' : '合成项目的长路径配置来源 '.repeat(3) + i,
+          path: '/fixture/' + i + '/.codex/hooks.json',
+          config: { hooks: { SessionStart: [{ command: i === 1 ? scenario.firstHookCommand : 'fixture-' + i }] } },
+        });
       }
       return json({ mode: 'read-only', pendingReview: null, sources, issues: [] });
     }
@@ -1110,7 +1115,7 @@ async function verifyRecoveredCreation(page) {
 }
 
 async function verifyHooks(page) {
-  await page.goto(origin + '/?thread=' + source.id);
+  await page.goto(origin + '/?thread=' + source.id + (scenario.desktopLayout ? '&workspace=desktop' : ''));
   const input = page.getByRole('textbox', { name: '消息内容' });
   await input.fill('查看钩子保留原草稿');
   if (scenario.historyOnly) {
@@ -1118,8 +1123,12 @@ async function verifyHooks(page) {
     assert.equal(await page.locator('.navigation-notice').filter({ hasText: '本机历史阅读模式' }).count(), 0);
     assert.ok(await page.locator('.navigation-create').isDisabled());
   }
-  await page.getByRole('button', { name: '对话更多操作' }).click();
-  await page.getByRole('menuitem', { name: '审核钩子', exact: true }).click();
+  const review = page.getByRole('menuitem', { name: '审核钩子', exact: true });
+  if (scenario.desktopLayout) await review.press('Enter');
+  else {
+    await page.getByRole('button', { name: '对话更多操作' }).click();
+    await review.click();
+  }
   const sheet = page.getByRole('dialog', { name: '审核钩子', exact: true });
   const open = sheet.getByRole('button', { name: '在电脑审阅', exact: true });
   const navigate = scenario.hookFailures ? sheet.getByRole('button', { name: '重试打开电脑上的对话', exact: true }) : open;
@@ -1132,6 +1141,7 @@ async function verifyHooks(page) {
       if (scenario.moveFocus) await close.focus();
     } finally { scenario.lateHooks.resolve(); }
     await sheet.locator('summary').nth(16).waitFor();
+    assert.equal(await sheet.locator('details pre').count(), 0, '首次加载 17 个来源时不生成折叠的命令详情');
     // 先读边界，再点击其他控件，以免 Playwright 自动滚动掩盖被挤出视口的按钮。
     const target = scenario.moveFocus ? close : open;
     assert.ok(await target.evaluate(button => {
@@ -1141,6 +1151,57 @@ async function verifyHooks(page) {
       return container.scrollHeight > container.clientHeight && button === document.activeElement
         && rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1;
     }), '长配置迟到后保留当前焦点，按钮完整可见');
+    const duplicates = sheet.locator('details').filter({ hasText: '同名项目配置' });
+    assert.equal(await duplicates.count(), 2);
+    let readingPosition;
+    for (const index of [1, 2]) {
+      const row = duplicates.nth(index - 1);
+      const summary = row.locator('summary');
+      const sourcePath = '/fixture/' + index + '/.codex/hooks.json';
+      assert.ok(await summary.getByText(sourcePath, { exact: true }).isVisible(), '折叠时也能按路径区分同名来源');
+      await summary.press('Enter');
+      const config = row.locator('pre');
+      await config.waitFor();
+      assert.equal(await sheet.locator('details pre').count(), index, '只渲染曾经展开过的来源');
+      assert.ok(await summary.evaluate(el => el === document.activeElement));
+      assert.equal(await config.evaluate(el => document.getElementById(el.getAttribute('aria-describedby'))?.textContent), sourcePath);
+      assert.equal(JSON.parse(await config.innerText()).hooks.SessionStart[0].command, index === 1 ? longHookCommand : 'fixture-2');
+      await page.keyboard.press('Tab');
+      assert.ok(await config.evaluate(el => el === document.activeElement), 'Tab 进入当前来源的配置');
+      if (index === 1) {
+        assert.ok(await config.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '连续长命令换行，不产生横向滚动');
+        readingPosition = await config.evaluate(el => {
+          el.scrollTop = (el.scrollHeight - el.clientHeight) / 2;
+          return el.scrollTop;
+        });
+        assert.ok(readingPosition > 0, '长命令在配置区内独立滚动');
+      }
+      await page.keyboard.press('Shift+Tab');
+      assert.ok(await summary.evaluate(el => el === document.activeElement), 'Shift+Tab 返回同一摘要');
+      await page.keyboard.press('Space');
+      await config.waitFor({ state: 'hidden' });
+    }
+    const firstSource = duplicates.first();
+    await firstSource.locator('summary').press('Enter');
+    const reopened = firstSource.locator('pre');
+    await reopened.waitFor();
+    assert.equal(await reopened.evaluate(el => el.scrollTop), readingPosition, '查看同名来源后再展开，保留原命令阅读位置');
+    await (scenario.moveFocus ? reopened : open).focus();
+    const snapshot = scenario.desktopSnapshot;
+    scenario.desktopStream.write('event: snapshot\ndata: ' + JSON.stringify({
+      ...snapshot, capabilities: { ...snapshot.capabilities, desktopNavigation: false },
+    }) + '\n\n');
+    await open.waitFor({ state: 'detached' });
+    const retainedFocus = scenario.moveFocus ? reopened : close;
+    assert.ok(await retainedFocus.evaluate(el => el === document.activeElement), '撤回导航仅在原按钮持焦时回到关闭按钮');
+    scenario.desktopStream.write('event: snapshot\ndata: ' + JSON.stringify(snapshot) + '\n\n');
+    await open.waitFor();
+    assert.ok(await retainedFocus.evaluate(el => el === document.activeElement), '恢复导航不抢焦点');
+    assert.equal(await sheet.locator('details pre').count(), 2, '重复展开和导航变化不额外渲染其余来源');
+    assert.equal(await reopened.evaluate(el => el.scrollTop), readingPosition, '能力变化不重置展开的命令');
+    assert.equal(await sheet.getByText(/已打开电脑上的对话/).count(), 0, '恢复导航不沿用旧成功提示');
+    await firstSource.locator('summary').press('Space');
+    await reopened.waitFor({ state: 'hidden' });
   }
   if (scenario.hookFailures) {
     const read = sheet.getByRole('button', { name: '重新读取配置', exact: true });
@@ -1185,11 +1246,32 @@ async function verifyHooks(page) {
     assert.ok(after.y >= 0 && after.y + after.height <= viewport.height, '导航成功提示出现后按钮仍可滚动到达');
   }
   await page.screenshot({ path: path.join(output, `${scenario.name}-panel-${scenario.width}.png`), animations: 'disabled' });
-  await sheet.getByRole('button', { name: '关闭审核钩子' }).click();
+  if (scenario.desktopLayout) await page.keyboard.press('Escape');
+  else await sheet.getByRole('button', { name: '关闭审核钩子' }).click();
   await sheet.waitFor({ state: 'hidden' });
+  if (scenario.desktopLayout) {
+    assert.ok(await review.isVisible(), '退出审核时桌面对话面板保持展开');
+    assert.ok(await input.evaluate(el => el === document.activeElement), '关闭审核后可直接继续编辑消息');
+  }
+  if (scenario.lateHooks) {
+    scenario.firstHookCommand = 'fixture-1-updated';
+    await page.getByRole('button', { name: '对话更多操作' }).click();
+    await review.click();
+    await sheet.locator('summary').nth(16).waitFor();
+    assert.equal(await sheet.locator('details[open], details pre').count(), 0, '完整关闭后重开不沿用上次的详情');
+    const updated = sheet.locator('details').filter({ hasText: '/fixture/1/.codex/hooks.json' });
+    await updated.locator('summary').press('Enter');
+    const config = updated.locator('pre');
+    await config.waitFor();
+    assert.equal(JSON.parse(await config.innerText()).hooks.SessionStart[0].command, scenario.firstHookCommand);
+    assert.equal(await sheet.locator('details pre').count(), 1);
+    await page.keyboard.press('Escape');
+    await sheet.waitFor({ state: 'hidden' });
+  }
   assert.equal(await input.innerText(), '查看钩子保留原草稿');
   const actual = calls.filter(call => call.scenario === scenario.name && call.viewport === scenario.width);
   const expected = scenario.hookFailures ? ['hooks', 'open', 'hooks', 'open'] : scenario.desktopNavigation ? ['hooks', 'open'] : ['hooks'];
+  if (scenario.lateHooks) expected.push('hooks');
   assert.deepEqual(actual.filter(call => /\/(hooks|open)$/.test(call.path)).map(call => call.path.split('/').pop()), expected);
   const writes = actual.filter(call => call.method === 'POST');
   assert.equal(writes.length, expected.filter(action => action === 'open').length);
@@ -2148,9 +2230,12 @@ try {
       { name: 'history-hooks-read-only', ids: ['CONTROL-008', 'UI-048'], hooks: true, historyOnly: true },
       { name: 'native-hooks-open-desktop', ids: ['CONTROL-007', 'CONTROL-008'], hooks: true, desktopNavigation: true },
       { name: 'native-hooks-late-config', ids: ['CONTROL-007', 'CONTROL-008'], hooks: true, desktopNavigation: true,
-        lateHooks: Promise.withResolvers(), moveFocus: viewport.width === 402 },
-      { name: 'native-hooks-retry-separately', ids: ['CONTROL-007', 'CONTROL-008'], hooks: true, desktopNavigation: true,
-        hasTouch: viewport.width < 900, hookFailures: new Set(['/api/threads/' + source.id + '/hooks', '/api/threads/' + source.id + '/open']) },
+        lateHooks: Promise.withResolvers(), firstHookCommand: longHookCommand, moveFocus: viewport.width === 402 },
+      ...(viewport.width >= 1180 ? [false, true] : [false]).map(desktopLayout => ({
+        name: desktopLayout ? 'desktop-hooks-retry-separately' : 'native-hooks-retry-separately',
+        ids: ['CONTROL-007', 'CONTROL-008'], hooks: true, desktopNavigation: true, desktopLayout,
+        hasTouch: viewport.width < 900, hookFailures: new Set(['/api/threads/' + source.id + '/hooks', '/api/threads/' + source.id + '/open']),
+      })),
       { name: 'created-first-turn-failed-explicit-model', ids: ['SEND-002', 'SEND-007', 'SEND-009', 'SEND-010', 'CONTROL-002'], failedCreation: true },
       { name: 'web-upgrade-keeps-unknown-and-readonly-question', ids: ['UPDATE-007', 'UPDATE-009', 'OPS-004', 'INTERACT-005'], webUpgrade: true, local: true, terminal: 'unknown', question: 'async-message', readonlyQuestion: true },
       { name: 'context-references-existing-chat', ids: ['CONTROL-009', 'CONTROL-010', 'SEND-003', 'SEND-004', 'SEND-009'], references: true, contextFailure: true },
