@@ -2028,24 +2028,32 @@ try {
       assert.equal(await composer.innerText(), '保留的桌面草稿');
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       if (viewport.width === 880) {
-        await composer.fill(prompt);
-        await page.getByRole('button', { name: '更多操作', exact: true }).click();
-        await page.getByRole('menuitem', { name: '添加上下文', exact: true }).click();
         const picker = page.locator('.composer-popover:has(.context-sheet)');
-        await picker.locator('.context-result.highlighted').filter({ hasText: '合成插件' }).waitFor();
-        await page.setViewportSize({ width: 1180, height: 240 });
-        await page.waitForFunction(() => {
-          const anchor = document.querySelector('.chat-pane.has-docked-panel .composer');
-          const panel = document.querySelector('.composer-popover:has(.context-sheet)')?.getBoundingClientRect();
-          if (!anchor || !panel) return false;
-          const box = anchor.getBoundingClientRect();
-          return Math.abs(panel.left - box.left) < 2 && Math.abs(panel.width - box.width) < 2
-            && panel.top >= 0 && panel.bottom <= anchor.querySelector('.composer-toolbar').getBoundingClientRect().top;
-        });
-        assert.ok(await picker.locator('.context-search input').evaluate(focusedAndReachable), '分栏后搜索框持焦且可点击');
-        await page.keyboard.press('ArrowDown');
-        const option = picker.locator('.context-result.highlighted').filter({ hasText: '合成标签页' });
-        assert.ok(await option.evaluate(item => {
+        const sheet = picker.locator('.context-sheet');
+        const list = picker.locator('.context-results');
+        const search = picker.locator('.context-search input');
+        const plugin = picker.locator('.context-result.highlighted').filter({ hasText: '合成插件' });
+        const tab = picker.locator('.context-result.highlighted').filter({ hasText: '合成标签页' });
+        async function openPicker() {
+          await composer.fill(prompt);
+          await page.getByRole('button', { name: '更多操作', exact: true }).click();
+          await page.getByRole('menuitem', { name: '添加上下文', exact: true }).click();
+          await plugin.waitFor();
+          await page.waitForFunction(() => document.activeElement?.matches('.context-search input'));
+        }
+        async function shrinkPicker() {
+          await page.setViewportSize({ width: 1180, height: 240 });
+          await page.waitForFunction(() => {
+            const anchor = document.querySelector('.chat-pane.has-docked-panel .composer');
+            const panel = document.querySelector('.composer-popover:has(.context-sheet)')?.getBoundingClientRect();
+            if (!anchor || !panel) return false;
+            const box = anchor.getBoundingClientRect();
+            return Math.abs(panel.left - box.left) < 2 && Math.abs(panel.width - box.width) < 2
+              && panel.top >= 0 && panel.bottom <= anchor.querySelector('.composer-toolbar').getBoundingClientRect().top;
+          });
+          assert.ok(await search.evaluate(focusedAndReachable), '分栏后搜索框持焦且可点击');
+        }
+        function activeRowVisible(item) {
           const row = item.getBoundingClientRect();
           const sheet = item.closest('.context-sheet');
           const search = sheet.querySelector('.context-search').getBoundingClientRect();
@@ -2054,7 +2062,59 @@ try {
             && row.top >= Math.max(search.bottom, list.top) - 1
             && row.bottom <= Math.min(list.bottom, sheet.getBoundingClientRect().bottom) + 1
             && item.contains(document.elementFromPoint(row.left + row.width / 2, row.top + row.height / 2));
-        }), '短窗方向键高亮的双行候选完整可见且能点击');
+        }
+
+        // 先高亮再缩窗，直接确认。检查边界前不操作候选，以免自动滚动掩盖遮挡。
+        const beforePicker = state.calls.length;
+        await openPicker();
+        await page.keyboard.press('ArrowDown');
+        await page.waitForFunction(activeRowVisible, await tab.elementHandle());
+        assert.equal(await list.evaluate(el => el.scrollTop), 0);
+        const activeId = await search.getAttribute('aria-activedescendant');
+        await shrinkPicker();
+        await page.waitForFunction(activeRowVisible, await tab.elementHandle());
+        assert.equal(await search.getAttribute('aria-activedescendant'), activeId);
+        await page.keyboard.press('Enter');
+        await picker.waitFor({ state: 'hidden' });
+        const removeTab = page.getByRole('button', { name: '移除 合成标签页', exact: true });
+        await removeTab.waitFor();
+        assert.equal(await composer.innerText(), prompt, '确认原高亮项只添加引用，保留长稿');
+        assert.equal(state.calls.slice(beforePicker).filter(call => call.method === 'POST'
+          && (call.path.endsWith('/messages') || call.path.endsWith('/queue'))).length, 0, '确认上下文不投递或排队');
+        await page.setViewportSize(viewport);
+        await removeTab.click();
+
+        // 先缩窗再选。列表达到最小高度后，进一步缩短外层仍须跟随键盘，主动浏览时除外。
+        await openPicker();
+        await shrinkPicker();
+        await page.keyboard.press('ArrowDown');
+        assert.ok(await tab.evaluate(activeRowVisible), '短窗方向键高亮的双行候选完整可见且能点击');
+        const shortHeight = await sheet.evaluate(el => el.clientHeight);
+        for (const browse of [false, true]) {
+          await page.setViewportSize({ width: 1180, height: 260 });
+          await page.waitForFunction(height => document.querySelector('.composer-popover .context-sheet').clientHeight > height, shortHeight);
+          assert.equal(await list.evaluate(el => el.clientHeight), 90);
+          if (browse) {
+            const offset = await list.evaluate(el => el.scrollTop);
+            assert.ok(offset > 0, '主动浏览前已滚到第二组');
+            const row = await tab.boundingBox();
+            await page.mouse.move(row.x + row.width / 2, row.y + row.height / 2);
+            await page.mouse.wheel(0, -offset);
+            await page.waitForFunction(() => document.querySelector('.composer-popover .context-results').scrollTop === 0);
+          }
+          await shrinkPicker();
+          await page.waitForFunction(height => document.querySelector('.composer-popover .context-sheet').clientHeight === height, shortHeight);
+          assert.equal(await list.evaluate(el => el.clientHeight), 90);
+          if (browse) {
+            await page.evaluate(() => new Promise(requestAnimationFrame));
+            assert.equal(await list.evaluate(el => el.scrollTop), 0, '滚轮回到首项后缩窗不抢滚动');
+            assert.equal(await search.getAttribute('aria-activedescendant'), await tab.getAttribute('id'));
+            await page.keyboard.press('ArrowUp');
+            await plugin.waitFor();
+            await page.keyboard.press('ArrowDown');
+          }
+          await page.waitForFunction(activeRowVisible, await tab.elementHandle());
+        }
         await page.keyboard.press('Escape');
         await picker.waitFor({ state: 'hidden' });
         await page.locator('.composer-input:focus').waitFor();

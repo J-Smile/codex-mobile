@@ -220,16 +220,32 @@ watch([candidates, loading, chatLoading], () => {
   if (selectedKey.value && (selectedIndex.value !== undefined || loading.value || chatLoading.value)) return;
   selectFirstCandidate();
 });
-// 同一活动项也可能被上方的提示推移。补页错误只影响它下方的操作按钮。
-watch([
-  activeOption, browsingResults, inlineLoading, () => !!contextError.value,
-  () => selectedKey.value === 'more' && !!chatError.value,
-], ([option]) => {
+function revealActiveOption() {
+  const option = activeOption.value;
   const list = results.value;
   if (!option || browsingResults.value || !list) return;
   const active = list.ownerDocument.getElementById(option);
   if (active && list.contains(active)) active.scrollIntoView({ block: 'nearest' });
+}
+// 同一活动项也可能被上方的提示推移。补页错误只影响它下方的操作按钮。
+watch([
+  activeOption, browsingResults, inlineLoading, () => !!contextError.value,
+  () => selectedKey.value === 'more' && !!chatError.value,
+], revealActiveOption, { flush: 'post' });
+
+// 结果区到达最小高度后，桌面浮层内的内容区仍可能继续缩短。
+watch(() => props.open && props.anchor && !inline.value ? results.value?.parentElement : null, (sheet, _, cleanup) => {
+  if (!sheet) return;
+  let height = 0;
+  const observer = new ResizeObserver(([entry]) => {
+    const nextHeight = entry.contentRect.height;
+    if (nextHeight < height && searchInput.value?.matches(':focus')) revealActiveOption();
+    height = nextHeight;
+  });
+  observer.observe(sheet);
+  cleanup(() => observer.disconnect());
 }, { flush: 'post' });
+
 function focusSearch(event: MouseEvent) {
   browsingResults.value = event.detail !== 0;
   if (event.detail === 0) searchInput.value?.focus({ preventScroll: true });
