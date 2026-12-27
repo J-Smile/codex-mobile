@@ -24,6 +24,11 @@ const methods = new Set(['mergeTurns', 'cancelHistory', 'reconcilePending', 'app
 const declarations = new Set(['turns', 'view', 'afterSearchClosed', 'historyRequest', 'historyGap', 'restoringFrame', 'bottomScroll', 'bottomScrollKey', 'visibleConnectionError', 'visibleError', 'directSubagentInputError', 'subagentInputRejected', 'retryMessages', 'pendingSends', 'sending', 'draftKey', 'draft', 'hasMessage', 'active', 'resumableTurn', 'composerAction', 'conversationHistory', 'firstTurnPending', 'createdThread', 'createdDrafts', 'sendDisabledReason']);
 methods.add('captureDraft');
 methods.add('saveDrafts');
+methods.add('insertContext');
+methods.add('removeContext');
+methods.add('closeContext');
+declarations.add('draftParts');
+declarations.add('draftText');
 declarations.add('shouldQueue');
 declarations.add('currentOperation');
 methods.add('deferUntilSearchCloses');
@@ -157,6 +162,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   });
   const bindings = {
     threadActive,
+    shortcuts: { consume() {} },
     readRetryMessages: () => [], persistRetryMessages() {}, ApiError: class ApiError extends Error {},
     ...state, useCreatedThread, captureReadingPlace,
     restoreReadingPlace: (...args) => { restoreCalls.push(args); return restoreReadingPlace(...args); },
@@ -2213,6 +2219,84 @@ test('正式消息先于原生接受回执到达时不重新显示待同步提�
   assert.equal(app.currentMessageReceipt.value, undefined);
   assert.equal(app.pendingMessages.value.length, 0);
 });
+
+const fileMention = '[index.ts](</fixture/src/index.ts>)';
+const chatMention = '[讨论](codex://threads/discussion)';
+
+for (const [original, replacement] of [[fileMention, ''], [chatMention, fileMention]]) {
+  test(`普通发送明确未投递后${replacement ? '把聊天换成文件' : '移除文件'}，旧核对不清除手动重试的草稿和气泡`, async t => {
+    const oldLookup = deferred();
+    const retryPost = deferred();
+    const replies = [
+      Response.json({ message: '未送达', outcome: 'not-dispatched' }, { status: 409 }),
+      retryPost.promise,
+    ];
+    const app = fixture(t, () => replies.shift(), undefined, () => oldLookup.promise);
+    const { calls } = app.submissions;
+    const text = app.draft.value;
+    app.insertContext(original);
+    const first = app.send();
+    await settled();
+    assert.equal(app.submissions.notDispatched.has('child'), true);
+    assert.equal(calls[0].body.prompt, original + '\n\n' + text);
+    assert.equal(app.draft.value, calls[0].body.prompt);
+
+    app.removeContext(original);
+    if (replacement) app.insertContext(replacement);
+    const prompt = replacement ? replacement + '\n\n' + text : text;
+    assert.equal(app.draft.value, prompt);
+    const retry = app.send();
+    await settled();
+    assert.deepEqual(calls.map(call => [call.method, call.url]), [
+      ['POST', '/api/threads/child/messages'], ['GET', '/api/operations'], ['POST', '/api/threads/child/messages'],
+    ]);
+    const requestId = calls[2].body.requestId;
+    assert.ok(requestId && calls[0].body.requestId);
+    assert.notEqual(requestId, calls[0].body.requestId);
+    assert.equal(calls[2].body.prompt, prompt);
+
+    oldLookup.resolve({ operations: [], results: [] });
+    await first;
+    assert.equal(app.sending.value, true);
+    assert.equal(app.error.value, '');
+    assert.equal(app.draft.value, prompt);
+    assert.deepEqual(app.pendingBubbles.value.map(item => [item.requestId, item.prompt]), [[requestId, prompt]]);
+    retryPost.resolve({ queued: false });
+    await retry;
+    assert.equal(app.draft.value, '');
+    assert.equal(app.sending.value, false);
+    assert.equal(calls.length, 3);
+  });
+}
+
+for (const phase of ['unknown', 'accepted']) {
+  test(`普通发送丢回执后更换引用，首次核对${phase === 'unknown' ? '仍未知时阻止重发' : '找回原回执时保留新稿'}`, async t => {
+    const lookup = deferred();
+    const app = fixture(t, () => { throw new Error('回执丢失'); }, undefined, () => lookup.promise);
+    const { calls, unresolvedOperations, messageReceipts } = app.submissions;
+    const text = app.draft.value;
+    app.insertContext(fileMention);
+    const sending = app.send();
+    await settled();
+    const id = calls[0].body.requestId;
+    assert.equal(calls[0].body.prompt, fileMention + '\n\n' + text);
+    app.removeContext(fileMention);
+    app.insertContext(chatMention);
+    const operation = { id, target: 'child', kind: 'message', phase };
+    lookup.resolve({ operations: phase === 'unknown' ? [operation] : [], results: [operation] });
+    await sending;
+    if (phase === 'unknown') {
+      assert.deepEqual(unresolvedOperations.value.map(item => item.id), [id]);
+      await app.send();
+    } else {
+      assert.equal(messageReceipts.get('child').requestId, id);
+    }
+    assert.deepEqual(calls.map(call => [call.method, call.url]), [
+      ['POST', '/api/threads/child/messages'], ['GET', '/api/operations?ids=' + id],
+    ]);
+    assert.equal(app.draft.value, chatMention + '\n\n' + text);
+  });
+}
 
 test('回执丢失只查原 ID，账本已接受可交接，缺记录时保留草稿和未决状态', async t => {
   for (const phase of ['accepted', 'missing']) {
