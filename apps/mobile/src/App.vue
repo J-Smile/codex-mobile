@@ -766,6 +766,9 @@ function finishGoalClose() {
 }
 function applyGoal(value: GoalState & { threadId: string }) {
   if (value.goal || value.completedGoal) goalDrafts.finish(value.threadId);
+  syncGoalSummary(value);
+}
+function syncGoalSummary(value: GoalState & { threadId: string }) {
   if (selectedThread.value?.id === value.threadId) updateThread({ ...selectedThread.value,
     goal: value.goal, completedGoal: value.completedGoal ?? selectedThread.value.completedGoal });
 }
@@ -2970,7 +2973,8 @@ onUnmounted(() => {
       :completed-goal="goalOpen ? selectedThread?.completedGoal : undefined"
       :initial-objective="goalOpen ? draftParts.text : undefined"
       :pending-goal="goalDrafts.entries[draftKey]?.input" :waiting-for-turn="!!selectedId && firstTurnPending"
-      :create-goal="createGoal" @close="goalOpen = false" @changed="applyGoal" @after-close="finishGoalClose" />
+      :create-goal="createGoal" @close="goalOpen = false" @changed="applyGoal"
+      @status-changed="syncGoalSummary" @after-close="finishGoalClose" />
     <NativeSheet :open="projectPickerOpen" labelledby="project-picker-title" panel-class="settings-modal workspace-sheet" @close="projectPickerOpen = false" @after-close="newChat && restoreComposerFocus()">
       <div class="modal-heading"><h2 id="project-picker-title">{{ pickerSource ? '选择项目' : '选择来源聊天' }}</h2><button type="button" class="icon-button" aria-label="关闭新建选择" @click="projectPickerOpen = false"><Close aria-hidden="true" /></button></div>
       <div v-if="!pickerSource" class="settings-cluster">

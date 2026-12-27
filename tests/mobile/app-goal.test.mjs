@@ -192,7 +192,7 @@ function goalCreationFixture(t, respond, { storage = new Map(), pending = [], op
     projects: ref([{ projectId: 'project' }]), updateCatalogThread: t.mock.fn(),
     openThread(thread) { newChat.value = false; selectedId.value = thread.id; selectedThread.value = thread; },
   };
-  const functions = ['createGoal', 'captureDraft', 'clearSubmittedDraft', 'submitNewChat', 'applyGoal', 'markDraftEdited',
+  const functions = ['createGoal', 'captureDraft', 'clearSubmittedDraft', 'submitNewChat', 'applyGoal', 'syncGoalSummary', 'markDraftEdited',
     'restoreCreation', 'insertContext', 'updateThread', 'threadProjectId'];
   const fields = ['draftKey', 'draft', 'draftParts', 'draftText', 'goalSummary'];
   const source = ast.statements.filter(node => ts.isFunctionDeclaration(node) && functions.includes(node.name?.text)
@@ -201,7 +201,7 @@ function goalCreationFixture(t, respond, { storage = new Map(), pending = [], op
     .map(node => node.getText(ast)).join('\n');
   const code = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
   const app = scope.run(() => new Function(...Object.keys(bindings),
-    code + ';return { createGoal, applyGoal, draft, draftKey, draftText, insertContext, goalSummary, restoreCreation, markDraftEdited };')(...Object.values(bindings)));
+    code + ';return { createGoal, applyGoal, syncGoalSummary, draft, draftKey, draftText, insertContext, goalSummary, restoreCreation, markDraftEdited };')(...Object.values(bindings)));
   return { ...app, scope, attachments: bindings.attachments, loadOperations: submissions.loadOperations,
     newChat, selectedId, selectedThread, selectedProjectId: bindings.selectedProjectId, updateCatalogThread: bindings.updateCatalogThread,
     drafts, clear, calls, goalDrafts, createdThread, recoveredCreations, storage };
@@ -353,7 +353,7 @@ function openGoalPanel(t, f, respond = (url, options) => request(url, options)) 
     goal: computed(() => f.selectedThread.value?.goal), completedGoal: computed(() => f.selectedThread.value?.completedGoal),
     // 面板打开时，initial-objective 和输入框都读取页面的 draftParts.text。
     initialObjective: f.draftText, pendingGoal: computed(() => f.goalDrafts.entries[f.draftKey.value]?.input),
-  }, f.applyGoal);
+  }, { changed: f.applyGoal, 'status-changed': f.syncGoalSummary });
 }
 
 for (const { scenario, ending, pending, pauseConfirmed } of [
@@ -366,13 +366,13 @@ for (const { scenario, ending, pending, pauseConfirmed } of [
     const f = goalCreationFixture(t, () => assert.fail('不应创建聊天'));
     f.restoreCreation({ target: 'new:project', receipt: { threadId: 'chat' } });
     const current = goal();
-    const pushed = ending ? goal('active', { objective: '另一个目标', createdAt: 300, updatedAt: 301 })
-      : goal('active', { tokensUsed: 1500 });
+    const nextGoal = goal('active', { objective: '另一个目标', createdAt: 300, updatedAt: 301 });
+    const pushed = ending && !pending ? nextGoal : goal('active', { tokensUsed: 1500 });
     const paused = goal('paused', { tokensUsed: 1500 });
-    const confirmed = pauseConfirmed ? paused : pushed;
+    const confirmed = ending ? nextGoal : pauseConfirmed ? paused : pushed;
     f.selectedThread.value.goal = current;
     if (pending) {
-      f.goalDrafts.save('new:project', 'pending', { objective: pushed.objective, tokenBudget: pushed.tokenBudget }, f.clear);
+      f.goalDrafts.save('new:project', 'pending', { objective: nextGoal.objective, tokenBudget: nextGoal.tokenBudget }, f.clear);
       f.goalDrafts.bind('new:project', 'pending', 'chat');
     }
     const receipt = Promise.withResolvers();
@@ -397,12 +397,37 @@ for (const { scenario, ending, pending, pauseConfirmed } of [
     assert.deepEqual(panel.app.shownGoal.value, confirmed);
     assert.equal(f.goalSummary.value.objective, confirmed.objective);
     assert.ok(f.goalSummary.value.detail.startsWith(goalStatusLabels[confirmed.status]));
-    assert.deepEqual(panel.events.map(([name]) => name), pending ? [] : ['changed']);
-    assert.deepEqual(f.updateCatalogThread.mock.calls.map(call => call.arguments[0].goal), pending ? [] : [confirmed]);
+    assert.deepEqual(panel.events.map(([name]) => name), ['status-changed']);
+    assert.deepEqual(f.updateCatalogThread.mock.calls.map(call => call.arguments[0].goal), [confirmed]);
     assert.equal(f.clear.mock.callCount(), 0);
     if (pending) assert.equal(useGoalDrafts('test-desktop').entries.chat.requestId, 'pending');
   });
 }
+
+test('绑定草稿后暂停和继续没有后续推送，摘要跟随回执，草稿仍待确认', async t => {
+  const f = goalCreationFixture(t, () => assert.fail('不应创建聊天'));
+  f.restoreCreation({ target: 'new:project', receipt: { threadId: 'chat' } });
+  f.selectedThread.value.goal = goal();
+  f.goalDrafts.save('new:project', 'pending', { objective: '待确认的目标' }, f.clear);
+  f.goalDrafts.bind('new:project', 'pending', 'chat');
+  const panel = openGoalPanel(t, f, (_url, options) => ({
+    goal: options.method ? goal(JSON.parse(options.body).status) : goal(),
+  }));
+  await settled();
+  for (const status of ['paused', 'active']) {
+    await panel.app.setStatus(status);
+    await settled();
+    assert.equal(panel.app.shownGoal.value.status, status);
+    assert.ok(f.goalSummary.value.detail.startsWith(goalStatusLabels[status]));
+    assert.equal(f.clear.mock.callCount(), 0);
+    assert.equal(useGoalDrafts('test-desktop').entries.chat.requestId, 'pending');
+  }
+  assert.deepEqual(panel.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'PATCH']);
+  assert.deepEqual(f.updateCatalogThread.mock.calls.map(call => call.arguments[0].goal.status), ['paused', 'active']);
+  f.syncGoalSummary({ threadId: 'other', goal: null });
+  assert.equal(f.updateCatalogThread.mock.callCount(), 2);
+  assert.equal(f.goalSummary.value.objective, goal().objective);
+});
 
 test('结束当前目标时保留摘要里的完成记录，不用历史记录确认待创建草稿', async t => {
   const f = goalCreationFixture(t, () => assert.fail('不应创建聊天'));
@@ -418,7 +443,7 @@ test('结束当前目标时保留摘要里的完成记录，不用历史记录�
   await settled();
   await panel.app.endGoal();
   assert.deepEqual(panel.calls.map(call => call.method || 'GET'), ['GET', 'DELETE']);
-  assert.deepEqual(panel.events, [['changed', { threadId: 'chat', goal: null }], ['close']]);
+  assert.deepEqual(panel.events, [['status-changed', { threadId: 'chat', goal: null, completedGoal: history }], ['close']]);
   assert.deepEqual(panel.app.shownGoal.value, history);
   assert.equal(f.goalSummary.value.objective, history.objective);
   assert.equal(f.clear.mock.callCount(), 0);

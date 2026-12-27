@@ -68,7 +68,7 @@ test('切换聊天后旧目标暂停或结束的回执和失败不关闭面板�
     current.resolve({ goal: paused });
     await pausing;
     assert.equal(f.app.busy.value, '');
-    assert.deepEqual(f.events, [['changed', { threadId: 'other', goal: paused }]]);
+    assert.deepEqual(f.events, [['status-changed', { threadId: 'other', goal: paused }]]);
     assert.deepEqual(f.calls.map(call => [call.method || 'GET', call.url]), [
       ['GET', '/api/threads/chat/goal'], [ending ? 'DELETE' : 'PATCH', '/api/threads/chat/goal'],
       ['GET', '/api/threads/other/goal'], ['PATCH', '/api/threads/other/goal'],
@@ -523,7 +523,7 @@ for (const anchor of [undefined, {}]) {
     await settled();
     pause.resolve({ goal: paused, completedGoal: history });
     await pausing;
-    assert.deepEqual(f.events, [['changed', { threadId: 'chat', goal: paused, completedGoal: latest }]]);
+    assert.deepEqual(f.events, [['status-changed', { threadId: 'chat', goal: paused, completedGoal: latest }]]);
     f.props.goal = paused;
     await settled();
     const resuming = f.app.setStatus('active');
@@ -561,7 +561,7 @@ for (const anchor of [undefined, {}]) {
       assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'DELETE', 'GET']);
       const confirmed = replaced ? latest : null;
       assert.deepEqual(f.app.goal.value, confirmed);
-      assert.deepEqual(f.events[0], ['changed', { threadId: 'chat', goal: confirmed, completedGoal: null }]);
+      assert.deepEqual(f.events[0], ['status-changed', { threadId: 'chat', goal: confirmed, completedGoal: null }]);
       assert.deepEqual(f.events.slice(1), replaced ? [] : [['close']]);
     }
   });
@@ -593,7 +593,7 @@ for (const anchor of [undefined, {}]) {
     assert.equal(f.app.ready.value, true);
     assert.equal(f.app.loadError.value, '');
     assert.deepEqual(f.app.goal.value, latest);
-    assert.deepEqual(f.events, [['changed', { threadId: 'chat', goal: latest, completedGoal: null }]]);
+    assert.deepEqual(f.events, [['status-changed', { threadId: 'chat', goal: latest, completedGoal: null }]]);
     assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'GET', 'GET']);
   });
 
@@ -701,7 +701,7 @@ for (const anchor of [undefined, {}]) {
     assert.equal(f.app.goal.value.status, 'active');
     assert.equal(f.app.busy.value, '');
     assert.equal(elements().at(-1).children[0].props.disabled, false);
-    assert.deepEqual(f.events.map(event => event[0]), ['changed']);
+    assert.deepEqual(f.events.map(event => event[0]), ['status-changed']);
   });
 
   test(container + '结束失败保留原目标，手动重试只发一次 DELETE，成功后保留完成记录并关闭', async t => {
@@ -731,7 +731,7 @@ for (const anchor of [undefined, {}]) {
     await Promise.all([retrying, duplicate]);
     assert.deepEqual(f.calls.slice(1).map(call => [call.method, call.body]), [['DELETE', undefined], ['DELETE', undefined]]);
     assert.deepEqual(f.app.shownGoal.value, completedGoal);
-    assert.deepEqual(f.events, [['changed', { threadId: 'chat', goal: null, completedGoal }], ['close']]);
+    assert.deepEqual(f.events, [['status-changed', { threadId: 'chat', goal: null, completedGoal }], ['close']]);
   });
 
   test(container + '编辑长目标时仅随焦点和尺寸变化滚动，切聊天复用观察器并跟随新输入框', async t => {

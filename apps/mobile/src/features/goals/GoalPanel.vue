@@ -20,6 +20,7 @@ const emit = defineEmits<{
   close: [];
   'after-close': [];
   changed: [value: GoalState & { threadId: string }];
+  'status-changed': [value: GoalState & { threadId: string }];
 }>();
 type GoalAction = 'pausing' | 'resuming' | 'ending';
 const titleId = useId();
@@ -304,9 +305,7 @@ function endGoal() {
 function applyAction(threadId: string, action: GoalAction, state: GoalState) {
   goal.value = state.goal;
   completedGoal.value = state.completedGoal ?? liveCompleted.value ?? null;
-  // 父级收到非空目标或完成记录会清理绑定草稿。此时只同步明确的清空，沿用父级历史。
-  if (!props.pendingGoal) emit('changed', { threadId, ...state });
-  else if (!state.goal) emit('changed', { threadId, goal: null });
+  emit('status-changed', { threadId, ...state });
   if (action === 'ending' && !state.goal) emit('close');
 }
 
