@@ -1772,6 +1772,45 @@ test('首份快照前从列表项和通知重复打开同一聊天，恢复检�
   assert.equal(app.arrivingTurns.size, 0);
 });
 
+for (const followLatest of [true, false]) {
+  test(`首份快照只有隐藏项和空白回复，同轮增量显示首段时${followLatest ? '跟到正文底部' : '保留恢复的原行'}且不重订阅或补页`, async t => {
+    const { app, sources } = conversationStreamFixture(t);
+    const list = app.scroller.value;
+    const history = turns(3, 19).map(turn => ({
+      ...turn, items: [{ id: turn.id + '-row', type: 'agentMessage', text: turn.id }],
+    }));
+    const current = { id: 'turn-20', status: 'inProgress', items: [] };
+    const frame = { ...saved(), turns: [...history, current],
+      readingPlace: { turnId: 'turn-5', rowId: 'turn-5-row', turnOffset: -20, rowOffset: -20, width: 390 } };
+    await app.activateConversation('parent', 'project', followLatest ? undefined : frame);
+    const source = sources[1];
+    source.emit('snapshot', {
+      thread: frame.thread, connection: 'live', checkpoint: 'waiting', nextCursor: 'before-20',
+      turns: [{ ...current, items: [{ id: 'internal', type: 'reasoning' }, { id: 'answer', type: 'agentMessage', text: ' ' }] }],
+    });
+    await nextTick();
+    const tail = app.turns.value.at(-1);
+    assert.equal(tail.items.some(isVisibleConversationItem), false);
+    assert.equal(app.historyCursor.value, followLatest ? 'before-20' : 'before-3');
+    const height = list.scrollHeight;
+    // 默认夹具按轮数计算高度，同轮从工作提示变为长正文时只增加内容高度。
+    Object.defineProperty(list, 'scrollHeight', { get: () => height + 900 });
+    source.emit('update', { connection: 'live', textAppends: [{ turnId: tail.id, itemId: 'answer', offset: 1, text: '首段正文' }] });
+    await settled();
+    assert.deepEqual(app.turns.value.at(-1).items.filter(isVisibleConversationItem).map(item => item.text), [' 首段正文']);
+    assert.equal(app.arrivingTurns.size, 0);
+    assert.equal(app.stickToBottom.value, followLatest);
+    assert.equal(app.newOutput.value, !followLatest);
+    assert.equal(list.scrollTop, followLatest ? list.scrollHeight : 500);
+    if (!followLatest) {
+      assert.equal(app.readingTurn.value, 'turn-5');
+      assert.equal(captureReadingPlace(list).rowId, 'turn-5-row');
+    }
+    assert.equal(sources.length, 2);
+    assert.ok(sources[0].closed && !source.closed);
+  });
+}
+
 test('首份快照前同一轮更新内从 A 切到 B 又返回，沿用仍在等待的 A 订阅', async t => {
   const { app, sources, live } = conversationStreamFixture(t);
   app.openThread({ id: 'parent', title: '父对话' });
