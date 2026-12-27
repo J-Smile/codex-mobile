@@ -665,7 +665,7 @@ function reviewClosed() {
 }
 provide(quoteKey, (threadId, itemId, label, text, comment) => {
   if (threadId !== selectedId.value || view.value !== 'chat') return false;
-  const source = turns.value.find(turn => turn.items.some(item => item.id === itemId));
+  const source = turns.value.find(turn => findStreamEntry(turn.items, itemId));
   if (!source || !text.trim()) return false;
   if (editingQueue.value || voice.busy.value) {
     notice.value = '请先结束队列编辑或语音输入，再添加引用。';

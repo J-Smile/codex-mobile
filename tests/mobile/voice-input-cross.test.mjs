@@ -6,6 +6,7 @@ import { setImmediate } from 'node:timers/promises';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { compile, computed, effectScope, nextTick, proxyRefs, reactive, ref, shallowRef, watch } from 'vue';
+import { findStreamEntry, mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
 import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 import { useImageAttachments } from '../../apps/mobile/src/features/composer/useImageAttachments.ts';
 import { useMessageQueue } from '../../apps/mobile/src/features/composer/useMessageQueue.ts';
@@ -238,7 +239,7 @@ test('委派面板编辑不受主稿听写修订影响，收起回焦后保留�
   }
 });
 
-test('语音忙碌时拒绝正文和审阅引用，结束后手动引用一次并按来源回焦', async t => {
+test('语音或队列编辑时拒绝引用，结束后复用首轮索引加入正文或审阅摘录并回焦', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const source = selectScript(appScript, ['notice', 'focusAfterReview'],
     ['focusQuote', 'reviewClosed', 'restoreComposerFocus'], ['provide(quoteKey,', 'watch(notice,']);
@@ -248,14 +249,23 @@ test('语音忙碌时拒绝正文和审阅引用，结束后手动引用一次�
     const focus = t.mock.fn(() => voice[focusHandler]());
     const setCaret = t.mock.fn();
     const reviewTarget = ref(review ? { turnId: 'turn', path: 'a.ts' } : undefined);
+    const editingQueue = ref(false);
+    let prefixReads = 0;
+    const prefix = Array.from({ length: 1000 }, (_, index) => ({
+      get id() { prefixReads++; return 'before-' + index; },
+    }));
+    const turns = shallowRef([
+      { id: 'turn', items: [...prefix, { id: 'row' }, { id: 'tail', type: 'agentMessage', text: '甲' }] },
+      { id: 'later', items: [{ id: 'row' }] },
+    ]);
     const scope = effectScope();
     t.after(() => scope.stop());
     let quote;
     const { notice, reviewClosed } = scope.run(() => vm.runInNewContext(
       source + '\n({ notice, reviewClosed })', {
         ref, watch, nextTick, setTimeout, clearTimeout, voice, draftText, quoteKey: Symbol(), provide(_, handler) { quote = handler; },
-        selectedId: ref('chat-a'), view: ref('chat'), editingQueue: ref(false), chatMenu: ref(false),
-        turns: ref([{ id: 'turn', items: [{ id: 'row' }] }]), reviewTarget, reviewedFile: reviewTarget,
+        selectedId: ref('chat-a'), view: ref('chat'), editingQueue, chatMenu: ref(false),
+        turns, findStreamEntry, reviewTarget, reviewedFile: reviewTarget,
         composer: ref({ focus, setCaret }), newChat: ref(false), interactionState: ref({ expanded: false }),
         resizeComposer() {},
       }));
@@ -281,7 +291,20 @@ test('语音忙碌时拒绝正文和审阅引用，结束后手动引用一次�
     recognition.onend();
     await nextTick();
     assert.equal(fullDraft.value, composeDraftContext(contexts, '原稿 补充'));
+    editingQueue.value = true;
+    assert.equal(add(), false);
+    await nextTick();
+    assert.equal(fullDraft.value, composeDraftContext(contexts, '原稿 补充'));
+    assert.equal(!!reviewTarget.value, review);
+    assert.equal(focus.mock.callCount(), 0);
+    editingQueue.value = false;
+
+    turns.value = mergeStreamUpdate(turns.value, {
+      textAppends: [{ turnId: 'turn', itemId: 'tail', offset: 1, text: '乙' }],
+    });
+    prefixReads = 0;
     assert.equal(add(), true);
+    assert.equal(prefixReads, 0, '紧凑追加已建立索引，加入引用不再读取前缀条目编号');
     await nextTick();
     if (review) {
       assert.equal(reviewTarget.value, undefined);
