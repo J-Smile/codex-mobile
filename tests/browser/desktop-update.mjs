@@ -1806,6 +1806,42 @@ try {
   assert.deepEqual(await revokeCalls(), beforeHiddenRevoke, '重新点击撤销只进入确认');
   results.push({ id: 'HOST-070', scenario: 'hidden-phone-list-defers-render-and-clears-confirmation-on-reappearance', status: 'passed' });
 
+  const confirmOnlyPhone = pairedPhones.getByRole('button', { name: '确认撤销 同名手机', exact: true });
+  const readsBeforeHiddenRevoke = await statusCount();
+  await settings.evaluate(() => {
+    window.updateFixture.hold = 'revoke_relay_phone';
+    window.updateFixture.failure = 'revoke_relay_phone';
+  });
+  await confirmOnlyPhone.click();
+  await setSettingsHidden(true);
+  await settings.evaluate(() => window.updateFixture.finish());
+  await settings.waitForFunction(() => !document.querySelector('#relay-phones').hasAttribute('aria-busy'));
+  assert.equal(await statusCount(), readsBeforeHiddenRevoke);
+  assert.equal(await confirmOnlyPhone.isDisabled(), true, '窗口隐藏期间暂缓同步列表按钮');
+  await setSettingsHidden(false);
+  assert.equal(await statusCount(), readsBeforeHiddenRevoke + 1);
+  assert.equal(await confirmOnlyPhone.isEnabled(), true, '恢复窗口后保留确认并允许手动重试');
+  assert.equal(await cancelRevoke.isEnabled(), true);
+
+  await settings.evaluate(() => { window.updateFixture.hold = 'revoke_relay_phone'; });
+  await confirmOnlyPhone.click();
+  await settings.locator('#open-chat').click();
+  await settings.locator('#management').waitFor({ state: 'hidden' });
+  await settings.evaluate(() => window.updateFixture.finish());
+  await settings.waitForFunction(() => !document.querySelector('#relay-phones').hasAttribute('aria-busy'));
+  assert.equal(await statusCount(), readsBeforeHiddenRevoke + 1);
+  assert.equal(await phoneCount.textContent(), '1 台', '已返回聊天时不重建隐藏的手机列表');
+  assert.equal(await pairedPhones.locator('.phone-row').count(), 1);
+  await settings.evaluate(() => { window.updateFixture.failure = 'status'; });
+  await openSettings();
+  await settings.waitForFunction(() => document.querySelector('#connection-summary').textContent === '无法读取桌面状态');
+  assert.equal(await statusCount(), readsBeforeHiddenRevoke + 2);
+  assert.equal(await phoneCount.innerText(), '0 台', '重开首读失败也应显示刚刚确认的撤销结果');
+  assert.equal(await pairedPhones.locator('.phone-row').count(), 0);
+  assert.equal(await settings.locator('#relay-no-phones').isVisible(), true);
+  assert.deepEqual(await revokeCalls(), [...beforeHiddenRevoke, phoneIds[1], phoneIds[1]]);
+  results.push({ id: 'HOST-073', scenario: 'revoke-after-return-restores-latest-phones-before-reopen-retry', status: 'passed' });
+
   await settings.locator('[data-setting="updates"]').click();
   const releasePreview = settings.locator('#release-preview');
   const releaseSummary = releasePreview.locator('summary');

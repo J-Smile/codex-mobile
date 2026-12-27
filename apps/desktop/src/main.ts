@@ -118,6 +118,7 @@ let relayPairing: (RelayPairing & { confirmation: 'pending' | 'failed' | 'confir
 let inviteVisible = false;
 let invitedPhoneCount = 0;
 let phoneRows = '';
+let phoneRowsPending = false;
 let confirmPhone = '';
 let busy = false;
 let startupEnabled: boolean | undefined;
@@ -283,9 +284,16 @@ function render(statusChanged = false, previousRelease?: Status['release']) {
   if (confirmPhone && !relay.phones.some(phone => phone.id === confirmPhone)) confirmPhone = '';
   renderPhones(relay);
 }
+function renderPendingPhones() {
+  if (phoneRowsPending && currentSection.value === 'home' && state) renderPhones(state.relay);
+}
 function renderPhones(relay: Status['relay']) {
+  // 返回聊天或窗口隐藏后，命令仍可带回新列表。恢复时只同步最后一次结果。
+  const hidden = document.hidden || element('management').hasAttribute('hidden');
+  phoneRowsPending = hidden || currentSection.value !== 'home';
+  if (hidden) return;
   const list = element('relay-phones');
-  if (currentSection.value === 'home') renderPhoneRows(list, relay);
+  if (!phoneRowsPending) renderPhoneRows(list, relay);
   // 切换分类不打断宿主操作，隐藏的按钮也要随操作完成解锁。
   const firstRevoke = list.querySelector('button');
   if (firstRevoke && firstRevoke.disabled !== busy) {
@@ -332,7 +340,7 @@ function renderPhoneRows(list: HTMLElement, relay: Status['relay']) {
           confirmPhone = '';
           feedback('配对已撤销。');
         }).then(() => {
-          if (document.activeElement !== document.body) return;
+          if (phoneRowsPending || document.activeElement !== document.body) return;
           const rows = list.children;
           (rows[Math.min(index, rows.length - 1)]?.querySelector('button') || button('link-phone')).focus();
         });
@@ -602,10 +610,9 @@ function mountSettingsNavigation() {
   }).observe(navigation);
 }
 function selectSettings(section: string) {
-  const enteringHome = section === 'home' && currentSection.value !== section;
   currentSection.value = section;
   if (!settingsTools.firstElementChild) mountSettingsNavigation();
-  if (enteringHome && state) renderPhones(state.relay);
+  renderPendingPhones();
   for (const item of sections) element(item.panel).hidden = item.key !== section;
   usageVisible.value = section === 'usage';
   if (usageVisible.value && !usageMounted) {
@@ -832,4 +839,7 @@ catch (error) {
   statusFailed(error);
 }
 if (state && !reminder.open && element('management').hidden) await openWorkspace({ target: 'local' });
-document.addEventListener('visibilitychange', () => scheduleStatus(true));
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) renderPendingPhones();
+  scheduleStatus(true);
+});
