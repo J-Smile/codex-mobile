@@ -8,11 +8,29 @@ import { changePathLabel, itemFailed, itemLabel, itemRunning, turnFileChanges } 
 const props = defineProps<{ turns: Turn[]; cwd?: string; live: boolean; pending: PendingInteraction[] }>();
 const emit = defineEmits<{ locate: [turnId: string]; request: [id: string]; file: [turnId: string, path: string] }>();
 const pinned = ref('');
-const turn = computed(() => props.turns.find(t => t.id === pinned.value) || props.turns.at(-1));
-const index = computed(() => props.turns.findIndex(t => t.id === turn.value?.id));
-const files = computed(() => turnFileChanges(turn.value?.items || []));
+const index = computed<number>(previous => {
+  const id = pinned.value;
+  const latest = props.turns.length - 1;
+  if (!id) return latest;
+  // 流式更新通常不改变固定轮次的位置，补页后再按 ID 查找。
+  if (previous !== undefined && props.turns[previous]?.id === id) return previous;
+  const found = props.turns.findIndex(turn => turn.id === id);
+  return found < 0 ? latest : found;
+});
+const turn = computed(() => props.turns[index.value]);
+// 只比较参与审阅的记录，新编辑尚未完成时沿用已有文件汇总。
+function reviewItems(matches: (item: ThreadItem) => boolean) {
+  return computed<ThreadItem[]>(previous => {
+    const items = turn.value?.items.filter(matches) || [];
+    return previous?.length === items.length && items.every((item, index) => item === previous[index]) ? previous : items;
+  });
+}
+const edits = reviewItems(item => item.type === 'fileChange' && item.status === 'completed');
+const executions = reviewItems(item => item.type === 'commandExecution');
+const liveTurn = computed(() => props.live && turn.value?.status === 'inProgress');
+const files = computed(() => turnFileChanges(edits.value));
 const steps = computed(() => turn.value?.plan?.steps || []);
-const commands = computed(() => turn.value?.items.filter(item => item.type === 'commandExecution').map(commandStatus) || []);
+const commands = computed(() => executions.value.map(commandStatus));
 const status = computed(() => {
   if (!turn.value) return '';
   switch (turn.value.status) {
@@ -26,7 +44,7 @@ const status = computed(() => {
 function commandStatus(command: ThreadItem) {
   if (command.status === 'declined') return { command, label: '已拒绝' };
   if (itemRunning(command)) {
-    return { command, label: props.live && turn.value?.status === 'inProgress' ? '运行中' : '待同步' };
+    return { command, label: liveTurn.value ? '运行中' : '待同步' };
   }
   const code = typeof command.exitCode === 'number' ? '退出码 ' + command.exitCode : '';
   if (command.status === 'failed' || itemFailed(command)) {
@@ -58,7 +76,8 @@ function move(offset: number) {
       </header>
       <p v-if="turn.itemsPartial">本轮记录尚未载全</p>
       <h2>本轮编辑记录 · {{ files.length }}</h2>
-      <button v-for="entry in files" :key="entry.path" type="button" class="review-row" :title="entry.path" aria-haspopup="dialog" @click="emit('file', turn.id, entry.path)">
+      <button v-for="entry in files" :key="entry.path" v-memo="[entry, cwd, turn.id]"
+        type="button" class="review-row" :title="entry.path" aria-haspopup="dialog" @click="emit('file', turn.id, entry.path)">
         <FileCode /><span class="review-path" dir="rtl"><bdi dir="ltr">{{ changePathLabel(entry.path, cwd) }}</bdi></span>
         <small v-if="entry.additions != null && entry.deletions != null" class="file-counts" title="已完成编辑的累计行数"><span class="lines-added">+{{ entry.additions }}</span><span class="lines-removed">−{{ entry.deletions }}</span></small>
         <small v-else>行数未知</small>
@@ -68,12 +87,12 @@ function move(offset: number) {
         <summary>执行计划 · {{ steps.filter(step => step.status === 'completed').length }}/{{ steps.length }} <ChevronDown /></summary>
         <p v-if="turn.plan?.explanation">{{ turn.plan.explanation }}</p>
         <ol>
-          <li v-for="(step, i) in steps" :key="i" :class="{ working: step.status === 'inProgress' && live && turn.status === 'inProgress' }">
+          <li v-for="(step, i) in steps" :key="i" :class="{ working: step.status === 'inProgress' && liveTurn }">
             <Check v-if="step.status === 'completed'" aria-label="已完成" /><small v-else>{{ i + 1 }}</small><span>{{ step.step }}</span>
           </li>
         </ol>
       </details>
-      <details v-if="commands.length" :key="turn.id + ':commands'">
+      <details v-if="commands.length" :key="turn.id + ':commands'" v-memo="[commands, turn.id]">
         <summary>命令与验证 · {{ commands.length }} <ChevronDown /></summary>
         <p v-for="{ command, label, failed } in commands" :key="command.id" class="command">
           <span :class="{ failed }">{{ label }}</span>
