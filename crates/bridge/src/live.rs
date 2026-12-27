@@ -618,7 +618,7 @@ fn merge_turn(
         || incoming["itemsView"] == "summary"
         || incoming["items"].as_array().is_none_or(Vec::is_empty)
     {
-        incoming["items"] = json!(previous_items.cloned().unwrap_or_default());
+        incoming["items"] = Value::Array(previous_items.cloned().unwrap_or_default());
     } else {
         let turn_id = incoming["id"].as_str().unwrap_or("").to_owned();
         let items = incoming["items"].as_array_mut().unwrap();
@@ -692,6 +692,24 @@ mod projection_tests {
             4
         ));
         assert!(!state.apply(&retry, 5));
+    }
+
+    #[test]
+    fn summary_keeps_previous_items_but_completed_full_history_can_be_empty() {
+        let observed = HashSet::new();
+        let previous = json!({"status":"completed","items":[
+            {"id":"tool","aggregatedOutput":"详情"},{"id":"answer","text":"正文"}
+        ]});
+        let summary = json!({"status":"completed","itemsView":"summary","items":[{"id":"answer"}]});
+        let merged = merge_turn(summary.clone(), &previous, &observed, true);
+        assert_eq!(merged["items"], previous["items"]);
+        for missing in [json!({}), json!({"items":{}})] {
+            let merged = merge_turn(summary.clone(), &missing, &observed, true);
+            assert_eq!(merged["items"], json!([]));
+        }
+
+        let full = json!({"status":"completed","itemsView":"full","items":[]});
+        assert_eq!(merge_turn(full.clone(), &previous, &observed, true), full);
     }
 
     #[test]
