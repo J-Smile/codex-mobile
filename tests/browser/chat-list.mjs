@@ -47,6 +47,21 @@ async function composeSearch(dialog, query) {
   assert.ok(await input.evaluate(el => document.activeElement === el), '确认或取消候选不打开聊天、不退出搜索');
 }
 
+async function checkSearchReturn(page, original, close) {
+  // 旧行可能仍在 DOM 中。等目录应答和面板退场，再核对实际恢复的订阅。
+  const before = state.windows.length;
+  await Promise.all([
+    page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname === '/api/events' && url.searchParams.get('scope') === 'catalog';
+    }),
+    close(),
+  ]);
+  await page.locator('dialog[aria-labelledby="global-search-title"]').waitFor({ state: 'hidden' });
+  await page.locator('.navigation-pane .catalog-status-bar').getByText('待同步', { exact: true }).waitFor({ state: 'detached' });
+  assert.deepEqual(state.windows.slice(before), [original], '取消搜索仅恢复一次原范围和页数的目录订阅');
+}
+
 async function checkShortScreenSearch(page, viewport, list) {
   // 只压缩可视视口，保留布局高度，模拟软键盘升降。先测命中，避免定位器自动滚动掩盖遮挡。
   async function setVisibleHeight(height) {
@@ -97,6 +112,7 @@ async function checkShortScreenSearch(page, viewport, list) {
   await firstRow.getByText(rows[450].title, { exact: true }).waitFor();
   await checkHit(firstRow);
 
+  const projectWindow = state.windows.at(-1);
   await list.evaluate(el => { el.scrollTop = 640; });
   await page.locator('.navigation-search-launch').tap();
   const search = page.getByRole('searchbox', { name: '搜索聊天' });
@@ -132,7 +148,7 @@ async function checkShortScreenSearch(page, viewport, list) {
   await setVisibleHeight(0);
   assert.equal(await matches.evaluate(el => el.scrollTop), 512);
   assert.ok(await search.evaluate(el => document.activeElement === el && el.value === '隔离聊天'));
-  await page.getByRole('button', { name: '取消搜索' }).tap();
+  await checkSearchReturn(page, projectWindow, () => page.getByRole('button', { name: '取消搜索' }).tap());
   await page.locator('.navigation-search-launch:focus').waitFor();
   assert.equal(await filter.innerText(), '历史项目');
   assert.equal(await list.evaluate(el => el.scrollTop), 640);
@@ -269,6 +285,16 @@ try {
         await managementContent.waitFor({ state: 'detached' });
         await checkFocusedRow(source, thread.title);
       }
+      const shortcut = desktop ? 'Meta+k' : 'Control+k';
+      async function openEmptySearch() {
+        const before = state.windows.length;
+        await page.keyboard.press(shortcut);
+        const search = page.getByRole('dialog', { name: '搜索聊天', exact: true });
+        await search.locator('input[type="search"]:focus').waitFor();
+        await search.getByText('输入聊天名称', { exact: true }).waitFor();
+        assert.equal(await preview.count(), 0, '搜索打开时收起侧栏预览');
+        assert.equal(state.windows.length, before, '空词不订阅搜索目录');
+      }
       async function checkPagingRetry(list, input) {
         const before = state.windows.length;
         const { rows: loaded, query } = state.windows.at(-1);
@@ -299,6 +325,15 @@ try {
           const box = button.getBoundingClientRect();
           return document.activeElement === button && button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
         }), '末行按 Tab 到达可见的重试按钮');
+        if (entry === 'pc') {
+          // 补页已明确失败，临时离开列表再回来仍应等待手动重试。
+          const retryPosition = await scrollTop();
+          await openEmptySearch();
+          await page.keyboard.press('Escape');
+          await list.locator('.browser-error button:focus').waitFor();
+          assert.equal(await scrollTop(), retryPosition, '从搜索回到重试按钮时保留阅读位置');
+          assert.equal(state.windows.length, before + 1, '关闭搜索不自动重试失败的补页');
+        }
 
         state[gate] = Promise.withResolvers();
         await page.keyboard.press(desktop ? 'Space' : 'Enter');
@@ -360,6 +395,18 @@ try {
         await checkFocusedRow(list, rows[loaded].title);
         assert.deepEqual(state.windows.slice(before).map(entry => entry.limit), [loaded + 50], '从页脚反向进入列表只补一次');
       }
+      async function checkSearchShortcut() {
+        const original = state.windows.at(-1);
+        const title = await focusedRow.locator('.thread-title').innerText();
+        const top = await list.evaluate(el => el.scrollTop);
+        assert.ok(top > 0, '从已翻页的虚拟窗口打开搜索');
+        if (desktop) await preview.getByText(title, { exact: true }).waitFor();
+
+        await openEmptySearch();
+        await checkSearchReturn(page, original, () => page.keyboard.press(desktop ? shortcut : 'Escape'));
+        await checkFocusedRow(list, title);
+        assert.equal(await list.evaluate(el => el.scrollTop), top, '关闭搜索保留原行阅读位置');
+      }
       async function checkArchiveFocus() {
         assert.equal(await applyOrder.count(), 0);
         assert.ok(await archiveLabel.evaluate(el => el === document.activeElement), '焦点留在已归档状态文字');
@@ -397,6 +444,7 @@ try {
         assert.deepEqual(state.windows.map(window => window.limit), [50, 100], '只有 End 触发一次补页');
         await checkPagingRetry(list);
         await checkPagingFromFooter();
+        await checkSearchShortcut();
 
         // 选择第二条，确保关闭嵌套管理后没有回到搜索框或第一条结果。
         const beforeSearch = state.windows.length;
@@ -828,6 +876,7 @@ try {
       if (desktop) {
         await checkPagingRetry(list);
         await checkPagingFromFooter();
+        await checkSearchShortcut();
         // UI-043 直接检查焦点和边界，避免点击目标行时浏览器自动滚动掩盖定位偏差。
         async function checkListEnds(list, first, last) {
           await list.getByText(first, { exact: true }).waitFor();
@@ -936,7 +985,7 @@ try {
         assert.deepEqual(archiveWindows.map(entry => [entry.projectId, entry.query]), [
           ['old', ''], [null, '归档隔离聊天'],
         ], '归档目录继承历史项目，归档搜索只按名称订阅一次');
-        await page.keyboard.press('Escape');
+        await checkSearchReturn(page, archiveWindows[0], () => page.keyboard.press('Escape'));
         await page.locator('.navigation-search-launch:focus').waitFor();
         assert.equal(await page.locator('.project-filter').innerText(), '历史项目');
         await list.getByText('归档隔离聊天 457', { exact: true }).waitFor();

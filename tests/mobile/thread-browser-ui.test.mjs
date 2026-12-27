@@ -497,6 +497,39 @@ test('改词期间旧结果不能点击打开，当前结果到达后恢复操�
   assert.equal(f.emitted[0][0], 'select');
 });
 
+test('返回手机搜索时等列表可见再恢复位置，键盘收起后仍可从原结果向下移动', async t => {
+  const f = fixture(t, { searchMode: true, query: '聊天', autofocus: false });
+  const index = 20;
+  const top = index * f.app.rowHeight.value;
+  f.catalog.position.value = top;
+  f.element.clientHeight = 0;
+  await vue.nextTick();
+  assert.equal(f.element.scrollTop, 0);
+  assert.equal(f.catalog.position.value, top);
+
+  f.element.clientHeight = 64;
+  f.resize();
+  assert.equal(f.element.scrollTop, top);
+  const result = f.catalog.threads.value[index];
+  assert.equal(f.app.visibleRows.value[index - f.app.start.value], result);
+
+  // 从用户已经聚焦的结果继续，不预设浏览器打开弹层时的自动焦点。
+  const current = rowButton(index);
+  const next = rowButton(index + 1);
+  current.focus();
+  f.element.clientHeight = 256;
+  f.resize();
+  await vue.nextTick();
+  assert.equal(document.activeElement, current);
+  assert.equal(f.element.scrollTop, top);
+
+  f.element.querySelector = selector => selector === '[data-row-index="21"]' ? next : null;
+  f.app.resultKeys({ key: 'ArrowDown', currentTarget: current, preventDefault() {} }, result);
+  await vue.nextTick();
+  assert.equal(document.activeElement, next);
+  assert.equal(f.element.scrollTop, top, '键盘收起后下一行已可见，无需再滚动');
+});
+
 test('连续换词时旧结果停在当前虚拟窗口，清空后回到顶部', async t => {
   const f = fixture(t, { searchMode: true, query: '原词' });
   await vue.nextTick();
