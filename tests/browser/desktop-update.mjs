@@ -1777,6 +1777,32 @@ try {
   await pendingCancel.dispose();
   results.push({ id: 'HOST-053', scenario: 'failed-revoke-unlocks-existing-device-controls', status: 'passed' });
 
+  const readsBeforeSwitch = await statusCount();
+  await secondPhone.click();
+  await settings.evaluate(() => {
+    window.updateFixture.hold = 'revoke_relay_phone';
+    window.updateFixture.failure = 'revoke_relay_phone';
+  });
+  await confirmSecond.click();
+  const hiddenCancel = await cancelRevoke.elementHandle();
+  await settings.locator('#open-settings').click();
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await pairedPhones.getAttribute('aria-busy'), null, '宿主已拒绝撤销');
+  assert.equal(await hiddenCancel.evaluate(button => button.isConnected && button.disabled), true, '撤销失败后不遍历隐藏列表解锁按钮');
+  await settings.evaluate(() => { window.updateFixture.hold = 'configure_relay'; });
+  await settings.locator('#save-relay').click();
+  await settings.locator('#open-home').click();
+  assert.equal(await confirmSecond.isDisabled(), true, '保存进行中不能重试撤销');
+  assert.equal(await hiddenCancel.evaluate(button => button.isConnected && !button.disabled), true, '切回时可以取消已失败的撤销确认');
+  await hiddenCancel.dispose();
+  await cancelRevoke.click();
+  assert.equal(await secondPhone.isDisabled(), true);
+  await settings.evaluate(() => window.updateFixture.finish());
+  assert.equal(await secondPhone.isEnabled(), true);
+  assert.equal(await statusCount(), readsBeforeSwitch);
+  assert.deepEqual(await revokeCalls(), [...beforeListChange, phoneIds[1], phoneIds[1]]);
+  results.push({ id: 'HOST-075', scenario: 'hidden-revoke-failure-restores-cancel-during-connection-save', status: 'passed' });
+
   const beforeHiddenPhones = await statusCount();
   const beforeHiddenRevoke = await revokeCalls();
   await secondPhone.click();

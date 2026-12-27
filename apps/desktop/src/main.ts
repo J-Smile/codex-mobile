@@ -285,18 +285,20 @@ function render(statusChanged = false, previousRelease?: Status['release']) {
   renderPhones(relay);
 }
 function renderPendingPhones() {
-  if (phoneRowsPending && currentSection.value === 'home' && state) renderPhones(state.relay);
+  if (phoneRowsPending && state) renderPhones(state.relay);
 }
 function renderPhones(relay: Status['relay']) {
-  // 返回聊天或窗口隐藏后，命令仍可带回新列表。恢复时只同步最后一次结果。
-  const hidden = document.hidden || element('management').hasAttribute('hidden');
-  phoneRowsPending = hidden || currentSection.value !== 'home';
-  if (hidden) return;
+  if (currentSection.value !== 'home' || document.hidden || element('management').hasAttribute('hidden')) {
+    phoneRowsPending = true;
+    return;
+  }
   const list = element('relay-phones');
-  if (!phoneRowsPending) renderPhoneRows(list, relay);
-  // 切换分类不打断宿主操作，隐藏的按钮也要随操作完成解锁。
+  renderPhoneRows(list, relay);
+  // 切回时撤销可能已失败，另一项操作仍在进行。此时撤销仍禁用，取消却要解锁。
+  const syncCancel = phoneRowsPending && busy && !!confirmPhone;
+  phoneRowsPending = false;
   const firstRevoke = list.querySelector('button');
-  if (firstRevoke && firstRevoke.disabled !== busy) {
+  if (firstRevoke && (firstRevoke.disabled !== busy || syncCancel)) {
     for (const action of list.querySelectorAll('button')) {
       action.disabled = action.name === 'cancel' ? list.hasAttribute('aria-busy') : busy;
     }
@@ -378,12 +380,12 @@ async function refresh(version?: number) {
   // 手机列表按标识排序，新增设备后同一行号可能已是另一台手机。
   const focused = document.activeElement;
   const row = focused?.closest('.phone-row');
-  const list = element('relay-phones');
-  const phone = row && state?.relay.phones[Array.from(list.children).indexOf(row)];
+  const list = row?.parentElement;
+  const phone = row && list && state?.relay.phones[Array.from(list.children).indexOf(row)];
   const previousRelease = state?.release;
   state = next;
   render(true, previousRelease);
-  if (phone && document.activeElement === document.body) {
+  if (phone && list && document.activeElement === document.body) {
     const index = next.relay.phones.findIndex(item => item.id === phone.id);
     const actions = list.children[index]?.querySelectorAll('button');
     const actionIndex = focused?.getAttribute('name') === 'cancel' ? 1 : 0;
