@@ -117,6 +117,11 @@ export function useAppViewport(options: {
   function recover(event: Event) {
     window.clearTimeout(settleTimer);
     const hidden = document.hidden;
+    // 普通键鼠窗口复用已排队的测量帧。已有软键盘或收放过渡时仍需等最终高度。
+    if (!hidden && !touch.matches && !keyboardOpen.value && !keyboardTransition) {
+      schedule();
+      return;
+    }
     // 连续换焦时，待执行帧会读取最新焦点和视口尺寸。
     if (frame && (hidden || event.type !== 'focusout')) {
       window.cancelAnimationFrame(frame);

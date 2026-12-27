@@ -1117,6 +1117,61 @@ test('分段弹出键盘时在 resize 帧前隐藏，回前台只应用最后一
   assert.deepEqual(app.resizes, [true, false, false]);
 });
 
+test('无触控窗口后台连续改宽和换焦，回前台只按最后的短窗尺寸对齐一次', t => {
+  const app = fixture(t, false);
+  const composer = { isContentEditable: true };
+  app.document.activeElement = composer;
+  app.resize(1280, 900, 'landscape-primary');
+  app.resize(1366, 720, 'landscape-primary', 720, false);
+  const requests = app.rafRequests();
+  app.setHidden(true);
+  app.moveFocus({ matches: selector => selector.includes('input') });
+  for (const [width, height] of [[1440, 900], [1280, 540], [1440, 280]]) {
+    app.resize(width, height, 'landscape-primary', height, false);
+    app.viewport.dispatchEvent(new Event('scroll'));
+  }
+  app.moveFocus(composer);
+  assert.equal(app.rafRequests(), requests);
+  assert.equal(app.hasPendingFrame(), false, '隐藏前尚未测量的 1366px 帧已取消');
+  assert.equal(app.pendingTimerCount(), 0);
+  assert.deepEqual(app.resizes, [true]);
+
+  app.setHidden(false);
+  app.window.dispatchEvent(new Event('pageshow'));
+  app.viewport.dispatchEvent(new Event('scroll'));
+  app.flush();
+  assert.equal(app.rafRequests(), requests + 1, '同帧恢复通知不取消重排');
+  assert.equal(app.hasPendingFrame(), false);
+  assert.equal(app.pendingTimerCount(), 0, '普通窗口不追加键盘稳定测量');
+  assert.equal(app.document.activeElement, composer);
+  assert.equal(app.keyboardOpen.value, false);
+  assert.equal(app.shortKeyboardViewport.value, false);
+  assert.deepEqual(app.resizes, [true, true]);
+
+  app.resize(1440, 280);
+  assert.deepEqual(app.resizes, [true, true], '回前台已采用 1440×280，重复通知不再对齐');
+  assert.deepEqual(app.styleWrites, []);
+  assert.deepEqual(app.styleRemovals, []);
+  assert.deepEqual(app.documentScrolls, []);
+});
+
+test('无触控窗口可视高度单独缩短时，回前台仍补测没有 resize 通知的高度恢复', t => {
+  const app = fixture(t, false);
+  app.resize(1440, 900, 'landscape-primary');
+  app.document.activeElement = { isContentEditable: true };
+  app.resize(1440, 900, 'landscape-primary', 280);
+  app.setHidden(true);
+  app.setHidden(false);
+  app.flush();
+  assert.equal(app.keyboardOpen.value, true);
+  app.viewport.height = 900;
+  app.fireTimer(350);
+  app.flush();
+  assert.equal(app.keyboardOpen.value, false);
+  assert.equal(app.styles.size, 0);
+  assert.deepEqual(app.resizes, [true, false, false]);
+});
+
 test('无触屏桌面聚焦时单独调低窗口高度不触发软键盘', t => {
   const app = fixture(t, false);
   app.resize(1280, 900, 'landscape-primary');
