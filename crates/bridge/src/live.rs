@@ -219,13 +219,12 @@ impl LiveState {
             });
         &mut self.turns[index]
     }
-    fn item(&mut self, turn: &str, id: &str, kind: &str) -> &mut Value {
-        if let Some(&(turn_index, item_index)) =
-            self.item_positions.get(&(turn.to_owned(), id.to_owned()))
-        {
+    fn item(&mut self, key: &(String, String), kind: &str) -> &mut Value {
+        if let Some(&(turn_index, item_index)) = self.item_positions.get(key) {
             return &mut self.turns[turn_index]["items"][item_index];
         }
-        let turn = self.turn(turn);
+        let turn = self.turn(&key.0);
+        let id = key.1.as_str();
         if !turn["items"].is_array() {
             turn["items"] = json!([]);
         }
@@ -259,7 +258,7 @@ impl LiveState {
         if sequence <= applied {
             return false;
         }
-        let mut text_append = None;
+        let mut text_update = false;
         let mut tool_update = false;
         // 官方重试期间仍属原轮次。下一次内容到达或轮次结束时撤下提示。
         if method == "error" && p["willRetry"] == true {
@@ -344,9 +343,9 @@ impl LiveState {
                 if method == "item/started" && self.completed_items.contains(&key) {
                     return false;
                 }
-                let observed = self.observed_items.contains(&key);
-                let item = self.item(turn, id, p["item"]["type"].as_str().unwrap_or(""));
-                let partial = if method == "item/started" && observed {
+                let keep_partial = method == "item/started" && self.observed_items.contains(&key);
+                let item = self.item(&key, p["item"]["type"].as_str().unwrap_or(""));
+                let partial = if keep_partial {
                     state::select(
                         item,
                         &["text", "aggregatedOutput", "output", "summary", "content"],
@@ -358,10 +357,10 @@ impl LiveState {
                 for (field, value) in partial.as_object().unwrap() {
                     item[field] = value.clone();
                 }
-                self.observed_items.insert(key.clone());
                 if method == "item/completed" {
-                    self.completed_items.insert(key);
+                    self.completed_items.insert(key.clone());
                 }
+                self.observed_items.insert(key);
             }
             "item/agentMessage/delta"
             | "item/plan/delta"
@@ -377,55 +376,55 @@ impl LiveState {
                 if self.completed_items.contains(&key) {
                     return false;
                 }
-                if method == "item/agentMessage/delta" && !self.projection_dirty {
-                    if let Some(offset) = self.text_offsets.get_mut(&key) {
-                        let delta = p["delta"].as_str().unwrap_or("");
-                        text_append = Some((
-                            key.clone(),
-                            json!({"turnId":turn,"itemId":id,"offset":*offset,"text":delta}),
-                        ));
-                        *offset += delta.encode_utf16().count();
-                    }
-                }
-                if matches!(
-                    method,
-                    "item/commandExecution/outputDelta" | "item/fileChange/outputDelta"
-                ) && !self.projection_dirty
-                    && self.item_positions.contains_key(&key)
-                {
-                    let field = if method == "item/commandExecution/outputDelta" {
-                        "aggregatedOutput"
+                let delta = p["delta"].as_str().unwrap_or("");
+                let append_delta = |value: &mut Value| {
+                    if let Value::String(text) = value {
+                        text.push_str(delta);
                     } else {
-                        "output"
-                    };
-                    let change = self
-                        .tool_changes
-                        .entry(key.clone())
-                        .or_insert_with(|| json!({"field":field,"text":""}));
-                    if let Value::String(text) = &mut change["text"] {
-                        text.push_str(p["delta"].as_str().unwrap_or(""));
+                        *value = Value::String(delta.to_owned());
                     }
-                    tool_update = true;
-                }
-                self.observed_items.insert(key);
+                };
                 let (kind, field) = match method {
                     "item/agentMessage/delta" => ("agentMessage", "text"),
                     "item/plan/delta" => ("plan", "text"),
                     "item/commandExecution/outputDelta" => ("commandExecution", "aggregatedOutput"),
                     _ => ("fileChange", "output"),
                 };
+                if method == "item/agentMessage/delta" && !self.projection_dirty {
+                    if let Some(offset) = self.text_offsets.get_mut(&key) {
+                        if let Some(append) = self.text_changes.get_mut(&key) {
+                            append_delta(&mut append["text"]);
+                        } else {
+                            self.text_changes.insert(
+                                key.clone(),
+                                json!({"turnId":turn,"itemId":id,"offset":*offset,"text":delta}),
+                            );
+                        }
+                        *offset += delta.encode_utf16().count();
+                        text_update = true;
+                    }
+                } else if matches!(
+                    method,
+                    "item/commandExecution/outputDelta" | "item/fileChange/outputDelta"
+                ) && !self.projection_dirty
+                    && self.item_positions.contains_key(&key)
+                {
+                    if let Some(change) = self.tool_changes.get_mut(&key) {
+                        append_delta(&mut change["text"]);
+                    } else {
+                        self.tool_changes
+                            .insert(key.clone(), json!({"field":field,"text":delta}));
+                    }
+                    tool_update = true;
+                }
                 let detail_version =
                     tool_update.then(|| format!("live:{}:{sequence}", self.generation));
-                let item = self.item(turn, id, kind);
-                if !item[field].is_string() {
-                    item[field] = json!("");
-                }
-                if let Value::String(text) = &mut item[field] {
-                    text.push_str(p["delta"].as_str().unwrap_or(""));
-                }
+                let item = self.item(&key, kind);
+                append_delta(&mut item[field]);
                 if let Some(version) = detail_version {
                     item["detailVersion"] = json!(version);
                 }
+                self.observed_items.insert(key);
             }
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                 let Some(turn) = p["turnId"].as_str() else {
@@ -446,8 +445,7 @@ impl LiveState {
                 if index > 1024 {
                     return false;
                 }
-                self.observed_items.insert(key);
-                let item = self.item(turn, id, "reasoning");
+                let item = self.item(&key, "reasoning");
                 if !item[field].is_array() {
                     item[field] = json!([]);
                 }
@@ -460,18 +458,11 @@ impl LiveState {
                 if let Value::String(text) = &mut values[index] {
                     text.push_str(p["delta"].as_str().unwrap_or(""));
                 }
+                self.observed_items.insert(key);
             }
             _ => return false,
         }
-        if let Some((key, append)) = text_append {
-            if let Some(previous) = self.text_changes.get_mut(&key) {
-                if let Value::String(text) = &mut previous["text"] {
-                    text.push_str(append["text"].as_str().unwrap());
-                }
-            } else {
-                self.text_changes.insert(key, append);
-            }
-        } else if !tool_update {
+        if !text_update && !tool_update {
             self.projection_dirty = true;
             self.text_changes.clear();
             self.tool_changes.clear();
@@ -804,15 +795,51 @@ mod projection_tests {
         assert_eq!(snapshot, state.snapshot());
         assert!(!state.has_text_update());
 
-        assert!(state.apply(&delta("尾部"), 4));
+        assert!(state.apply(&delta("续"), 4));
+        let next = state.text_update(&mut snapshot);
+        assert_eq!(next["textAppends"][0]["offset"], 14);
+        assert_eq!(snapshot, state.snapshot());
+
+        assert!(state.apply(&delta("尾部"), 5));
         assert!(state.apply(&json!({"method":"item/completed","params":{
             "threadId":"chat","turnId":"turn","item":{"id":"answer","type":"agentMessage","text":"官方最终更正"}
-        }}), 5));
+        }}), 6));
         assert!(!state.has_text_update());
         snapshot = state.published_snapshot();
         assert_eq!(snapshot["turns"][0]["items"][0]["text"], "官方最终更正");
-        assert!(!state.apply(&delta("迟到"), 6));
+        assert!(!state.apply(&delta("迟到"), 7));
         assert_eq!(snapshot, state.snapshot());
+    }
+
+    #[test]
+    fn delayed_start_keeps_observed_reasoning_summary_and_content() {
+        let mut state = LiveState::default();
+        state
+            .hydrate(&json!({"thread":{"id":"chat","turns":[]}}), "generation", 0)
+            .unwrap();
+        assert!(state.apply(
+            &json!({"method":"item/reasoning/summaryTextDelta","params":{
+                "threadId":"chat","turnId":"turn","itemId":"reason","summaryIndex":1,"delta":"摘要"
+            }}),
+            1
+        ));
+        state.published_snapshot();
+        assert!(state.apply(
+            &json!({"method":"item/reasoning/textDelta","params":{
+                "threadId":"chat","turnId":"turn","itemId":"reason","contentIndex":0,"delta":"内容"
+            }}),
+            2
+        ));
+        assert!(state.apply(
+            &json!({"method":"item/started","params":{
+                "threadId":"chat","turnId":"turn",
+                "item":{"id":"reason","type":"reasoning","summary":[],"content":[]}
+            }}),
+            3
+        ));
+        let item = &state.turns[0]["items"][0];
+        assert_eq!(item["summary"], json!(["", "摘要"]));
+        assert_eq!(item["content"], json!(["内容"]));
     }
 
     #[test]
