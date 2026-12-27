@@ -504,6 +504,43 @@ for (const anchor of [undefined, {}]) {
     }
   });
 
+  test(container + '重开读到当前目标已清空或完成记录有进展时只同步摘要', async t => {
+    const history = goal('complete', { objective: '上次完成的目标' });
+    for (const current of [goal(), null]) {
+      const before = { goal: current, completedGoal: history };
+      const after = { goal: null, completedGoal: current ? history : { ...history, tokensUsed: 1800 } };
+      const f = fixture(t, (_url, _options, count) => count === 1 ? before : after, { anchor, ...before });
+      await settled();
+      Object.assign(f.props, { open: false, goal: undefined, completedGoal: undefined });
+      await settled();
+      Object.assign(f.props, { open: true, ...before });
+      await settled();
+      assert.deepEqual(f.app.shownGoal.value, after.completedGoal);
+      assert.deepEqual(f.events, [['status-changed', { threadId: 'chat', ...after }]]);
+      assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'GET']);
+    }
+  });
+
+  test(container + '重开读取期间收到新进度时不把过时的目标和完成记录写回摘要', async t => {
+    const read = deferred();
+    const paused = goal('paused');
+    const f = fixture(t, (_url, _options, count) => count === 1 ? { goal: paused } : read.promise,
+      { anchor, goal: paused, completedGoal: null });
+    await settled();
+    f.props.open = false;
+    await settled();
+    f.props.open = true;
+    await settled();
+    const latest = goal('active', { tokensUsed: 2300, updatedAt: 400 });
+    f.props.goal = latest;
+    await settled();
+    read.resolve({ goal: paused, completedGoal: goal('complete', { objective: '先前的目标' }) });
+    await settled();
+    assert.deepEqual(f.app.shownGoal.value, latest);
+    assert.deepEqual(f.events, []);
+    assert.equal(f.calls.length, 2);
+  });
+
   test(container + '同值更新、仅完成记录变化和与回执相同的推送不增加读取', async t => {
     const current = goal();
     const history = goal('complete', { createdAt: 10, objective: '上次完成的目标' });
@@ -1310,6 +1347,7 @@ test('关闭时不跟随聊天切换或遍历目标进度，重开后跟随当�
   f.props.open = true;
   await settled();
   assert.deepEqual(f.calls.map(call => call.url), ['/api/threads/previous/goal', '/api/threads/chat/goal']);
+  assert.deepEqual(f.events, []);
   f.props.goal = goal('paused', { tokensUsed: 4200 });
   await settled();
   assert.equal(f.app.shownGoal.value.tokensUsed, 4200);

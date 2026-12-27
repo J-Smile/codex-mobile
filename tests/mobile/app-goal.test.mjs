@@ -422,6 +422,44 @@ for (const { scenario, ending, pending, pauseConfirmed } of [
   });
 }
 
+test('继续回执在关闭后到达，同聊重开只用已有读取修正一次摘要和目录，保留绑定草稿', async t => {
+  const f = goalCreationFixture(t, () => assert.fail('不应创建聊天'));
+  f.restoreCreation({ target: 'new:project', receipt: { threadId: 'chat' } });
+  const paused = goal('paused');
+  const resumed = goal('active', { tokensUsed: 1600, updatedAt: 300 });
+  f.selectedThread.value.goal = paused;
+  f.goalDrafts.save('new:project', 'pending', { objective: '待确认的目标' }, f.clear);
+  f.goalDrafts.bind('new:project', 'pending', 'chat');
+  const receipt = Promise.withResolvers();
+  const panel = openGoalPanel(t, f, (_url, options, count) => {
+    if (options.method) return receipt.promise;
+    return { goal: count === 1 ? paused : { ...resumed }, completedGoal: null };
+  });
+  await settled();
+  const resuming = panel.app.setStatus('active');
+  panel.props.open = false;
+  await settled();
+  receipt.resolve({ goal: resumed });
+  await resuming;
+  assert.match(f.goalSummary.value.detail, /^已暂停/);
+  assert.deepEqual(panel.events, []);
+
+  for (let i = 0; i < 2; i++) {
+    panel.props.open = true;
+    await settled();
+    assert.deepEqual(panel.app.shownGoal.value, resumed);
+    assert.match(f.goalSummary.value.detail, /^进行中 · 1,600 Token/);
+    assert.deepEqual(panel.events.map(([name]) => name), ['status-changed']);
+    assert.deepEqual(f.updateCatalogThread.mock.calls.map(call => call.arguments[0].goal), [resumed]);
+    panel.props.open = false;
+    await settled();
+  }
+  assert.deepEqual(panel.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'GET', 'GET']);
+  assert.equal(f.clear.mock.callCount(), 0);
+  assert.equal(f.goalDrafts.entries.chat.requestId, 'pending');
+  assert.equal(useGoalDrafts('test-desktop').entries.chat.requestId, 'pending');
+});
+
 test('绑定草稿后暂停和继续没有后续推送，摘要跟随回执，草稿仍待确认', async t => {
   const f = goalCreationFixture(t, () => assert.fail('不应创建聊天'));
   f.restoreCreation({ target: 'new:project', receipt: { threadId: 'chat' } });

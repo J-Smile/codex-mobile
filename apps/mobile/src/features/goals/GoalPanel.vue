@@ -59,6 +59,7 @@ const invalidBudgetHint = computed(() => `请输入 1 至 ${MAX_TOKEN_BUDGET.toL
 const canSave = computed(() => formOpen.value && ready.value && !props.waitingForTurn && !loading.value && !busy.value && !!objective.value.trim() && budgetValid.value
   && !!(props.threadId || props.createGoal));
 let reader: AbortController | undefined;
+let lastClosedThreadId: string | undefined;
 let checkingAction: GoalAction | undefined;
 let creatingThread = false;
 let creatingThreadId = '';
@@ -170,6 +171,12 @@ async function load(preserveDraft = false, submitted?: GoalInput) {
       const budget = goal.value?.tokenBudget ?? props.pendingGoal?.tokenBudget;
       tokenBudget.value = budget == null ? '' : String(budget);
       formOpen.value = !goal.value && !completedGoal.value;
+      // 同聊重开可能只收到 ready。只纠正未被推送更新的摘要，不确认绑定草稿。
+      if (threadId && threadId === lastClosedThreadId && parentGoal !== undefined
+        && liveGoal.value === parentGoal && liveCompleted.value === parentCompleted
+        && (!sameGoal(current, parentGoal) || (completed && !sameGoal(completed, parentCompleted ?? null)))) {
+        emit('status-changed', { threadId, ...state });
+      }
     }
     ready.value = true;
   } catch (failure) {
@@ -187,12 +194,13 @@ async function load(preserveDraft = false, submitted?: GoalInput) {
 }
 
 // 关闭时停止跟随聊天切换，空字符串仍表示已打开的新聊天。
-watch(() => props.open ? props.threadId : null, threadId => {
+watch(() => props.open ? props.threadId : null, (threadId, previousThreadId) => {
   if (creatingThread && threadId === creatingThreadId) return;
   reader?.abort();
   checkingAction = undefined;
   creatingThread = false;
   busy.value = '';
+  if (previousThreadId !== null) lastClosedThreadId = previousThreadId;
   if (threadId === null) return;
   goal.value = liveGoal.value ?? null;
   completedGoal.value = liveCompleted.value ?? null;
