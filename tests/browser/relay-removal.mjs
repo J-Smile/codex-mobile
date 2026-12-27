@@ -100,8 +100,22 @@ async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false)
     if (!desktopWorkspace) await sheet.getByText('正在同步互访', { exact: true }).waitFor();
     assert.equal(await sheet.getByRole('button', { name: '工作电脑 A', exact: true }).getAttribute('aria-current'), 'true');
     assert.equal(await sheet.getByRole('button', { name: '刷新电脑列表' }).count(), 0, '网页和远程工作区沿用云端目录，不显示本机刷新按钮');
+    const removesBefore = removes;
+    if (desktopWorkspace) {
+      assert.equal(await sheet.getByRole('button', { name: /^移除 / }).count(), 0, '桌面切换面板不提供移除入口');
+    } else {
+      const removeButton = sheet.getByRole('button', { name: '移除 备用电脑 B', exact: true });
+      await removeButton.focus();
+      await page.keyboard.down('Enter');
+      await sheet.getByRole('button', { name: '取消', exact: true }).click();
+      assert.ok(await removeButton.evaluate(button => button === document.activeElement), '点按取消后回焦到原移除入口');
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      assert.equal(await removeButton.getAttribute('aria-expanded'), 'false', '从展开到取消一直按住 Enter 不应重开确认');
+    }
     await sheet.getByRole('button', { name: '备用电脑 B', exact: true }).click();
     await page.getByRole('heading', { name: '备用电脑 B' }).waitFor();
+    assert.equal(removes, removesBefore, '切换面板中未确认移除，不应发送 DELETE');
     assert.equal(new URL(page.url()).searchParams.get('desktop'), b);
     if (desktopWorkspace) {
       assert.equal(await page.evaluate(() => window.preservedWorkspace), true);
