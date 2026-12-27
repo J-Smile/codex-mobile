@@ -402,25 +402,38 @@ test('发送回执只清已提交图片，混合选图的上传和提示仍属�
 });
 
 test('旧图片预览失败核对404后标记需重选，刷新保留失效项，其他草稿不受影响', async t => {
-  let mode = 'upload';
   const calls = [];
   const f = fixture(t, async (url, options) => {
     calls.push({ url, method: options.method });
-    return mode === 'upload' ? Response.json(image()) : Response.json({ message: '附件不存在' }, { status: 404 });
+    if (options.method === 'HEAD') return Response.json({ message: '附件不存在' }, { status: 404 });
+    return Response.json(image(calls.length === 1 ? 'a' : 'b'));
   });
   await f.attachments.add([photo()]);
-  mode = 'missing';
+  const original = f.attachments.images.value[0];
+  f.key.value = 'other';
+  await f.attachments.add([photo()]);
+  const other = f.attachments.images.value[0];
+  const readName = t.mock.fn(() => image('b').name);
+  Object.defineProperty(other, 'name', { get: readName });
+  f.key.value = 'chat-a';
   await f.attachments.checkPreview(image().id);
   assert.equal(f.attachments.hasErrors.value, true);
-  assert.equal(f.attachments.images.value[0].unavailable, true);
+  assert.equal(readName.mock.callCount(), 1, '一次失效只序列化一次其他草稿');
+  assert.equal(f.attachments.images.value[0], original);
+  assert.equal(original.unavailable, true);
+  assert.equal(JSON.parse(f.saved.get('codex-mobile-image-drafts'))['chat-a'][0].unavailable, true);
+  assert.match(original.error, /移除后重新选择/);
   assert.deepEqual(f.attachments.readyImages(), []);
   assert.equal(calls.at(-1).method, 'HEAD');
+  const notes = [{ x: 5, y: 10, text: '保留标注' }];
+  other.notes = notes;
   f.scope.stop();
   const reopened = f.open().attachments;
   assert.equal(reopened.images.value[0].unavailable, true);
   assert.equal(reopened.hasErrors.value, true);
   f.key.value = 'other';
   assert.equal(reopened.hasErrors.value, false);
+  assert.deepEqual(reopened.readyImages(), [{ ...image('b'), notes }]);
   f.key.value = 'chat-a';
   reopened.remove(image().id);
   assert.equal(reopened.images.value.length, 0);

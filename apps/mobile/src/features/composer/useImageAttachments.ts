@@ -177,9 +177,11 @@ export function useImageAttachments(options: { draftKey: () => string }) {
     } catch (failure) {
       if (controller.signal.aborted || !drafts[key]?.includes(entry)) return;
       if (failure instanceof ApiError && failure.status === 404) {
+        draftWatcher.pause();
         entry.unavailable = true;
         entry.status = 'error';
         entry.error = '电脑上的图片已失效，请移除后重新选择。';
+        draftWatcher.resume();
       }
     } finally { if (controllers.get(id) === controller) controllers.delete(id); }
   }
