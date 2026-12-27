@@ -63,13 +63,20 @@ function onBeforeInput(event: InputEvent) {
 }
 
 function selectionStart() {
+  const field = element.value;
   const selection = window.getSelection();
-  if (!element.value || !selection?.rangeCount || !element.value.contains(selection.focusNode)) return text().length;
+  const node = selection?.focusNode;
+  if (!field || !selection?.rangeCount || !node || !field.contains(node)) return text().length;
+  const offset = selection.focusOffset;
+  if (node instanceof Text && node === field.firstChild && !node.nextSibling) {
+    // Text 偏移和字符串长度都按 UTF-16 计，只有完整落在光标前的 CRLF 会缩短前缀。
+    if (offset < 2 || node.data.lastIndexOf('\r\n', offset - 2) < 0) return offset;
+  }
   const range = document.createRange();
-  range.selectNodeContents(element.value);
-  range.setEnd(selection.focusNode!, selection.focusOffset);
+  range.selectNodeContents(field);
+  range.setEnd(node, offset);
   // 只有包含原生块或换行占位时，才需要复制节点并还原光标前的换行。
-  const prefix = element.value.firstElementChild ? editorText(range.cloneContents()) : range.toString();
+  const prefix = field.firstElementChild ? editorText(range.cloneContents()) : range.toString();
   return prefix.replace(/\r\n?/g, '\n').length;
 }
 

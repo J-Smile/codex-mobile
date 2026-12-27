@@ -19,6 +19,7 @@ test('浏览器生成的空行占位不多出换行，连续空行仍保留', ()
 test('原生块与软换行得到相同正文，光标前片段保留行分隔', () => {
   assert.equal(editorText(element('DIV', element('DIV', '第一行'), element('DIV', '第二行'))), '第一行\n第二行');
   assert.equal(editorText(element('DIV', '第一行', br(), '第二行', br())), '第一行\n第二行');
+  assert.equal(editorText(element('DIV', '前文', br(), element('P', '正', element('SPAN', '文'), br()), '后文')), '前文\n正文\n后文');
   const prefix = editorText(element('#document-fragment', '第一行', element('DIV', '@')));
   assert.equal(prefix, '第一行\n@');
   assert.equal(prefix.length, '第一行\n@'.length);

@@ -37,10 +37,18 @@ export function useComposerShortcuts(options: {
 
   function input(caret: number) {
     dismiss();
-    const match = /(?:^|\s)([@/])([^\s/@]*)$/u.exec(text.value.slice(0, caret));
-    if (!match) return;
-    const query = match[2]!;
-    token.value = { source: text.value, start: caret - query.length - 1, end: caret, trigger: match[1]!, query };
+    const source = text.value;
+    // 只有光标前最近的触发符可能有效。常见空格和换行直接截断，命中后再核对其余空白。
+    for (let index = Math.min(caret, source.length) - 1; index >= 0; index--) {
+      const trigger = source[index];
+      if (trigger === ' ' || trigger === '\n') return;
+      if (trigger !== '@' && trigger !== '/') continue;
+      if (index > 0 && !/\s/.test(source[index - 1])) return;
+      const query = source.slice(index + 1, caret);
+      if (/\s/.test(query)) return;
+      token.value = { source, start: caret - query.length - 1, end: caret, trigger, query };
+      return;
+    }
   }
 
   function replaceText(value: string, caret: number, write?: (value: string) => void) {

@@ -1,13 +1,24 @@
-// Native contenteditable uses both text newlines and block elements. A final BR
-// is the browser's empty-line caret placeholder, rather than another newline.
+function isBlock(node: Node) {
+  return node.nodeName === 'DIV' || node.nodeName === 'P';
+}
+
+// 原生编辑器混用文本换行和块元素，末尾 BR 只为光标占位。
 export function editorText(node: Node): string {
   if (node.nodeType === 3) return node.textContent || '';
-  const children = Array.from(node.childNodes);
-  const block = (child?: Node) => child?.nodeName === 'DIV' || child?.nodeName === 'P';
-  return children.map((child, index) => {
-    const previous = children[index - 1];
-    const separator = index > 0 && (block(child) || block(previous)) && previous?.nodeName !== 'BR' ? '\n' : '';
-    const value = child.nodeName === 'BR' ? (index < children.length - 1 ? '\n' : '') : editorText(child);
-    return separator + value;
-  }).join('');
+  const children = node.childNodes;
+  const length = children.length;
+  let text = '';
+  for (let index = 0; index < length; index++) {
+    const child = children[index];
+    if (index > 0) {
+      const previous = children[index - 1];
+      if (previous.nodeName !== 'BR' && (isBlock(previous) || isBlock(child))) text += '\n';
+    }
+    if (child.nodeName === 'BR') {
+      if (index + 1 < length) text += '\n';
+    } else {
+      text += editorText(child);
+    }
+  }
+  return text;
 }

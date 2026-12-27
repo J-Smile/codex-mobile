@@ -283,6 +283,19 @@ test('桌面快捷操作保留正文、引用与光标，历史只取当前聊�
   for (const raw of ['mail@example.test', 'https://a/b', '/goal', '/usr/bin']) {
     type(raw); assert.equal(keys.inline.value, undefined);
   }
+  const paragraph = '长段正文'.repeat(2048);
+  const prefix = paragraph + '\n@中文📂';
+  const draft = prefix + '后文 /pl';
+  type(draft, prefix.length);
+  assert.equal(keys.inline.value.query, '中文📂');
+  keys.input(paragraph.length);
+  assert.equal(keys.inline.value, undefined);
+  assert.equal(keys.consume(), false);
+  type(paragraph + '\u3000/规划');
+  assert.equal(keys.commands.value[0].id, 'plan');
+  for (const raw of [paragraph, '前文 @中文\t后文', '@目录/pl', '@中文\n后文']) {
+    type(raw); assert.equal(keys.inline.value, undefined);
+  }
   type('之前 @abc 后面', 7);
   keys.consume();
   await nextTick();
