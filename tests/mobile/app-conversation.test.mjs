@@ -137,6 +137,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
     };
   }
   const state = {
+    HTMLButtonElement: class { isConnected = true; disabled = false; focus = t.mock.fn(); },
     shell: ref(),
     chatPane: shallowRef(), chatTopbar: shallowRef(), composerRegion: shallowRef(), latestInHeader: ref(false),
     creationSource: ref('source'),
@@ -4097,6 +4098,35 @@ test('正式消息先于原生接受回执到达时不重新显示待同步提�
 
 const fileMention = '[index.ts](</fixture/src/index.ts>)';
 const chatMention = '[讨论](codex://threads/discussion)';
+
+test('空稿键盘停止被拒可原位重试，指针停止或原按钮变为排队时不回焦', async t => {
+  let interrupt;
+  const app = fixture(t, () => interrupt.promise);
+  app.turns.value = [{ id: 'running', status: 'inProgress', items: [] }];
+  app.draft.value = '';
+  const button = new app.HTMLButtonElement();
+  async function rejectStop(detail, draft) {
+    interrupt = deferred();
+    assert.equal(app.composerAction.value.kind, 'stop');
+    app.document.activeElement = button;
+    const pending = app.stopTurn({ currentTarget: button, detail }, 'composer');
+    assert.equal(app.composerAction.value.disabled, true);
+    app.document.activeElement = app.document.body;
+    app.draft.value = draft;
+    interrupt.reject(new Error('停止被拒'));
+    await pending;
+    assert.equal(app.error.value, '停止被拒');
+    assert.equal(app.composerAction.value.disabled, false);
+  }
+
+  await rejectStop(1, '');
+  assert.equal(button.focus.mock.callCount(), 0);
+  await rejectStop(0, '');
+  assert.deepEqual(button.focus.mock.calls.map(call => call.arguments), [[{ preventScroll: true }]]);
+  await rejectStop(0, '保留新草稿');
+  assert.equal(app.composerAction.value.label, '加入队列');
+  assert.equal(button.focus.mock.callCount(), 1);
+});
 
 test('停止任务时拦住立即发送，停止失败后只手动追加最新稿且保留原队列', async t => {
   const interrupt = deferred();

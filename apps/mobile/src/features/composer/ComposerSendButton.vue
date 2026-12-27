@@ -10,7 +10,7 @@ const props = defineProps<{
   choice: boolean;
   desktop?: boolean;
 }>();
-const emit = defineEmits<{ stop: []; send: [immediate: boolean] }>();
+const emit = defineEmits<{ stop: [event: MouseEvent]; send: [immediate: boolean] }>();
 const trigger = ref<HTMLButtonElement>();
 const menuId = useId();
 const { menu, anchor, showMenu, closeMenu, closeMenuOnEscape } = useComposerMenu();
@@ -42,7 +42,7 @@ function movePress(event: PointerEvent) {
 function click(event: MouseEvent) {
   // popovertarget 避免长按松手被视为菜单外点击，轻点仍由这里决定发送方式。
   if (suppressClick && event.detail !== 0) return;
-  if (props.action.kind === 'stop') emit('stop');
+  if (props.action.kind === 'stop') emit('stop', event);
   else emit('send', false);
 }
 function choose(immediate: boolean) {

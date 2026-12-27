@@ -40,7 +40,10 @@ test('主按钮按住 Enter 不会重发或误停，松开再按执行当前操�
     const event = Object.assign(new Event('keydown', { cancelable: true }), { key, repeat });
     for (const handler of [control.onKeydown].flat()) handler(event);
     // 模拟原生按钮在 Enter 未被拦截时触发点击。
-    if (key === 'Enter' && !event.defaultPrevented) control.onClick(Object.assign(new Event('click'), { detail: 0 }));
+    if (key !== 'Enter' || event.defaultPrevented) return;
+    const click = Object.assign(new Event('click'), { detail: 0 });
+    control.onClick(click);
+    return click;
   }
 
   press('Enter');
@@ -50,9 +53,10 @@ test('主按钮按住 Enter 不会重发或误停，松开再按执行当前操�
   props.action.kind = 'stop';
   press('Enter', true);
   assert.deepEqual(events, [['send', false]]);
-  press('Enter');
+  const stopClick = press('Enter');
   press('Enter', true);
-  assert.deepEqual(events, [['send', false], ['stop']]);
+  assert.deepEqual(events, [['send', false], ['stop', stopClick]]);
+  assert.equal(events[1][1], stopClick);
 
   props.action.kind = 'send';
   props.choice = true;
@@ -60,7 +64,7 @@ test('主按钮按住 Enter 不会重发或误停，松开再按执行当前操�
   press('Enter');
   press('ArrowDown');
   control.onClick(Object.assign(new Event('click'), { detail: 0 }));
-  assert.deepEqual(events, [['send', false], ['stop'], ['send', false], ['open'], ['send', false]]);
+  assert.deepEqual(events, [['send', false], ['stop', stopClick], ['send', false], ['open'], ['send', false]]);
 });
 
 test('发送菜单打开后失去选择，旧的立即发送不改发普通消息，恢复后主动重选才发送', async t => {
@@ -117,7 +121,9 @@ for (const { change, choice, kind, disabled } of [
     const pointer = { button: 0, isPrimary: true, clientX: 20, clientY: 20 };
     function release() {
       button.cancelTimer();
-      button.click({ detail: 1 });
+      const click = { detail: 1 };
+      button.click(click);
+      return click;
     }
 
     button.startPress(pointer);
@@ -135,7 +141,7 @@ for (const { change, choice, kind, disabled } of [
     assert.deepEqual(events, []);
 
     button.startPress(pointer);
-    release();
-    assert.deepEqual(events, kind === 'stop' ? [['stop']] : [['send', false]]);
+    const click = release();
+    assert.deepEqual(events, kind === 'stop' ? [['stop', click]] : [['send', false]]);
   });
 }

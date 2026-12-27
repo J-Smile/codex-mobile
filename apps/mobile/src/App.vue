@@ -2646,7 +2646,7 @@ async function resumeTurn(turnId: string) {
   finally { resuming.value = false; }
 }
 
-async function stopTurn(event?: MouseEvent) {
+async function stopTurn(event?: MouseEvent, source: 'header' | 'composer' = 'header') {
   if (!capabilities.value.interrupt) { error.value = '手机停止操作尚未开放，请在官方 Codex 停止任务。'; return; }
   const turn = runningTurn.value;
   if (!turn || stopping.value || streamStatus.value !== 'connected') return;
@@ -2664,6 +2664,8 @@ async function stopTurn(event?: MouseEvent) {
   } finally { stopping.value = false; }
   if (!focused) return;
   await nextTick();
+  // 输入区复用同一个按钮，等待期间可能已切换为排队或发送。
+  if (source === 'composer' && composerAction.value.kind !== 'stop') return;
   if (view.value === 'chat' && selectedId.value === thread && runningTurn.value?.id === turn.id
     && button.isConnected && !button.disabled && document.activeElement === document.body) {
     button.focus({ preventScroll: true });
@@ -3153,7 +3155,7 @@ onUnmounted(() => {
               <button v-if="!voiceInMenu" ref="voiceButton" type="button" class="voice-button icon-button" :class="{ recording: voice.busy.value }" :aria-label="voiceButtonLabel" :aria-pressed="voice.busy.value" :disabled="sending" @keydown.enter="$event.repeat && $event.preventDefault()" @click="toggleVoice"><Close v-if="voice.phase.value === 'starting' || voice.phase.value === 'stopping'" /><VideoPause v-else-if="voice.phase.value === 'listening'" /><component v-else :is="desktopWorkspace ? Mic : Microphone" /></button>
               <ComposerSendButton :key="draftKey" :action="composerAction" :desktop="desktopWorkspace"
                 :choice="view === 'chat' && shouldQueue && hasMessage && !!capabilities.queueStart && !queueBusy && !stopping"
-                @stop="stopTurn" @send="send" />
+                @stop="stopTurn($event, 'composer')" @send="send" />
             </div>
           </div>
           <AnimatePresence :initial="false" @before-leave="(el: Element) => { (el as HTMLElement).inert = true }">
