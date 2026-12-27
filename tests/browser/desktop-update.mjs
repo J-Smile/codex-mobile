@@ -510,8 +510,11 @@ try {
   assert.equal(await page.locator('#service-issue').isVisible(), true);
   assert.equal(await page.locator('#service-state').innerText(), '已停止');
   assert.equal(await page.locator('#retry-sync').isVisible(), false);
-  await page.locator('#toggle-service').focus();
-  await page.keyboard.press('Enter');
+  const startService = page.locator('#toggle-service');
+  const startServiceCount = () => page.evaluate(() => window.updateFixture.calls.filter(command => command === 'start_service').length);
+  await startService.focus();
+  await checkHeldRelayEnter(startService);
+  assert.equal(await startServiceCount(), 1, '启动失败回焦后按住 Enter 不重复启动服务');
   assert.equal(await page.locator('#service-issue #notice').innerText(), '合成服务启动失败');
   assert.equal(await page.evaluate(() => document.activeElement.id), 'toggle-service');
   await page.clock.runFor(2500);
@@ -525,7 +528,7 @@ try {
   assert.equal(await page.locator('#connection-dot.connected').count(), 0);
   assert.equal(await page.locator('#retry-sync').isVisible(), false);
   assert.equal(await page.evaluate(() => document.activeElement.id), 'connection-summary');
-  assert.equal(await page.evaluate(() => window.updateFixture.calls.filter(command => command === 'start_service').length), 2);
+  assert.equal(await startServiceCount(), 2, '松开 Enter 后再按可重新启动服务');
   await page.evaluate(() => { window.updateFixture.status.sync = { state: 'connected', message: '模拟已连接' }; });
   await page.clock.runFor(2500);
   assert.equal(await page.locator('#connection-dot.connected').count(), 1);
@@ -1399,16 +1402,20 @@ try {
   const beforeReconnect = await statusCount();
   const retryCount = () => settings.evaluate(() => window.updateFixture.calls.filter(command => command === 'retry_sync').length);
   await reconnect.focus();
-  await settings.keyboard.press('Enter');
-  await setSettingsHidden(true);
-  await settings.evaluate(() => window.updateFixture.finish());
-  await settings.clock.runFor(5000);
-  assert.equal(await statusCount(), beforeReconnect, '后台收到重连失败时不恢复设置轮询');
-  await setSettingsHidden(false);
-  assert.equal(await statusCount(), beforeReconnect + 1, '重连已结束，恢复可见只读取一次状态');
-  assert.equal(await retryCount(), 1, '恢复可见不自动重试连接');
-  assert.equal(await settings.locator('#sync-issue #notice').innerText(), '合成重连失败');
-  assert.equal(await reconnect.evaluate(button => button === document.activeElement && !button.disabled), true);
+  try {
+    await settings.keyboard.down('Enter');
+    await setSettingsHidden(true);
+    await settings.evaluate(() => window.updateFixture.finish());
+    await settings.clock.runFor(5000);
+    assert.equal(await statusCount(), beforeReconnect, '后台收到重连失败时不恢复设置轮询');
+    await setSettingsHidden(false);
+    assert.equal(await statusCount(), beforeReconnect + 1, '重连已结束，恢复可见只读取一次状态');
+    assert.equal(await retryCount(), 1, '恢复可见不自动重试连接');
+    assert.equal(await settings.locator('#sync-issue #notice').innerText(), '合成重连失败');
+    assert.equal(await reconnect.evaluate(button => button === document.activeElement && !button.disabled), true);
+    await settings.keyboard.down('Enter');
+    assert.equal(await retryCount(), 1, '重连失败回焦后按住 Enter 不再次发起重连');
+  } finally { await settings.keyboard.up('Enter'); }
 
   await settings.evaluate(() => { window.updateFixture.hold = 'retry_sync'; });
   await settings.keyboard.press('Enter');

@@ -679,6 +679,10 @@ element('relay-form').addEventListener('keydown', preventHeldRelayEnter);
 element('relay-phones').addEventListener('keydown', preventHeldRelayEnter);
 button('link-phone').addEventListener('keydown', preventHeldRelayEnter);
 button('retry-autostart').addEventListener('keydown', preventHeldRelayEnter);
+button('toggle-service').addEventListener('keydown', preventHeldRelayEnter);
+button('retry-sync').addEventListener('keydown', event => {
+  if (!state?.sync.restartRequired) preventHeldRelayEnter(event);
+});
 button('link-phone').addEventListener('click', () => {
   if (relayPairing?.confirmation === 'pending') return;
   const relay = state?.relay;
