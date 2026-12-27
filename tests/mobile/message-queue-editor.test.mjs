@@ -144,6 +144,104 @@ test('更多菜单按当前首尾限制方向，撤回排序不影响编辑，�
   assert.deepEqual(props.queue.messages.map(row => row.id), ['b', 'a', 'c']);
 });
 
+for (const removed of [true, false]) {
+  test(`立即发送超时后实时快照接替重读，原消息${removed ? '已被取走时不发送替补行' : '换版后只按新行手动发送'}`, async t => {
+    const original = { id: 'a', prompt: '原稿' };
+    const other = { id: 'b', prompt: '另一条' };
+    const initial = { revision: 'r1', messages: [original, other] };
+    const live = { revision: 'r3', messages: removed ? [other] : [other, { id: 'a', prompt: '新版' }] };
+    const pending = Promise.withResolvers();
+    const reads = [], writes = [];
+    const { app, props, reloadQueue } = await setupQueueWithRequests(t, async (_, options) => {
+      if (options.method === 'POST') {
+        writes.push(JSON.parse(options.body));
+        if (writes.length === 1) return Response.json({ message: '超时' }, { status: 408 });
+        return Response.json({ revision: 'r4', messages: [other] });
+      }
+      reads.push(options.signal);
+      return reads.length === 1 ? Response.json(initial) : pending.promise;
+    }, { desktop: removed });
+    props.capabilities.queueStart = true;
+    const selected = app.rows.value[0];
+    assert.equal(await app.send(selected), false);
+    assert.match(props.error, /等待操作结果超时.*确认是否已生效/);
+    assert.equal(props.busy, false);
+    assert.equal(app.canSend('a'), false);
+    assert.equal(app.canSend('b'), true);
+    await app.send(selected);
+    assert.equal(reads.length, 1);
+    assert.deepEqual(writes, [{ action: 'send', messageId: 'a', revision: 'r1' }]);
+
+    const reading = reloadQueue();
+    assert.equal(props.loading, true);
+    assert.equal(app.canSend('b'), false);
+    await app.send(selected);
+    props.actions.acceptSnapshot(live, 'first');
+    assert.equal(reads[1].aborted, true);
+    pending.resolve(Response.json({ revision: 'r2', messages: [original] }));
+    await reading;
+    assert.equal(props.loading, false);
+    assert.equal(props.error, '');
+    assert.deepEqual(props.queue, live);
+    await app.send(selected);
+    assert.equal(writes.length, 1, '迟到读取和旧行点击都不能重发');
+    if (removed) {
+      assert.equal(await props.actions.send('a', 'r3'), false);
+      assert.equal(writes.length, 1);
+    } else {
+      assert.equal(app.canSend('a'), true);
+      assert.equal(await app.send(app.rows.value[1]), true);
+      assert.equal(writes.length, 2);
+      assert.deepEqual(writes[1], { action: 'send', messageId: 'a', revision: 'r3' });
+      assert.deepEqual(props.queue.messages, [other]);
+    }
+    assert.equal(reads.length, 2);
+  });
+}
+
+test('立即发送超时后连接清空列表，另一条发送成功但补读失败，清错后仍能手动重读', async t => {
+  const original = { id: 'a', prompt: '待确认' };
+  const other = { id: 'b', prompt: '另一条' };
+  const writes = [];
+  let reads = 0;
+  const { app, props, reloadQueue } = await setupQueueWithRequests(t, async (_, options) => {
+    if (options.method === 'POST') {
+      const body = JSON.parse(options.body);
+      writes.push(body);
+      if (body.messageId === 'a') return Response.json({ message: '超时' }, { status: 408 });
+      return Response.json({ revision: 'r2', messages: [original] });
+    }
+    reads++;
+    if (reads === 1) return Response.json({ revision: 'r1', messages: [original, other] });
+    if (reads === 2) return Response.json({ message: '补读失败' }, { status: 503 });
+    return Response.json({ revision: 'r3', messages: [original] });
+  });
+  props.capabilities.queueStart = true;
+  const [first, second] = app.rows.value;
+  assert.equal(await app.send(first), false);
+  const sending = app.send(second);
+  props.actions.acceptSnapshot(null, 'first');
+  assert.equal(props.queue, null);
+  assert.match(props.error, /等待操作结果超时/);
+  assert.equal(await sending, true);
+  assert.equal(reads, 2);
+  assert.equal(props.queue, null, '旧连接的成功回执不能补回已清空的列表');
+  assert.equal(props.error, '补读失败');
+  props.actions.acceptError(null, 'first');
+  assert.match(props.error, /等待操作结果超时/);
+  assert.equal(app.canSend('a'), false);
+
+  await reloadQueue();
+  assert.equal(reads, 3);
+  assert.equal(props.error, '');
+  assert.equal(props.queue.revision, 'r3');
+  assert.equal(app.canSend('a'), true);
+  assert.deepEqual(writes, [
+    { action: 'send', messageId: 'a', revision: 'r1' },
+    { action: 'send', messageId: 'b', revision: 'r1' },
+  ]);
+});
+
 test('排序超时不自动重排，手动重读被实时快照取代后按原消息的新位置继续操作', async t => {
   const snapshot = (revision, ids) => ({ revision, messages: ids.map(id => ({ id, prompt: id })) });
   const initial = snapshot('r1', ['a', 'b', 'c']);

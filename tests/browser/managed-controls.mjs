@@ -504,6 +504,7 @@ const server = http.createServer(async (request, response) => {
       else if (input.action === 'reorder') state.queue.messages = input.messageIds.map(id => rows.find(row => row.id === id));
       else {
         if (input.action === 'send') {
+          if (state.timeoutQueueSend) return json({ message: '合成队列发送超时' }, 408);
           const message = rows.find(row => row.id === input.messageId);
           const item = { id: message.id, type: 'userMessage', content: [{ type: 'text', text: message.prompt }] };
           item.content.push(...(message.images || []).map(path => ({ type: 'localImage', path })));
@@ -1456,10 +1457,80 @@ try {
       await page.getByRole('button', { name: '第 1 条消息更多操作', exact: true }).click();
       await page.getByRole('menuitem', { name: '下移消息', exact: true }).click();
       await page.locator('.queue-row').first().getByText('保留队列顺序').waitFor();
-      await page.getByRole('button', { name: '立即发送第 2 条消息', exact: true }).click();
+      const sendNow = page.getByRole('button', { name: '立即发送第 2 条消息', exact: true });
+      const beforeSend = queueCalls().length;
+      const sendCalls = start => queueCalls().slice(start).map(call => [call.method, call.input]);
+      const write = ['POST', { action: 'send', messageId: 'new-row', revision: state.queue.revision }];
+      state.timeoutQueueSend = true;
+      await sendNow.click();
+      const timeout = page.locator('.message-queue').getByRole('alert').filter({ hasText: '等待操作结果超时' });
+      await timeout.waitFor();
+      assert.ok(await sendNow.isDisabled(), '超时后原消息等待快照确认');
+      assert.ok(await page.getByRole('button', { name: '立即发送第 1 条消息', exact: true }).isEnabled(), '其他消息仍可发送');
+      // 跳过 Playwright 的可用性等待，让浏览器处理对禁用按钮的再次点击。
+      await sendNow.click({ force: true });
+      await timeout.getByRole('button', { name: '重新读取', exact: true }).click();
+      await page.locator('.queue-row').nth(1).locator('.queue-send:enabled').waitFor();
+      assert.deepEqual(sendCalls(beforeSend), [write, ['GET', null]], '再次点击未重发，手动重读只取一次同版快照');
+      state.timeoutQueueSend = false;
+      await sendNow.click();
       await page.waitForFunction(() => document.querySelectorAll('.queue-row').length === 1);
+      assert.deepEqual(sendCalls(beforeSend), [write, ['GET', null], write], '同版快照恢复后手动重试才追加一次写入');
       assert.equal(state.turns.at(-1).items.at(-1).id, 'new-row');
       assert.equal(state.queue.messages[0].id, 'bridge-next');
+
+      const rows = page.locator('.queue-row');
+      const [other] = state.queue.messages;
+      const queueUrl = origin + '/api/threads/' + thread.id + '/queue';
+      await rows.first().locator('.queue-send:enabled').waitFor();
+      for (const removed of [true, false]) {
+        const messageId = removed ? 'removed-row' : 'revised-row';
+        const original = { id: messageId, prompt: '等待确认的原稿', status: 'queued' };
+        const revision = messageId + '-old';
+        state.queue = { ...state.queue, revision, messages: [original, other] };
+        publish();
+        await rows.first().getByText(original.prompt, { exact: true }).waitFor();
+        const originalButton = await rows.first().locator('.queue-send').elementHandle();
+        const start = queueCalls().length;
+        state.timeoutQueueSend = true;
+        await originalButton.click();
+        await timeout.waitFor();
+        state.timeoutQueueSend = false;
+
+        // 先让隔离服务返回旧版，等实时快照接管重读后才向页面交付旧响应。
+        const held = Promise.withResolvers();
+        await page.route(queueUrl, route => held.resolve(route), { times: 1 });
+        await Promise.all([page.waitForRequest(queueUrl), timeout.getByRole('button', { name: '重新读取', exact: true }).click()]);
+        const read = await held.promise;
+        assert.equal(read.request().method(), 'GET');
+        const response = await read.fetch();
+        assert.ok(await originalButton.isDisabled());
+        await originalButton.click({ force: true });
+        const updated = { ...original, prompt: '实时换版后的正文' };
+        const liveRevision = messageId + '-live';
+        state.queue = { ...state.queue, revision: liveRevision, messages: removed ? [other] : [other, updated] };
+        publish();
+        await rows.first().getByText(other.prompt, { exact: true }).waitFor();
+        await read.fulfill({ response });
+        assert.equal(await read.request().response(), null, '实时快照中止旧版重读');
+        const expected = [['POST', { action: 'send', messageId, revision }], ['GET', null]];
+        assert.deepEqual(sendCalls(start), expected, '旧操作与迟到读取不能追加写入');
+        assert.ok(await rows.first().locator('.queue-send').evaluate((button, previous) => button !== previous && !button.disabled,
+          originalButton), '替补到首位的是另一条消息的可用入口');
+        if (removed) {
+          assert.equal(await originalButton.evaluate(button => button.isConnected), false, '原消息移除后旧入口与替补行脱离');
+          assert.equal(await rows.count(), 1);
+        } else {
+          // 同 ID 的按钮已移到新版行，此时手动点击应使用新版本。
+          const current = rows.filter({ hasText: updated.prompt }).locator('.queue-send');
+          assert.ok(await current.evaluate((button, previous) => button === previous, originalButton));
+          await current.click();
+          await current.waitFor({ state: 'detached' });
+          assert.deepEqual(sendCalls(start), [...expected, ['POST', { action: 'send', messageId, revision: liveRevision }]]);
+          assert.equal(state.turns.at(-1).items.at(-1).content[0].text, updated.prompt);
+        }
+        await originalButton.dispose();
+      }
       const field = page.getByRole('textbox', { name: '消息内容', exact: true });
       await field.fill('长按后立即发送');
       const before = state.calls.filter(call => call.path.endsWith('/messages')).length;

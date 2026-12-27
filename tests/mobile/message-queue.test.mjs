@@ -102,9 +102,45 @@ test('立即发送等待回执期间重复点击只提交一次，失败后保�
   assert.equal(calls.length, 1);
   pending.resolve(response({ message: '消息已发送，移除队列失败；再次操作只会重试移除。' }, 503));
   assert.equal(await sending, false);
+  assert.equal(calls.length, 1, '收到 503 回执后不自动重复提交');
   assert.deepEqual(queue.queue.value, original);
   assert.equal(queue.busy.value, false);
   assert.match(queue.error.value, /消息已发送/);
+});
+
+test('立即发送超时后清错或重读失败都不能重发，同版读取成功才允许手动重试', async t => {
+  const original = snapshot('r1', ['a', 'b']);
+  const writes = [];
+  let reads = 0;
+  const { queue } = fixture(t, async (_, options) => {
+    if (options.method === 'POST') {
+      writes.push(JSON.parse(options.body));
+      return writes.length === 1 ? response({ message: '超时' }, 408) : response(snapshot('r2', ['b']));
+    }
+    reads++;
+    return reads === 2 ? response({ message: '读取失败' }, 503) : response(original);
+  });
+  await setImmediate();
+  assert.equal(await queue.send('a'), false);
+  queue.acceptError(null, 'first');
+  assert.match(queue.error.value, /等待操作结果超时/);
+  assert.equal(await queue.send('a'), false);
+  const reading = queue.reload();
+  assert.equal(await queue.send('b'), false);
+  await reading;
+  assert.equal(queue.error.value, '读取失败');
+  assert.equal(await queue.send('a'), false);
+  assert.deepEqual(queue.queue.value, original);
+  await queue.reload();
+  assert.equal(queue.error.value, '');
+  assert.equal(writes.length, 1);
+  assert.equal(await queue.send('a'), true);
+  assert.deepEqual(writes, [
+    { action: 'send', messageId: 'a', revision: 'r1' },
+    { action: 'send', messageId: 'a', revision: 'r1' },
+  ]);
+  assert.equal(reads, 3);
+  assert.deepEqual(queue.queue.value, snapshot('r2', ['b']));
 });
 
 test('重连收到原生持久化队列后清除旧接口错误，不留下错误提示', async (t) => {

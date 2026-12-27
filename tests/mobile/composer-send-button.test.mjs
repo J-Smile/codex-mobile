@@ -1,0 +1,110 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { compileScript, parse } from '@vue/compiler-sfc';
+import ts from 'typescript';
+import * as vue from 'vue';
+
+const source = readFileSync(new URL('../../apps/mobile/src/features/composer/ComposerSendButton.vue', import.meta.url), 'utf8');
+const script = compileScript(parse(source).descriptor, { id: 'composer-send-button' }).content;
+const compiled = ts.transpileModule(script, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+}).outputText;
+
+function setupButton(t) {
+  const events = [];
+  const closeMenu = t.mock.fn();
+  const module = { exports: {} };
+  new Function('require', 'module', 'exports', 'window', compiled)(name => {
+    if (name === 'vue') return { ...vue, useId: () => 'send-test', onBeforeUnmount: vue.onScopeDispose };
+    if (name === './useComposerMenu') return { useComposerMenu: () => ({
+      showMenu() { events.push(['open']); }, closeMenu,
+    }) };
+    return {};
+  }, module, module.exports, { setTimeout, clearTimeout });
+  const props = vue.reactive({ choice: true, action: { kind: 'send', disabled: false } });
+  const scope = vue.effectScope();
+  t.after(() => scope.stop());
+  const button = scope.run(() => module.exports.default.setup(props, {
+    expose() {}, emit: (...args) => events.push(args),
+  }));
+  button.trigger.value = {};
+  return { button, props, events, closeMenu };
+}
+
+test('发送菜单打开后失去选择，旧的立即发送不改发普通消息，恢复后主动重选才发送', async t => {
+  const { button, props, events, closeMenu } = setupButton(t);
+  button.openChoices();
+  assert.deepEqual(events, [['open']]);
+
+  // 任务结束或开始停止时，仍有正文且普通发送可用，只有 choice 被撤回。
+  props.choice = false;
+  await vue.nextTick();
+  assert.equal(closeMenu.mock.callCount(), 1);
+  button.choose(true);
+  button.openChoices();
+  assert.deepEqual(events, [['open']]);
+
+  props.choice = true;
+  await vue.nextTick();
+  assert.deepEqual(events, [['open']]);
+  button.openChoices();
+  button.choose(true);
+  assert.deepEqual(events, [['open'], ['open'], ['send', true]]);
+});
+
+test('回前台核对时保留排队能力但禁用发送，旧菜单不投递，恢复后轻点才排队一次', async t => {
+  const { button, props, events, closeMenu } = setupButton(t);
+  button.openChoices();
+  assert.deepEqual(events, [['open']]);
+
+  // 同一聊天仍可选发送方式，核对期间只有 action.disabled 改变。
+  props.action.disabled = true;
+  await vue.nextTick();
+  assert.equal(closeMenu.mock.callCount(), 1);
+  button.choose(true);
+  button.openChoices();
+  assert.deepEqual(events, [['open']]);
+
+  props.action.disabled = false;
+  await vue.nextTick();
+  assert.deepEqual(events, [['open']]);
+  button.startPress({ button: 0, isPrimary: true, clientX: 20, clientY: 20 });
+  button.cancelTimer();
+  button.click({ detail: 1 });
+  assert.deepEqual(events, [['open'], ['send', false]]);
+});
+
+for (const { change, choice, kind, disabled } of [
+  { change: '失去发送选择', choice: false, kind: 'send', disabled: false },
+  { change: '切换为停止任务', choice: false, kind: 'stop', disabled: false },
+  { change: '短暂禁用后恢复', choice: true, kind: 'send', disabled: true },
+]) {
+  test(`按下 479ms 时${change}，松手无动作，再次轻点只执行一次当前操作`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { button, props, events } = setupButton(t);
+    const pointer = { button: 0, isPrimary: true, clientX: 20, clientY: 20 };
+    function release() {
+      button.cancelTimer();
+      button.click({ detail: 1 });
+    }
+
+    button.startPress(pointer);
+    t.mock.timers.tick(479);
+    props.choice = choice;
+    props.action = { kind, disabled };
+    await vue.nextTick();
+    if (disabled) {
+      // 在原定时器到期前重新可用，避免禁用判断掩盖未取消的长按。
+      props.action = { kind, disabled: false };
+      await vue.nextTick();
+      t.mock.timers.tick(1);
+    }
+    release();
+    assert.deepEqual(events, []);
+
+    button.startPress(pointer);
+    release();
+    assert.deepEqual(events, kind === 'stop' ? [['stop']] : [['send', false]]);
+  });
+}

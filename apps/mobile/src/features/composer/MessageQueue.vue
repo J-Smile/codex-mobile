@@ -145,11 +145,17 @@ const rows = computed(() => (props.queue?.messages || []).map(message => {
     if (lineBreak >= 0) summary = summary.slice(0, lineBreak) + '…';
   }
   return {
-    ...message, preview,
+    ...message, revision: props.queue!.revision, preview,
     summary: summary || (message.images?.length ? message.images.length + ' 张图像' : '附件消息'),
     thumbnailUrls: message.images?.slice(0, props.desktop ? 2 : 1).map(path => queueImageUrl(message.id, path)) ?? [],
   };
 }));
+function canSend(messageId: string) {
+  return !!props.capabilities?.queueStart && !locked.value && !queueBlocked.value && !props.actions.unconfirmedSends.has(messageId);
+}
+function send(message: (typeof rows.value)[number]) {
+  if (canSend(message.id)) return props.actions.send?.(message.id, message.revision);
+}
 function openMenu(messageId: string, event: MouseEvent) {
   const button = event.currentTarget as HTMLButtonElement;
   menuMessage.value = messageId;
@@ -190,7 +196,7 @@ function onMenuToggle() {
           <span v-if="message.attachmentCount && (!message.thumbnailUrls.length || desktop && message.attachmentCount > message.thumbnailUrls.length)" class="queued-attachment-count muted small">{{ message.attachmentCount }} 个附件</span>
         </div>
         <div class="queue-actions">
-          <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="locked || queueBlocked" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="actions.send?.(message.id)"><Send aria-hidden="true" /><span>立即发送</span></button>
+          <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="!canSend(message.id)" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="send(message)"><Send aria-hidden="true" /><span>立即发送</span></button>
           <button v-if="capabilities?.queueEdit" type="button" class="icon-button" :disabled="!canEdit" title="编辑消息" :aria-label="'编辑第 ' + (index + 1) + ' 条消息'" @click="edit(message)"><Pencil /></button>
           <button v-if="desktop || !capabilities?.queueEdit" type="button" class="icon-button" :disabled="locked || message.sending" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="actions.remove(message.id)"><Trash2 /></button>
           <button v-if="capabilities?.queueEdit || capabilities?.queueReorder && rows.length > 1" type="button" class="icon-button" :disabled="capabilities.queueEdit ? locked || message.sending : !canReorder" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><Ellipsis /></button>

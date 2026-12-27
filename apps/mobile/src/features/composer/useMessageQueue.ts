@@ -1,11 +1,12 @@
-import { onScopeDispose, ref, shallowRef, watch } from 'vue';
+import { onScopeDispose, reactive, ref, shallowRef, watch } from 'vue';
 import { ApiError, request, threadUrl } from '../../api.ts';
 
 import type { QueueSnapshot } from '../../types';
 
 export type QueueActions = {
   remove: (messageId: string) => Promise<boolean>;
-  send?: (messageId: string) => Promise<boolean>;
+  unconfirmedSends: ReadonlySet<string>;
+  send?: (messageId: string, revision: string) => Promise<boolean>;
   edit?: (messageId: string, prompt: string, revision: string) => Promise<boolean>;
   reorder?: (messageIds: string[], revision: string) => Promise<boolean>;
 };
@@ -13,27 +14,36 @@ type QueueChange = { action: 'delete' | 'send'; messageId: string }
   | { action: 'edit'; messageId: string; prompt: string }
   | { action: 'reorder'; messageIds: string[] };
 
+const operationTimeout = '等待操作结果超时，请刷新队列确认是否已生效。';
+
 export function useMessageQueue(options: { threadId: () => string; authenticated: () => boolean }) {
   const queue = shallowRef<QueueSnapshot | null>(null);
   const loading = ref(false);
   const busy = ref(false);
   const error = ref('');
+  const unconfirmedSends = reactive(new Set<string>());
   let generation = 0;
   let reader: AbortController | undefined;
   let writer: AbortController | undefined;
+
+  function pendingSendError() {
+    return unconfirmedSends.size ? operationTimeout : '';
+  }
 
   function acceptSnapshot(snapshot: QueueSnapshot | null, threadId = options.threadId()) {
     if (threadId !== options.threadId() || !options.authenticated()) return;
     reader?.abort();
     reader = undefined;
+    // 连接换代的 null 只撤下旧列表，不能确认上次发送结果。
+    if (snapshot) unconfirmedSends.clear();
     queue.value = snapshot;
     loading.value = false;
-    error.value = '';
+    error.value = pendingSendError();
   }
 
   function acceptError(message: string | null, threadId = options.threadId()) {
     if (threadId !== options.threadId() || !options.authenticated()) return;
-    error.value = message || '';
+    error.value = message || pendingSendError();
   }
 
   async function reload() {
@@ -83,7 +93,8 @@ export function useMessageQueue(options: { threadId: () => string; authenticated
     } catch (failure) {
       if (current !== generation) return false;
       if (failure instanceof ApiError && failure.status === 408) {
-        error.value = '等待操作结果超时，请刷新队列确认是否已生效。';
+        if (action.action === 'send') unconfirmedSends.add(action.messageId);
+        error.value = operationTimeout;
         return false;
       }
       if (failure instanceof ApiError && failure.status === 409) await reload();
@@ -98,7 +109,13 @@ export function useMessageQueue(options: { threadId: () => string; authenticated
   function remove(messageId: string) {
     return change({ action: 'delete', messageId });
   }
-  function send(messageId: string) { return change({ action: 'send', messageId }); }
+  async function send(messageId: string, revision = queue.value?.revision) {
+    const snapshot = queue.value;
+    if (!snapshot || loading.value || unconfirmedSends.has(messageId)) return false;
+    // 旧按钮不能借用刷新后同一 ID 的新版内容。
+    if (revision !== snapshot.revision || !snapshot.messages.some(message => message.id === messageId)) return false;
+    return change({ action: 'send', messageId });
+  }
   function edit(messageId: string, prompt: string, revision: string) { return change({ action: 'edit', messageId, prompt }, revision); }
   function reorder(messageIds: string[], revision: string) { return change({ action: 'reorder', messageIds }, revision); }
 
@@ -108,6 +125,7 @@ export function useMessageQueue(options: { threadId: () => string; authenticated
     writer?.abort();
     reader = undefined;
     writer = undefined;
+    unconfirmedSends.clear();
     queue.value = null;
     loading.value = false;
     busy.value = false;
@@ -115,5 +133,5 @@ export function useMessageQueue(options: { threadId: () => string; authenticated
     void reload();
   }, { immediate: true });
   onScopeDispose(() => { generation++; reader?.abort(); writer?.abort(); });
-  return { queue, loading, busy, error, acceptSnapshot, acceptError, reload, remove, send, edit, reorder };
+  return { queue, loading, busy, error, unconfirmedSends, acceptSnapshot, acceptError, reload, remove, send, edit, reorder };
 }
