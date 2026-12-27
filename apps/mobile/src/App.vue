@@ -2399,7 +2399,7 @@ async function openDesktop() {
   try {
     const result = await request<{ ok: boolean }>(threadUrl(threadId, 'open'), { method: 'POST', body: '{}' });
     if (!result.ok) throw new Error('官方桌面尚未确认打开此对话，请在电脑核对。');
-    if (selectedId.value === threadId) notice.value = '已在电脑上打开此对话';
+    if (selectedId.value === threadId) notice.value = '电脑已接受打开对话的请求。';
   } catch (failure) { if (selectedId.value === threadId) error.value = (failure as Error).message; }
 }
 

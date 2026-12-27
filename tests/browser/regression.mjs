@@ -983,7 +983,7 @@ async function verifySubmission(page) {
       if (scenario.desktopNavigation) {
         await input.fill('打开桌面不清草稿');
         await openDesktop.click();
-        await page.getByText('已在电脑上打开此对话', { exact: true }).waitFor();
+        await page.getByText('电脑已接受打开对话的请求。', { exact: true }).waitFor();
         assert.equal(await input.innerText(), '打开桌面不清草稿');
         const opens = calls.filter(call => call.scenario === scenario.name && call.viewport === scenario.width && call.path.endsWith('/open'));
         assert.equal(opens.length, 1);

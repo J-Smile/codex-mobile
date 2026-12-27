@@ -160,7 +160,7 @@ test('桌面导航独立于全局目录能力，失败与切聊天不误报打�
   const confirmed = f.openDesktop();
   resolve({ ok: true });
   await confirmed;
-  assert.equal(f.notice.value, '已在电脑上打开此对话');
+  assert.equal(f.notice.value, '电脑已接受打开对话的请求。');
   assert.equal(f.error.value, '');
   const unconfirmed = f.openDesktop();
   assert.equal(f.notice.value, '');
