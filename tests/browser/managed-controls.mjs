@@ -1637,6 +1637,7 @@ try {
       state.interactions = []; publish();
       await page.locator('.pending-interactions').waitFor({ state: 'hidden' });
       await composer.fill('');
+      const delegationDraft = await composer.innerText();
       result.ids.push('INTERACT-010', 'INTERACT-011', 'INTERACT-012');
       state.turns = []; state.interactions = []; publish();
       const menu = async () => {
@@ -1721,6 +1722,28 @@ try {
         await menu();
         await page.getByRole('menuitem', { name: '交给子智能体', exact: true }).click();
       };
+      const keyboardDelegationStart = state.calls.length;
+      await menu();
+      const delegationMenuItem = page.getByRole('menuitem', { name: '交给子智能体', exact: true });
+      await delegationMenuItem.focus();
+      await page.keyboard.down('Enter');
+      try {
+        await taskField.and(page.locator(':focus')).waitFor();
+        const initialTask = await taskField.inputValue();
+        assert.equal(initialTask, delegationDraft, '打开委派后任务正文沿用进入前主稿');
+        await page.keyboard.down('Enter');
+        assert.equal(await taskField.inputValue(), initialTask, '打开委派后原 Enter 的重复键不改任务正文');
+      } finally {
+        await page.keyboard.up('Enter');
+      }
+      const beforeNewline = await taskField.inputValue();
+      await page.keyboard.press('Enter');
+      assert.equal(await taskField.inputValue(), beforeNewline + '\n', '松开后再按 Enter 可在任务正文换行');
+      await page.keyboard.press('Escape');
+      await delegationSheet.waitFor({ state: 'hidden' });
+      assert.equal(await composer.innerText(), delegationDraft, '关闭委派不改主稿');
+      assert.equal(state.calls.slice(keyboardDelegationStart).filter(call => call.method === 'POST' && call.path.endsWith('/messages')).length, 0,
+        '键盘打开委派场景不提交任务');
       const parentMessages = '/api/threads/managed-created-goal/messages';
       const queueBeforeDelegation = state.queue;
       const executorName = '检查' + 'LongExecutor'.repeat(16);
