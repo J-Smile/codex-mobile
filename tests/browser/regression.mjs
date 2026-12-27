@@ -2258,7 +2258,14 @@ try {
         await page.getByRole('button', {name:'查看来源 · 消息'}).click();
         await page.getByRole('button', {name:'回到刚才'}).click();
         const draft = '缩放窗口后仍保留这份草稿';
+        // 末尾的光标占位 BR 会影响 innerText，分别核对正文文本和实际写入的草稿。
+        async function verifyPanelDraft(expected, message) {
+          const saved = await page.evaluate(id => JSON.parse(sessionStorage.getItem('codex-mobile-drafts'))[id], source.id);
+          assert.equal(saved, expected, message + '，保存的草稿须逐字一致');
+          assert.equal(await input.textContent(), expected, message + '，编辑框正文须逐字一致');
+        }
         await input.fill(draft);
+        await verifyPanelDraft(draft, '缩窗前已写入草稿');
         const navigation = actions.getByRole('menuitem', { name: '在电脑上打开' });
         const setDesktopNavigation = async enabled => {
           const snapshot = scenario.desktopSnapshot;
@@ -2285,7 +2292,7 @@ try {
         await setDesktopNavigation(true);
         assert.ok(await input.evaluate(el => el === document.activeElement), '恢复导航不抢输入框焦点');
         assert.equal(await dockedPanel.evaluate(panel => panel.scrollTop), panelScroll, '恢复导航不重置常驻面板阅读位置');
-        assert.equal(await input.innerText(), draft);
+        await verifyPanelDraft(draft, '恢复导航后保留草稿');
         await page.setViewportSize(viewport);
 
         await navigation.focus();
@@ -2306,7 +2313,7 @@ try {
         await verifyShortMenuSwitch(page, trigger);
         await page.setViewportSize(viewport);
         await actions.waitFor();
-        assert.equal(await input.evaluate(element => element.textContent?.replace(/\n$/, '')), draft);
+        await verifyPanelDraft(draft, '恢复常驻面板后保留草稿');
         await page.setViewportSize({ width: 1179, height: 210 });
         await actions.waitFor({ state: 'hidden' });
         await trigger.press('Enter');
@@ -2324,7 +2331,7 @@ try {
         await page.keyboard.press('Escape');
         await actions.waitFor({ state: 'hidden' });
         assert.ok(await trigger.evaluate(button => button === document.activeElement), '短窗 Escape 后焦点回到对话更多操作');
-        assert.equal(await input.innerText(), draft, '关闭短窗对话菜单后保留草稿');
+        await verifyPanelDraft(draft, '关闭短窗对话菜单后保留草稿');
 
         // 用当前焦点重开菜单，避免 locator.press 自动回焦掩盖缩放时的焦点丢失。
         const backdrop = page.locator('.composer-menu-backdrop');
@@ -2356,7 +2363,7 @@ try {
         await backdrop.waitFor({ state: 'detached' });
         assert.ok(await expandPanel.evaluate(button => button === document.activeElement), '恢复已收起的宽窗布局时回焦到可用入口');
         assert.equal(await expandPanel.getAttribute('aria-expanded'), 'false');
-        assert.equal(await input.innerText(), draft, '来回跨过分栏宽度时保留输入');
+        await verifyPanelDraft(draft, '来回跨过分栏宽度时保留输入');
         const multiline = '检查'.repeat(49);
         await input.fill(multiline);
         await expandPanel.click();
@@ -2364,7 +2371,7 @@ try {
           const editor = document.querySelector('.composer-input');
           return editor.clientHeight + 1 >= Math.min(editor.scrollHeight, parseFloat(getComputedStyle(editor).maxHeight));
         });
-        assert.equal(await input.evaluate(element => element.textContent?.replace(/\n$/, '')), multiline, '分栏变窄后显示换行的草稿');
+        await verifyPanelDraft(multiline, '分栏变窄后显示换行的草稿');
         await input.click();
         await page.setViewportSize({ width: 1179, height: viewport.height });
         await actions.waitFor({ state: 'hidden' });
@@ -2372,7 +2379,7 @@ try {
         await page.setViewportSize(viewport);
         await actions.waitFor();
         assert.ok(await input.evaluate(el => el === document.activeElement), '恢复常驻面板后仍可继续输入');
-        assert.equal(await input.evaluate(el => el.textContent?.replace(/\n$/, '')), multiline, '跨分栏宽度保留换行草稿');
+        await verifyPanelDraft(multiline, '跨分栏宽度保留换行草稿');
         await input.fill('');
       }
       const unopenedRows = page.locator('.navigation-pane .thread-button').filter({ hasText: referencedChat.title });
