@@ -2296,13 +2296,17 @@ try {
         await page.getByRole('button', {name:'查看来源 · 消息'}).click();
         await page.getByRole('button', {name:'回到刚才'}).click();
         const draft = '缩放窗口后仍保留这份草稿';
-        // 末尾的光标占位 BR 会影响 innerText，分别核对正文文本和实际写入的草稿。
         async function verifyPanelDraft(expected, message) {
           const saved = await page.evaluate(id => JSON.parse(sessionStorage.getItem('codex-mobile-drafts'))[id], source.id);
           assert.equal(saved, expected, message + '，保存的草稿须逐字一致');
           assert.equal(await input.textContent(), expected, message + '，编辑框正文须逐字一致');
         }
-        await input.fill(draft);
+        // 引用末尾有两个真实换行。先用键盘清空并核实，再输入缩窗用的单行草稿。
+        await verifyPanelDraft('已有草稿\n\n> 消息 · 轮次 desktop-turn · 记录 desktop-user\n> 检查项目首页的构建结果。\n\n', '替换前保留引用和末尾空行');
+        await input.press('ControlOrMeta+a');
+        await page.keyboard.press('Backspace');
+        await verifyPanelDraft('', '全选删除后草稿已清空');
+        await page.keyboard.insertText(draft);
         await verifyPanelDraft(draft, '缩窗前已写入草稿');
         const navigation = actions.getByRole('menuitem', { name: '在电脑上打开' });
         const setDesktopNavigation = async enabled => {
