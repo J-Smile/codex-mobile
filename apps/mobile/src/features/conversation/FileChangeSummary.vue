@@ -8,7 +8,14 @@ import type { ThreadItem } from '../../types';
 
 const props = defineProps<{ items: ThreadItem[]; turnId: string; threadId: string; theme: 'dark' | 'light'; cwd?: string; compact?: boolean }>();
 const emit = defineEmits<{ 'open-link': [event: MouseEvent] }>();
-const files = computed(() => turnFileChanges(props.items));
+// 正文追加会替换整轮数组，桌面运行中摘要只随编辑条目的引用或顺序变化。
+const fileItems = computed<ThreadItem[]>(previous => {
+  if (!props.compact) return props.items;
+  const edits = props.items.filter(item => item.type === 'fileChange');
+  return previous && edits.length === previous.length && edits.every((edit, index) => edit === previous[index])
+    ? previous : edits;
+});
+const files = computed(() => turnFileChanges(fileItems.value));
 const showAll = useConversationDisclosure(() => JSON.stringify([props.threadId, props.turnId, 'changed-files']));
 const summaryOpen = ref(false);
 const contentId = useId();

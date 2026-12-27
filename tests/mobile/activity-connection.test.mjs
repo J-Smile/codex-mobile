@@ -179,6 +179,15 @@ test('执行中的文件摘要按更正后的条目顺序展开，同路径新�
   const first = ['first', path, 'first', '+first'];
   const second = ['second', path, 'second', '+second'];
   assert.deepEqual(expandedItems(), [first, second]);
+  const summary = app.files.value;
+  await update(['first', 'second', 'other', 'answer'], { id: 'answer', type: 'agentMessage', text: '' });
+  for (const [offset, text] of ['正', '文'].entries()) {
+    const [next] = mergeStreamUpdate([{ ...turn, items: props.items }], {
+      textAppends: [{ turnId: turn.id, itemId: 'answer', offset, text }],
+    });
+    props.items = next.items;
+    assert.equal(app.files.value, summary, '连续追加正文时复用编辑摘要');
+  }
   await update(['other', 'second', 'first']);
   assert.deepEqual(expandedItems(), [second, first]);
   assert.deepEqual(app.files.value.map(file => [file.path, file.additions, file.deletions]), [
@@ -187,6 +196,8 @@ test('执行中的文件摘要按更正后的条目顺序展开，同路径新�
   await update(['other', 'second']);
   assert.deepEqual(expandedItems(), [second]);
   assert.deepEqual(app.counts.value, { additions: 4, deletions: 2 });
+  await update(['other', 'second'], edit('second', 6));
+  assert.deepEqual(app.counts.value, { additions: 7, deletions: 2 }, '同 ID 同路径换版仍重算增删');
   await update(['other', 'new'], edit('new', 7));
   assert.deepEqual(expandedItems(), [['new', path, 'new', '+new']]);
   assert.deepEqual(app.counts.value, { additions: 8, deletions: 2 });
