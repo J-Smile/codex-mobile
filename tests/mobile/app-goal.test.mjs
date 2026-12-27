@@ -26,7 +26,7 @@ function fixture(t, { desktopWorkspace = false, coarse = true } = {}) {
     goalOpen: ref(false), contextOpen: ref(false), contextSearchFirst: ref(true), delegationOpen: ref(false),
     canRestorePanelFocus: t.mock.fn(() => true), restoreComposerFocus: t.mock.fn(),
     sending: ref(false), resuming: ref(false), imagesUploading: ref(false), imageErrors: ref(false), composerMenu: ref(false),
-    draftText: ref('@'), composer: ref(null), composerPlus: ref(null), voice: { clear() {}, busy: ref(false) },
+    draftText: ref(''), composer: ref(null), composerPlus: ref(null), voice: { clear() {}, busy: ref(false) },
     shortcuts: { input: t.mock.fn() },
     newChat: ref(false), draftKey: ref('chat'), hasMessage: ref(true), resumableTurn: ref(),
     draftImages: ref([]), firstTurnPending: ref(false), delegationError: ref(''),
@@ -59,7 +59,7 @@ test('触屏上下文菜单先点选已有候选，键入 @、仅支持查询或
   assert.equal(plusFocused, 1);
   let editorSynced = 0;
   mobile.composer.value = { selectionStart: () => 1, sync: () => { editorSynced++; } };
-  mobile.onComposerInput({ data: '@', isComposing: false });
+  mobile.onComposerInput('@', { data: '@', isComposing: false });
   assert.equal(mobile.contextSearchFirst.value, true);
   assert.equal(mobile.draftText.value, '');
   await nextTick();
@@ -83,13 +83,16 @@ test('普通网页只在键入 @ 时定位上下文，桌面仍按当前光标�
   const selectionStart = t.mock.fn(() => prefix.length + 1);
   const setCaret = t.mock.fn();
   web.composer.value = { selectionStart, setCaret, sync() {} };
-  for (const event of [{ data: '字' }, { data: null }, { data: '@', isComposing: true }]) {
-    web.draftText.value = prefix + (event.data ?? '') + '后文';
-    web.onComposerInput(event);
+  for (const event of [{ data: '@', isComposing: true }, { data: null }, { data: '字' }]) {
+    web.onComposerInput(prefix + (event.data ?? '') + '后文', event);
   }
   assert.equal(selectionStart.mock.callCount(), 0);
   assert.equal(web.contextOpen.value, false);
-  web.onComposerInput({ data: '@' });
+  const saved = [];
+  const stop = watch(web.draftText, value => saved.push(value), { flush: 'sync' });
+  web.onComposerInput(prefix + '@后文', { data: '@' });
+  stop();
+  assert.deepEqual(saved, [prefix + '后文']);
   await nextTick();
   assert.equal(selectionStart.mock.callCount(), 1);
   assert.equal(web.draftText.value, prefix + '后文');
@@ -99,27 +102,30 @@ test('普通网页只在键入 @ 时定位上下文，桌面仍按当前光标�
   web.finishContextClose();
   assert.equal(web.restoreComposerFocus.mock.callCount(), 1);
   assert.deepEqual(setCaret.mock.calls.map(call => call.arguments), [[prefix.length]]);
-  web.draftText.value = prefix + 'a@example.test';
   selectionStart.mock.mockImplementation(() => prefix.length + 2);
-  web.onComposerInput({ data: '@' });
+  web.onComposerInput(prefix + 'a@example.test', { data: '@' });
   assert.equal(web.contextOpen.value, false);
   assert.equal(web.draftText.value, prefix + 'a@example.test');
 
   const desktop = fixture(t, { desktopWorkspace: true });
-  desktop.draftText.value = '@文 后文';
+  desktop.capabilities.value = { contextReferences: true };
+  desktop.composer.value = { selectionStart: () => 1 };
+  desktop.onComposerInput('@ 后文', { data: '@' });
+  assert.equal(desktop.draftText.value, '@ 后文');
   desktop.composer.value = { selectionStart: () => 2 };
-  desktop.onComposerInput({ data: '文' });
-  assert.deepEqual(desktop.shortcuts.input.mock.calls.map(call => call.arguments), [[2]]);
+  desktop.onComposerInput('@文 后文', { data: '文' });
+  assert.equal(desktop.draftText.value, '@文 后文');
+  assert.equal(desktop.contextOpen.value, false);
+  assert.deepEqual(desktop.shortcuts.input.mock.calls.map(call => call.arguments), [[1], [2]]);
 });
 
 test('句中 @ 选择期间切换草稿、改写正文或移焦后不恢复旧插入点', async t => {
   for (const change of ['切换草稿', '改写正文', '移焦']) {
     const mobile = fixture(t);
     mobile.capabilities.value = { contextReferences: true };
-    mobile.draftText.value = '对比 @后文';
     const setCaret = t.mock.fn();
     mobile.composer.value = { selectionStart: () => 4, setCaret, sync() {} };
-    mobile.onComposerInput({ data: '@' });
+    mobile.onComposerInput('对比 @后文', { data: '@' });
     await nextTick();
     assert.equal(mobile.contextOpen.value, true);
     if (change === '切换草稿') mobile.draftKey.value = 'other';
@@ -148,7 +154,7 @@ test('即使残留实时连接状态，停止、委派、目标和工具入口�
   await f.delegate({ prompt: '不要发送', mode: 'now' });
   f.openDelegation(); f.openGoal(); f.openContext();
   await f.openDesktop();
-  f.onComposerInput({ data: '@', isComposing: false });
+  f.onComposerInput('@', { data: '@', isComposing: false });
   assert.equal(f.request.mock.callCount(), 0);
   assert.equal(f.sendMessage.mock.callCount(), 0);
   assert.equal(f.goalOpen.value, false);

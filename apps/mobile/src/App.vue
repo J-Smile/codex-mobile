@@ -2336,23 +2336,21 @@ function markDraftEdited(key = draftKey.value) {
   draftEdits.set(key, Symbol());
 }
 
-function onComposerInput(event: Event) {
-  voice.clear();
-  const input = event as InputEvent;
-  // 手机和普通网页仅在输入 @ 时定位，避免每次编辑都复制光标前的多行内容。
-  if (!props.desktopWorkspace && (input.data !== '@' || input.isComposing)) return;
-  const text = draftText.value;
+function onComposerInput(text: string, input: InputEvent) {
   const editor = composer.value;
-  const caret = editor?.selectionStart() ?? text.length;
+  let trigger: number | undefined;
+  if (!props.desktopWorkspace && input.data === '@' && !input.isComposing
+    && (capabilities.value.contextReferences || capabilities.value.catalog)) {
+    const offset = (editor?.selectionStart(text.length) ?? text.length) - 1;
+    if (text[offset] === '@' && (offset === 0 || /\s/.test(text.charAt(offset - 1)))) trigger = offset;
+  }
+  // 只写最终正文。即使消费 @ 后内容没变，也要通过草稿赋值更新编辑标记。
+  draftText.value = trigger === undefined ? text : text.slice(0, trigger) + text.slice(trigger + 1);
+  voice.clear();
   if (props.desktopWorkspace) {
     composerMenu.value = false;
-    shortcuts.input(caret);
-    return;
-  }
-  const trigger = caret - 1;
-  if ((capabilities.value.contextReferences || capabilities.value.catalog)
-    && text[trigger] === '@' && (trigger === 0 || /\s/.test(text.charAt(trigger - 1)))) {
-    draftText.value = text.slice(0, trigger) + text.slice(caret);
+    shortcuts.input(editor?.selectionStart(text.length) ?? text.length);
+  } else if (trigger !== undefined) {
     // 同一帧消费触发符时，Vue 可能看到的是和上次相同的输入属性。
     void nextTick(() => editor?.sync());
     openContext(true, trigger);
@@ -2913,10 +2911,10 @@ onUnmounted(() => {
             <div v-if="quoteSources.length" class="composer-contexts" aria-label="引用来源">
               <button v-for="(source, i) in quoteSources" :key="i" class="quote-source" type="button" :title="source.label" @click="showSource(source)">查看来源 · {{ source.label }}</button>
             </div>
-            <PlainTextInput :key="draftKey" ref="composer" v-model="draftText" class="composer-input" multiline :placeholder="composerPlaceholder" aria-label="消息内容"
+            <PlainTextInput :key="draftKey" ref="composer" :model-value="draftText" class="composer-input" multiline :placeholder="composerPlaceholder" aria-label="消息内容"
               :aria-controls="inline && contextPicker ? contextPicker.titleId + '-results' : undefined"
               :aria-activedescendant="inline ? contextPicker?.activeOption : undefined" :aria-autocomplete="desktopWorkspace ? 'list' : undefined"
-              @blur="shortcuts.dismiss" @click="shortcuts.dismiss(); voice.clear(); composer?.focus()" @focus="voice.cancel" @beforeinput="voice.clear" @compositionstart="voice.clear(); markDraftEdited()" @paste="pasteImages" @input="onComposerInput" @keydown="onKeydown" />
+              @blur="shortcuts.dismiss" @click="shortcuts.dismiss(); voice.clear(); composer?.focus()" @focus="voice.cancel" @beforeinput="voice.clear" @compositionstart="voice.clear(); markDraftEdited()" @paste="pasteImages" @update:model-value="onComposerInput" @keydown="onKeydown" />
             <p v-if="attachments.error.value || imageErrors" class="image-upload-error" role="alert">{{ attachments.error.value || '有图片尚未上传，请重试或移除后发送。' }}</p>
             <div v-if="voiceNotice" :class="['voice-notice', { 'voice-error': !!voice.error.value }]" role="status"><span v-if="voice.busy.value" class="voice-dot"></span><span>{{ voiceNotice }}</span><button v-if="voice.error.value" type="button" class="voice-dismiss" aria-label="关闭语音提示" @click="voice.error.value = ''"><Close /></button></div>
           </div>

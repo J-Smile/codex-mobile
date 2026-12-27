@@ -4,8 +4,7 @@ import { editorText } from './plainText';
 
 const props = defineProps<{ modelValue: string; placeholder?: string; multiline?: boolean }>();
 const emit = defineEmits<{
-  'update:modelValue': [value: string];
-  input: [event: InputEvent];
+  'update:modelValue': [value: string, event: InputEvent];
   paste: [event: ClipboardEvent];
 }>();
 const element = ref<HTMLDivElement>();
@@ -28,8 +27,7 @@ function onInput(event: Event) {
   const value = text();
   empty.value = !value;
   if (composing || (event as InputEvent).isComposing) return;
-  emit('update:modelValue', value);
-  emit('input', event as InputEvent);
+  emit('update:modelValue', value, event as InputEvent);
 }
 
 function onCompositionEnd(event: CompositionEvent) {
@@ -62,11 +60,11 @@ function onBeforeInput(event: InputEvent) {
   }
 }
 
-function selectionStart() {
+function selectionStart(textLength?: number) {
   const field = element.value;
   const selection = window.getSelection();
   const node = selection?.focusNode;
-  if (!field || !selection?.rangeCount || !node || !field.contains(node)) return text().length;
+  if (!field || !selection?.rangeCount || !node || !field.contains(node)) return textLength ?? text().length;
   const offset = selection.focusOffset;
   if (node instanceof Text && node === field.firstChild && !node.nextSibling) {
     // Text 偏移和字符串长度都按 UTF-16 计，只有完整落在光标前的 CRLF 会缩短前缀。

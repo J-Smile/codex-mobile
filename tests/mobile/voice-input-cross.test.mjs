@@ -835,7 +835,7 @@ test('旧发送回执先清稿时首个非空识别另起新稿，后续补全�
 const plainInput = readFileSync(new URL('../../apps/mobile/src/features/composer/PlainTextInput.vue', import.meta.url), 'utf8');
 const editorScript = setupScript(plainInput);
 const editorSource = selectScript(editorScript, ['composing'], ['text', 'onInput', 'onCompositionEnd']);
-const inputHandler = composerTag.match(/@input="(\w+)"/)[1];
+const inputHandler = composerTag.match(/@update:model-value="(\w+)"/)[1];
 const pageInput = selectScript(appScript, [], [inputHandler]);
 const editorStart = plainInput.match(/@compositionstart="([^"]+)"/)[1];
 const composerStart = composerTag.match(/@compositionstart="([^"]+)"/)[1];
@@ -845,21 +845,37 @@ function editFixture(t) {
   const { voice, draftText, markDraftEdited } = speech;
   const field = { textContent: '' };
   const onComposerInput = vm.runInNewContext(pageInput + '\n' + inputHandler, {
-    voice, draftText, composer: ref(), props: { desktopWorkspace: false }, capabilities: ref({}),
+    voice, draftText, composer: ref(), props: { desktopWorkspace: false }, capabilities: ref({ contextReferences: true }),
+    nextTick, openContext: t.mock.fn(),
   });
   const editor = vm.runInNewContext(editorSource + `
     ({ onInput, onCompositionEnd, onCompositionStart() { ${editorStart}; ${composerStart} } })`, {
     element: shallowRef(field), empty: ref(false), props: { multiline: true }, voice, markDraftEdited,
-    emit(event, value) {
-      if (event === 'update:modelValue') draftText.value = value;
-      if (event === 'input') {
-        assert.equal(draftText.value, field.textContent);
-        onComposerInput(value);
-      }
+    emit(event, value, input) {
+      assert.equal(event, 'update:modelValue');
+      onComposerInput(value, input);
     },
   });
   return { ...speech, editor, field };
 }
+
+test('消费 @ 只保存带引用的最终正文，正文未变时旧发送回执也不能清稿', t => {
+  const contexts = [{ mention: '[引用](plugin://context)' }];
+  const expected = composeDraftContext(contexts, '引用前 ');
+  for (const original of [composeDraftContext(contexts, '旧稿'), expected]) {
+    const { fullDraft, captureDraft, clearSubmittedDraft, editor, field } = editFixture(t);
+    fullDraft.value = original;
+    const sent = captureDraft([]);
+    const saved = [];
+    const stop = watch(fullDraft, value => saved.push(value), { flush: 'sync' });
+    field.textContent = '引用前 @';
+    editor.onInput({ data: '@', isComposing: false });
+    stop();
+    assert.deepEqual(saved, original === expected ? [] : [expected]);
+    clearSubmittedDraft(sent);
+    assert.equal(fullDraft.value, expected);
+  }
+});
 
 test('仅收到 input 时先更新草稿再取消语音，迟到回调不能覆盖手动输入', t => {
   const { voice, instances, writes, draft, editor, field } = editFixture(t);
@@ -871,7 +887,9 @@ test('仅收到 input 时先更新草稿再取消语音，迟到回调不能覆�
   const lateEnd = recognition.onend;
   const lateError = recognition.onerror;
   field.textContent = draft() + '手动输入';
+  const stop = watch(voice.busy, busy => { if (!busy) assert.equal(draft(), field.textContent); }, { flush: 'sync' });
   editor.onInput({ data: '手动输入', isComposing: false });
+  stop();
   lateResult({ results: [[{ transcript: '迟到语音' }]] });
   lateEnd();
   lateError({ error: 'network' });
