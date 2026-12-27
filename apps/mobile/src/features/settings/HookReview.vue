@@ -28,7 +28,6 @@ const desktopButton = ref<HTMLButtonElement>();
 let opener: HTMLButtonElement | undefined;
 let controller: AbortController | undefined;
 let desktopController: AbortController | undefined;
-let desktopNavigationComplete = false;
 
 // 摘要和原配置一起释放，退场后无需再次渲染才能清理。
 function prepareReview(result: HookReviewData) {
@@ -48,7 +47,8 @@ function prepareReview(result: HookReviewData) {
 }
 
 function revealDesktopButton() {
-  if (desktopNavigationComplete && open.value && desktopButton.value?.matches(':focus')) desktopButton.value.scrollIntoView({ block: 'nearest' });
+  // 键盘可在配置返回前移到审阅按钮。导航在途时由导航结束统一校正。
+  if (open.value && !openingDesktop.value && desktopButton.value?.matches(':focus')) desktopButton.value.scrollIntoView({ block: 'nearest' });
 }
 
 async function load() {
@@ -83,7 +83,6 @@ function clearDesktopFeedback() {
   openingDesktop.value = false;
   openedDesktop.value = false;
   desktopError.value = '';
-  desktopNavigationComplete = false;
 }
 watch(() => props.desktopSupported, supported => {
   if (supported || !open.value) return;
@@ -133,7 +132,6 @@ async function openDesktop() {
   openingDesktop.value = true;
   openedDesktop.value = false;
   desktopError.value = '';
-  desktopNavigationComplete = false;
   try {
     const result = await request<{ ok: boolean }>(threadUrl(threadId, 'open'), { method: 'POST', signal: pending.signal });
     if (!result.ok) throw new Error('官方桌面尚未确认打开此对话，请在电脑核对。');
@@ -142,9 +140,8 @@ async function openDesktop() {
   finally {
     if (!pending.signal.aborted) {
       openingDesktop.value = false;
-      desktopNavigationComplete = true;
       await nextTick();
-      revealDesktopButton();
+      if (!pending.signal.aborted) revealDesktopButton();
     }
   }
 }

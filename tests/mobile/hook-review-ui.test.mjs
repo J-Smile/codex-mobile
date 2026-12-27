@@ -175,11 +175,12 @@ test('多份同名配置只格式化展开过的长命令，换序重开和导�
 test('在电脑审阅等待时阻止重复请求，失败后保留重试位置，已移走焦点时不滚动', async t => {
   let pending = Promise.withResolvers();
   const { app, show, calls, render } = fixture(t, async url => url.endsWith('/hooks') ? configuration : pending.promise);
-  let focused = true;
+  let focused = false;
   const scrolls = [];
   app.desktopButton.value = { matches: selector => focused && selector === ':focus', scrollIntoView: options => scrolls.push(options) };
   show();
   await setImmediate();
+  focused = true;
   const opening = app.openDesktop();
   await app.openDesktop();
   assert.match(await render(), /aria-disabled="true"[^>]*>.*正在打开…/s);
@@ -547,6 +548,54 @@ test('重读部分失败的配置时保留可用详情，失败再试只替换�
   app.showConfig(next.source, { currentTarget: { open: true } });
   assert.match(await render(), /new-command/);
   assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open', 'hooks', 'hooks']);
+});
+
+test('未发起导航时，重读失败保留新展开的详情，只有聚焦审阅按钮才校正其位置', async t => {
+  const source = { label: '项目 Hooks', path: '/fixture/hooks.json', config: { command: 'available' } };
+  let result = { ...configuration, sources: [source], issues: [{ path: '/fixture/broken.json', message: '无法读取' }] };
+  const { app, show, render, calls } = fixture(t, () => result);
+  show();
+  await setImmediate();
+  let target;
+  const scrolls = [];
+  app.closeButton.value = { focus() { target = '关闭'; } };
+  app.sourceList.value = { matches: selector => selector === ':focus-within' && target === '详情' };
+  app.desktopButton.value = {
+    matches: selector => selector === ':focus' && target === '审阅',
+    scrollIntoView: options => scrolls.push(options),
+  };
+
+  const first = Promise.withResolvers();
+  result = first.promise;
+  const reading = app.load();
+  assert.equal(target, '关闭');
+  app.showConfig(source, { currentTarget: { open: true } });
+  target = '详情';
+  assert.match(await render(), /正在读取 Hooks 配置.*available/s);
+  first.reject(new Error('配置读取超时'));
+  await reading;
+  assert.match(await render(), /available.*配置读取超时.*仍显示上次读取的结果/s);
+  assert.equal(target, '详情');
+  assert.deepEqual(scrolls, []);
+
+  const second = Promise.withResolvers();
+  result = second.promise;
+  const retry = app.load();
+  target = '审阅';
+  second.reject(new Error('连接中断'));
+  await retry;
+  assert.match(await render(), /available.*连接中断.*重新读取配置/s);
+  assert.equal(target, '审阅');
+  assert.deepEqual(scrolls, [{ block: 'nearest' }]);
+
+  result = { ...configuration, sources: [source, { ...source, path: '/fixture/other/hooks.json' }] };
+  const recovery = app.load();
+  target = '审阅';
+  await recovery;
+  assert.equal(target, '审阅');
+  assert.deepEqual(scrolls, [{ block: 'nearest' }, { block: 'nearest' }]);
+  assert.equal(sourceDetails(await render()).length, 2);
+  assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'hooks', 'hooks', 'hooks']);
 });
 
 test('仅有解析问题时保留路径，修复为空对象后原地重读能展开配置', async t => {
@@ -951,9 +1000,11 @@ test('读取失败后关闭重开不沿用重试焦点，旧导航成功不覆�
   const focus = t.mock.fn();
   const scrollIntoView = t.mock.fn();
   app.closeButton.value = { focus };
-  app.desktopButton.value = { matches: () => true, scrollIntoView };
+  let desktopFocused = false;
+  app.desktopButton.value = { matches: selector => desktopFocused && selector === ':focus', scrollIntoView };
   show();
   await setImmediate();
+  desktopFocused = true;
   const previous = app.openDesktop();
   app.open.value = false;
   await vue.nextTick();
@@ -961,9 +1012,12 @@ test('读取失败后关闭重开不沿用重试焦点，旧导航成功不覆�
   app.afterClose();
   assert.equal(app.error.value, '');
   reopened = true;
+  desktopFocused = false;
   show();
   await setImmediate();
   assert.equal(focus.mock.callCount(), 0);
+  assert.equal(scrollIntoView.mock.callCount(), 0);
+  desktopFocused = true;
   await app.openDesktop();
   navigation.resolve({ ok: true });
   await previous;
@@ -1167,10 +1221,10 @@ for (const lateSuccess of [false, true]) {
     });
     const focus = t.mock.fn();
     app.closeButton.value = { focus };
-    app.desktopButton.value = { matches: () => true };
     show();
     await setImmediate();
     for (const source of sources) app.showConfig(source, { currentTarget: { open: true } });
+    app.desktopButton.value = { matches: () => true };
     const opening = app.openDesktop();
     props.desktopSupported = false;
     await vue.nextTick();
