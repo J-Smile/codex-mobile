@@ -426,6 +426,9 @@ try {
     await nextFrame(page);
     const afterReturn = await readingOffset(false);
     assert.ok(beforeReturn > 0 && Math.abs(afterReturn - beforeReturn) <= 30, '返回旋转后的聊天，原句仍在同一行附近');
+    assert.deepEqual(await page.locator('#md-layout-row-4 .md-editor-preview p').allTextContents(),
+      ['第 4 轮阅读记录。', ...Array(8).fill('段落换行以检查远处正文。'), numberedText],
+      '旋转后保留轮次说明和八段前文，90 句长回复独立成段且完整');
     const moved = await scroller.evaluate(list => list.scrollTop += 100);
     await nextFrame(page);
     assert.ok(Math.abs(await scroller.evaluate(list => list.scrollTop) - moved) <= 1, '恢复阅读后继续滚动不回跳');
