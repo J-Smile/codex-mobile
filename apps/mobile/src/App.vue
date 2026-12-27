@@ -2132,8 +2132,10 @@ const shortcuts = useComposerShortcuts({
 });
 const { inline, commands } = shortcuts;
 
-function openContext(fromEditor = false) {
+let contextCaret: { key: string; text: string; offset: number } | undefined;
+function openContext(fromEditor = false, offset?: number) {
   if (!capabilities.value.contextReferences && !capabilities.value.catalog) return;
+  contextCaret = offset === undefined ? undefined : { key: draftKey.value, text: draftText.value, offset };
   const canBrowse = capabilities.value.contextPlugins || capabilities.value.catalog;
   contextSearchFirst.value = fromEditor || !canBrowse || !!props.desktopWorkspace || !matchMedia('(pointer: coarse)').matches;
   if (!contextSearchFirst.value) composerPlus.value?.focus({ preventScroll: true });
@@ -2143,6 +2145,30 @@ function openContext(fromEditor = false) {
 
 function closeContext() {
   contextOpen.value = false;
+}
+
+function finishContextClose() {
+  if (contextOpen.value) return;
+  const caret = contextCaret;
+  contextCaret = undefined;
+  if (!contextSearchFirst.value) return;
+  // 消费 @ 会重写正文节点。等面板归还焦点后再恢复原稿的插入点。
+  if (caret && (caret.key !== draftKey.value || caret.text !== draftText.value
+    || !canRestorePanelFocus(composer.value?.element))) return;
+  restoreComposerFocus();
+  if (!caret) return;
+  composer.value?.setCaret(caret.offset);
+  // 选引用时转到横屏，原来的滚动位置可能看不到插入行。末尾由 resizeComposer 跟随。
+  const field = composer.value?.element;
+  if (caret.offset === caret.text.length || !field || field !== field.ownerDocument.activeElement
+    || field.scrollHeight <= field.clientHeight) return;
+  const selection = field.ownerDocument.getSelection();
+  if (!selection?.rangeCount || !field.contains(selection.focusNode)) return;
+  const line = selection.getRangeAt(0).getBoundingClientRect();
+  if (!line.height) return;
+  const box = field.getBoundingClientRect();
+  if (line.top < box.top) field.scrollTop -= Math.ceil(box.top - line.top);
+  else if (line.bottom > box.bottom) field.scrollTop += Math.ceil(line.bottom - box.bottom);
 }
 
 function insertContext(mention: string) {
@@ -2184,11 +2210,13 @@ function onComposerInput(event: Event) {
     shortcuts.input(caret);
     return;
   }
-  if ((capabilities.value.contextReferences || capabilities.value.catalog) && /(?:^|\s)@$/.test(text.slice(0, caret))) {
-    draftText.value = text.slice(0, caret - 1) + text.slice(caret);
+  const trigger = caret - 1;
+  if ((capabilities.value.contextReferences || capabilities.value.catalog)
+    && text[trigger] === '@' && (trigger === 0 || /\s/.test(text.charAt(trigger - 1)))) {
+    draftText.value = text.slice(0, trigger) + text.slice(caret);
     // 同一帧消费触发符时，Vue 可能看到的是和上次相同的输入属性。
     void nextTick(() => editor?.sync());
-    openContext(true);
+    openContext(true, trigger);
   }
 }
 
@@ -2721,7 +2749,7 @@ onUnmounted(() => {
           <ComposerContext ref="contextPicker" :anchor="desktopAnchor" :open="!!inline || contextOpen && canReference"
             :inline-query="inline?.query" :commands="inline ? commands : undefined" :search-first="contextSearchFirst"
             :thread-id="selectedId" :project-id="selectedProjectId" :source-thread-id="creationSource"
-            @close="closeContext" @select="insertContext" @command="shortcuts.command" @after-close="contextSearchFirst && restoreComposerFocus()" />
+            @close="closeContext" @select="insertContext" @command="shortcuts.command" @after-close="finishContextClose" />
           <input ref="imagePicker" class="hidden-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple aria-label="选择发送的图片" @change="addImages" />
           <ImageNotes v-if="annotatedImage" :key="annotatedImage.id" :src="annotatedImage.previewUrl || mediaUrl(annotatedImage.url)" :image="annotatedImage"
             @save="annotatedImage.notes = $event; markDraftEdited()" @closed="annotatedId = ''" />

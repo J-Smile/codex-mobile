@@ -1597,6 +1597,35 @@ try {
       await page.getByRole('button',{name:'关闭上下文选择',exact:true}).click();
       await page.locator('dialog[open]').waitFor({ state: 'hidden' });
       assert.equal(await composer.innerText(), '');
+      if (native) await page.getByRole('button', { name: '移除 合成标签页', exact: true }).click();
+      const rotate = viewport === phone;
+      const beforeMention = rotate ? '第一行\n第二行\n第三行\n请核对 ' : '请核对 ';
+      const afterMention = rotate ? '。\n后文' : '。';
+      await composer.fill(beforeMention + afterMention);
+      for (let i = 0; i < afterMention.length; i++) await page.keyboard.press('ArrowLeft');
+      await page.keyboard.insertText('@');
+      await page.waitForFunction(() => document.activeElement?.matches('.context-search input'));
+      if (rotate) await page.setViewportSize(landscape);
+      if (native) await page.locator('.context-result').filter({ hasText: '合成标签页' }).click();
+      else await page.getByRole('button', { name: '关闭上下文选择', exact: true }).click();
+      await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+      assert.ok(await composer.evaluate(focusedAndReachable), '退出上下文选择后正文持焦且中心可点击');
+      if (rotate) {
+        await page.waitForFunction(() => {
+          const field = document.activeElement;
+          const selection = getSelection();
+          if (!field?.matches('.composer-input') || !selection?.rangeCount || !field.contains(selection.focusNode)) return false;
+          const caret = selection.getRangeAt(0).getBoundingClientRect();
+          const box = field.getBoundingClientRect();
+          return field.scrollHeight > field.clientHeight && caret.height > 0 && caret.top >= box.top && caret.bottom <= box.bottom
+            && field.contains(document.elementFromPoint(caret.left, caret.top + caret.height / 2));
+        });
+      }
+      await page.keyboard.insertText('原稿');
+      assert.equal(await composer.innerText(), beforeMention + '原稿' + afterMention, '选取或取消后从 @ 原位置续写，保留后文');
+      assert.equal(await page.locator('.composer-context').count(), 2);
+      await composer.fill('');
+      if (rotate) await page.setViewportSize(viewport);
       await page.getByRole('button',{name:'对话更多操作',exact:true}).click();
       await page.getByRole('menuitem',{name:'管理聊天',exact:true}).click();
       await page.getByLabel('聊天名称',{exact:true}).fill('合成重命名');

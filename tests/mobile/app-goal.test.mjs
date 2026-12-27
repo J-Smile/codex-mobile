@@ -13,7 +13,7 @@ import { emptyOperations, submissionFixture } from '../fixtures/submission.mjs';
 
 const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
-const methods = new Set(['createGoal', 'changeMode', 'stopTurn', 'delegate', 'openDelegation', 'openGoal', 'openContext', 'openDesktop', 'onComposerInput', 'submissionReason']);
+const methods = new Set(['createGoal', 'changeMode', 'stopTurn', 'delegate', 'openDelegation', 'openGoal', 'openContext', 'finishContextClose', 'openDesktop', 'onComposerInput', 'submissionReason']);
 const compiled = ts.transpileModule(ast.statements.filter(node => ts.isFunctionDeclaration(node) && methods.has(node.name?.text))
   .map(node => node.getText(ast)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 
@@ -24,6 +24,7 @@ function fixture(t, { desktopWorkspace = false, coarse = true } = {}) {
     selectedThread: ref({ id: 'chat', goal: { objective: '进行中的目标', status: 'active' }, model: 'fixture-model', mode: 'plan' }),
     turns: ref([{ id: 'turn', status: 'inProgress' }]), stopping: ref(false),
     goalOpen: ref(false), contextOpen: ref(false), contextSearchFirst: ref(true), delegationOpen: ref(false),
+    canRestorePanelFocus: t.mock.fn(() => true), restoreComposerFocus: t.mock.fn(),
     sending: ref(false), resuming: ref(false), imagesUploading: ref(false), imageErrors: ref(false), composerMenu: ref(false),
     draftText: ref('@'), composer: ref(null), composerPlus: ref(null), voice: { clear() {}, busy: ref(false) },
     shortcuts: { input: t.mock.fn() },
@@ -34,7 +35,7 @@ function fixture(t, { desktopWorkspace = false, coarse = true } = {}) {
   };
   const submissions = submissionFixture(t, () => assert.fail('关闭的控制入口不能发出请求'));
   submissions.operationsReady.value = true;
-  const bindings = { ...state, submissions, nextTick, props: { desktopWorkspace }, matchMedia: () => ({ matches: coarse }),
+  const bindings = { ...state, contextCaret: undefined, submissions, nextTick, props: { desktopWorkspace }, matchMedia: () => ({ matches: coarse }),
     threadUrl, runningTurn: ref(state.turns.value[0]),
     attachments: { clear: () => assert.fail('不能清空附件') } };
   return { ...state, ...new Function(...Object.keys(bindings), compiled + '\nreturn { ' + [...methods].join(', ') + ' };')(...Object.values(bindings)) };
@@ -80,7 +81,8 @@ test('普通网页只在键入 @ 时定位上下文，桌面仍按当前光标�
   const prefix = '多行草稿\n'.repeat(500);
   web.capabilities.value = { contextReferences: true };
   const selectionStart = t.mock.fn(() => prefix.length + 1);
-  web.composer.value = { selectionStart, sync() {} };
+  const setCaret = t.mock.fn();
+  web.composer.value = { selectionStart, setCaret, sync() {} };
   for (const event of [{ data: '字' }, { data: null }, { data: '@', isComposing: true }]) {
     web.draftText.value = prefix + (event.data ?? '') + '后文';
     web.onComposerInput(event);
@@ -92,12 +94,42 @@ test('普通网页只在键入 @ 时定位上下文，桌面仍按当前光标�
   assert.equal(selectionStart.mock.callCount(), 1);
   assert.equal(web.draftText.value, prefix + '后文');
   assert.equal(web.contextOpen.value, true);
+  assert.equal(setCaret.mock.callCount(), 0);
+  web.contextOpen.value = false;
+  web.finishContextClose();
+  assert.equal(web.restoreComposerFocus.mock.callCount(), 1);
+  assert.deepEqual(setCaret.mock.calls.map(call => call.arguments), [[prefix.length]]);
+  web.draftText.value = prefix + 'a@example.test';
+  selectionStart.mock.mockImplementation(() => prefix.length + 2);
+  web.onComposerInput({ data: '@' });
+  assert.equal(web.contextOpen.value, false);
+  assert.equal(web.draftText.value, prefix + 'a@example.test');
 
   const desktop = fixture(t, { desktopWorkspace: true });
   desktop.draftText.value = '@文 后文';
   desktop.composer.value = { selectionStart: () => 2 };
   desktop.onComposerInput({ data: '文' });
   assert.deepEqual(desktop.shortcuts.input.mock.calls.map(call => call.arguments), [[2]]);
+});
+
+test('句中 @ 选择期间切换草稿、改写正文或移焦后不恢复旧插入点', async t => {
+  for (const change of ['切换草稿', '改写正文', '移焦']) {
+    const mobile = fixture(t);
+    mobile.capabilities.value = { contextReferences: true };
+    mobile.draftText.value = '对比 @后文';
+    const setCaret = t.mock.fn();
+    mobile.composer.value = { selectionStart: () => 4, setCaret, sync() {} };
+    mobile.onComposerInput({ data: '@' });
+    await nextTick();
+    assert.equal(mobile.contextOpen.value, true);
+    if (change === '切换草稿') mobile.draftKey.value = 'other';
+    if (change === '改写正文') mobile.draftText.value = '新的正文';
+    if (change === '移焦') mobile.canRestorePanelFocus.mock.mockImplementation(() => false);
+    mobile.contextOpen.value = false;
+    mobile.finishContextClose();
+    assert.equal(mobile.restoreComposerFocus.mock.callCount(), 0, change);
+    assert.equal(setCaret.mock.callCount(), 0, change);
+  }
 });
 
 test('执行和规划切换不再清除已有目标或修改设置', async t => {
