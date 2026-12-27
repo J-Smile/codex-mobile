@@ -63,7 +63,7 @@ function fixture(t, respond, initialProps = {}) {
   }
   const scope = effectScope();
   const view = scope.run(() => new Function(...Object.keys(bindings), compiled
-    + '\nreturn { tab, period, selectedDate, search, searchInput, sessions, scroller, chartScroller, days, focusedDay, chartTabDate, moveDayFocus, hasUnknownDays, entries, nextCursor, canLoadMore, moreLoading, threadId, backLabel, scopeLabel, showAll, listError, appendError, failure, pending, checkingUsage, listLoading, listLoaded, data, listData, stale, error, listHasUpdates, compact, integer, selectDate, selectTab, openThread, back, changePeriod, changeSearch, loadThreads, load, refreshUsage, visibilityChanged };')(...Object.values(bindings)));
+    + '\nreturn { tab, period, selectedDate, search, searchInput, threadsTab, sessions, scroller, chartScroller, days, focusedDay, chartTabDate, moveDayFocus, hasUnknownDays, entries, nextCursor, canLoadMore, moreLoading, threadId, backLabel, scopeLabel, showAll, listError, appendError, failure, pending, checkingUsage, listLoading, listLoaded, data, listData, stale, error, listHasUpdates, compact, integer, selectDate, selectTab, openThread, back, changePeriod, changeSearch, loadThreads, load, refreshUsage, visibilityChanged };')(...Object.values(bindings)));
   view.scroller.value = { scrollTop: 0, querySelector: () => null };
   view.chartScroller.value = { scrollLeft: 0 };
   const unmount = () => { cleanup.splice(0).forEach(fn => fn()); scope.stop(); };
@@ -509,6 +509,30 @@ test('桌面侧栏切回全局同一聊天详情，直达入口的同地址迟�
   assert.equal(f.appendError.value, '');
   assert.deepEqual(f.entries.value.map(row => row.threadId), ['T1', 'T2', 'T3']);
 });
+
+for (const scenario of [
+  { label: '键盘激活且焦点丢失', detail: 0, expected: true },
+  { label: '点按激活', detail: 1, expected: false },
+  { label: '原按钮未持焦', detail: 0, held: false, expected: false },
+  { label: '键盘激活后主动移焦', detail: 0, moved: true, expected: false },
+  { label: '键盘激活后暂停面板', detail: 0, paused: true, expected: false },
+  { label: '键盘激活后面板隐藏', detail: 0, hidden: true, expected: false },
+]) {
+  test(`聊天直达用量查看全部后${scenario.label}时接续对话明细页签`, async t => {
+    const f = fixture(t, undefined, { initialThreadId: 'T1', returnToChat: true });
+    f.props.visible = true; await settle();
+    const focused = [];
+    f.threadsTab.value = { focus(options) { focused.push(options); } };
+    const button = { id: '查看全部对话用量' };
+    f.document.activeElement = scenario.held === false ? { id: '其他控件' } : button;
+    f.showAll({ detail: scenario.detail, currentTarget: button });
+    f.document.activeElement = scenario.moved ? { id: '其他控件' } : f.document.body;
+    if (scenario.paused) f.props.paused = true;
+    if (scenario.hidden) f.props.visible = false;
+    await settle();
+    assert.deepEqual(focused, scenario.expected ? [{ preventScroll: true }] : []);
+  });
+}
 
 test('从排行和续页详情返回时按原 ID 回焦并保留位置，焦点已移动时不干预', async t => {
   const f = fixture(t);

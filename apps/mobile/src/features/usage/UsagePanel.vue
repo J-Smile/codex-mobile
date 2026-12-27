@@ -378,7 +378,7 @@ function openThread(entry: UsageThread) {
   if (scroller.value) scroller.value.scrollTop = 0;
   void load();
 }
-function showAll() {
+function showAll(event?: MouseEvent) {
   const saved = savedGlobal.value;
   if (!saved) {
     // 直达详情只保存指定对话，随后浏览的列表和其他对话不覆盖任何入口。
@@ -387,6 +387,7 @@ function showAll() {
   }
   const originId = threadId.value;
   const expectedFocus = document.activeElement;
+  const focusThreadsTab = !saved && event?.detail === 0 && event?.currentTarget === expectedFocus;
   const returned = data.value;
   const savedSnapshot = saved?.tab === 'threads' ? saved.listData : saved?.data;
   const snapshotChanged = !!savedSnapshot && !!returned
@@ -407,7 +408,12 @@ function showAll() {
   void nextTick(() => {
     if (!canLoad() || threadId.value || !scroller.value) return;
     restoreScroll(saved);
-    if (!saved) return;
+    if (!saved) {
+      if (focusThreadsTab && document.activeElement === document.body) {
+        threadsTab.value?.focus({ preventScroll: true });
+      }
+      return;
+    }
     const focused = document.activeElement;
     if (focused !== document.body && (focused !== expectedFocus || !scroller.value.parentElement?.contains(focused))) return;
     scroller.value.querySelector<HTMLButtonElement>(`button[data-usage-thread="${CSS.escape(originId)}"]`)?.focus({ preventScroll: true });
