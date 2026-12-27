@@ -436,7 +436,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
       <div v-else-if="!waitingForQuery && !stale && !threads.length && !nextCursor" class="browser-state">
         <component :is="searchMode ? Search : ChatDotRound" aria-hidden="true" />
         <p role="status">{{ searchMode ? '没有找到匹配的聊天' : archived ? '没有已归档聊天' : project || unassigned ? '这个项目还没有聊天' : '还没有聊天' }}</p>
-        <button v-if="!searchMode && !archived && canCreate" type="button" class="secondary-button" @click="emit('create')">新聊天</button>
+        <button v-if="!searchMode && !archived && canCreate" type="button" class="secondary-button" @keydown.enter="resultKeys" @click="emit('create')">新聊天</button>
         <p v-else-if="!searchMode && !archived && !canCreate">请在桌面 Codex 中创建聊天。</p>
         <button v-if="project || unassigned" type="button" class="text-button" @click="emit('all', $event)">查看全部项目</button>
       </div>

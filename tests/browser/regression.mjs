@@ -1163,14 +1163,12 @@ async function verifySubmission(page) {
 }
 
 async function verifyProjectPickerFocus(page) {
-  await page.goto(origin);
-  await page.getByRole('button', { name: '新聊天', exact: true }).click();
   const picker = page.locator('dialog[open][aria-labelledby="project-picker-title"]');
   const title = picker.getByRole('heading');
   const button = name => picker.getByRole('button', { name, exact: true });
   const close = button('关闭新建选择');
   const search = picker.getByRole('searchbox', { name: '查找项目' });
-  const sourceButton = button(source.title);
+  const sourceButton = picker.getByRole('button', { name: source.title, exact: true, disabled: false });
   const projectButton = button(project.label);
   const change = button('改选来源聊天');
   const reload = button('重新读取');
@@ -1182,6 +1180,39 @@ async function verifyProjectPickerFocus(page) {
       await focused(target);
     }
   }
+
+  async function checkHeldEnter(trigger, dismiss) {
+    await trigger.focus();
+    await page.keyboard.down('Enter');
+    await picker.locator('.native-sheet-handle:focus').waitFor();
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    assert.ok(await picker.locator('.native-sheet-panel').evaluate(panel =>
+      !panel.inert && !!panel.querySelector('.native-sheet-handle:focus')), '持续按 Enter 不会误关新建选择');
+
+    await dismiss.focus();
+    await page.keyboard.down('Enter');
+    await picker.waitFor({ state: 'hidden' });
+    await focused(trigger);
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    assert.equal(await picker.count(), 0, '持续按 Enter 不会从回焦入口重开新建选择');
+    await focused(trigger);
+  }
+
+  const handle = button('关闭面板');
+  await page.goto(origin + '/?thread=' + source.id);
+  await checkHeldEnter(page.locator('.chat-header').getByRole('button', { name: '新建聊天', exact: true, disabled: false }), close);
+  if (page.viewportSize().width >= 900) {
+    await page.goto(origin + '/?workspace=desktop');
+    await checkHeldEnter(page.locator('.desktop-start-chat:enabled'), handle);
+  }
+  // 仅首页目录为空，打开选择器后仍读取原有的隔离来源聊天。
+  await page.route(origin + '/api/threads', route => route.fulfill({ json: { threads: [], nextCursor: null } }), { times: 1 });
+  await page.goto(origin);
+  await checkHeldEnter(page.locator('.browser-state').getByRole('button', { name: '新聊天' }), close);
+  await checkHeldEnter(page.locator('.navigation-create:enabled'), handle);
+  await page.keyboard.press('Enter');
 
   const projectsUrl = origin + '/api/projects?threadId=' + source.id;
   await sourceButton.waitFor();
@@ -1220,8 +1251,7 @@ async function verifyProjectPickerFocus(page) {
   } finally {
     ready.resolve();
   }
-  const availableSource = picker.getByRole('button', { name: source.title, disabled: false });
-  await availableSource.waitFor();
+  await sourceButton.waitFor();
   await focused(close);
 
   // 来源按钮没有持焦时，保留原焦点，并从项目错误页改选。
@@ -1231,7 +1261,7 @@ async function verifyProjectPickerFocus(page) {
   await focused(close);
   await tabTo(reload, change);
   await page.keyboard.press('Enter');
-  await availableSource.waitFor();
+  await sourceButton.waitFor();
   await focused(title);
   await tabTo(close, sourceButton);
   await page.keyboard.press('Enter');

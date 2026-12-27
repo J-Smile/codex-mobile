@@ -2893,7 +2893,7 @@ onUnmounted(() => {
         <div class="navigation-toolbar">
           <h1 v-if="!desktopWorkspace || archivedCatalog">{{ archivedCatalog ? '已归档聊天' : '聊天' }}</h1>
           <button v-if="archivedCatalog" ref="archiveToggle" type="button" class="icon-button" aria-label="返回聊天" :title="desktopWorkspace ? '返回聊天' : undefined" @keydown.enter="$event.repeat && $event.preventDefault()" @click="switchCatalog(false)"><component :is="desktopWorkspace ? DesktopArrowLeft : ArrowLeft" aria-hidden="true" /></button>
-          <button v-else :disabled="!capabilities.create" title="新建聊天" type="button" class="navigation-create" @click="startNewChat()"><SquarePen v-if="desktopWorkspace" aria-hidden="true" /><Plus v-else aria-hidden="true" /><span>新聊天</span></button>
+          <button v-else :disabled="!capabilities.create" title="新建聊天" type="button" class="navigation-create" @keydown.enter="preventRepeatedFilterEnter" @click="startNewChat()"><SquarePen v-if="desktopWorkspace" aria-hidden="true" /><Plus v-else aria-hidden="true" /><span>新聊天</span></button>
         </div>
         <button v-if="desktopName && !desktopWorkspace" type="button" class="desktop-switch" :title="desktopName" :aria-expanded="!!devicePickerOpen" @click="emit('chooseDesktop')" aria-haspopup="dialog" aria-label="切换电脑">
           <Monitor aria-hidden="true" />
@@ -2943,7 +2943,7 @@ onUnmounted(() => {
       <div>
         <img class="empty-brand" src="/icon.svg" alt="" />
         <h2>{{ desktopName || 'Codex Mobile' }}</h2>
-        <button type="button" class="desktop-start-chat" :disabled="!capabilities.create" @click="startNewChat()"><SquarePen aria-hidden="true" />新聊天</button>
+        <button type="button" class="desktop-start-chat" :disabled="!capabilities.create" @keydown.enter="preventRepeatedFilterEnter" @click="startNewChat()"><SquarePen aria-hidden="true" />新聊天</button>
       </div>
     </section>
     <section ref="chatPane" class="chat-pane" :class="{ 'composer-menu-open': composerMenu, 'has-docked-panel': dockedChatPanel }" :inert="view !== 'chat'" @click="closeComposerMenu">
@@ -2976,7 +2976,7 @@ onUnmounted(() => {
               :disabled="!capabilities.interrupt || stopping || streamStatus !== 'connected'"
               @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()"
               @click="stopTurn"><Loading v-if="stopping" class="is-spin" /><span v-else class="task-stop-mark" aria-hidden="true"></span></button>
-            <button v-else type="button" class="icon-button" aria-label="新建聊天" :disabled="!capabilities.create" @click="startNewChat()"><component :is="desktopWorkspace ? SquarePen : EditPen" /></button>
+            <button v-else type="button" class="icon-button" aria-label="新建聊天" :disabled="!capabilities.create" @keydown.enter="preventRepeatedFilterEnter" @click="startNewChat()"><component :is="desktopWorkspace ? SquarePen : EditPen" /></button>
             <button v-if="desktopWorkspace && selectedId" type="button" class="icon-button" aria-label="查找当前对话" aria-controls="chat-find" title="查找当前对话 (Ctrl / ⌘ F)" @keydown.enter="$event.repeat && $event.preventDefault()" @click="findConversation(false, $event.currentTarget as HTMLElement)"><DesktopSearch /></button>
             <button ref="chatMenuTrigger" type="button" class="icon-button settings-trigger" :aria-label="panelLabel" :title="panelLabel" :aria-haspopup="wideDesktop ? undefined : 'menu'" aria-controls="chat-options" :aria-expanded="dockedChatPanel || chatMenu" @keydown.enter="$event.repeat && $event.preventDefault()" @click="toggleChatPanel">
               <PanelRight v-if="desktopWorkspace" aria-hidden="true" />
@@ -3213,7 +3213,8 @@ onUnmounted(() => {
       :pending-goal="goalDrafts.entries[draftKey]?.input" :waiting-for-turn="!!selectedId && firstTurnPending"
       :create-goal="createGoal" @close="goalOpen = false" @changed="applyGoal"
       @status-changed="syncGoalSummary" @after-close="finishGoalClose" />
-    <NativeSheet :open="projectPickerOpen" labelledby="project-picker-title" panel-class="settings-modal workspace-sheet" @close="projectPickerOpen = false" @after-close="newChat && restoreComposerFocus()">
+    <NativeSheet :open="projectPickerOpen" labelledby="project-picker-title" panel-class="settings-modal workspace-sheet"
+      @keydown.enter="preventRepeatedFilterEnter" @close="projectPickerOpen = false" @after-close="newChat && restoreComposerFocus()">
       <div class="modal-heading"><h2 id="project-picker-title" ref="projectPickerTitle" tabindex="-1">{{ pickerSource ? '选择项目' : '选择来源聊天' }}</h2><button type="button" class="icon-button" aria-label="关闭新建选择" @click="projectPickerOpen = false"><Close aria-hidden="true" /></button></div>
       <div v-if="!pickerSource" class="settings-cluster">
         <p v-if="creationLoading" class="settings-empty muted" role="status">正在读取来源聊天…</p>
