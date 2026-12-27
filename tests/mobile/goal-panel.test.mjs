@@ -504,6 +504,137 @@ for (const anchor of [undefined, {}]) {
     }
   });
 
+  test(container + '同值更新、仅完成记录变化和与回执相同的推送不增加读取', async t => {
+    const current = goal();
+    const history = goal('complete', { createdAt: 10, objective: '上次完成的目标' });
+    const latest = { ...history, tokensUsed: 1800 };
+    const paused = goal('paused');
+    const pause = deferred();
+    const resume = deferred();
+    const f = fixture(t, (_url, options, count) => {
+      if (!options.method) return { goal: current, completedGoal: history };
+      if (count === 2) return pause.promise;
+      return resume.promise;
+    }, { anchor, goal: current, completedGoal: history });
+    await settled();
+    const pausing = f.app.setStatus('paused');
+    f.props.goal = { ...current };
+    f.props.completedGoal = latest;
+    await settled();
+    pause.resolve({ goal: paused, completedGoal: history });
+    await pausing;
+    assert.deepEqual(f.events, [['changed', { threadId: 'chat', goal: paused, completedGoal: latest }]]);
+    f.props.goal = paused;
+    await settled();
+    const resuming = f.app.setStatus('active');
+    f.props.goal = { ...current };
+    await settled();
+    resume.resolve({ goal: current, completedGoal: latest });
+    await resuming;
+    assert.deepEqual(f.app.goal.value, current);
+    assert.deepEqual(f.app.completedGoal.value, latest);
+    assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'PATCH']);
+  });
+
+  test(container + '结束回执与进度冲突时只重读，确认已清空才关闭，核对期间的新目标优先', async t => {
+    for (const replaced of [false, true]) {
+      const write = deferred();
+      const check = deferred();
+      const latest = goal('active', { objective: '新目标', createdAt: 300 });
+      const f = fixture(t, (_url, _options, count) => {
+        if (count === 1) return { goal: goal() };
+        return count === 2 ? write.promise : check.promise;
+      }, { anchor, goal: goal() });
+      await settled();
+      const ending = f.app.endGoal();
+      f.props.goal = goal('active', { tokensUsed: 1500 });
+      await settled();
+      write.resolve({ goal: null });
+      await settled();
+      assert.equal(f.app.loading.value, true);
+      assert.deepEqual(f.events, []);
+      await f.app.endGoal();
+      if (replaced) f.props.goal = latest;
+      await settled();
+      check.resolve({ goal: null });
+      await ending;
+      assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'DELETE', 'GET']);
+      const confirmed = replaced ? latest : null;
+      assert.deepEqual(f.app.goal.value, confirmed);
+      assert.deepEqual(f.events[0], ['changed', { threadId: 'chat', goal: confirmed, completedGoal: null }]);
+      assert.deepEqual(f.events.slice(1), replaced ? [] : [['close']]);
+    }
+  });
+
+  test(container + '继续后目标已清空，核对失败可手动重读，期间不能再写入', async t => {
+    const write = deferred();
+    const latest = goal('blocked');
+    const f = fixture(t, (_url, _options, count) => {
+      if (count === 1) return { goal: goal('paused') };
+      if (count === 2) return write.promise;
+      if (count === 3) throw new Error('核对读取失败');
+      return { goal: latest };
+    }, { anchor, goal: goal('paused') });
+    await settled();
+    const resuming = f.app.setStatus('active');
+    f.props.goal = null;
+    await settled();
+    write.resolve({ goal: goal() });
+    await resuming;
+    const error = f.renderPanel().children.flatMap(panelElements).at(-1);
+    assert.equal(error.props.class, 'goal-read-error');
+    assert.equal(error.children[0].children, '核对读取失败');
+    assert.equal(f.app.goal.value, null);
+    assert.deepEqual(f.events, []);
+    f.props.goal = goal();
+    await settled();
+    await f.app.endGoal();
+    await error.children.at(-1).props.onClick();
+    assert.equal(f.app.ready.value, true);
+    assert.equal(f.app.loadError.value, '');
+    assert.deepEqual(f.app.goal.value, latest);
+    assert.deepEqual(f.events, [['changed', { threadId: 'chat', goal: latest, completedGoal: null }]]);
+    assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'GET', 'GET']);
+  });
+
+  test(container + '关闭重开或切换聊天会中止结束核对，过时的结果和错误不影响新面板', async t => {
+    for (const reopen of [false, true]) for (const failure of [false, true]) {
+      const write = deferred();
+      const check = deferred();
+      const current = goal('paused', { threadId: reopen ? 'chat' : 'other', objective: '当前目标' });
+      const f = fixture(t, (_url, _options, count) => {
+        if (count === 1) return { goal: goal() };
+        if (count === 2) return write.promise;
+        if (count === 3) return check.promise;
+        return { goal: current };
+      }, { anchor, goal: goal() });
+      await settled();
+      const ending = f.app.endGoal();
+      f.props.goal = goal('paused');
+      await settled();
+      write.resolve({ goal: null });
+      await settled();
+      const checkSignal = f.calls[2].signal;
+      assert.equal(checkSignal.aborted, false);
+      if (reopen) {
+        f.props.open = false;
+        await settled();
+      }
+      Object.assign(f.props, { open: true, threadId: current.threadId, goal: current });
+      await settled();
+      assert.equal(checkSignal.aborted, true);
+      if (failure) check.reject(new Error('上次核对失败'));
+      else check.resolve({ goal: null });
+      await ending;
+      assert.deepEqual(f.app.shownGoal.value, current);
+      assert.equal(f.app.ready.value, true);
+      assert.equal(f.app.loadError.value, '');
+      assert.equal(f.app.actionError.value, '');
+      assert.deepEqual(f.events, []);
+      assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'DELETE', 'GET', 'GET']);
+    }
+  });
+
   test(container + '暂停和继续成功替换按钮后回焦编辑入口，保留用户另选的正文', async t => {
     mockFocusDocument(t);
     const objective = focusControl(document);

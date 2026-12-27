@@ -203,7 +203,7 @@ function goalCreationFixture(t, respond, { storage = new Map(), pending = [], op
   const app = scope.run(() => new Function(...Object.keys(bindings),
     code + ';return { createGoal, applyGoal, draft, draftKey, draftText, insertContext, goalSummary, restoreCreation, markDraftEdited };')(...Object.values(bindings)));
   return { ...app, scope, attachments: bindings.attachments, loadOperations: submissions.loadOperations,
-    newChat, selectedId, selectedProjectId: bindings.selectedProjectId, updateCatalogThread: bindings.updateCatalogThread,
+    newChat, selectedId, selectedThread, selectedProjectId: bindings.selectedProjectId, updateCatalogThread: bindings.updateCatalogThread,
     drafts, clear, calls, goalDrafts, createdThread, recoveredCreations, storage };
 }
 
@@ -350,10 +350,80 @@ test('目标草稿绑定和完成的持久化失败保持键与存储一致，�
 function openGoalPanel(t, f, respond = (url, options) => request(url, options)) {
   return goalPanelFixture(t, respond, {
     threadId: f.selectedId, createGoal: f.createGoal, waitingForTurn: f.createdThread.firstTurnPending,
+    goal: computed(() => f.selectedThread.value?.goal), completedGoal: computed(() => f.selectedThread.value?.completedGoal),
     // 面板打开时，initial-objective 和输入框都读取页面的 draftParts.text。
     initialObjective: f.draftText, pendingGoal: computed(() => f.goalDrafts.entries[f.draftKey.value]?.input),
   }, f.applyGoal);
 }
+
+for (const { scenario, ending, pending, pauseConfirmed } of [
+  { scenario: '暂停后已继续' },
+  { scenario: '进度先到后暂停', pauseConfirmed: true },
+  { scenario: '结束后已开始新目标', ending: true },
+  { scenario: '新目标与待确认草稿同文', ending: true, pending: true },
+]) {
+  test(scenario + '，迟到回执不覆盖摘要或提前消费清稿回调', async t => {
+    const f = goalCreationFixture(t, () => assert.fail('不应创建聊天'));
+    f.restoreCreation({ target: 'new:project', receipt: { threadId: 'chat' } });
+    const current = goal();
+    const pushed = ending ? goal('active', { objective: '另一个目标', createdAt: 300, updatedAt: 301 })
+      : goal('active', { tokensUsed: 1500 });
+    const paused = goal('paused', { tokensUsed: 1500 });
+    const confirmed = pauseConfirmed ? paused : pushed;
+    f.selectedThread.value.goal = current;
+    if (pending) {
+      f.goalDrafts.save('new:project', 'pending', { objective: pushed.objective, tokenBudget: pushed.tokenBudget }, f.clear);
+      f.goalDrafts.bind('new:project', 'pending', 'chat');
+    }
+    const receipt = Promise.withResolvers();
+    const check = Promise.withResolvers();
+    const panel = openGoalPanel(t, f, (_url, options, count) => {
+      if (count === 1) return { goal: current };
+      return options.method ? receipt.promise : check.promise;
+    });
+    await settled();
+    const action = ending ? panel.app.endGoal() : panel.app.setStatus('paused');
+    f.selectedThread.value.goal = pushed;
+    await settled();
+    receipt.resolve({ goal: ending ? null : paused });
+    await settled();
+    assert.deepEqual(panel.events, []);
+    assert.deepEqual(panel.app.shownGoal.value, pushed);
+    assert.equal(f.goalSummary.value.objective, pushed.objective);
+    assert.match(f.goalSummary.value.detail, /^进行中/);
+    check.resolve({ goal: confirmed });
+    await action;
+    assert.deepEqual(panel.calls.map(call => call.method || 'GET'), ['GET', ending ? 'DELETE' : 'PATCH', 'GET']);
+    assert.deepEqual(panel.app.shownGoal.value, confirmed);
+    assert.equal(f.goalSummary.value.objective, confirmed.objective);
+    assert.ok(f.goalSummary.value.detail.startsWith(goalStatusLabels[confirmed.status]));
+    assert.deepEqual(panel.events.map(([name]) => name), pending ? [] : ['changed']);
+    assert.deepEqual(f.updateCatalogThread.mock.calls.map(call => call.arguments[0].goal), pending ? [] : [confirmed]);
+    assert.equal(f.clear.mock.callCount(), 0);
+    if (pending) assert.equal(useGoalDrafts('test-desktop').entries.chat.requestId, 'pending');
+  });
+}
+
+test('结束当前目标时保留摘要里的完成记录，不用历史记录确认待创建草稿', async t => {
+  const f = goalCreationFixture(t, () => assert.fail('不应创建聊天'));
+  f.restoreCreation({ target: 'new:project', receipt: { threadId: 'chat' } });
+  const history = goal('complete', { objective: '上次完成的目标', createdAt: 10 });
+  const current = goal();
+  Object.assign(f.selectedThread.value, { goal: current, completedGoal: history });
+  f.goalDrafts.save('new:project', 'pending', { objective: '待确认的目标' }, f.clear);
+  f.goalDrafts.bind('new:project', 'pending', 'chat');
+  const panel = openGoalPanel(t, f, (_url, options) => ({
+    goal: options.method === 'DELETE' ? null : current, completedGoal: history,
+  }));
+  await settled();
+  await panel.app.endGoal();
+  assert.deepEqual(panel.calls.map(call => call.method || 'GET'), ['GET', 'DELETE']);
+  assert.deepEqual(panel.events, [['changed', { threadId: 'chat', goal: null }], ['close']]);
+  assert.deepEqual(panel.app.shownGoal.value, history);
+  assert.equal(f.goalSummary.value.objective, history.objective);
+  assert.equal(f.clear.mock.callCount(), 0);
+  assert.equal(useGoalDrafts('test-desktop').entries.chat.requestId, 'pending');
+});
 
 async function submitGoalFromPanel(t, f, input) {
   const panel = openGoalPanel(t, f);

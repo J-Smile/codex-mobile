@@ -21,12 +21,13 @@ const emit = defineEmits<{
   'after-close': [];
   changed: [value: GoalState & { threadId: string }];
 }>();
+type GoalAction = 'pausing' | 'resuming' | 'ending';
 const titleId = useId();
 const goal = ref<ThreadGoal | null>(null);
 const completedGoal = ref<ThreadGoal | null>(null);
 const loading = ref(false);
 const ready = ref(false);
-const busy = ref<'' | 'saving' | 'pausing' | 'resuming' | 'ending'>('');
+const busy = ref<'' | 'saving' | GoalAction>('');
 const loadError = ref('');
 const actionError = ref('');
 const formOpen = ref(false);
@@ -57,17 +58,23 @@ const invalidBudgetHint = computed(() => `请输入 1 至 ${MAX_TOKEN_BUDGET.toL
 const canSave = computed(() => formOpen.value && ready.value && !props.waitingForTurn && !loading.value && !busy.value && !!objective.value.trim() && budgetValid.value
   && !!(props.threadId || props.createGoal));
 let reader: AbortController | undefined;
+let checkingAction: GoalAction | undefined;
 let creatingThread = false;
 let creatingThreadId = '';
+
+function sameGoal(left: ThreadGoal | null, right: ThreadGoal | null) {
+  if (!left || !right) return left === right;
+  return matchesGoal(left, right.threadId, right) && left.status === right.status
+    && left.tokensUsed === right.tokensUsed && left.timeUsedSeconds === right.timeUsedSeconds
+    && left.createdAt === right.createdAt && left.updatedAt === right.updatedAt;
+}
 
 // 聊天改名也会重新下发整个目标。同值推送复用上次快照，避免盖过面板刚读到的结果。
 function goalSnapshot(field: 'goal' | 'completedGoal') {
   return computed<ThreadGoal | null | undefined>(previous => {
     const value = props.open ? props[field] : undefined;
     if (!value) return value;
-    if (previous && matchesGoal(value, previous.threadId, previous) && value.status === previous.status
-      && value.tokensUsed === previous.tokensUsed && value.timeUsedSeconds === previous.timeUsedSeconds
-      && value.createdAt === previous.createdAt && value.updatedAt === previous.updatedAt) return previous;
+    if (previous && sameGoal(value, previous)) return previous;
     return { ...value };
   });
 }
@@ -126,6 +133,7 @@ async function load(preserveDraft = false, submitted?: GoalInput) {
   const threadId = props.threadId;
   const parentGoal = liveGoal.value;
   const parentCompleted = liveCompleted.value;
+  const action = checkingAction;
   // 手动重读时表单仍保留本次提交值，创建聊天时的草稿可能已经过时。
   if (preserveDraft && formOpen.value && !submitted) submitted = formInput();
   loading.value = true;
@@ -140,9 +148,17 @@ async function load(preserveDraft = false, submitted?: GoalInput) {
       if (!service.ready) throw new Error('目标服务尚未就绪，请重试。');
     }
     if (controller.signal.aborted) return;
-    goal.value = threadId && liveGoal.value !== parentGoal && liveGoal.value !== undefined ? liveGoal.value : state.goal;
-    completedGoal.value = threadId && liveCompleted.value !== parentCompleted && liveCompleted.value !== undefined
+    const current = threadId && liveGoal.value !== parentGoal && liveGoal.value !== undefined ? liveGoal.value : state.goal;
+    const completed = threadId && liveCompleted.value !== parentCompleted && liveCompleted.value !== undefined
       ? liveCompleted.value : state.completedGoal ?? null;
+    if (action) {
+      checkingAction = undefined;
+      applyAction(threadId, action, { goal: current, completedGoal: completed });
+      ready.value = true;
+      return;
+    }
+    goal.value = current;
+    completedGoal.value = completed;
     const intended = submitted ?? props.pendingGoal;
     if (intended && matchesGoal(shownGoal.value, threadId, intended)) {
       formOpen.value = false;
@@ -161,7 +177,7 @@ async function load(preserveDraft = false, submitted?: GoalInput) {
     if (!controller.signal.aborted) {
       loading.value = false;
       if (loadError.value || actionError.value) await focusFeedback(controller, retryFocus);
-      else if (submitted && !formOpen.value) {
+      else if ((submitted || action) && !formOpen.value) {
         await nextTick();
         if (!controller.signal.aborted && props.open && editButton.value) focusIfIdle(editButton.value);
       }
@@ -173,6 +189,7 @@ async function load(preserveDraft = false, submitted?: GoalInput) {
 watch(() => props.open ? props.threadId : null, threadId => {
   if (creatingThread && threadId === creatingThreadId) return;
   reader?.abort();
+  checkingAction = undefined;
   creatingThread = false;
   busy.value = '';
   if (threadId === null) return;
@@ -274,50 +291,54 @@ async function save() {
   }
 }
 
-async function setStatus(status: 'active' | 'paused') {
-  if (!ready.value || busy.value || !goal.value || !props.threadId
-    || (status === 'active' ? !canResume.value : goal.value.status !== 'active')) return;
+function setStatus(status: 'active' | 'paused') {
+  if (status === 'active' ? !canResume.value : goal.value?.status !== 'active') return;
+  return changeGoal(status === 'active' ? 'resuming' : 'pausing', { method: 'PATCH', body: JSON.stringify({ status }) });
+}
+
+function endGoal() {
+  if (!editingExisting.value) return;
+  return changeGoal('ending', { method: 'DELETE' });
+}
+
+function applyAction(threadId: string, action: GoalAction, state: GoalState) {
+  goal.value = state.goal;
+  completedGoal.value = state.completedGoal ?? liveCompleted.value ?? null;
+  // 父级收到非空目标或完成记录会清理绑定草稿。此时只同步明确的清空，沿用父级历史。
+  if (!props.pendingGoal) emit('changed', { threadId, ...state });
+  else if (!state.goal) emit('changed', { threadId, goal: null });
+  if (action === 'ending' && !state.goal) emit('close');
+}
+
+async function changeGoal(action: GoalAction, options: RequestInit) {
+  if (!ready.value || busy.value || !props.threadId) return;
   const threadId = props.threadId;
   const lifetime = reader;
   const previousFocus = focusedGoalElement();
-  busy.value = status === 'active' ? 'resuming' : 'pausing';
+  const before = liveGoal.value;
+  const beforeCompleted = liveCompleted.value;
+  busy.value = action;
   actionError.value = '';
   try {
-    const state = await request<GoalState>(threadUrl(threadId, 'goal'), { method: 'PATCH', body: JSON.stringify({ status }) });
+    const state = await request<GoalState>(threadUrl(threadId, 'goal'), options);
     if (lifetime?.signal.aborted) return;
-    goal.value = state.goal;
-    completedGoal.value = state.completedGoal ?? null;
-    emit('changed', { threadId, ...state });
-    restoreEntryFocus(previousFocus);
+    // 进度可能先于有效回执，也可能是另一个操作的结果。只对相互矛盾的两路更新回读一次。
+    if (liveGoal.value !== before && liveGoal.value !== undefined && !sameGoal(liveGoal.value, state.goal)) {
+      checkingAction = action;
+      busy.value = '';
+      await load(true);
+      return;
+    }
+    const result = liveCompleted.value !== beforeCompleted && liveCompleted.value !== undefined
+      ? { ...state, completedGoal: liveCompleted.value } : state;
+    applyAction(threadId, action, result);
+    if (action !== 'ending' || result.goal) restoreEntryFocus(previousFocus);
   } catch (failure) {
     if (!lifetime?.signal.aborted) {
       actionError.value = (failure as Error).message;
       await focusFeedback(lifetime);
     }
-  }
-  finally { if (reader === lifetime) busy.value = ''; }
-}
-
-async function endGoal() {
-  if (!ready.value || busy.value || !goal.value || goal.value.status === 'complete' || !props.threadId) return;
-  const threadId = props.threadId;
-  const lifetime = reader;
-  busy.value = 'ending';
-  actionError.value = '';
-  try {
-    const state = await request<GoalState>(threadUrl(threadId, 'goal'), { method: 'DELETE' });
-    if (lifetime?.signal.aborted) return;
-    goal.value = state.goal;
-    completedGoal.value = state.completedGoal ?? null;
-    emit('changed', { threadId, ...state });
-    emit('close');
-  } catch (failure) {
-    if (!lifetime?.signal.aborted) {
-      actionError.value = (failure as Error).message;
-      await focusFeedback(lifetime);
-    }
-  }
-  finally { if (reader === lifetime) busy.value = ''; }
+  } finally { if (reader === lifetime) busy.value = ''; }
 }
 </script>
 
