@@ -9,7 +9,7 @@ pub use accounts::{AccountKeys, Accounts};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode, Uri},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -381,14 +381,17 @@ async fn account_events(
 
 async fn get_account(
     State(relay): State<Relay>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, StatusCode> {
     let key = session_key(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let (account, _) = relay.mobile_session(key)?;
-    Ok((
-        [(header::CACHE_CONTROL, "private, no-store")],
-        Json(relay.account_view(account, key)?),
-    ))
+    let response = if uri.query() == Some("fields=id") {
+        Json(serde_json::json!({ "id": account.id })).into_response()
+    } else {
+        Json(relay.account_view(account, key)?).into_response()
+    };
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], response))
 }
 
 async fn login(

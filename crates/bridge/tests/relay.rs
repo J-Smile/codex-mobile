@@ -30,6 +30,20 @@ async fn account_events_push_device_lifecycle_and_close_on_logout() {
         let client = Client::new();
         let cookie = login(&client, &origin, &owner.login_key).await;
         let other_cookie = login(&client, &origin, &other.login_key).await;
+        let account = |query: &str| {
+            client
+                .get(format!("{origin}/relay/account{query}"))
+                .header("cookie", &cookie)
+        };
+        assert_eq!(
+            client
+                .get(format!("{origin}/relay/account?fields=id"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
         let endpoint = format!("{origin}/relay/account/events");
         assert_eq!(client.get(&endpoint).send().await.unwrap().status(), 401);
         let mut events = EventStream::new(
@@ -61,6 +75,17 @@ async fn account_events_push_device_lifecycle_and_close_on_logout() {
         assert_eq!(online["accountEvents"], true);
         assert_eq!(online["desktops"][0]["id"], id);
         assert_eq!(online["desktops"][0]["online"], true);
+        for query in ["", "?fields=name", "?fields=id"] {
+            let response = account(query).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["cache-control"], "private, no-store");
+            let body: Value = response.json().await.unwrap();
+            if query == "?fields=id" {
+                assert_eq!(body, json!({ "id": online["id"] }));
+            } else {
+                assert_eq!(body, online);
+            }
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(100), isolated.next())
                 .await
@@ -105,6 +130,7 @@ async fn account_events_push_device_lifecycle_and_close_on_logout() {
             204
         );
         assert!(events.next().await.is_none());
+        assert_eq!(account("?fields=id").send().await.unwrap().status(), 401);
         for stream in [&mut second, &mut isolated] {
             assert!(
                 tokio::time::timeout(Duration::from_millis(100), stream.next())
@@ -1812,6 +1838,16 @@ async fn phone_grants_device_access_and_removal_revokes_both_directions() {
             .unwrap();
         assert_eq!(view["sourceDesktopId"], source_id);
         assert_eq!(view["desktops"].as_array().unwrap().len(), 2);
+        let identity: Value = client
+            .get(format!("{origin}/relay/account?fields=id"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(identity, json!({ "id": view["id"] }));
         assert_eq!(
             grant(&target_id, &target_public, &cookie)
                 .send()
