@@ -93,7 +93,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
     statusRequest = undefined;
   }
 
-  function refreshStatus(reset = false) {
+  function refreshStatus(reset = false, observed?: { manager: PushManager; subscription: PushSubscriptionJSON }) {
     if (reset) {
       knownSubscription = undefined;
       busy.value = false;
@@ -109,9 +109,10 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
     const isCurrent = () => !controller.signal.aborted && !disposed && epoch === statusEpoch;
     const pending = (async () => {
       try {
-        const worker = await registration();
+        // 手动操作刚发现订阅变化时复用本次读数，电脑回执后仍要复查。
+        const manager = observed?.manager ?? (await registration())?.pushManager;
         if (!isCurrent()) return;
-        let subscription = (await worker?.pushManager.getSubscription())?.toJSON();
+        let subscription = observed?.subscription ?? (await manager?.getSubscription())?.toJSON();
         for (let attempt = 0; isCurrent(); attempt++) {
           if (!subscription) {
             if (enabled.value === undefined || knownSubscription) error.value = '';
@@ -140,7 +141,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
           });
           if (!isCurrent()) return;
           // 请求期间浏览器可能更新订阅，只给替换后的订阅补查一次。
-          const latest = (await worker?.pushManager.getSubscription())?.toJSON();
+          const latest = (await manager?.getSubscription())?.toJSON();
           if (!isCurrent()) return;
           if (!sameSubscription(subscription, latest)) {
             subscription = latest;
@@ -230,8 +231,9 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
       return false;
     }
     if (!isCurrentLogin(login)) return false;
-    if (sameSubscription(knownSubscription, latest?.toJSON())) return true;
-    refreshStatus(true);
+    const current = latest?.toJSON();
+    if (sameSubscription(knownSubscription, current)) return true;
+    refreshStatus(true, current && { manager, subscription: current });
     return false;
   }
 
@@ -264,7 +266,10 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
       }
       subscription = await worker.pushManager.getSubscription();
       if (!isCurrentLogin(login)) return;
-      if (subscription && !sameSubscription(knownSubscription, subscription.toJSON())) return refreshStatus(true);
+      const current = subscription?.toJSON();
+      if (current && !sameSubscription(knownSubscription, current)) {
+        return refreshStatus(true, { manager: worker.pushManager, subscription: current });
+      }
       if (closing) {
         if (subscription) {
           await request('/api/notifications/unsubscribe', {
@@ -285,7 +290,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
           subscription = await worker.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: applicationKey(publicKey) });
           if (!isCurrentLogin(login)) return;
         }
-        knownSubscription = subscription.toJSON();
+        knownSubscription = current ?? subscription.toJSON();
         await request('/api/notifications/subscribe', { method: 'POST', body: JSON.stringify({ subscription: knownSubscription }) });
         if (!await confirmActionSubscription(login, worker.pushManager)) return;
       }
@@ -316,7 +321,10 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
         error.value = '订阅已失效，请重新开启通知。';
         return;
       }
-      if (!sameSubscription(knownSubscription, subscription.toJSON())) return refreshStatus(true);
+      const current = subscription.toJSON();
+      if (!sameSubscription(knownSubscription, current)) {
+        return refreshStatus(true, { manager: worker.pushManager, subscription: current });
+      }
       await request('/api/notifications/test', { method: 'POST', body: JSON.stringify({ endpoint: subscription.endpoint }) });
       if (await confirmActionSubscription(login, worker.pushManager)) notice.value = '测试通知已发送。';
     } catch (failure) {
