@@ -9,7 +9,7 @@ import * as vue from 'vue';
 import { preview } from '../fixtures/markdown-preview.mjs';
 import { markdownStreamRenderDelay } from '../../apps/mobile/src/features/conversation/preview/markdownRenderThrottle.ts';
 import { requestItem } from '../../apps/mobile/src/api.ts';
-import { quoteKey } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
+import { quoteKey, useConversationHistory, useConversationItemDetail } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
 import * as presentation from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import * as subagentPresentation from '../../apps/mobile/src/features/conversation/subagentPresentation.ts';
@@ -26,11 +26,12 @@ const compiled = Object.fromEntries(['ActivityGroup', 'ItemView', 'TurnView', 'F
   return [name, ts.transpileModule(script.content + '\n' + template, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText];
 }));
 
-function loadView(t, component, { requestItem, copyText, runtime = vue, ResizeObserver = globalThis.ResizeObserver }) {
+function loadView(t, component, {
+  requestItem, copyText, runtime = vue, ResizeObserver = globalThis.ResizeObserver, useItemDetail = useConversationItemDetail,
+}) {
   const previous = { matchMedia: globalThis.matchMedia, document: globalThis.document };
   globalThis.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
   globalThis.document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => null });
-  const details = vue.shallowReactive(new Map());
   function load(name) {
     const module = { exports: {} };
     new Function('require', 'module', 'exports', 'ResizeObserver', compiled[name])(dependency, module, module.exports, ResizeObserver);
@@ -49,11 +50,7 @@ function loadView(t, component, { requestItem, copyText, runtime = vue, ResizeOb
     if (name === './useConversationHistory') return {
       quoteKey,
       useConversationDisclosure: () => vue.ref(),
-      useConversationItemDetail: key => ({
-        detail: vue.computed(() => details.get(key())?.item),
-        version: vue.computed(() => details.get(key())?.version),
-        save(item, version) { details.set(key(), { item, version }); },
-      }),
+      useConversationItemDetail: useItemDetail,
     };
     if (name === './preview/MarkdownPreview.vue') return { __esModule: true, default: 'md-preview' };
     if (name === '@element-plus/icons-vue') return { CopyDocument: 'copy-icon', ArrowDown: 'down-icon' };
@@ -68,7 +65,15 @@ function loadView(t, component, { requestItem, copyText, runtime = vue, ResizeOb
 
 function fixture(t, component, input, requestItem, copyText) {
   const runtime = { ...vue, useId: () => 'activity-test', onUnmounted: vue.onScopeDispose };
-  const view = loadView(t, component, { runtime, requestItem, copyText });
+  const details = vue.shallowReactive(new Map());
+  const view = loadView(t, component, {
+    runtime, requestItem, copyText,
+    useItemDetail: key => ({
+      detail: vue.computed(() => details.get(key())?.item),
+      version: vue.computed(() => details.get(key())?.version),
+      save(item, version) { details.set(key(), { item, version }); },
+    }),
+  });
   function setup(values) {
     const scope = vue.effectScope();
     t.after(() => scope.stop());
@@ -290,7 +295,7 @@ function historyTurn(t, items) {
       return element;
     },
     createText: () => ({}), createComment: () => ({}),
-    insert() {}, remove() {}, setText() {},
+    insert() {}, remove(element) { element.removed = true; }, setText() {},
     setElementText(element, value) { element.text = value; },
     parentNode: () => host, nextSibling: () => null,
     patchProp(element, key, _, value) {
@@ -298,24 +303,43 @@ function historyTurn(t, items) {
       if (key === 'model-value') modelUpdates.push(value);
     },
   });
+  const previousWindow = globalThis.window;
+  globalThis.window = Object.assign(new EventTarget(), { history: { state: null } });
+  const turnProps = vue.shallowRef(null);
+  let history;
+  const page = renderer.createApp({
+    setup() {
+      history = useConversationHistory({ capture: () => undefined, activate() {}, restoreDraft() {}, onLinkError: assert.fail });
+      return () => turnProps.value && vue.h(TurnView, turnProps.value);
+    },
+  });
+  t.after(() => {
+    page.unmount();
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+    assert.equal(measuring.size, 0);
+  });
+  page.mount(host);
   function measure(height) {
     assert.equal(measuring.size, 1);
     const [target] = measuring;
     notify({ target, contentRect: { height } });
   }
   const render = async (live, layoutWidth = 402, turn = initialTurn) => {
-    renderer.render(vue.h(TurnView, { turn, threadId: 'history', live, theme: 'light', deferLayout: true, layoutWidth }), host);
+    turnProps.value = { turn, threadId: 'history', live, theme: 'light', deferLayout: true, layoutWidth };
     await vue.nextTick();
   };
   const unmount = async () => {
-    renderer.render(null, host);
+    turnProps.value = null;
     await vue.nextTick();
     for (const list of Object.values(elements)) list.length = 0;
     modelUpdates.length = 0;
     assert.equal(measuring.size, 0);
   };
-  t.after(unmount);
-  return { render, unmount, measure, measuring, previews: elements['md-preview'], elements, modelUpdates, initialTurn };
+  return {
+    render, unmount, measure, measuring, previews: elements['md-preview'], elements, modelUpdates, initialTurn,
+    loadedItem: history.loadedItem,
+  };
 }
 
 test('已完成轮次延后布局时，长回复在测高前展示首段并各读一次，卸载取消尚未发出的读取', async t => {
@@ -383,6 +407,47 @@ test('上翻后已排队的历史长回复在后台读完，回前台和重新�
   assert.equal(previews[0]['model-value'], full);
   t.mock.timers.tick(250);
   assert.equal(requests.length, 1);
+});
+
+test('历史长回复后台同版读取失败，回前台不重发，手动重试成功后页面才能取到全文', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const full = '历史正文'.repeat(1500);
+  const item = deferredAnswer('text:retry', full);
+  const { render, elements, loadedItem, modelUpdates } = historyTurn(t, [item]);
+  const retry = () => elements.button.find(button => !button.removed && button.text === '重新读取完整消息');
+  await render(true);
+  await setPageHidden(true);
+  t.mock.timers.tick(0);
+  assert.equal(requests.length, 1);
+  await requests[0].respond({ message: '正文读取失败' }, 404);
+  assert.equal(loadedItem('history', item), item);
+
+  await setPageHidden(false);
+  t.mock.timers.tick(250);
+  assert.equal(requests.length, 1);
+  assert.equal(loadedItem('history', item), item);
+  const button = retry();
+  assert.ok(button, '回前台仍可手动重试');
+  button.onClick();
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  await vue.nextTick();
+  assert.equal(retry(), undefined, '重试在途不显示旧失败的重试按钮');
+  const target = ['/api/threads/history/item', item.id, item.detailVersion];
+  assert.deepEqual(requests.map(entry => [entry.pathname, entry.itemId, entry.version]), [target, target]);
+  assert.equal(loadedItem('history', item), item, '重试在途页面仍读到原摘要对象');
+  assert.deepEqual(modelUpdates, [item.text]);
+
+  await requests[1].respond({ item: { id: item.id, type: item.type, text: full } });
+  t.mock.timers.tick(250);
+  const loaded = loadedItem('history', item);
+  assert.notEqual(loaded, item);
+  assert.equal(loaded.text, full);
+  assert.equal(loadedItem('other', item), item);
+  assert.deepEqual(modelUpdates, [item.text, full]);
+  assert.equal(retry(), undefined);
+  assert.equal(requests.length, 2);
 });
 
 test('后台旧版返回后补读第二版，回前台等第二版超时后只读最终版', async t => {
