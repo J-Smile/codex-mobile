@@ -759,12 +759,12 @@ try {
   turns = [];
   for (const specimen of [
     { surface: 'desktop', width: 1440, height: 900 },
-    { surface: 'desktop', width: 800, height: 600, dark: true, reduce: true, lateUsageFailure: true },
+    { surface: 'desktop', width: 800, height: 600, dark: true, reduce: true, lateUsageFailure: true, directTab: true },
     { surface: 'desktop', width: 390, height: 640 },
     { surface: 'web', width: 1280, height: 900 },
     { surface: 'workspace', width: 1280, height: 900 },
     { surface: 'mobile', width: 402, height: 874, checkReading: true },
-    { surface: 'mobile', width: 402, height: 874, dark: true },
+    { surface: 'mobile', width: 402, height: 874, dark: true, directTab: true },
     { surface: 'mobile', width: 874, height: 402, reduce: true },
   ]) {
     const { surface, width, height, dark, reduce } = specimen;
@@ -934,7 +934,8 @@ try {
     assert.equal(await bars.evaluateAll(items => items.filter(item => item.tabIndex === 0).length), 1);
     const beforeKeys = fixture.calls.length;
     const chart = pane.locator('.usage-chart-scroll');
-    await pane.getByRole('button', { name: '对话明细', exact: true }).focus();
+    const threadsTab = pane.getByRole('button', { name: '对话明细', exact: true });
+    await threadsTab.focus();
     await chart.evaluate(el => { el.scrollLeft = 20; });
     await page.keyboard.press('Tab');
     assert.ok(await bars.first().evaluate(el => el === document.activeElement));
@@ -1032,9 +1033,20 @@ try {
     assert.equal(await retryUsage.count(), 0);
     const beforeList = fixture.calls.length;
     fixture.status = 'indexing';
-    await pane.getByRole('button', { name: '对话明细', exact: true }).click();
+    if (specimen.directTab) await threadsTab.click();
+    else {
+      await pane.getByRole('button', { name: '查看全部', exact: true }).focus();
+      await page.keyboard.down('Enter');
+    }
     const progress = pane.getByRole('progressbar', { name: '用量记录整理进度' });
     await progress.waitFor();
+    if (!specimen.directTab) {
+      assert.ok(await threadsTab.evaluate(button => button === document.activeElement && button.getAttribute('aria-current') === 'page'),
+        '键盘查看全部后焦点转到当前的对话明细页签');
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      assert.equal(fixture.calls.length, beforeList + 1, '按住 Enter 查看全部只读取一次明细首页');
+    }
     assert.equal(await progress.evaluate(bar => bar.position), 0.5);
     assert.equal(await pane.getByText('这段时间暂无对话用量。', { exact: true }).count(), 0);
     assert.equal(await loadMore.count(), 0);
