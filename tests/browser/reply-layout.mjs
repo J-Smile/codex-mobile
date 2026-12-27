@@ -378,14 +378,41 @@ try {
       await visibleBounds(footer, viewport, '恢复视口的问题回复栏');
 
       await submit.click();
-      await page.getByText('合成回复失败，请保留答案后重试。', { exact: true }).waitFor();
+      const failure = page.getByText('合成回复失败，请保留答案后重试。', { exact: true });
+      await failure.waitFor();
       assert.equal(await answer.inputValue(), '收起和键盘变化后仍保留这份合成答案');
       assert.equal(await dock.evaluate(element => element.inert), true, '失败后继续保留回复模式');
       await visibleBounds(submit, viewport, '失败后的重试发送按钮', true);
-      await submit.click();
+      if (isMobile) {
+        await close.tap();
+        await waitDock(page, false);
+        await composer.tap();
+        await page.keyboard.press('End');
+        await reopen.tap();
+        await waitDock(page, true);
+        await failure.waitFor();
+        assert.equal(await answer.inputValue(), '收起和键盘变化后仍保留这份合成答案');
+        await answer.tap();
+        await page.setViewportSize(shortened);
+        await page.locator('.composer-region.question-mode.keyboard-open textarea:focus').waitFor();
+        await checkTouchTarget(submit, shortened, '短屏重试发送按钮');
+        assert.equal(scenarioPosts().length, 1, '收起、重新展开和键盘变化不重发回复');
+        await submit.tap();
+      } else {
+        await submit.click();
+      }
       await waitDock(page, false);
       await page.locator('.pending-interactions.has-pending').waitFor({ state: 'hidden' });
       assert.equal(await composer.innerText(), '收起问题时编辑的普通消息草稿');
+      if (isMobile) {
+        await page.locator('.pending-interaction').waitFor({ state: 'detached' });
+        await page.locator('.composer-input:focus').waitFor();
+        // 直接向当前焦点输入，避免重新聚焦掩盖问题面板退场时丢失的焦点。
+        await page.keyboard.insertText('，继续写');
+        assert.equal(await composer.innerText(), '收起问题时编辑的普通消息草稿，继续写');
+        await visibleBounds(composer, shortened, '回复成功后的普通输入框');
+        await checkTouchTarget(page.getByRole('button', { name: '发送消息', exact: true }), shortened, '回复成功后的普通发送按钮');
+      }
       const writes = scenarioPosts();
       assert.equal(writes.length, 2, '仅点击回复两次；收起、展开、缩短视口不提交消息');
       for (const call of writes) {
