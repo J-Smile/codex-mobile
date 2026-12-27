@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRenderer, effectScope, h, isReactive, nextTick, ref } from 'vue';
 import { bindRelayDesktop } from '../../apps/mobile/src/transport.ts';
-import { captureReadingPlace, useConversationDisclosure, useConversationHistory, useConversationItemDetail } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
+import { captureReadingPlace, restoreReadingPlace, useConversationDisclosure, useConversationHistory, useConversationItemDetail } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 
 test('长历史靠近底部按轮次边界定位，保留消息和仅有计划的轮次锚点', () => {
   let widthReads = 0;
@@ -46,6 +46,64 @@ test('长历史靠近底部按轮次边界定位，保留消息和仅有计划�
   assert.deepEqual(capture(), { ...nextRow, turnOffset: 0, rowOffset: 4 });
   viewport.top = 380;
   assert.equal(capture(), undefined);
+});
+
+test('长回复按原节点定位非首段，重开折叠代码后还原读到的字，未命中保留行位置', t => {
+  const globals = { Text: globalThis.Text, HTMLElement: globalThis.HTMLElement, NodeFilter: globalThis.NodeFilter };
+  Object.assign(globalThis, { Text: class {}, HTMLElement: class {}, NodeFilter: { SHOW_TEXT: 4 } });
+  t.after(() => {
+    for (const [key, value] of Object.entries(globals)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  });
+
+  const code = { open: true };
+  const block = Object.assign(new HTMLElement(), { textContent: '重复正文', clientHeight: 80, scrollHeight: 82,
+    closest: selector => selector === 'details.md-editor-code' ? code : null });
+  const hidden = { hidden: true, textContent: block.textContent };
+  const glyph = { top: 122, height: 18, get bottom() { return this.top + this.height; } };
+  const node = Object.assign(new Text(), { parentElement: { closest: () => block }, length: 2 });
+  const doc = {
+    caretPositionFromPoint: () => ({ offsetNode: node, offset: 1 }),
+    createRange: () => ({ setStart() {}, setEnd() {}, getBoundingClientRect: () => glyph }),
+    createTreeWalker: () => {
+      const texts = [{ length: 2 }, node];
+      return { nextNode: () => texts.shift() };
+    },
+  };
+  node.ownerDocument = doc;
+  let queries = 0;
+  const blocks = Object.freeze({ 0: hidden, 1: block, length: 3, [Symbol.iterator]: Array.prototype.values,
+    get 2() { assert.fail('命中后不应继续读取后面的正文块'); } });
+  const bounds = { top: 30, height: 400, get bottom() { return this.top + this.height; }, left: 0, width: 320 };
+  const row = { dataset: { historyRow: 'reply' }, ownerDocument: doc, contains: el => el === block,
+    getBoundingClientRect: () => bounds, querySelectorAll: () => { queries++; return blocks; } };
+  const turn = { dataset: { historyTurn: 'turn' }, getBoundingClientRect: () => bounds, querySelectorAll: () => [row] };
+  const element = { clientWidth: 402, scrollTop: 200, getBoundingClientRect: () => ({ top: 80, bottom: 680 }), querySelectorAll: () => [turn] };
+
+  assert.equal(captureReadingPlace(element).text, undefined, '内层可独立纵滚时不接管字位置');
+  block.scrollHeight = 81;
+  glyph.height = 0;
+  assert.equal(captureReadingPlace(element).text, undefined, '隐藏字形不作阅读锚点');
+  assert.equal(queries, 0);
+  glyph.height = 18;
+  const place = captureReadingPlace(element);
+  assert.deepEqual(place.text, { block: 1, character: 3, offset: 42 }, '同文隐藏段仍占序号，按节点身份定位第二段');
+  assert.equal(queries, 1);
+  code.open = false;
+  glyph.top += 35;
+  restoreReadingPlace(element, place, { turn, row });
+  assert.equal(code.open, true);
+  assert.equal(element.scrollTop, 235, '同宽重开代码后按字形偏移还原');
+
+  // 当前行仍在，块列表中已没有原节点，同文的隐藏段不能替代它。
+  row.querySelectorAll = () => [hidden];
+  const missing = captureReadingPlace(element);
+  assert.equal(missing.text.block, -1);
+  bounds.top += 20;
+  restoreReadingPlace(element, missing, { turn, row });
+  assert.equal(element.scrollTop, 255, '正文块未命中时按原行偏移恢复');
 });
 
 function fixture(t, url = 'https://example.test/?thread=parent&project=work') {
