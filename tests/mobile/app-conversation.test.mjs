@@ -245,6 +245,13 @@ function turns(from, through, prefix = 'turn-') {
 }
 const ids = entries => entries.map(entry => entry.id);
 
+// MockTracker.method 不接收数组。只在本用例的数组实例上记录调用，仍执行原方法。
+function trackArrayMethod(t, entries, method) {
+  const tracked = t.mock.fn(entries[method]);
+  Object.defineProperty(entries, method, { value: tracked, configurable: true, writable: true });
+  return tracked;
+}
+
 test('聊天标题更新时复用轮次参数，主题、目录、可见性和宽度变化时同步更新', t => {
   const app = fixture(t, assert.fail);
   const initial = app.turnPresentation.value;
@@ -3516,8 +3523,8 @@ for (const complete of [true, false]) {
     const fresh = complete ? snapshot(5, 10, 'before-5') : snapshot(7, 10, 'before-7');
     const answer = { id: 'reply', type: 'agentMessage', text: '已更新' };
     fresh.turns.find(turn => turn.id === 'turn-7').items = [answer];
-    const scanNewer = t.mock.method(fresh.turns, 'some');
-    const scanOlder = t.mock.method(fresh.turns, 'findIndex');
+    const scanNewer = trackArrayMethod(t, fresh.turns, 'some');
+    const scanOlder = trackArrayMethod(t, fresh.turns, 'findIndex');
     app.applySnapshot(fresh, true);
     assert.equal(scanNewer.mock.callCount(), 0, '复用合并时找出的重叠轮次');
     assert.equal(scanOlder.mock.callCount(), 0, '缺少旧轮或没有已读条目时不重扫窗口');
@@ -4944,8 +4951,8 @@ test('旧 activity/images 分组行优先回退，冒号 ID 与普通缺行仍�
   app.turns.value = [{ id: 'turn-1', status: 'completed', itemsPartial: true, items: [item] }, ...turns(2, 3)];
   const place = { turnId: 'turn-1', turnOffset: 0, rowOffset: 0, width: 390 };
   const turn = app.findHistoryTurn(app.scroller.value, place.turnId);
-  const findTurn = t.mock.method(app.turns.value, 'find');
-  const findItem = t.mock.method(app.turns.value[0].items, 'find');
+  const findTurn = trackArrayMethod(t, app.turns.value, 'find');
+  const findItem = trackArrayMethod(t, app.turns.value[0].items, 'find');
   assert.deepEqual(app.resolveReadingPlace(turn, place), { turn, row: null });
   assert.equal(findTurn.mock.callCount(), 0, '只定位已挂载的轮次时不扫描历史');
   for (const prefix of ['activity:', 'images:']) {
@@ -5082,8 +5089,8 @@ test('已恢复的正文在同尺寸排版帧只核对轮次节点，重排时�
   list.scrollTop = 480;
   app.captureHistoryAnchor();
   const turn = app.findHistoryTurn(list, 'turn-3');
-  const findTurn = t.mock.method(history, 'find');
-  const findItem = t.mock.method(items, 'find');
+  const findTurn = trackArrayMethod(t, history, 'find');
+  const findItem = trackArrayMethod(t, items, 'find');
   const findRow = t.mock.method(turn, 'querySelector');
   const queryTurn = t.mock.fn(selector => selector === '[data-history-turn="turn-3"]' ? turn : null);
   list.querySelector = queryTurn;
@@ -5133,7 +5140,7 @@ for (const found of [false, true]) {
     const app = fixture(t, () => older.promise);
     const list = app.scroller.value;
     const loading = replaceReadingTurnWhileLoading(app);
-    const findTurn = t.mock.method(app.turns.value, 'find');
+    const findTurn = trackArrayMethod(t, app.turns.value, 'find');
     app.restoreHistoryAnchor();
     assert.equal(app.currentReadingPlace().turnId, 'turn-3');
     assert.equal(findTurn.mock.callCount(), 0, '补页时缺少节点不扫描整段未齐的历史');

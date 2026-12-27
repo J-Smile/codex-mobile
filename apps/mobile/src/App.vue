@@ -1531,7 +1531,7 @@ function locateMessage(turnId: string, rowId?: string) {
   const row = rowId ? turn?.querySelector<HTMLElement>('[data-history-row="' + CSS.escape(rowId) + '"]') : turn;
   if (!turn || !row) { notice.value = '该位置尚未加载，请先加载更早的消息。'; return; }
   chatMenu.value = false;
-  returnPlace.value ??= stickToBottom.value ? 'latest' : captureReadingPlace(element);
+  returnPlace.value ??= stickToBottom.value ? 'latest' : currentReadingPlace();
   releaseHistoryAnchor();
   stickToBottom.value = false;
   followedScroll = readingScroll = undefined;
