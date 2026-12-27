@@ -2339,11 +2339,44 @@ try {
       const publishActive = () => scenario.desktopStream.write('event: snapshot\ndata: ' + JSON.stringify({ ...scenario.desktopSnapshot,
         turns: [...scenario.desktopSnapshot.turns, activeTurn],
       }) + '\n\n');
+      const review = page.getByRole('region', { name: '任务审阅' });
+      const reviewRow = review.getByRole('button', { name: /main\.ts/ });
+      const reviewSheet = page.locator('dialog[open][aria-labelledby="review-file-heading"]');
+      const fileLink = reviewSheet.locator('button.file-preview-link');
+      const previewItemId = button => new URL(button.dataset.filePreview, location.origin).searchParams.get('itemId');
+      let originalRow, originalLink;
+      if (viewport.width === 1440) {
+        originalRow = await reviewRow.elementHandle();
+        await reviewRow.press('Enter');
+        originalLink = await fileLink.elementHandle();
+        await originalLink.click();
+        await page.locator('dialog.file-preview[open] pre').filter({ hasText: 'export const fixture = true;' }).waitFor();
+      }
       publishActive();
       const activeProcess = page.locator('.turn').last();
       await activeProcess.getByText('正在检查下一轮构建。', { exact: true }).waitFor();
       if (viewport.width === 1440) {
-        const review = page.getByRole('region', { name: '任务审阅' });
+        await page.getByRole('button', { name: '关闭预览', exact: true }).click();
+        await page.waitForFunction(button => document.activeElement === button, originalLink);
+        assert.equal(await originalLink.evaluate(previewItemId), 'desktop-files', '预览关闭后仍回到原轮的编辑记录');
+        await reviewSheet.getByRole('button', { name: '返回审阅摘要' }).click();
+        await reviewSheet.waitFor({ state: 'detached' });
+
+        // 摘要随最新轮更新，只记录原节点和关闭后的实际焦点，不指定回焦策略。
+        result.reviewFocus = await reviewRow.evaluate((row, original) => {
+          const focused = document.activeElement;
+          return {
+            reused: row === original, focusedOriginal: focused === original, focusedCurrent: focused === row,
+            target: focused?.getAttribute('aria-label') || focused?.id || focused?.title || focused?.tagName,
+          };
+        }, originalRow);
+        if (result.reviewFocus.focusedCurrent) {
+          await page.keyboard.press('Enter');
+          result.reviewFocus.reopenedItemId = await fileLink.evaluate(previewItemId);
+          assert.equal(result.reviewFocus.reopenedItemId, 'desktop-running-files', '最新轮摘要应打开该轮的同路径记录');
+          await reviewSheet.getByRole('button', { name: '返回审阅摘要' }).click();
+          await reviewSheet.waitFor({ state: 'detached' });
+        }
         await review.getByRole('button', { name: '审阅上一轮' }).click();
         await review.getByText('命令与验证', { exact: false }).click();
         await page.getByRole('button', { name: '收起对话面板' }).click();
