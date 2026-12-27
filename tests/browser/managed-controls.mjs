@@ -836,22 +836,33 @@ try {
       const taskField = delegationSheet.getByLabel('任务内容', { exact: true });
       const timing = delegationSheet.getByLabel('处理时间', { exact: true });
       const executor = delegationSheet.getByLabel('执行者', { exact: true });
+      const executorDetail = delegationSheet.locator('#delegation-detail');
+      const panelError = delegationSheet.getByRole('alert');
+      const notDispatched = page.locator('.composer-status').filter({ hasText: '已确认未送达' });
       const delegateButton = delegationSheet.getByRole('button', { name: '委派任务', exact: true });
+      const closeDelegation = delegationSheet.getByRole('button', { name: '关闭子智能体指派', exact: true });
+      const closeHandle = page.getByRole('dialog', { name: '交给子智能体', exact: true })
+        .getByRole('button', { name: '关闭面板', exact: true });
+      const openDelegation = async () => {
+        await menu();
+        await page.getByRole('menuitem', { name: '交给子智能体', exact: true }).click();
+      };
       const parentMessages = '/api/threads/managed-created-goal/messages';
       const queueBeforeDelegation = state.queue;
+      const executorName = '检查' + 'LongExecutor'.repeat(16);
+      const restoredPath = '/root/restored/' + executorName;
       const delegationTurn = { id: 'delegation-turn', status: 'completed', items: ['one', 'two'].map(id => ({
-        id: 'started-' + id, type: 'subAgentActivity', kind: 'started', agentThreadId: id, agentPath: '/root/' + id + '/检查',
+        id: 'started-' + id, type: 'subAgentActivity', kind: 'started', agentThreadId: id, agentPath: '/root/' + id + '/' + executorName,
       })) };
       for (const mode of ['queue', 'now']) {
         const start = state.calls.length;
         const submissions = () => state.calls.slice(start).filter(call => call.method === 'POST' && call.path.endsWith('/messages'));
-        const task = mode === 'queue' ? '检查合成内容' : '改由第二位执行者检查';
+        const task = mode === 'queue' ? '检查合成内容' : '改由第二位执行者检查' + '\n逐行保留任务内容'.repeat(20);
         if (mode === 'now') {
           state.turns = [delegationTurn];
           publish();
         }
-        await menu();
-        await page.getByRole('menuitem', { name: '交给子智能体', exact: true }).click();
+        await openDelegation();
         await taskField.fill(task);
         if (mode === 'now') await executor.selectOption('one');
         await timing.selectOption({ label: '当前任务之后' });
@@ -879,10 +890,19 @@ try {
           await executor.locator('option[value="two"]:disabled').waitFor({ state: 'attached' });
           assert.equal(await executor.inputValue(), 'two');
           assert.ok(await delegateButton.isDisabled());
-          state.turns = [{ ...delegationTurn, items: [{ ...second, agentPath: '/root/restored/检查' }, first] }];
+          state.turns = [{ ...delegationTurn, items: [{ ...second, agentPath: restoredPath }, first] }];
           publish();
-          await delegationSheet.locator('#delegation-detail').filter({ hasText: '/root/restored/检查' }).waitFor();
+          await executorDetail.filter({ hasText: restoredPath }).waitFor();
           assert.equal(await executor.inputValue(), 'two');
+          assert.equal(await executor.getAttribute('aria-describedby'), 'delegation-detail');
+          assert.equal(await executor.locator('option:checked').textContent(), executorName + ' · ' + restoredPath + ' · 已启动');
+          assert.equal(await executorDetail.textContent(), restoredPath + ' · 已启动');
+          assert.ok(await executorDetail.evaluate(element => {
+            const panel = element.closest('.settings-modal');
+            return element.scrollWidth <= element.clientWidth + 1 && panel.scrollWidth <= panel.clientWidth + 1
+              && element.offsetHeight > parseFloat(getComputedStyle(element).lineHeight);
+          }), '同名执行者完整路径在详情中换行，不撑宽面板');
+          assert.ok(await taskField.evaluate(field => field.scrollHeight > field.clientHeight), '长任务在文本框内滚动');
         }
         assert.equal(await taskField.inputValue(), task);
         assert.equal(await timing.inputValue(), mode);
@@ -890,16 +910,58 @@ try {
         assert.equal(submissions().length, 0);
         let rejectedInput;
         if (mode === 'now') {
+          await taskField.focus();
+          if (viewport === landscape) {
+            // 横屏键盘分两段升起，任务框聚焦后可用高度还会继续缩小。
+            for (const height of [viewport.height - 96, viewport.height - 192]) {
+              await page.setViewportSize({ width: viewport.width, height });
+              await page.waitForFunction(height => {
+                const field = document.querySelector('#delegation-task:focus');
+                if (!field || innerHeight !== height || !document.querySelector('.composer-region.keyboard-open')) return false;
+                const rect = field.getBoundingClientRect();
+                return rect.height >= 44 && field.scrollHeight > field.clientHeight
+                  && [rect.top + 1, rect.bottom - 1].every(y => document.elementFromPoint(rect.left + rect.width / 2, y) === field);
+              }, height);
+            }
+            await page.setViewportSize(viewport);
+            await page.locator('.composer-region.keyboard-open').waitFor({ state: 'detached' });
+            assert.equal(await taskField.inputValue(), task);
+          }
+          for (const control of [executor, timing, delegateButton]) {
+            await page.keyboard.press('Tab');
+            assert.ok(await control.evaluate(element => {
+              const rect = element.getBoundingClientRect();
+              return element === document.activeElement && rect.height >= 44
+                && [rect.top + 1, rect.bottom - 1].every(y => element.contains(document.elementFromPoint(rect.left + rect.width / 2, y)));
+            }), 'Tab 应依次聚焦执行者、处理时间和委派按钮，控件上下沿无遮挡');
+          }
           // 这次失败由页面路由返回，不会进入合成服务器的请求记录。
           await page.route(origin + parentMessages, route => {
             rejectedInput = route.request().postDataJSON();
             return route.fulfill({ status: 409, json: { message: '合成委派未投递', outcome: 'not-dispatched' } });
           }, { times: 1 });
-          await delegateButton.click();
-          await delegationSheet.getByRole('alert').filter({ hasText: '合成委派未投递' }).waitFor();
+          await page.keyboard.press('Enter');
+          const rejectedAlert = panelError.filter({ hasText: '合成委派未投递' });
+          await rejectedAlert.waitFor();
           assert.equal(await taskField.inputValue(), task);
           assert.equal(await executor.inputValue(), 'two');
           assert.equal(await timing.inputValue(), 'now');
+          if (viewport === phone) {
+            // 失败已显示后再编辑，最后还原选项，保留原样重试的请求对照。
+            await executor.selectOption('one');
+            await executorDetail.filter({ hasText: delegationTurn.items[0].agentPath }).waitFor();
+            assert.ok(await rejectedAlert.isVisible(), '改选执行者后仍显示上次未投递的原因');
+            capabilities = nativeWithSharedControls;
+            publish();
+            await timing.locator('option[value="queue"]:enabled').waitFor({ state: 'attached' });
+            await timing.selectOption('queue');
+            assert.equal(await timing.inputValue(), 'queue');
+            assert.ok(await rejectedAlert.isVisible(), '改处理时间后仍显示上次未投递的原因');
+            await executor.selectOption('two');
+            await timing.selectOption('now');
+            assert.ok(await rejectedAlert.isVisible(), '手动重试前保留已确认的错误');
+          }
+          assert.equal(await notDispatched.count(), 1, '手动重试前主输入区仍保留未送达状态');
           assert.ok(await delegateButton.isEnabled());
           assert.equal(submissions().length, 0);
         }
@@ -911,7 +973,15 @@ try {
         try {
           await Promise.all([page.waitForRequest(origin + parentMessages), delegateButton.click()]);
           await delegationSheet.locator('button[type="submit"]:disabled').waitFor();
+          if (mode === 'now') {
+            assert.equal(await panelError.count(), 0, '手动重试在途时应已清除上次错误');
+            assert.equal(await notDispatched.count(), 0, '新请求开始后主输入区不再提示上次未送达');
+          }
           assert.ok(await taskField.isDisabled() && await executor.isDisabled() && await timing.isDisabled());
+          assert.ok(await closeDelegation.isDisabled() && await closeHandle.isDisabled());
+          await page.keyboard.press('Escape');
+          assert.ok(await closeDelegation.isVisible(), '提交仍在途时 Escape 不应关闭委派面板');
+          assert.equal(await taskField.inputValue(), task);
           await delegationSheet.locator('form').evaluate(form => form.requestSubmit());
         } finally {
           pending.resolve();
@@ -926,55 +996,134 @@ try {
           assert.notEqual(rejectedInput.requestId, sent[0].input.requestId);
           assert.deepEqual({ ...rejectedInput, requestId: sent[0].input.requestId }, sent[0].input);
           assert.match(sent[0].input.prompt, /子对话 ID：two/);
-          assert.ok(sent[0].input.prompt.includes('/root/restored/检查'));
+          assert.ok(sent[0].input.prompt.includes(restoredPath));
         }
         state.queue = queueBeforeDelegation;
       }
-      // 首次核对挂起时，实际输入事件会使旧回执失去面板归属，迟到成功不能关闭新编辑。
-      await menu();
-      await page.getByRole('menuitem', { name: '交给子智能体', exact: true }).click();
-      await taskField.fill('旧委派任务');
-      const receipt = page.locator('.composer-status').filter({ hasText: '电脑已回执，等待正文同步' });
-      const releaseDelegationLookup = Promise.withResolvers();
-      // 页面直接返回 503，按拦截到的请求计数，连意外重发和重复核对也要计入。
-      const delegationRequests = [];
+      // 统一恢复排队能力。编辑和列表更新对旧回执的影响分开核对。
+      capabilities = nativeWithSharedControls;
+      state.turns = [delegationTurn];
+      publish();
       const lookupUrl = origin + '/api/operations?ids=*';
       const messageUrl = origin + '/api/threads/*/messages';
-      const loseReceipt = route => {
-        delegationRequests.push(route.request());
-        return route.fulfill({ status: 503, json: { message: '委派回执丢失' } });
-      };
-      const recoverReceipt = async route => {
-        delegationRequests.push(route.request());
-        const id = new URL(route.request().url()).searchParams.get('ids');
-        await releaseDelegationLookup.promise;
-        return route.fulfill({ json: { operations: [], results: [{ id, target: 'managed-created-goal', kind: 'message', phase: 'accepted' }] } });
-      };
-      try {
-        await page.route(messageUrl, loseReceipt);
-        await page.route(lookupUrl, recoverReceipt);
-        await Promise.all([page.waitForRequest(lookupUrl), delegateButton.click()]);
-        const { requestId, prompt } = delegationRequests[0].postDataJSON();
-        assert.ok(requestId && prompt.endsWith('旧委派任务'));
-        await delegationSheet.getByRole('status').filter({ hasText: '此前操作结果待确认' }).waitFor();
-        await receipt.waitFor({ state: 'detached' });
-        await taskField.fill('编辑后的委派任务');
-        assert.ok(await delegateButton.isDisabled());
-        releaseDelegationLookup.resolve();
-        await receipt.waitFor({ state: 'attached' });
-        await delegationSheet.locator('button[type="submit"]:enabled').waitFor();
-        assert.equal(await taskField.inputValue(), '编辑后的委派任务');
-        await delegationSheet.getByRole('button', { name: '关闭子智能体指派' }).click();
-        await delegationSheet.waitFor({ state: 'hidden' });
-        assert.deepEqual(delegationRequests.map(request => [request.method(), request.url()]), [
-          ['POST', origin + parentMessages], ['GET', origin + '/api/operations?ids=' + requestId],
-        ]);
-      } finally {
-        releaseDelegationLookup.resolve();
-        await page.unroute(lookupUrl, recoverReceipt);
-        await page.unroute(messageUrl, loseReceipt);
+      const [firstTarget, secondTarget] = delegationTurn.items;
+      const movedTarget = { ...firstTarget, agentPath: '/root/moved/' + executorName };
+      const scenarios = viewport === phone ? [
+        ['任务'], ['改回原文'], ['执行者'], ['保持原面板', 'not-dispatched'], ['执行者', 'not-dispatched'],
+        ['处理时间'], ['关闭重开'], ['仅刷新列表'],
+      ] : [['任务']];
+      for (const [change, phase = 'accepted'] of scenarios) {
+        const receipt = phase === 'not-dispatched' ? notDispatched
+          : page.locator('.composer-status').filter({ hasText: '电脑已回执，等待正文同步' });
+        await openDelegation();
+        await taskField.fill('旧委派任务');
+        await executor.selectOption('one');
+        if (change === '仅刷新列表') {
+          await executorDetail.filter({ hasText: firstTarget.agentPath }).waitFor();
+          state.turns = [{ ...delegationTurn, items: [movedTarget, secondTarget] }];
+          publish();
+          await executorDetail.filter({ hasText: movedTarget.agentPath }).waitFor();
+          assert.equal(await executor.inputValue(), 'one');
+          assert.equal(await executor.locator('option:checked').textContent(), executorName + ' · ' + movedTarget.agentPath + ' · 已启动');
+          assert.equal(await executorDetail.textContent(), movedTarget.agentPath + ' · 已启动');
+        }
+        await timing.locator('option[value="queue"]:enabled').waitFor({ state: 'attached' });
+        assert.equal(await timing.inputValue(), 'now');
+        // 页面直接返回 503，按拦截到的请求计数，连意外重发和重复核对也要计入。
+        const requests = [];
+        const releaseLookup = Promise.withResolvers();
+        const loseReceipt = route => {
+          requests.push(route.request());
+          return route.fulfill({ status: 503, json: { message: '委派回执丢失' } });
+        };
+        const recoverReceipt = async route => {
+          requests.push(route.request());
+          const id = new URL(route.request().url()).searchParams.get('ids');
+          await releaseLookup.promise;
+          return route.fulfill({ json: { operations: [], results: [{ id, target: 'managed-created-goal', kind: 'message', phase }] } });
+        };
+        try {
+          await page.route(messageUrl, loseReceipt);
+          await page.route(lookupUrl, recoverReceipt);
+          const [lookup] = await Promise.all([page.waitForRequest(lookupUrl), delegateButton.click()]);
+          const { requestId, prompt, mode } = requests[0].postDataJSON();
+          assert.ok(requestId && prompt.endsWith('旧委派任务'));
+          assert.match(prompt, /子对话 ID：one/);
+          assert.equal(mode, 'now');
+          assert.equal(lookup.url(), origin + '/api/operations?ids=' + requestId);
+          await delegationSheet.getByRole('status').filter({ hasText: '此前操作结果待确认' }).waitFor();
+          await receipt.waitFor({ state: 'detached' });
+          if (change === '仅刷新列表') {
+            assert.ok(prompt.includes(movedTarget.agentPath));
+            state.turns = [{ ...delegationTurn, items: [
+              { ...secondTarget, agentPath: movedTarget.agentPath }, { ...movedTarget, kind: 'completed' },
+            ] }];
+            publish();
+            await executorDetail.filter({ hasText: '已完成' }).waitFor();
+            assert.equal(await executor.inputValue(), 'one');
+            assert.deepEqual(await executor.locator('optgroup option').allTextContents(), [
+              executorName + ' · two · 已启动', executorName + ' · one · 已完成',
+            ]);
+            assert.equal(await executorDetail.textContent(), movedTarget.agentPath + ' · one · 已完成');
+          } else if (change === '执行者') {
+            await executor.selectOption('two');
+          } else if (change === '处理时间') {
+            await timing.selectOption('queue');
+          } else if (change === '关闭重开') {
+            assert.ok(await closeDelegation.isEnabled() && await closeHandle.isEnabled());
+            await page.keyboard.press('Escape');
+            await delegationSheet.waitFor({ state: 'hidden' });
+            await page.waitForFunction(() => document.activeElement?.matches('.composer-input'));
+            await composer.fill('重开时的新主草稿');
+            await openDelegation();
+            await delegationSheet.locator('#delegation-task:focus').waitFor();
+            assert.equal(await taskField.inputValue(), '重开时的新主草稿');
+            assert.equal(await executor.inputValue(), '');
+          } else if (change === '任务' || change === '改回原文') {
+            await taskField.fill('编辑后的委派任务');
+            if (change === '改回原文') await taskField.fill('旧委派任务');
+          }
+          assert.ok(await delegateButton.isDisabled(), change);
+          await delegationSheet.locator('form').evaluate(form => form.requestSubmit());
+          assert.equal(await panelError.count(), 0, '等待核对时重复提交不写入临时错误');
+          releaseLookup.resolve();
+          await receipt.waitFor({ state: 'attached' });
+          if (change !== '仅刷新列表') {
+            await delegationSheet.locator('button[type="submit"]:enabled').waitFor();
+            if (change === '保持原面板') await panelError.filter({ hasText: '委派回执丢失' }).waitFor();
+            else assert.equal(await panelError.count(), 0, '迟到的回执不应给编辑或重开后的面板写入错误');
+            assert.equal(await delegationSheet.getByRole('status').textContent(), '结果会汇总到当前对话。');
+            if (change === '执行者') assert.equal(await executorDetail.textContent(), delegationTurn.items[1].agentPath + ' · 已启动');
+            if (change === '关闭重开') {
+              assert.equal(await taskField.inputValue(), '重开时的新主草稿');
+              assert.equal(await executor.inputValue(), '');
+            } else {
+              assert.equal(await taskField.inputValue(), change === '任务' ? '编辑后的委派任务' : '旧委派任务', change);
+              assert.equal(await executor.inputValue(), change === '执行者' ? 'two' : 'one', change);
+            }
+            assert.equal(await timing.inputValue(), change === '处理时间' ? 'queue' : 'now', change);
+            if (change === '任务' || change === '关闭重开') {
+              assert.ok(await taskField.evaluate(field => field === document.activeElement), '迟到回执不抢走任务框焦点');
+              await page.keyboard.press('Shift+Tab');
+              assert.ok(await closeDelegation.evaluate(button => button === document.activeElement));
+              await page.keyboard.press('Enter');
+            } else await closeDelegation.click();
+          }
+          await delegationSheet.waitFor({ state: 'hidden' });
+          await page.waitForFunction(() => document.activeElement?.matches('.composer-input'));
+          if (change === '关闭重开') {
+            assert.equal(await composer.innerText(), '重开时的新主草稿');
+            await composer.fill('');
+          }
+          assert.deepEqual(requests.map(request => [request.method(), request.url()]), [
+            ['POST', origin + parentMessages], ['GET', lookup.url()],
+          ], change);
+        } finally {
+          releaseLookup.resolve();
+          await page.unroute(lookupUrl, recoverReceipt);
+          await page.unroute(messageUrl, loseReceipt);
+        }
       }
-      capabilities = nativeWithSharedControls;
       state.turns = [{ ...delegationTurn, items: [] }];
       publish();
       state.turns=[]; publish();

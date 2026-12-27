@@ -871,20 +871,28 @@ test('子对话明确拒绝后留在委派面板，原草稿与本次任务分�
   assert.equal(app.draft.value, '');
 });
 
-for (const change of ['保持原面板', '修改后还原', '关闭后重开']) {
-  test(`委派首次核对找回回执时只关闭未改动的原面板：${change}`, async t => {
+for (const [mode, change] of [
+  ['now', '保持原面板'], ['now', '修改后还原'], ['now', '关闭后重开'],
+  ['queue', '保持原面板'], ['queue', '关闭后重开'],
+]) {
+  const queued = mode === 'queue';
+  test(`${queued ? '排队' : '即时'}委派首次核对找回回执时只关闭未改动的原面板：${change}`, async t => {
     const lookup = deferred();
-    const queries = [];
-    const app = fixture(t, () => { throw new Error('委派回执丢失'); }, undefined, url => {
-      queries.push(new URL(url, 'https://example.test').searchParams.get('ids'));
-      return lookup.promise;
-    });
+    t.after(() => lookup.resolve({ operations: [], results: [] }));
+    const app = fixture(t, () => { throw new Error('委派回执丢失'); }, undefined, () => lookup.promise);
     app.capabilities.value.delegation = true;
     app.openDelegation();
-    const pending = app.delegate({ prompt: delegationPrompt('检查页面'), mode: 'now' });
+    const pending = app.delegate({ prompt: delegationPrompt('检查页面'), mode });
     await settled();
+    const { calls } = app.submissions;
+    const id = calls[0].body.requestId;
+    assert.ok(id);
+    assert.equal(calls[0].body.mode, mode);
+    assert.deepEqual(calls.map(call => [call.method, call.url]), [
+      ['POST', '/api/threads/child/messages'], ['GET', '/api/operations?ids=' + id],
+    ]);
     assert.equal(app.sending.value, false);
-    assert.equal(queries.length, 1);
+    assert.match(app.delegationUnavailable.value, /待确认/);
     if (change === '修改后还原') {
       app.markDelegationEdited();
       app.markDelegationEdited();
@@ -893,25 +901,30 @@ for (const change of ['保持原面板', '修改后还原', '关闭后重开']) 
       app.draft.value = '新草稿';
       app.openDelegation();
     }
-    const id = app.submissions.calls.find(call => call.method === 'POST').body.requestId;
-    assert.deepEqual(queries, [id]);
-    lookup.resolve({ operations: [], results: [{ id, target: 'child', kind: 'message', phase: 'accepted' }] });
+    const receipt = queued ? { status: 'queued' } : undefined;
+    lookup.resolve({ operations: [], results: [{ id, target: 'child', kind: 'message', phase: 'accepted', receipt }] });
     await pending;
-    assert.equal(app.currentMessageReceipt.value.requestId, id);
+    assert.deepEqual(app.submissions.messageReceipts.get('child'), { requestId: id, queued, visible: !queued });
+    assert.equal(app.currentMessageReceipt.value?.requestId, queued ? undefined : id);
+    assert.equal(app.delegationUnavailable.value, '');
     assert.equal(app.delegationOpen.value, change !== '保持原面板');
-    assert.equal(app.notice.value, change === '保持原面板' ? '已发送委派请求' : '');
+    assert.equal(app.notice.value, !queued && change === '保持原面板' ? '已发送委派请求' : '');
     assert.equal(app.draft.value, change === '关闭后重开' ? '新草稿' : '');
-    assert.equal(app.submissions.calls.filter(call => call.method === 'POST').length, 1);
+    assert.equal(calls.length, 2);
   });
 }
 
-for (const change of ['关闭后重开', '编辑原面板']) {
-  test(`委派首次核对期间${change}，迟到的未投递结果不覆盖当前错误`, async t => {
+for (const [change, mode, message] of [
+  ['保持原面板', 'now', directRejection],
+  ['编辑原面板', 'now', directRejection],
+  ['关闭后重开', 'queue', '旧请求失败'],
+]) {
+  test(`委派首次核对期间${change}，迟到的未投递提示只属于未改动的原面板`, async t => {
     const lookup = deferred();
-    const app = fixture(t, () => { throw new Error('旧请求失败'); }, undefined, () => lookup.promise);
+    t.after(() => lookup.resolve({ operations: [], results: [] }));
+    const app = fixture(t, () => Response.json({ message }, { status: 503 }), undefined, () => lookup.promise);
     app.capabilities.value.delegation = true;
     app.openDelegation();
-    const mode = change === '关闭后重开' ? 'queue' : 'now';
     const pending = app.delegate({ prompt: delegationPrompt('旧任务'), mode });
     await settled();
     const { calls } = app.submissions;
@@ -922,24 +935,173 @@ for (const change of ['关闭后重开', '编辑原面板']) {
     ]);
     assert.equal(app.sending.value, false);
     assert.match(app.delegationUnavailable.value, /待确认/);
+    assert.equal(app.subagentInputRejected.value, false);
+    assert.equal(app.delegationError.value, '');
     if (change === '关闭后重开') {
       app.closeDelegation();
       app.openDelegation();
-    } else {
+    } else if (change === '编辑原面板') {
       app.markDelegationEdited();
     }
-    app.delegationError.value = '当前面板错误';
+    if (change !== '保持原面板') {
+      app.delegationError.value = '当前面板错误';
+      app.error.value = '主输入区新错误';
+    }
     lookup.resolve({ operations: [], results: [{ id, target: 'child', kind: 'message', phase: 'not-dispatched' }] });
     await pending;
     assert.equal(app.submissions.notDispatched.has('child'), true);
     assert.equal(app.delegationUnavailable.value, '');
-    assert.equal(app.delegationError.value, '当前面板错误');
+    if (change === '保持原面板') {
+      assert.match(app.delegationError.value, /复制任务内容/);
+      assert.equal(app.subagentInputRejected.value, true);
+    } else {
+      assert.equal(app.delegationError.value, '当前面板错误');
+      assert.equal(app.error.value, '主输入区新错误');
+      assert.equal(app.subagentInputRejected.value, false);
+    }
     assert.equal(app.delegationOpen.value, true);
     assert.equal(app.draft.value, '未发送的草稿');
     assert.equal(app.notice.value, '');
     assert.equal(calls.length, 2);
   });
 }
+
+for (const phase of ['accepted', 'not-dispatched']) {
+  test(`切换聊天后旧委派核对为 ${phase}，不影响新聊天正在提交的同文委派`, async t => {
+    const lookup = deferred();
+    const currentPost = deferred();
+    t.after(() => {
+      lookup.resolve({ operations: [], results: [] });
+      currentPost.resolve({ queued: false });
+    });
+    const app = fixture(t, url => {
+      if (url === '/api/threads/child/messages') return Response.json({ message: directRejection }, { status: 503 });
+      return currentPost.promise;
+    }, undefined, () => lookup.promise);
+    app.capabilities.value.delegation = true;
+    const task = { prompt: delegationPrompt('核对当前页面'), mode: 'now' };
+    app.openDelegation();
+    const previous = app.delegate(task);
+    await settled();
+    const { calls } = app.submissions;
+    const id = calls[0].body.requestId;
+    assert.equal(calls[1].url, '/api/operations?ids=' + id);
+    assert.equal(app.sending.value, false);
+    assert.match(app.delegationUnavailable.value, /待确认/);
+    app.closeDelegation();
+    await app.activateConversation('other', 'project');
+    app.draft.value = '新聊天草稿';
+    app.openDelegation();
+    assert.equal(app.delegationUnavailable.value, '');
+    const current = app.delegate(task);
+    await settled();
+    const currentId = calls[2].body.requestId;
+    assert.ok(id && currentId && id !== currentId);
+
+    lookup.resolve({ operations: [], results: [{ id, kind: 'message', target: 'child', phase }] });
+    await previous;
+    assert.equal(app.drafts.child, phase === 'accepted' ? '' : '未发送的草稿');
+    assert.equal(app.submissions.notDispatched.has('child'), phase === 'not-dispatched');
+    assert.equal(app.currentMessageReceipt.value, undefined);
+    assert.deepEqual(app.pendingMessages.value.map(row => [row.threadId, row.requestId]), [['other', currentId]]);
+    assert.equal(app.sending.value, true);
+    assert.equal(app.delegationOpen.value, true);
+    assert.equal(app.delegationError.value, '');
+    assert.equal(app.error.value, '');
+    assert.equal(app.notice.value, '');
+    assert.equal(app.draft.value, '新聊天草稿');
+
+    currentPost.resolve({ queued: false });
+    await current;
+    assert.equal(app.sending.value, false);
+    assert.equal(app.delegationOpen.value, false);
+    assert.equal(app.draft.value, '');
+    assert.equal(app.notice.value, '已发送委派请求');
+    assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => call.url), [
+      '/api/threads/child/messages', '/api/threads/other/messages',
+    ]);
+  });
+}
+
+test('委派明确未投递后原样手动重试，旧核对返回不关闭面板或解除新请求的忙碌状态', async t => {
+  const oldLookup = deferred();
+  const retryPost = deferred();
+  t.after(() => {
+    oldLookup.resolve({ operations: [], results: [] });
+    retryPost.resolve({ queued: false });
+  });
+  const replies = [
+    Response.json({ message: '首次未送达', outcome: 'not-dispatched' }, { status: 409 }),
+    retryPost.promise,
+  ];
+  const app = fixture(t, () => replies.shift(), undefined, () => oldLookup.promise);
+  app.capabilities.value.delegation = true;
+  app.openDelegation();
+  const task = { prompt: delegationPrompt('重试同一项任务'), mode: 'now' };
+  const first = app.delegate(task);
+  await settled();
+  const { calls } = app.submissions;
+  assert.deepEqual(calls.map(call => call.method), ['POST', 'GET']);
+  assert.equal(calls[1].url, '/api/operations');
+  assert.equal(app.submissions.notDispatched.has('child'), true);
+  assert.equal(app.sending.value, false);
+  assert.equal(app.delegationUnavailable.value, '');
+
+  // 两次提交使用同一面板和相同文字，只有请求编号能区分归属。
+  const retry = app.delegate(task);
+  await settled();
+  const retryId = calls[2].body.requestId;
+  assert.ok(retryId && calls[0].body.requestId);
+  assert.notEqual(retryId, calls[0].body.requestId);
+  assert.equal(calls[2].url, calls[0].url);
+  assert.deepEqual(calls[2].body, { ...calls[0].body, requestId: retryId });
+  oldLookup.resolve({ operations: [], results: [] });
+  await first;
+  assert.equal(app.sending.value, true);
+  assert.equal(app.delegationOpen.value, true);
+  assert.equal(app.delegationError.value, '');
+  assert.equal(app.draft.value, '未发送的草稿');
+  assert.deepEqual(app.pendingBubbles.value.map(item => item.requestId), [retryId]);
+
+  retryPost.resolve({ queued: false });
+  await retry;
+  assert.equal(app.sending.value, false);
+  assert.equal(app.delegationOpen.value, false);
+  assert.equal(app.notice.value, '已发送委派请求');
+  assert.equal(app.draft.value, '');
+  assert.deepEqual(calls.map(call => call.method), ['POST', 'GET', 'POST']);
+});
+
+test('即时委派改排队后再次未送达，只显示本次错误，重开面板保留聊天的未送达状态', async t => {
+  const app = fixture(t, (_url, init) => {
+    const message = JSON.parse(init.body).mode === 'queue' ? '排队未投递' : '即时未投递';
+    return Response.json({ message, outcome: 'not-dispatched' }, { status: 409 });
+  });
+  app.capabilities.value.delegation = true;
+  app.openDelegation();
+  const prompt = delegationPrompt('检查页面');
+  await app.delegate({ prompt, mode: 'now' });
+  assert.equal(app.delegationError.value, '即时未投递');
+
+  app.markDelegationEdited();
+  await app.delegate({ prompt, mode: 'queue' });
+  assert.equal(app.delegationError.value, '排队未投递');
+  assert.equal(app.error.value, '');
+  assert.equal(app.delegationOpen.value, true);
+  assert.equal(app.draft.value, '未发送的草稿');
+  assert.equal(app.submissions.notDispatched.has('child'), true);
+
+  app.closeDelegation();
+  assert.equal(app.delegationOpen.value, false);
+  app.draft.value = '新主草稿';
+  app.openDelegation();
+  assert.equal(app.delegationOpen.value, true);
+  assert.equal(app.delegationSource.value, '新主草稿');
+  assert.equal(app.delegationError.value, '');
+  assert.equal(app.submissions.notDispatched.has('child'), true);
+  const posts = app.submissions.calls.filter(call => call.method === 'POST');
+  assert.deepEqual(posts.map(call => call.body.mode), ['now', 'queue']);
+});
 
 test('仅凭拒绝文本不能重发结果未知的委派，其他聊天仍可操作', async t => {
   const app = fixture(t, () => Response.json({ message: directRejection }, { status: 503 }));

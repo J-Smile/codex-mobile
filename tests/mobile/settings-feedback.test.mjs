@@ -297,6 +297,48 @@ test('听写中面板提交和直接委派均被阻止，结束后手动提交�
   assert.equal(page.draft.value, reference + '\n\n原稿 听写终稿');
 });
 
+test('委派在途时不能重复提交或关闭，明确未投递后可在原面板改稿并手动重试一次', async t => {
+  const firstReply = Promise.withResolvers();
+  t.after(() => firstReply.resolve({ queued: false }));
+  const replies = [firstReply.promise, { operations: [] }, { queued: false }];
+  const { page, panel, target, submissions, submit } = delegationFixture(t, () => replies.shift());
+  const messages = () => submissions.calls.filter(call => call.method === 'POST');
+  page.openDelegation();
+  await vue.nextTick();
+  panel.app.targetId.value = target.id;
+  panel.app.task.value = '检查第一节';
+  const initial = { prompt: delegationPrompt('检查第一节', target), mode: 'now', target };
+  const pending = submit(initial);
+  await vue.nextTick();
+  assert.equal(messages().length, 1);
+  assert.equal(panel.props.busy, true);
+  assert.equal(panel.app.canSubmit.value, false);
+  panel.app.submit();
+  panel.app.close();
+  assert.deepEqual(panel.events, []);
+
+  firstReply.resolve(Response.json({ message: '首次未送达', outcome: 'not-dispatched' }, { status: 409 }));
+  await pending;
+  assert.equal(panel.props.open, true);
+  assert.equal(panel.props.busy, false);
+  assert.equal(panel.props.error, '首次未送达');
+  assert.equal(panel.app.task.value, '检查第一节');
+  panel.app.task.value = '改为检查第二节';
+  await vue.nextTick();
+  assert.equal(messages().length, 1);
+
+  const revised = { ...initial, prompt: delegationPrompt('改为检查第二节', target) };
+  await submit(revised);
+  const sent = messages();
+  assert.deepEqual(sent.map(call => [call.url, call.body.prompt]), [
+    ['/api/threads/parent/messages', initial.prompt],
+    ['/api/threads/parent/messages', revised.prompt],
+  ]);
+  assert.ok(sent[0].body.requestId && sent[1].body.requestId);
+  assert.notEqual(sent[0].body.requestId, sent[1].body.requestId);
+  assert.equal(panel.props.open, false);
+});
+
 for (const late of [false, true]) {
   test('委派明确未投递后主动关闭并更换引用，重开只手动提交新引用，' + (late ? '旧核对不打断新提交' : '旧错误不再显示'), async t => {
     const lookup = Promise.withResolvers();
