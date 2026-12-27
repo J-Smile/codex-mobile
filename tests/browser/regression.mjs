@@ -1874,19 +1874,28 @@ async function verifyWebUpgrade(page) {
   assert.ok(retryBounds.y >= 0 && retryBounds.y + retryBounds.height <= viewport.height, '辅助状态仍可滚动到达并核对');
 }
 
-async function verifyFilePopover(page, viewport) {
+async function verifyFilePopover(page, viewport, reopenedItemId) {
   const compact = page.locator('.composer-support .file-summary-compact');
   await compact.waitFor();
   assert.match(await compact.innerText(), /4 个文件已更改.*\+10.*−2/s);
   const composer = await page.locator('form.composer').boundingBox();
-  const detailCalls = () => calls.filter(call => call.scenario === scenario.name && call.viewport === viewport.width && call.path.endsWith('/item')).length;
-  const beforeReads = detailCalls();
+  const detailReads = () => calls
+    .filter(call => call.scenario === scenario.name && call.viewport === viewport.width && call.path.endsWith('/item'))
+    .map(call => {
+      const query = new URLSearchParams(call.query);
+      return [query.get('itemId'), query.get('version')];
+    });
+  const original = ['desktop-files', 'v1'];
+  const running = ['desktop-running-files', 'v1'];
+  // 审阅可能已打开新一轮的同路径文件，详情按记录和版本与紧凑摘要共享。
+  const beforeReads = reopenedItemId ? [original, running] : [original];
+  assert.deepEqual(detailReads(), beforeReads, '审阅只读取已打开记录的详情');
   await compact.focus();
   await compact.press('Enter');
   const popup = page.getByRole('dialog', { name: '本轮文件改动列表' });
   await popup.waitFor();
   assert.equal(await popup.locator('.file-summary-entry').count(), 4, '浮层列出全部文件');
-  assert.equal(detailCalls(), beforeReads, '仅展开列表不读取文件详情');
+  assert.deepEqual(detailReads(), beforeReads, '仅展开列表不读取文件详情');
   assert.equal(await popup.evaluate(element => getComputedStyle(element).colorScheme), await page.locator('html').evaluate(element => getComputedStyle(element).colorScheme), '浮层跟随当前主题配色');
   assert.equal(await popup.evaluate(element => getComputedStyle(element).scrollbarWidth), 'none', '桌面文件浮层隐藏滚动条');
   assert.deepEqual(await page.locator('form.composer').boundingBox(), composer, '浮层不挤压输入框');
@@ -1902,7 +1911,7 @@ async function verifyFilePopover(page, viewport) {
   await compact.click();
   await popup.locator('.file-summary-entry > summary').first().click();
   await popup.locator('.diff-output').waitFor();
-  assert.equal(detailCalls(), beforeReads + 1, '展开文件读取详情');
+  assert.deepEqual(detailReads(), [original, running], '新一轮详情只读一次，审阅已读时直接复用');
   const attachmentReads = () => calls.filter(call => call.scenario === scenario.name && call.viewport === viewport.width && call.path.endsWith('/attachment') && call.query.includes('preview=file')).length;
   const beforePreview = attachmentReads();
   await popup.getByRole('button', { name: 'main.ts', exact: true }).click();
@@ -1919,7 +1928,7 @@ async function verifyFilePopover(page, viewport) {
   await compact.click();
   await popup.waitFor();
   assert.equal(await popup.locator('.file-summary-entry[open], .tool-card').count(), 0);
-  assert.equal(detailCalls(), beforeReads + 1);
+  assert.deepEqual(detailReads(), [original, running], '关闭预览并重开摘要不重复读取');
   await compact.click();
   await popup.waitFor({ state: 'hidden' });
 }
@@ -2401,7 +2410,7 @@ try {
       assert.notEqual(await runningTitle.evaluate(element => getComputedStyle(element).color), 'rgba(0, 0, 0, 0)');
       await page.emulateMedia({ reducedMotion: 'no-preference' });
       await page.screenshot({ path: path.join(output, 'desktop-active-' + viewport.width + '.png') });
-      await verifyFilePopover(page, viewport);
+      await verifyFilePopover(page, viewport, result.reviewFocus?.reopenedItemId);
       const edits = activeTurn.items.find(item => item.type === 'fileChange');
       const originalChanges = edits.changes;
       edits.changes = [...originalChanges, ...Array.from({ length: 16 }, (_, index) => ({ path: '/fixture/project/src/section-' + index + '.ts', additions: 1, deletions: 0 }))];
