@@ -508,6 +508,15 @@ const imagePicker = ref<HTMLInputElement>();
 const stickToBottom = ref(true);
 const newOutput = ref(false);
 const latestInHeader = ref(false);
+const latestButton = ref<HTMLButtonElement>();
+watch(latestInHeader, async () => {
+  const previous = latestButton.value;
+  if (!previous || document.activeElement !== previous) return;
+  await nextTick();
+  if (document.activeElement === previous || document.activeElement === document.body) {
+    latestButton.value?.focus({ preventScroll: true });
+  }
+});
 const { preference: themePreference, colorScheme: theme } = useBrowserTheme(() => authenticated.value && view.value === 'projects' ? 'navigation' : 'chat');
 const notifications = useNotifications(() => authenticated.value, openNotifiedThread);
 const activeProject = computed(() => newChat.value && newChatProject.value?.projectId === selectedProjectId.value
@@ -2753,7 +2762,7 @@ onUnmounted(() => {
           </div>
           <button v-if="desktopWorkspace" type="button" class="desktop-switch chat-host" :title="desktopName || '本机'" :aria-label="desktopClient || desktopName ? '切换电脑' : '本机连接设置'" aria-haspopup="dialog" :aria-expanded="desktopClient || desktopName ? localPickerOpen || !!devicePickerOpen : settingsOpen" @click="desktopClient || desktopName ? openDesktopPicker() : openSettings($event)"><DesktopMonitor aria-hidden="true" /><span>{{ desktopName || '本机' }}</span><ChevronDown class="desktop-switch-chevron" aria-hidden="true" /></button>
           <div class="header-actions glass-control">
-            <button v-if="newOutput && latestInHeader" type="button" class="icon-button" aria-label="回到最新消息" @mousedown.prevent @pointerup="jumpToLatest" @click="jumpToLatest"><ArrowDown /></button>
+            <button v-if="newOutput && latestInHeader" ref="latestButton" type="button" class="icon-button" aria-label="回到最新消息" @mousedown.prevent @pointerup="jumpToLatest" @click="jumpToLatest"><ArrowDown /></button>
             <button v-if="active && hasMessage && capabilities.interrupt" type="button" class="icon-button" aria-label="停止任务" :disabled="!capabilities.interrupt || stopping || streamStatus !== 'connected'" @click="stopTurn"><Loading v-if="stopping" class="is-spin" /><span v-else class="task-stop-mark" aria-hidden="true"></span></button>
             <button v-else type="button" class="icon-button" aria-label="新建聊天" :disabled="!capabilities.create" @click="startNewChat()"><component :is="desktopWorkspace ? SquarePen : EditPen" /></button>
             <button v-if="desktopWorkspace && selectedId" type="button" class="icon-button" aria-label="查找当前对话" aria-controls="chat-find" title="查找当前对话 (Ctrl / ⌘ F)" @click="findConversation(false, $event.currentTarget as HTMLElement)"><DesktopSearch /></button>
@@ -2835,7 +2844,9 @@ onUnmounted(() => {
       </div>
       </div>
       <div v-if="selectedId || newChat" ref="composerRegion" class="composer-region" :class="{ 'short-keyboard': shortKeyboardViewport, 'keyboard-open': keyboardOpen, 'question-mode': interactionState.expanded && !desktopWorkspace }">
-        <Transition v-if="selectedId" name="latest-output"><button v-if="newOutput && !latestInHeader" type="button" class="new-output-button" aria-label="回到最新消息" @mousedown.prevent @pointerup="jumpToLatest" @click="jumpToLatest"><ArrowDown /></button></Transition>
+        <Transition v-if="selectedId" name="latest-output" @before-leave="(el: Element) => { (el as HTMLElement).inert = true }">
+          <button v-if="newOutput && !latestInHeader" ref="latestButton" type="button" class="new-output-button" aria-label="回到最新消息" @mousedown.prevent @pointerup="jumpToLatest" @click="jumpToLatest"><ArrowDown /></button>
+        </Transition>
         <div class="composer-support">
         <FileChangeSummary v-if="desktopWorkspace && runningTurn && selectedId" :items="runningTurn.items" :turn-id="runningTurn.id" :thread-id="selectedId" :theme="theme" :cwd="threadCwd" compact @open-link="openConversationLink" />
         <button v-if="goalSummary" v-show="!interactionState.expanded && !editingQueue" type="button" class="goal-summary" :disabled="!capabilities.goals" :aria-label="'查看目标：' + goalSummary.objective" @click="openGoal"><Aim /><span><strong>{{ goalSummary.objective }}</strong><small>{{ goalSummary.detail }}</small></span><ArrowRight /></button>

@@ -87,6 +87,29 @@ const server = http.createServer((request, response) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
+
+async function checkLatestFocus(page) {
+  const viewport = page.viewportSize();
+  const latest = page.locator('button[aria-label="回到最新消息"]:not([inert])');
+  const floating = page.locator('.composer-region').locator(latest);
+  const input = page.getByRole('textbox', { name: '消息内容', exact: true });
+  const scroller = page.locator('.conversation-scroll');
+  await floating.waitFor();
+  const before = await scroller.evaluate(el => el.scrollTop);
+  for (const target of [input, latest]) {
+    await target.focus();
+    await page.setViewportSize({ width: viewport.width, height: 178 });
+    await page.locator('.chat-topbar').locator(latest).waitFor();
+    assert.equal(await latest.count(), 1, '输入区按钮退场时只保留顶栏入口可操作');
+    assert.ok(await target.evaluate(el => el === document.activeElement), '移入顶栏时保留原操作的焦点');
+    await page.setViewportSize(viewport);
+    await floating.waitFor();
+    assert.ok(await target.evaluate(el => el === document.activeElement), '移回输入区时保留原操作的焦点');
+  }
+  await nextFrame(page);
+  assert.ok(Math.abs(await scroller.evaluate(el => el.scrollTop) - before) <= 2, '入口换位不改变阅读位置');
+}
+
 async function checkReplyBeforeDetail(viewport, desktop, failFirst) {
   const context = await browser.newContext({ viewport, reducedMotion: 'reduce', serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] });
   const page = await context.newPage();
@@ -405,6 +428,7 @@ try {
     const moved = await scroller.evaluate(list => list.scrollTop += 100);
     await nextFrame(page);
     assert.ok(Math.abs(await scroller.evaluate(list => list.scrollTop) - moved) <= 1, '恢复阅读后继续滚动不回跳');
+    await checkLatestFocus(page);
     // 触屏在惯性滚动中点按时，浏览器可能只发指针事件。
     const latest = page.getByRole('button', { name: '回到最新消息', exact: true });
     await latest.dispatchEvent('pointerup', { pointerType: 'touch', isPrimary: true });
@@ -602,6 +626,14 @@ try {
     assert.ok(Math.abs(after - before) <= 2, '详情重试成功后按原行偏移返回');
     assert.deepEqual(reads, [target, target]);
     results.push({ feature: 'return-after-detail-retry', viewport, desktop, before, after, reads: reads.length, passed: true });
+    await checkLatestFocus(page);
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => {
+      const list = document.querySelector('.conversation-scroll');
+      return list.scrollHeight - list.clientHeight - list.scrollTop <= 1;
+    });
+    assert.equal(await page.locator('button[aria-label="回到最新消息"]:not([inert])').count(), 0);
+    results.push({ feature: 'latest-button-focus', viewport, desktop, passed: true });
     await context.close();
     await checkReplyBeforeDetail(viewport, desktop, false);
     await checkReplyBeforeDetail(viewport, desktop, true);
