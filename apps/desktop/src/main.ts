@@ -508,7 +508,19 @@ async function run(id: string, message: string, action: () => Promise<void>) {
     focusTarget.closest('.settings-field')?.append(notice);
     feedback(errorMessage(error), true, notice);
     if (!form) notice.scrollIntoView({ block: 'nearest', behavior: 'instant' });
-    else if (document.activeElement === document.body) focusTarget.scrollIntoView({ block: 'center', behavior: 'instant' });
+    else if (document.activeElement === document.body) {
+      focusTarget.scrollIntoView({ block: 'center', behavior: 'instant' });
+      const panel = notice.closest('.settings-content');
+      if (panel) {
+        const panelBounds = panel.getBoundingClientRect();
+        const fieldBounds = focusTarget.getBoundingClientRect();
+        const errorBounds = notice.getBoundingClientRect();
+        const lineHeight = parseFloat(getComputedStyle(notice).lineHeight) || 0;
+        const needed = Math.max(0, errorBounds.top + lineHeight - panelBounds.bottom);
+        const available = Math.max(0, fieldBounds.top - panelBounds.top);
+        if (needed && available) panel.scrollTop += Math.min(needed, available);
+      }
+    }
   } finally {
     busy = false;
     trigger.removeAttribute('aria-busy');
