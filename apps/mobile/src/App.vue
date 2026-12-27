@@ -226,6 +226,11 @@ watch(authenticated, value => {
 const markThreadRead = normalCatalog.markThreadRead;
 function refreshCatalog(reorder = false) { return currentCatalog.value.refresh(reorder); }
 function chooseFilter(id: string) { filterProjectId.value = id; filterOpen.value = false; }
+function preventRepeatedFilterEnter(event: KeyboardEvent) {
+  if (event.repeat && !event.isComposing && event.keyCode !== 229 && event.target instanceof HTMLButtonElement) {
+    event.preventDefault();
+  }
+}
 const archiveToggle = ref<HTMLButtonElement>();
 async function switchCatalog(archived: boolean) {
   const focused = document.activeElement === archiveToggle.value;
@@ -2778,7 +2783,7 @@ onUnmounted(() => {
         </button>
         <button ref="searchToggle" type="button" class="navigation-search-launch" :aria-label="archivedCatalog ? '搜索归档聊天' : '搜索聊天'" :title="(archivedCatalog ? '搜索归档聊天' : '搜索聊天') + (desktopWorkspace ? ' (' + searchShortcutLabel + ')' : '')" :aria-expanded="searchOpen" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog" @click="toggleSearch"><component :is="desktopWorkspace ? DesktopSearch : Search" aria-hidden="true" /><span v-if="!desktopWorkspace">{{ archivedCatalog ? '搜索归档聊天' : '搜索聊天' }}</span></button>
         <button v-if="desktopWorkspace && view === 'chat'" ref="desktopSidebarCollapse" type="button" class="icon-button desktop-sidebar-toggle" aria-label="收起对话列表" title="收起对话列表" aria-controls="conversation-navigation" :aria-expanded="!desktopSidebarCollapsed" @keydown.enter="$event.repeat && $event.preventDefault()" @click="toggleDesktopSidebar"><PanelLeft aria-hidden="true" /></button>
-        <div class="navigation-range"><button type="button" class="project-filter" aria-haspopup="dialog" :aria-expanded="filterOpen" @click="projectQuery = ''; filterOpen = true"><span>{{ filterProject?.label || (filterProjectId === '__unassigned__' ? '未分配项目' : filterProjectId ? '项目已不可用' : '全部项目') }}</span><component :is="desktopWorkspace ? ChevronDown : ArrowDown" aria-hidden="true" /></button><button v-if="!archivedCatalog" ref="archiveToggle" type="button" class="text-button" @keydown.enter="$event.repeat && $event.preventDefault()" @click="switchCatalog(true)">已归档</button></div>
+        <div class="navigation-range"><button type="button" class="project-filter" aria-haspopup="dialog" :aria-expanded="filterOpen" @keydown.enter="preventRepeatedFilterEnter" @click="projectQuery = ''; filterOpen = true"><span>{{ filterProject?.label || (filterProjectId === '__unassigned__' ? '未分配项目' : filterProjectId ? '项目已不可用' : '全部项目') }}</span><component :is="desktopWorkspace ? ChevronDown : ArrowDown" aria-hidden="true" /></button><button v-if="!archivedCatalog" ref="archiveToggle" type="button" class="text-button" @keydown.enter="$event.repeat && $event.preventDefault()" @click="switchCatalog(true)">已归档</button></div>
       </header>
       <section v-if="recoveredCreations.length" class="navigation-notice operation-list" aria-label="已创建的聊天">
         <div v-for="operation in recoveredCreations" :key="operation.id">
@@ -3051,7 +3056,8 @@ onUnmounted(() => {
       <h2 id="global-search-title" class="sr-only">{{ searchArchived ? '搜索归档聊天' : '搜索聊天' }}</h2>
       <ThreadBrowser v-if="searchOpen" :catalog="searchCatalog" :active="searchOpen" :archived="searchArchived" v-model:query="search" :autofocus="searchAutofocus" :projects="projects" :selected-id="selectedId" :desktop="desktopWorkspace" search-mode @back="closeSearch" @select="selectSearchThread" @manage="manageFromList" />
     </NativeSheet>
-    <NativeSheet :open="filterOpen" labelledby="filter-project-title" panel-class="settings-modal workspace-sheet" @close="filterOpen = false">
+    <NativeSheet :open="filterOpen" labelledby="filter-project-title" panel-class="settings-modal workspace-sheet"
+      @keydown.enter="preventRepeatedFilterEnter" @close="filterOpen = false">
       <div class="modal-heading"><h2 id="filter-project-title">选择项目</h2><button type="button" class="icon-button" aria-label="关闭项目筛选" @click="filterOpen = false"><Close /></button></div>
       <input v-model="projectQuery" class="project-filter-search" type="search" placeholder="查找项目" aria-label="查找项目" />
       <div class="settings-cluster">
