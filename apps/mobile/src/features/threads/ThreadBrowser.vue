@@ -306,7 +306,8 @@ watch([resetVersion, stale, () => stale.value && !!error.value], () => {
   // 后续快照可能先于浏览器的 scroll 事件到达。
   updateBrowsing();
 });
-watch([() => threads.value.length, rowHeight], () => { if (props.active) void nextTick(onScroll); });
+// 折叠置顶会缩短列表。新页也全部折叠时，行数不变，不再连续补页。
+watch([() => rows.value.length, rowHeight], () => { if (props.active) void nextTick(onScroll); });
 watch(() => props.active, active => {
   if (!active) { pressed = false; return; }
   void nextTick(() => {

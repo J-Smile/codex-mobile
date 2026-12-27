@@ -253,6 +253,34 @@ test('置顶与普通列表只显示一次，折叠不删除真实聊天数据',
   assert.equal(f.app.rows.value, f.catalog.threads.value);
 });
 
+for (const pinnedCount of [47, 100]) {
+  test(`前${pinnedCount}条聊天置顶，收起首屏后补一页并保留置顶标题焦点`, async t => {
+    const f = fixture(t, { desktop: true });
+    const threads = entries(100).map((thread, index) => index < pinnedCount ? { ...thread, pinnedIndex: index } : thread);
+    const heading = {};
+    f.element.contains = target => target === heading;
+    async function checkLoads(count) {
+      await vue.nextTick();
+      await vue.nextTick();
+      assert.equal(f.loaded(), count);
+    }
+
+    f.catalog.threads.value = threads.slice(0, 50);
+    await checkLoads(0);
+    document.activeElement = heading;
+    f.props.pinnedOpen = false;
+    await checkLoads(1);
+    assert.equal(f.element.scrollTop, 0);
+    assert.equal(document.activeElement, heading);
+
+    // 仍有下一页。补入的普通聊天已经填满视口，或新页也都收在置顶标题下。
+    f.catalog.threads.value = threads;
+    await checkLoads(1);
+    assert.equal(f.app.rows.value.length, 1 + threads.length - pinnedCount);
+    assert.equal(document.activeElement, heading);
+  });
+}
+
 test('键盘定位跳过置顶标题，折叠后从第一条普通聊天开始，搜索向上可回到输入框', async t => {
   const f = fixture(t);
   const threads = [{ ...entries(1)[0], pinnedIndex: 0 }, ...entries(20).slice(1)];
