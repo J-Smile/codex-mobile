@@ -118,7 +118,7 @@ self.addEventListener('push', (event) => {
   event.waitUntil((async () => {
     if (relayWeb) {
       if (!desktop) return;
-      const response = await fetch('/relay/account', { cache: 'no-store' }).catch(() => null);
+      const response = await fetch('/relay/account?fields=id', { cache: 'no-store' }).catch(() => null);
       if (!response?.ok || (await response.json()).id !== account) return;
     }
     await self.registration.showNotification(notice.title || 'Codex', {

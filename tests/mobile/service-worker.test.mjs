@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { shellAssets } from '../../apps/mobile/vite.config.ts';
 
-function fixture({ activeWorker = false } = {}) {
+function fixture({ activeWorker = false, relayScope, accountResponses = [] } = {}) {
   const listeners = new Map();
   const entries = new Map();
   const cacheEntries = new Map([['codex-mobile-shell-v2', new Map()], ['codex-mobile-shell-v2-new', entries], ['other-app', new Map()]]);
@@ -13,7 +13,7 @@ function fixture({ activeWorker = false } = {}) {
   let online = true;
   let activated = false;
   let cacheReady = Promise.resolve();
-  const windows = [], opened = [], posted = [];
+  const windows = [], opened = [], posted = [], notifications = [];
   const origin = 'https://mobile.example';
   const key = (request) => typeof request === 'string' ? request : request.url;
   const cache = (contents) => ({
@@ -25,7 +25,10 @@ function fixture({ activeWorker = false } = {}) {
     put: async (request, response) => contents.set(key(request), response),
     match: async (request) => contents.get(key(request))?.clone(),
   });
-  const self = { location: { origin }, registration: { active: activeWorker ? {} : null }, addEventListener: (name, handler) => listeners.set(name, handler),
+  const self = { location: { origin }, registration: {
+    active: activeWorker ? {} : null, scope: origin + (relayScope ?? '/'),
+    showNotification: async (_title, { data }) => { notifications.push({ ...data }); },
+  }, addEventListener: (name, handler) => listeners.set(name, handler),
     skipWaiting: async () => { activated = true; }, clients: { claim: async () => {}, matchAll: async () => windows,
       openWindow: async url => { opened.push(url); return { url, postMessage: message => posted.push(message),
         navigate: () => assert.fail('新窗口已带通知目标，页面尚未监听也不应重复导航') }; } } };
@@ -42,9 +45,11 @@ function fixture({ activeWorker = false } = {}) {
   const fetch = async (request, options) => {
     requests.push([request, options]);
     if (!online) throw new TypeError('离线');
+    if (accountResponses.length) return accountResponses.shift();
     return new Response('新页面');
   };
   const source = fs.readFileSync(new URL('../../shared/public/sw.js', import.meta.url), 'utf8')
+    .replace('__RELAY_WEB__', String(!!relayScope))
     .replace('__BUILD_VERSION__', 'new').replace('__BUILD_ASSETS__', JSON.stringify(['/assets/app-new.js', '/assets/app-new.css']));
   vm.runInNewContext(source, { self, caches, fetch, URL, URLSearchParams, Response, MessageChannel, setTimeout, clearTimeout });
   async function event(name, url, mode = 'cors') {
@@ -55,6 +60,11 @@ function fixture({ activeWorker = false } = {}) {
     const result = await response;
     await Promise.all(pending);
     return result;
+  }
+  async function push(threadId) {
+    const pending = [];
+    listeners.get('push')({ data: { json: () => ({ threadId }) }, waitUntil: promise => pending.push(promise) });
+    await Promise.all(pending);
   }
   async function click(threadId, scope) {
     const pending = [];
@@ -68,7 +78,7 @@ function fixture({ activeWorker = false } = {}) {
     listeners.get('message')({ data: { type: 'codex-mobile-build' }, ports: [{ postMessage: message => messages.push(message) }] });
     return messages[0]?.version;
   }
-  return { event, entries, cacheEntries, deleted, requests, precached, windows, opened, posted, click, activated: () => activated,
+  return { event, entries, cacheEntries, deleted, requests, precached, windows, opened, posted, click, push, notifications, activated: () => activated,
     buildVersion, offline: () => { online = false; }, holdCache: (promise) => { cacheReady = promise; } };
 }
 
@@ -173,6 +183,42 @@ test('没有手机窗口时带对话参数启动，并向可能被复用的窗�
   await f.click('target /对话');
   assert.equal(new URL(f.opened[0]).searchParams.get('thread'), 'target /对话');
   assert.deepEqual(JSON.parse(JSON.stringify(f.posted)), [{ type: 'codex-open-thread', threadId: 'target /对话' }]);
+});
+
+test('云端每条推送只查询账号编号，兼容完整目录，换号或查询失败后不展示', async () => {
+  const f = fixture({ relayScope: '/relay-push/current/office/', accountResponses: [
+    Response.json({ id: 'current' }),
+    Response.json({ id: 'current', desktops: [{ id: 'office' }] }),
+    Response.json({ id: 'other' }),
+    Response.json({ id: 'current' }, { status: 401 }),
+  ] });
+  await f.push('compact');
+  await f.push('full');
+  await f.push('changed');
+  await f.push('expired');
+  f.offline();
+  await f.push('offline');
+  assert.equal(f.requests.length, 5);
+  for (const [url, options] of f.requests) {
+    assert.equal(url, '/relay/account?fields=id');
+    assert.equal(options.method ?? 'GET', 'GET');
+    assert.equal(options.cache, 'no-store');
+  }
+  assert.deepEqual(f.notifications, [
+    { threadId: 'compact', account: 'current', desktop: 'office' },
+    { threadId: 'full', account: 'current', desktop: 'office' },
+  ]);
+});
+
+test('云端根作用域忽略推送，直连原样展示，两者均不查询账号', async () => {
+  const root = fixture({ relayScope: '/' });
+  await root.push('unscoped');
+  assert.deepEqual(root.requests, []);
+  assert.deepEqual(root.notifications, []);
+  const direct = fixture();
+  await direct.push('local');
+  assert.deepEqual(direct.requests, []);
+  assert.deepEqual(direct.notifications, [{ threadId: 'local' }]);
 });
 
 test('另一台电脑的通知保留当前窗口，把账号和聊天只放在新窗口的片段中', async () => {
