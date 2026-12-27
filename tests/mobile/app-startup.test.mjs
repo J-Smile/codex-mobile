@@ -9,7 +9,7 @@ import { bindRelayDesktop } from '../../apps/mobile/src/transport.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
-const methods = new Set(['initializeConnection', 'enterApp', 'login', 'takeConnectionKey', 'connectScanned']);
+const methods = new Set(['initializeConnection', 'enterApp', 'login', 'takeConnectionKey', 'connectScanned', 'catalogMetadata']);
 const compiled = ts.transpileModule(ast.statements.filter(node => ts.isFunctionDeclaration(node) && methods.has(node.name?.text))
   .map(node => node.getText(ast)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 const mainAst = ts.createSourceFile('main.ts', readFileSync(new URL('../../apps/mobile/src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
@@ -54,7 +54,6 @@ function fixture(url = 'https://fixture.invalid/', respond = async () => ({ ok: 
     loadOperations: async () => { await operations; state.operationsReady.value = true; },
     ...state, location, ApiError, props: {}, readConversationLink, showConversationLinkError: message => linkErrors.push(message),
     listVisible: computed(() => state.navigationOpen.value),
-    catalogMetadata: projects => { if (projects) state.projects.value = projects; },
     history: { state: {}, replaceState(_state, _title, next) { addresses.push(next); location.href = new URL(next, location).href; } },
     request(url, init = {}) {
       const call = { url, method: init.method || 'GET', ...(init.body ? { body: JSON.parse(init.body) } : {}) };
@@ -63,7 +62,7 @@ function fixture(url = 'https://fixture.invalid/', respond = async () => ({ ok: 
     refreshCatalog: async () => { refreshes++; }, threadProjectId: thread => thread.projectId,
     updateAddress() {}, startNewChat() {}, openProject() {},
   };
-  const actions = new Function(...Object.keys(bindings), compiled + '\nreturn { initializeConnection, enterApp, login, takeConnectionKey, connectScanned };')(...Object.values(bindings));
+  const actions = new Function(...Object.keys(bindings), compiled + '\nreturn { initializeConnection, enterApp, login, takeConnectionKey, connectScanned, catalogMetadata };')(...Object.values(bindings));
   return { ...state, ...actions, calls, addresses, location, linkErrors, get refreshes() { return refreshes; } };
 }
 
@@ -121,6 +120,57 @@ test('首次连接复用预取会话，聊天和目录无需等待未决操作',
   assert.equal(f.operationsReady.value, true);
   assert.equal(f.booting.value, false);
   assert.deepEqual(boot.failures, []);
+});
+
+async function startDirectChat() {
+  const pending = Promise.withResolvers();
+  const f = fixture('https://fixture.invalid/?thread=chat', () => pending.promise);
+  const entering = f.enterApp(Promise.resolve({ capabilities: { send: true } }));
+  await Promise.resolve();
+  assert.deepEqual(f.calls, [{ url: '/api/projects', method: 'GET' }]);
+  return { f, pending, entering };
+}
+
+test('直达聊天返回目录后，启动请求迟到不能覆盖新空目录、能力或当前错误', async () => {
+  for (const failed of [false, true]) {
+    const { f, pending, entering } = await startDirectChat();
+    f.navigationOpen.value = true;
+    f.location.search = '';
+    const current = { create: true, native: true, modelSelection: true, catalogEvents: true };
+    f.catalogMetadata([], current);
+    f.error.value = '当前操作失败';
+    if (failed) pending.reject(new ApiError('旧项目读取失败', 503));
+    else pending.resolve({ projects: [{ projectId: 'old' }], capabilities: { create: false, catalogEvents: false } });
+    await entering;
+    assert.deepEqual(f.projects.value, []);
+    assert.deepEqual(f.capabilities.value, { send: true, ...current });
+    assert.equal(f.error.value, '当前操作失败');
+  }
+});
+
+test('打开目录但尚未接收项目时，聊天快照和地址变化不影响预取', async () => {
+  const { f, pending, entering } = await startDirectChat();
+  f.navigationOpen.value = true;
+  f.location.search = '';
+  f.capabilities.value = { send: false };
+  pending.resolve({ projects: [{ projectId: 'first' }], capabilities: { create: true, send: true } });
+  await entering;
+  assert.deepEqual(f.projects.value, [{ projectId: 'first' }]);
+  assert.equal(f.capabilities.value.create, true);
+  assert.equal(f.capabilities.value.send, false);
+  f.catalogMetadata([{ projectId: 'next' }], { create: false });
+  assert.deepEqual(f.projects.value, [{ projectId: 'next' }]);
+  assert.equal(f.capabilities.value.create, false);
+});
+
+test('启动项目读取失败只提示给仍有效的会话', async () => {
+  for (const authenticated of [true, false]) {
+    const { f, pending, entering } = await startDirectChat();
+    f.authenticated.value = authenticated;
+    pending.reject(new ApiError('项目读取失败', 503));
+    await entering;
+    assert.equal(f.error.value, authenticated ? '项目读取失败' : '');
+  }
 });
 
 test('预取的 401 和网络失败进入原登录分支，重试发起新会话校验', async () => {
