@@ -81,6 +81,33 @@ test('桌面提问刻度与查找共享正文，尾轮更新和迟到详情只�
   assert.deepEqual(nav.results.value, []);
 });
 
+test('桌面跟随最新轮时不遍历前面的提问，默认定位本轮第一条并保留手选目标', async t => {
+  const { props, nav, events } = fixture(t, true);
+  const question = id => ({ id, type: 'userMessage', content: [{ type: 'text', text: id }] });
+  const history = Array.from({ length: 32 }, (_, i) => ({ id: 'turn-' + i, items: [question('q-' + i)] }));
+  props.turns = [...history, { id: 'latest', items: [question('first'), question('second')] }];
+  await vue.nextTick();
+  const prompts = nav.prompts.value;
+  let historyReads = 0;
+  for (const row of prompts.slice(0, history.length)) {
+    const turnId = row.turnId;
+    Object.defineProperty(row, 'turnId', { get() { historyReads++; return turnId; } });
+  }
+
+  props.readingTurn = 'latest';
+  assert.equal(nav.current.value.rowId, 'first');
+  assert.ok(historyReads <= 1, '只需确认上一轮的边界');
+  nav.jump(prompts.at(-1));
+  assert.equal(nav.current.value.rowId, 'second');
+  assert.deepEqual(events, [['locate', 'latest', 'second']]);
+  props.readingTurn = 'turn-0';
+  assert.equal(nav.current.value.rowId, 'q-0');
+  props.readingTurn = 'latest';
+  assert.equal(nav.current.value.rowId, 'second');
+  props.readingTurn = 'without-question';
+  assert.equal(nav.current.value, prompts.at(-1));
+});
+
 test('桌面查找实时接收提问和回复，隐藏刻度在关闭时才同步新提问和阅读位置', async t => {
   const { props, nav } = fixture(t, true);
   const question = id => ({ id, items: [{ id: 'q-' + id, type: 'userMessage', content: [{ type: 'text', text: id }] }] });
@@ -105,6 +132,15 @@ test('桌面查找实时接收提问和回复，隐藏刻度在关闭时才同�
   assert.equal(nav.current.value.rowId, 'q-a');
 });
 
+function trackTextReads(nav, turnId) {
+  const reread = [];
+  for (const row of nav.rows.value.filter(row => row.turnId === turnId)) {
+    const text = row.text;
+    Object.defineProperty(row, 'text', { get() { reread.push(row.rowId); return text; } });
+  }
+  return reread;
+}
+
 test('流式尾轮未命中时保留结果列表，命中后只增加新摘录，换词或补齐旧详情重新匹配', async t => {
   const { props, nav, details } = fixture(t);
   const old = { id: 'old', items: [message('a'), message('b')] };
@@ -116,11 +152,7 @@ test('流式尾轮未命中时保留结果列表，命中后只增加新摘录�
   await vue.nextTick();
   const original = nav.results.value;
   assert.deepEqual(original.map(row => row.match), ['KEY']);
-  const reread = [];
-  for (const row of nav.rows.value.filter(row => row.turnId === 'old')) {
-    const text = row.text;
-    Object.defineProperty(row, 'text', { get() { reread.push(row.rowId); return text; } });
-  }
+  const reread = trackTextReads(nav, old.id);
   props.turns = [old, live('正在生成回复')];
   await vue.nextTick();
   assert.equal(nav.results.value, original);
@@ -138,6 +170,112 @@ test('流式尾轮未命中时保留结果列表，命中后只增加新摘录�
   await vue.nextTick();
   assert.deepEqual(nav.results.value.map(row => row.rowId), ['b']);
   assert.equal(nav.cursor.value, 0);
+});
+
+test('全文查找持续打开时尾轮同文替换再等长更正，保留键盘目标且不重读缓存前缀', async t => {
+  const { props, nav, details, reads, events } = fixture(t);
+  const cached = { id: 'cached', items: [message('hit'), message('miss')] };
+  details.set('hit', { text: '检查目录' });
+  details.set('miss', { text: '保存记录' });
+  const tail = (first, target, last) => ({ id: 'tail', items: [
+    { id: 'first', type: 'agentMessage', text: first },
+    { id: 'target', type: 'agentMessage', text: target },
+    { id: 'logs', type: 'agentMessage', text: '检查日志' },
+    { id: 'last', type: 'agentMessage', text: last },
+  ] });
+  const original = tail('检查版本', '检查配置', '保存备份');
+  props.turns = [cached, original];
+  await nav.find();
+  nav.query.value = '检查';
+  await vue.nextTick();
+  nav.keys({ key: 'ArrowDown', preventDefault() {} });
+  assert.equal(nav.results.value[nav.cursor.value].rowId, 'target');
+  assert.deepEqual(reads, ['hit', 'miss']);
+  reads.length = 0;
+  const reread = trackTextReads(nav, cached.id);
+
+  props.turns = [cached, structuredClone(original)];
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value.map(row => [row.rowId, row.after]), [
+    ['logs', '日志'], ['target', '配置'], ['first', '版本'], ['hit', '目录'],
+  ]);
+  assert.equal(nav.cursor.value, 1);
+
+  // 新旧命中各四条，原目标的序号和摘录都改变。
+  props.turns = [cached, tail('记录版本', '检查权限', '检查备份')];
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value.map(row => [row.rowId, row.after]), [
+    ['last', '备份'], ['logs', '日志'], ['target', '权限'], ['hit', '目录'],
+  ]);
+  assert.equal(nav.cursor.value, 2);
+  assert.deepEqual(reads, [], '缓存前缀不重新解析详情');
+  assert.deepEqual(reread, [], '缓存前缀的命中行和未命中行都不重新匹配');
+  nav.keys({ key: 'Enter', preventDefault() {} });
+  assert.deepEqual(events, [['locate', 'tail', 'target']]);
+});
+
+test('全文查找中同首条的部分轮替换或移除已选回复，回车只定位当前命中', async t => {
+  const partial = (...ids) => [{
+    id: 'long', status: 'completed', itemsPartial: true,
+    items: [{ id: 'head', type: 'agentMessage', text: '保留的开头' },
+      ...ids.map(id => ({ id, type: 'agentMessage', text: '命中 ' + id }))],
+  }];
+  async function selectTarget() {
+    const { nav, props, events } = fixture(t);
+    props.turns = partial('target', 'latest');
+    await nav.find();
+    nav.query.value = '命中';
+    await vue.nextTick();
+    nav.keys({ key: 'ArrowDown', preventDefault() {} });
+    assert.equal(nav.results.value[nav.cursor.value].rowId, 'target');
+    return { nav, props, events };
+  }
+  const enter = { key: 'Enter', preventDefault() {} };
+  const replaced = await selectTarget();
+  replaced.props.turns = partial('replacement', 'latest');
+  await vue.nextTick();
+  assert.deepEqual(replaced.nav.results.value.map(row => row.rowId), ['latest', 'replacement']);
+  assert.equal(replaced.nav.cursor.value, 0);
+  replaced.nav.keys(enter);
+  assert.deepEqual(replaced.events, [['locate', 'long', 'latest']]);
+
+  const removed = await selectTarget();
+  removed.props.turns = partial();
+  await vue.nextTick();
+  assert.deepEqual(removed.nav.results.value, []);
+  removed.nav.keys(enter);
+  assert.deepEqual(removed.events, []);
+  assert.equal(removed.nav.open.value, true);
+  // 原条目随尾部恢复，但不应把空结果前的选中序号带回来。
+  removed.props.turns = partial('target', 'new');
+  await vue.nextTick();
+  assert.deepEqual(removed.nav.results.value.map(row => row.rowId), ['new', 'target']);
+  assert.equal(removed.nav.cursor.value, 0);
+  removed.nav.keys(enter);
+  assert.deepEqual(removed.events, [['locate', 'long', 'new']]);
+});
+
+test('查找词跨过长回复全文和流式尾段，详情到达后命中，继续追加仍定位原消息', async t => {
+  const { props, nav, details, events } = fixture(t);
+  const prefix = '甲'.repeat(6000) + '交付';
+  const reply = { ...message('reply'), text: prefix.slice(0, 2048) };
+  const turn = tail => ({ id: 'live', items: [{
+    ...reply, deferredText: { version: reply.detailVersion, length: prefix.length, tail },
+  }] });
+  props.turns = [turn('完成')];
+  await nav.find();
+  nav.query.value = '交付完成';
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value, []);
+
+  details.set('reply', { text: prefix });
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value.map(row => row.match), ['交付完成']);
+  props.turns = [turn('完成，已核对')];
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value.map(row => row.after), ['，已核对']);
+  nav.keys({ key: 'Enter', preventDefault() {} });
+  assert.deepEqual(events, [['locate', 'live', 'reply']]);
 });
 
 test('手机查找中新增命中不改变键盘目标，关闭后停止提取，重开读取当前版本', async t => {
@@ -313,6 +451,43 @@ test('加载历史失败时显示错误和重试，恢复后才提示没有匹�
   assert.doesNotMatch(failed, /没有匹配/);
   props.error = '';
   assert.match(await render(), /没有匹配的正文/);
+});
+
+test('历史加载失败和重试保留已有命中，补入更早的同编号消息后仍定位选中的轮次', async t => {
+  const { props, nav, render, events } = fixture(t);
+  const turn = id => ({ id, items: [{ type: 'agentMessage', id: 'reply', text: '回复 ' + id }] });
+  props.turns = [turn('target'), turn('latest')];
+  props.more = true;
+  await nav.find();
+  nav.query.value = '回复';
+  await vue.nextTick();
+  nav.keys({ key: 'ArrowDown', preventDefault() {} });
+
+  props.error = '历史读取失败';
+  const failed = await render();
+  assert.match(failed, /历史读取失败/);
+  assert.match(failed, /重试加载历史/);
+  assert.match(failed, /aria-activedescendant="chat-find-result-1"/);
+  assert.equal(failed.match(/role="option"/g)?.length, 2);
+
+  props.error = '';
+  props.loading = true;
+  props.turns = [...props.turns, turn('incoming')];
+  await vue.nextTick();
+  const retrying = await render();
+  assert.match(retrying, /<button[^>]*disabled[^>]*>加载中…<\/button>/);
+  assert.doesNotMatch(retrying, /历史读取失败|重试加载历史/);
+  assert.match(retrying, /aria-activedescendant="chat-find-result-2"/);
+
+  props.turns = [turn('older'), ...props.turns];
+  props.loading = false;
+  props.more = false;
+  await vue.nextTick();
+  const recovered = await render();
+  assert.equal(recovered.match(/role="option"/g)?.length, 4);
+  assert.doesNotMatch(recovered, /加载中…|加载更早的消息|重试加载历史/);
+  nav.keys({ key: 'Enter', preventDefault() {} });
+  assert.deepEqual(events, [['locate', 'target', 'reply']]);
 });
 
 test('全篇查找和定位回复时立即交付待排版正文，仅看提问不打断合并', async t => {

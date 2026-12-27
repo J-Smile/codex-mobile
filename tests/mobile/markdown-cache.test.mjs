@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import MarkdownIt from 'markdown-it';
+import imageFigures from 'markdown-it-image-figures';
 import { cacheMarkdownInlines } from '../../apps/mobile/src/features/conversation/preview/markdownCache.ts';
 
 test('MdPreview 的全文行信息随续写变化时，已完成段落仍命中行内缓存', () => {
@@ -36,6 +37,24 @@ test('正文续写复用未变段落，标题列表围栏、引用定义和更�
   assert.equal(md.render(corrected), reference.render(corrected));
 });
 
+test('流式表格续写和对齐更正复用未变单元格，撤回整行后再出现才重新解析', t => {
+  const options = { html: true, breaks: true, linkify: true };
+  const md = new MarkdownIt(options), reference = new MarkdownIt(options);
+  const parse = t.mock.method(md.inline, 'parse');
+  cacheMarkdownInlines(md);
+  const cell = '**检查结果**'.repeat(20) + ' `甲|乙` https://example.test';
+  const header = '| 内容 | 状态 |\n| :--- | ---: |';
+  const partial = header + '\n| ' + cell.replace('|', '\\|') + ' | 进行';
+  const complete = partial + '中 |';
+  const aligned = complete.replace(':---', '---:');
+  for (const [source, expectedParses] of [[partial, 1], [complete, 1], [aligned, 1], [header, 1], [complete, 2]]) {
+    const html = md.render(source, { srcLines: source.split('\n') });
+    assert.equal(html, reference.render(source));
+    assert.equal(html.includes('<code>甲|乙</code>'), source !== header);
+    assert.equal(parse.mock.calls.filter(call => call.arguments[0] === cell).length, expectedParses);
+  }
+});
+
 test('重复段落只占一次额度，更正引用后同帧复用新结果且仍可缓存后文', () => {
   const md = new MarkdownIt(), reference = new MarkdownIt();
   const calls = [];
@@ -50,6 +69,28 @@ test('重复段落只占一次额度，更正引用后同帧复用新结果且�
     assert.equal(md.render(source), reference.render(source));
   }
   assert.deepEqual(calls, [paragraph, tail, paragraph, tail]);
+});
+
+test('两条回复交替续写相同段落，修改一条的引用定义不替换或淘汰另一条的缓存', t => {
+  const first = new MarkdownIt(), second = new MarkdownIt(), reference = new MarkdownIt();
+  const parses = [first, second].map(md => {
+    const parse = t.mock.method(md.inline, 'parse');
+    cacheMarkdownInlines(md);
+    return parse;
+  });
+  const paragraph = '相同的正文和[引用][target]。'.repeat(12);
+  function render(md, definition, tail) {
+    const source = paragraph + '\n\n[target]: ' + definition + '\n\n' + tail;
+    assert.equal(md.render(source, { srcLines: source.split('\n') }), reference.render(source));
+  }
+
+  render(first, '/a "甲"', '甲');
+  render(second, '/b "乙"', '乙');
+  render(first, '/a "更正"', '甲一');
+  render(second, '/b "乙"', '乙一');
+  render(first, '/a "更正"', '甲二');
+  const counts = parses.map(parse => parse.mock.calls.filter(call => call.arguments[0] === paragraph).length);
+  assert.deepEqual(counts, [2, 1], '只有第一条回复因标题更正重新解析相同段落');
 });
 
 function inlineCallsAcrossTwoRenders(source) {
@@ -68,12 +109,62 @@ test('不同段落占满 128 KiB 后仍复用已有条目，超额段落每次�
   assert.deepEqual(inlineCallsAcrossTwoRenders(source), ['甲', '乙', '丙', '丙']);
 });
 
+test('表情长段按 UTF-16 恰好占满 128 KiB 时复用自身，超过上限后让后文复用', () => {
+  const exact = '首段' + '🙂'.repeat(32767);
+  const tail = '尾'.repeat(128);
+  assert.deepEqual(inlineCallsAcrossTwoRenders(exact + '\n\n' + tail), ['首', '尾', '尾']);
+  assert.deepEqual(inlineCallsAcrossTwoRenders(exact + '字\n\n' + tail), ['首', '尾', '首']);
+});
+
 test('外层图片段落用完剩余额度时，嵌套说明不会额外占用行内缓存', () => {
   const description = '图'.repeat(256);
   const image = '![' + description + '](photo.png)';
   const prefix = '甲'.repeat(65536 - image.length);
   const source = [prefix, image, description].join('\n\n');
   assert.deepEqual(inlineCallsAcrossTwoRenders(source), ['甲', '!', '图', '图', '图']);
+});
+
+test('图片说明和地址不受上一帧修改影响，引用只改标题、撤回和恢复均按当前定义排版', t => {
+  const md = new MarkdownIt(), reference = new MarkdownIt();
+  const parse = t.mock.method(md.inline, 'parse');
+  cacheMarkdownInlines(md);
+  const paragraph = '![' + '示意图'.repeat(60) + '][photo]\n\n';
+  const original = '[photo]: photo.png "原题"';
+  const source = paragraph + original;
+  assert.equal(md.render(source), reference.render(source));
+  const initialCalls = parse.mock.callCount();
+  const image = md.parse(source, {})[1].children[0];
+  image.attrs[image.attrIndex('src')][1] = 'changed.png';
+  image.children[0].content = '仅本帧的说明';
+  assert.equal(md.render(source), reference.render(source));
+  assert.equal(parse.mock.callCount(), initialCalls, '同版直接复用，不能依赖重新解析消除污染');
+
+  for (const definition of ['[photo]: photo.png "更正"', '', original]) {
+    const updated = paragraph + definition;
+    assert.equal(md.render(updated), reference.render(updated));
+  }
+});
+
+test('独立图片改成标题再恢复时复用行内解析，图注仅在独立段落出现', t => {
+  const md = new MarkdownIt({ linkify: true }), reference = new MarkdownIt({ linkify: true });
+  const parse = t.mock.method(md.inline, 'parse');
+  cacheMarkdownInlines(md);
+  for (const parser of [md, reference]) parser.use(imageFigures, { figcaption: true, classes: 'md-zoom' });
+  const caption = '**步骤说明**'.repeat(20) + ' example.com';
+  const image = '![' + caption + '](steps.png "' + caption + '")';
+  const withParagraph = image + '\n\n' + caption;
+  for (const source of [image, image, withParagraph, '# ' + image, image]) {
+    const html = md.render(source);
+    assert.equal(html, reference.render(source));
+    assert.equal(html.includes('<figcaption>'), source.startsWith(image));
+    if (source === withParagraph) {
+      assert.equal(html.match(/<a href=/g)?.length, 2, '相同文字只在图注和正文生成链接，图片说明仍为纯文本');
+      assert.equal(parse.mock.calls.filter(call => call.arguments[0] === caption).length, 1, '图片说明、图注和正文共用一次行内解析');
+    }
+  }
+  const inputs = parse.mock.calls.map(call => call.arguments[0]);
+  assert.equal(inputs.filter(text => text === image).length, 1, '切换块类型时仍复用相同行内内容');
+  assert.equal(inputs.filter(text => text === caption).length, 2, '标题不保留上一帧图注，恢复段落时重新解析图注');
 });
 
 test('插件改写环境后释放未缓存段落的额度，后续段落仍可复用', () => {

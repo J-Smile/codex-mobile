@@ -39,6 +39,7 @@ test('网页引用在流式分片收齐后显示数量，普通文字与链接�
   const text = '官网 [示例](https://example.com)，编号 turn11view2。';
   for (let end = 0; end < refs.length; end++) assert.equal(webCitationText(text + refs.slice(0, end)), text);
   assert.equal(webCitationText(text + refs + ' 继续。'), text + '〔3 处网页引用〕 继续。');
+  assert.equal(assistantMessageText('  ' + text + refs + '\n'), '  ' + text + '〔3 处网页引用〕\n');
   assert.equal(webCitationText(refs + '\uE200cite\uE202turn4view1\uE202turn4view1\uE201'), '〔3 处网页引用〕〔1 处网页引用〕');
 });
 
@@ -96,6 +97,29 @@ test('分组仅替换变化的尾部，前插或重排仍按标识复用原分�
   assert.equal(reordered[0], original[1]);
   assert.equal(reordered[2], inserted[0]);
   assert.equal(conversationBlocks([reply, tool, user, { id: 'r', type: 'reasoning' }], reordered, 'thread'), reordered);
+});
+
+test('末条续写跳过同位置的旧回复，同 ID 换成未收齐的标记时重新判断可见性', () => {
+  let reads = 0;
+  const earlier = {
+    id: 'earlier', type: 'agentMessage',
+    get text() {
+      reads++;
+      return '已完成的回复';
+    },
+  };
+  const reply = { id: 'reply', type: 'agentMessage', text: '正文' };
+  const original = conversationBlocks([earlier, reply], [], 'thread');
+  assert.equal(reads, 1);
+  const continued = { ...reply, text: '正文续写' };
+  const appended = conversationBlocks([earlier, continued], original, 'thread');
+  assert.equal(reads, 1);
+  assert.equal(appended[0], original[0]);
+  assert.equal(appended[1].items[0], continued);
+
+  const partial = { id: 'earlier', type: 'agentMessage', text: '::browser-complete{title="' };
+  const changed = conversationBlocks([partial, continued], appended, 'thread');
+  assert.deepEqual(changed, [appended[1]]);
 });
 
 test('执行组按子线程计数，启动和完成事件不重复计算', () => {
@@ -169,6 +193,10 @@ test('浏览器完成事件显示可读状态，流式标记不泄露且代码�
   const event = '::browser-complete{title="Checked reference page availability"}';
   for (let i = 1; i < event.length; i++) assert.equal(assistantMessageText(event.slice(0, i)), '');
   assert.equal(assistantMessageText(event), 'Checked reference page availability');
+  assert.equal(assistantMessageText(' \n' + event + '\t'), 'Checked reference page availability');
+  assert.equal(assistantMessageText('::browser-complete{title=""}'), '');
+  const malformed = '  ::browser-complete{title=无引号}  ';
+  assert.equal(assistantMessageText(malformed), malformed);
   assert.equal(assistantMessageText('```text\n' + event + '\n```'), '```text\n' + event + '\n```');
   assert.equal(assistantMessageText('普通回复'), '普通回复');
 });

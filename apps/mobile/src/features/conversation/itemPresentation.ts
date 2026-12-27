@@ -19,9 +19,12 @@ export function assistantMessageText(text: string) {
   const marker = '::browser-complete';
   const value = text.trim();
   // 浏览器完成标记是客户端事件，流式片段不作为 Markdown 正文露出。
-  const completion = browserCompletionTitle(text);
-  if (completion !== undefined) return completion;
-  if (marker.startsWith(value) || (value.startsWith(marker + '{') && !value.includes('}'))) return '';
+  if (marker.startsWith(value)) return '';
+  if (value.startsWith(marker + '{')) {
+    if (!value.includes('}')) return '';
+    const completion = browserCompletionTitle(value);
+    if (completion !== undefined) return completion;
+  }
   return webCitationText(text);
 }
 
@@ -140,12 +143,22 @@ export function runningActivityLabel(items: ThreadItem[]) {
 
 export type ConversationBlock = { id: string; type: 'message' | 'activity' | 'images'; items: ThreadItem[] };
 
+export function isVisibleConversationItem(item: ThreadItem) {
+  if (item.type === 'reasoning' || item.type === 'steered') return false;
+  // 空进度和未收齐的客户端标记不占正文，也不拆开连续的执行记录。
+  return item.type !== 'agentMessage' || !!assistantMessageText(item.text || '').trim();
+}
+
 export function conversationBlocks(items: ThreadItem[], previousBlocks: ConversationBlock[] = [], presentation?: 'thread' | 'process') {
   const blocks: ConversationBlock[] = [];
   for (const item of items) {
-    if (['reasoning', 'steered'].includes(item.type)) continue;
-    // 空进度和未收齐的客户端标记不占正文，也不拆开连续的执行记录。
-    if (item.type === 'agentMessage' && !assistantMessageText(item.text || '').trim()) continue;
+    // 增量合并会替换变化的记录。同位置的原回复已确认可见，无需再检查全文。
+    const aligned = previousBlocks[blocks.length];
+    if (item.type === 'agentMessage' && aligned && aligned.items[0] === item) {
+      blocks.push(aligned);
+      continue;
+    }
+    if (!isVisibleConversationItem(item)) continue;
     const type = presentation !== undefined && item.type === 'imageView' ? 'images' : (['userMessage', 'agentMessage', 'imageView', 'plan'].includes(item.type)
       || chatCreationRequestText(item) !== undefined) ? 'message' : 'activity';
     const previous = blocks.at(-1);
@@ -160,6 +173,7 @@ export function conversationBlocks(items: ThreadItem[], previousBlocks: Conversa
   for (let index = 0; index < blocks.length; index++) {
     const block = blocks[index]!;
     const aligned = previousBlocks[index];
+    if (block === aligned) continue;
     // 正文追加通常只替换最后一项，插入或重排时才按标识查找。
     if (aligned && aligned.id !== block.id) previousById ??= new Map(previousBlocks.map(entry => [entry.id, entry]));
     const previous = previousById ? previousById.get(block.id) : aligned;

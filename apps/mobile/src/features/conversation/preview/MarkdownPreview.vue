@@ -17,7 +17,7 @@ const preview = shallowRef<ComponentPublicInstance>();
 // 详情已读后仍可能连续收到尾部追加。只合并排版输入，原条目和复制数据仍由父层保留。
 const renderedValue = ref(props.modelValue);
 const renderScheduler = createMarkdownRenderScheduler(props.modelValue, value => { renderedValue.value = value; });
-watch([() => props.modelValue, () => props.streaming, () => props.live], ([value, streaming]) => {
+watch([() => props.modelValue, () => props.streaming, () => props.live, () => props.deferred], ([value, streaming]) => {
   renderScheduler.update(value, !!props.assistant && !!props.deferred && !!streaming && props.live !== false);
 }, { flush: 'sync' });
 onScopeDispose(renderScheduler.dispose);

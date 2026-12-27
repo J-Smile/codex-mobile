@@ -2,13 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { compileScript, parse } from '@vue/compiler-sfc';
-import ts from 'typescript';
 import * as vue from 'vue';
-import { useTextReveal } from '../../apps/mobile/src/features/conversation/useTextReveal.ts';
+import { preview, previewSource } from '../fixtures/markdown-preview.mjs';
 import { createMarkdownRenderScheduler, flushPendingMarkdown, markdownStreamRenderDelay } from '../../apps/mobile/src/features/conversation/preview/markdownRenderThrottle.ts';
-
-const previewSource = readFileSync(new URL('../../apps/mobile/src/features/conversation/preview/MarkdownPreview.vue', import.meta.url), 'utf8');
 
 function mockVisibility(t) {
   const page = Object.assign(new EventTarget(), { hidden: false });
@@ -137,26 +133,62 @@ test('卸载时清理待执行的正文刷新', t => {
   assert.deepEqual(values, []);
 });
 
-const script = compileScript(parse(previewSource).descriptor, { id: 'markdown-preview' }).content;
-const compiled = ts.transpileModule(script, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-}).outputText;
-const imports = {
-  vue, '../useTextReveal': { useTextReveal },
-  './markdownPreview': { markdownPreview: vue.shallowRef({}) },
-  './markdownRenderThrottle': { createMarkdownRenderScheduler },
-};
-const previewModule = { exports: {} };
-new Function('require', 'module', 'exports', compiled)(name => imports[name] || {}, previewModule, previewModule.exports);
 const streamingReply = { assistant: true, deferred: true, streaming: true, live: true };
 
-function preview(t, modelValue, attributes) {
-  const props = vue.shallowReactive({ modelValue, ...attributes });
-  const scope = vue.effectScope();
-  t.after(() => scope.stop());
-  const { renderedValue } = scope.run(() => previewModule.exports.default.setup(props, { expose() {}, emit() {} }));
-  return { props, renderedValue, scope };
+function fallbackText(reply) {
+  return reply.render().children.find(node => node.props?.class === 'markdown-fallback')?.children;
 }
+
+test('Markdown 加载失败后，长回复原文仍合并追加，轮次结束立即显示全文并保留提示', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const markdownPreviewFailed = vue.ref(false);
+  const reply = preview(t, '预览', streamingReply, {
+    markdownPreview: vue.shallowRef(), markdownPreviewFailed,
+    async preloadMarkdownPreview() {
+      await vue.nextTick();
+      markdownPreviewFailed.value = true;
+      throw new Error('模块请求失败');
+    },
+  });
+  const full = '**完整回复**'.repeat(1000);
+  const hasAlert = () => reply.render().children.some(node => node.props?.role === 'alert');
+  reply.props.modelValue = full;
+  assert.equal(fallbackText(reply), '预览');
+  assert.equal(hasAlert(), false);
+  await vue.nextTick();
+  assert.equal(hasAlert(), true);
+  reply.props.modelValue += '第一段';
+  t.mock.timers.tick(markdownStreamRenderDelay - 1);
+  assert.equal(fallbackText(reply), '预览');
+  t.mock.timers.tick(1);
+  assert.equal(fallbackText(reply), full + '第一段');
+  reply.props.modelValue += '结束🙂';
+  reply.props.streaming = false;
+  assert.equal(fallbackText(reply), full + '第一段结束🙂');
+  assert.equal(hasAlert(), true);
+});
+
+test('Markdown 加载失败后，新回复保留原文，点击“重新打开页面”才请求恢复', t => {
+  const previous = globalThis.window;
+  const page = new EventTarget();
+  globalThis.window = page;
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  const reload = t.mock.fn();
+  page.addEventListener('codex-reload-requested', reload);
+  const preloadMarkdownPreview = t.mock.fn(async () => {});
+  const full = '**后续回复**'.repeat(1000);
+  const reply = preview(t, full, streamingReply, {
+    markdownPreview: vue.shallowRef(), markdownPreviewFailed: vue.ref(true), preloadMarkdownPreview,
+  });
+  assert.equal(fallbackText(reply), full);
+  const alert = reply.render().children.find(node => node.props?.role === 'alert');
+  const button = alert.children.find(node => node.type === 'button' && node.children === '重新打开页面');
+  assert.equal(reload.mock.callCount(), 0);
+  button.props.onClick();
+  assert.equal(reload.mock.callCount(), 1);
+  assert.equal(preloadMarkdownPreview.mock.callCount(), 0);
+  assert.equal(fallbackText(reply), full);
+});
 
 test('用户全文立即排版，长回复退出实时展示时立即交付最新输入，返回后重新计时', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -177,6 +209,145 @@ test('用户全文立即排版，长回复退出实时展示时立即交付最�
   assert.equal(reply.renderedValue.value, '离开前的追加');
   t.mock.timers.tick(1);
   assert.equal(reply.renderedValue.value, '返回后的追加');
+  assert.equal(getEventListeners(page, 'visibilitychange').length, 0);
+});
+
+test('两条同前缀回复错开读到全文，各自从首次待排版起计时，先到期的不提前刷新另一条', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const page = mockVisibility(t);
+  const prefix = '共同前缀'.repeat(1500);
+  const excerpt = prefix.slice(0, 2048);
+  const first = preview(t, excerpt, { ...streamingReply, deferred: false });
+  const second = preview(t, excerpt, { ...streamingReply, deferred: false });
+  const input = reply => reply.render().props['model-value'];
+  const gap = 40;
+  second.props.deferred = true;
+  second.props.modelValue = prefix + '乙';
+  t.mock.timers.tick(gap);
+  first.props.deferred = true;
+  first.props.modelValue = prefix + '甲';
+  second.props.modelValue += '🙂';
+  t.mock.timers.tick(markdownStreamRenderDelay - gap - 1);
+  assert.equal(input(second), excerpt);
+  t.mock.timers.tick(1);
+  assert.equal(input(second), prefix + '乙🙂');
+  assert.equal(input(first), excerpt);
+  assert.equal(getEventListeners(page, 'visibilitychange').length, 1);
+
+  first.props.modelValue += '追加';
+  t.mock.timers.tick(gap - 1);
+  assert.equal(input(first), excerpt);
+  t.mock.timers.tick(1);
+  assert.equal(input(first), prefix + '甲追加');
+  assert.equal(input(second), prefix + '乙🙂');
+  assert.equal(getEventListeners(page, 'visibilitychange').length, 0);
+});
+
+test('Markdown 模块成功加载时，两个错开的排版窗口都切换到各自的 MdPreview 输入', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const page = mockVisibility(t);
+  const markdownPreview = vue.shallowRef();
+  const markdownPreviewFailed = vue.ref(false);
+  const component = { name: 'MdPreview' };
+  let loading;
+  let resolveLoading;
+  let loadCalls = 0;
+  const loader = {
+    markdownPreview,
+    markdownPreviewFailed,
+    preloadMarkdownPreview() {
+      if (loading) return loading;
+      loadCalls++;
+      loading = new Promise(resolve => {
+        resolveLoading = () => {
+          markdownPreview.value = component;
+          resolve(component);
+        };
+      });
+      return loading;
+    },
+  };
+  const prefix = '共同前缀'.repeat(1500);
+  const excerpt = prefix.slice(0, 2048);
+  const first = preview(t, excerpt, { ...streamingReply, deferred: false }, loader);
+  const second = preview(t, excerpt, { ...streamingReply, deferred: false }, loader);
+  const input = reply => reply.render().props?.['model-value'];
+  const gap = 40;
+  second.props.deferred = true;
+  second.props.modelValue = prefix + '乙';
+  t.mock.timers.tick(gap);
+  first.props.deferred = true;
+  first.props.modelValue = prefix + '甲';
+  second.props.modelValue += '🙂';
+  assert.equal(loadCalls, 1, '两个回复应共用一次模块加载');
+  assert.equal(fallbackText(first), excerpt);
+  assert.equal(fallbackText(second), excerpt);
+
+  resolveLoading();
+  await vue.nextTick();
+  assert.equal(first.render().type, component);
+  assert.equal(second.render().type, component);
+  assert.equal(input(first), excerpt);
+  assert.equal(input(second), excerpt);
+
+  t.mock.timers.tick(markdownStreamRenderDelay - gap - 1);
+  assert.equal(input(first), excerpt);
+  assert.equal(input(second), excerpt);
+  t.mock.timers.tick(1);
+  assert.equal(input(second), prefix + '乙🙂');
+  assert.equal(input(first), excerpt);
+  t.mock.timers.tick(gap);
+  assert.equal(input(first), prefix + '甲');
+  assert.equal(input(second), prefix + '乙🙂');
+  assert.equal(getEventListeners(page, 'visibilitychange').length, 0);
+});
+
+test('流式长回复更正为短正文立即排版，重新进入长正文时从本次追加开始计时', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const page = mockVisibility(t);
+  const reply = preview(t, '原文'.repeat(3000), streamingReply);
+  reply.props.modelValue += '旧尾段';
+  t.mock.timers.tick(40);
+  reply.props.modelValue = '更正后的短正文';
+  reply.props.deferred = false;
+  assert.equal(reply.renderedValue.value, '更正后的短正文');
+  assert.equal(getEventListeners(page, 'visibilitychange').length, 0);
+
+  const prefix = '新'.repeat(2048);
+  reply.props.modelValue = prefix;
+  reply.props.deferred = true;
+  reply.props.modelValue = prefix + '版'.repeat(4000);
+  reply.props.modelValue += '新尾段';
+  t.mock.timers.tick(markdownStreamRenderDelay - 1);
+  assert.equal(reply.renderedValue.value, prefix);
+  t.mock.timers.tick(1);
+  assert.equal(reply.renderedValue.value, reply.props.modelValue);
+  assert.equal(getEventListeners(page, 'visibilitychange').length, 0);
+});
+
+test('后台换版撤下旧全文，恢复可见时只交付新版全文及其尾段', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const page = mockVisibility(t);
+  const reply = preview(t, '同前缀旧全文', streamingReply);
+  const inputs = [];
+  reply.scope.run(() => vue.watch(reply.renderedValue, value => inputs.push(value)));
+  reply.props.modelValue += '旧尾段';
+  page.hidden = true;
+  reply.props.deferred = false;
+  reply.props.modelValue = '同前缀';
+  await vue.nextTick();
+  assert.deepEqual(inputs, ['同前缀']);
+  assert.equal(getEventListeners(page, 'visibilitychange').length, 0);
+
+  reply.props.deferred = true;
+  reply.props.modelValue = '同前缀新版全文';
+  reply.props.modelValue += '新尾段';
+  t.mock.timers.tick(markdownStreamRenderDelay);
+  assert.equal(reply.renderedValue.value, '同前缀');
+  page.hidden = false;
+  page.dispatchEvent(new Event('visibilitychange'));
+  await vue.nextTick();
+  assert.deepEqual(inputs, ['同前缀', '同前缀新版全文新尾段']);
   assert.equal(getEventListeners(page, 'visibilitychange').length, 0);
 });
 
@@ -219,6 +390,6 @@ test('节流只接入长助手正文的排版输入，数据源和完成事件�
   assert.match(previewSource, /createMarkdownRenderScheduler/);
   assert.match(previewSource, /!!props\.assistant && !!props\.deferred && !!streaming && props\.live !== false/);
   assert.match(previewSource, /:model-value="renderedValue"/);
-  assert.match(item, /:deferred="deferred"/);
+  assert.match(item, /:deferred="deferred && detailReady"/);
   assert.match(item, /@click="copy\(displayText\)"/);
 });

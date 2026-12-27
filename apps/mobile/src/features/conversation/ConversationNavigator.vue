@@ -44,9 +44,20 @@ const prompts = computed<NavigationRows>(previous => {
   return open.value ? previous ?? [] : rows.value;
 });
 const current = computed(() => {
-  if (open.value) return;
-  const selected = prompts.value.find(row => row.turnId === props.readingTurn && row.rowId === selectedPrompt.value);
-  return selected || prompts.value.find(row => row.turnId === props.readingTurn) || prompts.value.at(-1);
+  if (!props.desktop || open.value) return;
+  const list = prompts.value;
+  const turnId = props.readingTurn;
+  if (!turnId) return list.at(-1);
+  // 同一轮的提问连续排列。从最新轮往前找，未选中具体提问时沿用该轮第一条。
+  let first: NavigationRows[number] | undefined;
+  for (let index = list.length - 1; index >= 0; index--) {
+    const row = list[index]!;
+    if (row.turnId === turnId) {
+      if (row.rowId === selectedPrompt.value) return row;
+      first = row;
+    } else if (first) break;
+  }
+  return first ?? list.at(-1);
 });
 const matchMessage = computed(() => {
   if (!open.value) return;

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import * as vue from 'vue';
+import { cacheMarkdownInlines } from '../../apps/mobile/src/features/conversation/preview/markdownCache.ts';
 import { previewFile } from '../../apps/mobile/src/features/conversation/preview/filePreview.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/conversation/preview/markdownPreview.ts', import.meta.url), 'utf8');
@@ -17,44 +18,75 @@ test('PDF 和 Office 的本机或网络链接不可操作，其他本机文件�
   assert.equal(previewFile('https://example.test/page.html'), undefined);
 });
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
-function fixture(fail = false) {
+function fixture(failedImport, previewCss) {
+  const inlineConfigs = [];
+  const configReady = Promise.withResolvers();
   const calls = [];
   const renderer = { name: 'MdPreview' };
   const module = { exports: {} };
   new Function('require', 'module', 'exports', compiled)(name => {
     if (name === 'vue') return vue;
-    if (name === './markdownCache') return { cacheMarkdownInlines() {} };
+    if (name === './markdownCache') return { cacheMarkdownInlines };
     calls.push(name);
+    if (name === failedImport) throw new Error('资源请求失败');
+    if (name === 'md-editor-v3/lib/preview.css' && previewCss) return previewCss.promise;
     if (name === 'md-editor-v3') {
-      if (fail) throw new Error('模块请求失败');
-      return { MdPreview: renderer, config() {} };
+      return { MdPreview: renderer, config(options) {
+        inlineConfigs.push(options.markdownItConfig);
+        configReady.resolve();
+      } };
     }
     return {};
   }, module, module.exports);
-  return { ...module.exports, calls, renderer, recover: () => { fail = false; } };
+  return {
+    ...module.exports,
+    calls,
+    renderer,
+    inlineConfigs,
+    configReady: configReady.promise,
+    recover: () => { failedImport = undefined; },
+  };
 }
 
-test('预加载与消息渲染共用一次 Markdown 和样式加载', async () => {
+test('预加载与消息渲染共用一次 Markdown 和样式加载，只注册一次行内缓存', async () => {
   const f = fixture();
   assert.deepEqual(f.calls, []);
   const first = f.preloadMarkdownPreview();
   assert.equal(f.preloadMarkdownPreview(), first);
   assert.equal(await first, f.renderer);
+  assert.deepEqual(f.inlineConfigs, [cacheMarkdownInlines]);
   assert.equal(f.markdownPreview.value, f.renderer);
   assert.deepEqual(f.calls.sort(), ['md-editor-v3', 'md-editor-v3/lib/preview.css']);
   await f.preloadMarkdownPreview();
+  assert.deepEqual(f.inlineConfigs, [cacheMarkdownInlines]);
   assert.equal(f.calls.length, 2);
 });
 
-test('Markdown 加载失败保留共享错误，不在同一页面重复导入失败模块', async () => {
-  const f = fixture(true);
+test('Markdown 模块先返回时，样式未完成前不发布组件', async () => {
+  const css = Promise.withResolvers();
+  const f = fixture(undefined, css);
   const loading = f.preloadMarkdownPreview();
-  await assert.rejects(loading, /模块请求失败/);
-  assert.equal(f.markdownPreviewFailed.value, true);
+  await f.configReady;
+  assert.deepEqual(f.calls.sort(), ['md-editor-v3', 'md-editor-v3/lib/preview.css']);
+  assert.deepEqual(f.inlineConfigs, [cacheMarkdownInlines]);
   assert.equal(f.markdownPreview.value, undefined);
-  assert.equal(f.calls.length, 2);
-  f.recover();
-  assert.equal(f.preloadMarkdownPreview(), loading);
-  assert.equal(f.markdownPreviewFailed.value, true);
-  assert.equal(f.calls.length, 2);
+  assert.equal(f.markdownPreviewFailed.value, false);
+  css.resolve();
+  assert.equal(await loading, f.renderer);
+  assert.equal(f.markdownPreview.value, f.renderer);
 });
+
+for (const [resource, failedImport] of [['模块', 'md-editor-v3'], ['样式', 'md-editor-v3/lib/preview.css']]) {
+  test('Markdown ' + resource + '加载失败保留共享错误，不在同一页面重复导入', async () => {
+    const f = fixture(failedImport);
+    const loading = f.preloadMarkdownPreview();
+    await assert.rejects(loading, /资源请求失败/);
+    assert.equal(f.markdownPreviewFailed.value, true);
+    assert.equal(f.markdownPreview.value, undefined);
+    assert.equal(f.calls.length, 2);
+    f.recover();
+    assert.equal(f.preloadMarkdownPreview(), loading);
+    assert.equal(f.markdownPreviewFailed.value, true);
+    assert.equal(f.calls.length, 2);
+  });
+}

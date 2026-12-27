@@ -221,7 +221,7 @@ async function copy(value: string) {
   </article>
   <article v-else-if="item.type === 'agentMessage' || item.type === 'plan'" :class="['agent-row', { 'agent-progress': item.phase === 'commentary', 'agent-plan': item.type === 'plan' }]">
     <p v-if="completionTitle !== undefined" class="completion-status" role="status">{{ completionTitle }}</p>
-    <MdPreview v-else :id="'md-' + item.id" :model-value="markdown(displayText)" :theme="theme" assistant :streaming="streaming" :live="live" :arrive="arrive" :deferred="deferred" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
+    <MdPreview v-else :id="'md-' + item.id" :deferred="deferred && detailReady" :model-value="markdown(displayText)" :theme="theme" assistant :streaming="streaming" :live="live" :arrive="arrive" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
     <button v-if="detailError && deferred" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
     <div v-if="displayText && !streaming" class="message-actions"><button type="button" :aria-label="copied ? '已复制回复' : '复制回复'" @click="copy(displayText)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><button v-if="quote" type="button" aria-label="引用到草稿" title="引用选中文字或整条消息" @mousedown.prevent @click="quoteMessage($event, displayText)"><TextQuote /></button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
   </article>

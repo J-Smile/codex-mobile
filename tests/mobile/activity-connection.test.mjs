@@ -6,7 +6,10 @@ import { setImmediate } from 'node:timers/promises';
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
+import { preview } from '../fixtures/markdown-preview.mjs';
+import { markdownStreamRenderDelay } from '../../apps/mobile/src/features/conversation/preview/markdownRenderThrottle.ts';
 import { requestItem } from '../../apps/mobile/src/api.ts';
+import { quoteKey } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
 import * as presentation from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import * as subagentPresentation from '../../apps/mobile/src/features/conversation/subagentPresentation.ts';
@@ -16,24 +19,35 @@ const compiled = Object.fromEntries(['ActivityGroup', 'ItemView', 'TurnView', 'F
   const { descriptor } = parse(source);
   const id = name + '-connection-test';
   const script = compileScript(descriptor, { id });
-  const template = name === 'ItemView' ? compileTemplate({
+  const template = ['ActivityGroup', 'ItemView', 'TurnView'].includes(name) ? compileTemplate({
     id, filename: name + '.vue', source: descriptor.template.content,
     compilerOptions: { bindingMetadata: script.bindings },
   }).code : '';
   return [name, ts.transpileModule(script.content + '\n' + template, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText];
 }));
 
-function fixture(t, component, input, requestItem) {
+function loadView(t, component, { requestItem, copyText, runtime = vue, ResizeObserver = globalThis.ResizeObserver }) {
   const previous = { matchMedia: globalThis.matchMedia, document: globalThis.document };
   globalThis.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
   globalThis.document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => null });
   const details = vue.shallowReactive(new Map());
-  const module = { exports: {} };
-  new Function('require', 'module', 'exports', compiled[component])(name => {
-    if (name === 'vue') return { ...vue, useId: () => 'activity-test', onUnmounted: vue.onScopeDispose };
+  function load(name) {
+    const module = { exports: {} };
+    new Function('require', 'module', 'exports', 'ResizeObserver', compiled[name])(dependency, module, module.exports, ResizeObserver);
+    return { ...module.exports.default, render: module.exports.render };
+  }
+  function dependency(name) {
+    if (component === 'TurnView') {
+      if (name === './ActivityGroup.vue') return { __esModule: true, default: load('ActivityGroup') };
+      if (name === './ItemView.vue') return { __esModule: true, default: load('ItemView') };
+      if (name === './ActivityIcon.vue') return { __esModule: true, default: 'activity-icon' };
+      if (name === '../../components/CollapseMotion.vue') return { __esModule: true, default: ({ open }, { slots }) => open ? slots.default() : null };
+    }
+    if (name === 'vue') return runtime;
     if (name === './itemPresentation') return presentation;
     if (name === './subagentPresentation') return subagentPresentation;
     if (name === './useConversationHistory') return {
+      quoteKey,
       useConversationDisclosure: () => vue.ref(),
       useConversationItemDetail: key => ({
         detail: vue.computed(() => details.get(key())?.item),
@@ -42,29 +56,38 @@ function fixture(t, component, input, requestItem) {
       }),
     };
     if (name === './preview/MarkdownPreview.vue') return { __esModule: true, default: 'md-preview' };
-    if (name === '@element-plus/icons-vue') return { CopyDocument: 'copy-icon' };
+    if (name === '@element-plus/icons-vue') return { CopyDocument: 'copy-icon', ArrowDown: 'down-icon' };
+    if (name === '@lucide/vue') return { TextQuote: 'quote-icon' };
+    if (name === './clipboard') return { copyText };
     if (name === '../../api') return { requestItem };
     return {};
-  }, module, module.exports);
+  }
+  t.after(() => { Object.assign(globalThis, previous); });
+  return load(component);
+}
+
+function fixture(t, component, input, requestItem, copyText) {
+  const runtime = { ...vue, useId: () => 'activity-test', onUnmounted: vue.onScopeDispose };
+  const view = loadView(t, component, { runtime, requestItem, copyText });
   function setup(values) {
     const scope = vue.effectScope();
     t.after(() => scope.stop());
     const props = (component === 'TurnView' ? vue.shallowReactive : vue.reactive)({ threadId: 'isolated-chat', theme: 'light', live: true, ...values });
-    const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit() {} }));
-    const render = module.exports.render && (() => module.exports.render({}, [], props, vue.proxyRefs(app)));
+    const app = scope.run(() => view.setup(props, { expose() {}, emit() {} }));
+    const render = view.render && (() => view.render({}, [], props, vue.proxyRefs(app)));
     return { app, props, scope, render };
   }
-  t.after(() => { Object.assign(globalThis, previous); });
   return { ...setup(input), setup };
 }
 
 function mockItemRequests(t) {
   const requests = [];
-  t.mock.method(globalThis, 'fetch', url => {
-    const { promise, resolve } = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', (url, { signal }) => {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
     const { pathname, searchParams } = new URL(url, 'https://example.test');
     requests.push({
-      pathname, version: searchParams.get('version'),
+      pathname, itemId: searchParams.get('itemId'), version: searchParams.get('version'),
       respond(body, status = 200) {
         resolve(Response.json(body, { status }));
         return setImmediate();
@@ -205,15 +228,313 @@ test('断线的执行摘要等待同步，保持缓存状态和展开选择，�
   assert.equal(app.label.value, '未成功 npm test');
 });
 
-function deferredAnswer(version, text = '预览') {
-  return { id: 'answer', type: 'agentMessage', text, detailsAvailable: true, detailVersion: version,
-    deferredText: { version, length: 10, tail: '' } };
+// 桥接按码点截取预览，流式追加的偏移仍按完整前缀的 UTF-16 长度计算。
+function messagePreview(text) {
+  return [...text].slice(0, 2048).join('');
 }
+
+function deferredAnswer(version, full = '预览') {
+  return { id: 'answer', type: 'agentMessage', text: messagePreview(full), detailsAvailable: true, detailVersion: version,
+    deferredText: { version, length: full.length, tail: '' } };
+}
+
+function replyPreviewProps(render) {
+  return render().children.find(node => node.type === 'md-preview').props;
+}
+
+function bindReplyPreview(t, view) {
+  const input = () => replyPreviewProps(view.render);
+  const current = preview(t, input()['model-value'], { assistant: true });
+  view.scope.run(() => vue.watch(input, props => {
+    Object.assign(current.props, {
+      deferred: props.deferred, modelValue: props['model-value'], streaming: props.streaming, live: props.live,
+    });
+  }, { immediate: true }));
+  return current;
+}
+
+function replyMarkdown(render) {
+  const { 'model-value': text, deferred } = replyPreviewProps(render);
+  return { text, deferred };
+}
+
+function historyTurn(t, items) {
+  const initialTurn = { id: 'older', status: 'completed', items };
+  const measuring = new Set();
+  let notify;
+  const TurnView = loadView(t, 'TurnView', {
+    requestItem,
+    ResizeObserver: class {
+      constructor(callback) { notify = entry => callback([entry], this); }
+      observe(element) { measuring.add(element); }
+      unobserve(element) { measuring.delete(element); }
+    },
+  });
+  const host = {};
+  const elements = { 'md-preview': [], button: [], summary: [], pre: [] };
+  const modelUpdates = [];
+  const renderer = vue.createRenderer({
+    createElement(type) {
+      if (type === 'section') return {
+        classList: { add() {}, remove() {} },
+        style: {
+          contentVisibility: '', containIntrinsicBlockSize: '',
+          removeProperty(name) {
+            if (name === 'content-visibility') this.contentVisibility = '';
+            if (name === 'contain-intrinsic-block-size') this.containIntrinsicBlockSize = '';
+          },
+        },
+      };
+      const element = {};
+      elements[type]?.push(element);
+      return element;
+    },
+    createText: () => ({}), createComment: () => ({}),
+    insert() {}, remove() {}, setText() {},
+    setElementText(element, value) { element.text = value; },
+    parentNode: () => host, nextSibling: () => null,
+    patchProp(element, key, _, value) {
+      element[key] = value;
+      if (key === 'model-value') modelUpdates.push(value);
+    },
+  });
+  function measure(height) {
+    assert.equal(measuring.size, 1);
+    const [target] = measuring;
+    notify({ target, contentRect: { height } });
+  }
+  const render = async (live, layoutWidth = 402, turn = initialTurn) => {
+    renderer.render(vue.h(TurnView, { turn, threadId: 'history', live, theme: 'light', deferLayout: true, layoutWidth }), host);
+    await vue.nextTick();
+  };
+  const unmount = async () => {
+    renderer.render(null, host);
+    await vue.nextTick();
+    for (const list of Object.values(elements)) list.length = 0;
+    modelUpdates.length = 0;
+    assert.equal(measuring.size, 0);
+  };
+  t.after(unmount);
+  return { render, unmount, measure, measuring, previews: elements['md-preview'], elements, modelUpdates, initialTurn };
+}
+
+test('已完成轮次延后布局时，长回复在测高前展示首段并各读一次，卸载取消尚未发出的读取', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const full = '正文'.repeat(3000);
+  const version = `text:${Buffer.byteLength(full)}:shared`;
+  // 最近十二轮之前的一轮，过程回复和最终回复的原文合计不到 36 KiB。
+  const items = ['commentary', 'final_answer'].map(phase => ({ ...deferredAnswer(version, full), id: phase, phase }));
+  const { render, unmount, measuring, previews } = historyTurn(t, items);
+  const mount = async live => {
+    await render(live);
+    assert.equal(measuring.size, 1);
+    assert.deepEqual(previews.map(node => node['model-value']), [messagePreview(full), messagePreview(full)]);
+  };
+
+  await mount(false);
+  await unmount();
+  t.mock.timers.tick(0);
+  assert.equal(requests.length, 0);
+  await mount(false);
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests.map(entry => [entry.pathname, entry.itemId, entry.version]),
+    items.map(item => ['/api/threads/history/item', item.id, version]));
+  await unmount();
+  await mount(true);
+  t.mock.timers.tick(0);
+  assert.equal(requests.length, 2, '重进时复用各自的在途请求');
+  await requests[1].respond({ item: { id: items[1].id, type: 'agentMessage', text: full } });
+  assert.deepEqual(previews.map(node => node['model-value']), [messagePreview(full), full]);
+  await requests[0].respond({ item: { id: items[0].id, type: 'agentMessage', text: full } });
+  assert.deepEqual(previews.map(node => node['model-value']), [full, full]);
+  t.mock.timers.tick(250);
+  assert.equal(requests.length, 2);
+});
+
+function setPageHidden(hidden) {
+  document.hidden = hidden;
+  document.dispatchEvent(new Event('visibilitychange'));
+  return vue.nextTick();
+}
+
+test('上翻后已排队的历史长回复在后台读完，回前台和重新挂载复用同版全文', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const full = '历史正文'.repeat(1500);
+  const item = deferredAnswer('text:history', full);
+  const { render, previews, unmount } = historyTurn(t, [item]);
+  await render(true);
+  assert.equal(requests.length, 0);
+  await setPageHidden(true);
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests.map(entry => [entry.pathname, entry.itemId, entry.version]),
+    [['/api/threads/history/item', item.id, item.detailVersion]]);
+  await requests[0].respond({ item: { id: item.id, type: item.type, text: full } });
+  assert.equal(previews[0]['model-value'], full);
+
+  await setPageHidden(false);
+  await render(false);
+  await render(true);
+  t.mock.timers.tick(250);
+  assert.equal(requests.length, 1);
+  await unmount();
+  await render(true);
+  assert.equal(previews[0]['model-value'], full);
+  t.mock.timers.tick(250);
+  assert.equal(requests.length, 1);
+});
+
+test('后台旧版返回后补读第二版，回前台等第二版超时后只读最终版', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const prefix = '正文'.repeat(3000);
+  const item = deferredAnswer('text:first', prefix + '甲');
+  const { app, props, render } = fixture(t, 'ItemView', { item, streaming: true }, requestItem);
+  let turns = [{ id: 'turn', status: 'inProgress', items: [item] }];
+  async function correct(version, suffix) {
+    turns = mergeStreamUpdate(turns, {
+      connection: 'live', updates: [{ turnId: 'turn', item: deferredAnswer(version, prefix + suffix) }],
+    });
+    props.item = turns[0].items[0];
+    await vue.nextTick();
+    t.mock.timers.tick(0);
+  }
+
+  t.mock.timers.tick(0);
+  assert.equal(requests.length, 1);
+  await setPageHidden(true);
+  await correct('text:second', '乙');
+  assert.equal(requests.length, 1);
+  await requests[0].respond({ item: { text: prefix + '甲' } });
+  assert.equal(app.detail.value, undefined);
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests.map(entry => entry.version), ['text:first', 'text:second']);
+
+  await correct('text:third', '丙');
+  await correct('text:latest', '丁');
+  await setPageHidden(false);
+  t.mock.timers.tick(34_999);
+  assert.equal(requests.length, 2, '回前台不会绕过本条仍在途的旧版读取');
+  assert.deepEqual(replyMarkdown(render), { text: messagePreview(prefix), deferred: false });
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.equal(retryButton(render().children), undefined, '旧版超时不应让新版显示重试');
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests.map(entry => entry.version), ['text:first', 'text:second', 'text:latest']);
+  await requests[2].respond({ item: { text: prefix + '丁' } });
+  t.mock.timers.tick(250);
+  assert.deepEqual(replyMarkdown(render), { text: prefix + '丁', deferred: true });
+  assert.equal(requests.length, 3);
+});
+
+test('历史长回复在宽度变化前后到齐，变宽时撤下旧占位，零高度继续等待且不重读', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const full = '旧轮正文'.repeat(1500);
+  const version = `text:${Buffer.byteLength(full)}:shared`;
+  const items = ['first', 'second'].map(id => ({ ...deferredAnswer(version, full), id }));
+  const { render, measure, measuring, previews } = historyTurn(t, items);
+  await render(false);
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests.map(entry => entry.itemId), ['first', 'second']);
+  const [section] = measuring;
+  measure(120);
+  const { style } = section;
+  assert.equal(measuring.size, 0);
+  assert.equal(style.containIntrinsicBlockSize, 'auto 120px');
+  await requests[0].respond({ item: { id: 'first', type: 'agentMessage', text: full } });
+  assert.deepEqual(previews.map(node => node['model-value']), [full, messagePreview(full)]);
+  assert.equal(measuring.size, 0);
+  assert.equal(style.containIntrinsicBlockSize, 'auto 120px');
+  assert.equal(style.contentVisibility, 'auto');
+
+  function assertWaitingForHeight() {
+    assert.ok(measuring.has(section));
+    assert.equal(style.containIntrinsicBlockSize, '');
+    assert.equal(style.contentVisibility, '');
+  }
+  await render(false, 874);
+  assertWaitingForHeight();
+  measure(0);
+  assertWaitingForHeight();
+  t.mock.timers.tick(0);
+  assert.equal(requests.length, 2, '宽度变化不重读已完成或仍在途的同版回复');
+  await requests[1].respond({ item: { id: 'second', type: 'agentMessage', text: full } });
+  assert.deepEqual(previews.map(node => node['model-value']), [full, full]);
+  assertWaitingForHeight();
+  measure(196);
+  assert.equal(measuring.size, 0);
+  assert.equal(style.containIntrinsicBlockSize, 'auto 196px');
+  assert.equal(style.contentVisibility, 'auto');
+  t.mock.timers.tick(250);
+  assert.equal(requests.length, 2);
+});
+
+test('历史快照补文件数后保留已展开活动和长回复，同版不重读，换版只取变化的详情', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const command = { id: 'cmd', type: 'commandExecution', command: 'pwd', status: 'completed', detailsAvailable: true, detailVersion: 'history:5' };
+  const prefix = '历史正文'.repeat(1500);
+  const full = prefix + '甲';
+  const version = 'text:' + Buffer.byteLength(full) + ':first';
+  const { render, initialTurn, elements, modelUpdates } = historyTurn(t, [
+    command, { ...command, id: 'closed', detailVersion: 'history:8' }, deferredAnswer(version, full),
+  ]);
+  await render(false);
+  t.mock.timers.tick(0);
+  const toggles = () => elements.button.filter(node => node.class === 'activity-toggle');
+  toggles()[0].onClick();
+  await vue.nextTick();
+  elements.summary[0].onClick({ preventDefault() {} });
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests.map(entry => [entry.itemId, entry.version]), [['answer', version], ['cmd', 'history:5']]);
+  await requests[0].respond({ item: { id: 'answer', type: 'agentMessage', text: full } });
+  await requests[1].respond({ item: { ...command, aggregatedOutput: '原输出' } });
+
+  // 按创建次数核对控件，重新挂载后再展开也会多出一组。
+  function checkActivity(output) {
+    assert.deepEqual(toggles().map(node => node['aria-expanded']), [true]);
+    assert.deepEqual(elements.summary.map(node => node['aria-expanded']), [true, false]);
+    assert.equal(elements.pre.findLast(node => node.class === 'command-output').text, output);
+  }
+  checkActivity('原输出');
+  // 文件数保存在页面，轮次组件只收到重新反序列化的轮次和条目。
+  await render(false, 402, structuredClone(initialTurn));
+  t.mock.timers.tick(250);
+  checkActivity('原输出');
+  assert.equal(requests.length, 2);
+  assert.deepEqual(modelUpdates, [messagePreview(full), full]);
+
+  const corrected = structuredClone(initialTurn);
+  const next = prefix + '乙';
+  corrected.items[2] = deferredAnswer('text:' + Buffer.byteLength(next) + ':corrected', next);
+  await render(false, 402, corrected);
+  t.mock.timers.tick(0);
+  assert.equal(modelUpdates.at(-1), messagePreview(next));
+  assert.equal(requests[2].version, corrected.items[2].detailVersion);
+  await requests[2].respond({ item: { id: 'answer', type: 'agentMessage', text: next } });
+  assert.equal(modelUpdates.at(-1), next);
+  checkActivity('原输出');
+
+  const revised = structuredClone(corrected);
+  revised.items[0].detailVersion = 'history:6';
+  await render(false, 402, revised);
+  t.mock.timers.tick(0);
+  assert.equal(requests[3].version, 'history:6');
+  await requests[3].respond({ item: { ...revised.items[0], aggregatedOutput: '新输出' } });
+  t.mock.timers.tick(250);
+  checkActivity('新输出');
+  assert.deepEqual(requests.map(entry => entry.itemId), ['answer', 'cmd', 'answer', 'cmd']);
+  assert.deepEqual(modelUpdates, [messagePreview(full), full, messagePreview(next), next]);
+});
 
 test('长正文自动读取全文，追加不重取，迟到更正版本和切聊天回执被丢弃', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const pending = [];
-  const { app, props } = fixture(t, 'ItemView', { item: deferredAnswer('v1') }, (...args) => new Promise(resolve => pending.push({ args, resolve })));
+  const { app, props, render } = fixture(t, 'ItemView', { item: deferredAnswer('v1'), streaming: true },
+    (...args) => new Promise(resolve => pending.push({ args, resolve })));
   const settle = async () => { await Promise.resolve(); await vue.nextTick(); };
   t.mock.timers.tick(0);
   assert.equal(pending.length, 1);
@@ -221,16 +542,19 @@ test('长正文自动读取全文，追加不重取，迟到更正版本和切�
   pending[0].resolve({ id: 'answer', type: 'agentMessage', text: '完整正文' });
   await settle();
   assert.equal(app.displayText.value, '完整正文🙂');
+  assert.deepEqual(replyMarkdown(render), { text: '完整正文🙂', deferred: true });
   t.mock.timers.tick(1000);
   assert.equal(pending.length, 1);
   props.item = deferredAnswer('v2');
   await settle();
+  assert.deepEqual(replyMarkdown(render), { text: '预览', deferred: false }, '换版预览不应等待旧全文的排版窗口');
   t.mock.timers.tick(0);
   props.item = deferredAnswer('v3');
   await settle();
   pending[1].resolve({ id: 'answer', type: 'agentMessage', text: '旧更正' });
   await settle();
   assert.equal(app.displayText.value, '预览');
+  assert.deepEqual(replyMarkdown(render), { text: '预览', deferred: false });
   t.mock.timers.tick(0);
   assert.equal(pending[2].args[2], 'v3');
   props.threadId = 'another';
@@ -238,6 +562,110 @@ test('长正文自动读取全文，追加不重取，迟到更正版本和切�
   pending[2].resolve({ id: 'answer', type: 'agentMessage', text: '上个聊天' });
   await settle();
   assert.equal(app.displayText.value, '新聊天');
+});
+
+test('长回复尾段并入新版前缀，旧读取迟到不回退，新版读取前后的追加各保留一次', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const preview = '甲'.repeat(2047) + '🙂';
+  const first = preview + '乙'.repeat(3952);
+  const tail = '🙂'.repeat(32768);
+  assert.equal(Buffer.byteLength(tail), 128 * 1024);
+  const second = first + tail + '越界';
+  const item = deferredAnswer('text:first', first);
+  const { app, props } = fixture(t, 'ItemView', { item, streaming: true }, requestItem);
+  let turns = [{ id: 'turn', status: 'inProgress', items: [item] }];
+  function update(change) {
+    turns = mergeStreamUpdate(turns, { connection: 'live', ...change });
+    props.item = turns[0].items[0];
+    return vue.nextTick();
+  }
+
+  t.mock.timers.tick(0);
+  await update({ textAppends: [{ turnId: 'turn', itemId: 'answer', offset: first.length, text: tail }] });
+  assert.equal(props.item.deferredText.tail, tail);
+  await update({ updates: [{ turnId: 'turn', item: deferredAnswer('text:second', second) }] });
+  await requests[0].respond({ item: { text: first } });
+  assert.equal(app.detail.value, undefined, '已过期的首读结果不写入当前详情缓存');
+  assert.equal(app.displayText.value, preview);
+  assert.equal(app.detailReady.value, false);
+  t.mock.timers.tick(0);
+  const suffix = '新版🙂';
+  await update({ textAppends: [{ turnId: 'turn', itemId: 'answer', offset: second.length, text: suffix }] });
+  await requests[1].respond({ item: { text: second } });
+  assert.equal(app.displayText.value, second + suffix);
+  await update({ textAppends: [{ turnId: 'turn', itemId: 'answer', offset: second.length + suffix.length, text: '结束' }] });
+  t.mock.timers.tick(250);
+  assert.equal(app.displayText.value, second + suffix + '结束');
+  assert.deepEqual(requests.map(entry => entry.version), ['text:first', 'text:second']);
+});
+
+test('重进同一聊天已读到更正版长回复，卸载前的旧版迟到成功不覆盖缓存或触发补读', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const prefix = '共'.repeat(6000);
+  const old = prefix + '旧版';
+  const edited = prefix + '更正';
+  const first = fixture(t, 'ItemView', { item: deferredAnswer('text:old', old) }, requestItem);
+  t.mock.timers.tick(0);
+  first.scope.stop();
+
+  const item = deferredAnswer('text:edited', edited);
+  item.deferredText.tail = '重进时的尾段';
+  const current = first.setup({ item, streaming: true });
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests.map(entry => entry.version), ['text:old', 'text:edited']);
+  await requests[1].respond({ item: { text: edited } });
+  const expected = { text: edited + item.deferredText.tail, deferred: true };
+  assert.deepEqual(replyMarkdown(current.render), expected);
+  await requests[0].respond({ item: { text: old } });
+  assert.deepEqual(replyMarkdown(current.render), expected);
+  current.scope.stop();
+
+  const reopened = first.setup({ item: { ...item, deferredText: { ...item.deferredText, tail: '最终尾段' } } });
+  assert.deepEqual(replyMarkdown(reopened.render), { text: edited + '最终尾段', deferred: true });
+  t.mock.timers.tick(250);
+  assert.equal(requests.length, 2, '再进同版时直接复用已读前缀并按当前快照拼接尾段');
+});
+
+test('长计划整条更新时复用同版前缀，改写和撤回尾段不残留旧步骤', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const full = '计划正文'.repeat(1500);
+  const plan = { ...deferredAnswer('text:plan', full), id: 'steps', type: 'plan' };
+  const view = fixture(t, 'ItemView', { item: plan, streaming: true }, requestItem);
+  t.mock.timers.tick(0);
+  await requests[0].respond({ item: { id: plan.id, type: plan.type, text: full } });
+  const current = bindReplyPreview(t, view);
+  const rendered = () => current.render().props['model-value'];
+
+  let turns = [{ id: 'turn', status: 'inProgress', items: [plan] }];
+  async function updateSteps(tail) {
+    const item = { ...plan, deferredText: { ...plan.deferredText, tail } };
+    turns = mergeStreamUpdate(turns, { connection: 'live', updates: [{ turnId: 'turn', item }] });
+    view.props.item = turns[0].items[0];
+    await vue.nextTick();
+    assert.equal(view.app.displayText.value, full + tail);
+    assert.deepEqual(replyMarkdown(view.render), { text: full + tail, deferred: true });
+  }
+
+  await updateSteps('\n1. 旧步骤');
+  t.mock.timers.tick(40);
+  await updateSteps('\n1. 修改后的步骤🙂');
+  assert.equal(rendered(), full);
+  assert.equal(getEventListeners(document, 'visibilitychange').length, 1);
+  await updateSteps('');
+  assert.equal(getEventListeners(document, 'visibilitychange').length, 0);
+  const latest = '\n1. 重新安排';
+  await updateSteps(latest);
+  t.mock.timers.tick(markdownStreamRenderDelay - 1);
+  assert.equal(rendered(), full, '已撤回的旧窗口不能提前交付新步骤');
+  t.mock.timers.tick(1);
+  assert.equal(rendered(), full + latest);
+  await updateSteps('');
+  t.mock.timers.tick(markdownStreamRenderDelay);
+  assert.equal(rendered(), full);
+  assert.deepEqual(requests.map(entry => entry.version), ['text:plan']);
 });
 
 test('切到同编号同版本的 B 后，A 的迟到失败和重新进入不会覆盖 B 或重读 B', async t => {
@@ -275,62 +703,363 @@ test('切到同编号同版本的 B 后，A 的迟到失败和重新进入不会
   assert.equal(restored.app.detailError.value, '');
 });
 
-test('长正文重试中换版只补读新版，同版追加不自动重试，手动重试保留尾段', async t => {
+function retryButton(children) {
+  return children.find(node => node.type === 'button' && node.children === '重新读取完整消息');
+}
+
+test('同一聊天的两条同版长回复各自追加，逆序返回和单条重试不影响另一条全文', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const requests = mockItemRequests(t);
-  const { app, props } = fixture(t, 'ItemView', { item: deferredAnswer('v1') }, requestItem);
+  const prefix = '共同前缀'.repeat(1500);
+  const preview = prefix.slice(0, 2048);
+  const version = `text:${Buffer.byteLength(prefix)}:shared`;
+  const items = ['first', 'second'].map(id => ({ ...deferredAnswer(version, prefix), id }));
+  const first = fixture(t, 'ItemView', { item: items[0], streaming: true }, requestItem);
+  const second = first.setup({ item: items[1], streaming: true });
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests.map(entry => [entry.pathname, entry.itemId]), [
+    ['/api/threads/isolated-chat/item', 'first'], ['/api/threads/isolated-chat/item', 'second'],
+  ]);
+
+  const [turn] = mergeStreamUpdate([{ id: 'turn', status: 'inProgress', items }], {
+    connection: 'live', textAppends: [
+      { turnId: 'turn', itemId: 'second', offset: prefix.length, text: '乙🙂' },
+      { turnId: 'turn', itemId: 'first', offset: prefix.length, text: '甲' },
+    ],
+  });
+  first.props.item = turn.items[0];
+  second.props.item = turn.items[1];
+  await vue.nextTick();
+  await requests[1].respond({ item: { id: 'second', type: 'agentMessage', text: prefix } });
+  const secondFull = { text: prefix + '乙🙂', deferred: true };
+  assert.deepEqual(replyMarkdown(second.render), secondFull);
+  assert.deepEqual(replyMarkdown(first.render), { text: preview, deferred: false });
+
+  await requests[0].respond({ message: '首条读取失败' }, 404);
+  assert.equal(first.app.detailError.value, '首条读取失败');
+  assert.deepEqual(replyMarkdown(first.render), { text: preview, deferred: false });
+  assert.equal(retryButton(second.render().children), undefined);
+  assert.deepEqual(replyMarkdown(second.render), secondFull);
+  retryButton(first.render().children).props.onClick();
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests.map(entry => entry.itemId), ['first', 'second', 'first']);
+  assert.deepEqual(replyMarkdown(second.render), secondFull);
+  await requests[2].respond({ item: { id: 'first', type: 'agentMessage', text: prefix } });
+  t.mock.timers.tick(250);
+  assert.deepEqual(requests.map(entry => entry.version), [version, version, version]);
+  assert.equal(retryButton(first.render().children), undefined);
+  assert.deepEqual(replyMarkdown(first.render), { text: prefix + '甲', deferred: true });
+  assert.deepEqual(replyMarkdown(second.render), secondFull);
+  assert.equal(second.app.detail.value.id, 'second');
+});
+
+function replyAction(render, label) {
+  return render().children.flatMap(node => node.children)
+    .find(node => node?.props?.['aria-label'] === label);
+}
+
+test('长回复在排版窗口内结束时立即复制最新尾段，不补读或提前刷新另一条回复', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const copied = [];
+  const full = '正文'.repeat(3000);
+  const item = deferredAnswer('text:copy', full);
+  const view = fixture(t, 'ItemView', { item, streaming: true }, requestItem, async text => copied.push(text));
+  t.mock.timers.tick(0);
+  await requests[0].respond({ item: { text: full } });
+
+  const current = bindReplyPreview(t, view);
+  const other = preview(t, '另一条', { assistant: true, deferred: true, streaming: true, live: true });
+  const tail = '同版追加🙂';
+  view.props.item = mergeStreamUpdate([{ id: 'turn', status: 'inProgress', items: [item] }], {
+    connection: 'live', textAppends: [{ turnId: 'turn', itemId: item.id, offset: full.length, text: tail }],
+  })[0].items[0];
+  other.props.modelValue += '甲';
+  await vue.nextTick();
+  const elapsed = 40;
+  t.mock.timers.tick(elapsed);
+  assert.equal(replyPreviewProps(view.render)['model-value'], full + tail);
+  assert.equal(current.render().props['model-value'], full);
+  assert.equal(replyAction(view.render, '复制回复'), undefined);
+
+  view.props.streaming = false;
+  await vue.nextTick();
+  assert.equal(current.render().props['model-value'], full + tail);
+  await replyAction(view.render, '复制回复').props.onClick();
+  assert.deepEqual(copied, [full + tail]);
+  assert.equal(view.app.copied.value, true);
+  other.props.modelValue += '乙';
+  t.mock.timers.tick(markdownStreamRenderDelay - elapsed - 1);
+  assert.equal(other.render().props['model-value'], '另一条');
+  t.mock.timers.tick(1);
+  assert.equal(other.render().props['model-value'], '另一条甲乙');
+  assert.equal(current.render().props['model-value'], full + tail);
+  assert.equal(requests.length, 1);
+});
+
+test('长正文重试中换版只补读新版，同版追加不自动重试，手动重试后排版和复制保留跨段引用', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const { app, props, render } = fixture(t, 'ItemView', { item: deferredAnswer('v1'), streaming: true }, requestItem);
+  const copied = [];
+  app.copy = value => copied.push(value);
+  const preview = '新'.repeat(2040);
+  const body = '正文'.repeat(2000);
+  // 预览截在第一处引用中，第二处引用由追加尾段补齐。
+  const full = preview + '\uE200cite\uE202turn1view0\uE201' + body + '\uE200cite\uE202turn2';
+  const tail = 'view0\uE202turn3view1\uE201🙂';
+  const expected = preview + '〔1 处网页引用〕' + body + '〔2 处网页引用〕🙂';
   t.mock.timers.tick(0);
   await requests[0].respond({ message: '首次失败' }, 404);
   assert.equal(app.detailError.value, '首次失败');
-  app.retry.value++;
+  retryButton(render().children).props.onClick();
   await vue.nextTick();
   t.mock.timers.tick(0);
-  props.item = deferredAnswer('v2', '新预览');
+  props.item = deferredAnswer('v2', full);
   await vue.nextTick();
   t.mock.timers.tick(250);
   assert.equal(requests.length, 2);
   await requests[1].respond({ message: '旧重试失败' }, 404);
   assert.equal(app.detailError.value, '');
-  assert.equal(app.displayText.value, '新预览');
+  assert.equal(app.displayText.value, preview);
   t.mock.timers.tick(0);
   assert.equal(requests[2]?.version, 'v2');
   await requests[2].respond({ message: '新版失败' }, 404);
   assert.equal(app.detailError.value, '新版失败');
   const turns = [{ id: 'turn', status: 'inProgress', items: [props.item] }];
   props.item = mergeStreamUpdate(turns, {
-    connection: 'live', textAppends: [{ turnId: 'turn', itemId: 'answer', offset: props.item.deferredText.length, text: '🙂' }],
+    connection: 'live', textAppends: [{ turnId: 'turn', itemId: 'answer', offset: props.item.deferredText.length, text: tail }],
   })[0].items[0];
   await vue.nextTick();
   t.mock.timers.tick(250);
   assert.equal(requests.length, 3, '流式尾段不改变详情版本');
   assert.equal(app.detailError.value, '新版失败');
-  app.retry.value++;
+  retryButton(render().children).props.onClick();
   await vue.nextTick();
   t.mock.timers.tick(0);
-  await requests[3].respond({ item: { text: '第二版完整回复已更新' } });
+  assert.equal(replyAction(render, '复制回复'), undefined);
+  props.streaming = false;
+  await vue.nextTick();
+  assert.deepEqual(replyMarkdown(render), { text: preview, deferred: false });
+  replyAction(render, '复制回复').props.onClick();
+  assert.deepEqual(copied, [preview]);
+  await requests[3].respond({ item: { text: full } });
   t.mock.timers.tick(250);
   assert.deepEqual(requests.map(entry => entry.version), ['v1', 'v1', 'v2', 'v2']);
-  assert.equal(app.displayText.value, '第二版完整回复已更新🙂');
+  assert.equal(app.displayText.value, expected);
+  assert.deepEqual(replyMarkdown(render), { text: expected, deferred: true });
+  assert.equal(retryButton(render().children), undefined);
+  replyAction(render, '复制回复').props.onClick();
+  assert.deepEqual(copied, [preview, expected]);
   assert.equal(app.detailError.value, '');
 });
 
-function userMessage(text) {
-  return { id: 'user', type: 'userMessage', content: [{ type: 'text', text }, { type: 'inputText', text: '补充说明' }] };
+test('长回复重试时引用当前预览，全文返回不追加引用，再次点击只取本条选区或最新全文', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const quotes = [];
+  const app = vue.createSSRApp({}).provide(quoteKey, (...args) => {
+    quotes.push(args);
+    return true;
+  });
+  const prefix = '预'.repeat(2048);
+  const full = prefix + '正'.repeat(4000) + '末尾🙂';
+  const item = deferredAnswer('text:quote', full);
+  const { render } = app.runWithContext(() => fixture(t, 'ItemView', { item }, requestItem));
+  const previous = globalThis.window;
+  let selection = null;
+  globalThis.window = { getSelection: () => selection };
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  const textNode = {};
+  const article = { contains: node => node === textNode };
+  const event = { currentTarget: { closest: selector => selector === 'article' ? article : null } };
+  const quote = () => replyAction(render, '引用到草稿').props.onClick(event);
+
+  t.mock.timers.tick(0);
+  await requests[0].respond({ message: '未读到全文' }, 404);
+  retryButton(render().children).props.onClick();
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  quote();
+  assert.deepEqual(quotes, [['isolated-chat', 'answer', '回复', prefix]]);
+  await requests[1].respond({ item: { text: full } });
+  assert.equal(quotes.length, 1, '补齐详情不能再次向草稿投递');
+
+  selection = { isCollapsed: false, anchorNode: textNode, focusNode: textNode, toString: () => '  末尾🙂  ' };
+  quote();
+  assert.deepEqual(quotes[1], ['isolated-chat', 'answer', '回复', '末尾🙂']);
+  selection.focusNode = {};
+  quote();
+  assert.deepEqual(quotes[2], ['isolated-chat', 'answer', '回复', full], '跨消息的选区不能带入本条引用');
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests.map(request => request.version), ['text:quote', 'text:quote']);
+});
+
+function userMessage(text, supplement = '补充说明') {
+  return { id: 'user', type: 'userMessage', content: [{ type: 'text', text }, { type: 'inputText', text: supplement }] };
 }
 
-function deferredMessage(detailVersion, text) {
-  return { ...userMessage(text.slice(0, 2048)), deferredBody: true, detailsAvailable: true, detailVersion };
+function deferredMessage(detailVersion, text, supplement) {
+  const message = userMessage(text, supplement);
+  for (const part of message.content) part.text = messagePreview(part.text);
+  return { ...message, deferredBody: true, detailsAvailable: true, detailVersion };
 }
 
 function userBubble(view) {
   const children = view.render().children[0].children;
-  const preview = children.flatMap(node => node.children)
-    .find(node => node?.type === 'md-preview' && node.props.id === 'user-' + view.props.item.id);
+  const nodes = children.flatMap(node => node.children);
+  const preview = nodes.find(node => node?.type === 'md-preview' && node.props.id === 'user-' + view.props.item.id);
   return {
-    text: preview.props['model-value'],
-    retry: children.find(node => node.type === 'button' && node.children === '重新读取完整消息'),
+    text: preview?.props['model-value'],
+    answers: nodes.filter(node => node?.props?.class === 'question-reply').map(row => {
+      const [question, answer] = row.children;
+      return {
+        question: question.type === 'blockquote' ? question.children : undefined,
+        id: answer.props.id,
+        answer: answer.props['model-value'],
+      };
+    }),
+    copy: nodes.find(node => node?.props?.['aria-label'] === '复制消息'),
+    retry: retryButton(children),
   };
 }
+
+for (const [label, prefix, preview, complete] of [
+  ['长回复', 'text:18000', deferredAnswer, text => ({ id: 'answer', type: 'agentMessage', text })],
+  ['用户长消息', 'body', deferredMessage, userMessage],
+]) {
+  test(label + '首读中改短，旧版 409 不留下错误或重试，恢复长正文只读取新版一次', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const requests = mockItemRequests(t);
+    const first = preview(prefix + ':old', '旧'.repeat(6000));
+    const view = fixture(t, 'ItemView', { item: first, streaming: true }, requestItem);
+    let turns = [{ id: 'turn', status: 'inProgress', items: [first] }];
+    function replaceItem(item) {
+      turns = mergeStreamUpdate(turns, { connection: 'live', updates: [{ turnId: 'turn', item }] });
+      view.props.item = turns[0].items[0];
+      return vue.nextTick();
+    }
+    function checkContent(text, deferred) {
+      assert.equal(view.app.detailError.value, '');
+      if (first.type === 'agentMessage') {
+        assert.deepEqual(replyMarkdown(view.render), { text, deferred });
+        assert.equal(retryButton(view.render().children), undefined);
+      } else {
+        const bubble = userBubble(view);
+        assert.equal(bubble.text, text + '\n补充说明');
+        assert.equal(bubble.retry, undefined);
+      }
+    }
+
+    t.mock.timers.tick(0);
+    assert.deepEqual(requests.map(entry => entry.version), [first.detailVersion]);
+    await replaceItem(complete('更正后的短正文'));
+    checkContent('更正后的短正文', false);
+    const message = first.type === 'agentMessage' ? '正文已更正，正在读取最新版本。' : '消息已更正，正在读取最新版本。';
+    await requests[0].respond({ message }, 409);
+    t.mock.timers.tick(250);
+    checkContent('更正后的短正文', false);
+    assert.equal(requests.length, 1);
+
+    const full = '新'.repeat(6000);
+    const latest = preview(prefix + ':new', full);
+    await replaceItem(latest);
+    t.mock.timers.tick(0);
+    checkContent(messagePreview(full), false);
+    assert.deepEqual(requests.map(entry => entry.version), [first.detailVersion, latest.detailVersion]);
+    await requests[1].respond({ item: complete(full) });
+    t.mock.timers.tick(250);
+    checkContent(full, true);
+    assert.equal(requests.length, 2);
+  });
+}
+
+test('多段用户消息总量超限但预览完整，重试成功清除错误且同文只交付一次排版输入', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const content = ['甲', '乙', '丙'].map((word, index) => ({
+    type: index === 1 ? 'inputText' : 'text', text: word.repeat(2048),
+  }));
+  assert.ok(Buffer.byteLength(JSON.stringify(content)) > 16 * 1024);
+  const full = { id: 'user', type: 'userMessage', content };
+  const item = { ...full, deferredBody: true, detailsAvailable: true, detailVersion: 'body:parts' };
+  const text = content.map(part => part.text).join('\n');
+  const view = fixture(t, 'ItemView', { item }, requestItem);
+  const inputs = [];
+  view.scope.run(() => vue.watch(() => userBubble(view).text, value => inputs.push(value), { immediate: true }));
+
+  t.mock.timers.tick(0);
+  await requests[0].respond({ message: '正文暂未保存' }, 404);
+  view.props.item = structuredClone(item);
+  await vue.nextTick();
+  t.mock.timers.tick(250);
+  assert.equal(requests.length, 1);
+  assert.equal(view.app.detailError.value, '正文暂未保存');
+  assert.equal(view.app.detailReady.value, false);
+  assert.equal(userBubble(view).text, text);
+  userBubble(view).retry.props.onClick();
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  assert.equal(userBubble(view).retry, undefined);
+  await requests[1].respond({ item: full });
+  view.props.item = structuredClone(item);
+  await vue.nextTick();
+  t.mock.timers.tick(250);
+  assert.equal(view.app.detailReady.value, true);
+  assert.equal(view.app.detailError.value, '');
+  assert.equal(userBubble(view).retry, undefined);
+  assert.equal(view.app.userCopy.value, text);
+  assert.deepEqual(requests.map(entry => entry.version), ['body:parts', 'body:parts']);
+  assert.deepEqual(inputs, [text]);
+});
+
+test('多段问答重试成功后撤下截断原文，按原顺序排版和复制两段问答', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const first = { question: '如何复现？', answer: '第一步'.repeat(2000) + '\n第一段末尾' };
+  const second = { question: '在哪台设备？', answer: '手机' };
+  const parts = [first, second].map(entry =>
+    '<send_user_message_question_reply>\n' + JSON.stringify([entry]) + '\n</send_user_message_question_reply>');
+  const full = userMessage(...parts);
+  assert.ok(Buffer.byteLength(JSON.stringify(full.content)) > 16 * 1024);
+  const item = deferredMessage('body:answers', ...parts);
+  const preview = parts[0].slice(0, 2048);
+  const view = fixture(t, 'ItemView', { item }, requestItem);
+  const copied = [];
+  view.app.copy = value => copied.push(value);
+  const bubble = vue.computed(() => userBubble(view));
+  const inputs = [];
+  view.scope.run(() => vue.watch([
+    () => bubble.value.text, () => bubble.value.answers[0]?.answer, () => bubble.value.answers[1]?.answer,
+  ], values => inputs.push(values), { immediate: true }));
+
+  t.mock.timers.tick(0);
+  await requests[0].respond({ message: '正文暂未保存' }, 404);
+  assert.equal(view.app.detailError.value, '正文暂未保存');
+  assert.equal(bubble.value.text, preview);
+  assert.deepEqual(bubble.value.answers, [{ ...second, id: 'answer-user-0' }]);
+  bubble.value.copy.props.onClick();
+  assert.deepEqual(copied, [preview + '\n在哪台设备？\n手机']);
+
+  bubble.value.retry.props.onClick();
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  assert.equal(bubble.value.retry, undefined);
+  await requests[1].respond({ item: full });
+  view.props.item = structuredClone(item);
+  await vue.nextTick();
+  t.mock.timers.tick(250);
+  assert.equal(view.app.detailReady.value, true);
+  assert.equal(view.app.detailError.value, '');
+  assert.equal(bubble.value.retry, undefined);
+  assert.equal(bubble.value.text, undefined);
+  assert.deepEqual(bubble.value.answers, [{ ...first, id: 'answer-user-0' }, { ...second, id: 'answer-user-1' }]);
+  bubble.value.copy.props.onClick();
+  assert.equal(copied[1], '如何复现？\n' + first.answer + '\n在哪台设备？\n手机');
+  assert.deepEqual(inputs, [[preview, second.answer, undefined], [undefined, first.answer, second.answer]]);
+  assert.deepEqual(requests.map(request => request.version), ['body:answers', 'body:answers']);
+});
 
 test('用户长消息重试中换版，切到同编号的 B 后只保留 B 的重试入口、正文和复制内容', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -343,8 +1072,9 @@ test('用户长消息重试中换版，切到同编号的 B 后只保留 B 的�
   t.mock.timers.tick(0);
   assert.equal(userBubble(first).retry, undefined);
 
-  const full = '新'.repeat(6000) + '🙂';
-  const preview = full.slice(0, 2048) + '\n补充说明';
+  const excerpt = '新'.repeat(2047) + '🙂';
+  const full = excerpt + '正文'.repeat(2000) + '🙂';
+  const preview = excerpt + '\n补充说明';
   first.props.item = deferredMessage('body:2', full);
   await vue.nextTick();
   assert.equal(userBubble(first).text, preview);
@@ -405,7 +1135,40 @@ test('用户长消息同前缀换版不显示已缓存的旧尾段，更正为�
   assert.deepEqual(requests.map(entry => entry.version), ['body:1', 'body:2']);
 });
 
-test('清空聊天不发起空编号读取，重进原聊天复用在途请求，只有新实例显示失败和重试', async t => {
+test('回到已读的用户长消息立即撤下其他版本的重试入口，迟到的成功不替换当前全文', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const prefix = '同'.repeat(6000);
+  const original = deferredMessage('body:original', prefix + '原文');
+  const edited = deferredMessage('body:edited', prefix + '更正');
+  const view = fixture(t, 'ItemView', { item: original }, requestItem);
+  async function show(item) {
+    view.props.item = item;
+    await vue.nextTick();
+    t.mock.timers.tick(0);
+  }
+  t.mock.timers.tick(0);
+  await requests[0].respond({ item: userMessage(prefix + '原文') });
+  await show(edited);
+  await requests[1].respond({ message: '更正尚未保存' }, 404);
+  assert.ok(userBubble(view).retry);
+  await show(original);
+  assert.equal(view.app.detailError.value, '');
+  assert.equal(userBubble(view).retry, undefined);
+  assert.equal(userBubble(view).text, prefix + '原文\n补充说明');
+  assert.equal(requests.length, 2, '返回同一已读版本无需重新拉取');
+
+  await show(edited);
+  assert.equal(userBubble(view).text, prefix.slice(0, 2048) + '\n补充说明');
+  await show(original);
+  await requests[2].respond({ item: userMessage(prefix + '更正') });
+  t.mock.timers.tick(250);
+  assert.equal(userBubble(view).text, prefix + '原文\n补充说明');
+  assert.equal(view.app.userCopy.value, prefix + '原文\n补充说明');
+  assert.deepEqual(requests.map(entry => entry.version), ['body:original', 'body:edited', 'body:edited']);
+});
+
+test('清空聊天不发起空编号读取，重进原聊天复用在途请求，只有新实例显示超时和重试', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const requests = mockItemRequests(t);
   const reply = { question: '如何复现？', answer: '复现步骤'.repeat(2000) + '回答末尾' };
@@ -415,7 +1178,7 @@ test('清空聊天不发起空编号读取，重进原聊天复用在途请求�
   t.mock.timers.tick(0);
   first.scope.stop();
   const hidden = first.setup({ threadId: '', item, live: false });
-  t.mock.timers.tick(250);
+  t.mock.timers.tick(34_999);
   assert.deepEqual(requests.map(entry => entry.pathname), ['/api/threads/A/item']);
 
   hidden.scope.stop();
@@ -428,20 +1191,33 @@ test('清空聊天不发起空编号读取，重进原聊天复用在途请求�
   const reopened = first.setup({ threadId: 'A', item, live: false });
   t.mock.timers.tick(0);
   assert.equal(requests.length, 2, 'A 仍在读取，重进时共用首读');
-  await requests[0].respond({ message: '正文暂未保存' }, 404);
+  assert.equal(userBubble(reopened).retry, undefined);
+  t.mock.timers.tick(1);
+  await setImmediate();
   assert.equal(first.app.detailError.value, '');
   assert.equal(hidden.app.detailError.value, '');
-  assert.equal(reopened.app.detailError.value, '正文暂未保存');
+  t.mock.timers.tick(250);
+  assert.equal(requests.length, 2, '共用的首读超时后等待手动重试');
+  assert.match(reopened.app.detailError.value, /请求超时/);
+  assert.equal(userBubble(reopened).text, full.slice(0, 2048) + '\n补充说明');
   assert.deepEqual(reopened.app.userReply.value.answers, [], 'A 的预览不应沿用 B 已解析的问答');
   userBubble(reopened).retry.props.onClick();
   await vue.nextTick();
   t.mock.timers.tick(0);
-  await requests[2].respond({ item: userMessage(full) });
+  await requests[2].respond({ message: '正文暂未保存' }, 404);
+  assert.equal(reopened.app.detailError.value, '正文暂未保存');
+  userBubble(reopened).retry.props.onClick();
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  await requests[3].respond({ item: userMessage(full) });
+  assert.equal(reopened.app.detailError.value, '');
   assert.deepEqual(reopened.app.userReply.value.answers, [reply]);
   assert.equal(userBubble(reopened).text, '附注\n补充说明');
   assert.equal(reopened.app.userCopy.value, reply.question + '\n' + reply.answer + '\n\n附注\n补充说明');
   assert.equal(userBubble(reopened).retry, undefined);
-  assert.deepEqual(requests.map(entry => entry.pathname), ['/api/threads/A/item', '/api/threads/B/item', '/api/threads/A/item']);
+  assert.deepEqual(requests.map(entry => entry.pathname), [
+    '/api/threads/A/item', '/api/threads/B/item', '/api/threads/A/item', '/api/threads/A/item',
+  ]);
 });
 
 test('工具重开复用在途读取，收起时换版和切聊天取消未开始的读取', async t => {
