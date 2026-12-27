@@ -1677,6 +1677,66 @@ test('同日第 31 条升到榜首，旧游标返回空页后按新首页续读�
   assert.equal(f.nextCursor.value, null);
 });
 
+test('单页详情返回重查时换词，旧首页迟到不覆盖新词结果或结束新词续页', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const generatedAt = '2026-12-05T00:00:01Z';
+  let updated = false, finishOld, finishPage;
+  const f = fixture(t, url => {
+    if (!updated) return response(url);
+    const { pathname, searchParams } = new URL(url, 'http://fixture');
+    if (pathname !== '/api/usage/threads') return response(url, { generatedAt });
+    if (searchParams.get('search') === '测试') return new Promise(resolve => {
+      finishOld = () => resolve(response(url, { generatedAt, nextCursor: 'obsolete' }));
+    });
+    if (searchParams.get('cursor') === 'new-next') return new Promise(resolve => {
+      finishPage = () => resolve(response(url, { generatedAt, items: [{ threadId: 'N2', title: '周报二', metrics }] }));
+    });
+    return response(url, { generatedAt, items: [{ threadId: 'N1', title: '周报一', metrics }], nextCursor: 'new-next' });
+  });
+  f.props.visible = true; await settle();
+  const query = new URL(f.calls.at(-1).url, 'http://fixture').search;
+  const list = '/api/usage/threads' + query + '&limit=30&search=';
+  const oldHome = list + encodeURIComponent('测试');
+  const newHome = list + encodeURIComponent('周报');
+  const before = f.calls.length;
+  f.search.value = '测试';
+  f.selectTab('threads'); await settle();
+  const rows = f.entries.value;
+  updated = true;
+  f.openThread(rows[0]); await settle();
+  assert.equal(f.back(), true); await settle();
+  const check = f.calls.at(-1);
+  assert.equal(check.signal.aborted, false);
+  assert.equal(f.listHasUpdates.value, true);
+  assert.equal(f.listLoading.value, true);
+
+  f.inputSearch('周报');
+  assert.equal(check.signal.aborted, true);
+  assert.equal(f.entries.value, rows);
+  assert.equal(f.canLoadMore.value, false);
+  await f.loadThreads(true);
+  t.mock.timers.tick(249); await settle();
+  assert.deepEqual(f.calls.slice(before).map(call => call.url), [oldHome, '/api/threads/T1/usage' + query, oldHome]);
+  const beforeSearch = f.calls.length;
+  t.mock.timers.tick(1); await settle();
+  assert.equal(f.listHasUpdates.value, false);
+  assert.equal(f.canLoadMore.value, true);
+  assert.equal(f.nextCursor.value, 'new-next');
+
+  const page = f.loadThreads(true);
+  const pageRequest = f.calls.at(-1);
+  finishOld(); await settle();
+  assert.equal(pageRequest.signal.aborted, false);
+  assert.equal(f.listLoading.value, true);
+  assert.deepEqual(f.entries.value.map(row => row.threadId), ['N1']);
+  assert.equal(f.nextCursor.value, 'new-next');
+  finishPage(); await page;
+  assert.deepEqual(f.calls.slice(beforeSearch).map(call => call.url), [newHome, newHome + '&cursor=new-next']);
+  assert.deepEqual(f.entries.value.map(row => row.threadId), ['N1', 'N2']);
+  assert.equal(f.nextCursor.value, null);
+  assert.equal(f.pending.value, false);
+});
+
 test('多页定时检查遇到后台整理，同一快照完成后恢复十秒轮询并沿原游标续页', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let refreshing = false;
