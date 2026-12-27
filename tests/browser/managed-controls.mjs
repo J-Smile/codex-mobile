@@ -853,6 +853,8 @@ async function checkRequestRecovery(page) {
   assert.equal(writes(), before);
 }
 
+const pluginMention = '[合成插件](plugin://synthetic@test)';
+const tabMention = '[合成标签页](plugin://browser@openai-bundled?mention=tab-v1&browserId=managed-chat&tabId=synthetic)';
 const server = http.createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1');
   const json = (value, status = 200) => { response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); response.end(JSON.stringify(value)); };
@@ -882,7 +884,10 @@ const server = http.createServer(async (request, response) => {
       }
       return json({ threads: [{ ...thread, archived: url.searchParams.get('archived') === 'true' }], nextCursor: null });
     }
-    if (url.pathname === '/api/context') return json({ mode: 'context', plugins: [{id:'synthetic',kind:'plugin',label:'合成插件',description:'验收插件',mention:'[合成插件](plugin://synthetic@test)'}], browserTabs:[{id:'tab',kind:'browser',label:'合成标签页',description:'https://example.test',mention:'[合成标签页](plugin://browser@openai-bundled?mention=tab-v1&browserId=managed-chat&tabId=synthetic)'}],files:[] });
+    if (url.pathname === '/api/context') return json({ mode: 'context',
+      plugins: [{ id: 'synthetic', kind: 'plugin', label: '合成插件', description: '验收插件', mention: pluginMention }],
+      browserTabs: [{ id: 'tab', kind: 'browser', label: '合成标签页', description: 'https://example.test', mention: tabMention }],
+      files: [] });
     if (url.pathname.endsWith('/settings')) {
       if (request.method === 'POST') {
         if (input.mode) state.mode = input.mode;
@@ -1697,10 +1702,16 @@ try {
       const rotate = viewport === phone;
       const beforeMention = rotate ? '第一行\n第二行\n第三行\n请核对 ' : '请核对 ';
       const afterMention = rotate ? '。\n后文' : '。';
-      await composer.fill(beforeMention + afterMention);
+      const body = beforeMention + afterMention;
+      const continuedBody = beforeMention + '原稿' + afterMention;
+      const fullPrefix = pluginMention + '\n' + tabMention + '\n\n';
+      const initialPrefix = native ? pluginMention + '\n\n' : fullPrefix;
+      const storedDraft = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('codex-mobile-drafts'))['managed-created-goal']);
+      await composer.fill(body);
       for (let i = 0; i < afterMention.length; i++) await page.keyboard.press('ArrowLeft');
       await page.keyboard.insertText('@');
       await page.waitForFunction(() => document.activeElement?.matches('.context-search input'));
+      assert.equal(await storedDraft(), initialPrefix + body, '消费句中 @ 后保留原引用和前后正文');
       if (rotate) await page.setViewportSize(landscape);
       if (native) await page.locator('.context-result').filter({ hasText: '合成标签页' }).click();
       else await page.getByRole('button', { name: '关闭上下文选择', exact: true }).click();
@@ -1717,8 +1728,19 @@ try {
             && field.contains(document.elementFromPoint(caret.left, caret.top + caret.height / 2));
         });
       }
+      assert.equal(await storedDraft(), fullPrefix + body, native ? '选中后在插件后补回标签页' : '取消后整稿不变');
+      assert.equal(await composer.innerText(), body, '上下文选择退场后正文不含引用前缀或触发符');
+      const caretOffset = await composer.evaluate(field => {
+        const selection = getSelection();
+        if (!selection?.rangeCount || !selection.isCollapsed || !field.contains(selection.focusNode)) return null;
+        const prefix = selection.getRangeAt(0).cloneRange();
+        prefix.setStart(field, 0);
+        return prefix.toString().replace(/\r\n?/g, '\n').length;
+      });
+      assert.equal(caretOffset, beforeMention.length, '续写前选区在正文内折叠到原 @ 位置');
       await page.keyboard.insertText('原稿');
-      assert.equal(await composer.innerText(), beforeMention + '原稿' + afterMention, '选取或取消后从 @ 原位置续写，保留后文');
+      assert.equal(await composer.innerText(), continuedBody, '选取或取消后从 @ 原位置续写，保留后文');
+      assert.equal(await storedDraft(), fullPrefix + continuedBody, '续写后整稿保留引用地址、顺序和正文换行');
       assert.equal(await page.locator('.composer-context').count(), 2);
       await composer.fill('');
       if (rotate) await page.setViewportSize(viewport);
