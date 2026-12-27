@@ -292,9 +292,14 @@ async function verifyForegroundDraft(page) {
   await page.goto(origin + '/?thread=' + source.id);
   const input = page.getByRole('textbox', { name: '消息内容' });
   const send = page.locator('.composer .send-button:enabled');
+  if (scenario.hasTouch) await input.tap();
   await input.fill('原稿');
   await input.press('End');
   await send.waitFor();
+  if (scenario.hasTouch) {
+    await page.setViewportSize({ width: scenario.width, height: scenario.width === 402 ? 420 : 240 });
+    await page.locator('.composer-region.keyboard-open').waitFor();
+  }
   const start = calls.length;
   const [check] = await Promise.all([
     page.waitForResponse(response => new URL(response.url()).searchParams.get('scope') === 'thread'),
@@ -314,20 +319,35 @@ async function verifyForegroundDraft(page) {
   assert.equal(await page.getByRole('button', { name: '发送消息', exact: true }).isDisabled(), true);
   await page.keyboard.insertText('，继续写');
   await page.keyboard.press('Enter');
-  assert.equal(await input.innerText(), '原稿，继续写');
+  if (scenario.hasTouch) await page.keyboard.insertText('第二行');
+  const expected = scenario.hasTouch ? '原稿，继续写\n第二行' : '原稿，继续写';
+  assert.equal(await input.innerText(), expected);
   scenario.draftStream.write('event: ready\ndata: ' + JSON.stringify({ connection: 'live', checkpoint: scenario.draftCheckpoint }) + '\n\n');
   await send.waitFor();
   assert.equal(await input.evaluate(field => field === document.activeElement), true);
   const messages = () => calls.slice(start).filter(call => call.method === 'POST' && call.path.endsWith('/messages'));
   assert.deepEqual(messages(), []);
 
-  await page.keyboard.press('Enter');
+  if (scenario.hasTouch) {
+    assert.ok(await input.evaluate(field => {
+      const rect = field.getBoundingClientRect();
+      return field.closest('.composer-region.keyboard-open')
+        && field.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+    }), '恢复发送后键盘仍展开，输入框中心未被遮挡');
+    // 直接轻点当前坐标，避免定位器自动滚动掩盖短屏遮挡。
+    const box = await send.boundingBox();
+    const viewport = page.viewportSize();
+    assert.ok(box && box.width >= 44 && box.height >= 44, '发送按钮触控范围至少为 44×44');
+    assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= viewport.width && box.y + box.height <= viewport.height,
+      '回前台续写后发送按钮完整留在键盘上方');
+    await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+  } else await page.keyboard.press('Enter');
   await page.waitForFunction(() => document.querySelector('.composer-input')?.innerText === '');
   const checks = calls.slice(start).filter(call => call.path === '/api/operations' || call.path === '/api/threads/' + source.id + '/events'
     || (call.path === '/api/events' && new URLSearchParams(call.query).get('scope') === 'thread'));
   assert.deepEqual(checks.map(call => call.path), ['/api/events']);
   assert.deepEqual(messages().map(call => [call.path, call.input.prompt]),
-    [['/api/threads/' + source.id + '/messages', '原稿，继续写']]);
+    [['/api/threads/' + source.id + '/messages', expected]]);
 }
 
 async function verifyConnectionRecovery(page) {
@@ -2508,7 +2528,8 @@ try {
       { name: 'conversation-find-return', ids: [], conversationFind: true, hasTouch: viewport.width < 900 },
       ...(viewport.width >= 900 ? [{ name: 'desktop-conversation-rail', ids: [], conversationFind: true, desktopLayout: true, hasTouch: false }] : []),
       { name: 'history-back-to-filtered-list', ids: ['RELAY-008'], historyReturn: true },
-      ...(viewport.width >= 900 ? [{ name: 'foreground-draft-enter', ids: ['SEND-003'], draftCheckpoint: 'draft:1', hasTouch: false }] : []),
+      { name: viewport.width < 900 ? 'foreground-draft-tap' : 'foreground-draft-enter',
+        ids: ['SEND-003'], draftCheckpoint: 'draft:1', hasTouch: viewport.width < 900 },
       { name: 'connection-recovery-preserves-unknown', ids: ['READ-003', 'READ-006', 'OPS-004'], connectionRecovery: true, historyReturn: true, local: true, terminal: 'unknown' },
       { name: 'composer-menu-over-markdown', ids: ['UI-005'], composerMenu: true },
       ...(viewport.width >= 900 ? [{ name: 'composer-menu-pc-focus', ids: ['UI-005'], composerMenu: true, hasTouch: false }] : []),
