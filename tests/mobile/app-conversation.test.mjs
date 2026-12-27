@@ -2563,9 +2563,13 @@ test('重叠快照不额外补页，普通加载更早消息仍保持位置并�
 test('补页只用合并后保留的消息核对回执，不扫描无关历史或采纳已被替换的旧条目', async t => {
   const confirmed = { id: 'official', type: 'userMessage', clientId: 'pending' };
   const overlap = page(4, 5, 'before-4');
+  overlap.turns[0].items = [{ ...confirmed, contentSource: 'desktop-summary' }];
   overlap.turns.at(-1).items = [confirmed];
   const previous = page(1, 3, null);
-  previous.turns[0].items = [confirmed];
+  previous.turns[0].items = [confirmed, {
+    id: 'forwarded', type: 'functionCallOutput', namespace: 'codex_app', name: 'send_message_to_thread',
+    output: '<codex_delegation><source_thread_id>child</source_thread_id><input>继续</input></codex_delegation>',
+  }];
   const app = fixture(t, url => url.endsWith('before-5') ? overlap : previous);
   app.selectedId.value = 'parent';
   app.historyCursor.value = 'before-5';
@@ -2573,12 +2577,17 @@ test('补页只用合并后保留的消息核对回执，不扫描无关历史�
   app.turns.value = [turns(5, 5)[0], ...turns(6, 1005).map(turn => ({
     ...turn, get items() { reads++; return []; },
   }))];
-  app.pendingMessages.value = [{ threadId: 'parent', requestId: 'pending', accepted: true }];
+  app.pendingMessages.value = [
+    { threadId: 'parent', requestId: 'pending', accepted: true },
+    { threadId: 'parent', requestId: 'forwarded', accepted: true },
+    { threadId: 'other', requestId: 'pending', accepted: true },
+  ];
   await app.loadOlder();
-  assert.equal(app.pendingBubbles.value.length, 1);
+  assert.equal(app.pendingBubbles.value.length, 2, '桌面摘要和被替换的旧条目都不能确认投递');
   assert.deepEqual(app.turns.value[1].items, []);
   await app.loadOlder();
   assert.equal(app.pendingBubbles.value.length, 0);
+  assert.deepEqual(app.pendingMessages.value.map(message => message.threadId), ['other']);
   assert.equal(app.turns.value[0].items[0], confirmed);
   assert.equal(reads, 0);
 });

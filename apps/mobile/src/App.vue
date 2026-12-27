@@ -1850,23 +1850,25 @@ function reconcilePending(source: Turn[] | StreamUpdate | HistoryPage = turns.va
   const threadId = selectedId.value;
   const receipt = submissions.messageReceipts.get(threadId);
   if (!receipt?.visible && !pendingMessages.value.some(message => message.threadId === threadId)) return;
-  if ('nextCursor' in source) {
-    // 重叠页中的旧条目可能已被实时正文替换，只检查这页涉及且合并后仍可见的轮次。
-    const remaining = new Set(source.turns.map(turn => turn.id));
-    const loaded: Turn[] = [];
-    for (const turn of turns.value) {
-      if (!remaining.size) break;
-      if (remaining.delete(turn.id)) loaded.push(turn);
-    }
-    source = loaded;
-  }
-  const items = Array.isArray(source) ? source.flatMap(turn => turn.items) : source.updates?.map(update => update.item) || [];
   const acknowledged = new Set<string>();
-  for (const item of items) {
+  function collect(item: ThreadItem) {
     if (item.contentSource === 'desktop-summary' || (item.type !== 'userMessage'
-      && (item.name !== 'send_message_to_thread' || chatCreationRequestText(item) === undefined))) continue;
+      && (item.name !== 'send_message_to_thread' || chatCreationRequestText(item) === undefined))) return;
     acknowledged.add(item.id);
     if (item.type === 'userMessage' && item.clientId) acknowledged.add(item.clientId);
+  }
+  if (Array.isArray(source)) {
+    for (const turn of source) turn.items.forEach(collect);
+  } else if ('nextCursor' in source) {
+    // 重叠页中的旧条目可能已被实时正文替换，只检查这页涉及且合并后仍可见的轮次。
+    const remaining = new Set<string>();
+    for (const turn of source.turns) remaining.add(turn.id);
+    for (const turn of turns.value) {
+      if (!remaining.size) break;
+      if (remaining.delete(turn.id)) turn.items.forEach(collect);
+    }
+  } else {
+    source.updates?.forEach(update => collect(update.item));
   }
   if (!acknowledged.size) return;
   if (receipt && acknowledged.has(receipt.requestId)) receipt.visible = false;
