@@ -147,6 +147,22 @@ fn item_summary_sql() -> String {
     format!("CASE WHEN item_type IN ('userMessage','agentMessage','plan') OR (item_type='functionCallOutput' AND json_extract(item_json,'$.name') IN ('create_thread','send_message_to_thread') AND json_extract(item_json,'$.namespace')='codex_app') THEN item_json WHEN item_type='reasoning' THEN json_object('id',item_id,'type',item_type,'summary',json_extract(item_json,'$.summary')) ELSE json_extract(item_json,{fields}) END")
 }
 
+// 借用当前行的 JSON，保留 Row::get 读取 String 时的列类型和 UTF-8 错误。
+fn item_json_text<'row>(row: &'row rusqlite::Row<'_>, index: usize) -> rusqlite::Result<&'row str> {
+    let column = row.get_ref(index)?;
+    let rusqlite::types::ValueRef::Text(raw) = column else {
+        let name = row.as_ref().column_name(index)?;
+        return Err(rusqlite::Error::InvalidColumnType(
+            index,
+            name.into(),
+            column.data_type(),
+        ));
+    };
+    std::str::from_utf8(raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(index, column.data_type(), Box::new(err))
+    })
+}
+
 fn item_summary(text: &str, ordinal: i64) -> Result<Value> {
     let mut value: Value = serde_json::from_str(text)?;
     if let Value::Array(mut fields) = value {
@@ -756,7 +772,7 @@ impl History {
             let mut items = items.query(params![id, turn["id"].as_str().unwrap()])?;
             let mut values = vec![];
             while let Some(row) = items.next()? {
-                let value = item_summary(&row.get::<_, String>(1)?, row.get(0)?)?;
+                let value = item_summary(item_json_text(row, 1)?, row.get(0)?)?;
                 if crate::state::visible_item(&value) {
                     values.push(value);
                 }
@@ -891,17 +907,7 @@ impl History {
                     more = true;
                     break;
                 }
-                // 借用当前行的 JSON，保留 Row::get 读取 String 时的列类型和 UTF-8 错误。
-                let column = item.get_ref(2)?;
-                let rusqlite::types::ValueRef::Text(raw) = column else {
-                    let name = item.as_ref().column_name(2)?;
-                    let error =
-                        rusqlite::Error::InvalidColumnType(2, name.into(), column.data_type());
-                    return Err(error.into());
-                };
-                let text = std::str::from_utf8(raw).map_err(|err| {
-                    rusqlite::Error::FromSqlConversionFailure(2, column.data_type(), Box::new(err))
-                })?;
+                let text = item_json_text(item, 2)?;
                 let ordinal = item.get(1)?;
                 if bytes >= WINDOW_BYTES {
                     // 满额后多读的一行仍要报告列和 JSON 错误，无需再构造摘要和计长。
@@ -1073,15 +1079,16 @@ impl History {
         Ok(paths)
     }
     pub fn item(&self, thread_id: &str, item_id: &str) -> Result<Option<Value>> {
-        let text: Option<String> = self
+        // 在行内解析，保留内层 JSON 错误，让 optional 只处理查无记录。
+        let parsed = self
             .history()?
             .query_row(
                 "SELECT item_json FROM thread_items WHERE thread_id=? AND item_id=?",
                 params![thread_id, item_id],
-                |r| r.get(0),
+                |row| Ok(serde_json::from_str(item_json_text(row, 0)?)),
             )
             .optional()?;
-        Ok(text.map(|t| serde_json::from_str(&t)).transpose()?)
+        Ok(parsed.transpose()?)
     }
     // 仅在账号唯一时预览本机输入区，不使用其他主机的选择。
     pub fn composer_preview(&self) -> Option<Value> {
