@@ -28,9 +28,11 @@ const accountWatch = stripTypeScriptTypes(ast.statements.filter(node => ts.isFun
     && node.getText(ast).includes('readAccount(')).map(node => node.getText(ast)).join('\n'));
 const pickerSource = fs.readFileSync(new URL('../../apps/mobile/src/features/relay/DesktopPicker.vue', import.meta.url), 'utf8');
 const pickerAst = ts.createSourceFile('DesktopPicker.ts', pickerSource, ts.ScriptTarget.Latest, true);
-const pickerActions = stripTypeScriptTypes(pickerAst.statements
-  .filter(node => ts.isFunctionDeclaration(node) && ['refresh', 'receive'].includes(node.name?.text))
-  .map(node => node.getText(pickerAst)).join('\n'));
+const pickerActions = stripTypeScriptTypes(pickerAst.statements.filter(node => {
+  if (ts.isVariableStatement(node)) return !['props', 'emit'].includes(node.declarationList.declarations[0].name.getText(pickerAst));
+  if (ts.isFunctionDeclaration(node)) return ['cancelRetry', 'refresh', 'receive'].includes(node.name?.text);
+  return ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && node.expression.expression.getText(pickerAst) === 'watch';
+}).map(node => node.getText(pickerAst)).join('\n'));
 
 test('只有可见列表和显示延迟的电脑参与测速，互访同步和失败提示不抢占探测', () => {
   const setup = ast.statements.find(node => ts.isVariableStatement(node) && node.getText(ast).includes('useRelayLatency('));
@@ -502,24 +504,88 @@ test('回前台从轮询升级到推送后，后台取消的旧读取失败不�
   assert.deepEqual(f.effects, []);
 });
 
-test('电脑列表收到已配对结果后清理待同步刷新，不再向宿主发旧请求', () => {
-  const props = { open: true, computers: undefined };
-  const loading = ref(false), error = ref(''), rows = shallowRef([]);
-  const scheduled = [];
-  let navigations = 0;
-  const bindings = {
-    props, loading, error, rows,
-    navigateDesktopHost: () => { navigations++; },
-    setTimeout: callback => { const timer = { callback, cancelled: false }; scheduled.push(timer); return timer; },
-    clearTimeout: timer => { if (timer) timer.cancelled = true; },
+function pickerFixture(t, { hidden = false, computers } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const scope = effectScope();
+  t.after(() => scope.stop());
+  const props = ref({ open: true, computers }).value;
+  const document = Object.assign(new EventTarget(), { hidden });
+  const window = new EventTarget();
+  const requests = [];
+  const bindings = { props, document, window, watch, computed, ref, shallowRef, navigateDesktopHost: path => requests.push(path) };
+  const refresh = scope.run(() => new Function(...Object.keys(bindings), pickerActions + '\nreturn refresh;')(...Object.values(bindings)));
+  return {
+    props, requests, document, window, refresh,
+    reply(detail) { window.dispatchEvent(new CustomEvent('codex-workspace-computers', { detail })); },
+    hide(value) { document.hidden = value; document.dispatchEvent(new Event('visibilitychange')); },
   };
-  const actions = new Function(...Object.keys(bindings), 'let retry;\n' + pickerActions + '\nreturn { refresh, receive };')(...Object.values(bindings));
-  actions.receive({ detail: { desktops: [{ id: 'remote', name: '远程电脑', paired: false }] } });
-  assert.equal(scheduled.length, 1);
-  actions.receive({ detail: { desktops: [{ id: 'remote', name: '远程电脑', paired: true }] } });
-  assert.equal(scheduled[0].cancelled, true);
-  if (!scheduled[0].cancelled) scheduled[0].callback();
-  assert.equal(navigations, 0);
+}
+
+test('电脑列表收到已配对结果后清理待同步刷新，不再向宿主发旧请求', t => {
+  const f = pickerFixture(t);
+  f.reply({ desktops: [{ id: 'remote', paired: false }] });
+  t.mock.timers.tick(4_999);
+  assert.deepEqual(f.requests, ['computers']);
+  t.mock.timers.tick(1);
+  assert.equal(f.requests.length, 2);
+  f.reply({ desktops: [{ id: 'remote', paired: false }] });
+  f.reply({ desktops: [{ id: 'remote', paired: true }] });
+  t.mock.timers.tick(5_000);
+  f.hide(true);
+  f.hide(false);
+  assert.equal(f.requests.length, 2);
+});
+
+test('本机电脑列表后台暂停待同步刷新，前台复用在途读取，关闭后不再唤醒', async t => {
+  const f = pickerFixture(t, { hidden: true });
+  const pending = { desktops: [{ id: 'remote', paired: false }] };
+  assert.deepEqual(f.requests, []);
+  f.hide(false);
+  f.reply(pending);
+  t.mock.timers.tick(4_999);
+  f.hide(true);
+  t.mock.timers.tick(30_000);
+  assert.deepEqual(f.requests, ['computers']);
+  f.hide(false);
+  f.hide(true);
+  f.hide(false);
+  assert.equal(f.requests.length, 2, '等待宿主回包时不重复读取');
+  f.hide(true);
+  f.reply(pending);
+  t.mock.timers.tick(30_000);
+  assert.equal(f.requests.length, 2, '后台回包不续排刷新');
+  f.hide(false);
+  assert.equal(f.requests.length, 3);
+  f.reply(pending);
+  f.props.open = false;
+  await nextTick();
+  assert.equal(getEventListeners(f.document, 'visibilitychange').length, 0);
+  assert.equal(getEventListeners(f.window, 'codex-workspace-computers').length, 0);
+  t.mock.timers.tick(5_000);
+  assert.equal(f.requests.length, 3);
+});
+
+test('本机目录为空或读取失败时保留手动刷新', t => {
+  const f = pickerFixture(t);
+  for (const detail of [{ desktops: [] }, { error: '读取失败' }]) {
+    const count = f.requests.length;
+    f.reply(detail);
+    f.hide(true);
+    f.hide(false);
+    t.mock.timers.tick(10_000);
+    assert.equal(f.requests.length, count);
+    f.refresh();
+    assert.equal(f.requests.length, count + 1);
+  }
+});
+
+test('已有云站目录的切换面板不监听本机目录或发起宿主刷新', t => {
+  const f = pickerFixture(t, { computers: () => [{ id: 'remote', paired: false }] });
+  assert.equal(getEventListeners(f.document, 'visibilitychange').length, 0);
+  assert.equal(getEventListeners(f.window, 'codex-workspace-computers').length, 0);
+  f.hide(true);
+  f.hide(false);
+  assert.deepEqual(f.requests, []);
 });
 
 test('无推送时复用首访快照，切后台停止轮询，回前台和移除完成后立即核对目录', async t => {

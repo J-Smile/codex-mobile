@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
+import { computed, ref, shallowRef, watch } from 'vue';
 import { Close, Refresh } from '@element-plus/icons-vue';
 import NativeSheet from '../../components/NativeSheet.vue';
 import { navigateDesktopHost } from '../../desktopHost';
@@ -22,18 +22,24 @@ const props = defineProps<{
   message?: string;
 }>();
 const emit = defineEmits<{ close: []; select: [id: string]; local: [] }>();
-const rows = shallowRef<Computer[]>([]);
+const rows = shallowRef<Computer[]>();
 const error = ref('');
 const waiting = ref('');
 const loading = ref(false);
-const choices = computed(() => props.computers?.() ?? rows.value);
+const choices = computed(() => props.computers?.() ?? rows.value ?? []);
 const pending = computed(() => choices.value.find(item => item.id === waiting.value && !item.paired));
+// 区分尚未读取和已返回空列表，后者与读取失败都保留手动刷新。
+const needsRefresh = computed(() => !rows.value || rows.value.some(row => !row.paired));
 let retry: ReturnType<typeof setTimeout> | undefined;
 
-function refresh() {
-  if (loading.value || !props.open || props.computers) return;
+function cancelRetry() {
   clearTimeout(retry);
   retry = undefined;
+}
+
+function refresh() {
+  if (loading.value || !props.open || props.computers || document.hidden) return;
+  cancelRetry();
   loading.value = true;
   error.value = '';
   navigateDesktopHost('computers');
@@ -45,26 +51,29 @@ function receive(event: Event) {
   loading.value = false;
   error.value = result.error || '';
   rows.value = result.desktops ?? [];
-  clearTimeout(retry);
-  retry = undefined;
-  if (rows.value.some(row => !row.paired)) retry = setTimeout(refresh, 5_000);
+  cancelRetry();
+  if (!document.hidden && needsRefresh.value) retry = setTimeout(refresh, 5_000);
 }
 
-watch(() => props.open, open => {
-  clearTimeout(retry);
-  retry = undefined;
+watch(() => props.open, (open, _, onCleanup) => {
   waiting.value = '';
-  rows.value = [];
+  rows.value = undefined;
   error.value = '';
   loading.value = false;
-  if (open) refresh();
-});
-onMounted(() => window.addEventListener('codex-workspace-computers', receive));
-onUnmounted(() => {
-  clearTimeout(retry);
-  retry = undefined;
-  window.removeEventListener('codex-workspace-computers', receive);
-});
+  if (!open || props.computers) return;
+  function onVisibility() {
+    if (document.hidden) cancelRetry();
+    else if (needsRefresh.value) refresh();
+  }
+  window.addEventListener('codex-workspace-computers', receive);
+  document.addEventListener('visibilitychange', onVisibility);
+  onCleanup(() => {
+    cancelRetry();
+    document.removeEventListener('visibilitychange', onVisibility);
+    window.removeEventListener('codex-workspace-computers', receive);
+  });
+  refresh();
+}, { immediate: true });
 
 function choose(computer: Computer) {
   if (!computer.paired) waiting.value = computer.id;
