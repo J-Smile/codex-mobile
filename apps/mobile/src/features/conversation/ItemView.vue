@@ -30,6 +30,12 @@ function quoteLine(path: string, number: number, line: string, removed: boolean,
   return !!quote?.(props.threadId, props.item.id, path + (removed ? ' · 原第 ' : ' · 第 ') + number + ' 行', line, comment);
 }
 const displayText = computed(() => assistantMessageText(item.value.text || ''));
+const previewReady = ref(false);
+watch(displayText, () => { previewReady.value = false; }, { flush: 'sync' });
+function onPreviewRendered() {
+  previewReady.value = true;
+  emit('rendered');
+}
 const copied = ref(false);
 const copyError = ref('');
 const expandedByUser = props.sourceLine ? ref(true) : useConversationDisclosure(() => JSON.stringify([props.threadId, props.initiallyExpanded ? 'file-summary' : 'item', props.item.id, props.changePath]));
@@ -238,9 +244,9 @@ async function copy(value: string) {
   </article>
   <article v-else-if="item.type === 'agentMessage' || item.type === 'plan'" :tabindex="deferred ? -1 : undefined" :class="['agent-row', { 'agent-progress': item.phase === 'commentary', 'agent-plan': item.type === 'plan' }]">
     <p v-if="completionTitle !== undefined" class="completion-status" role="status">{{ completionTitle }}</p>
-    <MdPreview v-else :id="'md-' + item.id" :deferred="deferred && detailReady" :model-value="displayText" :format-links="markdown" :theme="theme" assistant :streaming="streaming" :live="live" :arrive="arrive" preview-theme="github" no-img-zoom-in @rendered="emit('rendered')" />
+    <MdPreview v-else :id="'md-' + item.id" :deferred="deferred && detailReady" :model-value="displayText" :format-links="markdown" :theme="theme" assistant :streaming="streaming" :live="live" :arrive="arrive" preview-theme="github" no-img-zoom-in @rendered="onPreviewRendered" />
     <button v-if="detailError && deferred" ref="retryButton" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
-    <div v-if="displayText && !streaming" class="message-actions"><button type="button" :aria-label="copied ? '已复制回复' : '复制回复'" @keydown.enter="preventRepeatedEnter" @click="copy(displayText)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><button v-if="quote" type="button" aria-label="引用到草稿" title="引用选中文字或整条消息" @mousedown.prevent @keydown.enter="preventRepeatedEnter" @click="quoteMessage($event, displayText)"><TextQuote /></button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
+    <div v-if="displayText && !streaming && previewReady" class="message-actions"><button type="button" :aria-label="copied ? '已复制回复' : '复制回复'" @keydown.enter="preventRepeatedEnter" @click="copy(displayText)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><button v-if="quote" type="button" aria-label="引用到草稿" title="引用选中文字或整条消息" @mousedown.prevent @keydown.enter="preventRepeatedEnter" @click="quoteMessage($event, displayText)"><TextQuote /></button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
   </article>
   <article v-else-if="item.type === 'imageView'" class="agent-row">
     <img :src="mediaUrl(assetUrl(item.path))" class="result-image" alt="Codex 输出图片" loading="lazy" role="button" tabindex="0" aria-label="查看 Codex 输出图片" aria-haspopup="dialog" />
