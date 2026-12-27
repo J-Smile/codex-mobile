@@ -274,7 +274,8 @@ function onMenuToggle() {
           <p class="queue-latest-text" role="status">{{ latestContent.text || '附件消息' }}</p>
         </details>
         <div class="row-recovery">
-          <button type="button" class="text-button" :disabled="!editing.contexts.length && !editing.prompt" @click="copyEdits"><CopyDocument aria-hidden="true" />复制修改</button>
+          <button type="button" class="text-button" :disabled="!editing.contexts.length && !editing.prompt"
+            @keydown.enter="$event.repeat && $event.preventDefault()" @click="copyEdits"><CopyDocument aria-hidden="true" />复制修改</button>
           <button v-if="editingChanged && editingMessage && capabilities?.queueEdit" type="button" class="text-button" :disabled="locked" @click="keepEditing">保留输入，继续编辑</button>
         </div>
         <p v-if="copyStatus" role="status">{{ copyStatus }}</p>

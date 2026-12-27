@@ -1173,7 +1173,7 @@ test('仅撤销队列编辑权限时可复制带引用的本地稿，同版恢�
   assert.equal(app.editRevoked.value, true);
   assert.equal(app.editingChanged.value, false);
   assert.equal(app.showRecovery.value, true);
-  assert.match(source, /v-if="showRecovery" class="queue-edit-recovery">[\s\S]*?@click="copyEdits"/);
+  assert.match(source, /v-if="showRecovery" class="queue-edit-recovery">[\s\S]*?<button type="button"[^>]*@keydown.enter="\$event.repeat && \$event.preventDefault\(\)" @click="copyEdits">/);
   await app.save();
   assert.equal(app.editingOpen.value, true);
   await app.copyEdits();
