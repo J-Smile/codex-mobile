@@ -18,6 +18,8 @@ const index = computed<number>(previous => {
   return found < 0 ? latest : found;
 });
 const turn = computed(() => props.turns[index.value]);
+const atFirst = computed(() => index.value < 1);
+const atLatest = computed(() => index.value === props.turns.length - 1);
 // 只比较参与审阅的记录，新编辑尚未完成时沿用已有文件汇总。
 function reviewItems(matches: (item: ThreadItem) => boolean) {
   return computed<ThreadItem[]>(previous => {
@@ -69,10 +71,10 @@ function move(offset: number) {
     </template>
     <template v-if="turn">
       <header>
-        <button type="button" class="locate" title="在正文中定位" @click="emit('locate', turn.id)">{{ index === turns.length - 1 ? '最近一轮' : '前 ' + (turns.length - 1 - index) + ' 轮' }}</button>
+        <button type="button" class="locate" title="在正文中定位" @click="emit('locate', turn.id)">{{ atLatest ? '最近一轮' : '前 ' + (turns.length - 1 - index) + ' 轮' }}</button>
         <span>{{ status }}</span>
-        <button type="button" aria-label="审阅上一轮" :disabled="index < 1" @click="move(-1)"><ChevronLeft /></button>
-        <button type="button" aria-label="审阅下一轮" :disabled="index === turns.length - 1" @click="move(1)"><ChevronRight /></button>
+        <button type="button" aria-label="审阅上一轮" :aria-disabled="atFirst" :tabindex="atFirst ? -1 : 0" @click="move(-1)"><ChevronLeft /></button>
+        <button type="button" aria-label="审阅下一轮" :aria-disabled="atLatest" :tabindex="atLatest ? -1 : 0" @click="move(1)"><ChevronRight /></button>
       </header>
       <p v-if="turn.itemsPartial">本轮记录尚未载全</p>
       <h2>本轮编辑记录 · {{ files.length }}</h2>
@@ -107,8 +109,9 @@ function move(offset: number) {
 <style scoped>
 .review { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; padding-bottom: 10px; margin-bottom: 6px; border-bottom: 1px solid var(--border); font-size: 13px; }
 .review button { font: inherit; border: 0; background: transparent; border-radius: 6px; color: var(--text); display: flex; align-items: center; min-height: 32px; padding: 5px 8px; }
-.review button:disabled { opacity: .4; }
-.review button:enabled:hover, summary:hover { background: var(--hover); cursor: pointer; }
+.review button[aria-disabled="true"] { cursor: default; }
+.review button[aria-disabled="true"] svg { opacity: .4; }
+.review button:not([aria-disabled="true"]):hover, summary:hover { background: var(--hover); cursor: pointer; }
 .review header, summary, li { display: flex; gap: 6px; align-items: center; }
 .review header { gap: 0; }
 .review header span { color: var(--muted); margin-right: auto; font-size: 12px; }

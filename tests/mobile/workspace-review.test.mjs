@@ -44,6 +44,12 @@ function fileButtons(nodes) {
   return nodes.filter(node => node.type === 'button' && node.props?.['aria-haspopup'] === 'dialog');
 }
 
+function checkTurnButton(button, disabled) {
+  assert.equal(button.disabled, undefined);
+  assert.equal(button['aria-disabled'], disabled);
+  assert.equal(button.tabindex, disabled ? -1 : 0);
+}
+
 const command = { id: 'cmd', type: 'commandExecution', command: 'check' };
 
 test('拒绝、失败和完成保留各自的状态，缺少退出码时不推断结果', async () => {
@@ -107,12 +113,14 @@ test('空审阅收到首轮后可定位，补页后能固定历史轮并恢复�
   assert.ok(!renderNodes().some(node => node.type === 'button'));
   props.turns = [turn('b', 22)];
   const only = check('b', '最近一轮', '+22');
-  assert.equal(only.previous.disabled, true);
-  assert.equal(only.next.disabled, true);
+  checkTurnButton(only.previous, true);
+  checkTurnButton(only.next, true);
+  only.previous.onClick();
+  only.next.onClick();
   props.turns = [partial, ...props.turns];
   const latest = check('b', '最近一轮', '+22');
-  assert.equal(latest.previous.disabled, false);
-  assert.equal(latest.next.disabled, true);
+  checkTurnButton(latest.previous, false);
+  checkTurnButton(latest.next, true);
   latest.previous.onClick();
   const pending = renderNodes();
   assert.ok(pending.some(node => node.children === '本轮记录尚未载全'));
@@ -121,15 +129,22 @@ test('空审阅收到首轮后可定位，补页后能固定历史轮并恢复�
   pending.find(node => node.props?.class === 'locate').props.onClick();
   assert.deepEqual(events.splice(0), [['locate', 'a']]);
   props.turns = [first, props.turns[1]];
-  assert.equal(check('a', '前 1 轮', '+11').previous.disabled, true);
+  const earliest = check('a', '前 1 轮', '+11');
+  checkTurnButton(earliest.previous, true);
+  checkTurnButton(earliest.next, false);
+  earliest.previous.onClick();
   props.turns = [turn('older', 5), ...props.turns];
-  assert.equal(check('a', '前 1 轮', '+11').previous.disabled, false);
+  const middle = check('a', '前 1 轮', '+11');
+  checkTurnButton(middle.previous, false);
+  checkTurnButton(middle.next, false);
   props.turns = props.turns.map(entry => entry.id === 'a' ? turn('a', 17) : entry);
   check('a', '前 1 轮', '+17');
   props.turns = [...props.turns, turn('c', 33)];
   check('a', '前 2 轮', '+17').next.onClick();
   check('b', '前 1 轮', '+22').next.onClick();
-  assert.equal(check('c', '最近一轮', '+33').next.disabled, true);
+  const last = check('c', '最近一轮', '+33');
+  checkTurnButton(last.next, true);
+  last.next.onClick();
   props.turns = [...props.turns, turn('d', 44)];
   check('d', '最近一轮', '+44');
 });
@@ -204,7 +219,7 @@ test('桌面审阅收起期间补页，重开保留固定轮并刷新行数，�
   assert.equal(section.type, 'section');
   check('latest-a', '最近一轮', ['+11', '−0']).onClick();
   await nextTick();
-  assert.equal(check('shared', '前 1 轮', ['+2', '−1']).disabled, true);
+  checkTurnButton(check('shared', '前 1 轮', ['+2', '−1']), true);
   page.dockedChatPanel = false;
   await nextTick();
   assert.equal(fileButtons(reviewNodes(host)).length, 0);
@@ -218,7 +233,7 @@ test('桌面审阅收起期间补页，重开保留固定轮并刷新行数，�
   page.dockedChatPanel = true;
   await nextTick();
   assert.equal(host.children[0], section);
-  assert.equal(check('shared', '前 1 轮', ['+7', '−4']).disabled, false);
+  checkTurnButton(check('shared', '前 1 轮', ['+7', '−4']), false);
 
   page.selectedId = 'b';
   page.turns = [];

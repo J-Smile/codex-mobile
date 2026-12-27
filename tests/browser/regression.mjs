@@ -2386,13 +2386,25 @@ try {
           await reviewSheet.getByRole('button', { name: '返回审阅摘要' }).click();
           await reviewSheet.waitFor({ state: 'detached' });
         }
-        await review.getByRole('button', { name: '审阅上一轮' }).click();
+        const previousTurn = review.getByRole('button', { name: '审阅上一轮' });
+        const nextTurn = review.getByRole('button', { name: '审阅下一轮' });
+        async function reachReviewBoundary(button, reverse, key) {
+          await button.focus();
+          await page.keyboard.down('Enter');
+          await page.keyboard.down('Enter');
+          await page.keyboard.up('Enter');
+          assert.ok(await button.evaluate(node => document.activeElement === node), '翻到首尾后焦点留在原按钮');
+          assert.equal(await button.getAttribute('aria-disabled'), 'true', '长按 Enter 不反向切轮');
+          await page.keyboard.press(key);
+          assert.ok(await reverse.evaluate(node => document.activeElement === node), '可用键盘转到反向按钮');
+        }
+        await reachReviewBoundary(previousTurn, nextTurn, 'Tab');
         await review.getByText('命令与验证', { exact: false }).click();
         await page.getByRole('button', { name: '收起对话面板' }).click();
         await page.getByRole('button', { name: '展开对话面板' }).click();
         await review.getByText('前 1 轮').waitFor();
         await review.getByText('未记录退出码').waitFor();
-        await review.getByRole('button', { name: '审阅下一轮' }).click();
+        await reachReviewBoundary(nextTurn, previousTurn, 'Shift+Tab');
       }
       await activeProcess.locator('.tool-title.execution-sheen').waitFor();
       assert.equal(await activeProcess.locator(':scope > .activity-group.activity-running > .activity-toggle').count(), 0, '运行时去掉重复的顶部状态');
