@@ -447,7 +447,8 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
         <h1>Token 用量</h1>
         <select v-model="period" aria-label="用量时间范围" @change="changePeriod"><option value="today">今天</option><option value="7d">近 7 天</option><option value="30d">近 30 天</option><option value="all">全部时间</option></select>
         <button ref="refreshButton" class="icon-button" aria-label="刷新用量" :disabled="pending && !checkingUsage"
-          :aria-disabled="checkingUsage || undefined" @click="refreshUsage"><Refresh :class="{ 'is-spin': pending }" /></button>
+          :aria-disabled="checkingUsage || undefined"
+          @keydown.enter="$event.repeat && $event.preventDefault()" @click="refreshUsage"><Refresh :class="{ 'is-spin': pending }" /></button>
       </header>
       <div ref="scroller" class="usage-scroll">
         <div class="usage-context">
@@ -469,7 +470,8 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
         </div>
         <div v-if="failure" class="usage-message error-text" role="alert">
           <span>{{ failure }}<template v-if="currentData"> 已保留上次结果。</template></span>
-          <button ref="retryButton" class="text-button" :aria-disabled="pending || undefined" @click="refreshUsage">重试</button>
+          <button ref="retryButton" class="text-button" :aria-disabled="pending || undefined"
+            @keydown.enter="$event.repeat && $event.preventDefault()" @click="refreshUsage">重试</button>
         </div>
         <p v-if="stale" class="usage-message" role="status">{{ pending || searchPending ? '正在读取新筛选，以下仍为上次结果。' : '新筛选未更新，以下仍为上次结果。' }}</p>
         <p v-if="(pending || searchPending) && !currentData && !failure" class="usage-empty usage-loading" role="status"><Loading class="is-spin" />正在读取用量…</p>
@@ -536,7 +538,8 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
           <div v-if="selectedDate" class="usage-chart-caption"><span>{{ selectedDate }}</span><button class="text-button" @click="selectDate(selectedDate)">查看整段时间</button></div>
           <div v-if="listHasUpdates && !stale && (hasMultiplePages || !listLoading)" class="usage-message" role="status">
             <span>用量有更新，当前列表已保留。</span>
-            <button class="text-button" :disabled="pending && !checkingUsage" :aria-disabled="checkingUsage || undefined" @click="refreshUsage">刷新列表</button>
+            <button class="text-button" :disabled="pending && !checkingUsage" :aria-disabled="checkingUsage || undefined"
+              @keydown.enter="$event.repeat && $event.preventDefault()" @click="refreshUsage">刷新列表</button>
           </div>
           <ul class="usage-thread-list" v-memo="[entries]">
             <li v-for="entry in entries" :key="entry.threadId" v-memo="[entry.title, entry.lastRecordedAt, entry.metrics?.totalTokens]">
