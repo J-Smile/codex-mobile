@@ -1392,18 +1392,76 @@ try {
       await editor.fill('保留当前编辑内容');
       const save = page.getByRole('button', { name: '保存', exact: true });
       const copy = page.getByRole('button', { name: '复制修改', exact: true });
+      // 首次拒绝写入，第二次成功。只记录当前页面尝试复制的合成稿件。
+      const clipboardWrites = await page.evaluateHandle(() => {
+        const writes = [];
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+          async writeText(text) {
+            writes.push(text);
+            if (writes.length === 1) throw new DOMException('合成复制失败', 'NotAllowedError');
+          },
+        } });
+        return writes;
+      });
       const queueCalls = () => state.calls.filter(call => call.path.endsWith('/queue'));
       const beforeEdit = queueCalls().length;
       capabilities.queueEdit = false;
       publish();
       await copy.click();
-      await page.getByText(/已复制修改|请手动复制选中的文字/).waitFor();
+      await page.getByText('请手动复制选中的文字', { exact: true }).waitFor();
+      const manualCopy = page.getByRole('textbox', { name: '手动复制的完整修改', exact: true });
+      assert.ok(await manualCopy.evaluate(field => field.readOnly && field === document.activeElement
+        && field.selectionStart === 0 && field.selectionEnd === field.value.length), '手动复制时聚焦并选中整份只读稿');
+      assert.equal(await manualCopy.inputValue(), reference + '保留当前编辑内容');
       assert.equal(await editor.inputValue(), '保留当前编辑内容');
       assert.ok(await save.isDisabled(), '编辑权限撤销后只能保留或复制本地修改');
       capabilities.queueEdit = true;
       publish();
       await copy.waitFor({ state: 'hidden' });
+      await manualCopy.waitFor({ state: 'detached' });
       assert.ok(await save.isEnabled(), '同版恢复后允许手动保存');
+      const originalQueue = state.queue;
+      const removedNotice = page.getByText('消息已执行或移除', { exact: true });
+      state.queue = null;
+      state.queueError = '暂时无法读取待执行队列';
+      publish();
+      const queueError = page.getByRole('alert').filter({ hasText: state.queueError });
+      await queueError.waitFor();
+      assert.equal(await removedNotice.count(), 0, '暂缺快照不能判定原消息已执行或移除');
+      assert.ok(await copy.isEnabled());
+      assert.ok(await save.isDisabled());
+      // 模拟无 Clipboard API 的局域网页面。只拦截复制命令，让浏览器实际处理弹窗焦点和选区。
+      const readSelections = await page.evaluateHandle(() => {
+        const clipboard = navigator.clipboard;
+        const selections = [];
+        Object.defineProperty(navigator, 'clipboard', { value: undefined });
+        document.execCommand = command => {
+          const field = document.activeElement;
+          if (command !== 'copy' || !(field instanceof HTMLTextAreaElement)) return false;
+          selections.push({ field, text: field.value.slice(field.selectionStart, field.selectionEnd) });
+          return true;
+        };
+        return () => {
+          delete document.execCommand;
+          Object.defineProperty(navigator, 'clipboard', { value: clipboard });
+          return selections.map(({ field, text }) => ({ text, removed: !field.isConnected }));
+        };
+      });
+      await copy.press('Enter');
+      const copiedNotice = page.getByText('已复制修改', { exact: true });
+      await copiedNotice.waitFor();
+      assert.deepEqual(await readSelections.evaluate(read => read()), [{ text: reference + '保留当前编辑内容', removed: true }]);
+      await readSelections.dispose();
+      assert.ok(await copy.evaluate(button => document.activeElement === button), '临时框移除后回焦复制按钮');
+      assert.equal(await editor.inputValue(), '保留当前编辑内容');
+      state.queue = originalQueue;
+      state.queueError = null;
+      publish();
+      await queueError.waitFor({ state: 'detached' });
+      await copy.waitFor({ state: 'hidden' });
+      await copiedNotice.waitFor({ state: 'detached' });
+      assert.ok(await save.isEnabled(), '同版快照恢复后无需重新确认');
+      assert.equal(await editor.inputValue(), '保留当前编辑内容');
       state.queue.messages.push({ id: 'new-row', prompt: '另一条消息', status: 'queued' });
       state.queue.revision = 'details-2'; publish();
       const recover = page.getByRole('button', { name: '保留输入，继续编辑', exact: true });
@@ -1411,7 +1469,7 @@ try {
       assert.equal(await editor.inputValue(), '保留当前编辑内容');
       assert.ok(await save.isDisabled(), '换版后需再次确认');
       await recover.click();
-      assert.equal(queueCalls().length, beforeEdit, '撤权、复制、恢复和采用新版都不额外读写队列');
+      assert.equal(queueCalls().length, beforeEdit, '撤权、复制、快照暂缺与恢复、采用新版都不额外读写队列');
       await save.click();
       await editor.waitFor({ state: 'hidden' });
       assert.equal(state.queue.messages[0].prompt, reference + '保留当前编辑内容');
@@ -1423,9 +1481,12 @@ try {
       await page.getByRole('menuitem', { name: '编辑消息', exact: true }).click();
       await editor.fill('目标消失也保留可复制文字');
       state.queue.messages.shift(); state.queue.revision = 'details-3'; publish();
-      await page.getByText('消息已执行或移除', { exact: true }).waitFor();
+      await removedNotice.waitFor();
       await copy.click();
-      await page.getByText(/已复制修改|请手动复制选中的文字/).waitFor();
+      await copiedNotice.waitFor();
+      assert.deepEqual(await clipboardWrites.jsonValue(), [
+        reference + '保留当前编辑内容', reference + '目标消失也保留可复制文字',
+      ], '撤权和原消息移除后都只复制一次，引用始终在正文之前');
       assert.equal(await editor.inputValue(), '目标消失也保留可复制文字');
       assert.ok(await save.isDisabled());
       await page.getByRole('button', { name: '取消', exact: true }).click();
