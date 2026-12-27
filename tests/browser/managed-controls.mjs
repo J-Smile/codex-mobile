@@ -31,6 +31,12 @@ function publish() {
   for (const [stream, id] of state.streams) stream.write('event: snapshot\ndata: ' + JSON.stringify(snapshot(id)) + '\n\n');
 }
 
+function focusedAndReachable(element) {
+  const rect = element.getBoundingClientRect();
+  return document.activeElement === element
+    && element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+}
+
 async function checkSettingsRetry(page, desktop) {
   const fail = route => route.fulfill({ status: 503, json: { message: '合成设置请求失败' } });
   const settings = '**/api/threads/' + thread.id + '/settings';
@@ -2298,6 +2304,11 @@ try {
       await page.route(origin + '/api/images', route => {
         uploads += 1;
         if (uploads === 1) return route.fulfill({ status: 503, json: { message: '合成图片上传失败' } });
+        if (uploads > 2) {
+          const id = String(uploads).padStart(32, '0') + '.png';
+          return route.fulfill({ json: { id, name: decodeURIComponent(route.request().headers()['x-file-name']),
+            type: 'image/png', size: image.length, url: '/api/images/' + id } });
+        }
         return route.continue();
       });
       await field.fill('原聊天附图');
@@ -2334,6 +2345,25 @@ try {
       assert.equal(await alert.innerText(), selectionError, '原聊天重试成功不清除子对话的提示');
       assert.equal(await page.locator('.draft-image').count(), 0);
       assert.equal(uploads, 2, '手动重试只增加一次上传');
+      if (mobile && viewport.width === phone.width) {
+        await field.focus();
+        await page.setViewportSize({ width: viewport.width, height: 240 });
+        await page.locator('.composer-region.keyboard-open').waitFor();
+        await field.evaluate((element, png) => {
+          const clipboardData = new DataTransfer();
+          for (let i = 0; i < 5; i++) {
+            clipboardData.items.add(new File([new Uint8Array(png)], `paste-${i}.png`, { type: 'image/png' }));
+          }
+          element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+        }, [...image]);
+        await page.locator('.draft-image .note-image:enabled').nth(4).waitFor();
+        assert.equal(uploads, 7, '一批五张图各上传一次');
+        assert.ok(await field.evaluate(element => element.closest('.composer-content').scrollTop > 0), '输入区已滚过部分缩略图');
+        assert.ok(await field.evaluate(focusedAndReachable), '多行缩略图出现后普通输入框仍持焦且可点击');
+        await page.keyboard.press('End');
+        await page.keyboard.insertText('继续');
+        assert.equal(await field.innerText(), '子对话仅文字继续');
+      }
       assert.equal(state.calls.slice(start).filter(call => call.method === 'POST' &&
         (call.path.endsWith('/messages') || call.path.endsWith('/queue') || call.path === '/api/threads')).length, 0);
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }

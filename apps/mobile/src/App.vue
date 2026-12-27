@@ -1939,6 +1939,12 @@ function resizeComposer() {
 
 watch([draftKey, draftText, view, () => interactionState.value.expanded], () => { void nextTick(resizeComposer); });
 
+// 新缩略图排在正文上方，短屏上只跟随仍在编辑的输入框。
+watch(() => draftImages.value.length, (count, previous) => {
+  const field = composer.value?.element;
+  if (count > previous && field?.matches(':focus')) field.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}, { flush: 'post' });
+
 watch([scroller, selectedId], ([element], _, cleanup) => {
   const content = element?.firstElementChild;
   if (!content) return;
