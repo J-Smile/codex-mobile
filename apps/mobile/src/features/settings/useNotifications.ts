@@ -93,7 +93,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
     statusRequest = undefined;
   }
 
-  function refreshStatus(reset = false, observed?: { manager: PushManager; subscription: PushSubscriptionJSON }) {
+  function refreshStatus(reset = false, observed?: { manager: PushManager; subscription: PushSubscriptionJSON | undefined }) {
     if (reset) {
       knownSubscription = undefined;
       busy.value = false;
@@ -103,6 +103,11 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
     }
     if (disposed || !supported || !authenticated() || (typeof document !== 'undefined' && document.hidden)) return;
     if (statusRequest) return statusRequest.pending;
+    // 操作回执后已确认订阅消失，前台直接关闭，不再查一次注册和订阅。
+    if (observed && !observed.subscription) {
+      enabled.value = false;
+      return;
+    }
     if (enabled.value === undefined) busy.value = true;
     const controller = new AbortController();
     const epoch = statusEpoch;
@@ -233,7 +238,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
     if (!isCurrentLogin(login)) return false;
     const current = latest?.toJSON();
     if (sameSubscription(knownSubscription, current)) return true;
-    refreshStatus(true, current && { manager, subscription: current });
+    refreshStatus(true, { manager, subscription: current });
     return false;
   }
 

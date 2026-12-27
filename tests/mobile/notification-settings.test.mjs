@@ -1195,7 +1195,48 @@ for (const operation of ['subscribe', 'unsubscribe', 'test']) {
     assert.equal(f.busy.value, false);
     assert.equal(f.error.value, '');
   });
+
+  test(`${operation} 回执前浏览器清空订阅，前台复查后直接关闭，不重复读取`, async t => {
+    const { page: f, action, delivery } = await startPendingAction(t, operation);
+    f.setHidden(true);
+    f.setSubscription(null);
+    f.setHidden(false);
+    delivery.resolve();
+    await action;
+    await setImmediate();
+    assert.equal(f.registrationScopes.length, 2);
+    assert.equal(f.subscriptionReads(), 4);
+    assert.deepEqual(f.calls.map(([url]) => url), ['/api/notifications/status', '/api/notifications/' + operation]);
+    assert.equal(f.removed(), 0);
+    assert.equal(f.enabled.value, false);
+    assert.equal(f.busy.value, false);
+    assert.equal(f.error.value, '');
+    assert.equal(f.notice.value, '');
+  });
 }
+
+test('测试通知回执在后台确认订阅消失，回前台仍重新核对新订阅', async t => {
+  const { page: f, action, delivery } = await startPendingAction(t, 'test');
+  f.setHidden(true);
+  f.setSubscription(null);
+  delivery.resolve();
+  await action;
+  assert.equal(f.enabled.value, undefined);
+  assert.equal(f.busy.value, false);
+  assert.equal(f.notice.value, '');
+
+  f.setSubscription('https://web.push.apple.com/replacement');
+  f.setHidden(false);
+  await setImmediate();
+  assert.equal(f.busy.value, true);
+  assert.equal(f.calls.length, 3);
+  assert.deepEqual(f.calls[2], ['/api/notifications/status', { subscription: f.getSubscription().toJSON() }]);
+  f.statusWaiters[1].resolve({ enabled: true, error: '' });
+  await setImmediate();
+  assert.equal(f.enabled.value, true);
+  assert.equal(f.busy.value, false);
+  assert.equal(f.notice.value, '');
+});
 
 for (const operation of ['subscribe', 'unsubscribe', 'test']) {
   test(`${operation} 成功后复查浏览器订阅异常，只补查状态且不重复操作`, async t => {
