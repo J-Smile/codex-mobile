@@ -1246,12 +1246,15 @@ impl Bridge {
         Ok(response)
     }
     async fn enrich(&self, id: &str, mut snapshot: Value, view: &LiveView) -> Value {
-        snapshot["capabilities"] = self.session.capabilities();
         if let Ok(metadata) = self.history.metadata(id, false) {
             for field in ["archived", "pinnedIndex", "isUnread", "threadSource"] {
                 snapshot["thread"][field] = metadata[field].clone();
             }
         }
+        self.finish_snapshot(id, snapshot, view).await
+    }
+    async fn finish_snapshot(&self, id: &str, mut snapshot: Value, view: &LiveView) -> Value {
+        snapshot["capabilities"] = self.session.capabilities();
         if snapshot["syncMode"] == "desktop-poll" {
             for capability in [
                 "interrupt",
@@ -1417,7 +1420,13 @@ impl Bridge {
             page
         };
         if capabilities["readLive"] != true {
-            let mut initial = self.enrich(id, history, &LiveView::default()).await;
+            let view = LiveView::default();
+            // 刚取的历史页已含本次元数据。历史缺失时回退的桌面快照仍需刷新。
+            let mut initial = if history["connection"] == "history" {
+                self.finish_snapshot(id, history, &view).await
+            } else {
+                self.enrich(id, history, &view).await
+            };
             if parts {
                 crate::state::defer_snapshot(&mut initial, None);
             }
@@ -1440,7 +1449,7 @@ impl Bridge {
                             if this.session.capabilities()["readLive"] == true { break; }
                             match if item_window { this.history.item_page(&thread, None) } else { this.history.page(&thread, None, 5) } {
                                 Ok(page) => {
-                                    let mut snapshot = this.enrich(&thread, page, &LiveView::default()).await;
+                                    let mut snapshot = this.finish_snapshot(&thread, page, &view).await;
                                     snapshot["connection"] = json!("history");
                                     if parts { crate::state::defer_snapshot(&mut snapshot, Some(&previous)); }
                                     if let Ok(files) = this.history.changed_files(&thread) { snapshot["changedFileCount"] = json!(files.len()); }
@@ -2303,6 +2312,87 @@ mod stream_tests {
         assert_eq!(serde_json::from_str::<Value>(&joined).unwrap(), original);
         assert_eq!(event("snapshot", &original).parts(false).count(), 1);
         assert_eq!(event("heartbeat", &json!({})).parts(true).count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_stream_reads_metadata_once_per_page_after_route_check() {
+        for (uri, item_window) in [
+            ("/api/threads/other/events", false),
+            ("/api/events?scope=thread&threadId=other&items=1", true),
+        ] {
+            let f = crate::test_support::Fixture::new();
+            let app = Bridge::open(f.paths.clone(), ServiceConfig::default(), false).unwrap();
+            let home = &f.paths.codex_home;
+            let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+            let rollout = home.join("other.jsonl");
+            std::fs::write(
+                &rollout,
+                r#"{"type":"turn_context","payload":{"collaboration_mode":{"mode":"plan"}}}"#,
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE threads SET rollout_path=? WHERE id='other'",
+                [rollout.to_str().unwrap()],
+            )
+            .unwrap();
+            let token = app.native_workspace_session(None).await.unwrap().unwrap();
+            let request = Request::get(uri)
+                .header("cookie", format!("cm_session={token}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.route(request, None).await.unwrap();
+            let mut stream = response.into_body().into_data_stream();
+            for refresh in [false, true] {
+                if refresh {
+                    db.execute_batch(
+                        "UPDATE threads SET archived=1,thread_source='agent_created_thread' WHERE id='other';
+                         INSERT INTO thread_read_receipts VALUES ('other','turn','r1','turn');",
+                    )
+                    .unwrap();
+                    std::fs::write(
+                        home.join(".codex-global-state.json"),
+                        json!({
+                            "local-projects":{"A":{"name":"项目","rootPaths":["/fixture/project"]}},
+                            "thread-project-assignments":{"other":{"projectKind":"local","projectId":"A"}},
+                            "pinned-thread-ids":["chat","other"]
+                        }).to_string(),
+                    )
+                    .unwrap();
+                }
+                let frame = tokio::time::timeout(Duration::from_secs(6), stream.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let data = std::str::from_utf8(&frame)
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap();
+                let snapshot: Value = serde_json::from_str(data).unwrap();
+                assert_eq!(snapshot["connection"], "history");
+                assert_eq!(snapshot["capabilities"]["send"], false);
+                assert_eq!(snapshot["itemWindow"] == true, item_window);
+                let thread = &snapshot["thread"];
+                assert_eq!(thread["mode"], "plan");
+                assert_eq!(thread["archived"], refresh);
+                assert_eq!(thread["isUnread"], refresh);
+                if refresh {
+                    assert_eq!(thread["threadSource"], "agent_created_thread");
+                    assert_eq!(thread["projectId"], "A");
+                    assert_eq!(thread["pinnedIndex"], 2);
+                } else {
+                    assert_eq!(thread["threadSource"], "user");
+                    assert_eq!(thread.get("pinnedIndex"), Some(&Value::Null));
+                }
+                // 首订含路由校验一次、取页一次，此后每轮取页只增加一次读取。
+                assert_eq!(
+                    app.history.metadata_reads.load(Ordering::Relaxed),
+                    if refresh { 3 } else { 2 }
+                );
+            }
+            app.streams.cancel();
+        }
     }
 
     #[test]
