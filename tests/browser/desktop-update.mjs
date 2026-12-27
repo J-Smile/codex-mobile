@@ -920,6 +920,7 @@ try {
   assert.equal(await statusCount(), beforeTitleResize, '恢复宽窗不增加宿主状态读取');
   results.push({ id: 'HOST-066', scenario: 'settings-title-focus-resize-preserves-visible-focus-scroll-and-status-reads', status: 'passed' });
 
+  await settings.setViewportSize({ width: 320, height: 640 });
   await settings.locator('#open-home').click();
   await settings.locator('#link-phone').click();
   await settings.locator('#copy-relay:enabled').waitFor();
