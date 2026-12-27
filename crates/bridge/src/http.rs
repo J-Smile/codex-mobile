@@ -1972,7 +1972,15 @@ impl ViewEvent {
         }
     }
 
-    fn parts(self, enabled: bool) -> impl Iterator<Item = Event> {
+    fn parts(mut self, enabled: bool) -> impl Iterator<Item = Event> {
+        #[derive(serde::Serialize)]
+        struct Part<'a> {
+            event: &'a str,
+            index: usize,
+            last: bool,
+            data: &'a str,
+        }
+
         let split = enabled && self.data.len() > 15 * 1024;
         let mut offset = 0;
         let mut index = 0;
@@ -1997,12 +2005,18 @@ impl ViewEvent {
                     end += character.len_utf8();
                 }
                 let last = end == self.data.len();
-                let data = json!({"event":self.name,"index":index,"last":last,"data":&self.data[offset..end]}).to_string();
+                let part = Part {
+                    event: &self.name,
+                    index,
+                    last,
+                    data: &self.data[offset..end],
+                };
+                let data = serde_json::to_string(&part).unwrap();
                 offset = end;
                 index += 1;
                 ("event-part", data, last)
             } else {
-                (self.name.as_str(), self.data.clone(), true)
+                (self.name.as_str(), std::mem::take(&mut self.data), true)
             };
             finished = last;
             let event = Event::default().event(name).data(data);
