@@ -10,7 +10,7 @@ const emit = defineEmits<{ close: []; 'after-close': []; changed: [value: { thre
 const capabilityByAction = { rename: 'threadRename', pin: 'threadPin', read: 'threadReadState', archive: 'threadArchive', delete: 'threadDelete' };
 type Action = keyof typeof capabilityByAction;
 const titleId = useId();
-// 从列表关闭时父级会立即切回当前聊天，面板离场仍展示原目标。
+// 父级在关闭时停止传值，面板离场期间保留关闭前的目标和提醒。
 const target = shallowRef<DesktopThread | null>(null);
 const pendingText = ref<string>();
 watchEffect(() => {

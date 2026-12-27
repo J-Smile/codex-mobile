@@ -269,7 +269,7 @@ function finishSearchClose() {
 }
 const managementTarget = shallowRef<DesktopThread | null>(null);
 const managementCatalog = shallowRef<ThreadCatalog>();
-const managementThread = computed(() => managementTarget.value ?? selectedThread.value);
+const managementThread = computed(() => managementOpen.value ? managementTarget.value ?? selectedThread.value : null);
 watch(() => managementCatalog.value?.threads.value, threads => {
   const id = managementTarget.value?.id;
   if (!id || !threads) return;
@@ -580,6 +580,7 @@ function recentQuestion(threadId: string) {
   }
 }
 const managementPending = computed(() => {
+  if (!managementOpen.value) return '';
   const id = managementTarget.value?.id || selectedId.value;
   const items: string[] = [];
   if (id === selectedId.value && view.value === 'chat') {
@@ -795,7 +796,7 @@ async function createGoal(input: GoalInput, onCreated: (threadId: string) => voi
 }
 
 function managedThread(result: { threadId: string; title?: string; pinned?: boolean; read?: boolean; archived?: boolean; deleted?: boolean }) {
-  const target = managementOpen.value ? managementThread.value : null;
+  const target = managementThread.value;
   const changes: Partial<DesktopThread> = {};
   if (result.archived !== undefined) changes.archived = result.archived;
   if (result.deleted || result.archived !== undefined) removeCatalogThread(result.threadId);

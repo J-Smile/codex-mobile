@@ -642,17 +642,83 @@ test('切换菜单复用审阅请求，换卡、撤权与聊天切换按当前�
   assert.deepEqual(app.reviewRequests.value, []);
 });
 
-test('管理已返回列表的聊天以当前目录为准，仍在聊天内时保留任务和待回复提示', t => {
+test('管理关闭时跳过待回复检查，重开读取最新聊天和提醒，返回列表后以当前目录为准', t => {
   const app = fixture(t, assert.fail);
-  app.interactionReplies.value = { threadId: 'child', pending: [{}] };
+  let pendingReads = 0;
+  app.interactionReplies.value = {
+    threadId: 'child',
+    get pending() {
+      pendingReads++;
+      return [{}];
+    },
+  };
   app.queueState.value = { messages: [{}] };
   app.normalCatalog.statuses.value = new Map([['child', '待审批']]);
+  assert.equal(app.managementThread.value, null);
+  assert.equal(app.managementPending.value, '');
+  assert.equal(pendingReads, 0);
+  app.openManagement();
   assert.equal(app.managementThread.value, app.selectedThread.value);
   assert.equal(app.managementPending.value, '有待处理请求、队列中还有消息');
+  assert.equal(pendingReads, 1);
+  app.closeManagement();
+  app.queueState.value = { messages: [] };
+  app.selectedThread.value = { id: 'child', title: '更新后的标题' };
+  assert.equal(app.managementThread.value, null);
+  assert.equal(app.managementPending.value, '');
+  assert.equal(pendingReads, 1);
+  app.openManagement();
+  assert.equal(app.managementThread.value.title, '更新后的标题');
+  assert.equal(app.managementPending.value, '有待处理请求');
+  assert.equal(pendingReads, 2);
+  app.closeManagement();
   app.openProjects();
   app.manageFromList({ id: 'child', title: '列表行' }, assert.fail);
   assert.equal(app.managementPending.value, '待审批');
 });
+
+for (const queueFirst of [true, false]) {
+  test(`A→B→A 后从正文重开管理，目录先更新时只显示 A 分批到达的提醒（${queueFirst ? '队列先到' : '待处理先到'}）`, async t => {
+    const app = fixture(t, assert.fail);
+    const a = { id: 'child', title: '聊天 A' };
+    const b = { id: 'other', title: '聊天 B' };
+    app.threads.value = [a, b];
+    app.interactionReplies.value = { threadId: a.id, pending: [{ id: 'previous' }] };
+    app.openManagement();
+    assert.equal(app.managementPending.value, '有待处理请求');
+    app.closeManagement();
+    app.openProjects();
+    await nextTick();
+    app.openThread(b);
+    await nextTick();
+    assert.equal(app.selectedId.value, b.id);
+    app.interactionReplies.value = { threadId: b.id, pending: [{ id: 'b-request' }] };
+
+    app.openProjects();
+    await nextTick();
+    app.normalCatalog.statuses.value = new Map([[a.id, '待回答']]);
+    app.openThread(a);
+    await nextTick();
+    app.openManagement();
+    assert.equal(app.managementThread.value.id, a.id);
+    assert.equal(app.managementPending.value, '', '目录提醒和 B 的待处理请求都不能填入 A 的正文');
+
+    // 只模拟当前正文的两个输入，夹具不运行队列读取和待处理面板的同步。
+    const setQueue = present => { app.queueState.value = { messages: present ? [{ id: 'a-message' }] : [] }; };
+    const setRequests = present => { app.interactionReplies.value = { threadId: a.id, pending: present ? [{ id: 'a-request' }] : [] }; };
+    const [first, second] = queueFirst ? [setQueue, setRequests] : [setRequests, setQueue];
+    first(true);
+    assert.equal(app.managementPending.value, queueFirst ? '队列中还有消息' : '有待处理请求');
+    second(true);
+    assert.equal(app.managementPending.value, '有待处理请求、队列中还有消息');
+    app.normalCatalog.statuses.value = new Map([[a.id, '待审批']]);
+    assert.equal(app.managementPending.value, '有待处理请求、队列中还有消息');
+    first(false);
+    assert.equal(app.managementPending.value, queueFirst ? '有待处理请求' : '队列中还有消息');
+    second(false);
+    assert.equal(app.managementPending.value, '', '正文提醒清空后不回退到目录状态');
+  });
+}
 
 test('切换归档后键盘焦点随按钮往返，不覆盖切换中已转移的焦点或项目筛选', async t => {
   const app = fixture(t, assert.fail);
