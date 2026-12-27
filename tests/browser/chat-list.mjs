@@ -163,13 +163,13 @@ const server = http.createServer((request, response) => {
       state.windows.push({ limit, projectId, unassigned, archived, query, rows: entries.length });
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       const current = state;
-      const publishCatalog = (success = true) => {
+      const publishCatalog = (success = true, snapshot = entries) => {
         if (response.destroyed) return;
-        if (!success) return response.write('event: scope-error\ndata: {"message":"暂时无法搜索"}\n\n');
+        if (!success) return response.write('event: scope-error\ndata: ' + JSON.stringify({ message: query ? '暂时无法搜索' : '暂时无法加载更早聊天' }) + '\n\n');
         // 仅用于跨组件回焦夹具，模拟管理操作后的搜索快照移除原行。
         const visibleEntries = query && current.removedSearchId
-          ? entries.filter(row => row.id !== current.removedSearchId)
-          : entries;
+          ? snapshot.filter(row => row.id !== current.removedSearchId)
+          : snapshot;
         const threads = visibleEntries.map(row => ({
           ...row, pinnedIndex: row.id === current.pinnedId ? 1 : undefined,
           status: row.id === 'fixture-2' ? { type: 'active', activeFlags: current.waitingFlags } : row.status,
@@ -177,7 +177,8 @@ const server = http.createServer((request, response) => {
         response.write('event: scope\ndata: ' + JSON.stringify({ scope: 'catalog', epoch: 'list-fixture', revision: ++current.revision, mode: 'snapshot', data: { threads, nextCursor: matches.length > limit && visibleEntries.length ? 'next' : null, projects, capabilities } }) + '\n\n');
       };
       current.publishCatalog = publishCatalog;
-      if (query && current.searchGate) current.searchGate.promise.then(publishCatalog);
+      const gate = query ? current.searchGate : current.pageGate;
+      if (gate) gate.promise.then(publishCatalog);
       else publishCatalog();
       const timer = setInterval(() => response.write('event: heartbeat\ndata: {}\n\n'), 15_000);
       request.on('close', () => clearInterval(timer)); return;
@@ -246,6 +247,9 @@ try {
       const list = page.locator('.navigation-pane .browser-list');
       const firstRow = list.locator('.browser-thread').first();
       const focusedRow = list.locator('.browser-thread:focus');
+      const statusBar = page.locator('.navigation-pane .catalog-status-bar');
+      const applyOrder = statusBar.locator('.catalog-update');
+      const archiveLabel = statusBar.getByText('已归档', { exact: true });
       const management = page.getByRole('dialog', { name: '管理聊天' });
       // dialog 关闭后立即退出可访问树，内容卸载才能说明业务回焦已开始。
       const managementContent = page.locator('dialog .thread-management');
@@ -263,6 +267,107 @@ try {
         await page.keyboard.press('Escape');
         await managementContent.waitFor({ state: 'detached' });
         await checkFocusedRow(source, thread.title);
+      }
+      async function checkPagingRetry(list, input) {
+        const before = state.windows.length;
+        const { rows: loaded, query } = state.windows.at(-1);
+        const matches = rows.filter(row => row.title.includes(query));
+        const last = matches[loaded - 1].title;
+        const scrollTop = () => list.evaluate(el => el.scrollTop);
+        const gate = query ? 'searchGate' : 'pageGate';
+        async function checkRetryFocus() {
+          if (input) assert.ok(await input.evaluate(el => document.activeElement === el), '同词补页重试回到搜索框');
+          else await checkFocusedRow(list, last);
+        }
+        if (input) {
+          await page.keyboard.press('ArrowDown');
+          await checkFocusedRow(list, matches[0].title);
+        }
+        state[gate] = Promise.withResolvers();
+        await page.keyboard.press('End');
+        await checkFocusedRow(list, last);
+        const top = await scrollTop();
+        assert.ok(top > 0);
+        state[gate].resolve(false);
+        const retry = list.getByRole('button', { name: '重试', exact: true });
+        await retry.waitFor();
+        await checkFocusedRow(list, last);
+        assert.equal(await scrollTop(), top, '补页失败不移动原末行');
+        await page.keyboard.press('Tab');
+        assert.ok(await retry.evaluate(button => {
+          const box = button.getBoundingClientRect();
+          return document.activeElement === button && button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+        }), '末行按 Tab 到达可见的重试按钮');
+
+        state[gate] = Promise.withResolvers();
+        await page.keyboard.press(desktop ? 'Space' : 'Enter');
+        await retry.waitFor({ state: 'detached' });
+        await checkRetryFocus();
+        const retryTop = await scrollTop();
+        assert.ok(retryTop > 0, '重试等待期间不回顶');
+        const nextRow = list.locator('[data-row-index="' + loaded + '"]');
+        if (entry === 'pc') {
+          // 普通网页上先往回读一行，重试快照同时把首条聊天置顶。
+          await page.keyboard.press('ArrowUp');
+          const previous = matches[loaded - 2].title;
+          await checkFocusedRow(list, previous);
+          const readingTop = await scrollTop();
+          state.pinnedId = matches[0].id;
+          state[gate].resolve(true);
+          await applyOrder.waitFor();
+          await checkFocusedRow(list, previous);
+          assert.equal(await focusedRow.getAttribute('data-row-index'), String(loaded - 2), '延后插入置顶标题，不推移原行');
+          assert.equal(await nextRow.locator('.thread-title').textContent(), matches[loaded].title, '暂缓重排期间已接上新页');
+          assert.equal(await scrollTop(), readingTop, '扩窗时保留用户继续阅读的位置');
+          state.pinnedId = undefined;
+          state.publishCatalog();
+          await applyOrder.waitFor({ state: 'detached' });
+          await checkFocusedRow(list, previous);
+          await page.keyboard.press('ArrowDown');
+        } else state[gate].resolve(true);
+        await nextRow.waitFor({ state: 'attached' });
+        state[gate] = undefined;
+        await checkRetryFocus();
+        assert.equal(await scrollTop(), retryTop, '补页成功后保留回焦时的阅读位置');
+        await page.keyboard.press('ArrowDown');
+        await checkFocusedRow(list, matches[input ? 0 : loaded].title);
+        if (input) {
+          await page.keyboard.press('ArrowUp');
+          await checkRetryFocus();
+          assert.equal(await input.inputValue(), query);
+        }
+        const attempts = state.windows.slice(before);
+        assert.deepEqual(attempts.map(entry => entry.limit), [loaded + 50, loaded + 50], '触底和手动重试各订阅一次同一窗口');
+        assert.ok(attempts.every(entry => entry.query === query && !entry.projectId && !entry.unassigned && !entry.archived), '补页和重试保留查询与全部项目范围');
+      }
+      async function checkPagingFromFooter() {
+        const before = state.windows.length;
+        const loaded = state.windows.at(-1).rows;
+        await page.locator('.navigation-footer').getByRole('button').first().focus();
+        await page.keyboard.press('Shift+Tab');
+        // 让浏览器自己滚到“继续查看”，不点击按钮，也不主动滚动列表。
+        await list.locator('[data-row-index="' + loaded + '"]').waitFor({ state: 'attached' });
+        await checkFocusedRow(list, rows[loaded - 1].title);
+        await page.keyboard.press('ArrowDown');
+        await checkFocusedRow(list, rows[loaded].title);
+        assert.deepEqual(state.windows.slice(before).map(entry => entry.limit), [loaded + 50], '从页脚反向进入列表只补一次');
+      }
+      async function checkArchiveFocus() {
+        assert.equal(await applyOrder.count(), 0);
+        assert.ok(await archiveLabel.evaluate(el => el === document.activeElement), '焦点留在已归档状态文字');
+        assert.equal(await list.evaluate(el => el.scrollTop), 0);
+      }
+      async function checkEmptyArchive(nextButton) {
+        state.publishCatalog(true, []);
+        await list.getByText('没有已归档聊天', { exact: true }).waitFor();
+        await checkArchiveFocus();
+        await page.keyboard.press('Tab');
+        // 短屏没有列表操作时，浏览器可能先聚焦可滚动区域。
+        if (await list.evaluate(el => el === document.activeElement)) {
+          assert.ok(await list.evaluate(el => el.scrollHeight > el.clientHeight));
+          await page.keyboard.press('Tab');
+        }
+        assert.ok(await nextButton.evaluate(el => el === document.activeElement), 'Tab 能到达空归档的下一个操作');
       }
       if (entry === 'pc') {
         assert.equal(await page.locator('.desktop-workspace').count(), 0, '普通网页使用无参数入口');
@@ -282,6 +387,8 @@ try {
         await openManagement(rows[50], 'ContextMenu');
         await closeManagement(rows[50]);
         assert.deepEqual(state.windows.map(window => window.limit), [50, 100], '只有 End 触发一次补页');
+        await checkPagingRetry(list);
+        await checkPagingFromFooter();
 
         // 选择第二条，确保关闭嵌套管理后没有回到搜索框或第一条结果。
         const beforeSearch = state.windows.length;
@@ -326,9 +433,23 @@ try {
                 && element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
             }, safe), name + ' 应在安全区内且能点中');
           }
-          if (!archived) result.shortLandscape = { listHeight: listBox.height, firstRowHeight: firstBox.height, footerTop: footerBox.y };
+          if (!archived) {
+            result.shortLandscape = { listHeight: listBox.height, firstRowHeight: firstBox.height, footerTop: footerBox.y };
+            await firstRow.focus();
+            await checkPagingRetry(list);
+            await checkPagingFromFooter();
+          }
         }
         await page.screenshot({ path: path.join(output, 'chat-list-short-landscape.png') });
+        const beforeEmpty = state.windows.length;
+        await firstRow.focus();
+        state.publishCatalog(true, [archivedRows.at(-1)]);
+        await applyOrder.press('Enter');
+        await firstRow.getByText(archivedRows.at(-1).title, { exact: true }).waitFor();
+        await checkArchiveFocus();
+        await checkEmptyArchive(footer.getByRole('button', { name: 'Codex Token 用量', exact: true }));
+        assert.equal(await list.getByRole('button').count(), 0, '全部项目归档为空时无需切换范围');
+        assert.equal(state.windows.length, beforeEmpty, '短横屏归档清空和 Tab 导航不重新订阅');
         continue;
       }
       const waitingRow = page.locator('.navigation-pane .browser-thread').filter({has: page.getByText('隔离聊天 3', {exact:true})});
@@ -364,21 +485,37 @@ try {
       assert.equal(await waitingRow.locator('.thread-unread').isVisible(), !desktop);
       assert.equal(state.threadStreams, 0, '目录可以撤回等待状态，无需打开任何聊天');
       await waitingRow.focus();
+      if (viewport.width === 874) await list.evaluate(el => { el.scrollTop = 128; });
       const rowTop = (await waitingRow.boundingBox()).y;
-      const statusBar = page.locator('.navigation-pane .catalog-status-bar');
+      const activityLabel = statusBar.getByText('最近活动', { exact: true });
       const barHeight = (await statusBar.boundingBox()).height;
       state.pinnedId = rows[2].id;
       state.publishCatalog();
-      const applyOrder = page.locator('.navigation-pane .catalog-update');
       await applyOrder.waitFor();
       assert.equal((await applyOrder.boundingBox()).height, barHeight, '更新按钮占用原有状态栏');
       assert.equal(await waitingRow.evaluate(row => row === document.activeElement), true);
       assert.equal(await page.locator('.navigation-pane .pinned-heading').count(), 0);
       assert.ok(Math.abs((await waitingRow.boundingBox()).y - rowTop) <= 1, '置顶推送不挤动浏览中的行');
-      if (viewport.width === 874) await applyOrder.press('Enter');
-      else await applyOrder.click();
+      if (viewport.width === 874) {
+        await applyOrder.focus();
+        state.pinnedId = undefined;
+        state.publishCatalog();
+        await activityLabel.waitFor();
+        assert.ok(await activityLabel.evaluate(el => el === document.activeElement), '置顶撤回后焦点留在原状态区');
+        assert.equal(await list.evaluate(el => el.scrollTop), 128, '撤回更新不主动回顶');
+        state.pinnedId = rows[2].id;
+        state.publishCatalog();
+        await applyOrder.waitFor();
+        assert.ok(await applyOrder.evaluate(el => el === document.activeElement), '更新再次出现时接回状态文字上的焦点');
+        assert.equal(await list.evaluate(el => el.scrollTop), 128, '应用前保留原阅读位置');
+        await page.keyboard.press('Enter');
+      } else await applyOrder.click();
       const heading = page.locator('.navigation-pane .pinned-heading');
       await heading.waitFor();
+      assert.equal(await applyOrder.count(), 0);
+      assert.equal(await list.evaluate(el => el.scrollTop), 0, '应用后回到置顶分组开头');
+      assert.equal(await activityLabel.evaluate(el => el === document.activeElement), viewport.width === 874,
+        'Enter 应用后焦点留在状态文字，点击不主动回焦');
       assert.equal(await waitingRow.getAttribute('data-row-index'), '1');
       if (desktop) {
         await heading.click();
@@ -394,8 +531,15 @@ try {
       }
       state.pinnedId = undefined;
       state.publishCatalog();
-      if (desktop) await applyOrder.click();
+      if (desktop) await applyOrder.press('Space');
       await heading.waitFor({ state: 'detached' });
+      assert.equal(await waitingRow.getAttribute('data-row-index'), '2');
+      if (desktop || viewport.width === 874) {
+        assert.ok(await activityLabel.evaluate(el => el === document.activeElement), '取消置顶后仍能从状态区继续键盘操作');
+        await page.keyboard.press('Tab');
+        await checkFocusedRow(list, rows[0].title);
+      }
+      assert.equal(state.windows.length, 1, '置顶、取消置顶和键盘回焦共用首屏目录订阅');
       state.snapshotGate = Promise.withResolvers();
       await page.locator('.navigation-pane .browser-thread').first().click();
       await page.locator('.header-status').getByText('正在读取对话', { exact: true }).waitFor();
@@ -492,6 +636,7 @@ try {
       await dialog.getByText('正在搜索…', { exact: true }).waitFor({ state: 'hidden' });
       assert.equal(await resultsList.evaluate(element => element.scrollTop), 0, '等长新结果回到首行');
       assert.equal(await resultsList.locator('.thread-title').first().textContent(), '隔离聊天 2');
+      await checkPagingRetry(resultsList, input);
       state.searchGate = Promise.withResolvers();
       await input.fill('隔离聊天 451');
       await dialog.getByText('正在搜索…', { exact: true }).waitFor();
@@ -671,6 +816,8 @@ try {
       assert.deepEqual(state.windows.slice(beforePaging).map(entry => entry.limit), [100], '到达末行只扩页一次');
       assert.ok(state.windows.filter(window => !window.query && !window.projectId).every(window => window.limit <= 100), '滚动未要求的历史不继续预取');
       if (desktop) {
+        await checkPagingRetry(list);
+        await checkPagingFromFooter();
         // UI-043 直接检查焦点和边界，避免点击目标行时浏览器自动滚动掩盖定位偏差。
         async function checkListEnds(list, first, last) {
           await list.getByText(first, { exact: true }).waitFor();
@@ -704,6 +851,36 @@ try {
         await page.getByRole('button', { name: '已归档', exact: true }).click();
         await checkListEnds(list, '归档隔离聊天 457', '归档隔离聊天 500');
         assert.equal(await list.locator('time, .catalog-manage, small > span').count(), 0);
+
+        // 移除首尾两条，剩余内容仍超出一屏，避免把内容收短误判为主动回顶。
+        await page.keyboard.press('End');
+        await checkFocusedRow(list, archivedRows.at(-1).title);
+        const archiveEnd = await list.evaluate(el => el.scrollTop);
+        assert.ok(archiveEnd > 0);
+        state.publishCatalog(true, archivedRows.slice(1, -1));
+        await applyOrder.waitFor();
+        await checkFocusedRow(list, archivedRows.at(-1).title);
+        assert.equal(await list.evaluate(el => el.scrollTop), archiveEnd);
+        await applyOrder.press('Enter');
+        await firstRow.getByText(archivedRows[1].title, { exact: true }).waitFor();
+        assert.ok(await list.evaluate(el => el.scrollHeight > el.clientHeight));
+        await checkArchiveFocus();
+
+        // 焦点在状态区时被动清空，按 Tab 进入空项目的范围切换按钮。
+        await checkEmptyArchive(list.getByRole('button', { name: '查看全部项目', exact: true }));
+
+        // 焦点重回列表后再次暂缓。应用后被动补回首行，Tab 应进入新首行。
+        state.publishCatalog(true, [archivedRows[1]]);
+        await applyOrder.press('Space');
+        await firstRow.getByText(archivedRows[1].title, { exact: true }).waitFor();
+        await checkArchiveFocus();
+        state.publishCatalog();
+        await firstRow.getByText(archivedRows[0].title, { exact: true }).waitFor();
+        await checkArchiveFocus();
+        await page.keyboard.press('Tab');
+        await checkFocusedRow(list, archivedRows[0].title);
+        assert.equal(state.windows.length, archiveStart + 1, '归档连续变更和键盘应用沿用同一项目目录订阅');
+
         await page.getByRole('button', { name: '搜索归档聊天', exact: true }).click();
         const archiveSearch = page.getByRole('dialog', { name: '搜索归档聊天', exact: true });
         await composeSearch(archiveSearch, '归档隔离聊天');

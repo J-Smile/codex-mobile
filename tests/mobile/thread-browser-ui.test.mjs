@@ -121,6 +121,24 @@ test('应用更新回顶后立即核对浏览状态，不等待下一次滚动�
   assert.equal(browsing, true, '键盘仍在列表内时保留位置保护');
 });
 
+test('键盘应用更新后只接回随按钮卸载丢失的焦点', async t => {
+  const f = fixture(t, { archived: true });
+  const button = {};
+  const label = vue.markRaw({ focus(options) {
+    assert.equal(options.preventScroll, true);
+    document.activeElement = this;
+  } });
+  f.app.catalogStatus.value = label;
+  const filter = {};
+  for (const target of [document.body, filter]) {
+    document.activeElement = button;
+    const applied = f.app.applyUpdate({ currentTarget: button, detail: 0 });
+    document.activeElement = target;
+    await applied;
+    assert.equal(document.activeElement, target === document.body ? label : filter);
+  }
+});
+
 test('置顶与普通列表只显示一次，折叠不删除真实聊天数据', async t => {
   const f = fixture(t); f.catalog.threads.value = [{ id: 'pin', title: '置顶', pinnedIndex: 1 }, ...entries(3)]; await vue.nextTick();
   assert.equal(f.app.rows.value.filter(row => row?.id === 'pin').length, 1);
@@ -275,6 +293,39 @@ test('等长新结果和换词失败都回到首行，同词补页失败保留�
   f.catalog.error.value = '补页失败';
   await vue.nextTick();
   assert.equal(f.element.scrollTop, 640);
+});
+
+test('普通目录键盘重试补页回到原末行，点击、首屏重试和已移焦时不抢焦点', async t => {
+  const f = fixture(t);
+  await vue.nextTick();
+  const last = f.app.rows.value.length - 1;
+  const retry = {};
+  const filter = {};
+  const requests = [];
+  f.element.clientHeight = 80;
+  f.element.querySelector = selector => rowButton(Number(selector.match(/\d+/)[0]));
+  f.catalog.retryFromStart = vue.ref(false);
+  f.catalog.load = reset => {
+    requests.push(reset);
+    f.catalog.loading.value = true;
+    f.catalog.error.value = '';
+  };
+  for (const [detail, reset, target] of [[0, false, document.body], [1, false, document.body], [0, true, document.body], [0, false, filter]]) {
+    f.catalog.loading.value = false;
+    f.catalog.error.value = '读取失败';
+    f.catalog.retryFromStart.value = reset;
+    f.element.scrollTop = f.element.scrollHeight;
+    document.activeElement = retry;
+    f.app.retry({ detail, currentTarget: retry });
+    document.activeElement = target;
+    await vue.nextTick();
+    if (detail || reset || target === filter) assert.equal(document.activeElement, target);
+    else {
+      assert.equal(document.activeElement.dataset.rowIndex, String(last));
+      assert.equal(f.element.scrollTop, last * 64, '只滚回被错误区挤出视口的原末行');
+    }
+  }
+  assert.deepEqual(requests, [false, false, true, false], '回焦不重复加载');
 });
 
 test('换词重试按钮禁用或随快照移除时，键盘焦点回到搜索框', async t => {

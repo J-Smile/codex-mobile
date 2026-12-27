@@ -12,6 +12,9 @@ const list = ref<HTMLElement>();
 const searchInput = ref<HTMLInputElement>();
 const searchClose = ref<HTMLButtonElement>();
 const retryButton = ref<HTMLButtonElement>();
+const loadMoreButton = ref<HTMLButtonElement>();
+const catalogStatus = ref<HTMLElement>();
+const showUpdate = computed(() => !!pending.value && !stale.value);
 const viewportHeight = ref(0);
 const compact = computed(() => props.desktop && !props.searchMode);
 const coarse = ref<boolean>();
@@ -150,6 +153,19 @@ function manage(thread: DesktopThread, event: MouseEvent | KeyboardEvent) {
     return document.activeElement === close;
   });
 }
+async function restoreCatalogFocus() {
+  await nextTick();
+  if (props.active && document.activeElement === document.body) catalogStatus.value?.focus({ preventScroll: true });
+}
+async function applyUpdate(event: MouseEvent) {
+  const restoreFocus = event.detail === 0 && document.activeElement === event.currentTarget;
+  props.catalog.applyPending();
+  if (restoreFocus) await restoreCatalogFocus();
+}
+// 推送可以撤回或重新带来更新。主动应用会重置位置，由点击事件区分键盘和指针。
+watch([showUpdate, resetVersion], ([, version], [, previous]) => {
+  if (version === previous && props.active && document.activeElement === catalogStatus.value) void restoreCatalogFocus();
+});
 function clearSearch() { emit('update:query', ''); searchInput.value?.focus({ preventScroll: true }); }
 function pullBegin(event: TouchEvent) {
   setPressed(true);
@@ -190,6 +206,14 @@ function resultKeys(event: KeyboardEvent, thread?: DesktopThread) {
   else if (event.key === 'ArrowDown') void focusRow(Math.min(last, index + 1));
   else void focusRow(Math.max(first, index - 1));
 }
+function retry(event: MouseEvent) {
+  const fromStart = props.catalog.retryFromStart.value;
+  void props.catalog.load(fromStart);
+  // Tab 到底部重试时可能已滚过末行，键盘续载后从该行继续。
+  if (!props.searchMode && !fromStart && loading.value && event.detail === 0 && document.activeElement === event.currentTarget) {
+    void focusRow(rows.value.length - 1);
+  }
+}
 async function focusRow(index: number) {
   const element = list.value;
   const row = rows.value[index];
@@ -216,6 +240,12 @@ watch(list, (element, _, cleanup) => {
   const observer = new ResizeObserver(measure); observer.observe(element);
   measure(); cleanup(() => observer.disconnect());
 }, { flush: 'post' });
+// 从页脚反向 Tab 到“继续查看”时，浏览器滚到按钮就可能触发补页。
+watch(loading, busy => {
+  if (busy && props.active && loadMoreButton.value?.matches(':focus-visible') && !props.catalog.retryFromStart.value) {
+    void focusRow(rows.value.length - 1);
+  }
+});
 // 手动重试或目录自行恢复时，在按钮禁用或卸载前交还键盘焦点。
 watch(() => props.searchMode && !!error.value && !loading.value, canRetry => {
   if (!canRetry && props.active && document.activeElement === retryButton.value) {
@@ -253,7 +283,9 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
       <span>当前电脑 · 全部项目 · {{ archived ? '已归档' : '未归档' }}</span>
       <span role="status">{{ stale && !error ? '正在搜索…' : '' }}</span>
     </p>
-    <div v-if="!searchMode" class="catalog-status-bar"><button v-if="pending && !stale" class="catalog-update text-button" type="button" @click="catalog.applyPending()">列表有更新<ArrowDown aria-hidden="true" /></button><span v-else>{{ archived ? '已归档' : '最近活动' }}</span>
+    <div v-if="!searchMode" class="catalog-status-bar">
+      <button v-if="showUpdate" ref="catalogStatus" class="catalog-update text-button" type="button" @click="applyUpdate">列表有更新<ArrowDown aria-hidden="true" /></button>
+      <span v-else ref="catalogStatus" class="catalog-label" tabindex="-1">{{ archived ? '已归档' : '最近活动' }}</span>
       <span v-if="!archived && threads.length && !stale && !pending" class="catalog-count">{{ !statuses ? '待同步' : attentionIds?.size ? '已核对范围 · ' + attentionIds.size + ' 个待处理' : '' }}</span>
     </div>
     <Teleport to="body">
@@ -293,7 +325,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
       </nav>
       <div v-if="error" class="browser-state browser-error">
         <p role="alert">{{ error }}{{ stale ? '，结果尚未更新' : '' }}</p>
-        <button ref="retryButton" type="button" class="secondary-button" :disabled="loading" @mousedown="searchMode && $event.preventDefault()" @click="catalog.load(catalog.retryFromStart.value)">重试</button>
+        <button ref="retryButton" type="button" class="secondary-button" :disabled="loading" @mousedown="searchMode && $event.preventDefault()" @click="retry">重试</button>
       </div>
       <p v-else-if="loading && !stale" class="browser-status" role="status"><Loading class="is-spin" />{{ threads.length ? '正在加载…' : '正在读取聊天…' }}</p>
       <div v-else-if="!waitingForQuery && !stale && !threads.length && !nextCursor" class="browser-state">
@@ -303,7 +335,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
         <p v-else-if="!searchMode && !archived && !canCreate">请在桌面 Codex 中创建聊天。</p>
         <button v-if="project || unassigned" type="button" class="text-button" @click="emit('all')">查看全部项目</button>
       </div>
-      <button v-else-if="!waitingForQuery && !stale && nextCursor && !loading" class="browser-status text-button load-more" type="button" @click="catalog.load()">继续查看更早聊天</button>
+      <button v-else-if="!waitingForQuery && !stale && nextCursor && !loading" ref="loadMoreButton" class="browser-status text-button load-more" type="button" @click="catalog.load()">继续查看更早聊天</button>
       <p v-else-if="!desktop && !waitingForQuery && !stale && threads.length && !nextCursor" class="browser-status">已显示全部聊天</p>
     </div>
     <footer v-if="searchMode" class="search-footer"><span>仅搜索聊天名称</span><span class="search-keyboard-hint"><kbd>↑</kbd><kbd>↓</kbd> 选择 <kbd>Enter</kbd> 打开 <kbd>Esc</kbd> 关闭</span></footer>
@@ -328,6 +360,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
 .browser-error .secondary-button { flex: none; }
 .catalog-count { margin-left: auto; }
 .catalog-status-bar { display: flex; align-items: center; min-height: 44px; padding-inline: var(--catalog-inset); color: var(--muted); font-size: 12px; flex: none; }
+.catalog-label:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 .catalog-update { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; flex: none; }
 .catalog-update svg { width: 14px; height: 14px; }
 .load-more { width: 100%; }
