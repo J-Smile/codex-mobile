@@ -205,28 +205,29 @@ defineExpose({ find, close });
         @focus="preview = row.text" @blur="preview = ''" @click="jump(row)" />
     </nav>
     <div v-if="preview" class="rail-preview">{{ preview.slice(0, 145) }}</div>
-    <section v-if="open" id="chat-find" aria-label="查找当前对话" class="find-panel" @keydown.esc="escape">
-      <div class="find-bar">
+    <!-- 关闭时让空列表覆盖 v-for 的缓存，同时卸载输入框和按钮，释放焦点。 -->
+    <section v-show="open" id="chat-find" aria-label="查找当前对话" class="find-panel" @keydown.esc="escape">
+      <div v-if="open" class="find-bar">
         <div class="find-field"><Search /><input ref="field" v-model="query" type="search" autocomplete="off"
           aria-controls="chat-find-results" :aria-activedescendant="results[cursor] ? 'chat-find-result-' + cursor : undefined"
           :placeholder="all ? '查找当前对话' : '只查我的提问'" aria-label="搜索对话内容" @keydown="keys" /></div>
         <button type="button" aria-label="关闭对话查找" @click="close(true)"><X /></button>
       </div>
-      <div class="find-meta">
+      <div v-if="open" class="find-meta">
         <button type="button" :aria-pressed="all" @click="all = true">全部正文</button>
         <button type="button" :aria-pressed="!all" @click="all = false">我的提问</button>
         <span role="status">已加载 · {{ results.length }} 条</span>
       </div>
       <div id="chat-find-results" class="find-results" :role="results.length ? 'listbox' : 'group'" aria-label="对话查找结果">
-        <button v-for="(row, i) in results" :key="row.turnId + ':' + row.rowId" :id="'chat-find-result-' + i"
+        <button v-for="(row, i) in results" :key="row.turnId + ':' + row.rowId" v-memo="[row, i, i === cursor]" :id="'chat-find-result-' + i"
           type="button" role="option" :aria-selected="i === cursor" :class="{ 'match-current': i === cursor }"
           :tabindex="i === cursor ? 0 : -1" @keydown.up.prevent="field?.focus(); keys($event)" @keydown.down.prevent="field?.focus(); keys($event)" @click="jump(row)" @focus="cursor = i">
           <small>{{ row.own ? '我' : '回复' }}</small><span>{{ row.before }}<mark v-if="row.match">{{ row.match }}</mark>{{ row.after }}</span>
         </button>
-        <p v-if="!results.length && !loading && !error">{{ more ? '已加载的正文没有匹配项' : '没有匹配的正文' }}</p>
+        <p v-if="open && !results.length && !loading && !error">{{ more ? '已加载的正文没有匹配项' : '没有匹配的正文' }}</p>
       </div>
-      <p v-if="error" role="alert">{{ error }}</p>
-      <button v-if="more || loading || error" class="text-button find-older" type="button" :disabled="loading" @click="emit('older')">{{ loading ? '加载中…' : error ? '重试加载历史' : '加载更早的消息' }}</button>
+      <p v-if="open && error" role="alert">{{ error }}</p>
+      <button v-if="open && (more || loading || error)" class="text-button find-older" type="button" :disabled="loading" @click="emit('older')">{{ loading ? '加载中…' : error ? '重试加载历史' : '加载更早的消息' }}</button>
     </section>
   </div>
 </template>

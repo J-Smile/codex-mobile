@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { compileScript, parse } from '@vue/compiler-sfc';
+import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
 import { renderToString } from 'vue/server-renderer';
@@ -10,7 +10,12 @@ import * as markdown from '../../apps/mobile/src/features/conversation/preview/m
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/conversation/ConversationNavigator.vue', import.meta.url), 'utf8');
 const { descriptor } = parse(source);
-const compiled = ts.transpileModule(compileScript(descriptor, { id: 'navigator' }).content,
+const script = compileScript(descriptor, { id: 'navigator' });
+const template = compileTemplate({
+  id: 'navigator', filename: 'ConversationNavigator.vue', source: descriptor.template.content,
+  compilerOptions: { bindingMetadata: script.bindings, expressionPlugins: ['typescript'] },
+});
+const compiled = ts.transpileModule(script.content + '\n' + template.code,
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 
 function fixture(t, desktop = false) {
@@ -25,8 +30,10 @@ function fixture(t, desktop = false) {
   const module = { exports: {} };
   const body = {};
   const document = { body, activeElement: body, addEventListener() {}, removeEventListener() {} };
+  const icon = () => vue.h('svg');
   const imports = {
-    vue: { ...vue, onBeforeUnmount: callback => t.after(callback) },
+    vue: { ...vue, onBeforeUnmount: callback => t.after(callback), withDirectives: node => node },
+    '@lucide/vue': { Search: icon, X: icon, ArrowLeft: icon },
     './itemPresentation': presentation, './preview/markdownRenderThrottle': markdown,
   };
   new Function('require', 'module', 'exports', 'document', compiled)(
@@ -34,10 +41,17 @@ function fixture(t, desktop = false) {
   const scope = vue.effectScope();
   t.after(() => scope.stop());
   const nav = scope.run(() => module.exports.default.setup(props, { expose() {}, emit: (...args) => events.push(args) }));
-  const icon = () => vue.h('svg');
   const view = { ...module.exports.default, template: descriptor.template.content, setup: () => ({ ...nav }),
     components: { Search: icon, X: icon, ArrowLeft: icon } };
-  return { nav, props, details, reads, events, document, render: () => renderToString(vue.createSSRApp(view, props)) };
+  const cache = [];
+  function resultButtons() {
+    module.exports.render({}, cache, props, vue.proxyRefs(nav));
+    const buttons = cache.find(entry => Array.isArray(entry) && entry[0]?.props?.role === 'option') ?? [];
+    // 编译器只复用已挂载的节点。用占位元素区分首次构造与下一次渲染。
+    for (const button of buttons) button.el ??= {};
+    return buttons;
+  }
+  return { nav, props, details, reads, events, document, resultButtons, render: () => renderToString(vue.createSSRApp(view, props)) };
 }
 
 function message(id, type = 'agentMessage') {
@@ -415,6 +429,48 @@ test('桌面重开时原命中已消失、范围改变或查询为空都从首�
   await vue.nextTick();
   await nav.find();
   assert.equal(nav.cursor.value, 0);
+});
+
+test('方向键只重建两个选项，插入、更正和换词更新行号、高亮和点击目标，关闭后移除缓存按钮', async t => {
+  const { nav, props, events, resultButtons } = fixture(t);
+  const turn = (id, text = 'Key ' + id) => ({ id, items: [{ id: 'same', type: 'agentMessage', text }] });
+  const turns = Array.from({ length: 64 }, (_, index) => turn('turn-' + index));
+  props.turns = turns;
+  await nav.find();
+  nav.query.value = 'key';
+  await vue.nextTick();
+  const initial = resultButtons();
+  assert.equal(initial.length, 64);
+  nav.keys({ key: 'ArrowDown', preventDefault() {} });
+  await vue.nextTick();
+  const moved = resultButtons();
+  assert.deepEqual(moved.flatMap((node, i) => node === initial[i] ? [] : [i]), [0, 1]);
+  assert.equal(moved[0].props.tabindex, -1);
+  assert.equal(moved[1].props.tabindex, 0);
+  assert.equal(moved[1].props.class, 'match-current');
+
+  props.turns = [...turns, turn('new')];
+  await vue.nextTick();
+  const inserted = resultButtons();
+  assert.equal(inserted[2].props.id, 'chat-find-result-2');
+  assert.equal(inserted[2].props['aria-selected'], true);
+  inserted[3].props.onFocus();
+  assert.equal(nav.cursor.value, 3);
+  const focused = resultButtons();
+  props.turns = [...turns.with(61, turn('turn-61', 'KEY 更正')), turn('new')];
+  await vue.nextTick();
+  const corrected = resultButtons();
+  assert.notEqual(corrected[3], focused[3]);
+  assert.equal(corrected[3].props['aria-selected'], true);
+  nav.query.value = 'ey';
+  await vue.nextTick();
+  const changed = resultButtons();
+  assert.equal(changed[0].props['aria-selected'], true);
+  assert.equal(changed[3].children[1].children.find(node => node.type === 'mark').children, 'EY');
+  changed[3].props.onClick();
+  assert.deepEqual(events, [['locate', 'turn-61', 'same']]);
+  await vue.nextTick();
+  assert.deepEqual(resultButtons(), []);
 });
 
 test('更改关键词和范围从首条开始，相同消息编号按轮次定位，Shift+Enter 从头回绕', async t => {
