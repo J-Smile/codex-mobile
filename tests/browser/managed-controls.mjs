@@ -72,22 +72,42 @@ async function checkSettingsRetry(page, desktop) {
   await page.keyboard.press('ArrowUp');
   const selected = page.locator('.permission-choice input[value="read-only"]:checked');
   await selected.waitFor();
-  await page.keyboard.press('Tab');
-  await page.locator('.permission-apply:focus:enabled').waitFor();
-  const pending = Promise.withResolvers();
-  await page.route(settings, async route => { await pending.promise; await fail(route); }, { times: 1 });
-  try {
-    await page.keyboard.press('Enter');
-    await page.getByRole('button', { name: '正在应用…', disabled: true }).waitFor();
+  const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
+  const focusedApply = page.locator('.permission-apply:focus:enabled');
+  const saveError = page.getByRole('alert').filter({ hasText: '合成设置请求失败' });
+  async function rejectPermissionSave(whilePending) {
+    await page.keyboard.press('Tab');
+    await focusedApply.waitFor();
+    const pending = Promise.withResolvers();
+    await page.route(settings, async route => { await pending.promise; await fail(route); }, { times: 1 });
+    try {
+      await page.keyboard.press('Enter');
+      await page.getByRole('button', { name: '正在应用…', disabled: true }).waitFor();
+      assert.equal(await saveError.count(), 0, '保存时清除上次错误');
+      await whilePending();
+    } finally { pending.resolve(); }
+    await saveError.waitFor();
+  }
+  await rejectPermissionSave(async () => {
     if (desktop) await permissionTrigger.click();
     await page.keyboard.press('Escape');
     assert.equal(await permissionTrigger.getAttribute('aria-expanded'), 'true');
     assert.equal(await page.locator('section:focus-within > form .permission-apply:disabled').count(), 1);
-  } finally { pending.resolve(); }
-  await page.getByRole('alert').filter({ hasText: '合成设置请求失败' }).waitFor();
-  await page.locator('.permission-apply:focus:enabled').waitFor();
+  });
+  await focusedApply.waitFor();
   await page.keyboard.press('Shift+Tab');
   assert.equal(await selected.evaluate(input => input === document.activeElement), true);
+  if (desktop) {
+    await rejectPermissionSave(async () => {
+      // 880px 窄窗下浮层盖住输入框中部，从左侧露出的区域移焦。
+      await composer.click({ position: { x: 16, y: 16 } });
+      assert.equal(await permissionTrigger.getAttribute('aria-expanded'), 'true', '保存中外点不关闭权限浮层');
+      assert.ok(await composer.evaluate(field => field === document.activeElement), '等待保存时焦点已移到输入框');
+    });
+    assert.ok(await composer.evaluate(field => field === document.activeElement), '保存失败不抢回输入框焦点');
+    assert.equal(await selected.count(), 1, '保存失败保留原选择');
+    await selected.focus();
+  }
   capabilities.settings = false; publish();
   try { await unavailable.waitFor(); }
   finally { capabilities.settings = true; publish(); }
@@ -95,6 +115,93 @@ async function checkSettingsRetry(page, desktop) {
   assert.equal(await selected.count(), 1, '面板仍打开时保留未提交的权限选择');
   await page.keyboard.press('Escape');
   await page.locator('.composer .permission-control:focus').waitFor();
+  if (desktop) {
+    const initialViewport = page.viewportSize();
+    assert.ok(initialViewport, '桌面权限样例有明确视口');
+    const panel = page.locator('.composer-popover').filter({ hasText: '访问权限' });
+    const checkPanelBounds = async label => {
+      await page.waitForFunction(() => {
+        const panel = document.querySelector('.composer-popover:has(.permission-choices)')?.getBoundingClientRect();
+        const trigger = document.querySelector('.composer .permission-control')?.getBoundingClientRect();
+        return panel && trigger && panel.width > 0 && panel.height > 0
+          && Math.abs(panel.left - trigger.left) < 2 && panel.bottom <= trigger.top + 1;
+      });
+      const panelBounds = await panel.boundingBox();
+      const triggerBounds = await permissionTrigger.boundingBox();
+      const currentViewport = page.viewportSize();
+      assert.ok(panelBounds && triggerBounds && currentViewport
+        && panelBounds.x >= 0 && panelBounds.y >= 0
+        && panelBounds.x + panelBounds.width <= currentViewport.width + 1
+        && panelBounds.y + panelBounds.height <= currentViewport.height + 1,
+      label + '权限浮层完整位于窗口内');
+      assert.ok(panelBounds.y + panelBounds.height <= triggerBounds.y + 1, label + '权限浮层仍位于触发器上方');
+      assert.ok(Math.abs(panelBounds.x - triggerBounds.x) < 2, label + '权限浮层左缘与入口对齐');
+      return triggerBounds.x;
+    };
+    await permissionTrigger.press('Enter');
+    await panel.waitFor();
+    const narrowLeft = await checkPanelBounds('窄窗初始');
+    // 让输入区居中移动，同时保持在 1180px 分栏断点以下。
+    await page.setViewportSize({ width: 1179, height: initialViewport.height });
+    const wideLeft = await checkPanelBounds('改宽后');
+    assert.ok(wideLeft > narrowLeft + 2, '改宽后权限入口确实右移，浮层跟随入口重新定位');
+    await panel.locator('.permission-choice input:checked:enabled').press('ArrowUp');
+    await selected.waitFor();
+    const dockedPanel = page.locator('.chat-pane.has-docked-panel #chat-options');
+    const focusedControlVisible = control => {
+      const rect = control.getBoundingClientRect();
+      const bounds = control.closest('section').getBoundingClientRect();
+      return control === document.activeElement && rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1
+        && control.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+    };
+    const checkDockSwitch = async (startLeft, focusedControl) => {
+      const { height } = page.viewportSize();
+      for (const width of [1180, 1179]) {
+        await page.setViewportSize({ width, height });
+        await dockedPanel.waitFor({ state: width === 1180 ? 'visible' : 'hidden' });
+        const label = `${width}×${height} 分栏切换后`;
+        const left = await checkPanelBounds(label);
+        if (width === 1180) assert.ok(left < startLeft - 2, label + '权限入口左移');
+        else assert.ok(Math.abs(left - startLeft) < 2, label + '权限入口复位');
+        assert.equal(await selected.count(), 1, label + '保留未提交的只读选择');
+        assert.ok(await focusedControl.evaluate(focusedControlVisible), label + '原控件仍持焦且完整可见');
+      }
+    };
+    await checkDockSwitch(wideLeft, selected);
+    await page.setViewportSize({ width: 1179, height: 300 });
+    const shortLeft = await checkPanelBounds('短屏');
+    assert.ok(await panel.locator('section').evaluate(section => section.scrollHeight > section.clientHeight), '短屏权限内容需要滚动');
+    assert.ok(await selected.evaluate(focusedControlVisible), '缩短窗口后选中的只读项仍持焦且完整可见');
+    await page.keyboard.press('Tab');
+    assert.ok(await focusedApply.evaluate(focusedControlVisible), 'Tab 到应用权限时按钮滚入浮层可见区');
+    assert.ok(await panel.locator('section').evaluate(section => section.scrollTop > 0), '切换分栏前权限浮层内部已滚动');
+    assert.equal(await selected.count(), 1, '短屏切换焦点保留未提交选择');
+    await checkDockSwitch(shortLeft, focusedApply);
+    await page.keyboard.press('Shift+Tab');
+    assert.ok(await selected.evaluate(focusedControlVisible), '短屏退出分栏后 Shift+Tab 回到选中的只读项且完整可见');
+    await page.keyboard.press('Tab');
+    await focusedApply.waitFor();
+    await page.setViewportSize({ width: 1179, height: initialViewport.height });
+    await page.waitForFunction(() => {
+      const section = document.querySelector('.composer-popover > section:has(.permission-choices)');
+      return section && section.scrollHeight <= section.clientHeight + 1;
+    });
+    await checkPanelBounds('恢复高度后');
+    assert.ok(await focusedApply.evaluate(focusedControlVisible), '恢复高度后应用权限仍持焦且完整可见');
+    assert.equal(await selected.count(), 1, '恢复高度后保留未提交选择');
+    await page.keyboard.press('Escape');
+    await panel.waitFor({ state: 'hidden' });
+    assert.equal(await permissionTrigger.getAttribute('aria-expanded'), 'false');
+    assert.ok(await permissionTrigger.evaluate(button => button === document.activeElement), 'Escape 关闭权限浮层后回到触发器');
+    await composer.fill('权限浮层外部点击草稿');
+    await permissionTrigger.press('Enter');
+    await panel.waitFor();
+    await composer.click();
+    await panel.waitFor({ state: 'hidden' });
+    assert.ok(await composer.evaluate(field => field === document.activeElement), '外部点击输入框后权限浮层不抢回焦点');
+    assert.equal(await composer.innerText(), '权限浮层外部点击草稿');
+    await page.setViewportSize(initialViewport);
+  }
 }
 
 async function checkLongGoal(panel, desktop, original) {
