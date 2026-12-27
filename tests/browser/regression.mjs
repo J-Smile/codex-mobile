@@ -1074,10 +1074,28 @@ async function verifySubmission(page) {
       assert.ok(bounds[1].left - bounds[0].right >= 8, '同行核对操作间距至少8px');
     } else assert.ok(bounds[1].top - bounds[0].bottom >= 4, '换行核对操作间距至少4px');
     await page.screenshot({ path: path.join(output, `${scenario.name}-controls-${scenario.width}.png`), animations: 'disabled' });
-    await Promise.all([
-      page.waitForResponse(response => new URL(response.url()).pathname === '/api/operations'),
-      composer.getByRole('button', { name: '重新核对', exact: true }).click(),
-    ]);
+    // 首次核对尚未返回，按住 Enter 不重复读取，点击仍可接管。
+    const checkpoint = calls.length;
+    const checkUrl = origin + '/api/operations?ids=' + savedId;
+    const resume = Promise.withResolvers();
+    await page.route(checkUrl, async route => {
+      await resume.promise;
+      await route.continue();
+    }, { times: 1 });
+    await retry.focus();
+    const [first] = await Promise.all([page.waitForRequest(checkUrl), page.keyboard.down('Enter')]);
+    try {
+      assert.ok(await retry.evaluate(button => document.activeElement === button));
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      await Promise.all([page.waitForResponse(checkUrl), retry.click()]);
+    } finally {
+      resume.resolve();
+    }
+    await first.response();
+    await Promise.all([page.waitForResponse(checkUrl), retry.press('Enter')]);
+    const reads = calls.slice(checkpoint).filter(call => call.path === '/api/operations');
+    assert.deepEqual(reads.map(call => [call.method, call.query]), Array(3).fill(['GET', '?ids=' + savedId]));
     assert.equal(await send.isDisabled(), true, '再次核对unknown不能自动释放');
     page.once('dialog', dialog => dialog.dismiss());
     await composer.getByRole('button', { name: '已核对，结束等待', exact: true }).click();

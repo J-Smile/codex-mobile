@@ -2968,7 +2968,7 @@ onUnmounted(() => {
         <div v-if="currentOperation || operationsError || ((newChat || streamStatus === 'connected') && (hasMessage || resumableTurn) && sendDisabledReason && composerCapability === true)" class="composer-status muted small" role="status">
           <span>{{ operationsError || currentOperation?.actionError || (currentOperation ? '本聊天有一笔操作等待确认，草稿已保留。' : sendDisabledReason) }}</span>
           <div v-if="currentOperation || operationsError" class="composer-status-actions">
-          <button type="button" class="text-button" @click="loadOperations">重新核对</button>
+          <button type="button" class="text-button" @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="loadOperations">重新核对</button>
           <button v-if="currentOperation?.phase === 'unknown'" type="button" class="text-button" @click="closeOperation(currentOperation)">已核对，结束等待</button>
           </div>
         </div>
