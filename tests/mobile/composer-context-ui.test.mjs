@@ -1620,10 +1620,10 @@ test('内联文件重试期间改选聊天，部分结果仍保留重试入口�
   t.mock.timers.tick(150); await settled();
   const activeButton = mountInline();
   assert.equal(chatCalls.length, 1);
-  keydown('ArrowDown');
+  keydown('ArrowDown'); await vue.nextTick();
   assert.equal(activeButton().title, chat.cwd);
   assert.equal(activeButton().id, 'context-test-option-1');
-  keydown('ArrowDown');
+  keydown('ArrowDown'); await vue.nextTick();
   assert.match(activeButton().id, /-retry$/);
   assert.match(activeButton().text, /重新读取上下文/);
 
@@ -1633,7 +1633,7 @@ test('内联文件重试期间改选聊天，部分结果仍保留重试入口�
   assert.equal(chatCalls.length, 1);
   assert.equal(app.activeOption.value, 'context-test-retry');
   assert.equal(activeButton().disabled, true);
-  keydown('ArrowUp');
+  keydown('ArrowUp'); await vue.nextTick();
   assert.equal(activeButton().title, chat.cwd);
   assert.equal(activeButton().id, 'context-test-option-0');
 
@@ -1643,10 +1643,10 @@ test('内联文件重试期间改选聊天，部分结果仍保留重试入口�
   assert.equal(app.activeOption.value, 'context-test-option-3');
   assert.equal(activeButton().title, chat.cwd);
   assert.equal(activeButton().id, 'context-test-option-3');
-  keydown('ArrowDown');
+  keydown('ArrowDown'); await vue.nextTick();
   assert.match(activeButton().id, /-retry$/);
   assert.equal(activeButton().disabled, false);
-  keydown('ArrowUp');
+  keydown('ArrowUp'); await vue.nextTick();
   assert.equal(activeButton().id, 'context-test-option-3');
   keydown('Tab');
   assert.deepEqual(events, [['select', threadContext(chat).mention]]);
@@ -1678,14 +1678,14 @@ test('内联部分文件结果再次重试不重查聊天，并保留改选聊�
   assert.equal(activeButton().title, chat.cwd);
   assert.equal(activeButton().id, 'context-test-option-3');
 
-  keydown('ArrowDown');
+  keydown('ArrowDown'); await vue.nextTick();
   assert.match(activeButton().id, /-retry$/);
   keydown('Enter');
   await vue.nextTick(); t.mock.timers.tick(1); await settled();
   assert.equal(calls.length, 3);
   assert.equal(chatCalls.length, 1);
   assert.equal(activeButton().disabled, true);
-  keydown('ArrowUp');
+  keydown('ArrowUp'); await vue.nextTick();
   assert.equal(activeButton().id, 'context-test-option-0');
 
   secondRetry.resolve(mixedCatalog); await settled();
