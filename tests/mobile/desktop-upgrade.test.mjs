@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { effectScope, nextTick } from 'vue';
 import { useDesktopUpgrade } from '../../apps/mobile/src/features/settings/useDesktopUpgrade.ts';
+import { bindRelayDesktop } from '../../apps/mobile/src/transport.ts';
 
 const settle = async () => { await new Promise(resolve => setImmediate(resolve)); await nextTick(); };
 
@@ -116,21 +117,42 @@ test('UPDATE-006 提交超时后首次同版空闲只报未确认，手动重试
   assert.deepEqual(f.finished[1], { message: '升级已中断，请重试。', failed: true, updated: false });
 });
 
-test('UPDATE-006 丢失升级提交回执只查状态，卸载后迟到查询不更新页面也不重发', async t => {
+test('UPDATE-006 丢失升级回执只查状态，换电脑后旧查询迟到不影响新升级或追加请求', async t => {
   let finish;
   const f = fixture(t, call => {
     if (call.method === 'POST') throw new TypeError('lost response');
     return new Promise(resolve => { finish = resolve; });
   });
+  document.querySelector = selector => selector === 'meta[name="codex-mobile-relay"]' ? {} : null;
+  const release = bindRelayDesktop('fixture', 'A', globalThis.fetch);
+  t.after(release);
   await f.upgrade.start('0.3.28');
   await settle();
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
   const read = f.calls.find(call => call.method === 'GET');
   f.scope.stop();
   assert.equal(read.signal.aborted, true);
+  release();
+
+  const currentCalls = [], currentResults = [];
+  let update = { phase: 'checking', message: '新电脑正在检查版本' };
+  t.after(bindRelayDesktop('fixture', 'B', async (url, options) => {
+    currentCalls.push([options.method || 'GET', url]);
+    return Response.json(options.method === 'POST' ? { ok: true } : { version: '0.3.28', update });
+  }));
+  const scope = effectScope();
+  t.after(() => scope.stop());
+  const current = scope.run(() => useDesktopUpgrade(result => currentResults.push(result)));
+  await current.start('0.3.28');
+  await settle();
   finish(Response.json({ version: '0.3.29', update: { phase: 'current' } }));
   await settle();
+  assert.deepEqual(current.progress.value, update);
+  assert.deepEqual(currentResults, []);
+  update = { phase: 'current', message: '已是最新版本' };
   await f.poll();
+  assert.deepEqual(currentCalls, [['POST', '/api/update'], ['GET', '/api/update-settings'], ['GET', '/api/update-settings']]);
+  assert.deepEqual(currentResults, [{ message: '当前已是最新正式版本。', failed: false, updated: false }]);
   assert.deepEqual(f.finished, []);
   assert.equal(f.calls.length, 2);
   assert.equal(f.upgrade.progress.value, undefined);
@@ -169,6 +191,37 @@ test('升级进度读取中断时提示重连，恢复后沿用本次升级并�
   assert.deepEqual(f.upgrade.progress.value, update);
   assert.deepEqual(f.calls.map(call => call.method), ['POST', 'GET', 'GET', 'GET']);
   assert.deepEqual(f.finished, []);
+});
+
+test('UPDATE-006 超时后回读恢复会重置等待时长，只有连续读取失败满 75 秒才结束', async t => {
+  let available = false;
+  const f = fixture(t, call => {
+    if (call.method === 'POST') return Response.json({ message: '回执超时' }, { status: 408 });
+    if (!available) return Response.json({ message: '暂时不可用' }, { status: 503 });
+    return Response.json({ version: '0.3.28', update: { phase: 'queued', message: '电脑正在准备升级。' } });
+  });
+  await f.upgrade.start('0.3.28');
+  await settle();
+  assert.equal(f.upgrade.reconnecting.value, true);
+  available = true;
+  await f.poll();
+  assert.equal(f.upgrade.reconnecting.value, false);
+  assert.equal(f.upgrade.progress.value.phase, 'queued');
+
+  available = false;
+  await f.poll();
+  for (let elapsedSeconds = 2; elapsedSeconds < 75; elapsedSeconds += 2) await f.poll();
+  assert.deepEqual(f.finished, [], '第二段连续失败 74 秒，不能沿用首次断开时间');
+  assert.equal(f.upgrade.reconnecting.value, true);
+  await f.poll();
+  assert.deepEqual(f.finished, [{ message: '暂未重新连上电脑，请确认 Codex Mobile 服务已启动。', failed: true, updated: false }]);
+  assert.equal(f.upgrade.reconnecting.value, false);
+  assert.equal(f.upgrade.upgrading.value, false);
+  assert.equal(f.upgrade.progress.value, undefined);
+  const count = f.calls.length;
+  await f.poll();
+  assert.equal(f.calls.length, count);
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
 });
 
 test('升级轮询在后台等待，回到前台只读一次，停止后不再唤醒', async t => {
