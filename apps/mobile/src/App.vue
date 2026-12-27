@@ -2597,13 +2597,13 @@ function captureDraft(images = attachments.readyImages(), prompt = draft.value) 
 function clearSubmittedDraft(sent: ReturnType<typeof captureDraft> & { delegationEditVersion?: number; delegationEdited?: boolean }) {
   const delegationEdited = sent.delegationEdited === true
     || (sent.delegationEditVersion !== undefined && sent.delegationEditVersion !== (delegationEditVersions.get(sent.key) || 0));
-  const edited = draftEdits.get(sent.key) !== sent.edit || delegationEdited;
-  if (!edited && drafts[sent.key] === sent.prompt) {
+  const draftEdited = draftEdits.get(sent.key) !== sent.edit;
+  if (!draftEdited && !delegationEdited && drafts[sent.key] === sent.prompt) {
     drafts[sent.key] = '';
     draftEdits.delete(sent.key);
   }
   let images = sent.images;
-  if (edited && images.length) {
+  if (draftEdited && images.length) {
     // ImageNotes 保存时替换整组标注，旧回执只能清掉仍是提交时版本的图片。
     const current = new Map(attachments.readyImages(sent.key).map(image => [image.id, image.notes]));
     images = images.filter(image => current.has(image.id) && current.get(image.id) === image.notes);

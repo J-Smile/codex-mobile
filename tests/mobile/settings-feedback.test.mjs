@@ -163,6 +163,7 @@ async function delegationWithImages(t, ...moreUploads) {
     assert.equal(panel.props.error, '');
     assert.equal(panel.props.open, false);
     assert.deepEqual(attachments.images.value, []);
+    assert.equal(page.draft.value, '原稿');
   }
   return { page, attachments, panel, file, fillTask, close, assertBlocked, submitOnce };
 }

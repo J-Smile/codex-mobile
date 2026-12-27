@@ -1824,7 +1824,7 @@ for (const [mode, change] of [
     assert.equal(app.delegationUnavailable.value, '');
     assert.equal(app.delegationOpen.value, change !== '保持原面板');
     assert.equal(app.notice.value, !queued && change === '保持原面板' ? '已发送委派请求' : '');
-    assert.equal(app.draft.value, change === '关闭后重开' ? '新草稿' : '');
+    assert.equal(app.draft.value, change === '关闭后重开' ? '新草稿' : change === '修改后还原' ? '未发送的草稿' : '');
     assert.equal(calls.length, 2);
   });
 }
@@ -2145,7 +2145,7 @@ for (const change of ['改写任务', '改写后还原']) {
     app.openDelegation();
     app.markDelegationEdited();
     if (change === '改写后还原') app.markDelegationEdited();
-    const task = change === '改写任务' ? '只检查不修改' : '原任务';
+    const task = change === '改写任务' ? '只检查不修改' : '原稿';
     const request = { prompt: delegationPrompt(task), mode: 'now' };
     await app.delegate(request);
     assert.equal(app.submissions.calls[0].body.prompt, reference + '\n\n' + request.prompt);
