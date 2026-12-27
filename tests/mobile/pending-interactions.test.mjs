@@ -209,8 +209,8 @@ const source = readFileSync(new URL('../../apps/mobile/src/features/conversation
 const script = compileScript(parse(source).descriptor, { id: 'pending-interactions-test' }).content;
 const compiled = ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 const settled = async () => { await vue.nextTick(); await setImmediate(); await vue.nextTick(); };
-function fixture(t, entries, responder = async () => ({ resolved: true })) {
-  const props = vue.reactive({ threadId: 'isolated-chat', interactions: entries });
+function fixture(t, entries, responder = async () => ({ resolved: true }), initialProps = {}) {
+  const props = vue.reactive({ threadId: 'isolated-chat', interactions: entries, ...initialProps });
   const calls = [], events = [], module = { exports: {} };
   new Function('require', 'module', 'exports', 'HTMLTextAreaElement', 'ResizeObserver', compiled)(name => {
     if (name === 'vue') return { ...vue, useId: () => 'questions-test' };
@@ -224,7 +224,7 @@ function fixture(t, entries, responder = async () => ({ resolved: true })) {
   const scope = vue.effectScope();
   const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit: (...event) => events.push(event) }));
   t.after(() => scope.stop());
-  return { props, app, calls, events };
+  return { props, app, calls, events, scope };
 }
 
 test('请求到达保留编辑，主动展开后收起或电脑解决会恢复来源；切聊天放弃旧焦点', async t => {
@@ -536,6 +536,40 @@ test('组件切换聊天等待真实快照时保留草稿，返回后恢复并�
   await settled();
   assert.equal(f.app.active.value, undefined);
   assert.equal(f.app.replies.drafts['request-1'], undefined);
+});
+
+test('进入新聊天后重建原问题面板，旧提交明确未投递时等原请求核实后再重试', async t => {
+  const pending = Promise.withResolvers();
+  const original = fixture(t, [question()], () => pending.promise);
+  original.app.selectOption(1);
+  await original.app.changeQuestion(1);
+  original.app.draft.value.text.details = '保留两题回答';
+  const sending = original.app.submit();
+  await settled();
+  original.scope.stop();
+
+  const { app, props, calls, events } = fixture(t, [], undefined, { state: original.app.replies, ready: false });
+  assert.equal(app.draft.value.busy, true);
+  pending.reject(Object.assign(new Error('未投递，请重试'), { outcome: 'not-dispatched' }));
+  await sending;
+  await settled();
+  assert.equal(app.checking.value, true);
+  assert.deepEqual(events.at(-1)[1], { pending: true, expanded: false });
+  await app.submit();
+  assert.equal(calls.length, 0);
+
+  props.interactions = [question()];
+  props.ready = true;
+  await settled();
+  assert.equal(app.replyNotice.value, '未投递，请重试');
+  assert.equal(app.draft.value.step, 1);
+  assert.deepEqual(events.at(-1)[1], { pending: true, expanded: true });
+  assert.equal(calls.length, 0);
+  await app.submit();
+  assert.equal(original.calls.length, 1);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0].body), { answers: { choice: ['排队'], details: ['保留两题回答'] } });
+  assert.equal(app.active.value, undefined);
 });
 
 test('断线和历史空卡只进入核对，保留原草稿；重新连接时保留编辑，电脑已解决才移除', async t => {
