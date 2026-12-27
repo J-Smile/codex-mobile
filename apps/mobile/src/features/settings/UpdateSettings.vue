@@ -9,9 +9,10 @@ const props = defineProps<{
   open: boolean;
   upgrading: boolean;
   progress?: DesktopUpdateSettings['update'];
+  unconfirmed?: { version: string; message: string };
   startUpgrade: (version: string, onFinished: DesktopUpgradeFinished) => Promise<void>;
 }>();
-const emit = defineEmits<{ close: []; closed: [] }>();
+const emit = defineEmits<{ close: []; closed: []; clearUnconfirmed: [] }>();
 const status = ref<DesktopUpdateSettings>();
 const loading = ref(false);
 const busy = ref<'starting' | ''>('');
@@ -21,6 +22,8 @@ const closeButton = ref<HTMLButtonElement>();
 const upgradeButton = ref<HTMLButtonElement>();
 const failureText = ref<HTMLElement>();
 const canUpgrade = computed(() => !!status.value?.update && status.value.mode !== 'source');
+const processing = computed(() => props.upgrading || status.value?.update?.phase === 'queued' || status.value?.update?.phase === 'checking');
+const progressMessage = computed(() => props.upgrading ? props.progress?.message : status.value?.update?.message);
 let controller: AbortController | undefined;
 
 async function load() {
@@ -36,6 +39,11 @@ async function load() {
     if (pending.signal.aborted) return;
     status.value = loaded;
     if (loaded.update?.phase === 'error') error.value = loaded.update.message;
+    if (props.unconfirmed) {
+      if (loaded.version === props.unconfirmed.version && loaded.mode !== 'source' && loaded.update?.phase === 'idle') {
+        showUpgradeError(props.unconfirmed.message);
+      } else emit('clearUnconfirmed');
+    }
   } catch (failure) {
     if (!pending.signal.aborted) error.value = (failure as Error).message;
   } finally {
@@ -53,7 +61,7 @@ function showUpgradeError(message: string) {
 }
 
 async function upgrade() {
-  if (!status.value || !canUpgrade.value || busy.value || props.upgrading) return;
+  if (!status.value || !canUpgrade.value || busy.value || processing.value) return;
   busy.value = 'starting';
   error.value = '';
   notice.value = '';
@@ -92,8 +100,8 @@ onBeforeUnmount(() => controller?.abort());
       <p v-else-if="!status.update" class="update-mode muted">请先在电脑上更新 Codex Mobile，即可从手机发起升级。</p>
       <p v-else-if="status.mode === 'paused'" class="update-mode muted">自动升级已暂停，仍可手动升级。</p>
       <p v-else class="update-mode muted">自动获取正式版本。</p>
-      <button v-if="canUpgrade" ref="upgradeButton" type="button" class="primary-button" :disabled="!!busy || upgrading" :aria-busy="upgrading" @click="upgrade">{{ upgrading ? '正在后台升级…' : '立即升级' }}</button>
-      <p v-if="upgrading && progress?.message" class="update-mode muted" role="status">{{ progress.message }}</p>
+      <button v-if="canUpgrade" ref="upgradeButton" type="button" class="primary-button" :disabled="!!busy || processing" :aria-busy="processing" @click="upgrade">{{ processing ? '正在后台升级…' : '立即升级' }}</button>
+      <p v-if="processing && progressMessage" class="update-mode muted" role="status">{{ progressMessage }}</p>
       <p v-else-if="notice" class="update-mode muted" role="status">{{ notice }}</p>
     </template>
     <p v-if="error" ref="failureText" class="error-text" role="alert">{{ error }}</p>

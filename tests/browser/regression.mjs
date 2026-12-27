@@ -1278,6 +1278,7 @@ async function verifyUpgradeTimeout(page, result) {
   const upgrade = sheet.getByRole('button', { name: '立即升级', exact: true });
   const waiting = page.locator('.navigation-notice').filter({ hasText: '正在请求电脑准备升级…' });
   const unconfirmed = '未能确认电脑已收到升级请求，请重试。';
+  const listUnconfirmed = page.locator('.navigation-notice').and(page.getByText(unconfirmed, { exact: true }));
   await upgrade.waitFor();
   // 服务端收到提交后再推进页面的请求超时，首次回读仍由面板重开顺序控制。
   scenario.updateReceived = Promise.withResolvers();
@@ -1305,9 +1306,9 @@ async function verifyUpgradeTimeout(page, result) {
     await sheet.getByRole('alert').filter({ hasText: unconfirmed }).waitFor();
   } else {
     await waiting.waitFor({ state: 'hidden' });
-    result.listUnconfirmedVisible = await page.getByText(unconfirmed, { exact: true }).isVisible();
+    result.listUnconfirmedVisible = await listUnconfirmed.isVisible();
     if (scenario.upgradeTimeout === 'late-progress') {
-      // 原请求迟到时只记录重开后的真实反馈，避免把允许再次提交定为验收要求。
+      // 只用重开时读到的进度核对防重，不再提交或启动轮询。
       result.lateProgress = [];
       for (const update of [
         { phase: 'queued', message: '电脑正在准备升级。' },
@@ -1320,15 +1321,25 @@ async function verifyUpgradeTimeout(page, result) {
           phase: update.phase, progressVisible: await sheet.getByText(update.message, { exact: true }).isVisible(),
           retryEnabled: await upgrade.isVisible() && await upgrade.isEnabled(),
         });
+        assert.equal(await sheet.getByRole('button', { name: '正在后台升级…', exact: true }).isDisabled(), true);
+        assert.equal(await sheet.getByText(unconfirmed, { exact: true }).count(), 0);
         await sheet.getByRole('button', { name: '关闭在线升级' }).click();
         await sheet.waitFor({ state: 'hidden' });
+        assert.equal(await listUnconfirmed.count(), 0);
       }
       assert.deepEqual(requests(), [read, submit, read, read, read], '迟到进度下两次重开只读，不能自动重发');
+      assert.equal(result.listUnconfirmedVisible, true);
+      for (const state of result.lateProgress) {
+        assert.equal(state.progressVisible, true, state.phase + ' 应显示电脑返回的进度');
+        assert.equal(state.retryEnabled, false, state.phase + ' 处理中不能重复提交');
+      }
       return;
     }
     await openUpgrade(page);
     await sheet.getByText('v0.3.28', { exact: true }).waitFor();
     result.reopenedUnconfirmedVisible = await sheet.getByText(unconfirmed, { exact: true }).isVisible();
+    assert.equal(result.listUnconfirmedVisible, true);
+    assert.equal(result.reopenedUnconfirmedVisible, true);
     beforeRetry.push(read);
   }
   assert.equal(await sheet.getByText('升级已中断，请重试。', { exact: true }).count(), 0);
@@ -1339,6 +1350,7 @@ async function verifyUpgradeTimeout(page, result) {
   await sheet.waitFor({ state: 'hidden' });
   await page.locator('.navigation-notice').filter({ hasText: scenario.update.message }).waitFor();
   assert.deepEqual(requests(), [...beforeRetry, submit, read], '手动重试只增加一次提交和一次回读');
+  assert.equal(await listUnconfirmed.count(), 0);
 }
 
 async function verifyUpgrade(page) {

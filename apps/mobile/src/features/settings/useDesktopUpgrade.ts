@@ -23,6 +23,7 @@ export function useDesktopUpgrade(finished: DesktopUpgradeFinished) {
   const upgrading = ref(false);
   const reconnecting = ref(false);
   const progress = ref<DesktopUpdateSettings['update']>();
+  const unconfirmed = ref<{ version: string; message: string }>();
   let controller: AbortController | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -33,12 +34,14 @@ export function useDesktopUpgrade(finished: DesktopUpgradeFinished) {
     upgrading.value = false;
     reconnecting.value = false;
     progress.value = undefined;
+    unconfirmed.value = undefined;
   }
 
   async function start(version: string, onFinished?: DesktopUpgradeFinished) {
     if (controller) return;
     const pending = new AbortController();
     controller = pending;
+    unconfirmed.value = undefined;
     upgrading.value = true;
     progress.value = { phase: 'queued', message: '正在请求电脑准备升级…' };
     let submissionUnconfirmed = false;
@@ -58,6 +61,9 @@ export function useDesktopUpgrade(finished: DesktopUpgradeFinished) {
     function finish(message: string, outcome: 'current' | 'updated' | 'failed', settings?: DesktopUpdateSettings) {
       stop();
       const result = { message, failed: outcome === 'failed', updated: outcome === 'updated' };
+      if (submissionUnconfirmed && result.failed && settings?.update?.phase === 'idle') {
+        unconfirmed.value = { version, message };
+      }
       finished(result);
       onFinished?.(result, settings);
     }
@@ -97,5 +103,5 @@ export function useDesktopUpgrade(finished: DesktopUpgradeFinished) {
   }
 
   onScopeDispose(stop);
-  return { upgrading, reconnecting, progress, start, stop };
+  return { upgrading, reconnecting, progress, unconfirmed, start, stop };
 }

@@ -723,6 +723,11 @@ const desktopUpgrade = useDesktopUpgrade(result => {
 });
 const visibleNotice = computed(() => notice.value || (desktopUpgrade.reconnecting.value
   ? '正在等待升级后的连接…' : desktopUpgrade.upgrading.value ? desktopUpgrade.progress.value?.message || '电脑正在后台升级…' : ''));
+const navigationNotice = computed(() => visibleNotice.value
+  || (error.value === desktopUpgrade.unconfirmed.value?.message ? error.value : ''));
+watch(desktopUpgrade.unconfirmed, (_, previous) => {
+  if (previous && error.value === previous.message) error.value = '';
+});
 const visibleConnectionError = computed(() => selectedId.value && showDisconnect.value && !desktopUpgrade.reconnecting.value ? connectionError.value : '');
 const connectingLabel = computed(() => streamStatus.value === 'checking' ? '正在核对对话' : turns.value.length ? '正在同步对话' : '正在读取对话');
 const livePresentation = computed(() => streamStatus.value === 'connected' || streamStatus.value === 'checking');
@@ -2803,7 +2808,7 @@ onUnmounted(() => {
         </div>
       </section>
       <p v-if="operationsError" class="navigation-notice muted" role="status">{{ operationsError }} <button type="button" class="text-button" @click="loadOperations">重新核对</button></p>
-      <p v-if="visibleNotice && view === 'projects'" class="navigation-notice muted" role="status">{{ visibleNotice }}</p>
+      <p v-if="navigationNotice && view === 'projects'" class="navigation-notice muted" role="status">{{ navigationNotice }}</p>
       <div v-if="filterProjectId && filterProjectId !== '__unassigned__' && projects.length && !filterProject" class="navigation-notice">该项目已不可用。<button type="button" class="text-button" @click="chooseFilter('')">返回全部项目</button></div>
       <ThreadBrowser v-if="!archivedCatalog" key="normal" :catalog="normalCatalog" :recent-question="recentQuestion" :active="listVisible" :project="filterProject" :unassigned="filterProjectId === '__unassigned__'" :selected-id="view === 'chat' ? selectedId : ''" :desktop="desktopWorkspace" :projects="projects" :can-create="!!capabilities.create" v-model:pinned-open="pinnedOpen" @select="returnToSearch = false; openThread($event)" @manage="manageFromList" @create="startNewChat()" @all="chooseFilter('')" />
       <ThreadBrowser v-else key="archived" :catalog="archiveCatalog" :active="listVisible" archived :project="filterProject" :unassigned="filterProjectId === '__unassigned__'" :selected-id="view === 'chat' ? selectedId : ''" :desktop="desktopWorkspace" :projects="projects" @select="returnToSearch = false; openThread($event)" @manage="manageFromList" @all="chooseFilter('')" />
@@ -3139,7 +3144,9 @@ onUnmounted(() => {
         <p v-if="disconnectError" id="disconnect-error" ref="disconnectFailure" class="error-text" role="alert">{{ disconnectError }}</p>
       </section>
     </NativeSheet>
-    <UpdateSettings :open="updateSettingsOpen" :upgrading="desktopUpgrade.upgrading.value" :progress="desktopUpgrade.progress.value" :start-upgrade="desktopUpgrade.start" @close="updateSettingsOpen = false" @closed="appUpdate.reload" />
+    <UpdateSettings :open="updateSettingsOpen" :upgrading="desktopUpgrade.upgrading.value" :progress="desktopUpgrade.progress.value"
+      :unconfirmed="desktopUpgrade.unconfirmed.value" :start-upgrade="desktopUpgrade.start" @clear-unconfirmed="desktopUpgrade.unconfirmed.value = undefined"
+      @close="updateSettingsOpen = false" @closed="appUpdate.reload" />
   </div>
   <DesktopPicker v-if="desktopClient && !desktopName" :open="localPickerOpen" :message="localPickerMessage" @close="localPickerOpen = false" @select="selectRemoteDesktop" />
   <QrConnect v-if="scanOpen && !authenticated" @close="scanOpen = false" @connect="connectScanned" />
