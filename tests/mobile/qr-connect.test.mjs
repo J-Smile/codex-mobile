@@ -58,6 +58,7 @@ async function mount({
     name => imports[name], module, module.exports, window, document, { mediaDevices },
   );
   const buttons = new Set();
+  let videoCount = 0;
   let alert;
   const renderer = vue.createRenderer({
     createElement(tag) {
@@ -65,6 +66,7 @@ async function mount({
       if (tag === 'input') return input;
       const element = vue.markRaw({});
       if (tag === 'button') buttons.add(element);
+      if (tag === 'video') videoCount++;
       return element;
     },
     patchProp(element, name, _, value) {
@@ -107,6 +109,7 @@ async function mount({
       document.dispatchEvent(new Event('visibilitychange'));
     },
     storage(key) { window.dispatchEvent(Object.assign(new Event('storage'), { key })); },
+    get videoCount() { return videoCount; },
     get issue() { return alert?.text; },
     get album() { return [...buttons].find(button => button.class.includes('scanner-album')); },
     get close() { return [...buttons].find(button => button['aria-label'] === '关闭扫码'); },
@@ -130,6 +133,7 @@ test('打开相册即隔离旧帧，取消和空选择保留扫码窗，重试�
     f.album.onClick();
     old.frame();
     assert.equal(old.destroys, 1);
+    await vue.nextTick();
     const event = { type, target: f.input, stopPropagation() {} };
     if (type === 'cancel') f.input.onCancel(event);
     else await f.input.onChange(event);
@@ -137,8 +141,10 @@ test('打开相册即隔离旧帧，取消和空选择保留扫码窗，重试�
     old.frame();
     assert.deepEqual(f.events, []);
     assert.equal(f.dialog.open, true);
+    assert.equal(f.videoCount, 1, '选图和取消期间不创建空视频');
     f.retry.onClick();
     await setImmediate();
+    assert.equal(f.videoCount, 2);
     assert.notEqual(f.scanners[1].video, old.video);
     f.scanners[1].frame();
     assert.deepEqual(f.events, [['connect', key]]);
@@ -675,6 +681,7 @@ test('非安全上下文或缺少 getUserMedia 时仅用相册配对，切后台
     assert.deepEqual(f.events, [['pair', { id: 'current' }]]);
     assert.equal(f.dialog.open, false);
     assert.equal(f.scanners.length, 0);
+    assert.equal(f.videoCount, 0, '仅使用相册时无需视频节点');
     f.unmount();
   }
 });

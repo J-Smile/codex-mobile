@@ -174,7 +174,7 @@ onBeforeUnmount(releaseResources);
       <p v-if="target" id="scan-description" class="scanner-intro">扫描「{{ target.name }}」上通过「手机扫码连接」显示的二维码。</p>
       <p v-else id="scan-description" class="scanner-intro">{{ relay ? '在电脑端点「手机扫码连接」，扫描显示的二维码。' : '扫描桌面程序中显示的局域网二维码。' }}</p>
       <div class="scanner-preview" :class="{ 'is-ready': cameraReady }" aria-hidden="true">
-        <video :key="scanSession" ref="video" playsinline muted @ended="onCameraEnded"></video>
+        <video v-if="starting || cameraReady" :key="scanSession" ref="video" playsinline muted @ended="onCameraEnded"></video>
         <Camera v-if="!cameraReady" class="scanner-camera-symbol" />
         <div class="scanner-reticle"><span></span><span></span><span></span><span></span></div>
       </div>
