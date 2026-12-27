@@ -264,7 +264,7 @@ test('退出连接清理临时阅读状态，浏览器返回不会取回旧会�
   assert.equal(f.activations.at(-1).saved, undefined);
 });
 
-test('子对话返回保留执行分组展开与已读详情，输出缓存保持浅引用', async (t) => {
+test('子对话返回保留执行分组展开与已读详情，清理后同编号聊天不复用旧提问、展开和全文', async (t) => {
   let app;
   t.after(() => app?.unmount());
   const f = fixture(t);
@@ -277,15 +277,20 @@ test('子对话返回保留执行分组展开与已读详情，输出缓存保�
     parentNode: (node) => node.parent, nextSibling: () => null,
     setElementText() {}, setText() {}, patchProp() {},
   });
+  const question = { id: 'question', type: 'userMessage', detailsAvailable: true, detailVersion: 'v1',
+    deferredBody: true, content: [{ type: 'text', text: '提问预览' }] };
+  const tool = { id: 'tool', type: 'commandExecution', detailsAvailable: true, detailVersion: 'v1' };
+  f.parentTurns.at(-1).items.push(question, tool);
   const active = ref('parent');
   const views = new Map();
   let navigation;
   const View = {
     props: ['threadId'],
     setup(props) {
-      const expanded = useConversationDisclosure(() => props.threadId + ':activity');
-      const detail = useConversationItemDetail(() => props.threadId + ':tool');
-      views.set(props.threadId, { expanded, detail });
+      const expanded = useConversationDisclosure(() => JSON.stringify([props.threadId, 'activity', tool.id]));
+      const detail = useConversationItemDetail(() => JSON.stringify([props.threadId, tool.id]));
+      const questionDetail = useConversationItemDetail(() => JSON.stringify([props.threadId, question.id]));
+      views.set(props.threadId, { expanded, detail, questionDetail });
       return () => h('div');
     },
   };
@@ -302,17 +307,40 @@ test('子对话返回保留执行分组展开与已读详情，输出缓存保�
     },
   });
   app.mount(createNode('root'));
-  const output = { id: 'tool', type: 'commandExecution', aggregatedOutput: '完整输出'.repeat(100) };
+  const output = { ...tool, aggregatedOutput: '完整输出'.repeat(100) };
   views.get('parent').expanded.value = true;
-  views.get('parent').detail.save(output, 'v1');
+  views.get('parent').detail.save(output, tool.detailVersion);
+  views.get('parent').questionDetail.save({ ...question, content: [{ type: 'text', text: '提问预览之后的全文' }] }, question.detailVersion);
   navigation.openChild('child');
   await nextTick();
   assert.equal(views.get('child').expanded.value, undefined);
   assert.equal(views.get('child').detail.detail.value, undefined);
-  navigation.back();
+  const recentQuestion = navigation.recentTurns('parent').at(-1).items[0];
+  assert.equal(recentQuestion, question);
+  assert.equal(navigation.loadedItem('parent', recentQuestion).content[0].text, '提问预览之后的全文');
+  assert.equal(navigation.loadedItem('child', question), question);
+  assert.equal(navigation.back(), true);
   await nextTick();
+  assert.equal(f.current().turns, f.parentTurns);
   assert.equal(views.get('parent').expanded.value, true);
   assert.equal(views.get('parent').detail.detail.value, output);
   assert.equal(views.get('parent').detail.version.value, 'v1');
   assert.equal(isReactive(views.get('parent').detail.detail.value), false);
+
+  navigation.openChild('child');
+  await nextTick();
+  navigation.clear();
+  // 断开成功和连接过期都会接着清空当前聊天，重进时不再捕获旧页面。
+  f.setCurrent(undefined);
+  assert.equal(navigation.recentTurns('parent'), undefined);
+  assert.equal(navigation.recentTurns('child'), undefined);
+  navigation.openChild('parent', 'work');
+  await nextTick();
+  assert.equal(f.current().threadId, 'parent');
+  assert.deepEqual(f.current().turns, []);
+  assert.equal(views.get('parent').expanded.value, undefined);
+  assert.equal(views.get('parent').detail.detail.value, undefined);
+  assert.equal(views.get('parent').detail.version.value, undefined);
+  const reopened = { ...question, content: [{ type: 'text', text: '新提问预览' }] };
+  assert.equal(navigation.loadedItem('parent', reopened), reopened);
 });
