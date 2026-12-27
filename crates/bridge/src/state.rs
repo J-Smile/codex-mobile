@@ -26,17 +26,19 @@ pub(crate) fn json_byte_len(value: &Value) -> usize {
 
 // 长正文通过原条目接口读取。版本绑定前缀，正常追加不会使在途全文失效。
 pub(crate) fn defer_snapshot(snapshot: &mut Value, previous: Option<&Value>) {
-    let old: std::collections::HashMap<_, _> = previous
-        .into_iter()
-        .flat_map(|view| view["turns"].as_array().into_iter().flatten())
-        .flat_map(|turn| {
-            turn["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(move |item| ((turn["id"].as_str(), item["id"].as_str()), item))
-        })
-        .collect();
+    let old = std::cell::LazyCell::new(|| {
+        previous
+            .into_iter()
+            .flat_map(|view| view["turns"].as_array().into_iter().flatten())
+            .flat_map(|turn| {
+                turn["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(move |item| ((turn["id"].as_str(), item["id"].as_str()), item))
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    });
     for turn in snapshot["turns"].as_array_mut().into_iter().flatten() {
         let turn_id = turn["id"].as_str().unwrap_or_default().to_owned();
         for item in turn["items"].as_array_mut().into_iter().flatten() {
@@ -674,6 +676,32 @@ mod window_tests {
         let corrected_item = &corrected["turns"][0]["items"][0];
         assert_ne!(corrected_item["detailVersion"], version);
         assert!(text_append(updated, corrected_item, 0).is_none());
+    }
+
+    #[test]
+    fn deferred_text_reuses_the_last_matching_item_in_each_turn() {
+        let answer = "答🙂".repeat(2400);
+        let plan = "计划".repeat(3000);
+        let mut previous = json!({"turns":[
+            {"id":"a","items":[
+                {"id":"same","type":"agentMessage","text":plan},
+                {"id":"same","type":"agentMessage","text":answer}
+            ]},
+            {"id":"b","items":[{"id":"same","type":"plan","text":plan}]}
+        ]});
+        defer_snapshot(&mut previous, None);
+        let mut next = json!({"turns":[
+            {"id":"a","items":[
+                {"id":"short","type":"agentMessage","text":"x".repeat(16 * 1024)},
+                {"id":"same","type":"agentMessage","text":format!("{answer}追加")}
+            ]},
+            {"id":"b","items":[{"id":"same","type":"plan","text":format!("{plan}🙂")}]}
+        ]});
+        defer_snapshot(&mut next, Some(&previous));
+        let turns = &next["turns"];
+        assert!(turns[0]["items"][0].get("deferredText").is_none());
+        assert_eq!(turns[0]["items"][1]["deferredText"]["tail"], "追加");
+        assert_eq!(turns[1]["items"][0]["deferredText"]["tail"], "🙂");
     }
 
     #[test]
