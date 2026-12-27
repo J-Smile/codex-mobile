@@ -308,6 +308,34 @@ test('固定的部分轮从同一条目开始时，撤回末笔合计并跟随�
   assert.ok(empty.some(node => node.children === '暂无已完成的文件改动'));
 });
 
+test('固定轮的 itemOrder 截短后，审阅只保留剩余编辑的文件和行数', async t => {
+  const path = '/fixture/src/shared.ts';
+  const removed = '/fixture/src/removed.ts';
+  const turns = [
+    { id: 'partial', status: 'completed', itemsPartial: true, items: [
+      { id: 'keep', type: 'fileChange', status: 'completed', changes: [{ path, additions: 5, deletions: 1 }] },
+      { id: 'tail', type: 'fileChange', status: 'completed', changes: [
+        { path, additions: 2, deletions: 3 }, { path: removed, additions: 1, deletions: 0 },
+      ] },
+    ] },
+    { id: 'latest', status: 'completed', items: [{ id: 'reply', type: 'agentMessage', text: '已完成' }] },
+  ];
+  const { host, page, check } = mountReview(t, { turns, path, live: true });
+  reviewNodes(host).find(node => node.props?.['aria-label'] === '审阅上一轮').props.onClick();
+  await nextTick();
+  const files = fileButtons(reviewNodes(host));
+  assert.ok(files.some(button => button.props.title === removed));
+  const shared = files.find(button => button.props.title === path);
+  const counts = shared.children.find(node => node.props?.class === 'file-counts');
+  assert.deepEqual(counts.children.map(node => node.children), ['+7', '−4']);
+
+  page.turns = mergeStreamUpdate(page.turns, {
+    turns: [{ id: 'partial', status: 'completed', itemsPartial: true, itemOrder: ['keep'] }],
+  });
+  await nextTick();
+  check('partial', '前 1 轮', ['+5', '−1']);
+});
+
 test('审阅最新轮或固定位置未变时，末轮更新不扫描更早的历史', () => {
   let reads = 0;
   const history = Array.from({ length: 1000 }, (_, i) => ({
