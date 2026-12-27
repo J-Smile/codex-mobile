@@ -144,13 +144,13 @@ async function apply(action: Action) {
           <button v-if="capabilities.threadReadState" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('read')"><span><ChatDotRound />标为未读并返回列表</span><Loading v-if="busy === 'read'" class="is-spin" /></button>
           <button v-if="capabilities.threadPin" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('pin')"><span><Top />{{ pinned ? '取消置顶' : '置顶聊天' }}</span><Loading v-if="busy === 'pin'" class="is-spin" /></button>
           <button v-if="capabilities.threadArchive" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('archive')"><span><FolderOpened />{{ archived ? '恢复聊天' : '归档聊天' }}</span><Loading v-if="busy === 'archive'" class="is-spin" /></button>
-          <button v-if="capabilities.threadDelete && !confirmingDelete" ref="deleteButton" type="button" class="settings-row settings-action destructive" :disabled="!connected || !!busy" @click="setDeleteConfirmation(true)"><span><Delete />删除聊天</span></button>
+          <button v-if="capabilities.threadDelete && !confirmingDelete" ref="deleteButton" type="button" class="settings-row settings-action destructive" :disabled="!connected || !!busy" @keydown.enter="$event.repeat && $event.preventDefault()" @click="setDeleteConfirmation(true)"><span><Delete />删除聊天</span></button>
         </div>
         <div v-if="confirmingDelete" class="thread-delete-confirm" role="group" aria-label="确认删除聊天" :aria-describedby="titleId + '-warning'">
           <p :id="titleId + '-warning'">永久删除“{{ displayTitle }}”？其子对话和附属聊天也会删除，无法恢复。</p>
           <div>
-            <button ref="cancelButton" type="button" class="text-button" :disabled="!!busy" @click="setDeleteConfirmation(false)">取消</button>
-            <button type="button" class="text-button destructive" :disabled="!connected || !!busy" @click="apply('delete')"><Loading v-if="busy === 'delete'" class="is-spin" />确认删除</button>
+            <button ref="cancelButton" type="button" class="text-button" :disabled="!!busy" @keydown.enter="$event.repeat && $event.preventDefault()" @click="setDeleteConfirmation(false)">取消</button>
+            <button type="button" class="text-button destructive" :disabled="!connected || !!busy" @keydown.enter="$event.repeat && $event.preventDefault()" @click="apply('delete')"><Loading v-if="busy === 'delete'" class="is-spin" />确认删除</button>
           </div>
         </div>
         <p v-if="busy === 'delete'" ref="feedback" class="muted thread-delete-status" tabindex="-1" role="status">等待官方删除结果；如果官方要求确认，请完成确认后等待同步。</p>

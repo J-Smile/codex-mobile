@@ -1859,11 +1859,21 @@ try {
         return document.activeElement === button && bounds.top >= Math.max(panel.top, 0) - 1
           && bounds.bottom <= Math.min(panel.bottom, innerHeight) + 1;
       }), '展开删除警告后，取消按钮应获得焦点并完整显示在面板内');
-      await cancelDelete.press('Enter');
-      assert.ok(await deleteThread.evaluate(button => document.activeElement === button), '取消后返回删除入口');
-      await deleteThread.press('Enter');
-      assert.equal(state.calls.filter(call=>call.query==='?action=delete').length,0);
-      await page.getByRole('button',{name:'确认删除',exact:true}).click();
+      await page.keyboard.down('Enter');
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      assert.ok(await deleteThread.evaluate(button => document.activeElement === button), '长按取消后回到删除入口，不再展开');
+
+      await page.keyboard.down('Enter');
+      await page.keyboard.down('Enter');
+      assert.ok(await cancelDelete.evaluate(button => document.activeElement === button), '长按删除入口后保持确认并聚焦取消');
+      await page.keyboard.press('Tab');
+      const confirmDelete = page.getByRole('button', { name: '确认删除', exact: true });
+      assert.ok(await confirmDelete.evaluate(button => document.activeElement === button));
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      assert.equal(state.calls.filter(call => call.query === '?action=delete').length, 0, '移焦后的重复按键不能确认删除');
+      await confirmDelete.click();
       await page.locator('.thread-management').waitFor({state:'hidden'});
       assert.equal(state.calls.filter(call=>call.query==='?action=delete').length,1);
       result.ids.push('CONTROL-016','CONTROL-017','CONTROL-018','CONTROL-019');
