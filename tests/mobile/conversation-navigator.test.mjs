@@ -45,6 +45,13 @@ function fixture(t, desktop = false) {
     components: { Search: icon, X: icon, ArrowLeft: icon } };
   const cache = [];
   const renderTree = () => module.exports.render({}, cache, props, vue.proxyRefs(nav));
+  function press(key, options = {}) {
+    const event = { key, target: document.activeElement, ...options, defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; } };
+    if (event.target === nav.field.value) nav.keys(event);
+    renderTree().props.onKeydown(event);
+    return event.defaultPrevented;
+  }
   function olderButton() {
     const panel = renderTree().children.find(node => node.props?.id === 'chat-find');
     const button = panel.children.find(node => node.props?.class?.includes('find-older'));
@@ -58,7 +65,7 @@ function fixture(t, desktop = false) {
     for (const button of buttons) button.el ??= {};
     return buttons;
   }
-  return { nav, props, details, reads, events, document, resultButtons, olderButton, render: () => renderToString(vue.createSSRApp(view, props)) };
+  return { nav, props, details, reads, events, document, press, resultButtons, olderButton, render: () => renderToString(vue.createSSRApp(view, props)) };
 }
 
 function message(id, type = 'agentMessage') {
@@ -617,6 +624,36 @@ test('首条仍被选中时换词和切换范围重新显示命中，流式追�
   assert.deepEqual(revealed, ['b', 'a', 'q']);
 });
 
+test('按住 Enter 打开提问查找不会直接跳转，定位后回到刻度入口也不重复激活', async t => {
+  const { nav, props, document, events, press } = fixture(t, true);
+  props.turns = ['first', 'second'].map(id => ({
+    id, items: [{ type: 'userMessage', id: 'q', content: [{ type: 'text', text: id }] }],
+  }));
+  await vue.nextTick();
+  const trigger = { isConnected: true, focus() { document.activeElement = this; } };
+  nav.root.value = { querySelector() {} };
+  nav.field.value = { focus() { document.activeElement = this; }, select() {} };
+  await nav.find(true, trigger);
+  assert.equal(document.activeElement, nav.field.value);
+  assert.equal(press('Enter', { repeat: true }), true);
+  assert.equal(press('Enter', { repeat: true, shiftKey: true }), true);
+  assert.equal(press('Enter', { repeat: true, isComposing: true }), false);
+  assert.equal(press('Enter', { repeat: true, keyCode: 229 }), false);
+  assert.equal(press('PageDown', { repeat: true }), false);
+  assert.equal(nav.open.value, true);
+  assert.equal(nav.cursor.value, 0);
+  assert.deepEqual(events, []);
+  assert.equal(press('ArrowDown', { repeat: true }), true);
+  assert.equal(nav.cursor.value, 1);
+  assert.equal(press('Enter'), true);
+  document.activeElement = document.body;
+  await vue.nextTick();
+  assert.deepEqual(events, [['locate', 'first', 'q']]);
+  assert.equal(document.activeElement, trigger);
+  assert.equal(press('Enter', { repeat: true }), true);
+  assert.equal(press('Enter'), false);
+});
+
 test('关闭查找只在焦点空闲时返回入口，立即重开或卸载不抢焦点', async t => {
   const { nav, document } = fixture(t);
   nav.root.value = { querySelector() {} };
@@ -664,7 +701,7 @@ test('加载历史失败时显示错误和重试，末页无命中时回到已�
 });
 
 test('历史加载失败和重试保留已有命中，补入更早的同编号消息后仍定位选中的轮次', async t => {
-  const { props, nav, render, events, olderButton, document } = fixture(t);
+  const { props, nav, render, events, olderButton, document, press, resultButtons } = fixture(t);
   const turn = id => ({ id, items: [{ type: 'agentMessage', id: 'reply', text: '回复 ' + id }] });
   props.turns = [turn('target'), turn('latest')];
   props.more = true;
@@ -681,7 +718,11 @@ test('历史加载失败和重试保留已有命中，补入更早的同编号�
   assert.match(failed, /aria-activedescendant="chat-find-result-1"/);
   assert.equal(failed.match(/role="option"/g)?.length, 2);
 
-  olderButton().props.onClick();
+  const retry = olderButton();
+  document.activeElement = retry.el;
+  assert.equal(press('Enter', { repeat: true }), true, '按住加载键不自动重试');
+  assert.equal(press('Enter'), false);
+  retry.props.onClick();
   assert.deepEqual(events, [['older'], ['older']]);
   props.error = '';
   props.loading = true;
@@ -708,6 +749,9 @@ test('历史加载失败和重试保留已有命中，补入更早的同编号�
   document.activeElement = document.body;
   await transfer;
   assert.deepEqual(focused, [['.match-current', 'target']]);
+  document.activeElement = resultButtons()[nav.cursor.value].el;
+  assert.equal(press('Enter', { repeat: true }), true, '补页回焦不自动跳到命中');
+  assert.equal(press('Enter'), false);
   const recovered = await render();
   assert.equal(recovered.match(/role="option"/g)?.length, 4);
   assert.doesNotMatch(recovered, /加载中…|加载更早的消息|重试加载历史/);

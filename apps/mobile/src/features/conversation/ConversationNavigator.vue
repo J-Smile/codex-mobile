@@ -158,6 +158,7 @@ function keys(event: KeyboardEvent) {
   if (!size) return;
   if (event.key === 'Enter') {
     event.preventDefault();
+    if (event.repeat) return;
     if (event.shiftKey) cursor.value = (cursor.value + size - 1) % size;
     jump(results.value[cursor.value]!);
     if (!event.shiftKey) cursor.value = (cursor.value + 1) % size;
@@ -215,7 +216,7 @@ defineExpose({ find, close });
 </script>
 
 <template>
-  <div ref="root" class="conversation-navigation">
+  <div ref="root" class="conversation-navigation" @keydown.enter="$event.repeat && $event.target !== field && $event.preventDefault()">
     <button v-if="canReturn" v-show="!open" class="read-return" type="button" @click="emit('back')"><ArrowLeft />回到刚才</button>
     <nav v-if="desktop && prompts.length > 1" v-show="!open" v-memo="[open, prompts, current]"
       ref="rail" @keydown="railKeys" aria-label="提问导航" class="prompt-rail" @keydown.esc.stop="preview = ''">
