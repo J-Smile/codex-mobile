@@ -387,6 +387,32 @@ try {
         await page.mouse.wheel(0, 128);
         await page.waitForFunction(() => document.querySelector('.navigation-pane .browser-list').scrollTop >= 128);
         const top = await list.evaluate(element => element.scrollTop);
+        const navigation = page.locator('.navigation-content');
+        const outerTop = await navigation.evaluate(element => element.scrollTop);
+        assert.ok(outerTop > 0, '切换前导航仍滚到了页脚');
+        async function checkCatalogButton(name) {
+          const button = page.getByRole('button', { name, exact: true });
+          assert.ok(await button.evaluate(element => {
+            const rect = element.getBoundingClientRect();
+            const pane = element.closest('.navigation-content').getBoundingClientRect();
+            return element === document.activeElement
+              && rect.top >= Math.max(0, pane.top) && rect.bottom <= Math.min(innerHeight, pane.bottom)
+              && rect.left >= Math.max(0, pane.left) && rect.right <= Math.min(innerWidth, pane.right)
+              && element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+          }), name + ' 应持焦、完整可见且能点中');
+        }
+        // 不让定位器自动滚动到按钮，直接核对切换目录后的原生回焦。
+        await page.getByRole('button', { name: '已归档', exact: true }).evaluate(button => button.focus({ preventScroll: true }));
+        await checkCatalogButton('已归档');
+        await page.keyboard.press('Enter');
+        await checkCatalogButton('返回聊天');
+        if (desktop && !hasTouch) {
+          assert.equal(await navigation.evaluate(element => element.scrollTop), outerTop, '返回入口已完整可见时外层不滚动');
+        }
+        await firstRow.getByText(archivedRows[0].title, { exact: true }).waitFor();
+        await page.keyboard.press('Enter');
+        await checkCatalogButton('已归档');
+        assert.equal(await list.evaluate(element => element.scrollTop), top, '往返归档后保留普通目录的阅读位置');
         await page.setViewportSize({ width: viewport.width, height: 720 });
         await page.waitForFunction(() => {
           const navigation = document.querySelector('.navigation-content');

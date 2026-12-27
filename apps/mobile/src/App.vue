@@ -238,7 +238,7 @@ async function switchCatalog(archived: boolean) {
   archivedCatalog.value = archived;
   if (!focused) return;
   await nextTick();
-  if (document.activeElement === document.body) archiveToggle.value?.focus({ preventScroll: true });
+  if (document.activeElement === document.body) archiveToggle.value?.focus();
 }
 function toggleSearch(event?: MouseEvent) {
   if (!authenticated.value) return;
