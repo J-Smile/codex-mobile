@@ -500,7 +500,56 @@ for (const [first, later] of [['hooks', 'open'], ['open', 'hooks']]) {
   });
 }
 
-test('仅有解析问题时保留路径，修复为空对象后重开能展开配置', async t => {
+test('重读部分失败的配置时保留可用详情，失败再试只替换本批来源，不重放导航', async t => {
+  const source = { label: '项目 Hooks', path: '/fixture/hooks.json', config: { command: 'old-command' } };
+  const partial = { ...configuration, sources: [source], issues: [{ path: '/fixture/broken.json', message: '文件无法解析' }] };
+  let result = partial;
+  const { app, show, render, calls } = fixture(t, url => url.endsWith('/open') ? { ok: true } : result);
+  show();
+  await setImmediate();
+  app.showConfig(source, { currentTarget: { open: true } });
+  await app.openDesktop();
+  const previous = app.data.value.sources[0];
+  const focus = t.mock.fn();
+  app.closeButton.value = { focus };
+  const retry = Promise.withResolvers();
+  result = retry.promise;
+  const reading = app.load();
+  await app.load();
+  const pending = await render();
+  assert.match(pending, /正在读取 Hooks 配置.*old-command.*文件无法解析/s);
+  assert.doesNotMatch(pending, /重新读取配置/);
+  assert.equal(focus.mock.callCount(), 1);
+  assert.equal(calls.length, 3);
+
+  retry.reject(new Error('连接中断'));
+  await reading;
+  const failed = await render();
+  assert.match(failed, /old-command.*连接中断.*仍显示上次读取的结果/s);
+  assert.match(failed, /aria-describedby="hooks-test-read-error"[^>]*>重新读取配置<\/button>/);
+  assert.equal(app.data.value.sources[0], previous);
+  assert.match(failed, desktopReceipt);
+
+  const refresh = Promise.withResolvers();
+  result = refresh.promise;
+  const readingAgain = app.load();
+  assert.equal(focus.mock.callCount(), 2);
+  app.sourceList.value = { matches: selector => selector === ':focus-within' };
+  refresh.resolve({ ...configuration, sources: [{ ...source, config: { command: 'new-command' } }] });
+  await readingAgain;
+  assert.equal(focus.mock.callCount(), 3);
+  assert.equal(app.formatted.size, 0);
+  const next = app.data.value.sources[0];
+  assert.notEqual(next.key, previous.key);
+  const restored = await render();
+  assert.doesNotMatch(restored, /old-command|new-command|<pre\b|文件无法解析|重新读取配置|连接中断/);
+  assert.match(restored, desktopReceipt);
+  app.showConfig(next.source, { currentTarget: { open: true } });
+  assert.match(await render(), /new-command/);
+  assert.deepEqual(calls.map(url => url.split('/').pop()), ['hooks', 'open', 'hooks', 'hooks']);
+});
+
+test('仅有解析问题时保留路径，修复为空对象后原地重读能展开配置', async t => {
   const path = '/fixture/.codex/hooks.json';
   const source = { label: '项目 Hooks', path, config: {} };
   let result = { ...configuration, issues: [{ path, message: '配置无法解析' }] };
@@ -510,14 +559,11 @@ test('仅有解析问题时保留路径，修复为空对象后重开能展开�
   const failed = await render();
   assert.match(failed, /配置无法解析/);
   assert.ok(failed.includes(path));
-  assert.doesNotMatch(failed, /hook-empty|重新读取配置|<details\b/);
+  assert.doesNotMatch(failed, /hook-empty|<details\b/);
+  assert.match(failed, /id="hooks-test-issues".*aria-describedby="hooks-test-issues"[^>]*>重新读取配置<\/button>/s);
 
-  app.open.value = false;
-  await vue.nextTick();
-  app.afterClose();
   result = { ...configuration, sources: [source] };
-  show();
-  await setImmediate();
+  await app.load();
   const restored = await render();
   assert.doesNotMatch(restored, /配置无法解析|hook-empty|重新读取配置|<pre\b/);
   const [row] = sourceDetails(restored);
@@ -1201,26 +1247,33 @@ for (const lateSuccess of [false, true]) {
 
 test('同聊天退场保留内容，动画期间切换聊天立即撤下旧命令、路径和导航错误', async t => {
   const source = { label: '项目', path: '/fixture/old/hooks.json', config: { command: 'old-command' } };
+  const retry = Promise.withResolvers();
+  let firstRead = true;
   const { app, show, props, render, emitted, calls } = fixture(t, url => {
     if (url.endsWith('/open')) throw new Error('旧导航失败');
+    if (!firstRead) return retry.promise;
+    firstRead = false;
     return { ...configuration, sources: [source], issues: [{ path: '/fixture/invalid.json', message: '旧配置问题' }] };
   });
   show();
   await setImmediate();
   app.showConfig(source, { currentTarget: { open: true } });
   await app.openDesktop();
+  const reading = app.load();
   app.open.value = false;
   await vue.nextTick();
   assert.match(await render(), /old-command.*旧配置问题.*旧导航失败/s);
 
   props.threadId = 'second';
   await vue.nextTick();
+  retry.resolve({ ...configuration, sources: [source] });
+  await reading;
   assert.equal(app.data.value, null);
   assert.equal(app.formatted.size, 0);
   assert.doesNotMatch(await render(), /old-command|\/fixture\/|旧配置问题|旧导航失败|重试打开/);
   app.afterClose();
   assert.deepEqual(emitted, ['open']);
-  assert.deepEqual(calls, ['/api/threads/isolated-chat/hooks', '/api/threads/isolated-chat/open']);
+  assert.deepEqual(calls, ['/api/threads/isolated-chat/hooks', '/api/threads/isolated-chat/open', '/api/threads/isolated-chat/hooks']);
 });
 
 test('重读时立即关闭，焦点回到原入口时发出 after-close，切换聊天或另选控件时不发出', async t => {

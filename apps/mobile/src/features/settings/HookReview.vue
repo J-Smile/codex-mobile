@@ -22,6 +22,7 @@ const error = ref('');
 const desktopError = ref('');
 const data = shallowRef<ReturnType<typeof prepareReview> | null>(null);
 const formatted = reactive(new Map<HookSource, string>());
+const sourceList = ref<HTMLElement>();
 const closeButton = ref<HTMLButtonElement>();
 const desktopButton = ref<HTMLButtonElement>();
 let opener: HTMLButtonElement | undefined;
@@ -37,6 +38,7 @@ function prepareReview(result: HookReviewData) {
     const hooks = source.config.hooks;
     return {
       source,
+      key: Symbol(),
       pathId: `${titleId}-path-${index}`,
       sameName: (labelCounts.get(source.label) ?? 0) > 1,
       eventNames: hooks && typeof hooks === 'object' ? Object.keys(hooks).join(' · ') : '',
@@ -50,17 +52,21 @@ function revealDesktopButton() {
 }
 
 async function load() {
-  if (!props.threadId || !open.value) return;
+  if (!props.threadId || !open.value || loading.value) return;
   controller?.abort();
   const pending = new AbortController();
   controller = pending;
   loading.value = true;
-  if (error.value) closeButton.value?.focus();
+  if (error.value || data.value?.issues.length) closeButton.value?.focus();
   error.value = '';
-  data.value = null;
   try {
     const result = await request<HookReviewData>(threadUrl(props.threadId, 'hooks'), { signal: pending.signal });
-    if (!pending.signal.aborted) data.value = prepareReview(result);
+    if (pending.signal.aborted) return;
+    const review = prepareReview(result);
+    // 新一批来源可能换序，同名或同路径也不能沿用旧详情。
+    if (sourceList.value?.matches(':focus-within')) closeButton.value?.focus();
+    formatted.clear();
+    data.value = review;
   } catch (failure) { if (!pending.signal.aborted) error.value = (failure as Error).message; }
   finally {
     if (controller !== pending || pending.signal.aborted) return;
@@ -151,10 +157,10 @@ async function openDesktop() {
         <header class="modal-heading"><h2 :id="titleId">审核钩子</h2><button ref="closeButton" type="button" class="icon-button" aria-label="关闭审核钩子" @click="open = false"><Close /></button></header>
         <p class="hook-description">配置来自所选电脑。信任状态和审批请在电脑上确认。</p>
         <p v-if="loading" class="hook-description" role="status">正在读取 Hooks 配置…</p>
-        <template v-else-if="data">
+        <template v-if="data">
           <p v-if="!data.sources.length && !data.issues.length" class="hook-description hook-empty" role="status">本次读取未返回 Hooks 配置。</p>
-          <div v-if="data.sources.length" class="hook-sources">
-            <details v-for="{ source, pathId, sameName, eventNames } in data.sources" :key="pathId" class="hook-source" @toggle="showConfig(source, $event)">
+          <div v-if="data.sources.length" ref="sourceList" class="hook-sources">
+            <details v-for="{ source, key, pathId, sameName, eventNames } in data.sources" :key="key" class="hook-source" @toggle="showConfig(source, $event)">
               <summary>
                 <span>
                   <strong>{{ source.label }}</strong>
@@ -168,11 +174,13 @@ async function openDesktop() {
                 :aria-describedby="pathId">{{ formatted.get(source) }}</pre>
             </details>
           </div>
-          <p v-for="(issue, index) in data.issues" :key="index" class="hook-error"><span>{{ issue.message }}</span><small>{{ issue.path }}</small></p>
+          <div v-if="data.issues.length" :id="titleId + '-issues'">
+            <p v-for="(issue, index) in data.issues" :key="index" class="hook-error"><span>{{ issue.message }}</span><small>{{ issue.path }}</small></p>
+          </div>
         </template>
-        <div v-if="error" class="hook-error">
-          <p :id="titleId + '-read-error'" role="alert"><strong>读取钩子配置</strong> {{ error }}</p>
-          <button type="button" class="hook-retry" :aria-describedby="titleId + '-read-error'" :disabled="loading" @click="load">重新读取配置</button>
+        <div v-if="!loading && (error || data?.issues.length)" class="hook-error">
+          <p v-if="error" :id="titleId + '-read-error'" role="alert"><strong>读取钩子配置</strong> {{ error }}<span v-if="data"> 仍显示上次读取的结果。</span></p>
+          <button type="button" class="hook-retry" :aria-describedby="titleId + (error ? '-read-error' : '-issues')" @click="load">重新读取配置</button>
         </div>
         <p v-if="desktopError" :id="titleId + '-desktop-error'" class="hook-error" role="alert"><strong>在电脑上打开对话</strong> {{ desktopError }}</p>
         <p v-if="openedDesktop" class="hook-description" role="status">电脑已接受打开对话的请求。请在电脑上核对对话，再从输入框选择 Review hooks。</p>
