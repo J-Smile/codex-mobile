@@ -2145,13 +2145,26 @@ try {
   }
   results.push({ id: 'HOST-056', scenario: 'address-save-supersedes-pending-qr-confirmation-and-keeps-only-valid-link', status: 'passed' });
 
-  const focusAndErrorVisible = notice => {
-    const panel = notice.closest('.settings-content');
-    const bounds = panel.getBoundingClientRect();
-    const control = document.activeElement.getBoundingClientRect();
-    const error = notice.getBoundingClientRect();
-    return panel.scrollWidth <= panel.clientWidth && control.top >= bounds.top && control.bottom <= error.top
-      && error.top + parseFloat(getComputedStyle(notice).lineHeight) <= bounds.bottom;
+  const focusAndErrorVisible = async (locator, message) => {
+    const { visible, ...geometry } = await locator.evaluate(notice => {
+      const panel = notice.closest('.settings-content');
+      const bounds = panel.getBoundingClientRect();
+      const focused = document.activeElement;
+      const control = focused.getBoundingClientRect();
+      const error = notice.getBoundingClientRect();
+      const firstLineBottom = error.top + parseFloat(getComputedStyle(notice).lineHeight);
+      const { scrollTop, scrollWidth, clientWidth } = panel;
+      return {
+        visible: scrollWidth <= clientWidth && control.top >= bounds.top && control.bottom <= error.top
+          && firstLineBottom <= bounds.bottom,
+        viewport: { width: innerWidth, height: innerHeight },
+        focusId: focused.id,
+        panel: { top: bounds.top, bottom: bounds.bottom, scrollTop, scrollWidth, clientWidth },
+        field: { top: control.top, bottom: control.bottom },
+        firstLine: { top: error.top, bottom: firstLineBottom },
+      };
+    });
+    assert.equal(visible, true, `${message} ${JSON.stringify(geometry)}`);
   };
   const longSaveError = '合成云连接保存失败：' + 'x'.repeat(2048) + '错误末尾';
   const draft = { name: '  尚未保存  ', url: 'https://draft.example.com/' };
@@ -2170,7 +2183,7 @@ try {
       await settings.keyboard.press('Enter');
       assert.equal(await input.evaluate(field => field === document.activeElement), true);
       assert.equal(await saveError.textContent(), longSaveError);
-      assert.equal(await saveError.evaluate(focusAndErrorVisible), true, '不主动滚动时，回焦字段和完整首行错误同时可见');
+      await focusAndErrorVisible(saveError, '不主动滚动时，回焦字段和完整首行错误同时可见');
       await saveError.evaluate(notice => notice.scrollIntoView({ block: 'end' }));
       const position = await content.evaluate(panel => panel.scrollTop);
       const beforePoll = await statusCount();
@@ -2444,7 +2457,7 @@ try {
     }, readFails);
     assert.equal(await settings.evaluate(() => document.activeElement.id), readFails ? 'retry-autostart' : 'launch-on-login');
     assert.ok((await startupHint.textContent()).includes(longStartupError));
-    assert.equal(await startupHint.evaluate(focusAndErrorVisible), true, '短窗中开关或重试入口与错误首行同时可见');
+    await focusAndErrorVisible(startupHint, '短窗中开关或重试入口与错误首行同时可见');
     await startupHint.click({ position: { x: 8, y: 8 } });
     assert.equal(await startupSwitch.isChecked(), false);
     assert.deepEqual((await startupCalls()).slice(before), [true, 'read'], '点击错误文字不切换系统自启');
