@@ -2205,7 +2205,7 @@ fn stream_update(
     let meta = |snapshot: &Value| {
         let mut value = crate::state::select(snapshot, &["thread", "connection"]);
         value["interactions"] = snapshot.get("interactions").cloned().unwrap_or(json!([]));
-        value["turns"] = json!(snapshot["turns"]
+        let turns = snapshot["turns"]
             .as_array()
             .into_iter()
             .flatten()
@@ -2218,15 +2218,17 @@ fn stream_update(
                         .map(|(field, value)| (field.clone(), value.clone()))
                         .collect(),
                 );
-                value["itemOrder"] = json!(turn["items"]
+                let item_order = turn["items"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(|i| &i["id"])
-                    .collect::<Vec<_>>());
+                    .map(|item| item["id"].clone())
+                    .collect();
+                value["itemOrder"] = Value::Array(item_order);
                 value
             })
-            .collect::<Vec<_>>());
+            .collect();
+        value["turns"] = Value::Array(turns);
         value
     };
     let mut result = meta(snapshot);
@@ -2242,9 +2244,10 @@ fn stream_update(
         if appends == TextAppends::Compact
             && changed_files.as_ref().map(|files| files.len()) == previous_file_count
         {
-            let mut compact = json!({"connection":result["connection"],"textAppends":text_appends});
+            let mut compact = json!({"connection":result["connection"]});
+            compact["textAppends"] = Value::Array(text_appends);
             if !updates.is_empty() {
-                compact["updates"] = json!(updates);
+                compact["updates"] = Value::Array(updates);
             }
             return Some(compact);
         }
@@ -2265,14 +2268,14 @@ fn stream_update(
             turn["itemsPartial"] = json!(false);
         }
     }
-    result["updates"] = json!(updates);
+    result["updates"] = Value::Array(updates);
     if let Some(count) = changed_files.map(|files| files.len()) {
         if Some(count) != previous_file_count {
             result["changedFileCount"] = json!(count);
         }
     }
     if min_append_offset.is_some() {
-        result["textAppends"] = json!(text_appends);
+        result["textAppends"] = Value::Array(text_appends);
     }
     Some(result)
 }
@@ -2845,6 +2848,7 @@ mod stream_tests {
         let compact = stream_update(&previous, &next, TextAppends::Compact, None).unwrap();
         let normal = stream_update(&previous, &next, TextAppends::WithTurnState, None).unwrap();
         assert!(compact.get("turns").is_none());
+        assert_eq!(compact["textAppends"], json!([]));
         assert_eq!(compact["updates"], normal["updates"]);
         assert_eq!(compact["updates"][0]["item"]["output"], "new output");
         assert!(compact.to_string().len() * 20 < normal.to_string().len());
