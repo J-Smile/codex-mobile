@@ -2249,7 +2249,8 @@ async function send(immediate = false) {
   } catch (failure) { if ((failure as Error).name !== 'AbortError' && selectedId.value === threadId) error.value = (failure as Error).message; }
 }
 
-async function sendMessage(prompt: string, mode: MessageMode, images: UploadedImage[] = [], selection: MessageModel = {}, steer = false) {
+async function sendMessage(prompt: string, mode: MessageMode, images: UploadedImage[] = [], selection: MessageModel = {},
+  steer = false, isCurrentDelegation?: () => boolean) {
   const threadId = selectedId.value;
   const bridgeQueue = mode === 'queue' && capabilities.value.bridgeQueue;
   // 代排队列自身报错时，电脑会拒绝新入队。单次读取或行操作失败不影响新消息。
@@ -2290,7 +2291,10 @@ async function sendMessage(prompt: string, mode: MessageMode, images: UploadedIm
       // 首次核对也可能断网。只接受本次发送的迟到回执，切聊天或再次发送就停止等待。
       const message = (failure as Error).message;
       watch([selectedId, () => pendingSends.has(threadId), () => submissions.messageReceipts.get(threadId)], ([current, busy, receipt]) => {
-        if (current === threadId && !busy && receipt?.requestId === requestId && error.value === message) error.value = '';
+        if (current !== threadId || busy || receipt?.requestId !== requestId) return;
+        if (isCurrentDelegation && !isCurrentDelegation()) return;
+        const originalError = isCurrentDelegation ? delegationError : error;
+        if (originalError.value === message) originalError.value = '';
       }, { once: true });
     }
     throw failure;
@@ -2456,7 +2460,8 @@ async function delegate(request: DelegationRequest) {
   delegationError.value = '';
   notice.value = '';
   try {
-    const queued = await sendMessage(composeDraftContext(original.contexts, request.prompt) + sent.annotations, request.mode, images, sent.selection, request.mode === 'now');
+    const queued = await sendMessage(composeDraftContext(original.contexts, request.prompt) + sent.annotations,
+      request.mode, images, sent.selection, request.mode === 'now', isCurrent);
     const textBeforeClear = isCurrent() ? draftText.value : '';
     clearSubmittedDraft(sent);
     if (isCurrent()) {

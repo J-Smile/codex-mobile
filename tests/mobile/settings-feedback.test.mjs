@@ -418,8 +418,12 @@ for (const late of [false, true]) {
   });
 }
 
-for (const reopen of [false, true]) {
-  test('排队委派首次核对失败退出，独立查到已入队后' + (reopen ? '保留同聊重开的新任务' : '保留原面板和草稿'), async t => {
+for (const [mode, change] of [
+  ['now', '原面板'], ['queue', '原面板'], ['queue', '关闭后重开'], ['now', '修改后还原'], ['queue', '后来的错误'],
+]) {
+  const queued = mode === 'queue';
+  const reopen = change === '关闭后重开';
+  test(`${queued ? '排队' : '即时'}委派首次核对失败退出，手动确认后只清原投递错误，保留面板和草稿：${change}`, async t => {
     const replies = [
       Response.json({ message: '委派回执丢失' }, { status: 503 }),
       Response.json({ message: '首次核对失败' }, { status: 503 }),
@@ -432,13 +436,13 @@ for (const reopen of [false, true]) {
     await vue.nextTick();
     panel.app.task.value = '原面板任务';
     panel.app.targetId.value = target.id;
-    panel.app.mode.value = 'queue';
+    panel.app.mode.value = mode;
     const prompt = delegationPrompt('原面板任务', target);
-    await submit({ prompt, mode: 'queue', target });
+    await submit({ prompt, mode, target });
 
     const id = calls[0].body.requestId;
     assert.ok(id);
-    assert.equal(calls[0].body.mode, 'queue');
+    assert.equal(calls[0].body.mode, mode);
     assert.equal(calls[0].body.prompt, reference + '\n\n' + prompt);
     assert.equal(calls.length, 2);
     assert.equal(operationsReady.value, false);
@@ -451,13 +455,20 @@ for (const reopen of [false, true]) {
       assert.equal(panel.props.error, '');
       panel.app.task.value = '重开后的新任务';
       page.markDelegationEdited();
+    } else if (change === '修改后还原') {
+      panel.app.task.value = '改过的任务';
+      page.markDelegationEdited();
+      panel.app.task.value = '原面板任务';
+      page.markDelegationEdited();
+    } else if (change === '后来的错误') {
+      page.delegationError.value = '新的操作失败';
     }
 
     assert.equal(panel.app.canSubmit.value, false);
     const executor = panel.app.targetId.value;
-    const mode = panel.app.mode.value;
+    const timing = panel.app.mode.value;
     replies.push({ operations: [], results: [
-      { id, target: 'parent', kind: 'message', phase: 'accepted', receipt: { status: 'queued' } },
+      { id, target: 'parent', kind: 'message', phase: 'accepted', receipt: queued ? { status: 'queued' } : undefined },
     ] });
     await submissions.loadOperations();
     await vue.nextTick();
@@ -466,15 +477,16 @@ for (const reopen of [false, true]) {
       ['GET', '/api/operations?ids=' + id],
       ['GET', '/api/operations?ids=' + id],
     ]);
-    assert.deepEqual(messageReceipts.get('parent'), { requestId: id, queued: true, visible: false });
+    assert.deepEqual(messageReceipts.get('parent'), { requestId: id, queued, visible: !queued });
     assert.equal(submissions.readiness('parent', true, 0), '');
     assert.equal(page.draft.value, reference + '\n\n原稿');
     assert.equal(panel.props.open, true);
     assert.equal(panel.app.task.value, reopen ? '重开后的新任务' : '原面板任务');
     assert.equal(panel.app.targetId.value, executor);
-    assert.equal(panel.app.mode.value, mode);
-    if (reopen) assert.equal(panel.props.error, '');
-    else t.diagnostic(`原面板保留旧错 ${panel.props.error === '委派回执丢失'}，可提交 ${panel.app.canSubmit.value}`);
+    assert.equal(panel.app.mode.value, timing);
+    if (change === '修改后还原') assert.equal(panel.props.error, '委派回执丢失');
+    else if (change === '后来的错误') assert.equal(panel.props.error, '新的操作失败');
+    else assert.equal(panel.props.error, '');
   });
 }
 
