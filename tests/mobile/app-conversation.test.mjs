@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { setImmediate } from 'node:timers/promises';
 import ts from 'typescript';
-import { computed, effectScope, isReactive, nextTick, reactive, ref, shallowRef, watch } from 'vue';
+import { computed, effectScope, isReactive, nextTick, reactive, ref, shallowRef, toRaw, watch } from 'vue';
 import { threadUrl } from '../../apps/mobile/src/api.ts';
 import { mergeStreamUpdate, useThreadStream } from '../../apps/mobile/src/core/useThreadStream.ts';
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
@@ -23,6 +23,7 @@ const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
 const methods = new Set(['mergeTurns', 'cancelHistory', 'reconcilePending', 'applySnapshot', 'applyUpdate', 'loadOlder', 'activateConversation', 'openProjects', 'send', 'sendMessage', 'resumeTurn', 'scrollBottom', 'onScroll', 'canReloadApp', 'prepareDeviceSwitch', 'preserveBeforeReload', 'submissionContext', 'submissionReason']);
 const declarations = new Set(['turns', 'view', 'afterSearchClosed', 'historyRequest', 'historyGap', 'restoringFrame', 'bottomScroll', 'bottomScrollKey', 'visibleConnectionError', 'visibleError', 'directSubagentInputError', 'subagentInputRejected', 'retryMessages', 'pendingSends', 'sending', 'draftKey', 'draft', 'hasMessage', 'active', 'resumableTurn', 'composerAction', 'conversationHistory', 'firstTurnPending', 'createdThread', 'createdDrafts', 'sendDisabledReason']);
 methods.add('captureDraft');
+methods.add('saveDrafts');
 declarations.add('shouldQueue');
 declarations.add('currentOperation');
 methods.add('deferUntilSearchCloses');
@@ -84,7 +85,7 @@ const selected = ast.statements.filter(node => {
   if (ts.isVariableStatement(node)) return node.declarationList.declarations.some(entry => declarations.has(entry.name.getText(ast)));
   return ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
     && node.expression.expression.getText(ast) === 'watch'
-    && ['selectedId', 'authenticated', '[view, authenticated]', 'currentMessageReceipt', '() => managementCatalog.value?.threads.value'].includes(node.expression.arguments[0]?.getText(ast));
+    && ['selectedId', 'authenticated', 'drafts', '[view, authenticated]', 'currentMessageReceipt', '() => managementCatalog.value?.threads.value'].includes(node.expression.arguments[0]?.getText(ast));
 }).map(node => node.getText(ast)).join('\n');
 const script = stripTypeScriptTypes(selected);
 
@@ -116,6 +117,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
     historyCursor: ref(null), changedFileCount: ref(undefined), loadingHistory: ref(false), historyError: ref(''),
     drafts: reactive({ child: '未发送的草稿' }), draftImages: ref([]), stopping: ref(false), resuming: ref(false), streamStatus: ref('connected'), imagesUploading: ref(false), imageErrors: ref(false), queueState: ref(null),
     voice, composer: ref(null), showDisconnect: ref(false),
+    sessionStorage: { setItem() {} },
     pendingMessages: ref([]), interactions: ref([]), error: ref(''), connectionError: ref(''), catalogError: ref(''),
     newChat: ref(false), navigationOpen: ref(false), usageOpen: ref(false), usagePresented: ref(false), searchOpen: ref(false), returnToSearch: ref(false), searchAutofocus: ref(false), stickToBottom: ref(false), newOutput: ref(false),
     delegationOpen: ref(false), delegationError: ref(''), delegationSource: ref('未发送的草稿'), contextOpen: ref(false), sendMenu: ref(false), chatMenu: ref(false),
@@ -173,7 +175,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
     createChat: () => assert.fail('空输入不应创建对话'),
     useConversationHistory: options => ({ ...options, reset() {}, loadedItem: (threadId, item) => state.detailReady.has(JSON.stringify([threadId, item.id])) ? { ...item, text: '完整正文' } : item }), showConversationLinkError: assert.fail,
     markThreadRead: async thread => { readMarks.push(thread.id); },
-    saveDrafts: () => true, saveModelDrafts: () => true,
+    toRaw, draftsStorageKey: 'fixture-drafts', saveModelDrafts: () => true,
     updateAddress() {}, alignNavigation() {}, resizeComposer() {}, preloadMarkdownPreview: async () => {},
     resumeStream: () => streamResumptions.push(state.selectedId.value),
     clearConversation: () => { state.selectedId.value = ''; state.turns.value = []; },
@@ -2321,6 +2323,23 @@ test('网页重载使用全部图片草稿的可恢复性，已保存的失效�
   app.attachments.canReload.value = true;
   app.imageErrors.value = true;
   assert.equal(app.canReloadApp(), true, '已持久化失效引用可在刷新后恢复');
+});
+
+test('正文和引用同步保存到各自草稿，写入失败后刷新前重试取最新内容', t => {
+  const app = fixture(t, () => assert.fail('保存草稿不应投递消息'));
+  const saved = new Map();
+  app.sessionStorage.setItem = (key, value) => saved.set(key, value);
+  const prompt = '[文件](</work/a.txt>)\n\n' + '草稿正文\n'.repeat(500);
+  app.drafts['new:project'] = prompt;
+  assert.deepEqual(JSON.parse(saved.get('fixture-drafts')), { child: '未发送的草稿', 'new:project': prompt });
+
+  const write = app.sessionStorage.setItem;
+  app.sessionStorage.setItem = () => { throw new Error('存储空间不足'); };
+  app.drafts.child = '更新后的正文';
+  assert.equal(app.preserveBeforeReload(), false);
+  app.sessionStorage.setItem = write;
+  assert.equal(app.preserveBeforeReload(), true);
+  assert.deepEqual(JSON.parse(saved.get('fixture-drafts')), { child: '更新后的正文', 'new:project': prompt });
 });
 
 test('刷新前确认图片草稿保存成功，存储失败时保留文字与模型草稿', t => {

@@ -23,6 +23,7 @@ function fixture(t, { desktopWorkspace = false, coarse = true } = {}) {
     goalOpen: ref(false), contextOpen: ref(false), contextSearchFirst: ref(true), delegationOpen: ref(false),
     sending: ref(false), resuming: ref(false), imagesUploading: ref(false), imageErrors: ref(false), composerMenu: ref(false),
     draftText: ref('@'), composer: ref(null), composerPlus: ref(null), voice: { clear() {}, busy: ref(false) },
+    shortcuts: { input: t.mock.fn() },
     newChat: ref(false), draftKey: ref('chat'), hasMessage: ref(true), resumableTurn: ref(),
     draftImages: ref([]), firstTurnPending: ref(false), delegationError: ref(''),
   };
@@ -68,6 +69,31 @@ test('触屏上下文菜单先点选已有候选，键入 @、仅支持查询或
     desktop.openContext();
     assert.equal(desktop.contextSearchFirst.value, true);
   }
+});
+
+test('普通网页只在键入 @ 时定位上下文，桌面仍按当前光标更新行内候选', async t => {
+  const web = fixture(t, { coarse: false });
+  const prefix = '多行草稿\n'.repeat(500);
+  web.capabilities.value = { contextReferences: true };
+  const selectionStart = t.mock.fn(() => prefix.length + 1);
+  web.composer.value = { selectionStart, sync() {} };
+  for (const event of [{ data: '字' }, { data: null }, { data: '@', isComposing: true }]) {
+    web.draftText.value = prefix + (event.data ?? '') + '后文';
+    web.onComposerInput(event);
+  }
+  assert.equal(selectionStart.mock.callCount(), 0);
+  assert.equal(web.contextOpen.value, false);
+  web.onComposerInput({ data: '@' });
+  await nextTick();
+  assert.equal(selectionStart.mock.callCount(), 1);
+  assert.equal(web.draftText.value, prefix + '后文');
+  assert.equal(web.contextOpen.value, true);
+
+  const desktop = fixture(t, { desktopWorkspace: true });
+  desktop.draftText.value = '@文 后文';
+  desktop.composer.value = { selectionStart: () => 2 };
+  desktop.onComposerInput({ data: '文' });
+  assert.deepEqual(desktop.shortcuts.input.mock.calls.map(call => call.arguments), [[2]]);
 });
 
 test('执行和规划切换不再清除已有目标或修改设置', async t => {

@@ -5,7 +5,7 @@ const navigationVisits = new Map<string, { normalProjectId: string; archivedProj
 </script>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, reactive, ref, shallowRef, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, reactive, ref, shallowRef, toRaw, watch } from 'vue';
 import { AnimatePresence, motion, useReducedMotion } from 'motion-v';
 import ImagePreview from './features/conversation/preview/ImagePreview.vue';
 import FilePreview from './features/conversation/preview/FilePreview.vue';
@@ -905,7 +905,8 @@ function readDrafts(): Record<string, string> {
   } catch { return {}; }
 }
 function saveDrafts() {
-  try { sessionStorage.setItem(draftsStorageKey, JSON.stringify(drafts)); return true; }
+  // 同步监听已逐项跟踪草稿，序列化时直接读取原始字符串表。
+  try { sessionStorage.setItem(draftsStorageKey, JSON.stringify(toRaw(drafts))); return true; }
   catch { return false; }
 }
 watch(drafts, saveDrafts, { deep: true, flush: 'sync' });
@@ -2093,6 +2094,8 @@ function markDraftEdited(key = draftKey.value) {
 function onComposerInput(event: Event) {
   voice.clear();
   const input = event as InputEvent;
+  // 手机和普通网页仅在输入 @ 时定位，避免每次编辑都复制光标前的多行内容。
+  if (!props.desktopWorkspace && (input.data !== '@' || input.isComposing)) return;
   const text = draftText.value;
   const editor = composer.value;
   const caret = editor?.selectionStart() ?? text.length;
@@ -2101,7 +2104,7 @@ function onComposerInput(event: Event) {
     shortcuts.input(caret);
     return;
   }
-  if ((capabilities.value.contextReferences || capabilities.value.catalog) && input.data === '@' && !input.isComposing && /(?:^|\s)@$/.test(text.slice(0, caret))) {
+  if ((capabilities.value.contextReferences || capabilities.value.catalog) && /(?:^|\s)@$/.test(text.slice(0, caret))) {
     draftText.value = text.slice(0, caret - 1) + text.slice(caret);
     // 同一帧消费触发符时，Vue 可能看到的是和上次相同的输入属性。
     void nextTick(() => editor?.sync());
