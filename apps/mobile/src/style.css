@@ -426,7 +426,7 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .welcome-enter-from { opacity: 0; transform: translateY(6px); }
 .welcome-leave-to { opacity: 0; }
 .error-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--error); background: color-mix(in srgb, var(--error) 8%, var(--page)); padding: 4px 12px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
-.navigation-pane .operation-list { display: block; max-height: 28dvh; overflow: auto; overflow-wrap: anywhere; }
+.navigation-pane .operation-list { display: block; flex-shrink: 0; max-height: 28dvh; overflow: auto; overflow-wrap: anywhere; }
 .error-banner > span { flex: 1; min-width: 0; }
 .error-banner .text-button { flex: none; min-width: 44px; min-height: 44px; padding: 0 8px; color: inherit; font-size: 13px; }
 .error-banner .icon-button { color: inherit; }
@@ -537,7 +537,7 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .usage-pane { order: 4; display: none; }
 .app-shell.usage-from-projects .chat-pane { display: none; }
 .navigation-pane { position: relative; z-index: 0; border: 0; overflow: hidden; background: var(--sidebar); }
-.navigation-content { position: relative; z-index: 1; width: 100%; height: 100%; min-height: 0; display: flex; flex-direction: column; }
+.navigation-content { position: relative; z-index: 1; width: 100%; height: 100%; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; }
 .navigation-shade { position: absolute; inset: 0; z-index: 2; background: #000; opacity: 0; pointer-events: none; }
 /* Keep depth on the browser's scroll timeline, never one JS frame behind the page.
    Browsers without scroll timelines retain the same native swipe without parallax. */
@@ -622,12 +622,9 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
     & .composer-region { --composer-bottom: max(4px, var(--safe-bottom-visible)); }
   }
 }
-/* 短横屏仍保留完整的首行和底部操作。导航内容不足时由外层继续纵向滚动。 */
+/* 短横屏将顶部操作排成两列。 */
 @media (orientation: landscape) and (max-height: 500px) and (max-width: 900px) {
-  .app-shell:not(.desktop-workspace) .navigation-content {
-    overflow-y: auto;
-    overscroll-behavior-y: contain;
-  }
+  .app-shell:not(.desktop-workspace) .navigation-content { overscroll-behavior-y: contain; }
   .app-shell:not(.desktop-workspace) .navigation-header {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -656,10 +653,6 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
     grid-row: 2;
     min-width: 0;
     margin-top: 0;
-  }
-  .app-shell:not(.desktop-workspace) .navigation-content > .thread-browser {
-    flex: 1 0 108px;
-    min-height: 108px;
   }
 }
 @media (min-width: 520px) and (max-height: 500px) {
@@ -851,5 +844,6 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
   }
 }
 .navigation-device { margin: 0; padding-inline: 8px; font-size: 12px; }
-.navigation-content > .thread-browser { flex: 1; min-height: 0; height: auto; }
+/* 为状态区和一条完整聊天留出空间，放不下的页脚随导航外层滚动。 */
+.navigation-pane .navigation-content > .thread-browser { flex: 1; min-height: calc(44px + var(--catalog-row-height)); height: auto; }
 .navigation-content { animation: none; }

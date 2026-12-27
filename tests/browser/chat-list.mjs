@@ -224,7 +224,7 @@ const server = http.createServer((request, response) => {
     state.calls.push({ path: url.pathname, query: url.search, method: request.method });
     if (url.pathname === '/api/session') return json({ capabilities });
     if (url.pathname === '/api/projects') return json({ projects, capabilities });
-    if (url.pathname === '/api/operations') return json({ operations: [], results: [] });
+    if (url.pathname === '/api/operations') return json({ operations: state.operations || [], results: [] });
     if (url.pathname === '/api/update-settings') return json({ version: '0.5.4', mode: 'manual', update: { phase: 'idle' } });
     if (url.pathname === '/api/events' && url.searchParams.get('scope') === 'catalog') {
       const limit = Number(url.searchParams.get('limit') || 50);
@@ -312,29 +312,94 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
 try {
-  for (const { entry = 'mobile', ...viewport } of [
+  for (const { entry = 'mobile', hasTouch = entry === 'mobile', shortCatalog = false, ...viewport } of [
+    { width: 320, height: 360, shortCatalog: true }, { width: 932, height: 240, entry: 'pc', shortCatalog: true },
+    { width: 880, height: 210, entry: 'desktop', shortCatalog: true },
+    { width: 881, height: 210, entry: 'desktop', hasTouch: true, shortCatalog: true },
     { width: 402, height: 874 }, { width: 874, height: 402 }, { width: 568, height: 320 },
     { width: 1366, height: 768, entry: 'pc' }, { width: 1280, height: 900, entry: 'desktop' },
   ]) {
     const desktop = entry === 'desktop';
     state = { calls: [], windows: [], tick: 0, threadStreams: 0, closedThreadStreams: 0, revision: 0, waitingFlags: ['waitingOnApproval'] };
-    if (entry === 'pc') state.pinnedId = rows[30].id;
+    if (entry === 'pc' && !shortCatalog) state.pinnedId = rows[30].id;
+    if (shortCatalog && entry === 'mobile') state.operations = [{ id: 'short-notice-0001', target: rows[0].id, kind: 'message', phase: 'unknown' }];
     const task = setInterval(() => state.tick++, 100);
-    const context = await browser.newContext({ viewport, hasTouch: entry === 'mobile', reducedMotion: 'reduce', serviceWorkers: 'block', colorScheme: viewport.width === 402 ? 'dark' : 'light' });
+    const context = await browser.newContext({ viewport, hasTouch, reducedMotion: 'reduce', serviceWorkers: 'block', colorScheme: viewport.width === 402 ? 'dark' : 'light' });
     const page = await context.newPage(); page.setDefaultTimeout(12_000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     const result = { viewport, entry, desktop, status: 'passed', requests: state.windows };
     try {
       await page.goto(origin + (desktop ? '/?workspace=desktop&client=native' : '/'));
-      await page.locator('.navigation-pane .browser-thread').first().waitFor();
+      const list = page.locator('.navigation-pane .browser-list');
+      const firstRow = list.locator('.browser-thread').first();
+      const footer = page.locator('.navigation-footer');
+      await firstRow.waitFor();
+      async function checkDirectoryTargets(safe) {
+        const listBox = await list.boundingBox();
+        const firstBox = await firstRow.boundingBox();
+        const footerBox = await footer.boundingBox();
+        assert.ok(listBox && firstBox && firstBox.y >= listBox.y && firstBox.y + firstBox.height <= listBox.y + listBox.height, '短屏首行应完整落在可滚动目录内');
+        assert.ok(footerBox && listBox.y + listBox.height <= footerBox.y && footerBox.y + footerBox.height <= viewport.height, '短屏目录与页脚不能重叠');
+        const targets = [['首行', desktop && !hasTouch ? 30 : 44], ['Codex Token 用量', 44], ['打开设置', 44]];
+        if (desktop) targets.push(['切换电脑', 38]);
+        for (const [name, minimum] of targets) {
+          const button = name === '首行' ? firstRow : footer.getByRole('button', { name, exact: true });
+          assert.ok(await button.evaluate((element, { inset, minimum }) => {
+            const rect = element.getBoundingClientRect();
+            return rect.width >= 44 && rect.height >= minimum
+              && rect.left >= inset.left && rect.right <= innerWidth - inset.right
+              && rect.top >= 0 && rect.bottom <= innerHeight - inset.bottom
+              && element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+          }, { inset: safe, minimum }), name + ' 应在安全区内且能点中');
+        }
+        return { listHeight: listBox.height, firstRowHeight: firstBox.height, footerTop: footerBox.y };
+      }
+      if (shortCatalog) {
+        if (entry === 'mobile') {
+          const notice = page.getByRole('region', { name: '待确认的操作' });
+          await notice.waitFor();
+          assert.ok((await notice.boundingBox()).height >= 44, '操作提示保留可滚动的阅读区域');
+        }
+        // 从目录头部滚到页脚，测量前不让定位器自动滚动到目标按钮。
+        const header = page.locator('.navigation-header');
+        if (hasTouch) {
+          const touch = await context.newCDPSession(page);
+          const box = await header.boundingBox();
+          const x = box.x + box.width / 2;
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: box.y + box.height - 4 }] });
+          for (const y of [box.height * 0.6, box.height * 0.3, 4]) {
+            await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: box.y + y }] });
+          }
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+          await touch.detach();
+        } else {
+          await header.hover();
+          await page.mouse.wheel(0, viewport.height);
+        }
+        await page.waitForFunction(() => {
+          const navigation = document.querySelector('.navigation-content');
+          return navigation.scrollTop > 0 && navigation.scrollTop + navigation.clientHeight >= navigation.scrollHeight - 1;
+        });
+        assert.equal(await list.evaluate(element => element.scrollTop), 0, '外层滚动不带走首条聊天');
+        result.shortCatalog = await checkDirectoryTargets({ left: 0, right: 0, bottom: 0 });
+        await firstRow.hover();
+        await page.mouse.wheel(0, 128);
+        await page.waitForFunction(() => document.querySelector('.navigation-pane .browser-list').scrollTop >= 128);
+        const top = await list.evaluate(element => element.scrollTop);
+        await page.setViewportSize({ width: viewport.width, height: 720 });
+        await page.waitForFunction(() => {
+          const navigation = document.querySelector('.navigation-content');
+          return navigation.clientHeight === 720 && navigation.scrollTop === 0;
+        });
+        assert.equal(await list.evaluate(element => element.scrollTop), top, '恢复高度后保留目录内的阅读位置');
+        continue;
+      }
       await page.waitForTimeout(1600);
       result.firstScreen = { subscriptions: state.windows.length, cumulativeRows: state.windows.reduce((sum, entry) => sum + entry.rows, 0), renderedRows: await page.locator('.navigation-pane .browser-thread').count() };
       assert.equal(result.firstScreen.subscriptions, 1, '空项目不引发额外订阅');
       assert.equal(result.firstScreen.cumulativeRows, 50);
       if (!desktop) assert.ok(await page.locator('.navigation-header').getByRole('heading', { name: '聊天', exact: true }).isVisible());
-      const list = page.locator('.navigation-pane .browser-list');
-      const firstRow = list.locator('.browser-thread').first();
       const focusedRow = list.locator('.browser-thread:focus');
       const preview = page.locator('.thread-preview');
       const statusBar = page.locator('.navigation-pane .catalog-status-bar');
@@ -609,27 +674,12 @@ try {
         // 直连入口没有切换电脑，单独模拟横屏安全区。
         const safe = { left: 44, right: 44, bottom: 24 };
         await page.addStyleTag({ content: `:root { --safe-left: ${safe.left}px; --safe-right: ${safe.right}px; --safe-bottom: ${safe.bottom}px; }` });
-        const footer = page.locator('.navigation-footer');
         for (const archived of [false, true]) {
           if (archived) await page.getByRole('button', { name: '已归档', exact: true }).tap();
           await firstRow.getByText((archived ? archivedRows : rows)[0].title, { exact: true }).waitFor();
-          const listBox = await list.boundingBox();
-          const firstBox = await firstRow.boundingBox();
-          const footerBox = await footer.boundingBox();
-          assert.ok(listBox && firstBox && firstBox.y >= listBox.y && firstBox.y + firstBox.height <= listBox.y + listBox.height, '短横屏首行应完整落在可滚动目录内');
-          assert.ok(footerBox && listBox.y + listBox.height <= footerBox.y && footerBox.y + footerBox.height <= viewport.height, '短横屏目录与页脚不能重叠');
-          for (const name of ['首行', 'Codex Token 用量', '打开设置']) {
-            const button = name === '首行' ? firstRow : footer.getByRole('button', { name, exact: true });
-            assert.ok(await button.evaluate((element, inset) => {
-              const rect = element.getBoundingClientRect();
-              return rect.width >= 44 && rect.height >= 44
-                && rect.left >= inset.left && rect.right <= innerWidth - inset.right
-                && rect.top >= 0 && rect.bottom <= innerHeight - inset.bottom
-                && element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
-            }, safe), name + ' 应在安全区内且能点中');
-          }
+          const bounds = await checkDirectoryTargets(safe);
           if (!archived) {
-            result.shortLandscape = { listHeight: listBox.height, firstRowHeight: firstBox.height, footerTop: footerBox.y };
+            result.shortLandscape = bounds;
             await checkShortScreenSearch(page, viewport, list, openEmptySearch);
             await checkPagingRetry(list);
             await checkPagingFromFooter();

@@ -29,6 +29,7 @@
 }
 .desktop-sidebar-collapsed .navigation-pane { display: none; }
 .desktop-workspace .navigation-content { animation: none; }
+.desktop-workspace .navigation-content > .thread-browser { min-height: calc(2 * var(--catalog-row-height)); }
 .desktop-workspace .navigation-shade { display: none; }
 .desktop-workspace .navigation-header {
   display: grid;
@@ -296,7 +297,6 @@
   /* 反向排列让短窗的滚动起点落在输入区，向上滚动仍能操作列表。 */
   .app-shell.desktop-workspace.show-chat { flex-direction: column-reverse; overflow-y: auto; }
   .desktop-workspace.show-chat .navigation-pane { order: 4; flex-basis: clamp(64px, 100% - 280px, 310px); }
-  .desktop-workspace.show-chat .navigation-content { overflow-y: auto; }
   .desktop-workspace.show-chat .navigation-content > .thread-browser { min-height: 92px; }
   .desktop-workspace.show-chat .chat-pane { margin-top: 0; min-height: calc(var(--chat-top, 53px) + 130px); }
 }
