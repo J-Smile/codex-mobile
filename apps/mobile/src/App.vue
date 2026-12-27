@@ -513,10 +513,18 @@ const modelSelection = computed({
     else delete modelDrafts[draftKey.value];
   },
 });
-const draftParts = computed(() => splitDraftContext(draft.value));
+const draftParts = computed<ReturnType<typeof splitDraftContext> & { prefix?: string }>(previous => {
+  const value = draft.value;
+  // 前缀包含分隔空行。无引用时仍要识别直接粘贴到正文开头的引用。
+  if (previous?.prefix && value.startsWith(previous.prefix)) {
+    return { ...previous, text: value.slice(previous.prefix.length) };
+  }
+  const parts = splitDraftContext(value);
+  return parts.contexts.length ? { ...parts, prefix: composeDraftContext(parts.contexts, '') } : parts;
+});
 const draftText = computed({
   get: () => draftParts.value.text,
-  set: (value: string) => { draft.value = composeDraftContext(draftParts.value.contexts, value); },
+  set: (value: string) => { draft.value = (draftParts.value.prefix || '') + value; },
 });
 const voice = useVoiceInput({
   contextKey: () => draftKey.value,
@@ -2075,11 +2083,20 @@ function closeContext() {
 }
 
 function insertContext(mention: string) {
-  shortcuts.consume();
-  const parts = draftParts.value;
-  if (!parts.contexts.some((entry) => entry.mention === mention)) {
-    draft.value = composeDraftContext([...parts.contexts, { mention }], parts.text);
+  const current = draftParts.value;
+  function add(text?: string) {
+    let parts = current;
+    if (text !== undefined) {
+      // 没有引用前缀时，去掉触发词可能让正文开头的链接成为引用。
+      parts = current.contexts.length ? { ...current, text } : splitDraftContext(text);
+    }
+    if (!parts.contexts.some(entry => entry.mention === mention)) {
+      draft.value = composeDraftContext([...parts.contexts, { mention }], parts.text);
+    } else if (text !== undefined) {
+      draftText.value = text;
+    }
   }
+  if (!shortcuts.consume(add)) add();
   closeContext();
 }
 
@@ -2659,7 +2676,7 @@ onUnmounted(() => {
               </div>
               </TransitionGroup>
             </ImagePreview>
-            <div v-if="draftParts.contexts.length" class="composer-contexts" aria-label="已添加的上下文"><span v-for="entry in draftParts.contexts" :key="entry.mention" class="composer-context"><span>{{ entry.label }}</span><button type="button" :aria-label="'移除 ' + entry.label" @click="removeContext(entry.mention)"><Close /></button></span></div>
+            <div v-if="draftParts.contexts.length" v-memo="[draftParts.contexts]" class="composer-contexts" aria-label="已添加的上下文"><span v-for="entry in draftParts.contexts" :key="entry.mention" class="composer-context"><span>{{ entry.label }}</span><button type="button" :aria-label="'移除 ' + entry.label" @click="removeContext(entry.mention)"><Close /></button></span></div>
             <div v-if="quoteSources.length" class="composer-contexts" aria-label="引用来源">
               <button v-for="(source, i) in quoteSources" :key="i" class="quote-source" type="button" :title="source.label" @click="showSource(source)">查看来源 · {{ source.label }}</button>
             </div>

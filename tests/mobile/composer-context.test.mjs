@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { nextTick, ref } from 'vue';
+import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import vm from 'node:vm';
+import ts from 'typescript';
+import { Comment, compile, computed, nextTick, reactive, ref, shallowRef, toRaw, watch } from 'vue';
 import { useComposerShortcuts } from '../../apps/mobile/src/features/composer/useComposerShortcuts.ts';
 import { composeDraftContext, splitDraftContext, threadContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 
@@ -23,6 +27,16 @@ test('草稿显示与编辑正文时保留上下文，移除引用不修改正�
   }
 });
 
+test('文件路径含换行时只提取前面的有效引用，后续引用和正文原样保留', () => {
+  const file = { label: 'ok.ts', mention: '[ok.ts](</project/src files/ok.ts>)' };
+  for (const newline of ['\r', '\n', '\r\n']) {
+    const text = `[index.ts](</project/dir${newline}name/index.ts>)\n[讨论](codex://threads/next)\n\n保留正文。`;
+    const parts = splitDraftContext(file.mention + '\n' + text);
+    assert.deepEqual(parts, { contexts: [file], text });
+    assert.deepEqual(splitDraftContext(composeDraftContext(parts.contexts, parts.text)), parts);
+  }
+});
+
 test('同名文件和聊天在草稿往返时保留超长 Windows 路径、聊天 ID、引用顺序和正文', () => {
   const label = 'long [review].ts';
   const path = 'C:/' + 'nested directory/'.repeat(32) + label;
@@ -41,17 +55,227 @@ test('同名文件和聊天在草稿往返时保留超长 Windows 路径、聊�
   assert.equal(composeDraftContext(parts.contexts, parts.text), draft);
 });
 
+function contextEditor(draftKey, drafts) {
+  // 沿用页面的读写和去重逻辑，避免在用例中另写一份移除规则。
+  const page = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8');
+  const source = page.split('<script setup lang="ts">')[1].split('</script>')[0];
+  const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
+  const script = ast.statements.filter(node => {
+    if (ts.isFunctionDeclaration(node)) return ['insertContext', 'removeContext', 'closeContext', 'markDraftEdited', 'saveDrafts', 'onKeydown'].includes(node.name?.text);
+    if (ts.isExpressionStatement(node)) return node.getText(ast).startsWith('watch(drafts, saveDrafts,');
+    return ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => ['turns', 'draft', 'draftEdits', 'draftParts', 'draftText', 'shortcuts'].includes(entry.name.getText(ast)));
+  });
+  const writes = [];
+  const carets = [];
+  const bindings = {
+    computed, draftKey, drafts, composeDraftContext, splitDraftContext, contextOpen: ref(true),
+    useComposerShortcuts, composer: ref({ setCaret: offset => carets.push(offset) }), contextPicker: ref(), canReference: ref(true),
+    props: { desktopWorkspace: true }, selectedId: draftKey, draftImages: ref([]), voice: { busy: ref(false) }, shallowRef,
+    watch, toRaw, draftsStorageKey: 'drafts', sessionStorage: { setItem: (_, value) => writes.push(JSON.parse(value)[draftKey.value]) },
+  };
+  const editor = vm.runInNewContext(stripTypeScriptTypes(script.map(node => node.getText(ast)).join('\n')) +
+    '\n({ draft, draftParts, draftText, insertContext, removeContext, onKeydown, state: { shortcuts, turns, contextOpen, sessionStorage } })', bindings);
+  return { page, ...editor, carets, writes };
+}
+
+test('行内新增只保存最终草稿，开头露出的引用按原顺序去重，存储失败保留内存稿', async () => {
+  const file = '[路径](</src/index.ts>)';
+  const chat = '[讨论](codex://threads/review)';
+  const { draft, draftText, insertContext, carets, state, writes } = contextEditor(ref('chat'), reactive({}));
+  const body = file + '\r\n\r\n正文';
+  draft.value = '@chat' + body;
+  state.shortcuts.input(5);
+  writes.length = 0;
+  insertContext(chat);
+  assert.deepEqual(writes, [[file, chat, '', '正文'].join('\n')]);
+  await nextTick();
+  assert.deepEqual(carets, [0]);
+
+  draft.value = '@file' + body;
+  state.shortcuts.input(5);
+  writes.length = 0;
+  insertContext(file);
+  assert.deepEqual(writes, [body]);
+  insertContext(file);
+  assert.equal(writes.length, 1, '面板重复选择不写入');
+
+  draftText.value = '前 @chat后';
+  state.shortcuts.input(7);
+  const saved = draft.value;
+  const setItem = state.sessionStorage.setItem;
+  state.sessionStorage.setItem = () => { throw new Error('存储空间不足'); };
+  insertContext(chat);
+  assert.equal(draft.value, [file, chat, '', '前 后'].join('\n'));
+  await nextTick();
+  assert.equal(carets.at(-1), 2);
+  assert.equal(writes.at(-1), saved);
+  state.sessionStorage.setItem = setItem;
+  draftText.value += '！';
+  assert.equal(writes.at(-1), [file, chat, '', '前 后！'].join('\n'));
+});
+
+test('正文编辑复用引用，行内去重、移除同名文件与切聊粘贴保留各自路径和正文', async () => {
+  const tab = '[预览 \\[UI\\]](plugin://browser@openai-bundled?mention=tab-v1&browserId=work&tabId=tab&title=%E9%A2%84%E8%A7%88&url=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1%26c%3D2)';
+  const file = '[index.ts](</project/src/index.ts>)';
+  const sibling = '[index.ts](</project/' + '测试 (UI)/'.repeat(32) + 'index.ts>)';
+  const chat = threadContext({ id: 'review', title: '检查 C:\\work\\[UI]\r\n目录' });
+  const body = '[说明](</project/README.md>)\r\n\r\n请保留这个正文链接。' + '\n后续正文。'.repeat(1024);
+  const draftKey = ref('chat');
+  const drafts = reactive({ chat: [tab, file, chat.mention, sibling, '', body].join('\r\n') });
+  const parts = splitDraftContext(drafts.chat);
+  assert.deepEqual(parts.contexts.map(entry => entry.label), ['预览 [UI]', 'index.ts', '检查 C:\\work\\[UI] 目录', 'index.ts']);
+  assert.equal(parts.text, body);
+
+  const { page, draft, draftParts, draftText, insertContext, removeContext, carets, state } = contextEditor(draftKey, drafts);
+  // 只渲染已添加的上下文，共用页面的标签模板和移除事件。
+  const template = page.match(/<div\b[^>]*aria-label="已添加的上下文"[\s\S]*?<\/div>/)[0];
+  const render = compile(template, { isCustomElement: tag => tag === 'Close' });
+  const cache = [];
+  const tags = () => render({ draftParts: draftParts.value, removeContext }, cache);
+  const rows = () => tags().children[0].children;
+  const removeButton = row => row.children.find(child => child.type === 'button').props;
+  const initialTags = tags();
+  const originalContexts = draftParts.value.contexts;
+  const start = body.indexOf('请');
+  draftText.value = body.slice(0, start) + '@index' + body.slice(start);
+  assert.equal(tags(), initialTags);
+  state.shortcuts.input(start + '@index'.length);
+  assert.equal(state.shortcuts.inline.value.query, 'index');
+  insertContext(sibling);
+  await nextTick();
+  assert.equal(state.shortcuts.inline.value, undefined);
+  assert.equal(state.contextOpen.value, false);
+  assert.deepEqual(carets, [start]);
+  assert.equal(draftParts.value.contexts, originalContexts);
+  assert.equal(draft.value, [tab, file, chat.mention, sibling, '', body].join('\n'));
+
+  removeButton(rows()[1]).onClick();
+  assert.equal(draft.value, [tab, chat.mention, sibling, '', body].join('\n'));
+  assert.deepEqual(splitDraftContext(draft.value), {
+    contexts: [parts.contexts[0], parts.contexts[2], parts.contexts[3]], text: body,
+  });
+  insertContext(file);
+  assert.equal(draft.value, [tab, chat.mention, sibling, file, '', body].join('\n'));
+
+  draftKey.value = 'other';
+  draftText.value = tab + '\n\n另一份正文';
+  assert.equal(draftText.value, '另一份正文');
+  assert.deepEqual(draftParts.value.contexts, [parts.contexts[0]]);
+  assert.deepEqual(rows().map(row => row.children[0].children), ['预览 [UI]']);
+  draftKey.value = 'chat';
+  assert.equal(draftText.value, body);
+  assert.deepEqual(rows().map(row => row.key), [tab, chat.mention, sibling, file]);
+
+  draft.value = '';
+  assert.equal(tags().type, Comment);
+  draftText.value = file + '\n\n新稿';
+  assert.equal(rows()[0].key, file);
+  draft.value = sibling + '\n\n新稿';
+  const button = removeButton(rows()[0]);
+  assert.equal(button['aria-label'], '移除 index.ts');
+  button.onClick();
+  assert.equal(draft.value, '新稿');
+});
+
+test('正文首行是引用或普通链接时，连续编辑、移除最后一个标签和切稿后的显示与保存值重读一致', () => {
+  const file = '[文件](</src/index.ts>)';
+  const draftKey = ref('empty');
+  const { draft, draftParts, draftText, insertContext, removeContext, writes } = contextEditor(draftKey, reactive({}));
+
+  function checkSavedDraft(expected) {
+    const saved = writes.at(-1);
+    assert.equal(saved, expected);
+    assert.equal(draft.value, saved);
+    const restored = splitDraftContext(saved);
+    assert.deepEqual(draftParts.value.contexts, restored.contexts);
+    assert.equal(draftText.value, restored.text);
+  }
+
+  for (const [key, firstLine] of [
+    ['same', file],
+    ['different', '[讨论](codex://threads/review)'],
+    ['markdown', '[文档](https://example.com)'],
+  ]) {
+    draftKey.value = key;
+    insertContext(file);
+    const contexts = draftParts.value.contexts;
+    const body = firstLine + '\n\n正文';
+    const edited = body + '续写';
+    draftText.value = body;
+    assert.equal(draftText.value, body);
+    checkSavedDraft(file + '\n\n' + body);
+    draftText.value += '续写';
+    checkSavedDraft(file + '\n\n' + edited);
+    assert.equal(draftParts.value.contexts, contexts);
+
+    removeContext(file);
+    checkSavedDraft(edited);
+    if (key === 'markdown') assert.equal(draftText.value, edited);
+    draftKey.value = 'empty';
+    assert.equal(draftText.value, '');
+    draftKey.value = key;
+    checkSavedDraft(edited);
+  }
+});
+
+test('桌面文件引用阻止历史回填，移除后只取正文，退出后重读同 ID 的等长更正', t => {
+  globalThis.window = { getSelection: () => ({ isCollapsed: true }) };
+  t.after(() => { delete globalThis.window; });
+  const { draft, draftText, draftParts, insertContext, removeContext, onKeydown, state, writes } = contextEditor(ref('chat'), reactive({}));
+  const file = '[当前文件](</src/current.ts>)';
+  const body = '历史正文\n保留换行';
+  const prefix = '[旧文件](</src/old.ts>)\n[旧聊天](codex://threads/previous)\n\n';
+  const loadedTurns = text => [{ id: 'turn', status: 'completed', items: [
+    { id: 'user', type: 'userMessage', content: [{ type: 'text', text: prefix + text }] },
+  ] }];
+  state.turns.value = loadedTurns(body);
+  function press(key) {
+    const event = Object.assign(new Event('keydown', { cancelable: true }), { key });
+    onKeydown(event);
+    return event.defaultPrevented;
+  }
+
+  insertContext(file);
+  assert.equal(draftText.value, '');
+  assert.equal(press('ArrowUp'), false);
+  assert.equal(draft.value, file + '\n\n');
+  assert.deepEqual(writes, [file + '\n\n']);
+
+  removeContext(file);
+  assert.equal(press('ArrowUp'), true);
+  assert.equal(draftText.value, body);
+  assert.equal(draft.value, body);
+  assert.deepEqual(draftParts.value.contexts, []);
+  assert.deepEqual(writes, [file + '\n\n', '', body]);
+
+  assert.equal(press('ArrowDown'), true);
+  assert.equal(draft.value, '');
+  const corrected = '更正正文\n保留换行';
+  assert.equal(corrected.length, body.length);
+  state.turns.value = loadedTurns(corrected);
+  assert.equal(press('ArrowUp'), true);
+  assert.equal(draftText.value, corrected);
+  assert.equal(draft.value, corrected);
+  assert.deepEqual(draftParts.value.contexts, []);
+  assert.deepEqual(writes, [file + '\n\n', '', body, '', corrected]);
+});
+
 test('桌面快捷操作保留正文、引用与光标，历史只取当前聊天已加载的用户正文', async t => {
   globalThis.window = { getSelection: () => ({ isCollapsed: true }) };
   t.after(() => { delete globalThis.window; });
   const text = ref(''), draftKey = ref('first'), carets = [], actions = [];
   const user = text => ({ type: 'userMessage', content: [{ type: 'text', text }] });
+  const request = {
+    type: 'functionCallOutput', namespace: 'codex_app', name: 'send_message_to_thread',
+    output: '<codex_delegation><source_thread_id>parent</source_thread_id><input>[文件](</tmp/b>)\n\n追加 &amp; 说明</input></codex_delegation>',
+  };
   const keys = useComposerShortcuts({
     editor: ref({ setCaret: i => carets.push(i) }), picker: ref(), text, draftKey,
     canReference: () => true, canRecall: () => draftKey.value === 'first',
     commands: () => [{ id: 'plan', label: '规划', enabled: true, run: () => actions.push(text.value) },
       { id: 'goal', label: '目标', enabled: false, run: () => assert.fail('未开放的目标不能调用') }],
-    turns: () => [{ items: [user('较早消息'), { type: 'agentMessage', text: '回复' },
+    turns: () => [{ items: [user('较早消息'), { type: 'agentMessage', text: '回复' }, request,
+      { ...request, name: 'other_tool' }, { ...request, output: '普通工具输出' },
       user('[文件](</tmp/a>)\n\n已发送\n多行'), { ...user('摘要'), contentSource: 'desktop-summary' }] }],
   });
   const type = (value, offset = value.length) => { text.value = value; keys.input(offset); };
@@ -76,9 +300,13 @@ test('桌面快捷操作保留正文、引用与光标，历史只取当前聊�
   press('ArrowUp', { shiftKey: true });
   assert.equal(text.value, '');
   press('ArrowUp'); assert.equal(text.value, '已发送\n多行');
+  request.output = '历史回包已变化';
+  press('ArrowUp'); assert.equal(text.value, '追加 & 说明');
   press('ArrowUp'); assert.equal(text.value, '较早消息');
-  press('ArrowDown'); press('ArrowDown'); assert.equal(text.value, '');
-  press('ArrowUp');
+  press('ArrowDown'); assert.equal(text.value, '追加 & 说明');
+  press('ArrowDown'); assert.equal(text.value, '已发送\n多行');
+  press('ArrowDown'); assert.equal(text.value, '');
+  press('ArrowUp'); press('ArrowUp'); assert.equal(text.value, '较早消息');
   type('已经编辑'); press('ArrowUp'); assert.equal(text.value, '已经编辑');
   type('/pl'); draftKey.value = 'other';
   await nextTick();

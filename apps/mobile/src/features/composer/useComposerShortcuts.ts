@@ -43,17 +43,19 @@ export function useComposerShortcuts(options: {
     token.value = { source: text.value, start: caret - query.length - 1, end: caret, trigger: match[1]!, query };
   }
 
-  function replaceText(value: string, caret: number) {
+  function replaceText(value: string, caret: number, write?: (value: string) => void) {
     const field = editor.value;
-    text.value = value;
+    if (write) write(value);
+    else text.value = value;
     void nextTick(() => field?.setCaret(caret));
   }
 
-  function consume() {
+  function consume(write?: (value: string) => void) {
     const entry = inline.value;
-    if (!entry) return;
+    if (!entry) return false;
     dismiss();
-    replaceText(entry.source.slice(0, entry.start) + entry.source.slice(entry.end), entry.start);
+    replaceText(entry.source.slice(0, entry.start) + entry.source.slice(entry.end), entry.start, write);
+    return true;
   }
 
   function command(id: string) {
@@ -89,9 +91,16 @@ export function useComposerShortcuts(options: {
       const messages: string[] = [];
       for (const turn of options.turns()) {
         for (const item of turn.items) {
-          if (item.contentSource === 'desktop-summary' || (item.type !== 'userMessage' && item.type !== 'functionCallOutput')) continue;
-          const parts = item.type === 'userMessage' ? userMessageText(item) : [chatCreationRequestText(item) || ''];
-          const body = splitDraftContext(parts.map(questionReplyText).join('\n')).text;
+          if (item.contentSource === 'desktop-summary') continue;
+          let message: string;
+          if (item.type === 'userMessage') {
+            message = userMessageText(item).map(questionReplyText).join('\n');
+          } else if (item.type === 'functionCallOutput') {
+            const request = chatCreationRequestText(item);
+            if (!request) continue;
+            message = questionReplyText(request);
+          } else continue;
+          const body = splitDraftContext(message).text;
           if (body.trim()) messages.push(body);
         }
       }

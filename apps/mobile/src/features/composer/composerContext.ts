@@ -26,13 +26,15 @@ export function threadContext(thread: DesktopThread): ContextEntry {
 
 export interface DraftContext { mention: string; label: string }
 
+const draftReference = /^\[((?:\\.|[^\]\\\r\n])+)\]\(((?:plugin:\/\/|codex:\/\/threads\/)[^\s()]*|<(?:[A-Za-z]:[\\/]|\/)[^>\r\n]*>)\)(?:\r?\n|$)/;
+
 // 上下文保存在草稿首部；输入框只展示正文，发送和恢复草稿时仍使用同一份文本。
 export function splitDraftContext(value: string) {
   const contexts: DraftContext[] = [];
   let text = value;
-  const reference = /^\[((?:\\.|[^\]\\\r\n])+)\]\(((?:plugin:\/\/|codex:\/\/threads\/)[^\s()]*|<(?:[A-Za-z]:[\\/]|\/)[^>\r\n]*>)\)(?:\r?\n|$)/;
-  let match: RegExpExecArray | null;
-  while ((match = reference.exec(text))) {
+  while (text.startsWith('[')) {
+    const match = draftReference.exec(text);
+    if (!match) break;
     contexts.push({ mention: match[0].trimEnd(), label: match[1]!.replace(/\\([\\[\]])/g, '$1') });
     text = text.slice(match[0].length);
   }
