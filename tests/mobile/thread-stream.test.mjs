@@ -154,6 +154,32 @@ test('紧凑追加后轮末状态和最后一段正文复用已读前缀，窗�
   assert.equal(trimmed[0].items.at(-1), tool);
   const complete = mergeStreamUpdate(active, { ...update, turns: [{ ...window, itemsPartial: false }] });
   assert.deepEqual(complete[0].items, [tool, { ...answer, text: '甲乙' }]);
+  const nextTool = { id: 'next', type: 'commandExecution', status: 'inProgress' };
+  const expanded = mergeStreamUpdate(active, { ...update,
+    turns: [{ ...window, status: 'inProgress', itemOrder: ['next', 'answer', 'tool'] }],
+    updates: [{ turnId: 'turn', item: nextTool }, { turnId: 'turn', item: completedTool }] });
+  assert.equal(expanded[0].items.length, history.length + 3);
+  assert.equal(expanded[0].items[history.length - 1], history.at(-1));
+  assert.deepEqual(expanded[0].items.slice(-3), [nextTool, { ...answer, text: '甲乙' }, completedTool]);
+  assert.throws(() => mergeStreamUpdate(active, { ...update, turns: [{ ...window, itemOrder: ['next'] }],
+    updates: [{ turnId: 'turn', item: nextTool }] }), StreamBaselineError);
+  assert.equal(reads, 0, '换序、截尾、新增工具和无重叠窗口都沿用已读条目的索引');
+  const continued = mergeStreamUpdate(expanded, { textAppends: [{ ...append, offset: 2, text: '丙' }] });
+  assert.equal(continued[0].items.at(-2).text, '甲乙丙');
+  assert.equal(continued[0].items.at(-1), completedTool);
+  assert.equal(findStreamEntry(active[0].items, 'tool'), tool);
+});
+
+test('部分窗口中旧条目编号重复时，首个重叠处之前的历史只保留一次，正文取最后一份', () => {
+  const history = { id: 'earlier', type: 'agentMessage', text: '历史' };
+  const original = { id: 'answer', type: 'agentMessage', text: '初稿' };
+  const corrected = { ...original, text: '更正' };
+  const current = { id: 'turn', items: [history, original, { id: 'pending', type: 'userMessage' }, corrected] };
+  const merged = mergeStreamUpdate([current], {
+    turns: [{ id: 'turn', status: 'completed', itemsPartial: true, itemOrder: ['answer'] }], updates: [],
+  });
+  assert.deepEqual(merged[0].items, [history, corrected]);
+  assert.equal(findStreamEntry(current.items, 'answer'), original);
 });
 
 test('连续工具输出和正文混合更新复用索引，完成与坏基线保留既有条目', () => {

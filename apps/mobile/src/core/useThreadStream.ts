@@ -9,10 +9,16 @@ export class StreamBaselineError extends Error {}
 type StreamEntry = Turn | ThreadItem;
 const positionsByList = new WeakMap<StreamEntry[], Map<string, number>>();
 
+function buildPositions(entries: StreamEntry[]) {
+  const positions = new Map<string, number>();
+  entries.forEach((entry, index) => positions.set(entry.id, index));
+  return positions;
+}
+
 function indexEntries(entries: StreamEntry[]) {
   let positions = positionsByList.get(entries);
   if (!positions) {
-    positions = new Map(entries.map((entry, index) => [entry.id, index]));
+    positions = buildPositions(entries);
     positionsByList.set(entries, positions);
   }
   return positions;
@@ -93,9 +99,10 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
     const current = result[turnIndex];
     const sameMeta = current && Object.entries(meta).every(([key, value]) => current[key as keyof Turn] === value);
     const replacements = changes.get(meta.id);
+    const previous = current?.items ?? [];
+    const positions = positionsByList.get(toRaw(previous));
     // 轮次结束可能同时带来最后一段正文。顺序对齐后只替换窗口内的条目，保留已读前缀。
     if (current && itemOrder.length) {
-      const positions = positionsByList.get(toRaw(current.items));
       const start = current.items.length - itemOrder.length;
       if (positions?.size === current.items.length && (start === 0 || (meta.itemsPartial && start > 0))
         && itemOrder.every((id, index) => positions.get(id) === start + index)) {
@@ -113,14 +120,24 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
         continue;
       }
     }
-    const items = new Map((current?.items || []).map((item) => [item.id, item]));
-    for (const item of replacements?.values() ?? []) items.set(item.id, item);
-    const ordered = itemOrder.map((id) => items.get(id)).filter((item): item is ThreadItem => !!item);
-    if (meta.itemsPartial && current) {
-      const incomingIds = new Set(itemOrder);
-      const first = current.items.findIndex(item => incomingIds.has(item.id));
-      if (first < 0 && current.items.length) throw new StreamBaselineError('消息已变化，正在重新同步…');
-      ordered.unshift(...current.items.slice(0, Math.max(first, 0)));
+    // 窗口换序或增删时，按新顺序找旧条目，同时确定已读前缀的结束位置。
+    const indexes = positions ?? buildPositions(previous);
+    const ordered: ThreadItem[] = [];
+    let first = previous.length;
+    for (const id of itemOrder) {
+      const index = indexes.get(id);
+      if (index !== undefined) first = Math.min(first, index);
+      const item = replacements?.get(id) ?? (index === undefined ? undefined : previous[index]);
+      if (item) ordered.push(item);
+    }
+    if (meta.itemsPartial && previous.length) {
+      if (first === previous.length) throw new StreamBaselineError('消息已变化，正在重新同步…');
+      // 重复编号取最后一份内容，但前缀仍截止于首次出现的位置。
+      if (indexes.size !== previous.length) {
+        const incomingIds = new Set(itemOrder);
+        first = previous.findIndex(item => incomingIds.has(item.id));
+      }
+      if (first > 0) ordered.unshift(...previous.slice(0, first));
     }
     // 未变化的轮次保留引用，避免流式输出使已完成的正文与执行分组重新计算。
     if (sameMeta && ordered.length === current.items.length && ordered.every((item, index) => item === current.items[index])) continue;
