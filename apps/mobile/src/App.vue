@@ -2873,7 +2873,9 @@ onUnmounted(() => {
         <span v-else class="navigation-connection" role="status"><span :class="['connection-dot', { online: !catalogError && (view !== 'chat' || !selectedId || streamStatus === 'connected') }]" aria-hidden="true"></span><span v-if="desktopWorkspace" class="navigation-device" :title="navigationConnectionLabel">{{ desktopName || '本机' }}</span><span :class="{ 'sr-only': desktopWorkspace }">{{ navigationConnectionLabel }}</span></span>
         <button ref="usageNavigationButton" type="button" class="workspace-utility usage-navigation-button" aria-label="Codex Token 用量" title="Codex Token 用量"
           @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="openUsage()"><component :is="desktopWorkspace ? ChartNoAxesColumn : Histogram" aria-hidden="true" /><span>Token 用量</span></button>
-        <button type="button" class="workspace-utility settings-trigger" aria-label="打开设置" :aria-haspopup="desktopClient ? undefined : 'dialog'" @click="desktopClient ? navigateDesktopHost('settings') : openSettings($event)"><component :is="desktopWorkspace ? Settings : Setting" aria-hidden="true" /><span>设置</span></button>
+        <button type="button" class="workspace-utility settings-trigger" aria-label="打开设置" :aria-haspopup="desktopClient ? undefined : 'dialog'"
+          @keydown.enter="!desktopClient && $event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()"
+          @click="desktopClient ? navigateDesktopHost('settings') : openSettings($event)"><component :is="desktopWorkspace ? Settings : Setting" aria-hidden="true" /><span>设置</span></button>
       </footer>
       </div>
       <div class="navigation-shade" aria-hidden="true"></div>
@@ -2906,7 +2908,9 @@ onUnmounted(() => {
               <span v-if="desktopWorkspace" aria-hidden="true">/</span>
             </div>
           </div>
-          <button v-if="desktopWorkspace" type="button" class="desktop-switch chat-host" :title="desktopName || '本机'" :aria-label="desktopClient || desktopName ? '切换电脑' : '本机连接设置'" aria-haspopup="dialog" :aria-expanded="desktopClient || desktopName ? localPickerOpen || !!devicePickerOpen : settingsOpen" @click="desktopClient || desktopName ? openDesktopPicker() : openSettings($event)"><DesktopMonitor aria-hidden="true" /><span>{{ desktopName || '本机' }}</span><ChevronDown class="desktop-switch-chevron" aria-hidden="true" /></button>
+          <button v-if="desktopWorkspace" type="button" class="desktop-switch chat-host" :title="desktopName || '本机'" :aria-label="desktopClient || desktopName ? '切换电脑' : '本机连接设置'" aria-haspopup="dialog" :aria-expanded="desktopClient || desktopName ? localPickerOpen || !!devicePickerOpen : settingsOpen"
+            @keydown.enter="!desktopClient && !desktopName && $event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()"
+            @click="desktopClient || desktopName ? openDesktopPicker() : openSettings($event)"><DesktopMonitor aria-hidden="true" /><span>{{ desktopName || '本机' }}</span><ChevronDown class="desktop-switch-chevron" aria-hidden="true" /></button>
           <div class="header-actions glass-control">
             <button v-if="newOutput && latestInHeader" ref="latestButton" type="button" class="icon-button" aria-label="回到最新消息" @mousedown.prevent @pointerup="jumpToLatest" @click="jumpToLatest"><ArrowDown /></button>
             <button v-if="active && hasMessage && capabilities.interrupt" type="button" class="icon-button" aria-label="停止任务" :disabled="!capabilities.interrupt || stopping || streamStatus !== 'connected'" @click="stopTurn"><Loading v-if="stopping" class="is-spin" /><span v-else class="task-stop-mark" aria-hidden="true"></span></button>

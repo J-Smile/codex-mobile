@@ -2761,8 +2761,22 @@ try {
         assert.ok(await target.evaluate(el => el === document.activeElement));
         assert.equal(await input.innerText(), '收起侧栏后保留的草稿');
       }
-      await page.getByRole('button', { name: '本机连接设置', exact: true }).click();
       const settings = page.getByRole('dialog');
+      const closeSettings = settings.getByRole('button', { name: '关闭设置', exact: true });
+      for (const name of ['打开设置', '本机连接设置']) {
+        const trigger = page.getByRole('button', { name, exact: true });
+        if (name === '打开设置') await trigger.press('Space');
+        else await trigger.click();
+        await closeSettings.waitFor();
+        await closeSettings.focus();
+        await page.keyboard.down('Enter');
+        await settings.waitFor({ state: 'hidden' });
+        assert.ok(await trigger.evaluate(button => button === document.activeElement), '退出设置后回焦到' + name);
+        await page.keyboard.down('Enter');
+        await page.keyboard.up('Enter');
+        assert.equal(await page.locator('dialog[open]').count(), 0, '按住 Enter 关闭后不从' + name + '重开');
+      }
+      await page.keyboard.press('Enter');
       await settings.getByRole('heading', { name: '设置', exact: true }).waitFor();
       const appearance = settings.getByRole('combobox', { name: '外观', exact: true });
       await appearance.selectOption(colorScheme === 'dark' ? 'light' : 'dark');
@@ -2773,7 +2787,7 @@ try {
       assert.equal(await page.locator('meta[name="color-scheme"]').getAttribute('content'), 'light');
       await appearance.selectOption('system');
       assert.equal(await page.locator('html').getAttribute('data-theme'), colorScheme);
-      await settings.getByRole('button', { name: '关闭设置', exact: true }).click();
+      await closeSettings.click();
       await settings.waitFor({ state: 'hidden' });
       assert.equal(await input.innerText(), '收起侧栏后保留的草稿');
       const body = await page.locator('.conversation').boundingBox();
