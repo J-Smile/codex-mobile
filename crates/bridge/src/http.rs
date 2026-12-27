@@ -1406,13 +1406,15 @@ impl Bridge {
                         metadata["itemWindow"] = json!(true);
                     }
                     metadata = self.enrich(id, metadata, view).await;
-                    let current = format!("{version}{}", checkpoint_context(&metadata));
+                    let context = checkpoint_context(&metadata);
+                    let current = format!("{version}{context}");
                     if checkpoint.as_deref() == Some(current.as_str()) {
-                        resumed = Some(metadata);
+                        resumed = Some((metadata, context));
                     }
                 }
             }
         }
+        let (resumed, resumed_context) = resumed.unzip();
         let needs_baseline = resumed.is_some();
         let history = if native || needs_baseline {
             Value::Null
@@ -1546,7 +1548,7 @@ impl Bridge {
         }
         let (sender, receiver) = mpsc::channel::<std::result::Result<ViewEvent, Infallible>>(4);
         let resumable = checkpoint.is_some();
-        let context = checkpoint_context(&initial);
+        let context = resumed_context.unwrap_or_else(|| checkpoint_context(&initial));
         if resumable
             && view.snapshot.is_some()
             && view.error.is_none()
