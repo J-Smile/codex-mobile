@@ -150,6 +150,117 @@ test('同方向宽度变化保留键盘基线，随后旋转仍按旋转路径�
   assert.equal(app.styles.get('--app-height'), '198px');
 });
 
+test('带键盘转横屏时宽度和方向分帧到达，持焦收起键盘后只恢复一次安全区', t => {
+  for (const { widthFirst, adjustHeight } of [
+    { widthFirst: true },
+    { widthFirst: false },
+    { widthFirst: false, adjustHeight: true },
+  ]) {
+    const app = fixture(t);
+    const composer = { isContentEditable: true };
+    app.resize(390, 844);
+    app.document.activeElement = composer;
+    app.resize(390, 420);
+    app.resize(430, 420);
+    if (adjustHeight) app.resize(430, 400);
+    const callbacks = app.resizes.length;
+
+    if (widthFirst) app.resize(844, 198);
+    const writes = app.styleWrites.length;
+    app.window.screen.orientation.type = 'landscape-primary';
+    app.window.dispatchEvent(new Event('orientationchange'));
+    app.flush();
+    assert.equal(app.keyboardOpen.value, true);
+    assert.equal(app.styleWrites.length, writes, '只有方向更新时不重写布局');
+    if (!widthFirst) app.resize(844, 198);
+    assert.equal(app.shortKeyboardViewport.value, true);
+    assert.equal(app.styles.get('--app-height'), '198px');
+    assert.deepEqual(app.styleRemovals, []);
+
+    app.resize(844, 334);
+    assert.equal(app.keyboardOpen.value, true, '按转走前的 430px 计算，键盘仍占 96px');
+    app.resize(844, 430);
+    assert.equal(app.keyboardOpen.value, false, '横屏恢复后不能继续使用竖屏高度');
+    app.fireTimer(350);
+    app.flush();
+    assert.equal(app.document.activeElement, composer);
+    assert.equal(app.styles.size, 0);
+    assert.deepEqual(app.styleRemovals, ['--app-height', '--viewport-top', '--safe-bottom-visible']);
+    assert.deepEqual(app.resizes.slice(callbacks), [true, false, false], '只有宽度变化才重新对齐聊天');
+  }
+});
+
+test('横屏持焦先回到竖屏宽度，下一帧区分转回竖屏和同方向收键盘', t => {
+  for (const rotateBack of [true, false]) {
+    const app = fixture(t);
+    const composer = { isContentEditable: true };
+    app.resize(390, 844);
+    app.document.activeElement = composer;
+    app.resize(390, 420);
+    app.resize(844, 198, 'landscape-primary');
+    app.resize(390, 420);
+    assert.equal(app.keyboardOpen.value, true, '方向未确认前不能按 390px 横屏高度收起键盘');
+    assert.equal(app.shortKeyboardViewport.value, false);
+    assert.equal(app.styles.get('--app-height'), '420px');
+    assert.deepEqual(app.styleRemovals, []);
+    const writes = app.styleWrites.length;
+
+    if (rotateBack) {
+      app.window.screen.orientation.type = 'portrait-primary';
+      app.window.dispatchEvent(new Event('orientationchange'));
+    }
+    app.flush();
+    assert.equal(app.hasPendingFrame(), false, '同宽确认只测量一帧');
+    assert.equal(app.keyboardOpen.value, rotateBack);
+    assert.equal(app.styleWrites.length, writes);
+    assert.deepEqual(app.resizes, [true, false, true, true]);
+    if (rotateBack) {
+      assert.deepEqual(app.styleRemovals, []);
+      app.resize(390, 844);
+      app.fireTimer(350);
+      app.flush();
+      assert.deepEqual(app.resizes, [true, false, true, true, false]);
+    }
+    assert.equal(app.document.activeElement, composer);
+    assert.equal(app.keyboardOpen.value, false);
+    assert.equal(app.styles.size, 0);
+    assert.deepEqual(app.styleRemovals, ['--app-height', '--viewport-top', '--safe-bottom-visible']);
+  }
+});
+
+test('转回竖屏的确认帧被切后台打断，持焦恢复沿用原竖屏高度且不重复对齐', t => {
+  const app = fixture(t);
+  const composer = { isContentEditable: true };
+  app.resize(390, 710);
+  app.document.activeElement = composer;
+  app.resize(390, 420);
+  app.resize(844, 198, 'landscape-primary');
+  app.resize(390, 420);
+  assert.equal(app.hasPendingFrame(), true);
+  const writes = app.styleWrites.length;
+
+  app.setHidden(true);
+  assert.equal(app.hasPendingFrame(), false);
+  // 后台转屏完成，只有回前台的 visibilitychange 通知重新测量。
+  app.window.screen.orientation.type = 'portrait-primary';
+  app.setHidden(false);
+  app.flush();
+  assert.equal(app.keyboardOpen.value, true);
+  app.fireTimer(350);
+  app.flush();
+  assert.equal(app.document.activeElement, composer);
+  assert.equal(app.styleWrites.length, writes);
+  assert.deepEqual(app.styleRemovals, []);
+  assert.deepEqual(app.resizes, [true, false, true, true]);
+
+  app.resize(390, 614);
+  assert.equal(app.keyboardOpen.value, true, '距原竖屏高度仍差 96px');
+  app.resize(390, 710);
+  assert.equal(app.keyboardOpen.value, false, '不能误用横屏宽度 844px 作为竖屏高度');
+  assert.deepEqual(app.styleRemovals, ['--app-height', '--viewport-top', '--safe-bottom-visible']);
+  assert.deepEqual(app.resizes, [true, false, true, true, false, false]);
+});
+
 test('键盘展开时横竖屏都改宽，转回初始宽度或旋转前宽度都能恢复安全区', t => {
   for (const returnWidth of [390, 430]) {
     const app = fixture(t);
@@ -355,6 +466,56 @@ test('focusout 先保留键盘几何，稳定计时器后清理并回调一次�
   assert.deepEqual(app.resizes, [true, false, false]);
 });
 
+test('移焦按钮后旋转或改宽，缺少最终 resize 时在稳定帧归位并更新键盘基线', t => {
+  for (const [width, height, orientation] of [
+    [844, 390, 'landscape-primary'],
+    [430, 710, 'portrait-primary'],
+  ]) {
+    const app = fixture(t);
+    const composer = { isContentEditable: true, scrollTop: 36 };
+    const button = { matches: () => false };
+    app.resize(390, 844);
+    app.document.activeElement = composer;
+    app.window.scrollY = 120;
+    app.viewport.offsetTop = 120;
+    app.resize(390, 844, 'portrait-primary', 420);
+    app.document.dispatchEvent(new Event('focusout'));
+    app.document.activeElement = button;
+    app.document.dispatchEvent(new Event('focusin'));
+
+    app.resize(width, height, orientation, height - 96, false);
+    if (orientation === 'landscape-primary') app.window.dispatchEvent(new Event('orientationchange'));
+    app.flush();
+    assert.equal(app.keyboardOpen.value, true, '移焦后键盘仍占用 96px，不能提前退出键盘布局');
+    assert.equal(app.styles.get('--viewport-top'), '96px');
+    assert.equal(app.styles.get('--safe-bottom-visible'), '0px');
+    assert.deepEqual(app.styleRemovals, []);
+    assert.deepEqual(app.documentScrolls, []);
+    assert.equal(app.pendingTimerCount(), 1);
+
+    app.viewport.height = height;
+    app.viewport.offsetTop = 0;
+    app.fireTimer(350);
+    app.flush();
+    assert.equal(app.keyboardOpen.value, false);
+    assert.equal(app.document.activeElement, button);
+    assert.deepEqual(app.styleRemovals, ['--app-height', '--viewport-top', '--safe-bottom-visible']);
+    assert.deepEqual(app.documentScrolls, [{ top: 0, behavior: 'instant' }]);
+    assert.equal(composer.scrollTop, 36);
+    assert.deepEqual(app.resizes, [true, false, true, false], '只在改宽时让聊天重新对齐');
+
+    app.document.dispatchEvent(new Event('focusout'));
+    app.document.activeElement = composer;
+    app.document.dispatchEvent(new Event('focusin'));
+    app.flush();
+    assert.equal(app.keyboardOpen.value, false, '完整高度下重新聚焦不能沿用先前的竖屏高度');
+    app.resize(width, height - 96);
+    assert.equal(app.keyboardOpen.value, true);
+    assert.equal(app.styles.get('--viewport-top'), '0px');
+    assert.equal(app.styles.get('--safe-bottom-visible'), '0px');
+  }
+});
+
 test('聊天正文接焦后只归位文档，收键盘的稳定帧不重复滚动', t => {
   const app = fixture(t);
   const composer = { isContentEditable: true, scrollTop: 36 };
@@ -533,16 +694,78 @@ test('带输入焦点回前台时沿用相同几何，键盘随后无 resize 收
   assert.deepEqual(app.resizes, [true, false, false]);
 });
 
-test('同帧窗口与 visualViewport 事件只调度一次并保留一次 onResize', t => {
+test('后台转横屏后 pageshow 与 visibilitychange 先后到达，按当前焦点恢复且只对齐一次', t => {
+  for (const pageShowFirst of [true, false]) {
+    for (const keepFocus of [true, false]) {
+      const app = fixture(t);
+      app.resize(390, 844);
+      app.document.activeElement = { isContentEditable: true };
+      app.viewport.offsetTop = 240;
+      app.resize(390, 844, 'portrait-primary', 420);
+      app.window.scrollY = 62;
+
+      app.setHidden(true);
+      app.resize(844, 390, 'landscape-primary', 198, false);
+      app.window.dispatchEvent(new Event('orientationchange'));
+      if (!keepFocus) {
+        app.document.activeElement = null;
+        app.document.dispatchEvent(new Event('focusout'));
+      }
+      if (pageShowFirst) app.window.dispatchEvent(new Event('pageshow'));
+      assert.equal(app.hasPendingFrame(), false, '页面仍隐藏时不测量横屏尺寸');
+      assert.equal(app.pendingTimerCount(), 0);
+      app.setHidden(false);
+      if (!pageShowFirst) app.window.dispatchEvent(new Event('pageshow'));
+      app.flush();
+      assert.equal(app.canceledTimers.length, pageShowFirst ? 0 : 1, '仅可见时迟到的 pageshow 重排稳定帧');
+      assert.equal(app.pendingTimerCount(), 1);
+      assert.equal(app.keyboardOpen.value, keepFocus);
+      assert.equal(app.window.scrollY, keepFocus ? 62 : 0);
+      assert.equal(app.styles.get('--viewport-top'), keepFocus ? '192px' : undefined);
+      assert.deepEqual(app.resizes, [true, false, true]);
+
+      // 返回后只更新浏览器几何值，不再派发 resize 或 scroll。
+      app.viewport.offsetTop = 0;
+      if (!keepFocus) app.viewport.height = 390;
+      app.fireTimer(350);
+      app.flush();
+      assert.deepEqual(app.resizes, [true, false, true], '稳定帧不重复通知聊天重新对齐');
+      if (keepFocus) {
+        assert.equal(app.styles.get('--app-height'), '198px');
+        assert.equal(app.styles.get('--viewport-top'), '0px');
+        assert.equal(app.styles.get('--safe-bottom-visible'), '0px');
+        assert.deepEqual(app.styleRemovals, []);
+        assert.deepEqual(app.documentScrolls, []);
+      } else {
+        assert.equal(app.styles.size, 0);
+        assert.deepEqual(app.styleRemovals, ['--app-height', '--viewport-top', '--safe-bottom-visible']);
+        assert.deepEqual(app.documentScrolls, [{ top: 0, behavior: 'instant' }]);
+      }
+    }
+  }
+});
+
+test('窗口与 visualViewport 同帧只回调一次，随后仅窗口缩高时重新限制顶部偏移', t => {
   const app = fixture(t);
   app.resize(390, 844);
   app.document.activeElement = { isContentEditable: true };
   const requests = app.rafRequests();
 
-  app.resize(390, 420, 'portrait-primary', 420, false);
+  app.viewport.offsetTop = 24;
+  app.resize(390, 710, 'portrait-primary', 420, false);
   assert.equal(app.hasPendingFrame(), true);
   assert.equal(app.rafRequests(), requests + 1);
   app.flush();
+  assert.equal(app.styles.get('--viewport-top'), '24px');
+  assert.deepEqual(app.resizes, [true, false]);
+
+  // 可视高度未变，布局高度追上后不再有向下偏移的空间。
+  const writes = app.styleWrites.length;
+  app.window.innerHeight = app.document.documentElement.clientHeight = 420;
+  app.window.dispatchEvent(new Event('resize'));
+  app.flush();
+  assert.deepEqual(app.styleWrites.slice(writes), [['--viewport-top', '0px']]);
+  assert.deepEqual(app.styleRemovals, []);
   assert.deepEqual(app.resizes, [true, false]);
 });
 
@@ -564,6 +787,9 @@ test('卸载时取消未执行帧和收键盘计时器，移除监听后不再�
   assert.equal(app.canceledTimers.length, 1);
   assert.equal(app.styleRemovals.length, removals + 3);
 
+  app.window.dispatchEvent(new Event('resize'));
+  app.viewport.dispatchEvent(new Event('resize'));
+  app.viewport.dispatchEvent(new Event('scroll'));
   app.document.dispatchEvent(new Event('focusin'));
   assert.equal(app.rafRequests(), requests, '卸载后监听已移除');
 });
@@ -579,6 +805,31 @@ test('触屏横屏键盘分两次各缩短 96px 时仍保持键盘布局', t => 
   assert.equal(app.keyboardOpen.value, true);
   assert.equal(app.shortKeyboardViewport.value, true);
   assert.equal(app.styles.get('--app-height'), '198px');
+});
+
+test('分段弹出键盘时在 resize 帧前隐藏，回前台只应用最后一段高度', t => {
+  const app = fixture(t);
+  app.resize(844, 390, 'landscape-primary');
+  app.document.activeElement = { isContentEditable: true };
+  app.resize(844, 294);
+  const writes = app.styleWrites.length;
+
+  app.resize(844, 246, 'landscape-primary', 246, false);
+  assert.equal(app.hasPendingFrame(), true);
+  app.setHidden(true);
+  app.resize(844, 390, 'landscape-primary', 390, false);
+  assert.equal(app.hasPendingFrame(), false);
+  assert.equal(app.styles.get('--app-height'), '294px');
+  assert.deepEqual(app.resizes, [true, false]);
+
+  app.setHidden(false);
+  app.resize(844, 198);
+  assert.equal(app.keyboardOpen.value, true);
+  app.fireTimer(350);
+  app.flush();
+  assert.deepEqual(app.styleWrites.slice(writes), [['--app-height', '198px']]);
+  assert.deepEqual(app.styleRemovals, []);
+  assert.deepEqual(app.resizes, [true, false, false]);
 });
 
 test('无触屏桌面聚焦时单独调低窗口高度不触发软键盘', t => {

@@ -14,6 +14,7 @@ export function useAppViewport(options: {
   let restingWidth = 0, restingHeight = 0;
   let landscape: boolean | undefined;
   let previousViewport: { width: number; restingWidth: number; restingHeight: number } | undefined;
+  let beforeWidthChange: { width: number; height: number } | undefined;
   let frame = 0, settleTimer = 0;
   let closingKeyboard = false;
   let appliedHeight: number | undefined;
@@ -51,34 +52,45 @@ export function useAppViewport(options: {
     const widthChanged = nextWidth !== width;
     const focused = document.activeElement as HTMLElement | null;
     const editing = focused?.isContentEditable || focused?.matches('input, textarea, select');
-    if (widthChanged) {
+    // 转屏时方向与尺寸可能分帧更新。只改宽后若方向先到，仍等新高度或下一次改宽。
+    const fromWidth = !widthChanged && beforeWidthChange && visibleHeight !== beforeWidthChange.height
+      ? beforeWidthChange.width : width;
+    let returningHeight = 0;
+    if (fromWidth !== nextWidth) {
+      beforeWidthChange = undefined;
       const nextLandscape = window.screen?.orientation?.type?.startsWith('landscape');
+      const previous = previousViewport && (nextWidth === previousViewport.restingWidth || nextWidth === previousViewport.width)
+        ? previousViewport : undefined;
       if (nextLandscape !== landscape) {
-        // 同方向改宽不覆盖另一方向的记录。转回时匹配完整布局宽度或离开时的宽度。
-        const previous = previousViewport;
-        previousViewport = { width, restingWidth, restingHeight };
-        if (previous && (nextWidth === previous.restingWidth || nextWidth === previous.width)) {
-          restingWidth = previous.restingWidth;
-          restingHeight = previous.restingHeight;
-        } else {
-          restingWidth = nextWidth;
-          restingHeight = width;
-        }
+        previousViewport = { width: fromWidth, restingWidth, restingHeight };
+        restingWidth = previous?.restingWidth ?? nextWidth;
+        restingHeight = previous?.restingHeight ?? fromWidth;
         landscape = nextLandscape;
+      } else if (widthChanged && keyboardOpen.value) {
+        beforeWidthChange = { width, height };
+        returningHeight = previous?.restingHeight ?? 0;
       }
       if (!keyboardOpen.value) restingHeight = layoutHeight;
     }
     // 只有触屏需要用历史高度识别 resizes-content，普通桌面缩窗随当前布局变化。
     const baseline = touch.matches ? Math.max(layoutHeight, restingHeight) : layoutHeight;
     // 触屏键盘在横屏会分两次各缩短约 96px，等到超过 100px 会漏掉第一段。
-    const open = !!(editing || closingKeyboard) && baseline - visibleHeight >= 96;
+    const keyboardThreshold = visibleHeight + 96;
+    let open = !!(editing || closingKeyboard) && baseline >= keyboardThreshold;
     if (open) {
       restingHeight = baseline;
+    } else if (touch.matches && editing && returningHeight >= keyboardThreshold) {
+      // 宽度先回到另一方向时，下一帧确认方向。若只是缩窗，按当前布局退出键盘状态。
+      open = true;
+      schedule();
+    }
+    if (open) {
       const top = Math.min(Math.max(0, viewport?.offsetTop || 0), Math.max(0, layoutHeight - visibleHeight));
       applyGeometry(visibleHeight, top);
     } else {
       restingWidth = nextWidth;
       restingHeight = layoutHeight;
+      beforeWidthChange = undefined;
       closingKeyboard = false;
       clearGeometry();
       // 只归位固定外壳所在的文档，正文和输入框各自保留滚动位置。
@@ -103,7 +115,10 @@ export function useAppViewport(options: {
     window.cancelAnimationFrame(frame);
     frame = 0;
     if (document.hidden) return;
-    closingKeyboard = event.type === 'focusout' && keyboardOpen.value;
+    // 旋转可能发生在失焦后的收键盘动画中，保留过渡状态直到高度恢复或稳定帧。
+    if (event.type !== 'orientationchange') {
+      closingKeyboard = event.type === 'focusout' && keyboardOpen.value;
+    }
     schedule();
     // 回前台或失焦时，WebKit 可能要到转场结束才给出最终尺寸，且没有后续 resize。
     settleTimer = window.setTimeout(() => { closingKeyboard = false; schedule(); }, 350);
