@@ -121,6 +121,7 @@ async function delegationWithImages(t, ...moreUploads) {
   const task = '检查图片并汇总差异';
   function fillTask() {
     panel.app.task.value = task;
+    page.markDelegationEdited();
     panel.app.targetId.value = target.id;
     panel.app.mode.value = 'queue';
   }

@@ -2161,7 +2161,7 @@ test('委派只切换执行者或处理时间时不算任务编辑，成功后�
   app.draft.value = reference + '\n\n原稿';
   app.openDelegation();
   app.markDelegationEdited(false);
-  const request = { prompt: delegationPrompt('原任务'), mode: 'queue' };
+  const request = { prompt: delegationPrompt('原稿'), mode: 'queue' };
   await app.delegate(request);
   assert.equal(app.submissions.calls[0].body.mode, 'queue');
   assert.equal(app.draft.value, '');
