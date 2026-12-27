@@ -95,6 +95,8 @@ declarations.add('readingPendingNotice');
 declarations.add('returnPlace');
 declarations.add('reviewTarget');
 declarations.add('reviewTurnItems');
+declarations.add('reviewEdits');
+declarations.add('reviewFiles');
 declarations.add('reviewedFile');
 declarations.add('quoteSources');
 methods.add('showSource');
@@ -1097,7 +1099,7 @@ test('目标面板关闭后仅在焦点空闲或回到原入口时聚焦输入�
   assert.match(pageSource, /<GoalPanel\b[^>]*@after-close="finishGoalClose"/);
 });
 
-test('文件行引用在新轮输出时复用原轮审阅，更正时更新，改路径或撤下后保留摘录和续写', async t => {
+test('文件行引用在同轮和新轮输出时复用审阅，跟随已完成编辑的更正、排序和撤下并保留原摘录', async t => {
   const app = fixture(t, assert.fail);
   app.props.desktopWorkspace = true;
   const path = 'src/shared.ts';
@@ -1107,16 +1109,22 @@ test('文件行引用在新轮输出时复用原轮审阅，更正时更新，�
   let earlierReads = 0;
   let changeReads = 0;
   let earlierItemReads = 0;
+  let editTypeReads = 0;
   let lineCountReads = 0;
   const first = edit('B');
   first.changes[0].additions = 2;
   app.turns.value = [
     { get id() { earlierReads++; return 'earlier'; }, status: 'completed', items: [edit('other')] },
-    { id: 'current', status: 'completed', items: [
-      { ...first, get id() { earlierItemReads++; return 'B'; }, get changes() { changeReads++; return first.changes; } },
+    { id: 'current', status: 'inProgress', items: [
+      {
+        ...first,
+        get id() { earlierItemReads++; return 'B'; },
+        get type() { editTypeReads++; return first.type; },
+        get changes() { changeReads++; return first.changes; },
+      },
       { ...edit('A'), status: 'inProgress' },
+      { id: 'answer', type: 'agentMessage', text: '' },
     ] },
-    { id: 'next', status: 'inProgress', items: [{ id: 'reply', type: 'agentMessage', text: '' }] },
   ];
   const quote = '> src/shared.ts · 原第 7 行 · 轮次 current · 记录 A\n> -A\n\n请保留原始值';
   app.draft.value = quote;
@@ -1142,16 +1150,42 @@ test('文件行引用在新轮输出时复用原轮审阅，更正时更新，�
   assert.equal(reviewed.path, path);
   assert.equal(reviewed.additions, 3, '实际打开后仍汇总同路径全部已完成记录');
   assert.deepEqual(ids(reviewed.items), ['B', 'A']);
-  assert.ok(changeReads > 0);
+  assert.ok(changeReads > 0 && lineCountReads > 0);
+  changeReads = lineCountReads = 0;
+  for (let offset = 0; offset < 3; offset++) {
+    app.applyUpdate({ connection: 'live', textAppends: [{ turnId: 'current', itemId: 'answer', offset, text: '字' }] });
+    assert.equal(app.reviewedFile.value, reviewed);
+  }
+  assert.equal(app.turns.value[1].items[2].text, '字字字');
+  const update = { connection: 'live', thread: { id: 'child' } };
+  const current = { id: 'current', status: 'inProgress', itemOrder: ['B', 'A', 'answer', 'C'] };
+  app.applyUpdate({ ...update, turns: [current], updates: [{ turnId: 'current', item: { ...edit('C'), status: 'inProgress' } }] });
+  assert.equal(app.turns.value[1].items.at(-1).status, 'inProgress');
+  assert.equal(app.reviewedFile.value, reviewed);
+  assert.equal(changeReads, 0, '同轮正文和未完成的编辑不重新读取文件差异');
+  assert.equal(lineCountReads, 0, '已汇总的增删行数不重复读取');
+
+  const finished = { ...current, status: 'completed' };
+  app.applyUpdate({ ...update, turns: [finished, { id: 'next', status: 'inProgress', itemOrder: ['reply'] }], updates: [
+    { turnId: 'current', item: edit('C') },
+    { turnId: 'next', item: { id: 'reply', type: 'agentMessage', text: '' } },
+  ] });
+  const allEdits = app.reviewedFile.value;
+  assert.deepEqual(ids(allEdits.items), ['B', 'A', 'C']);
   changeReads = 0;
   for (let offset = 0; offset < 3; offset++) {
     app.applyUpdate({ connection: 'live', textAppends: [{ turnId: 'next', itemId: 'reply', offset, text: '字' }] });
-    earlierReads = 0;
-    assert.equal(app.reviewedFile.value, reviewed);
+    earlierReads = editTypeReads = 0;
+    assert.equal(app.reviewedFile.value, allEdits);
     assert.equal(earlierReads, 0, '紧凑增量已建索引，读取审阅时不再从头查轮次');
+    assert.equal(editTypeReads, 0, '新轮输出不重新筛选旧轮的编辑');
   }
   assert.equal(changeReads, 0, '新轮连续追加不重新汇总旧轮文件');
 
+  app.applyUpdate({ ...update, turns: [{ ...finished, itemOrder: ['C', 'A', 'B', 'answer'] }], updates: [] });
+  assert.deepEqual(ids(app.reviewedFile.value.items), ['C', 'A', 'B']);
+  app.applyUpdate({ ...update, turns: [{ ...finished, itemOrder: ['B', 'A', 'answer'] }], updates: [] });
+  assert.deepEqual(ids(app.reviewedFile.value.items), ['B', 'A']);
   const corrected = edit('A');
   corrected.changes[0].diff = '@@ -7 +7 @@\n-A\n+更正';
   app.applyUpdate({ connection: 'live', updates: [{ turnId: 'current', item: corrected }] });
@@ -1159,8 +1193,10 @@ test('文件行引用在新轮输出时复用原轮审阅，更正时更新，�
   assert.deepEqual(app.reviewTarget.value.source, { itemId: 'A', number: 7, text: '-A' });
   app.applyUpdate({ connection: 'live', updates: [{ turnId: 'current', item: edit('A', 'src/moved.ts') }] });
   assert.deepEqual(ids(app.reviewedFile.value.items), ['B']);
+  changeReads = 0;
   app.reviewTarget.value = { turnId: 'current', path: 'src/moved.ts' };
   assert.deepEqual(ids(app.reviewedFile.value.items), ['A']);
+  assert.equal(changeReads, 0, '同轮切换路径复用文件汇总');
   app.reviewTarget.value = { turnId: 'earlier', path };
   assert.deepEqual(ids(app.reviewedFile.value.items), ['other']);
 

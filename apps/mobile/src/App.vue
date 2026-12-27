@@ -618,15 +618,25 @@ const managementPending = computed(() => {
   return items.join('、');
 });
 const reviewTarget = ref<{ turnId: string; path: string; source?: { itemId: string; number: number; text: string } }>();
-// 其他轮次追加正文时，目标轮的条目引用不变，复用已选文件的汇总。
+// 其他轮次追加正文时，目标轮的条目引用不变，无需重新筛选编辑。
 const reviewTurnItems = computed(() => {
   const target = reviewTarget.value;
   return target && findStreamEntry(turns.value, target.turnId)?.items;
 });
-const reviewedFile = computed(() => {
+// 同轮正文追加也会替换条目数组，只有已完成编辑的引用或顺序变化才重新汇总。
+const reviewEdits = computed<ThreadItem[] | undefined>(previous => {
   const items = reviewTurnItems.value;
+  if (!items) return;
+  const edits = items.filter(item => item.type === 'fileChange' && item.status === 'completed');
+  return previous?.length === edits.length && edits.every((edit, index) => edit === previous[index]) ? previous : edits;
+});
+const reviewFiles = computed(() => {
+  const edits = reviewEdits.value;
+  return edits && turnFileChanges(edits);
+});
+const reviewedFile = computed(() => {
   const path = reviewTarget.value?.path;
-  return items && turnFileChanges(items).find(file => file.path === path);
+  return reviewFiles.value?.find(file => file.path === path);
 });
 const quoteSources = computed(() => [...draftText.value.matchAll(/^> (.+?) · 轮次 (\S+) · 记录 (\S+)\r?\n> ([^\r\n]*)/gm)]
   .map(([, label, turnId, rowId, excerpt]) => ({ label: label!, turnId: turnId!, rowId: rowId!, excerpt: excerpt! })));
