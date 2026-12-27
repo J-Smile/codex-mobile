@@ -252,10 +252,10 @@ function resultKeys(event: KeyboardEvent, thread?: DesktopThread) {
 function retry(event: MouseEvent) {
   const fromStart = props.catalog.retryFromStart.value;
   void props.catalog.load(fromStart);
-  // Tab 到底部重试时可能已滚过末行，键盘续载后从该行继续。
-  if (props.active && !props.searchMode && !fromStart && loading.value && event.detail === 0 && document.activeElement === event.currentTarget) {
-    focusPageEnd();
-  }
+  if (!props.active || props.searchMode || !loading.value || event.detail !== 0 || document.activeElement !== event.currentTarget) return;
+  // 首页重试后从目录状态继续，补页仍回到原末行。
+  if (fromStart) void restoreCatalogFocus();
+  else focusPageEnd();
 }
 function focusPageEnd() {
   const last = rows.value.length - 1;
