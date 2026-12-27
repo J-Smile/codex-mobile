@@ -8,7 +8,7 @@ import ts from 'typescript';
 import * as vue from 'vue';
 import { threadUrl } from '../../apps/mobile/src/api.ts';
 import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
-import { turnFileChanges } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { conversationBlocks, turnFileChanges } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import { previewFile } from '../../apps/mobile/src/features/conversation/preview/filePreview.ts';
 import * as imageZoom from '../../apps/mobile/src/features/conversation/preview/imageZoom.ts';
 
@@ -217,6 +217,8 @@ const linkMethods = ['features/conversation/ItemView.vue', 'App.vue'].flatMap(pa
   return ast.statements.filter(node => ts.isFunctionDeclaration(node)
     && ['assetUrl', 'markdown', 'openConversationLink'].includes(node.name?.text)).map(node => node.getText(ast));
 });
+const bindLinks = new Function('{ props, threadUrl, previewFile, selectedId, filePreview, Element, location }',
+  stripTypeScriptTypes(linkMethods.join('\n')) + '\nreturn { assetUrl, markdown, openConversationLink };');
 
 function conversationLinkFixture(t) {
   const chat = chatFixture(t, 'FilePreview');
@@ -231,9 +233,7 @@ function conversationLinkFixture(t) {
   const selectedId = vue.ref('a');
   const filePreview = vue.shallowRef(chat.enter('a'));
   const location = { origin: 'https://example.test' };
-  const bindings = { props, threadUrl, previewFile, selectedId, filePreview, Element, location };
-  const { assetUrl, markdown, openConversationLink } = new Function(...Object.keys(bindings),
-    stripTypeScriptTypes(linkMethods.join('\n')) + '\nreturn { assetUrl, markdown, openConversationLink };')(...Object.values(bindings));
+  const { assetUrl, markdown, openConversationLink } = bindLinks({ props, threadUrl, previewFile, selectedId, filePreview, Element, location });
   function fileEntry(item, path, headings) {
     props.item = item;
     const heading = headings ? { scrollIntoView() { headings.push(item.id); } } : null;
@@ -1110,6 +1110,79 @@ test('同聊天正文重绘保留已放大的原图和位置，关闭时只回�
     assert.equal(target.releases, 0);
     assert.equal(observers[0].disconnects, 1);
     assert.equal(document.activeElement, nextSrc === '/a.png' ? target : document.body);
+  }
+});
+
+test('执行轮替换同路径本地图或同址消息附件，重开当前缩略图时还原缩放并独立释放大图', async t => {
+  const local = id => ({ id, type: 'imageView', path: '/fixture/shared.png' });
+  const attachment = id => ({ id, type: 'userMessage', content: [{ type: 'image', url: 'https://example.test/shared.png' }] });
+  for (const makeItem of [local, attachment]) {
+    const { enter, document, observers, nextFrame } = chatFixture(t, 'ImagePreview');
+    const turn = { id: 'live', status: 'inProgress', items: [makeItem('old')] };
+    let blocks = [];
+    function renderTurn(items) {
+      blocks = conversationBlocks(items, blocks, 'thread');
+      // ImageGroup 按记录挂载，用户附件随所属消息替换。这里只模拟最终的缩略图节点。
+      const [item] = blocks[0].items;
+      const { assetUrl } = bindLinks({ props: { threadId: 'a', item }, threadUrl });
+      const src = item.type === 'imageView' ? assetUrl(item.path) : item.content[0].url;
+      const thumbnail = vue.h('img', { key: item.id, src, role: 'button' });
+      const preview = enter('a', undefined, { default: () => thumbnail });
+      return { preview, target: thumbnail.el };
+    }
+    const { preview, target } = renderTurn(turn.items);
+    await preview.gallery.onClick({ target, preventDefault() {} });
+    const oldDialog = preview.dialog;
+    const old = preview.image;
+    old.onLoad({ currentTarget: old, type: 'load' });
+    preview.zoom(2, { x: -30, y: 25 });
+    assert.deepEqual(preview.transform, { scale: 2, x: 30, y: -25 });
+    observers[0].notify();
+
+    const [updated] = mergeStreamUpdate([turn], {
+      turns: [{ id: turn.id, status: turn.status, itemOrder: ['new'] }],
+      updates: [{ turnId: turn.id, item: makeItem('new') }],
+    });
+    const current = renderTurn(updated.items);
+    await vue.nextTick();
+    assert.equal(current.preview, preview);
+    assert.equal(target.isConnected, false);
+    assert.notEqual(current.target, target);
+    assert.equal(current.target.isConnected, true);
+    if (makeItem === local) {
+      const sources = [target, current.target].map(image => new URL(image.src, 'https://example.test').searchParams);
+      assert.deepEqual(sources.map(query => query.get('itemId')), ['old', 'new']);
+      assert.deepEqual(sources.map(query => query.get('path')), [turn.items[0].path, turn.items[0].path]);
+    } else assert.equal(current.target.src, target.src);
+    // 撤下后的关闭时机和备用回焦位置不在本例中约定。
+    if (preview.dialog) cancelDialog(preview.dialog);
+    await vue.nextTick();
+    assert.equal(old.releases, 1);
+    assert.equal(target.releases, 0);
+    assert.equal(observers[0].disconnects, 1);
+    assert.equal(nextFrame(), 0);
+
+    preview.gallery.onKeydown({ key: 'Enter', target: current.target, preventDefault() {} });
+    await vue.nextTick();
+    const large = preview.image;
+    assert.notEqual(large, old);
+    assert.equal(large.src, current.target.src);
+    assert.deepEqual(preview.transform, { scale: 1, x: 0, y: 0 });
+    old.onLoad({ currentTarget: old, type: 'load' });
+    assert.equal(preview.status, 'loading');
+    large.onLoad({ currentTarget: large, type: 'load' });
+    old.onError({ currentTarget: old, type: 'error' });
+    oldDialog.onClose({ currentTarget: oldDialog });
+    assert.equal(preview.status, 'ready');
+    assert.equal(large.releases, 0);
+    assert.equal(document.activeElement, preview.dialog);
+    cancelDialog(preview.dialog);
+    await vue.nextTick();
+    assert.equal(document.activeElement, current.target);
+    assert.equal(current.target.releases, 0);
+    assert.equal(large.releases, 1);
+    assert.equal(old.releases, 1);
+    assert.equal(observers[1].disconnects, 1);
   }
 });
 
