@@ -94,11 +94,19 @@ function back() {
   showAll();
   return true;
 }
-const numberFormat = new Intl.NumberFormat('zh-CN');
+let numberFormat: Intl.NumberFormat | undefined;
 const shareFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
-const compactFormat = new Intl.NumberFormat('en-US', { notation: 'compact', maximumSignificantDigits: 3, useGrouping: false });
-const integer = (value: number | null | undefined) => value == null ? '未记录' : numberFormat.format(value);
-const compact = (value: number | null | undefined) => value == null ? '未记录' : compactFormat.format(value);
+let compactFormat: Intl.NumberFormat | undefined;
+function integer(value: number | null | undefined) {
+  if (value == null) return '未记录';
+  numberFormat ??= new Intl.NumberFormat('zh-CN');
+  return numberFormat.format(value);
+}
+function compact(value: number | null | undefined) {
+  if (value == null) return '未记录';
+  compactFormat ??= new Intl.NumberFormat('en-US', { notation: 'compact', maximumSignificantDigits: 3, useGrouping: false });
+  return compactFormat.format(value);
+}
 const timestamp = (value: string) => timestampFormat.format(new Date(value));
 const dayLabel = (value: string) => `${Number(value.slice(5, 7))}/${Number(value.slice(8))}`;
 const periodName = (value: UsagePeriod) => ({ today: '今天', '7d': '近 7 天', '30d': '近 30 天', all: '全部时间' })[value];
@@ -226,12 +234,18 @@ async function loadThreads(append = false, background = false) {
       }
       return;
     }
-    if (append) {
-      const loadedIds = new Set(entries.value.map(entry => entry.threadId));
-      entries.value = [...entries.value, ...result.items.filter(item => !loadedIds.has(item.threadId))];
-    } else {
+    if (!append) {
       entries.value = result.items;
       refreshFailure.value = undefined;
+    } else if (result.items.length) {
+      // 只为本页建集合，避免每次续页都复制全部已读 ID。
+      const newIds = new Set<string>();
+      for (const item of result.items) newIds.add(item.threadId);
+      for (const entry of entries.value) newIds.delete(entry.threadId);
+      const added = newIds.size === result.items.length
+        ? result.items
+        : result.items.filter(item => newIds.has(item.threadId));
+      if (added.length) entries.value = entries.value.concat(added);
     }
     listData.value = result;
     listFilter.value = key;
@@ -361,8 +375,8 @@ function showAll() {
   if (!saved || stale.value || snapshotChanged) void load();
   else schedule();
 }
-watch(searchInput, (input, _, cleanup) => {
-  if (!input || !scroller.value) return;
+watch([searchInput, () => props.visible], ([input, visible], _, cleanup) => {
+  if (!visible || !input || !scroller.value) return;
   const observer = new ResizeObserver(() => {
     if (input === document.activeElement) input.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   });
@@ -378,18 +392,20 @@ watch([() => props.visible, () => props.initialThreadId], ([visible], previous) 
     return;
   }
   const scope = props.initialThreadId || '';
+  const saved = sessions.get(scope);
   if (scope !== entryScope) {
     if (wasVisible) rememberSession();
     resetData();
     entryScope = scope;
-    const saved = sessions.get(scope);
     savedGlobal.value = saved?.parent;
     threadId.value = saved?.threadId ?? scope;
     threadTitle.value = saved?.threadTitle ?? props.initialTitle ?? '';
     if (saved) restoreView(saved);
     else { tab.value = 'overview'; period.value = '7d'; selectedDate.value = ''; search.value = ''; }
   }
-  void nextTick(() => restoreScroll(sessions.get(scope)));
+  // 当前入口由视图持有，离开时再保存，避免刷新后仍引用上次的结果。
+  if (saved) sessions.delete(scope);
+  void nextTick(() => restoreScroll(saved));
   void load();
 }, { immediate: true });
 onMounted(() => document.addEventListener('visibilitychange', visibilityChanged));
@@ -445,6 +461,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
                       <div class="usage-axis" aria-hidden="true"><span>{{ compact(peakDay) }}</span><span>{{ compact(peakDay / 2) }}</span><span>0</span></div>
                       <div ref="chartScroller" class="usage-chart-scroll">
                         <div class="usage-bars" role="toolbar" aria-label="按日期筛选用量" :aria-disabled="stale"
+                          v-memo="[days, data.date, chartTabDate, stale]"
                           :style="{ '--day-count': days.length }" @keydown="moveDayFocus" @focusin="revealDay">
                           <button v-for="day in days" :key="day.date" class="usage-bar-button"
                             v-memo="[day.totalTokens, day.outputPercent, peakDay, data.date === day.date, day.date === chartTabDate]"
@@ -479,7 +496,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
                     <p v-if="!data.topThreads?.length" class="usage-caption">暂无对话排行，可从对话明细查看已有记录。</p>
                   </section>
                 </div>
-                <details class="usage-disclosure usage-exact"><summary><span>查看精确数值</span><ArrowRight /></summary><dl class="usage-details"><div v-for="[label, value] in detailRows(selectedMetrics)" :key="label"><dt>{{ label }}</dt><dd>{{ integer(value) }}</dd></div><div><dt>已记录累计</dt><dd>{{ integer(data.lifetime?.totalTokens) }}</dd></div><div><dt>今天</dt><dd>{{ integer(data.today?.totalTokens) }}</dd></div></dl><p class="usage-caption">缓存和推理已包含在输入、输出内。未记录不等于零。K 为千，M 为百万，B 为十亿。</p></details>
+                <details class="usage-disclosure usage-exact" v-memo="[data]"><summary><span>查看精确数值</span><ArrowRight /></summary><dl class="usage-details"><div v-for="[label, value] in detailRows(selectedMetrics)" :key="label"><dt>{{ label }}</dt><dd>{{ integer(value) }}</dd></div><div><dt>已记录累计</dt><dd>{{ integer(data.lifetime?.totalTokens) }}</dd></div><div><dt>今天</dt><dd>{{ integer(data.today?.totalTokens) }}</dd></div></dl><p class="usage-caption">缓存和推理已包含在输入、输出内。未记录不等于零。K 为千，M 为百万，B 为十亿。</p></details>
               </template>
             </section>
           </template>
@@ -503,7 +520,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange',
           <div v-if="appendError" class="usage-message error-text" role="alert"><span>{{ appendError }}</span></div>
           <button v-if="nextCursor" class="usage-more" :disabled="!canLoadMore" @click="loadThreads(true)">{{ listLoading ? '正在读取…' : appendError ? '重试加载更多对话' : '加载更多对话' }}</button>
         </section>
-        <details v-if="currentData" class="usage-disclosure usage-coverage"><summary><span>统计范围与数据覆盖</span><span class="usage-caption">{{ currentData.status === 'indexing' ? '正在整理' : currentData.status === 'partial' ? '部分历史不可用' : '已记录' }}</span><ArrowRight /></summary><p class="usage-caption">仅统计当前电脑可核验的 Codex 用量，不代表账号全部设备的账单。已保存的用量会在原记录缺失后保留。每个对话只统计自身新增用量，子对话单独统计。</p><p v-if="currentData.coverage.indexUnavailable" class="usage-caption">对话索引暂时无法读取，部分标题或历史可能缺失。</p><dl class="usage-details"><div><dt>已处理记录</dt><dd>{{ integer(currentData.coverage.processedSources) }} / {{ integer(currentData.coverage.discoveredSources) }}</dd></div><div><dt>缺失记录</dt><dd>{{ integer(currentData.coverage.missingSources) }}</dd></div><div><dt>无法读取</dt><dd>{{ integer(currentData.coverage.unreadableSources) }}</dd></div><div v-if="currentData.coverage.unsupportedSources"><dt>格式暂不支持</dt><dd>{{ integer(currentData.coverage.unsupportedSources) }}</dd></div><div v-if="currentData.coverage.gapEvents"><dt>未能还原的历史段</dt><dd>{{ integer(currentData.coverage.gapEvents) }}</dd></div><div><dt>待核对用量</dt><dd>{{ integer(currentData.coverage.unassignedEvents) }}</dd></div><div v-if="currentData.coverage.unavailableThreads"><dt>历史缺失的对话</dt><dd>{{ integer(currentData.coverage.unavailableThreads) }}</dd></div></dl><p v-if="currentData.coverage.firstRecordedAt" class="usage-caption">事件记录：{{ timestamp(currentData.coverage.firstRecordedAt) }} 至 {{ timestamp(currentData.coverage.lastRecordedAt!) }}</p></details>
+        <details v-if="currentData" class="usage-disclosure usage-coverage" v-memo="[currentData.status, currentData.coverage]"><summary><span>统计范围与数据覆盖</span><span class="usage-caption">{{ currentData.status === 'indexing' ? '正在整理' : currentData.status === 'partial' ? '部分历史不可用' : '已记录' }}</span><ArrowRight /></summary><p class="usage-caption">仅统计当前电脑可核验的 Codex 用量，不代表账号全部设备的账单。已保存的用量会在原记录缺失后保留。每个对话只统计自身新增用量，子对话单独统计。</p><p v-if="currentData.coverage.indexUnavailable" class="usage-caption">对话索引暂时无法读取，部分标题或历史可能缺失。</p><dl class="usage-details"><div><dt>已处理记录</dt><dd>{{ integer(currentData.coverage.processedSources) }} / {{ integer(currentData.coverage.discoveredSources) }}</dd></div><div><dt>缺失记录</dt><dd>{{ integer(currentData.coverage.missingSources) }}</dd></div><div><dt>无法读取</dt><dd>{{ integer(currentData.coverage.unreadableSources) }}</dd></div><div v-if="currentData.coverage.unsupportedSources"><dt>格式暂不支持</dt><dd>{{ integer(currentData.coverage.unsupportedSources) }}</dd></div><div v-if="currentData.coverage.gapEvents"><dt>未能还原的历史段</dt><dd>{{ integer(currentData.coverage.gapEvents) }}</dd></div><div><dt>待核对用量</dt><dd>{{ integer(currentData.coverage.unassignedEvents) }}</dd></div><div v-if="currentData.coverage.unavailableThreads"><dt>历史缺失的对话</dt><dd>{{ integer(currentData.coverage.unavailableThreads) }}</dd></div></dl><p v-if="currentData.coverage.firstRecordedAt" class="usage-caption">事件记录：{{ timestamp(currentData.coverage.firstRecordedAt) }} 至 {{ timestamp(currentData.coverage.lastRecordedAt!) }}</p></details>
       </div>
     </div>
   </section>
