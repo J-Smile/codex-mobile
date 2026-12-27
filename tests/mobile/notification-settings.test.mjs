@@ -2262,33 +2262,40 @@ test('前后台切换并更换电脑账号时，旧状态回执不污染新实�
   assert.equal(next.permissions(), 0);
 });
 
-test('权限撤回且浏览器清除订阅，回到前台不自动申请，手动授权后只创建一份订阅', async t => {
-  const options = { hidden: true, permission: 'denied' };
-  const f = fixture(t, 'new-desktop', 'new-account', options);
-  f.setHidden(false);
-  await setImmediate();
-  assert.equal(f.permissions(), 0);
-  assert.equal(f.enabled.value, false);
-  await f.toggle();
-  assert.equal(f.permissions(), 1);
-  assert.match(f.error.value, /通知未获允许/);
-  assert.equal(f.calls.length, 0);
-  f.setHidden(true);
-  options.permission = 'granted';
-  f.setHidden(false);
-  await setImmediate();
-  assert.equal(f.permissions(), 1);
-  assert.equal(f.calls.length, 0);
-  const retry = f.toggle();
-  await f.toggle();
-  await retry;
-  assert.equal(f.permissions(), 2);
-  assert.deepEqual(f.calls.map(([url]) => url), ['/api/notifications/key', '/api/notifications/subscribe']);
-  assert.equal(f.enabled.value, true);
-  assert.equal(f.busy.value, false);
-  assert.equal(f.error.value, '');
-  assert.equal(f.notice.value, '');
-});
+for (const permission of ['denied', 'default']) {
+  test(`无本地订阅时手动开启通知返回 ${permission}，回前台不自动申请，重试获准后只登记一次`, async t => {
+    const options = { hidden: true, permission };
+    const f = fixture(t, 'new-desktop', 'new-account', options);
+    f.setHidden(false);
+    await setImmediate();
+    assert.equal(f.permissions(), 0);
+    assert.equal(f.enabled.value, false);
+    await f.toggle();
+    assert.equal(f.permissions(), 1);
+    assert.match(f.error.value, /^通知未获允许。.*重试.*浏览器或系统设置.*若使用 iPhone.*网页 App/);
+    assert.doesNotMatch(f.error.value, /拒绝|永久/);
+    assert.equal(f.enabled.value, false);
+    assert.equal(f.busy.value, false);
+    assert.equal(f.register.mock.callCount(), 0);
+    assert.equal(f.getSubscription(), null);
+    assert.equal(f.calls.length, 0);
+    f.setHidden(true);
+    options.permission = 'granted';
+    f.setHidden(false);
+    await setImmediate();
+    assert.equal(f.permissions(), 1);
+    assert.equal(f.calls.length, 0);
+    const retry = f.toggle();
+    await f.toggle();
+    await retry;
+    assert.equal(f.permissions(), 2);
+    assert.deepEqual(f.calls.map(([url]) => url), ['/api/notifications/key', '/api/notifications/subscribe']);
+    assert.equal(f.enabled.value, true);
+    assert.equal(f.busy.value, false);
+    assert.equal(f.error.value, '');
+    assert.equal(f.notice.value, '');
+  });
+}
 
 test('权限恢复时仍有浏览器订阅，手动重试可以取消普通前台查询，迟到的关闭状态不回写', async t => {
   const options = { endpoint: 'https://web.push.apple.com/existing', permission: 'denied', deferStatus: true };

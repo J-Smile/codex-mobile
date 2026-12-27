@@ -261,7 +261,7 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
       // iOS 要求通知授权直接由用户点击触发，不能放到网络请求之后。
       if (!closing) {
         if (await Notification.requestPermission() !== 'granted') {
-          throw new Error('通知未获允许。可在 iPhone 设置中为这个网页 App 开启通知。');
+          throw new Error('通知未获允许。可点击开关重试，也可在浏览器或系统设置中允许通知。若使用 iPhone，请在“设置”中为此网页 App 开启通知。');
         }
         if (!isCurrentLogin(login)) return;
       }
