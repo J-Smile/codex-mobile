@@ -244,6 +244,48 @@ for (const { name, removed, earlyTimeout } of [
   });
 }
 
+test('立即发送的移除事件先于超时到达，旧行不误发替补消息，主动发送才用最新版本', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const initial = { revision: 'r1', messages: ['a', 'b', 'c'].map(id => ({ id, prompt: id })) };
+  const remaining = { revision: 'r2', messages: [initial.messages[0], initial.messages[2]] };
+  const writes = [];
+  let reads = 0;
+  const { app, props } = await setupQueueWithRequests(t, (_, { method, body, signal }) => {
+    if (method !== 'POST') {
+      reads++;
+      return Response.json(initial);
+    }
+    writes.push(JSON.parse(body));
+    if (writes.length === 1) {
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    }
+    return Response.json({ revision: 'r3', messages: [initial.messages[0]] });
+  });
+  props.capabilities.queueStart = true;
+  const [, selected, previousThird] = app.rows.value;
+  const sending = app.send(selected);
+  t.mock.timers.tick(14_999);
+  props.actions.acceptSnapshot(remaining, 'first');
+  assert.equal(app.rows.value[1].id, 'c');
+  assert.equal(app.canSend('c'), false);
+  t.mock.timers.tick(1);
+  assert.equal(await sending, false);
+  assert.equal(props.busy, false);
+  assert.deepEqual(props.queue, remaining);
+  await app.send(selected);
+
+  // 再次确认列表后，防重锁已解除，旧行仍不能借用新版本提交。
+  props.actions.acceptSnapshot(remaining, 'first');
+  assert.equal(props.error, '');
+  await app.send(selected);
+  await app.send(previousThird);
+  assert.deepEqual(writes, [{ action: 'send', messageId: 'b', revision: 'r1' }]);
+  assert.equal(await app.send(app.rows.value[1]), true);
+  assert.deepEqual(writes[1], { action: 'send', messageId: 'c', revision: 'r2' });
+  assert.equal(writes.length, 2);
+  assert.equal(reads, 1);
+});
+
 for (const removed of [true, false]) {
   test(`立即发送超时后实时快照接替重读，原消息${removed ? '已被取走时不发送替补行' : '换版后只按新行手动发送'}`, async t => {
     const original = { id: 'a', prompt: '原稿' };
