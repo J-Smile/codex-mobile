@@ -1622,22 +1622,34 @@ async function verifyHooks(page) {
     await firstSource.locator('summary').press('Space');
     await reopened.waitFor({ state: 'hidden' });
   }
+  const keyboardRetry = scenario.hookFailures && !scenario.hasTouch;
+  async function activateHookButton(button, result, focusedButton) {
+    if (keyboardRetry) {
+      await button.focus();
+      await page.keyboard.down('Enter');
+    } else await button.click();
+    await result.waitFor();
+    if (!keyboardRetry) return;
+    assert.ok(await focusedButton.evaluate(el => el === document.activeElement), '回执到达时焦点位于预期按钮');
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    assert.ok(await focusedButton.evaluate(el => el === document.activeElement), '按住 Enter 不误关审核面板或再次导航');
+  }
+  const projectConfig = sheet.getByText('合成项目配置', { exact: true });
   if (scenario.hookFailures) {
     const read = sheet.getByRole('button', { name: '重新读取配置', exact: true });
     await read.waitFor();
-    await open.click();
-    await navigate.waitFor();
+    await activateHookButton(open, navigate, navigate);
     for (const [control, action] of [[read, '读取钩子配置'], [navigate, '在电脑上打开对话']]) {
       const alert = sheet.getByRole('alert').filter({ hasText: action });
       assert.ok((await alert.innerText()).includes('合成请求失败'));
       assert.equal(await control.getAttribute('aria-describedby'), await alert.getAttribute('id'));
     }
-    if (scenario.hasTouch) await read.click();
-    else await read.press('Enter');
+    const close = sheet.getByRole('button', { name: '关闭审核钩子' });
+    await activateHookButton(read, projectConfig, close);
     await read.waitFor({ state: 'detached' });
-    assert.ok(await sheet.getByRole('button', { name: '关闭审核钩子' }).evaluate(button => button === document.activeElement));
-  }
-  await sheet.getByText('合成项目配置', { exact: true }).waitFor();
+    assert.ok(await close.evaluate(button => button === document.activeElement));
+  } else await projectConfig.waitFor();
   assert.equal(await sheet.getByRole('alert').count(), scenario.hookFailures ? 1 : 0);
   await sheet.locator('summary').first().click();
   await sheet.getByText('/fixture/project/.codex/hooks.json', { exact: true }).waitFor();
@@ -1655,8 +1667,7 @@ async function verifyHooks(page) {
       assert.ok(scroll.content > scroll.height && scroll.top > 0, '横屏长配置使用面板滚动到达桌面审阅按钮');
       await page.screenshot({ path: path.join(output, `${scenario.name}-navigation-reachable-${scenario.width}.png`), animations: 'disabled' });
     }
-    await navigate.click();
-    await sheet.getByRole('status').filter({ hasText: '电脑已接受打开对话的请求' }).waitFor();
+    await activateHookButton(navigate, sheet.getByRole('status').filter({ hasText: '电脑已接受打开对话的请求' }), open);
     assert.equal(await sheet.getByRole('alert').count(), 0);
     assert.ok(await sheet.locator('details').evaluate(source => source.open), '重试打开电脑不应折叠已展开的配置');
     await open.scrollIntoViewIfNeeded();

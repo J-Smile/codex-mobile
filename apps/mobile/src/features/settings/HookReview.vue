@@ -151,7 +151,8 @@ async function openDesktop() {
   <button type="button" role="menuitem" :disabled="!threadId" @click="show"><Connection /><span>审核钩子</span></button>
   <NativeSheet :open="open" :labelledby="titleId" panel-class="settings-modal" style="--sheet-width: 560px" @close="open = false" @after-close="afterClose">
       <section class="hook-sheet">
-        <header class="modal-heading"><h2 :id="titleId">审核钩子</h2><button ref="closeButton" type="button" class="icon-button" aria-label="关闭审核钩子" @click="open = false"><Close /></button></header>
+        <header class="modal-heading"><h2 :id="titleId">审核钩子</h2><button ref="closeButton" type="button" class="icon-button" aria-label="关闭审核钩子"
+          @keydown.enter="$event.repeat && $event.preventDefault()" @click="open = false"><Close /></button></header>
         <p class="hook-description">配置来自所选电脑。信任状态和审批请在电脑上确认。</p>
         <p v-if="loading" class="hook-description" role="status">正在读取 Hooks 配置…</p>
         <template v-if="data">
@@ -183,7 +184,7 @@ async function openDesktop() {
         <p v-if="openedDesktop" class="hook-description" role="status">电脑已接受打开对话的请求。请在电脑上核对对话，再从输入框选择 Review hooks。</p>
         <footer v-if="desktopSupported">
           <button ref="desktopButton" type="button" class="primary-button hook-desktop" :aria-disabled="openingDesktop"
-            :aria-describedby="desktopError ? titleId + '-desktop-error' : undefined" @click="openDesktop">
+            :aria-describedby="desktopError ? titleId + '-desktop-error' : undefined" @keydown.enter="$event.repeat && $event.preventDefault()" @click="openDesktop">
             <Loading v-if="openingDesktop" class="is-spin" /><Monitor v-else />
             {{ openingDesktop ? '正在打开…' : desktopError ? '重试打开电脑上的对话' : '在电脑审阅' }}
           </button>
