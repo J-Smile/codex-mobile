@@ -1890,6 +1890,13 @@ try {
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, desktop, ids: ['INTERACT-013'], status: 'passed' };
     try {
+      const nextThread = desktop && viewport.width === 1440
+        ? { ...thread, id: 'managed-question', title: 'Mobile 新建验收' } : undefined;
+      if (nextThread) {
+        await page.route(origin + '/api/thread-catalog*', route => route.fulfill({
+          json: { threads: [thread, nextThread], nextCursor: null },
+        }));
+      }
       await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
       if (viewport === phone || viewport.width === 880) await checkSettingsRetry(page, desktop);
@@ -1902,11 +1909,29 @@ try {
         questions: [{ id: 'layout-answer', question: '你希望接下来处理哪一项？请选择一个方向，也可以填写具体要求。', header: '', options: [
           { label: '优化问题面板的排版与间距', description: '' }, { label: '检查消息与队列的同步状态', description: '' }, { label: '整理验证结果与剩余事项', description: '' },
         ] }] };
-      state.interactions = [entry]; publish();
       const panel = page.locator('.pending-interaction');
+      if (nextThread) {
+        await page.getByRole('button', { name: '更多操作', exact: true }).press('Enter');
+        await page.getByRole('menuitemradio', { name: '目标', exact: true }).press('Enter');
+        const goal = page.locator('.composer-popover .goal-content');
+        await goal.locator('textarea:focus').waitFor();
+        // 不向 A 推送问题，由侧栏切入 B 时的首份快照带回。
+        state.interactions = [entry];
+        await page.locator('.navigation-pane .browser-thread').filter({ hasText: nextThread.title }).click();
+        await page.waitForURL(url => url.searchParams.get('thread') === nextThread.id);
+        await goal.waitFor({ state: 'hidden' });
+      } else {
+        state.interactions = [entry]; publish();
+      }
       await panel.waitFor();
+      if (nextThread) {
+        assert.ok(await composer.evaluate(field => field !== document.activeElement), '旧目标退出后不抢焦到新聊天的普通输入框');
+      }
       await page.locator('.question-choice').first().click();
       await page.screenshot({ path: path.join(output, `question-layout-${desktop ? 'desktop' : 'mobile'}-${viewport.width}.png`), animations: 'disabled' });
+      if (nextThread) {
+        assert.ok(await panel.evaluate(element => element.contains(document.activeElement)), '侧栏切换后焦点留在新聊天的问题内');
+      }
       assert.equal(await page.locator('.interaction-submit').isEnabled(), true);
       const initialButton = await page.locator('.interaction-submit').boundingBox();
       assert.ok(initialButton && initialButton.x >= 0 && initialButton.x + initialButton.width <= viewport.width && initialButton.y + initialButton.height <= viewport.height, '作答操作不能被卡片裁剪或挤出屏幕');
@@ -1930,6 +1955,7 @@ try {
       await page.locator('.pending-interactions').waitFor({ state: 'hidden' });
       const replies = state.calls.filter(call => call.path.includes('/interactions/'));
       assert.equal(replies.length, 1);
+      if (nextThread) assert.equal(replies[0].path, '/api/threads/' + nextThread.id + '/interactions/' + entry.id);
       assert.deepEqual(replies[0].input.answers, { 'layout-answer': ['请保留已填写的答案。'] });
       assert.equal(await composer.innerText(), desktop ? '问题打开时仍可编辑普通草稿' : '保留普通消息草稿');
       if (viewport === phone) await checkDesktopResolution(page, composer);
