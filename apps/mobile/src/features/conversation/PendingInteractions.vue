@@ -51,8 +51,9 @@ watch([() => props.threadId, () => props.interactions, () => props.ready, () => 
   // 检查点确认的是已有列表。重复应用旧投递字段会覆盖刚收到的回复回执。
   if (threadId === previousThread && entries === previousEntries) replies.ready = ready ?? true;
   else replies.sync(threadId, entries, ready ?? true, editing);
-  if (editing && !disabled && (wasReady !== ready || wasDisabled) && replies.active?.replySupported && replies.confirmed(replies.active)) {
-    replies.drafts[replies.active.id]!.minimized = true;
+  if (editing && !disabled && (wasReady !== ready || wasDisabled)) {
+    const current = active.value;
+    if (current?.replySupported && replies.confirmed(current)) replies.drafts[current.id]!.minimized = true;
   }
 }, { immediate: true });
 watch([active, () => replies.threadId], ([value, threadId], [, previousThread]) => {

@@ -485,6 +485,59 @@ test('桌面处理另一项后，持焦选择器卸载只回到同一卡片，�
   }
 });
 
+test('同聊天电脑处理选中的审批后，旧选择器不抢焦或滚动，剩余问题保留原题和答案', async t => {
+  for (const moved of [false, true]) {
+    const entry = question();
+    const approval = { id: 'command', kind: 'approval', title: '确认命令', replySupported: true };
+    const { app, props, calls, observers } = fixture(t, [entry, approval]);
+    app.selectOption(1);
+    await app.changeQuestion(1);
+    app.draft.value.text.details = '第二题草稿';
+    await app.selectRequest({ target: { value: approval.id } });
+    assert.equal(app.active.value.id, approval.id);
+
+    const picker = vue.markRaw({});
+    const document = { body: {}, activeElement: picker };
+    const focus = t.mock.fn(function () { document.activeElement = this; });
+    const scroll = t.mock.fn();
+    const oldPanel = vue.markRaw({ ownerDocument: document, closest: () => null, focus });
+    app.panel.value = oldPanel;
+    app.requestPicker.value = picker;
+    props.keyboardOpen = true;
+    await settled();
+    assert.equal(observers.has(oldPanel), true);
+
+    const target = moved ? {} : document.body;
+    const input = vue.markRaw({ focus, scrollIntoView: scroll });
+    const panel = vue.markRaw({
+      ownerDocument: document, focus, scrollTop: 24, scrollHeight: 320, scrollTo: scroll,
+      querySelector: selector => selector.includes(':focus') && document.activeElement !== input ? null : input,
+    });
+    // 同一聊天换了请求，渲染时整张卡片和选择器一起卸载。
+    vue.watch(() => app.visibleRequests.value.length, () => {
+      app.requestPicker.value = undefined;
+      app.panel.value = panel;
+      app.closeButton.value = { focus };
+      app.answerInput.value = input;
+      app.responseBody.value = { focus, scrollTo: scroll, scrollIntoView: scroll };
+      document.activeElement = target;
+    }, { flush: 'post', once: true });
+    props.interactions = [entry];
+    await settled();
+    assert.equal(observers.has(oldPanel), false);
+    observers.get(panel)();
+    assert.equal(focus.mock.callCount(), 0);
+    assert.equal(document.activeElement, target);
+    assert.equal(scroll.mock.callCount(), 0);
+    assert.equal(panel.scrollTop, 24);
+    assert.equal(app.replies.drafts[approval.id], undefined);
+    assert.equal(app.active.value.id, entry.id);
+    assert.equal(app.question.value.id, 'details');
+    assert.deepEqual(questionAnswers(entry, app.draft.value), { choice: ['排队'], details: ['第二题草稿'] });
+    assert.equal(calls.length, 0);
+  }
+});
+
 test('切请求和展开等待渲染时，保留已转到队列编辑或选择器的焦点', async t => {
   const next = question({ id: 'next' });
   const { app, document } = await openQuestionFromEditor(t, [question(), next]);
@@ -548,6 +601,23 @@ test('工作区打开目标请求可从页面主体回焦，换聊天后不展�
   assert.equal(app.active.value.id, entry.id);
   assert.equal(app.minimized.value, true);
   assert.equal(document.activeElement, editor);
+});
+
+test('工作区打开请求时同编号换轮，旧操作不聚焦新卡片，再次选择仍可回焦', async t => {
+  const entry = question(), next = question({ id: 'next' });
+  const { app, props, document } = await openQuestionFromEditor(t, [entry, next]);
+  const newBody = { focus() { document.activeElement = newBody; } };
+  const opening = app.showRequest(next.id);
+  document.activeElement = document.body;
+  props.interactions = [entry, { ...next, turnId: 'turn-2' }];
+  app.responseBody.value = newBody;
+  await opening;
+  assert.equal(app.active.value.turnId, 'turn-2');
+  assert.equal(app.minimized.value, false);
+  assert.equal(document.activeElement, document.body);
+
+  await app.showRequest(next.id);
+  assert.equal(document.activeElement, newBody);
 });
 
 test('回复权限撤销时归还普通输入焦点，恢复后主动展开才继续原题', async t => {

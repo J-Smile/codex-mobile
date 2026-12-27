@@ -146,9 +146,10 @@ export class InteractionReplyState {
   }
 
   get active() {
-    return this.visible.find(entry => entry.id === this.current.selectedId)
-      || this.visible.find(entry => this.confirmed(entry) && entry.replySupported && !this.drafts[entry.id]?.deliveryStatus && !this.drafts[entry.id]?.busy)
-      || this.visible[0];
+    const visible = this.visible;
+    return visible.find(entry => entry.id === this.current.selectedId)
+      || visible.find(entry => this.confirmed(entry) && entry.replySupported && !this.drafts[entry.id]?.deliveryStatus && !this.drafts[entry.id]?.busy)
+      || visible[0];
   }
 
   select(id: string) {
