@@ -2079,3 +2079,47 @@ test('普通网页切换已配对电脑被拦时保留原地址，重选只跳�
     assert.deepEqual(app.sessions, [['A', '/api/session']]);
   }
 });
+
+test('在线电脑首屏预取未完成时快速收起再打开列表，只刷新新一轮测速并保留聊天连接', async t => {
+  const session = Promise.withResolvers();
+  const prefetch = t.mock.fn(() => session.promise);
+  const app = await latencyFixture(t, 'https://mobile.example/?desktop=current', ['current'], {
+    request: prefetch,
+    readAccount: async () => ({ id: 'account', accountEvents: true, desktops: [
+      { id: 'current', name: '当前电脑', online: true, publicKey: 'current-key' },
+    ] }),
+  });
+  const { probes, health, closed } = app;
+  const original = app.connection();
+  assert.equal(app.session(), session.promise);
+  assert.equal(health.length, 0);
+  assert.equal(probes.length, 0);
+  app.openPicker();
+  await nextTick();
+  t.mock.timers.tick(250);
+  app.closePicker();
+  await nextTick();
+  assert.ok(health[0].signal.aborted && probes[0].signal.aborted);
+  app.openPicker();
+  await nextTick();
+  assert.equal(app.session(), session.promise);
+  session.resolve({ capabilities: {} });
+  await app.session();
+
+  // 越过旧轮的超时点，新轮仍有自己的五秒预算。
+  t.mock.timers.tick(4_999);
+  assert.ok(!health[1].signal.aborted && !probes[1].signal.aborted);
+  t.mock.timers.tick(1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(health[1].signal.aborted && probes[1].signal.aborted);
+  t.mock.timers.tick(9_999);
+  assert.equal(health.length, 2);
+  assert.equal(probes.length, 2);
+  t.mock.timers.tick(1);
+  assert.deepEqual(health.map(call => call.url), ['/relay/health', '/relay/health', '/relay/health']);
+  assert.equal(probes.length, 3);
+  assert.ok(probes.every(probe => probe.connection === original));
+  assert.deepEqual(closed, []);
+  assert.equal(app.directory.sources.length, 1);
+  assert.deepEqual(prefetch.mock.calls.map(call => call.arguments), [['/api/session']]);
+});
