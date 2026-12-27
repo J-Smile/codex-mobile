@@ -105,11 +105,14 @@ function installDesktopFixture() {
       throw new Error(failure);
     }
     if (command === 'status') return statusSnapshot;
-    if (command === 'read_usage') return {
-      status: 'ready', dataState: 'empty', generatedAt: new Date().toISOString(), timeZone: args.timeZone,
-      period: args.period, scope: { kind: 'local' }, lifetime: null, today: null, selected: null, daily: [], models: [],
-      coverage: { discoveredSources: 0, processedSources: 0, missingSources: 0, unreadableSources: 0, unassignedEvents: 0, firstRecordedAt: null, lastRecordedAt: null },
-    };
+    if (command === 'read_usage') {
+      const zero = { totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0 };
+      return {
+        status: 'ready', dataState: 'empty', generatedAt: new Date().toISOString(), timeZone: args.timeZone,
+        period: args.period, scope: { kind: 'local' }, lifetime: zero, today: zero, selected: zero, daily: [], models: [], topThreads: [],
+        coverage: { discoveredSources: 0, processedSources: 0, missingSources: 0, unreadableSources: 0, unassignedEvents: 0, firstRecordedAt: null, lastRecordedAt: null },
+      };
+    }
     if (command === 'open_workspace' || command === 'set_workspace_panel' || command === 'set_workspace_theme') return null;
     if (command === 'get_autostart') return fixture.startup;
     if (command === 'set_autostart') return fixture.startup = args.enabled;
@@ -839,6 +842,7 @@ try {
   await settings.locator('.settings-navigation[data-orientation="horizontal"]').waitFor();
   await settings.locator('#open-usage').click();
   await settings.locator('#usage-page [aria-label="用量概览"]').waitFor();
+  await settings.locator('#usage-page .usage-total-focus dd').getByText('0', { exact: true }).waitFor();
   assert.equal(await usageCount(), 1);
   const beforeResize = await statusCount();
   const checkUsageFocus = async key => {
