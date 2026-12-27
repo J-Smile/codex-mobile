@@ -931,19 +931,27 @@ test('切题等待更新时移焦、换请求或换题，旧回调不聚焦也�
 });
 
 test('异步跳过只清当前题并进入下一题，最后提交实际答案和明确跳过的题目', async t => {
-  const f = fixture(t, [question({ source: 'async-message' })]);
+  // 沿用桥接 async_pending 的分组编号和题号，只有 URL 路径段需要编码。
+  const entry = question({ source: 'async-message', id: '["request_user_input_async","async-item"]' });
+  const [choice, details] = entry.questions;
+  choice.id = '["request_user_input_async","async-item",0]';
+  details.id = '["request_user_input_async","async-item",1]';
+  const f = fixture(t, [entry]);
   f.app.selectOption(0);
   f.app.skipQuestion();
   await settled();
   assert.equal(f.app.draft.value.step, 1);
-  assert.deepEqual(f.app.draft.value.skipped, { choice: true });
-  assert.equal(f.app.draft.value.choices.choice, undefined);
+  assert.deepEqual(f.app.draft.value.skipped, { [choice.id]: true });
+  assert.equal(f.app.draft.value.choices[choice.id], undefined);
   assert.equal(f.calls.length, 0);
-  f.app.draft.value.text.details = '保留发送与停止';
+  f.app.draft.value.text[details.id] = '保留发送与停止';
   f.app.customInput();
   await f.app.submit();
   await settled();
-  assert.deepEqual(JSON.parse(f.calls[0].body), { answers: { details: ['保留发送与停止'] }, skipped: ['choice'] });
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].method, 'POST');
+  assert.equal(f.calls[0].url, '/api/threads/isolated-chat/interactions/%5B%22request_user_input_async%22%2C%22async-item%22%5D');
+  assert.deepEqual(JSON.parse(f.calls[0].body), { answers: { [details.id]: ['保留发送与停止'] }, skipped: [choice.id] });
   assert.equal(f.app.active.value, undefined);
 });
 
@@ -967,8 +975,10 @@ test('最后一题跳过时发送前面答案，失败保留选择和跳过状�
   assert.equal(f.events.at(-1)[1].expanded, true);
 });
 
-test('异步全部跳过不发请求，旧快照不复活卡片并连续展示下一请求，原生仍可跳过全部', async t => {
-  const entries = [question({ source: 'async-message' }), question({ id: 'native-request' })];
+test('异步全部跳过只在当前页隐藏，原生跳过全部仍提交，重开页面可答原异步问题', async t => {
+  const native = question({ id: 'native-request' });
+  native.questions[1].secret = true;
+  const entries = [question({ source: 'async-message' }), native];
   const f = fixture(t, entries);
   f.app.skipQuestion();
   await settled();
@@ -979,24 +989,126 @@ test('异步全部跳过不发请求，旧快照不复活卡片并连续展示�
   f.props.interactions = structuredClone(entries);
   await settled();
   assert.equal(f.app.active.value.id, 'native-request');
+  f.app.selectOption(0);
+  f.app.advance();
+  await settled();
+  assert.equal(f.app.question.value.id, 'details');
+  f.app.draft.value.text.details = '不随跳过发送的合成内容';
+  f.app.customInput();
+  assert.equal(f.app.currentAnswered.value, true);
   f.app.skipQuestion();
   await settled();
   assert.equal(f.calls.length, 1);
   assert.deepEqual(JSON.parse(f.calls[0].body), { skip: true });
   assert.equal(f.app.active.value, undefined);
+  f.scope.stop();
+
+  // 同一页重建面板沿用 App 的状态，重新打开页面只收到电脑仍在等待的异步问题。
+  const remaining = [entries[0]];
+  const remounted = fixture(t, remaining, undefined, { state: f.app.replies });
+  assert.equal(remounted.app.active.value, undefined);
+  assert.equal(remounted.calls.length, 0);
+  const reopened = fixture(t, remaining);
+  assert.equal(reopened.app.active.value.id, entries[0].id);
+  assert.equal(reopened.app.question.value.id, 'choice');
+  assert.deepEqual(reopened.app.draft.value.skipped, {});
+  assert.equal(reopened.app.inactive.value, false);
+  assert.equal(reopened.calls.length, 0);
 });
 
-test('回到已跳过题重新作答取消跳过，正常发送完整答案', async t => {
-  const f = fixture(t, [question({ source: 'async-message' })]);
-  f.app.skipQuestion();
+test('部分跳过明确未投递后，返回补选保留后题答案，主动重试只发送完整答案', async t => {
+  const entry = question({ source: 'async-message', id: '["request_user_input_async","async-item"]' });
+  const notice = '请完成每个问题后再发送回复。';
+  const { app, calls } = fixture(t, [entry], count => {
+    if (count === 1) throw Object.assign(new Error(notice), { outcome: 'not-dispatched' });
+    return { resolved: false, deliveryStatus: 'accepted' };
+  });
+  app.skipQuestion();
   await settled();
-  f.app.draft.value.text.details = '保留既有行为';
-  f.app.customInput();
-  await f.app.changeQuestion(0);
-  f.app.selectOption(0);
-  await f.app.changeQuestion(1);
-  await f.app.submit();
-  assert.deepEqual(JSON.parse(f.calls[0].body), { answers: { choice: ['直接发送'], details: ['保留既有行为'] } });
+  app.draft.value.text.details = '保留既有行为';
+  app.customInput();
+  app.advance();
+  await settled();
+  assert.deepEqual(JSON.parse(calls[0].body), { answers: { details: ['保留既有行为'] }, skipped: ['choice'] });
+  assert.equal(app.replyNotice.value, notice);
+  assert.equal(app.minimized.value, false);
+  assert.equal(app.question.value.id, 'details');
+
+  await app.changeQuestion(0);
+  assert.equal(app.question.value.id, 'choice');
+  assert.equal(app.currentAnswered.value, false);
+  app.selectOption(0);
+  app.advance();
+  await settled();
+  assert.equal(app.question.value.id, 'details');
+  assert.equal(app.draft.value.text.details, '保留既有行为');
+  assert.equal(app.replyNotice.value, '');
+  assert.equal(calls.length, 1);
+  app.advance();
+  await settled();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, calls[0].url);
+  assert.deepEqual(JSON.parse(calls[1].body), { answers: { choice: ['直接发送'], details: ['保留既有行为'] } });
+  assert.equal(app.active.value, undefined);
+});
+
+test('共享快照切到 desktop-poll 时保留未发送草稿，主动补选后才发送完整答案', async t => {
+  const entry = question({ source: 'async-message' });
+  const { app, props, calls } = fixture(t, [entry]);
+  app.skipQuestion();
+  await settled();
+  assert.equal(app.question.value.id, 'details');
+  app.draft.value.text.details = '切换前尚未发送的补充';
+  app.customInput();
+
+  // 原生降级快照关闭逐题跳过入口，但不应替用户提交当前草稿。
+  props.ready = 'async';
+  props.interactions = [{ ...entry, skipSupported: false }];
+  await settled();
+  assert.equal(app.question.value.id, 'details');
+  assert.equal(app.draft.value.text.details, '切换前尚未发送的补充');
+  assert.equal(calls.length, 0);
+
+  await app.changeQuestion(0);
+  app.selectOption(1);
+  assert.deepEqual(app.draft.value.skipped, {});
+  app.advance();
+  await settled();
+  assert.equal(app.question.value.id, 'details');
+  app.advance();
+  await settled();
+  assert.deepEqual(calls.map(call => JSON.parse(call.body)), [
+    { answers: { choice: ['排队'], details: ['切换前尚未发送的补充'] } },
+  ]);
+  assert.equal(app.active.value, undefined);
+});
+test('回到已跳过题改为自填，空白不能前进，填写后只发送两题答案', async t => {
+  const { app, calls } = fixture(t, [question({ source: 'async-message' })]);
+  app.skipQuestion();
+  await settled();
+  app.draft.value.text.details = '已写好的补充';
+  app.customInput();
+  await app.changeQuestion(0);
+  app.draft.value.text.choice = '   ';
+  app.customInput();
+  app.advance();
+  await settled();
+  assert.equal(app.question.value.id, 'choice');
+  assert.equal(app.currentAnswered.value, false);
+  assert.equal(calls.length, 0);
+
+  app.draft.value.text.choice = '  手动确认  ';
+  app.customInput();
+  app.advance();
+  await settled();
+  assert.equal(app.question.value.id, 'details');
+  assert.equal(app.draft.value.text.details, '已写好的补充');
+  assert.equal(calls.length, 0);
+  app.advance();
+  await settled();
+  assert.deepEqual(calls.map(call => JSON.parse(call.body)), [
+    { answers: { choice: ['手动确认'], details: ['已写好的补充'] } },
+  ]);
 });
 
 test('短屏收起时切题的迟到回调不抢焦点，答案和题目状态保留', async t => {
@@ -1380,6 +1492,44 @@ test('桌面只读请求不挡可答问题，处理后仍可查看原只读请�
   await f.app.submit(); assert.equal(f.calls.length, 1);
 });
 
+test('异步快照补回前一道未答题，短屏发送时先定位漏答题并保留末题草稿', async t => {
+  const entry = question({ source: 'async-message' });
+  const { app, props, calls } = fixture(t, [{ ...entry, questions: [entry.questions[1]] }]);
+  app.draft.value.text.details = '保留这段补充';
+  app.customInput();
+  props.interactions = [entry];
+  props.keyboardOpen = true;
+  await settled();
+  assert.equal(app.question.value.id, 'details');
+  assert.equal(app.currentAnswered.value, true);
+  assert.equal(app.lastQuestion.value, true);
+
+  const focus = t.mock.fn(), scrollIntoView = t.mock.fn(), panelScrolls = [];
+  app.panel.value = { ownerDocument: { activeElement: null }, scrollHeight: 320, scrollTo: options => panelScrolls.push(options.top) };
+  app.responseBody.value = { closest: () => null, focus, scrollIntoView, scrollTo: t.mock.fn() };
+  app.advance();
+  await settled();
+  assert.equal(calls.length, 0);
+  assert.equal(app.question.value.id, 'choice');
+  assert.equal(app.replyNotice.value, '请选择一个选项，或填写回复。');
+  assert.equal(focus.mock.callCount(), 1);
+  assert.equal(scrollIntoView.mock.callCount(), 1);
+  assert.deepEqual(panelScrolls, [320]);
+
+  app.selectOption(0);
+  assert.equal(app.replyNotice.value, '');
+  app.advance();
+  await settled();
+  assert.equal(app.question.value.id, 'details');
+  assert.equal(app.draft.value.text.details, '保留这段补充');
+  assert.equal(calls.length, 0);
+  app.advance();
+  await settled();
+  assert.deepEqual(calls.map(call => JSON.parse(call.body)), [
+    { answers: { choice: ['直接发送'], details: ['保留这段补充'] } },
+  ]);
+});
+
 test('历史部分投递只跳过已发送题，当前题与草稿保留且不提交旧答案', async t => {
   const entry = question({ source: 'async-message', skipSupported: false });
   const f = fixture(t, [entry]);
@@ -1393,6 +1543,59 @@ test('历史部分投递只跳过已发送题，当前题与草稿保留且不�
   assert.equal(f.app.question.value.id, 'details');
   await f.app.submit();
   assert.deepEqual(JSON.parse(f.calls[0].body), { answers: { details: ['剩余题回答'] } });
+});
+
+test('电脑答完手机正在填写的题后，只剩原先跳过的题，补选再发不夹带旧草稿', async t => {
+  const entry = question({ source: 'async-message' });
+  const { app, props, calls } = fixture(t, [entry]);
+  app.skipQuestion();
+  await settled();
+  assert.equal(app.question.value.id, 'details');
+  app.draft.value.text.details = '手机未发出的补充';
+  app.customInput();
+
+  // 电脑的回复已写入聊天，新的异步请求列表中只保留未答题。
+  props.interactions = [{ ...entry, questions: [entry.questions[0]] }];
+  await settled();
+  assert.equal(app.question.value.id, 'choice');
+  assert.equal(app.currentAnswered.value, false);
+  assert.equal(app.lastQuestion.value, true);
+  assert.equal(calls.length, 0);
+  app.selectOption(1);
+  app.advance();
+  await settled();
+  assert.deepEqual(calls.map(call => JSON.parse(call.body)), [
+    { answers: { choice: ['排队'] } },
+  ]);
+  assert.equal(app.active.value, undefined);
+});
+
+test('手机提交途中电脑已回答跳过的题，明确未投递后重试只发剩余答案', async t => {
+  const entry = question({ source: 'async-message' });
+  const pending = Promise.withResolvers();
+  const { app, props, calls } = fixture(t, [entry], count => count === 1 ? pending.promise : { resolved: true });
+  app.skipQuestion();
+  await settled();
+  app.draft.value.text.details = '补充要求';
+  const sending = app.submit();
+  const answers = { details: ['补充要求'] };
+  assert.deepEqual(JSON.parse(calls[0].body), { answers, skipped: ['choice'] });
+
+  const [choice, details] = entry.questions;
+  props.interactions = [{ ...entry, questions: [{ ...choice, deliveryStatus: 'accepted' }, details] }];
+  await settled();
+  assert.equal(app.draft.value.busy, true);
+  pending.reject(Object.assign(new Error('问题已变化，请刷新后重新填写。'), { outcome: 'not-dispatched' }));
+  await sending;
+  await settled();
+  assert.equal(app.question.value.id, 'details');
+  assert.equal(app.draft.value.step, 0);
+  assert.equal(calls.length, 1);
+
+  await app.submit();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(JSON.parse(calls[1].body), { answers });
+  assert.equal(app.active.value, undefined);
 });
 
 test('SSE accepted 先于迟到回执不降级，HTTP busy 只随请求结束', async t => {
