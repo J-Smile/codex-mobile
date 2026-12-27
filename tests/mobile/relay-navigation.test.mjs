@@ -640,7 +640,7 @@ test('无推送时复用首访快照，后台和云端移除暂停目录读取�
 
 function fixture(url, pairedIds = ['current', 'previous'], pairingBindings) {
   const saved = new Map([['active:account', 'previous']]);
-  const state = { workspaceApp: ref({ prepareDeviceSwitch: () => true }), loading: ref(false), accountError: ref(''), error: ref(''), account: ref(), desktops: ref([]), active: ref(), statusKnown: ref(false), pendingPairingLink: ref(), pickerOpen: ref(true), scanOpen: ref(true), pairingTarget: ref({}), remove: ref('previous') };
+  const state = { workspaceApp: ref({ prepareDeviceSwitch: () => true }), loading: ref(false), accountError: ref(''), error: ref(''), account: ref(), desktops: shallowRef([]), active: ref(), statusKnown: ref(false), pendingPairingLink: ref(), pickerOpen: ref(true), scanOpen: ref(true), pairingTarget: ref({}), remove: ref('previous') };
   state.binding = ref();
   state.pairing = ref(false);
   state.removing = ref('');
