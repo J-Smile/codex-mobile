@@ -533,11 +533,14 @@ impl Accounts {
         public_key: &str,
     ) -> rusqlite::Result<bool> {
         let db = self.0.lock().unwrap();
-        db.execute(
+        let inserted = db.execute(
             "INSERT OR IGNORE INTO device_access(account_id, desktop_id, public_key)
              SELECT account_id, id, ?3 FROM desktops WHERE account_id = ?1 AND id = ?2",
             params![account, id, public_key],
         )?;
+        if inserted > 0 {
+            return Ok(true);
+        }
         db.query_row(
             "SELECT EXISTS(SELECT 1 FROM device_access WHERE account_id = ?1 AND desktop_id = ?2)",
             params![account, id],

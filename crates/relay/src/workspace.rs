@@ -62,6 +62,7 @@ async fn grant(
     {
         return Err(StatusCode::NOT_FOUND);
     }
+    // 补授权的 204 不带公钥，仍需推送目录让手机更新旧快照。
     relay.directory_changed(account.id);
     Ok(StatusCode::NO_CONTENT)
 }

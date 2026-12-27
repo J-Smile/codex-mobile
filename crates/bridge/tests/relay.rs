@@ -69,12 +69,15 @@ async fn account_events_push_device_lifecycle_and_close_on_logout() {
                 .unwrap(),
         );
         isolated.next().await.unwrap();
-        let id = "e".repeat(64);
+        let public = [0xee; 32];
+        let id = codex_mobile_bridge::digest(public);
+        let public_key = hex::encode(public);
         let desktop = register(&client, &origin, &id, &owner.desktop_key, "实时电脑").await;
         let online: Value = serde_json::from_str(&events.next().await.unwrap().2).unwrap();
         assert_eq!(online["accountEvents"], true);
         assert_eq!(online["desktops"][0]["id"], id);
         assert_eq!(online["desktops"][0]["online"], true);
+        assert!(online["desktops"][0].get("publicKey").is_none());
         for query in ["", "?fields=name", "?fields=id"] {
             let response = account(query).send().await.unwrap();
             assert_eq!(response.status(), 200);
@@ -85,6 +88,19 @@ async fn account_events_push_device_lifecycle_and_close_on_logout() {
             } else {
                 assert_eq!(body, online);
             }
+        }
+        let grant = || {
+            client
+                .post(format!("{origin}/relay/account/desktops/{id}/access"))
+                .header("origin", &origin)
+                .header("cookie", &cookie)
+                .json(&json!({ "publicKey": public_key }))
+        };
+        // 首次授权和回执丢失后的补授权都要让目录补齐公钥。
+        for _ in 0..2 {
+            assert_eq!(grant().send().await.unwrap().status(), 204);
+            let granted: Value = serde_json::from_str(&events.next().await.unwrap().2).unwrap();
+            assert_eq!(granted["desktops"][0]["publicKey"], public_key);
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(100), isolated.next())
@@ -107,6 +123,7 @@ async fn account_events_push_device_lifecycle_and_close_on_logout() {
         );
         let removed: Value = serde_json::from_str(&events.next().await.unwrap().2).unwrap();
         assert_eq!(removed["desktops"], json!([]));
+        assert_eq!(grant().send().await.unwrap().status(), 404);
 
         let second_cookie = login(&client, &origin, &owner.login_key).await;
         let mut second = EventStream::new(
