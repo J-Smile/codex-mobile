@@ -82,6 +82,7 @@ declarations.add('focusAfterReview');
 declarations.add('chatPanel');
 methods.add('markDraftEdited');
 methods.add('onKeydown');
+methods.add('stopTurn');
 declarations.add('draftEdits');
 declarations.add('historyAnchor');
 declarations.add('readingTimer');
@@ -1442,7 +1443,8 @@ test('目录同步失败只在项目页提示，实时聊天继续显示真实�
 
 
 test('已完成、主动停止、运行中、旧轮次和断线状态不发起恢复', async t => {
-  const app = fixture(t, () => assert.fail('不应发送恢复请求'));
+  const request = t.mock.fn();
+  const app = fixture(t, request);
   app.draft.value = '';
   for (const status of ['completed', 'interrupted', 'inProgress']) {
     app.turns.value = [{ id: 'old', status: 'failed', items: [] }, { id: 'turn', status, items: [] }];
@@ -1457,10 +1459,12 @@ test('已完成、主动停止、运行中、旧轮次和断线状态不发起�
   assert.equal(app.composerAction.value.disabled, true);
   await app.resumeTurn('latest');
   await app.send();
+  assert.equal(request.mock.callCount(), 0);
 });
 
 test('已有待发消息时不显示继续任务，也不能手动重发上一轮', async t => {
-  const app = fixture(t, () => assert.fail('应由目标电脑接续队列'));
+  const request = t.mock.fn();
+  const app = fixture(t, request);
   app.draft.value = '';
   app.queueState.value = { messages: [{ id: 'next' }] };
   for (const status of ['failed', 'interrupted']) {
@@ -1473,6 +1477,7 @@ test('已有待发消息时不显示继续任务，也不能手动重发上一�
   }
   app.queueState.value = { messages: [] };
   assert.equal(app.composerAction.value.label, '继续任务');
+  assert.equal(request.mock.callCount(), 0);
 });
 
 test('未开放的异常继续入口保持禁用，输入新消息后仍能正常发送', async t => {
@@ -1516,7 +1521,8 @@ test('异常任务有文字或图片时按原规则发送或排队，不触发�
 });
 
 test('新对话、语音识别和附件未就绪时，空输入发送不能恢复旧任务', async t => {
-  const app = fixture(t, () => assert.fail('不应发送恢复请求'));
+  const request = t.mock.fn();
+  const app = fixture(t, request);
   app.draft.value = '';
   app.turns.value = [{ id: 'failed-turn', status: 'failed', items: [] }];
   for (const state of [app.newChat, app.voice.busy, app.imagesUploading, app.imageErrors]) {
@@ -1528,6 +1534,7 @@ test('新对话、语音识别和附件未就绪时，空输入发送不能恢�
   app.selectedId.value = '';
   assert.equal(app.composerAction.value.disabled, true);
   await app.send();
+  assert.equal(request.mock.callCount(), 0);
 });
 
 test('返回父对话补齐多页间隔，保留阅读位置、原游标和补页期间的实时输出', async t => {
@@ -2461,6 +2468,85 @@ test('正式消息先于原生接受回执到达时不重新显示待同步提�
 
 const fileMention = '[index.ts](</fixture/src/index.ts>)';
 const chatMention = '[讨论](codex://threads/discussion)';
+
+test('停止任务时拦住立即发送，停止失败后只手动追加最新稿且保留原队列', async t => {
+  const interrupt = deferred();
+  const calls = [];
+  const app = fixture(t, (url, options) => {
+    calls.push({ url, method: options.method, body: JSON.parse(options.body) });
+    return calls.length === 1 ? interrupt.promise : { accepted: true };
+  });
+  app.capabilities.value.queueStart = true;
+  app.turns.value = [{ id: 'running', status: 'inProgress', items: [] }];
+  app.queueState.value = { revision: 'before', messages: [{ id: 'original', prompt: '已排队' }] };
+  app.draft.value = '';
+  assert.equal(app.composerAction.value.kind, 'stop');
+  const pending = app.stopTurn();
+  assert.equal(app.composerAction.value.disabled, true);
+
+  app.insertContext(fileMention);
+  app.draftText.value = '核对改动';
+  await app.send(true);
+  assert.deepEqual(calls, [{ url: '/api/threads/child/interrupt', method: 'POST', body: { turnId: 'running' } }]);
+  app.draftText.value = '只核对新增的改动';
+  const draft = fileMention + '\n\n只核对新增的改动';
+  interrupt.reject(new Error('停止失败'));
+  await pending;
+  assert.equal(app.error.value, '停止失败');
+  assert.equal(app.draft.value, draft);
+  assert.equal(calls.length, 1);
+
+  await app.send(true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, '/api/threads/child/messages');
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].body.mode, 'now');
+  assert.equal(calls[1].body.steer, true);
+  assert.equal(calls[1].body.prompt, draft);
+  assert.deepEqual(app.queueState.value, { revision: 'before', messages: [{ id: 'original', prompt: '已排队' }] });
+  assert.equal(app.draft.value, '');
+});
+
+test('继续任务时同轮正文更正不覆盖正在编辑的引用，继续失败后只手动发送新稿', async t => {
+  const resume = deferred();
+  const calls = [];
+  const app = fixture(t, (url, options) => {
+    calls.push({ url, method: options.method, body: JSON.parse(options.body) });
+    return calls.length === 1 ? resume.promise : { accepted: true };
+  });
+  const item = { id: 'reply', type: 'agentMessage', text: '原文' };
+  const turn = { id: 'failed', status: 'failed', items: [item] };
+  app.turns.value = [turn];
+  app.draft.value = '';
+  assert.equal(app.composerAction.value.label, '继续任务');
+  const pending = app.send();
+
+  app.insertContext(fileMention);
+  app.draftText.value = '只核对这份文件';
+  const draft = fileMention + '\n\n只核对这份文件';
+  app.applySnapshot({ thread: { id: 'child' }, connection: 'live', capabilities: app.capabilities.value,
+    turns: [{ ...turn, items: [{ ...item, text: '更正' }] }] });
+  assert.equal(app.turns.value[0].items[0].text, '更正');
+  assert.equal(app.draft.value, draft);
+  assert.equal(app.composerAction.value.disabled, true);
+  await app.send();
+  assert.deepEqual(calls, [{ url: '/api/threads/child/resume', method: 'POST', body: { turnId: 'failed' } }]);
+
+  resume.reject(new Error('无法继续'));
+  await pending;
+  assert.equal(app.error.value, '无法继续');
+  assert.equal(app.draft.value, draft);
+  assert.equal(app.composerAction.value.label, '发送消息');
+  assert.equal(app.composerAction.value.disabled, false);
+  assert.equal(calls.length, 1);
+  await app.send();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, '/api/threads/child/messages');
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].body.prompt, draft);
+  assert.equal(calls[1].body.mode, 'now');
+  assert.equal(app.draft.value, '');
+});
 
 test('移除同名文件后排队，提交保留其余引用和最后一次编辑，回执不清后续正文', async t => {
   const response = deferred();

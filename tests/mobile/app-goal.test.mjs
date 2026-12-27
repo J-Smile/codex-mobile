@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { effectScope, ref, nextTick } from 'vue';
+import { threadUrl } from '../../apps/mobile/src/api.ts';
 import { composeDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 import { matchesGoal, useGoalDrafts } from '../../apps/mobile/src/features/goals/goals.ts';
 import { submissionFixture } from '../fixtures/submission.mjs';
@@ -26,12 +27,13 @@ function fixture(t, { desktopWorkspace = false, coarse = true } = {}) {
     shortcuts: { input: t.mock.fn() },
     newChat: ref(false), draftKey: ref('chat'), hasMessage: ref(true), resumableTurn: ref(),
     draftImages: ref([]), firstTurnPending: ref(false), delegationError: ref(''),
+    request: t.mock.fn(() => assert.fail('关闭的控制入口不能发出请求')),
+    sendMessage: t.mock.fn(() => assert.fail('关闭的委派入口不能发送消息')),
   };
   const submissions = submissionFixture(t, () => assert.fail('关闭的控制入口不能发出请求'));
   submissions.operationsReady.value = true;
   const bindings = { ...state, submissions, nextTick, props: { desktopWorkspace }, matchMedia: () => ({ matches: coarse }),
-    request: () => assert.fail('关闭的控制入口不能发出请求'),
-    sendMessage: () => assert.fail('关闭的委派入口不能发送消息'),
+    threadUrl, runningTurn: ref(state.turns.value[0]),
     attachments: { clear: () => assert.fail('不能清空附件') } };
   return { ...state, ...new Function(...Object.keys(bindings), compiled + '\nreturn { ' + [...methods].join(', ') + ' };')(...Object.values(bindings)) };
 }
@@ -113,6 +115,8 @@ test('即使残留实时连接状态，停止、委派、目标和工具入口�
   f.openDelegation(); f.openGoal(); f.openContext();
   await f.openDesktop();
   f.onComposerInput({ data: '@', isComposing: false });
+  assert.equal(f.request.mock.callCount(), 0);
+  assert.equal(f.sendMessage.mock.callCount(), 0);
   assert.equal(f.goalOpen.value, false);
   assert.equal(f.contextOpen.value, false);
   assert.equal(f.delegationOpen.value, false);
