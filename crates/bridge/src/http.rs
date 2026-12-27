@@ -2082,62 +2082,48 @@ fn text_positions_for_snapshot(snapshot: &Value) -> TextPositions {
 }
 
 fn apply_text_update(snapshot: &mut Value, update: &Value, positions: &TextPositions) -> bool {
+    let position = |turn_id: &Value, item_id: &Value| {
+        positions.get(&(
+            turn_id.as_str().unwrap().to_owned(),
+            item_id.as_str().unwrap().to_owned(),
+        ))
+    };
+    // 缺项或尾段超出窗口时要从原快照回退，整批定位和校验通过后再写入。
     let appends = update["textAppends"].as_array().unwrap();
-    let keys: Vec<_> = appends
-        .iter()
-        .map(|append| {
-            (
-                append["turnId"].as_str().unwrap().to_owned(),
-                append["itemId"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect();
-    if keys.iter().any(|key| !positions.contains_key(key)) {
-        return false;
-    }
-    let updates: Vec<_> = update["updates"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|update| {
-            (
-                (
-                    update["turnId"].as_str().unwrap().to_owned(),
-                    update["item"]["id"].as_str().unwrap().to_owned(),
-                ),
-                &update["item"],
-            )
-        })
-        .collect();
-    if updates.iter().any(|(key, _)| !positions.contains_key(key)) {
-        return false;
-    }
-    // 积压到窗口预算后更新正文引用，避免轻量条目的尾巴无限增长。
-    for (key, append) in keys.iter().zip(appends) {
-        let &(turn, item) = &positions[key];
-        let item = &snapshot["turns"][turn]["items"][item];
-        if item.get("deferredText").is_some()
-            && item["deferredText"]["tail"].as_str().unwrap().len()
-                + append["text"].as_str().unwrap().len()
-                > crate::state::WINDOW_BYTES
-        {
+    let mut additions = Vec::with_capacity(appends.len());
+    for append in appends {
+        let Some(&(turn, item)) = position(&append["turnId"], &append["itemId"]) else {
+            return false;
+        };
+        let text = append["text"].as_str().unwrap();
+        let deferred = snapshot["turns"][turn]["items"][item].get("deferredText");
+        if deferred.is_some_and(|value| {
+            value["tail"].as_str().unwrap().len() + text.len() > crate::state::WINDOW_BYTES
+        }) {
             return false;
         }
+        additions.push((turn, item, text, deferred.is_some()));
     }
-    for (key, append) in keys.iter().zip(appends) {
-        let &(turn, item) = &positions[key];
+    let mut replacements = Vec::new();
+    for update in update["updates"].as_array().into_iter().flatten() {
+        let value = &update["item"];
+        let Some(&(turn, item)) = position(&update["turnId"], &value["id"]) else {
+            return false;
+        };
+        replacements.push((turn, item, value));
+    }
+    for (turn, item, suffix, deferred) in additions {
         let item = &mut snapshot["turns"][turn]["items"][item];
-        let target = if item.get("deferredText").is_some() {
+        let target = if deferred {
             &mut item["deferredText"]["tail"]
         } else {
             &mut item["text"]
         };
         if let Value::String(text) = target {
-            text.push_str(append["text"].as_str().unwrap());
+            text.push_str(suffix);
         }
     }
-    for (key, value) in updates {
-        let &(turn, item) = &positions[&key];
+    for (turn, item, value) in replacements {
         snapshot["turns"][turn]["items"][item] = value.clone();
     }
     true
@@ -2783,6 +2769,50 @@ mod stream_tests {
         assert!(update["turns"].is_array());
         assert_eq!(update["updates"], json!([]));
         assert!(stream_update(&next, &next, TextAppends::Compact, Some(&mut files)).is_none());
+    }
+
+    #[test]
+    fn apply_text_update_checks_the_whole_batch_before_changing_the_snapshot() {
+        let tail = "x".repeat(crate::state::WINDOW_BYTES - "🙂".len());
+        let original = json!({"turns":[
+            {"id":"a","items":[
+                {"id":"answer","text":"前"},
+                {"id":"tool","type":"commandExecution","status":"inProgress","output":"旧"}
+            ]},
+            {"id":"b","items":[{"id":"answer","text":"预览","deferredText":{"tail":tail}}]}
+        ]});
+        let positions = text_positions_for_snapshot(&original);
+        let mut snapshot = original.clone();
+        let update = json!({
+            "textAppends":[
+                {"turnId":"a","itemId":"answer","text":"后"},
+                {"turnId":"b","itemId":"answer","text":"🙂"}
+            ],
+            "updates":[{"turnId":"a","item":{"id":"tool","type":"commandExecution","status":"completed"}}]
+        });
+        let mut oversized = update.clone();
+        oversized["textAppends"][1]["text"] = json!("🙂!");
+        let mut missing_text = update.clone();
+        missing_text["textAppends"][1]["itemId"] = json!("missing");
+        let mut missing_tool = update.clone();
+        missing_tool["updates"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"turnId":"b","item":{"id":"tool"}}));
+        for invalid in [oversized, missing_text, missing_tool] {
+            assert!(!apply_text_update(&mut snapshot, &invalid, &positions));
+            assert_eq!(snapshot, original);
+        }
+
+        assert!(apply_text_update(&mut snapshot, &update, &positions));
+        assert_eq!(snapshot["turns"][0]["items"][0]["text"], "前后");
+        assert_eq!(
+            snapshot["turns"][0]["items"][1],
+            update["updates"][0]["item"]
+        );
+        let deferred = &snapshot["turns"][1]["items"][0];
+        assert_eq!(deferred["text"], "预览");
+        assert_eq!(deferred["deferredText"]["tail"], format!("{tail}🙂"));
     }
 
     #[test]
