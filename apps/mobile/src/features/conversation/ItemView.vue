@@ -30,12 +30,6 @@ function quoteLine(path: string, number: number, line: string, removed: boolean,
   return !!quote?.(props.threadId, props.item.id, path + (removed ? ' · 原第 ' : ' · 第 ') + number + ' 行', line, comment);
 }
 const displayText = computed(() => assistantMessageText(item.value.text || ''));
-const previewReady = ref(false);
-watch(displayText, () => { previewReady.value = false; }, { flush: 'sync' });
-function onPreviewRendered() {
-  previewReady.value = true;
-  emit('rendered');
-}
 const copied = ref(false);
 const copyError = ref('');
 const expandedByUser = props.sourceLine ? ref(true) : useConversationDisclosure(() => JSON.stringify([props.threadId, props.initiallyExpanded ? 'file-summary' : 'item', props.item.id, props.changePath]));
@@ -61,6 +55,12 @@ const retryButton = ref<HTMLButtonElement>();
 const deferred = computed(() => !!props.item.deferredText || !!props.item.deferredBody);
 const item = computed(() => props.item.detailsAvailable
   ? presentedItem(props.item, detail.value, savedDetail.version.value) : props.item);
+const previewReady = ref(false);
+watch(displayText, () => { previewReady.value = false; }, { flush: 'sync' });
+function onPreviewRendered() {
+  previewReady.value = true;
+  emit('rendered');
+}
 // 详情换版时旧版本只能保留在缓存中，不能让读取中的当前项显示旧输出或无输出占位。
 const detailReady = computed(() => !props.item.detailsAvailable
   || (!!detail.value && savedDetail.version.value === props.item.detailVersion));
