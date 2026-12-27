@@ -1354,8 +1354,14 @@ try {
       assert.equal(await activeSend.isEnabled(), true);
       assert.equal(await activeSend.getAttribute('title'), '立即追加到当前任务');
       await page.screenshot({ path: path.join(output, `queue-active-${native ? 'native-' : ''}${viewport.width}.png`) });
-      await activeSend.click();
+      await activeSend.press('Enter');
       await page.waitForFunction(() => document.querySelectorAll('.queue-row').length === 1);
+      const queueRegion = page.getByRole('region', { name: '待执行消息', exact: true });
+      const remainingActions = queueRegion.locator('.queue-row button:enabled');
+      await remainingActions.first().waitFor();
+      assert.ok(await queueRegion.evaluate(region => region === document.activeElement), '键盘追加成功后焦点留在待执行消息区域');
+      await page.keyboard.press('Tab');
+      assert.ok(await remainingActions.and(page.locator(':focus')).isVisible(), '按 Tab 到达剩余消息的可用操作');
       assert.equal(state.turns.at(-1).id, 'continued-turn');
       assert.equal(state.turns.at(-1).status, 'inProgress');
       assert.equal(state.turns.at(-1).items.at(-1).id, 'queued-image');
