@@ -879,16 +879,20 @@ async fn slow_push_does_not_block_next_turn_or_queue_and_survives_stream_close()
     let f = Fixture::new();
     let mock = MockDesktop::start_control_fixture(&f).await;
     let id = crate::native_test_support::CHAT;
-    rusqlite::Connection::open(f.paths.codex_home.join("state_5.sqlite"))
-        .unwrap()
-        .execute("INSERT INTO threads (id,title,cwd,thread_source) VALUES (?,'通知夹具','/fixture','user')", [id])
-        .unwrap();
+    let other = crate::native_test_support::OTHER;
+    let db = rusqlite::Connection::open(f.paths.codex_home.join("state_5.sqlite")).unwrap();
+    for thread in [id, other] {
+        db.execute("INSERT INTO threads (id,title,cwd,thread_source) VALUES (?,'通知夹具','/fixture','user')", [thread])
+            .unwrap();
+        mock.native_threads
+            .lock()
+            .await
+            .push(support::native_thread(thread, json!("project")));
+    }
     let active = support::official_thread(id, true);
     mock.set_thread(id, active.clone()).await;
-    mock.native_threads
-        .lock()
-        .await
-        .push(support::native_thread(id, json!("project")));
+    mock.set_thread(other, support::official_thread(other, false))
+        .await;
     let app = Bridge::open(
         f.paths.clone(),
         ServiceConfig {
@@ -955,6 +959,7 @@ async fn slow_push_does_not_block_next_turn_or_queue_and_survives_stream_close()
         .split(';')
         .next()
         .unwrap();
+    let mut changes = app.goals.changes.subscribe();
     let mut response = client
         .get(format!("{base}/api/threads/{id}/events"))
         .header("cookie", cookie)
@@ -966,6 +971,11 @@ async fn slow_push_does_not_block_next_turn_or_queue_and_survives_stream_close()
     let (kind, snapshot) = next_event(&mut response, &mut pending).await;
     assert_eq!(kind, "snapshot");
     assert_eq!(snapshot["thread"]["threadSource"], "user");
+    let initial_goal = tokio::time::timeout(Duration::from_secs(2), changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial_goal, id);
 
     let mut turn = active["thread"]["turns"][0].clone();
     mock.broadcasts
@@ -1049,7 +1059,44 @@ async fn slow_push_does_not_block_next_turn_or_queue_and_survives_stream_close()
             break;
         }
     }
+    // 不先停止服务，避免全局取消掩盖旧聊天在通知收尾期间的目标重读。
+    assert_eq!(app.goals.reconnects.receiver_count(), 1);
     drop(response);
+    tokio::time::timeout(Duration::from_secs(2), app.goals.reconnects.closed())
+        .await
+        .expect("旧聊天应在慢推送放行前退出目标订阅");
+
+    let current = client
+        .get(format!("{base}/api/threads/{other}/events"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(current.status(), 200);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert_eq!(changes.recv().await.unwrap(), other);
+        let previous = app.session.connect().await.unwrap();
+        previous.close();
+        let recovered = app.session.connect().await.unwrap();
+        assert_ne!(previous.id, recovered.id);
+        assert_eq!(changes.recv().await.unwrap(), other);
+    })
+    .await
+    .expect("当前聊天应在首订和重连后分别收到目标摘要");
+    let calls = mock.calls.lock().await;
+    let reads: Vec<_> = calls
+        .iter()
+        .filter(|call| call["method"] == "thread/goal/get")
+        .map(|call| call["params"]["threadId"].as_str().unwrap())
+        .collect();
+    assert_eq!(reads, [id, other, other]);
+    drop(calls);
+    assert_eq!(release.available_permits(), 0);
+    assert_eq!(
+        app.notifications.state.lock().await.entries[&endpoint]["lastError"],
+        "尚未发送"
+    );
+    drop(current);
     let mut stopping = Box::pin(server.stop());
     assert!(
         tokio::time::timeout(Duration::from_millis(100), &mut stopping)
