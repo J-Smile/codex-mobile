@@ -1222,6 +1222,7 @@ try {
     const beforeReopen = fixture.calls.length;
     const shortReturn = surface === 'web' || (mobile && width === 874);
     let safeArea;
+    let catalogTop;
     if (shortReturn) {
       if (mobile) safeArea = await page.addStyleTag({ content: ':root { --safe-bottom: 21px; }' });
       await page.setViewportSize({ width: mobile ? width : 932, height: 240 });
@@ -1229,6 +1230,7 @@ try {
         const button = document.querySelector('.usage-navigation-button');
         return button.getBoundingClientRect().bottom > button.closest('.navigation-content').getBoundingClientRect().bottom;
       });
+      catalogTop = await page.locator('.navigation-content .browser-list').evaluate(list => list.scrollTop);
     }
     if (desktop) {
       await page.locator('[data-setting="home"]').click();
@@ -1250,10 +1252,16 @@ try {
     if (shortReturn) {
       assert.ok(await usageButton.evaluate((button, inset) => {
         const box = button.getBoundingClientRect();
-        const area = button.closest('.navigation-content').getBoundingClientRect();
+        const navigation = button.closest('.navigation-content');
+        const area = navigation.getBoundingClientRect();
         return document.activeElement === button && box.top >= area.top && box.bottom <= area.bottom - inset
+          && navigation.scrollTop > 0 && area.bottom - inset - box.bottom < 1
           && button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
-      }, mobile ? 21 : 0), '缩窗后键盘返回，目录用量入口仍持焦、位于安全区内且能点中');
+      }, mobile ? 21 : 0), '缩窗后键盘返回，目录外层只补足缺口，用量入口仍持焦、位于安全区内且能点中');
+      assert.ok(await chatRow.evaluate((row, top) => {
+        const list = row.closest('.browser-list');
+        return list.scrollHeight > list.clientHeight && list.scrollTop === top;
+      }, catalogTop), '目录外层滚动时，可滚动的聊天列表保留原阅读位置');
       await safeArea?.evaluate(element => element.remove());
       await page.setViewportSize({ width, height });
     }
