@@ -583,14 +583,68 @@ test('目标已写入但本地清稿失败，恢复存储后重开原聊天只�
   assert.equal(f.clear.mock.callCount(), 1);
 });
 
-test('目标写入未确认后重标项目原图，重开原聊天读到目标时只清未改的图片', async t => {
-  const input = { objective: '核对两张截图', tokenBudget: 7000 };
+function unconfirmedGoalFixture(t) {
   let confirmed = null;
   const f = goalCreationFixture(t, call => {
     if (call.method === 'POST') return { threadId: 'created', firstTurnAccepted: false };
     if (call.method === 'PATCH') throw new Error('目标写入未确认');
     return { goal: confirmed };
   });
+  async function confirmAfterEdit(input, edit) {
+    const { panel, saving, saved } = await submitGoalFromPanel(t, f, input);
+    f.createdThread.observe({ thread: { id: 'created' }, connection: 'live', firstTurnPending: false, capabilities: { goals: true } });
+    await saving;
+    assert.deepEqual(f.calls.slice(2), [
+      { method: 'PATCH', url: '/api/threads/created/goal', body: { ...input, status: 'active' } },
+      { method: 'GET', url: '/api/threads/created/goal' },
+    ]);
+    assert.equal(panel.app.canSave.value, true);
+    assert.deepEqual(useGoalDrafts('test-desktop').entries, saved);
+    assert.equal(f.goalSummary.value, undefined);
+
+    panel.props.open = false;
+    f.selectedId.value = '';
+    f.newChat.value = true;
+    await settled();
+    assert.equal(f.draftKey.value, 'new:project');
+    edit();
+
+    confirmed = goal('active', { threadId: 'created', ...input });
+    f.newChat.value = false;
+    f.selectedId.value = 'created';
+    panel.props.open = true;
+    await settled();
+    assert.deepEqual(f.calls.slice(4), [{ method: 'GET', url: '/api/threads/created/goal' }]);
+    assert.deepEqual(panel.events, [['changed', { threadId: 'created', goal: confirmed, completedGoal: null }]]);
+    assert.deepEqual(f.goalDrafts.entries, {});
+    assert.deepEqual(useGoalDrafts('test-desktop').entries, {});
+    assert.equal(f.goalSummary.value.objective, input.objective);
+    assert.deepEqual(f.updateCatalogThread.mock.calls.map(call => call.arguments[0].goal), [confirmed]);
+  }
+  return { ...f, confirmAfterEdit };
+}
+
+for (const revert of [false, true]) test(revert
+  ? '目标写入未确认后更换同名引用再换回，回读匹配仍保留整份重编稿'
+  : '目标写入未确认后仅更换同名引用地址，回读匹配保留新地址和原正文', async t => {
+  const f = unconfirmedGoalFixture(t);
+  const rest = '\n[讨论](codex://threads/review)\n\n检查这两处引用';
+  const original = '[入口](</src/index.ts>)' + rest;
+  const changed = '[入口](</other/index.ts>)' + rest;
+  f.draft.value = original;
+  await f.confirmAfterEdit({ objective: '对照讨论检查改动', tokenBudget: 7000 }, () => {
+    assert.equal(f.clear.mock.callCount(), 0);
+    assert.equal(f.drafts['new:project'], original);
+    f.draft.value = changed;
+    assert.equal(f.drafts['new:project'], changed);
+    if (revert) f.draft.value = original;
+  });
+  assert.deepEqual(f.clear.mock.calls.map(call => call.arguments), [['new:project', []]]);
+  assert.equal(f.drafts['new:project'], revert ? original : changed);
+});
+
+test('目标写入未确认后重标项目原图，重开原聊天读到目标时只清未改的图片', async t => {
+  const f = unconfirmedGoalFixture(t);
   const images = ['a', 'b'].map(letter => {
     const id = letter.repeat(32) + '.png';
     return { id, name: '截图.png', url: '/api/images/' + id, size: 12, type: 'image/png' };
@@ -599,35 +653,14 @@ test('目标写入未确认后重标项目原图，重开原聊天读到目标�
   localStorage.setItem('codex-mobile-image-drafts', JSON.stringify({ 'new:project': images }));
   const openImages = () => f.scope.run(() => useImageAttachments({ draftKey: () => f.draftKey.value }));
   Object.assign(f.attachments, openImages());
-  const { panel, saving, saved } = await submitGoalFromPanel(t, f, input);
+  const notes = [{ x: 30, y: 45, text: '后来补充的标注' }];
+  await f.confirmAfterEdit({ objective: '核对两张截图', tokenBudget: 7000 }, () => {
+    assert.deepEqual(f.attachments.readyImages(), images);
+    f.attachments.images.value[0].notes = notes;
+    f.markDraftEdited();
+  });
   assert.deepEqual(f.calls[1].body.images, images.map(image => image.id));
   assert.match(f.calls[1].body.prompt, /原标注/);
-  f.createdThread.observe({ thread: { id: 'created' }, connection: 'live', firstTurnPending: false, capabilities: { goals: true } });
-  await saving;
-  assert.deepEqual(f.calls.slice(2), [
-    { method: 'PATCH', url: '/api/threads/created/goal', body: { ...input, status: 'active' } },
-    { method: 'GET', url: '/api/threads/created/goal' },
-  ]);
-  assert.equal(panel.app.canSave.value, true);
-  assert.deepEqual(useGoalDrafts('test-desktop').entries, saved);
-
-  panel.props.open = false;
-  f.selectedId.value = '';
-  f.newChat.value = true;
-  await settled();
-  assert.deepEqual(f.attachments.readyImages(), images);
-  const notes = [{ x: 30, y: 45, text: '后来补充的标注' }];
-  f.attachments.images.value[0].notes = notes;
-  f.markDraftEdited();
-  confirmed = goal('active', { threadId: 'created', ...input });
-  f.newChat.value = false;
-  f.selectedId.value = 'created';
-  panel.props.open = true;
-  await settled();
-
-  assert.deepEqual(f.calls.slice(4), [{ method: 'GET', url: '/api/threads/created/goal' }]);
-  assert.deepEqual(panel.events, [['changed', { threadId: 'created', goal: confirmed, completedGoal: null }]]);
-  assert.deepEqual(useGoalDrafts('test-desktop').entries, {});
   assert.equal(f.drafts['new:project'], '原草稿');
   assert.deepEqual(f.attachments.readyImages(), []);
   assert.deepEqual(openImages().readyImages('new:project'), [{ ...images[0], notes }]);
