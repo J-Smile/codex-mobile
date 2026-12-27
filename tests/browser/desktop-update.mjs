@@ -1560,17 +1560,21 @@ try {
     window.updateFixture.failure = 'clipboard';
   });
   await copyRelay.focus();
-  await settings.keyboard.press('Enter');
-  assert.equal(await copyRelay.isDisabled(), true);
-  assert.equal(await linkPhone.isEnabled(), true);
-  await settings.clock.runFor(2500);
-  assert.equal(await statusCount(), beforeCopy + 1, '等待剪贴板不暂停宿主轮询');
-  assert.equal(await copyRelay.isDisabled(), true, '轮询返回不能提前解锁复制');
-  await settings.evaluate(() => window.updateFixture.finish());
-  assert.equal(await inviteResult.isVisible(), true);
-  assert.equal(await inviteResult.innerText(), '合成剪贴板写入失败');
-  assert.equal(await settings.evaluate(() => document.activeElement.id), 'copy-relay');
-  await settings.keyboard.press('Enter');
+  try {
+    await settings.keyboard.down('Enter');
+    assert.equal(await copyRelay.isDisabled(), true);
+    assert.equal(await linkPhone.isEnabled(), true);
+    await settings.clock.runFor(2500);
+    assert.equal(await statusCount(), beforeCopy + 1, '等待剪贴板不暂停宿主轮询');
+    assert.equal(await copyRelay.isDisabled(), true, '轮询返回不能提前解锁复制');
+    await settings.evaluate(() => window.updateFixture.finish());
+    assert.equal(await inviteResult.isVisible(), true);
+    assert.equal(await inviteResult.innerText(), '合成剪贴板写入失败');
+    assert.equal(await settings.evaluate(() => document.activeElement.id), 'copy-relay');
+    await settings.keyboard.down('Enter');
+    assert.equal(await copyAttempts(), beforeWrites + 1, '复制失败回焦后按住 Enter 不会自动重试');
+  } finally { await settings.keyboard.up('Enter'); }
+  await checkHeldRelayEnter(copyRelay);
   assert.equal(await inviteResult.innerText(), '连接链接已复制。');
   assert.equal(await settings.locator('#invite-result.error-text').count(), 0);
   assert.equal(await copyAttempts(), beforeWrites + 2, '复制失败及重试各一次');

@@ -681,6 +681,7 @@ button('link-phone').addEventListener('click', () => {
     feedback('');
   });
 });
+copyRelay.addEventListener('keydown', preventHeldRelayEnter);
 copyRelay.addEventListener('click', async () => {
   if (!state) return;
   const invitation = currentInvitation();
