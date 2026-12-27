@@ -17,6 +17,7 @@ const cameraReady = ref(false);
 const readingImage = ref(false);
 const canUseCamera = window.isSecureContext && !!navigator.mediaDevices?.getUserMedia;
 const pauseHint = canUseCamera ? '扫描已暂停，点击重试继续。' : '扫描已暂停，请重新从相册选择二维码图片。';
+const scannerLoadIssue = '扫码功能加载失败，请稍后再试。';
 const scanSession = ref(0);
 let decoding = false;
 let scanner: QrScanner | undefined;
@@ -43,6 +44,11 @@ async function decoded(value: string, session: number) {
   }
 }
 
+async function loadScanner() {
+  const module = await import('qr-scanner').catch(() => undefined);
+  return module?.default;
+}
+
 async function startCamera() {
   if (starting.value || readingImage.value || disposed) return;
   if (!canUseCamera) {
@@ -55,8 +61,9 @@ async function startCamera() {
   cameraIssue.value = '';
   scanIssue.value = '';
   try {
-    const Scanner = (await import('qr-scanner')).default;
+    const Scanner = await loadScanner();
     if (!isCurrent(session) || !video.value) return;
+    if (!Scanner) return pauseCamera(scannerLoadIssue);
     scanner = new Scanner(video.value, (result) => {
       void decoded(result.data, session);
     }, {
@@ -100,8 +107,12 @@ async function onImageSelection(event: Event) {
   readingImage.value = true;
   const session = scanSession.value;
   try {
-    const Scanner = (await import('qr-scanner')).default;
+    const Scanner = await loadScanner();
     if (!isCurrent(session)) return;
+    if (!Scanner) {
+      scanIssue.value = scannerLoadIssue;
+      return;
+    }
     const result = await Scanner.scanImage(file, { returnDetailedScanResult: true });
     await decoded(result.data, session);
   } catch { if (isCurrent(session)) scanIssue.value = '未识别到连接二维码，请选择完整、清晰的二维码图片。'; }

@@ -266,7 +266,8 @@ test('相机和相册加载扫码库均失败后保留操作，库恢复时原�
   });
   const f = await mount({ loadScanner });
   assert.equal(loadScanner.mock.callCount(), 1);
-  assert.ok(f.issue);
+  assert.equal(f.issue, '扫码功能加载失败，请稍后再试。');
+  assert.equal(f.retry.disabled, false);
   assert.equal(f.album.disabled, false);
   f.album.onClick();
   f.input.files = [{}];
@@ -275,7 +276,7 @@ test('相机和相册加载扫码库均失败后保留操作，库恢复时原�
   assert.equal(loadScanner.mock.callCount(), 2);
   assert.equal(f.scanners.length, 0);
   assert.equal(f.dialog.open, true);
-  assert.ok(f.issue);
+  assert.equal(f.issue, '扫码功能加载失败，请稍后再试。');
   assert.equal(f.album.disabled, false);
   assert.equal(f.retry.disabled, false);
   assert.deepEqual(f.events, []);
@@ -283,6 +284,7 @@ test('相机和相册加载扫码库均失败后保留操作，库恢复时原�
   available = true;
   f.retry.onClick();
   await setImmediate();
+  assert.equal(loadScanner.mock.callCount(), 3);
   assert.equal(f.scanners.length, 1);
   assert.equal(f.issue, undefined);
   f.unmount();
@@ -294,8 +296,34 @@ function deferFirstScannerLoad(t) {
   // 让 TypeScript 的 __importStar 原样返回首次加载的 Promise，避免把它包装成默认导出。
   loadScanner.mock.mockImplementationOnce(scannerModule =>
     Object.assign(loading.promise.then(() => scannerModule), { __esModule: true }));
-  return { loadScanner, finishLoading: loading.resolve };
+  return { loadScanner, finishLoading: loading.resolve, failLoading: loading.reject };
 }
+
+test('相册加载扫码库的失败迟到，不打断回前台后手动恢复的取景', async t => {
+  const { loadScanner, failLoading } = deferFirstScannerLoad(t);
+  const f = await mount({ loadScanner, hidden: true, relay: false });
+  f.setHidden(false);
+  f.album.onClick();
+  f.input.files = [{}];
+  const reading = f.input.onChange({ type: 'change', target: f.input });
+  await setImmediate();
+  assert.equal(loadScanner.mock.callCount(), 1);
+  assert.equal(f.album.disabled, true);
+  f.setHidden(true);
+  f.setHidden(false);
+  await vue.nextTick();
+  f.retry.onClick();
+  await setImmediate();
+  assert.equal(f.scanners.length, 1);
+  failLoading(Error('旧扫码库加载失败'));
+  await reading;
+  await vue.nextTick();
+  assert.equal(f.issue, undefined);
+  assert.equal(f.retry, undefined);
+  f.scanners[0].frame();
+  assert.deepEqual(f.events, [['connect', key]]);
+  f.unmount();
+});
 
 test('扫码库加载中切到后台，迟到的模块不自动取景，回前台可手动启动', async t => {
   const { loadScanner, finishLoading } = deferFirstScannerLoad(t);
@@ -336,6 +364,7 @@ test('启动失败后旧帧失效，重试使用新的取景流', async () => {
   const f = await mount({ startup: startup.promise, relay: false });
   startup.reject(new Error('相机未授权'));
   await setImmediate();
+  assert.equal(f.issue, '相机暂时不可用，请检查网页的相机权限。');
   f.scanners[0].frame();
   assert.deepEqual(f.events, []);
   assert.equal(f.scanners[0].destroys, 1);
