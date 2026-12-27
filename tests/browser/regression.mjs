@@ -2035,7 +2035,40 @@ try {
         await page.getByRole('button', {name:'回到刚才'}).click();
         const draft = '缩放窗口后仍保留这份草稿';
         await input.fill(draft);
-        await actions.getByRole('menuitem', { name: '对话设置' }).focus();
+        const navigation = actions.getByRole('menuitem', { name: '在电脑上打开' });
+        const setDesktopNavigation = async enabled => {
+          const snapshot = scenario.desktopSnapshot;
+          scenario.desktopStream.write('event: snapshot\ndata: ' + JSON.stringify({
+            ...snapshot, capabilities: { ...snapshot.capabilities, desktopNavigation: enabled },
+          }) + '\n\n');
+          await actions.getByRole('menuitem', { name: '在电脑上打开', disabled: !enabled }).waitFor();
+        };
+        await setDesktopNavigation(true);
+        await navigation.focus();
+        assert.ok(await navigation.evaluate(focusedMenuItemVisible), '常驻面板中桌面导航可聚焦并点击');
+        await page.setViewportSize({ width: viewport.width, height: 210 });
+        await page.keyboard.press('Home');
+        assert.ok(await actions.getByRole('menuitem', { name: '对话设置' }).evaluate(focusedMenuItemVisible), '短窗常驻面板按 Home 显示首项');
+        await page.keyboard.press('End');
+        assert.ok(await navigation.evaluate(focusedMenuItemVisible), '短窗常驻面板按 End 后末项完整可见且可点击');
+        const dockedPanel = page.locator('#chat-options');
+        const panelScroll = await dockedPanel.evaluate(panel => panel.scrollTop);
+        assert.ok(panelScroll > 0, '常驻面板已滚动到下方操作');
+        await input.click();
+        await setDesktopNavigation(false);
+        assert.ok(await input.evaluate(el => el === document.activeElement), '移焦后撤权不打断草稿编辑');
+        assert.equal(await dockedPanel.evaluate(panel => panel.scrollTop), panelScroll, '编辑时撤权保留常驻面板阅读位置');
+        await setDesktopNavigation(true);
+        assert.ok(await input.evaluate(el => el === document.activeElement), '恢复导航不抢输入框焦点');
+        assert.equal(await dockedPanel.evaluate(panel => panel.scrollTop), panelScroll, '恢复导航不重置常驻面板阅读位置');
+        assert.equal(await input.innerText(), draft);
+        await page.setViewportSize(viewport);
+
+        await navigation.focus();
+        await setDesktopNavigation(false);
+        assert.ok(await actions.evaluate(el => el === document.activeElement), '常驻面板仅在撤权项仍持焦时接管焦点');
+        await page.keyboard.press('Home');
+        assert.ok(await actions.getByRole('menuitem', { name: '对话设置' }).evaluate(focusedMenuItemVisible), '从菜单根可回到首个可用操作');
         await page.setViewportSize({ width: 1179, height: viewport.height });
         await actions.waitFor({ state: 'hidden' });
         const trigger = page.getByRole('button', { name: '对话更多操作' });
@@ -2082,8 +2115,11 @@ try {
         assert.ok(await manageChat.evaluate(focusedMenuItemVisible), '菜单转为常驻面板时保留当前操作焦点且无遮挡');
         assert.equal(await collapsePanel.getAttribute('aria-expanded'), 'true');
 
-        await collapsePanel.click();
+        await page.keyboard.press('Escape');
+        const expandPanel = page.getByRole('button', { name: '展开对话面板' });
         await actions.waitFor({ state: 'hidden' });
+        assert.ok(await expandPanel.evaluate(button => button === document.activeElement), '从常驻面板按 Escape 收起并回到展开入口');
+        assert.equal(await expandPanel.getAttribute('aria-expanded'), 'false');
         await page.setViewportSize({ width: 1179, height: viewport.height });
         await trigger.waitFor();
         assert.ok(await trigger.evaluate(button => button === document.activeElement), '收起状态缩窄后焦点留在同一入口');
@@ -2091,7 +2127,6 @@ try {
         await backdrop.waitFor();
         assert.ok(await enabled.first().evaluate(focusedMenuItemVisible), '常驻面板已收起时仍能打开窄窗菜单');
         await page.setViewportSize({ width: 1180, height: viewport.height });
-        const expandPanel = page.getByRole('button', { name: '展开对话面板' });
         await expandPanel.waitFor();
         await actions.waitFor({ state: 'hidden' });
         await backdrop.waitFor({ state: 'detached' });
@@ -2106,7 +2141,14 @@ try {
           return editor.clientHeight + 1 >= Math.min(editor.scrollHeight, parseFloat(getComputedStyle(editor).maxHeight));
         });
         assert.equal(await input.evaluate(element => element.textContent?.replace(/\n$/, '')), multiline, '分栏变窄后显示换行的草稿');
+        await input.click();
+        await page.setViewportSize({ width: 1179, height: viewport.height });
+        await actions.waitFor({ state: 'hidden' });
+        assert.ok(await input.evaluate(el => el === document.activeElement), '编辑时自动收起常驻面板不抢焦点');
         await page.setViewportSize(viewport);
+        await actions.waitFor();
+        assert.ok(await input.evaluate(el => el === document.activeElement), '恢复常驻面板后仍可继续输入');
+        assert.equal(await input.evaluate(el => el.textContent?.replace(/\n$/, '')), multiline, '跨分栏宽度保留换行草稿');
         await input.fill('');
       }
       const unopenedRows = page.locator('.navigation-pane .thread-button').filter({ hasText: referencedChat.title });
