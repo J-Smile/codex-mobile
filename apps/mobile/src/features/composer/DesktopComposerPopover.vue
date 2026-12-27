@@ -49,9 +49,15 @@ async function afterClose() {
 <style>
 /* Reka 将内容的层级复制到定位外层，组件的 scoped 标记只在外层。 */
 .composer-popover { z-index: 40; }
+.composer-popover.at-composer[data-side="top"]:has(.context-sheet) {
+  /* 搜索行含间距 64px、结果区 90px、边框与内边距 30px。下移时连同锚点间距给工具行留 52px。 */
+  --context-overlap: clamp(0px, 184px - var(--reka-popover-content-available-height), var(--reka-popover-trigger-height) - 44px);
+  translate: 0 var(--context-overlap);
+}
 .composer-popover.at-composer:has(.context-sheet) {
+  --context-height: calc(var(--reka-popover-content-available-height) + var(--context-overlap, 0px));
   width: min(var(--reka-popover-trigger-width), 100vw - 24px);
-  max-height: var(--reka-popover-content-available-height);
+  max-height: var(--context-height);
   overflow: auto;
   overscroll-behavior: contain;
   padding: 12px 20px 16px;
@@ -61,6 +67,7 @@ async function afterClose() {
   color: var(--text);
   box-shadow: var(--sheet-shadow);
 }
+.composer-popover.at-composer .context-sheet { --reka-popover-content-available-height: var(--context-height); }
 .composer-popover .modal-heading h2 { font-size: 15px; }
 .composer-popover .modal-heading .icon-button { width: 32px; height: 32px; }
 @media (pointer: coarse) {

@@ -2028,6 +2028,41 @@ try {
       assert.equal(await composer.innerText(), '保留的桌面草稿');
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       if (viewport.width === 880) {
+        await composer.fill(prompt);
+        await page.getByRole('button', { name: '更多操作', exact: true }).click();
+        await page.getByRole('menuitem', { name: '添加上下文', exact: true }).click();
+        const picker = page.locator('.composer-popover:has(.context-sheet)');
+        await picker.locator('.context-result.highlighted').filter({ hasText: '合成插件' }).waitFor();
+        await page.setViewportSize({ width: 1180, height: 240 });
+        await page.waitForFunction(() => {
+          const anchor = document.querySelector('.chat-pane.has-docked-panel .composer');
+          const panel = document.querySelector('.composer-popover:has(.context-sheet)')?.getBoundingClientRect();
+          if (!anchor || !panel) return false;
+          const box = anchor.getBoundingClientRect();
+          return Math.abs(panel.left - box.left) < 2 && Math.abs(panel.width - box.width) < 2
+            && panel.top >= 0 && panel.bottom <= anchor.querySelector('.composer-toolbar').getBoundingClientRect().top;
+        });
+        assert.ok(await picker.locator('.context-search input').evaluate(focusedAndReachable), '分栏后搜索框持焦且可点击');
+        await page.keyboard.press('ArrowDown');
+        const option = picker.locator('.context-result.highlighted').filter({ hasText: '合成标签页' });
+        assert.ok(await option.evaluate(item => {
+          const row = item.getBoundingClientRect();
+          const sheet = item.closest('.context-sheet');
+          const search = sheet.querySelector('.context-search').getBoundingClientRect();
+          const list = item.closest('.context-results').getBoundingClientRect();
+          return document.activeElement.getAttribute('aria-activedescendant') === item.id
+            && row.top >= Math.max(search.bottom, list.top) - 1
+            && row.bottom <= Math.min(list.bottom, sheet.getBoundingClientRect().bottom) + 1
+            && item.contains(document.elementFromPoint(row.left + row.width / 2, row.top + row.height / 2));
+        }), '短窗方向键高亮的双行候选完整可见且能点击');
+        await page.keyboard.press('Escape');
+        await picker.waitFor({ state: 'hidden' });
+        await page.locator('.composer-input:focus').waitFor();
+        assert.ok(await composer.evaluate(focusedAndReachable), '取消上下文选择后焦点回到未被遮挡的输入框');
+        await page.keyboard.press('Control+End');
+        await page.keyboard.insertText('继续');
+        assert.equal(await composer.innerText(), prompt + '继续', '取消上下文选择后可直接在原稿末尾续写');
+        await composer.fill('保留的桌面草稿');
         await page.setViewportSize({ width: viewport.width, height: 360 });
         await checkSendChoiceRecovery(page, composer, true);
       }
