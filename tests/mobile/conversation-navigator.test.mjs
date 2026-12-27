@@ -102,6 +102,63 @@ test('桌面提问刻度与查找共享正文，尾轮更新和迟到详情只�
   assert.deepEqual(nav.results.value, []);
 });
 
+test('同轮连续追加时刻度和我的提问只提取一次长正文，迟到详情、更正和撤下仍更新定位', async t => {
+  const { props, nav, details, events } = fixture(t, true);
+  const extracted = [];
+  function content(answer) {
+    const text = '# Files mentioned by the user:\n- image.png\n## My request:\n'
+      + '<send_user_message_question_reply>' + JSON.stringify([{ question: '检查对象', answer }])
+      + '</send_user_message_question_reply>\n' + '甲'.repeat(6000);
+    return [{ type: 'image' }, { type: 'inputText', get text() { extracted.push(answer); return text; } }];
+  }
+  async function update(reply, ...questions) {
+    props.turns = [{ id: 'live', itemsPartial: true, items: [
+      ...questions, { id: 'reply', type: 'agentMessage', text: reply },
+    ] }];
+    await vue.nextTick();
+  }
+  const first = { id: 'first', type: 'userMessage', content: content('目录') };
+  const second = message('second', 'userMessage');
+  await update('检', first, second);
+  const rail = nav.prompts.value;
+  assert.deepEqual(rail.map(row => row.rowId), ['first']);
+  assert.match(rail[0].text, /^检查对象\n目录\n\n甲/);
+  for (const reply of ['检查', '检查中']) {
+    await update(reply, first, second);
+    assert.equal(nav.prompts.value, rail);
+  }
+  assert.deepEqual(extracted, ['目录']);
+
+  await nav.find(true);
+  nav.query.value = '检查';
+  await vue.nextTick();
+  details.set('second', { content: content('日志') });
+  await vue.nextTick();
+  const results = nav.results.value;
+  assert.deepEqual(results.map(row => row.rowId), ['second', 'first']);
+  assert.equal(nav.cursor.value, 1);
+  for (const reply of ['检查中，正在读取', '检查中，正在读取文件']) {
+    await update(reply, { ...first }, second);
+    assert.equal(nav.results.value, results);
+  }
+  assert.deepEqual(extracted, ['目录', '日志']);
+
+  nav.query.value = '日志';
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value.map(row => row.rowId), ['second']);
+  details.set('second', { content: content('配置') });
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value, []);
+  nav.query.value = '检查';
+  await vue.nextTick();
+  assert.match(nav.results.value[0].text, /^检查对象\n配置/);
+  await update('检查中，正在读取文件。已完成', first);
+  assert.deepEqual(nav.results.value.map(row => row.rowId), ['first']);
+  assert.deepEqual(extracted, ['目录', '日志', '配置']);
+  nav.keys({ key: 'Enter', preventDefault() {} });
+  assert.deepEqual(events, [['locate', 'live', 'first']]);
+});
+
 test('桌面跟随最新轮时不遍历前面的提问，默认定位本轮第一条并保留手选目标', async t => {
   const { props, nav, events } = fixture(t, true);
   const question = id => ({ id, type: 'userMessage', content: [{ type: 'text', text: id }] });

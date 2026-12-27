@@ -335,15 +335,29 @@ export function presentedItem(item: ThreadItem, detail?: ThreadItem, version?: s
   return item.deferredText ? { ...item, text: detail.text + item.deferredText.tail } : { ...item, ...detail };
 }
 
-export function navigationMessages(turns: Turn[], includeReplies: boolean, resolve?: (item: ThreadItem) => ThreadItem) {
+export function navigationMessages(
+  turns: Turn[], includeReplies: boolean, resolve?: (item: ThreadItem) => ThreadItem,
+  questionTextByContent?: WeakMap<unknown[], string>,
+) {
   const rows: { turnId: string; rowId: string; text: string; own: boolean }[] = [];
   for (const turn of turns) for (let item of turn.items) {
     const own = item.type === 'userMessage';
     if (!own && !includeReplies) continue;
     if (resolve && (item.deferredText || item.deferredBody)) item = resolve(item);
-    const text = own ? userMessageText(item).map(questionReplyText).join('\n').trim() || (item.content?.some((part: { type: string }) => ['image', 'localImage'].includes(part.type)) ? '附件消息' : '')
-      : item.type === 'agentMessage' || item.type === 'plan' ? assistantMessageText(item.text || '').trim()
-      : chatCreationRequestText(item);
+    let text: string | undefined;
+    if (own) {
+      const content = item.content;
+      if (!content?.length) continue;
+      text = questionTextByContent?.get(content);
+      if (text === undefined) {
+        text = userMessageText(item).map(questionReplyText).join('\n').trim();
+        if (!text && content.some((part: { type: string }) => ['image', 'localImage'].includes(part.type))) text = '附件消息';
+        questionTextByContent?.set(content, text);
+      }
+    } else {
+      text = item.type === 'agentMessage' || item.type === 'plan' ? assistantMessageText(item.text || '').trim()
+        : chatCreationRequestText(item);
+    }
     if (text) rows.push({ turnId: turn.id, rowId: item.id, text, own });
   }
   return rows;

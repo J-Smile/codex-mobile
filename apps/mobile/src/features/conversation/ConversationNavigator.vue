@@ -22,12 +22,14 @@ const includeReplies = computed(() => open.value && all.value);
 watch(includeReplies, visible => { if (visible) flushPendingMarkdown(); });
 // 流式合并保留未改轮次的引用。每轮只订阅自己的详情，查找和提问刻度共用同一次提取。
 let rowsByTurn = new WeakMap<Turn, ComputedRef<NavigationRows>>();
+// 追加回复会换轮次对象，未变的提问仍沿用原内容数组，迟到详情和更正则换用新数组。
+let questionTextByContent = new WeakMap<unknown[], string>();
 const rows = computed<NavigationRows>(previous => {
   if (!props.desktop && !open.value) return [];
   const list = props.turns.flatMap(turn => {
     let messages = rowsByTurn.get(turn);
     if (!messages) {
-      messages = computed(() => navigationMessages([turn], includeReplies.value, props.resolve));
+      messages = computed(() => navigationMessages([turn], includeReplies.value, props.resolve, questionTextByContent));
       rowsByTurn.set(turn, messages);
     }
     return messages.value;
@@ -171,7 +173,10 @@ watch(open, visible => {
   if (visible) document.addEventListener('pointerdown', outside);
   else {
     document.removeEventListener('pointerdown', outside);
-    if (!props.desktop) rowsByTurn = new WeakMap();
+    if (!props.desktop) {
+      rowsByTurn = new WeakMap();
+      questionTextByContent = new WeakMap();
+    }
   }
 });
 // 手动滚动不会改变选中序号，换词或切换范围后仍要让首条命中可见。
