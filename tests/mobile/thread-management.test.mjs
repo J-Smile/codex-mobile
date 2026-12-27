@@ -360,6 +360,66 @@ for (const failed of [false, true]) {
     f.app.title.value = '解锁后新草稿';
     assert.equal(f.app.canRename.value, true);
   });
+
+  test(`通知切到 B 后，A 改名迟到${failed ? '失败' : '成功'}不解锁 B，B 改名失败可改稿重试`, async t => {
+    const first = Promise.withResolvers(), second = Promise.withResolvers();
+    const resultA = { threadId: 'chat', title: 'A 新名称' };
+    const retryResult = { threadId: 'other', title: 'B 修订名称' };
+    const replies = [first.promise, second.promise, retryResult];
+    const f = fixture(t, () => replies.shift());
+    f.app.title.value = resultA.title;
+    const savingA = f.app.apply('rename');
+
+    // 通知直接关闭 A，离场结束后用户从 B 的正文菜单重新打开管理。
+    f.props.open = false;
+    f.props.thread = null;
+    await vue.nextTick();
+    f.app.afterClose();
+    f.props.thread = { id: 'other', title: 'B 原名' };
+    f.props.open = true;
+    await vue.nextTick();
+    assert.equal(f.app.title.value, 'B 原名');
+    const draft = '  B 新名称  ';
+    f.app.title.value = draft;
+    const savingB = f.app.apply('rename');
+    const urlB = '/api/threads/other/manage?action=rename';
+    const requests = [
+      { url: '/api/threads/chat/manage?action=rename', input: { title: resultA.title } },
+      { url: urlB, input: { title: draft.trim() } },
+    ];
+    assert.deepEqual(f.calls, requests);
+
+    if (failed) first.reject(new Error('A 改名失败'));
+    else first.resolve(resultA);
+    await savingA;
+    const events = [['after-close']];
+    if (!failed) events.push(['changed', resultA]);
+    assert.deepEqual(f.events, events);
+    assert.equal(f.app.error.value, '');
+    assert.equal(f.app.title.value, draft);
+    assert.equal(f.app.busy.value, 'rename');
+    const waiting = await f.render();
+    assert.match(waiting, /<input\b[^>]*\bdisabled\b/);
+    assert.deepEqual(buttonStates(waiting, ['保存名称']), { 保存名称: '禁用' });
+    await f.app.apply('rename');
+    assert.deepEqual(f.calls, requests);
+
+    second.reject(new Error('B 改名失败'));
+    await savingB;
+    const rejected = await f.render();
+    assert.match(rejected, /role="alert"[^>]*>B 改名失败/);
+    assert.match(rejected, /<input\b[^>]*value="  B 新名称  "/);
+    assert.doesNotMatch(rejected, /<input\b[^>]*\bdisabled\b/);
+    assert.deepEqual(buttonStates(rejected, ['保存名称']), { 保存名称: '可用' });
+    assert.deepEqual(f.events, events);
+    assert.deepEqual(f.calls, requests);
+
+    f.app.title.value = retryResult.title;
+    await f.app.apply('rename');
+    assert.equal(f.app.error.value, '');
+    assert.deepEqual(f.calls, [...requests, { url: urlB, input: { title: retryResult.title } }]);
+    assert.deepEqual(f.events, [...events, ['close'], ['changed', retryResult]]);
+  });
 }
 
 for (const { capability, blocked, hidden, allowed, input } of [
