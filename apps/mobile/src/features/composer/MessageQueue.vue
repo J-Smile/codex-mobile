@@ -98,6 +98,16 @@ const draftText = computed(() => {
   const draft = editing.value;
   return draft ? composeDraftContext(draft.contexts, draft.prompt) : '';
 });
+const editorEnterHeld = ref(false);
+function trackEditorEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  if (event.repeat) event.preventDefault();
+  else editorEnterHeld.value = true;
+}
+function releaseEditorEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  editorEnterHeld.value = false;
+}
 async function save() {
   const draft = editing.value;
   if (!draft || !canEdit.value || !editingMessage.value || editingChanged.value || !props.actions.edit) return;
@@ -145,7 +155,12 @@ async function copyEdits() {
   }
 }
 function preserveCopySelection(event: KeyboardEvent) {
-  if (copyResult.value !== 'selectEditor' || !event.repeat || event.isComposing || event.keyCode === 229) return;
+  if (!event.repeat || event.isComposing || event.keyCode === 229) return;
+  if (editorEnterHeld.value && copyResult.value !== 'selectEditor') {
+    event.preventDefault();
+    return;
+  }
+  if (copyResult.value !== 'selectEditor') return;
   const field = event.currentTarget as HTMLTextAreaElement;
   if (field.selectionStart === 0 && field.selectionEnd === field.value.length) event.preventDefault();
 }
@@ -223,13 +238,13 @@ function onMenuToggle() {
 </script>
 
 <template>
-  <section v-if="rows.length || loading || error || queue?.error" ref="queueViewport" class="message-queue" :class="{ 'desktop-queue': desktop }" tabindex="-1" aria-label="待执行消息">
+  <section v-if="rows.length || loading || error || queue?.error" ref="queueViewport" class="message-queue" :class="{ 'desktop-queue': desktop }" tabindex="-1" aria-label="待执行消息" @keyup.enter="releaseEditorEnter">
     <p v-if="queue?.error" class="queue-error small" role="alert">{{ queue.error }}</p>
     <p v-if="(error || loading) && !showEditorStatus" class="queue-error small" :role="error ? 'alert' : undefined">
       <span v-if="loading" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</span>
       {{ error }}
       <button v-if="error || retrying" type="button" class="text-button" :disabled="busy" :aria-disabled="loading || undefined"
-        @keydown.enter="$event.repeat && $event.preventDefault()" @click="reload">重新读取</button>
+        @keydown.enter="trackEditorEnter" @click="reload">重新读取</button>
     </p>
     <ol class="queue-list" :inert="desktop && editingOpen">
       <li v-for="(message, index) in rows" :key="message.id" class="queue-row">
@@ -267,7 +282,7 @@ function onMenuToggle() {
   <component v-if="!desktop || editingOpen && editorHost" :is="desktop ? DesktopQueueEditor : NativeSheet"
     v-bind="desktop ? {} : { open: editingOpen, labelledby: 'queue-edit-title', panelClass: 'settings-modal', dismissible: !busy }"
     @close="closeEditor" @after-close="editing = undefined">
-    <form v-if="editing" class="queue-edit-form" :class="{ 'desktop-editor': desktop }" tabindex="-1" aria-labelledby="queue-edit-title" :aria-busy="busy" @keydown.esc="desktop && !$event.isComposing && closeEditor()" @submit.prevent="save">
+    <form v-if="editing" class="queue-edit-form" :class="{ 'desktop-editor': desktop }" tabindex="-1" aria-labelledby="queue-edit-title" :aria-busy="busy" @keydown.esc="desktop && !$event.isComposing && closeEditor()" @keyup.enter="releaseEditorEnter" @submit.prevent="save">
       <header class="modal-heading"><h2 id="queue-edit-title">编辑待执行消息</h2><button type="button" class="icon-button" aria-label="关闭队列编辑" :disabled="busy" @click="closeEditor"><Close /></button></header>
       <div v-if="editing.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in editing.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
       <textarea ref="editor" v-model="editing.prompt" aria-label="待执行内容" class="queue-editor" :disabled="disabled || busy" autofocus
@@ -281,8 +296,8 @@ function onMenuToggle() {
         </details>
         <div class="row-recovery">
           <button type="button" class="text-button" :disabled="!editing.contexts.length && !editing.prompt"
-            @keydown.enter="$event.repeat && $event.preventDefault()" @click="copyEdits"><CopyDocument aria-hidden="true" />复制修改</button>
-          <button v-if="editingChanged && editingMessage && capabilities?.queueEdit" type="button" class="text-button" :disabled="locked" @click="keepEditing">保留输入，继续编辑</button>
+            @keydown.enter="trackEditorEnter" @click="copyEdits"><CopyDocument aria-hidden="true" />复制修改</button>
+          <button v-if="editingChanged && editingMessage && capabilities?.queueEdit" type="button" class="text-button" :disabled="locked" @keydown.enter="trackEditorEnter" @click="keepEditing">保留输入，继续编辑</button>
         </div>
         <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
         <textarea v-if="copyResult === 'selectDraft'" ref="manualCopy" class="queue-editor" aria-label="手动复制的完整修改" readonly rows="2" :value="draftText" />
@@ -291,7 +306,7 @@ function onMenuToggle() {
         <span v-if="!error" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</span>
         {{ error }}
         <button v-if="error || retrying" type="button" class="text-button" :disabled="busy" :aria-disabled="loading || undefined"
-          @keydown.enter="$event.repeat && $event.preventDefault()" @click="reload">重新读取</button>
+          @keydown.enter="trackEditorEnter" @click="reload">重新读取</button>
       </p>
       <div class="queue-edit-actions"><button type="button" class="secondary-button" :disabled="busy" @click="closeEditor">取消</button>
       <button type="submit" class="primary-button" :disabled="!canEdit || !editingMessage || editingChanged"><Loading v-if="busy" class="is-spin" />{{ busy ? '正在保存…' : '保存' }}</button></div>

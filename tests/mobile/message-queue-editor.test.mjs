@@ -626,7 +626,7 @@ test('列表和编辑面板互斥展示读取状态，手动重读期间保留�
     assert.match(notice, /:role="error \? 'alert' : undefined"/);
     assert.match(notice, /role="status".*正在读取队列…/);
     assert.match(notice, /<button v-if="error \|\| retrying"[^>]*:disabled="busy" :aria-disabled="loading \|\| undefined"/);
-    assert.match(notice, /@keydown.enter="\$event.repeat && \$event.preventDefault\(\)" @click="reload">重新读取/);
+    assert.match(notice, /@keydown.enter="trackEditorEnter" @click="reload">重新读取/);
   }
 });
 
@@ -1173,7 +1173,7 @@ test('仅撤销队列编辑权限时可复制带引用的本地稿，同版恢�
   assert.equal(app.editRevoked.value, true);
   assert.equal(app.editingChanged.value, false);
   assert.equal(app.showRecovery.value, true);
-  assert.match(source, /v-if="showRecovery" class="queue-edit-recovery">[\s\S]*?<button type="button"[^>]*@keydown.enter="\$event.repeat && \$event.preventDefault\(\)" @click="copyEdits">/);
+  assert.match(source, /v-if="showRecovery" class="queue-edit-recovery">[\s\S]*?<button type="button"[^>]*@keydown.enter="trackEditorEnter" @click="copyEdits">/);
   await app.save();
   assert.equal(app.editingOpen.value, true);
   await app.copyEdits();
@@ -1351,6 +1351,93 @@ test('撤权换版不能采用新引用，权限恢复后键盘确认保留正�
   assert.equal(edit.mock.callCount(), 0);
   await app.save();
   assert.deepEqual(editRequests(edit), [['a', '[新引用](codex://threads/new)\n\n本地正文', 'r2']]);
+});
+
+test('键盘确认保留输入时只拦截原 Enter 的正文重复键，松开后允许主动换行', async t => {
+  assert.match(source, /@keydown.enter="trackEditorEnter" @click="keepEditing"/);
+  assert.match(source, /@keyup.enter="releaseEditorEnter"/);
+  const props = vue.reactive({
+    desktop: true, capabilities: { queue: true, queueEdit: true },
+    queue: { revision: 'r1', messages: [{ id: 'a', prompt: '原稿' }] },
+  });
+  const app = openEditor(t, props);
+  app.editing.value.prompt = '本地改稿';
+  props.queue = { revision: 'r2', messages: [{ id: 'a', prompt: '电脑改稿' }] };
+
+  const button = {};
+  const ownerDocument = { activeElement: button, body: {} };
+  const field = vue.markRaw({
+    ownerDocument, selectionStart: 1, selectionEnd: 3, selectionDirection: 'backward',
+    focus() { ownerDocument.activeElement = field; },
+    setSelectionRange() {},
+  });
+  app.editor.value = field;
+  const keyboardEvent = (repeat = false) => ({
+    key: 'Enter', repeat, isComposing: false, keyCode: 13, defaultPrevented: false,
+    preventDefault() { this.defaultPrevented = true; },
+  });
+
+  const first = keyboardEvent();
+  app.trackEditorEnter(first);
+  assert.equal(first.defaultPrevented, false);
+  const repeatedButton = keyboardEvent(true);
+  app.trackEditorEnter(repeatedButton);
+  assert.equal(repeatedButton.defaultPrevented, true);
+
+  const confirmed = app.keepEditing({ currentTarget: button, detail: 0 });
+  ownerDocument.activeElement = ownerDocument.body;
+  await confirmed;
+  assert.equal(ownerDocument.activeElement, field);
+  const repeatedEditor = keyboardEvent(true);
+  app.preserveCopySelection(repeatedEditor);
+  assert.equal(repeatedEditor.defaultPrevented, true);
+
+  app.releaseEditorEnter(keyboardEvent());
+  const releasedEditor = keyboardEvent(true);
+  app.preserveCopySelection(releasedEditor);
+  assert.equal(releasedEditor.defaultPrevented, false, '松开原 Enter 后正文仍允许主动换行');
+});
+
+test('键盘重读成功移焦到正文时只拦截原 Enter 的重复键', async t => {
+  const initial = { revision: 'r1', messages: [{ id: 'a', prompt: '原稿' }] };
+  const retry = Promise.withResolvers();
+  const calls = [];
+  const { app, props, reloadQueue } = await setupQueueWithRequests(t, async (_, options) => {
+    calls.push(options.method ?? 'GET');
+    return calls.length === 1 ? Response.json(initial) : retry.promise;
+  }, { desktop: true });
+  app.edit(app.rows.value[0]);
+  app.editing.value.prompt = '本地改稿';
+  await setImmediate();
+  props.actions.acceptError('读取失败');
+
+  const ownerDocument = { activeElement: undefined, body: {} };
+  const button = { ownerDocument };
+  ownerDocument.activeElement = button;
+  const field = vue.markRaw({
+    ownerDocument, disabled: false,
+    focus() { ownerDocument.activeElement = field; },
+    form: { focus() {} },
+  });
+  app.editor.value = field;
+  const keyboardEvent = (repeat = false) => ({
+    key: 'Enter', repeat, isComposing: false, keyCode: 13, defaultPrevented: false,
+    preventDefault() { this.defaultPrevented = true; },
+  });
+
+  app.trackEditorEnter(keyboardEvent());
+  const reading = reloadQueue({ currentTarget: button, detail: 0 });
+  retry.resolve(Response.json(initial));
+  await reading;
+  assert.equal(calls.length, 2);
+  const repeatedEditor = keyboardEvent(true);
+  app.preserveCopySelection(repeatedEditor);
+  assert.equal(repeatedEditor.defaultPrevented, true);
+
+  app.releaseEditorEnter(keyboardEvent());
+  const releasedEditor = keyboardEvent(true);
+  app.preserveCopySelection(releasedEditor);
+  assert.equal(releasedEditor.defaultPrevented, false, '重读后的正文仍允许松开再按');
 });
 
 for (const { reason, detail = 0, focused = true, update } of [
