@@ -218,6 +218,10 @@ function closeSearch(event: KeyboardEvent) {
 }
 function resultKeys(event: KeyboardEvent, thread?: DesktopThread) {
   if (!props.active || stale.value || composing.value || event.isComposing || event.keyCode === 229) return;
+  if (event.key === 'Enter' && event.repeat) {
+    event.preventDefault();
+    return;
+  }
   if (thread && canManageWithKeyboard.value && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
     event.preventDefault();
     manage(thread, event);

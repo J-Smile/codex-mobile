@@ -14,7 +14,6 @@ const projects = [
 ];
 const rows = Array.from({ length: 500 }, (_, index) => ({ id: 'fixture-' + index, title: '隔离聊天 ' + (index + 1), projectId: index < 450 ? 'active' : 'old', updatedAt: 1800000000 - index * 300, status: index === 0 ? 'active' : 'idle', isUnread: index === 2 }));
 const capabilities = { readLive: true, catalog: true, catalogEvents: true, create: false };
-const archivedRows = rows.slice(-44).map(row => ({ ...row, id: 'archive-' + row.id, title: '归档' + row.title, archived: true }));
 let state;
 const errors = [], results = [];
 
@@ -232,7 +231,7 @@ const server = http.createServer((request, response) => {
       const query = url.searchParams.get('query') || '';
       const archived = url.searchParams.has('archived');
       const unassigned = url.searchParams.has('unassigned');
-      const catalog = archived ? archivedRows : rows;
+      const catalog = archived ? state.archivedRows : rows;
       const matches = catalog.filter(row => (!projectId || row.projectId === projectId) && row.title.includes(query));
       const entries = unassigned ? [] : matches.slice(0, limit);
       state.windows.push({ limit, projectId, unassigned, archived, query, rows: entries.length });
@@ -249,7 +248,8 @@ const server = http.createServer((request, response) => {
           ...row, pinnedIndex: current.pinAll ? index : row.id === current.pinnedId ? 1 : undefined,
           status: row.id === 'fixture-2' ? { type: 'active', activeFlags: current.waitingFlags } : row.status,
         }));
-        response.write('event: scope\ndata: ' + JSON.stringify({ scope: 'catalog', epoch: 'list-fixture', revision: ++current.revision, mode: 'snapshot', data: { threads, nextCursor: matches.length > limit && visibleEntries.length ? 'next' : null, projects, capabilities } }) + '\n\n');
+        const nextCursor = matches.length > limit && visibleEntries.length === limit ? 'next' : null;
+        response.write('event: scope\ndata: ' + JSON.stringify({ scope: 'catalog', epoch: 'list-fixture', revision: ++current.revision, mode: 'snapshot', data: { threads, nextCursor, projects, capabilities } }) + '\n\n');
       };
       current.publishCatalog = publishCatalog;
       const gate = query ? current.searchGate : current.pageGate;
@@ -259,7 +259,8 @@ const server = http.createServer((request, response) => {
       request.on('close', () => clearInterval(timer)); return;
     }
     if (/^\/api\/threads\/[^/]+\/events$/.test(url.pathname)) {
-      const thread = { ...rows.find(row => row.id === url.pathname.split('/')[3]), pinnedIndex: null };
+      const threadId = url.pathname.split('/')[3];
+      const thread = { ...(rows.find(row => row.id === threadId) ?? state.archivedRows.find(row => row.id === threadId)), pinnedIndex: null };
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       state.threadStreams++;
       const current = state;
@@ -320,7 +321,9 @@ try {
     { width: 1366, height: 768, entry: 'pc' }, { width: 1280, height: 900, entry: 'desktop' },
   ]) {
     const desktop = entry === 'desktop';
-    state = { calls: [], windows: [], tick: 0, threadStreams: 0, closedThreadStreams: 0, revision: 0, waitingFlags: ['waitingOnApproval'] };
+    // 短横屏同时验证归档补页，其他尺寸保留原有的单页归档。
+    const archivedRows = rows.slice(viewport.width === 568 ? -100 : -44).map(row => ({ ...row, id: 'archive-' + row.id, title: '归档' + row.title, archived: true }));
+    state = { calls: [], windows: [], archivedRows, tick: 0, threadStreams: 0, closedThreadStreams: 0, revision: 0, waitingFlags: ['waitingOnApproval'] };
     if (entry === 'pc' && !shortCatalog) state.pinnedId = rows[30].id;
     if (shortCatalog && entry === 'mobile') state.operations = [{ id: 'short-notice-0001', target: rows[0].id, kind: 'message', phase: 'unknown' }];
     const task = setInterval(() => state.tick++, 100);
@@ -461,8 +464,9 @@ try {
       }
       async function checkPagingRetry(list, input) {
         const before = state.windows.length;
-        const { rows: loaded, query } = state.windows.at(-1);
-        const matches = rows.filter(row => row.title.includes(query));
+        const streamsBefore = state.threadStreams;
+        const { rows: loaded, query, archived } = state.windows.at(-1);
+        const matches = (archived ? archivedRows : rows).filter(row => row.title.includes(query));
         const last = matches[loaded - 1].title;
         const scrollTop = () => list.evaluate(el => el.scrollTop);
         const gate = query ? 'searchGate' : 'pageGate';
@@ -504,11 +508,13 @@ try {
         }
 
         state[gate] = Promise.withResolvers();
-        await page.keyboard.press(desktop ? 'Space' : 'Enter');
+        if (desktop) await page.keyboard.press('Space');
+        else await page.keyboard.down('Enter');
         await retry.waitFor({ state: 'detached' });
         await checkRetryFocus();
         const retryTop = await scrollTop();
         assert.ok(retryTop > 0, '重试等待期间不回顶');
+        if (!desktop) await page.keyboard.down('Enter');
         if (desktop && !input) {
           await preview.getByText(last, { exact: true }).waitFor();
           await page.keyboard.press('ArrowDown');
@@ -538,6 +544,11 @@ try {
         await nextRow.waitFor({ state: 'attached' });
         state[gate] = undefined;
         await checkRetryFocus();
+        if (!desktop) {
+          await page.keyboard.down('Enter');
+          await page.keyboard.up('Enter');
+          await checkRetryFocus();
+        }
         assert.equal(await scrollTop(), retryTop, '补页成功后保留回焦时的阅读位置');
         if (desktop && !input) assert.deepEqual(await preview.locator('strong').allTextContents(), [last], '追加新页不打断原末行预览');
         await page.keyboard.press('ArrowDown');
@@ -548,8 +559,9 @@ try {
           assert.equal(await input.inputValue(), query);
         }
         const attempts = state.windows.slice(before);
+        assert.equal(state.threadStreams, streamsBefore, '重试回焦和补页完成时按住 Enter 不打开聊天');
         assert.deepEqual(attempts.map(entry => entry.limit), [loaded + 50, loaded + 50], '触底和手动重试各订阅一次同一窗口');
-        assert.ok(attempts.every(entry => entry.query === query && !entry.projectId && !entry.unassigned && !entry.archived), '补页和重试保留查询与全部项目范围');
+        assert.ok(attempts.every(entry => entry.query === query && !entry.projectId && !entry.unassigned && entry.archived === archived), '补页和重试保留查询、归档与全部项目范围');
       }
       async function checkPagingFromFooter() {
         const before = state.windows.length;
@@ -712,8 +724,13 @@ try {
           }
         }
         await page.screenshot({ path: path.join(output, 'chat-list-short-landscape.png') });
-        const beforeEmpty = state.windows.length;
         await firstRow.focus();
+        const lastBeforeRetry = archivedRows[state.windows.at(-1).rows - 1];
+        await checkPagingRetry(list);
+        assert.equal(state.windows.at(-1).rows, archivedRows.length, '切换为单行和空归档前已补齐全部归档');
+        await page.keyboard.press('Home');
+        await checkFocusedRow(list, archivedRows[0].title);
+        const beforeEmpty = state.windows.length;
         state.publishCatalog(true, [archivedRows.at(-1)]);
         await applyOrder.press('Enter');
         await firstRow.getByText(archivedRows.at(-1).title, { exact: true }).waitFor();
@@ -721,6 +738,10 @@ try {
         await checkEmptyArchive(footer.getByRole('button', { name: 'Codex Token 用量', exact: true }));
         assert.equal(await list.getByRole('button').count(), 0, '全部项目归档为空时无需切换范围');
         assert.equal(state.windows.length, beforeEmpty, '短横屏归档清空和 Tab 导航不重新订阅');
+        state.publishCatalog(true, [lastBeforeRetry]);
+        await firstRow.getByText(lastBeforeRetry.title, { exact: true }).waitFor();
+        await firstRow.press('Enter');
+        await page.locator('.chat-header').getByText(lastBeforeRetry.title, { exact: true }).waitFor();
         continue;
       }
       const waitingRow = page.locator('.navigation-pane .browser-thread').filter({has: page.getByText('隔离聊天 3', {exact:true})});
