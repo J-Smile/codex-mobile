@@ -148,6 +148,27 @@ test('直达聊天返回目录后，启动请求迟到不能覆盖新空目录�
   }
 });
 
+test('目录事件降级确认后，迟到启动项目不能覆盖可用项目或目录能力', async () => {
+  const pending = Promise.withResolvers();
+  const f = fixture('https://fixture.invalid/?thread=chat', () => pending.promise);
+  const entering = f.enterApp(Promise.resolve({ capabilities: {
+    send: true, create: true, native: true, modelSelection: true, catalogEvents: true,
+  } }));
+  await Promise.resolve();
+  f.navigationOpen.value = true;
+  f.location.search = '';
+  const detected = { create: false, native: false, modelSelection: false, catalogEvents: false };
+  // 对应 useThreadCatalog 在 scope-error/409 后探测 /api/session 的 metadata(undefined, features)。
+  f.catalogMetadata(undefined, detected);
+  pending.resolve({ projects: [{ projectId: 'A' }], capabilities: { create: true, native: true, modelSelection: true, catalogEvents: true } });
+  await entering;
+  assert.deepEqual(f.projects.value, [{ projectId: 'A' }]);
+  assert.deepEqual(f.capabilities.value, { send: true, ...detected });
+  f.catalogMetadata([{ projectId: 'B' }], { create: true, native: true, modelSelection: true, catalogEvents: false });
+  assert.deepEqual(f.projects.value, [{ projectId: 'B' }]);
+  assert.deepEqual(f.capabilities.value, { send: true, create: true, native: true, modelSelection: true, catalogEvents: false });
+});
+
 test('打开目录但尚未接收项目时，聊天快照和地址变化不影响预取', async () => {
   const { f, pending, entering } = await startDirectChat();
   f.navigationOpen.value = true;

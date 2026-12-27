@@ -2719,12 +2719,16 @@ async function enterApp(session = request('/api/session')) {
   }
   // 目录接收新项目（含空列表）或清理身份时都会替换数组，单纯打开目录仍可沿用预取。
   const initialProjects = projects.value;
+  const initialCatalogEvents = capabilities.value.catalogEvents;
   const canApplyStartupProjects = () => authenticated.value && projects.value === initialProjects;
   await Promise.all([
     loadOperations(),
     listVisible.value ? refreshCatalog() : request<{ projects: Project[]; capabilities?: Record<string, boolean> }>('/api/projects')
       .then(result => {
-        if (canApplyStartupProjects()) catalogMetadata(result.projects, result.capabilities);
+        if (canApplyStartupProjects()) {
+          const startupFeatures = capabilities.value.catalogEvents === initialCatalogEvents ? result.capabilities : undefined;
+          catalogMetadata(result.projects, startupFeatures);
+        }
       })
       .catch(failure => {
         if (canApplyStartupProjects()) error.value = (failure as Error).message;
