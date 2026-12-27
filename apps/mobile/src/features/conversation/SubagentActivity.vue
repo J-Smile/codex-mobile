@@ -2,20 +2,25 @@
 import { computed } from 'vue';
 import { ArrowRight } from '@element-plus/icons-vue';
 import type { ThreadItem } from '../../types';
-import { subagentDetails } from './subagentPresentation';
+import { subagentDetails, subagentErrorWithoutTarget } from './subagentPresentation';
 import { conversationLink } from './links';
 
 const props = defineProps<{ item: ThreadItem }>();
 const agents = computed(() => subagentDetails(props.item));
-const prompt = computed(() => typeof props.item.prompt === 'string' ? props.item.prompt : '');
+const unlinkedError = computed(() => subagentErrorWithoutTarget(props.item));
+const prompt = computed(() => {
+  const value = props.item.prompt;
+  return typeof value === 'string' ? value : '';
+});
 </script>
 
 <template>
   <div class="subagent-detail">
     <template v-if="prompt">
       <div class="tool-section-label">任务内容</div>
-      <p class="subagent-text">{{ prompt }}</p>
+      <div class="subagent-text" tabindex="0" role="group" aria-label="任务内容">{{ prompt }}</div>
     </template>
+    <div v-if="unlinkedError" class="subagent-text" tabindex="0" role="group" aria-label="子智能体执行失败">{{ unlinkedError }}</div>
     <ul v-if="agents.length" class="subagent-list">
       <li v-for="agent in agents" :key="agent.id" class="subagent-entry">
         <div class="subagent-heading">
@@ -23,13 +28,14 @@ const prompt = computed(() => typeof props.item.prompt === 'string' ? props.item
           <span :class="['subagent-status', { 'subagent-failed': agent.failed }]">{{ agent.status }}</span>
         </div>
         <p v-if="agent.meta" class="subagent-meta">{{ agent.meta }}</p>
-        <p v-if="agent.message" class="subagent-text">{{ agent.message }}</p>
+        <div v-if="agent.message" class="subagent-text" tabindex="0" role="group"
+          :aria-label="agent.status + ' · ' + agent.name + ' · ' + agent.id">{{ agent.message }}</div>
         <a class="subagent-link" :href="conversationLink(agent.id)" :aria-label="agent.linkLabel" :title="agent.id">
           {{ agent.action }}<ArrowRight aria-hidden="true" />
         </a>
       </li>
     </ul>
-    <p v-else class="subagent-empty">暂无可查看的子对话。</p>
+    <p v-else class="subagent-empty" role="status">暂无可查看的子对话。</p>
   </div>
 </template>
 
@@ -46,5 +52,5 @@ const prompt = computed(() => typeof props.item.prompt === 'string' ? props.item
 .subagent-link { display: inline-flex; align-items: center; gap: 5px; min-height: 44px; padding-inline: 4px; color: var(--signal); text-decoration: underline; text-underline-offset: 3px; }
 .subagent-link svg { width: 13px; height: 13px; }
 .subagent-link:hover { text-decoration-thickness: 2px; }
-.subagent-link:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 3px; }
+.subagent-text:focus-visible, .subagent-link:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 3px; }
 </style>

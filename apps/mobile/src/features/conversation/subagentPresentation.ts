@@ -35,6 +35,7 @@ function collabTargets(states: unknown, receivers?: unknown) {
     const id = agentId(value);
     if (id) targets.set(id, undefined);
   }
+  if (!states) return targets;
   for (const key of Object.keys(recordValue(states))) {
     const id = key.trim();
     if (id) targets.set(id, key);
@@ -42,8 +43,17 @@ function collabTargets(states: unknown, receivers?: unknown) {
   return targets;
 }
 
+function activityFailed(kind: unknown) {
+  return kind === 'errored' || kind === 'failed' || kind === 'error';
+}
+
 function agentFailed(status: string) {
-  return status === 'errored' || status === 'failed' || status === 'error' || status === 'notFound';
+  return activityFailed(status) || status === 'notFound';
+}
+
+export function subagentErrorWithoutTarget(item: ThreadItem) {
+  if (item.type !== 'subAgentActivity' || !activityFailed(item.kind) || agentId(item.agentThreadId)) return '';
+  return textValue(item.message);
 }
 
 function pathName(path: string) {
@@ -54,12 +64,19 @@ function activityName(path: string) {
   return pathName(path) || '子智能体';
 }
 
+function singleAgentIds(value: unknown) {
+  const id = agentId(value);
+  return id ? [id] : [];
+}
+
 export function subagentIds(item: ThreadItem) {
-  if (item.type === 'subAgentActivity') {
-    const id = agentId(item.agentThreadId);
-    return id ? [id] : [];
+  if (item.type === 'subAgentActivity') return singleAgentIds(item.agentThreadId);
+  const { agentsStates, receiverThreadIds } = item;
+  if (!agentsStates) {
+    if (!Array.isArray(receiverThreadIds)) return singleAgentIds(receiverThreadIds);
+    if (receiverThreadIds.length <= 1) return singleAgentIds(receiverThreadIds[0]);
   }
-  return collabTargets(item.agentsStates, item.receiverThreadIds).keys();
+  return collabTargets(agentsStates, receiverThreadIds).keys();
 }
 
 export function subagents(item: ThreadItem) {
@@ -69,13 +86,12 @@ export function subagents(item: ThreadItem) {
     if (!id) return [];
     const path = textValue(item.agentPath);
     const kind = textValue(item.kind);
-    const failed = kind === 'errored' || kind === 'failed' || kind === 'error';
     return [{
       id,
       name: activityName(path),
       path,
       status: activityStates[kind] || '状态已更新',
-      failed,
+      failed: activityFailed(kind),
       completed: kind === 'completed',
       model: textValue(item.model),
       effort: textValue(item.reasoningEffort),
@@ -102,12 +118,14 @@ export function subagents(item: ThreadItem) {
 
 export function subagentDetails(item: ThreadItem) {
   const agents = subagents(item);
-  const counts = new Map<string, number>();
-  for (const { name } of agents) counts.set(name, (counts.get(name) || 0) + 1);
+  const counts = agents.length > 1 ? new Map<string, number>() : undefined;
+  if (counts) {
+    for (const { name } of agents) counts.set(name, (counts.get(name) || 0) + 1);
+  }
   return agents.map(agent => {
     const action = agent.completed ? '查看结果' : '打开子对话';
     const meta = [agent.model, agent.effort];
-    if (counts.get(agent.name)! > 1) meta.push(agent.id);
+    if ((counts?.get(agent.name) ?? 0) > 1) meta.push(agent.id);
     return {
       ...agent, action,
       meta: meta.filter(Boolean).join(' · '),
