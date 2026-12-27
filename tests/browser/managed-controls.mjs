@@ -37,6 +37,97 @@ function focusedAndReachable(element) {
     && element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
 }
 
+async function checkSendChoiceRecovery(page, field, hasTouch) {
+  const draft = await field.innerText();
+  const messageCalls = () => state.calls.filter(call => call.path.endsWith('/messages'));
+  const before = messageCalls().length;
+  const enqueue = page.getByRole('button', { name: '加入队列', exact: true, disabled: false });
+  const choices = page.getByRole('menu', { name: '发送方式', exact: true });
+  await enqueue.press('ArrowDown');
+  await choices.waitFor();
+  await page.keyboard.press('End');
+  const immediate = choices.getByRole('menuitem', { name: '立即发送', exact: true });
+  assert.ok(await immediate.evaluate(focusedMenuItemVisible), '按 End 后立即发送操作获得焦点且完整可见');
+  await page.keyboard.press('Escape');
+  await choices.waitFor({ state: 'hidden' });
+  assert.ok(await enqueue.evaluate(focusedAndReachable), '退出发送方式后焦点回到发送按钮');
+  assert.equal(await field.innerText(), draft);
+  assert.equal(messageCalls().length, before, '选择发送方式后退出不投递');
+
+  // 保留普通排队，只撤回立即发送。触屏在手指松开前撤回，键盘在末项持焦时撤回。
+  const touch = hasTouch ? await page.context().newCDPSession(page) : null;
+  if (touch) {
+    await field.tap();
+    const box = await enqueue.boundingBox();
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart',
+      touchPoints: [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }] });
+    await choices.waitFor();
+  } else {
+    await page.keyboard.press('ArrowDown');
+    await immediate.waitFor();
+    await page.keyboard.press('End');
+    assert.ok(await immediate.evaluate(focusedMenuItemVisible));
+  }
+  capabilities.queueStart = false; publish();
+  await choices.waitFor({ state: 'hidden' });
+  assert.equal(await enqueue.getAttribute('aria-haspopup'), null);
+  if (touch) {
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await touch.detach();
+  } else {
+    assert.ok(await enqueue.evaluate(focusedAndReachable), '选择失效时回到仍可操作的排队按钮');
+    await page.keyboard.press('ArrowDown');
+    assert.equal(await choices.isVisible(), false);
+  }
+  assert.equal(await field.innerText(), draft);
+  assert.equal(messageCalls().length, before, '发送方式失效后不自动排队或立即发送');
+  capabilities.queueStart = true; publish();
+  await page.locator('.send-button[aria-expanded="false"]').waitFor();
+
+  // 有草稿时从顶栏停止。等待拒绝期间继续输入，错误出现后不重新聚焦就能续写。
+  const stop = page.locator('.chat-header').getByRole('button', { name: '停止任务', exact: true });
+  const pendingStop = Promise.withResolvers();
+  await page.route(origin + '/api/threads/' + thread.id + '/interrupt', async route => {
+    await pendingStop.promise;
+    await route.fulfill({ status: 409, json: { message: '合成停止失败' } });
+  }, { times: 1 });
+  try {
+    if (hasTouch) {
+      const box = await stop.boundingBox();
+      assert.ok(box.width >= 44 && box.height >= 44, '触屏顶栏停止入口至少 44×44');
+      await stop.tap();
+    } else await stop.click();
+    await page.locator('.chat-header [aria-label="停止任务"]:disabled').waitFor();
+    assert.equal(await enqueue.getAttribute('aria-haspopup'), null);
+    if (hasTouch) await field.tap();
+    else await field.click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText('，保留');
+  } finally { pendingStop.resolve(); }
+  const error = page.getByRole('alert').filter({ hasText: '合成停止失败' });
+  await error.getByRole('button', { name: '关闭提示' }).click({ trial: true });
+  assert.ok(await stop.isEnabled());
+  assert.ok(await field.evaluate(focusedAndReachable), '停止被拒后草稿仍持焦且可点击');
+  await page.keyboard.insertText('新稿');
+  assert.equal(await field.innerText(), draft + '，保留新稿');
+  assert.equal(await enqueue.getAttribute('aria-expanded'), 'false');
+  assert.equal(await enqueue.getAttribute('aria-haspopup'), 'menu');
+  assert.equal(messageCalls().length, before, '停止被拒和继续编辑都不投递');
+
+  await enqueue.click({ delay: 600 });
+  assert.ok(await choices.getByRole('menuitem', { name: '加入队列' }).evaluate(focusedMenuItemVisible),
+    '长按重新打开发送方式时聚焦首项');
+  if (hasTouch) await immediate.tap();
+  else await immediate.click();
+  await page.waitForFunction(() => !document.querySelector('.composer-input')?.innerText.trim());
+  const sent = messageCalls().slice(before);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].input.prompt, draft + '，保留新稿');
+  assert.equal(sent[0].input.mode, 'now');
+  assert.equal(sent[0].input.steer, true);
+  assert.equal(sent[0].input.bridgeQueue, undefined);
+}
+
 async function checkSettingsRetry(page, desktop) {
   const fail = route => route.fulfill({ status: 503, json: { message: '合成设置请求失败' } });
   const settings = '**/api/threads/' + thread.id + '/settings';
@@ -1870,6 +1961,10 @@ try {
       assert.equal(state.calls.filter(call => call.path.endsWith('/queue') && call.input?.action === 'send').length, 1);
       assert.equal(await composer.innerText(), '保留的桌面草稿');
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      if (viewport.width === 880) {
+        await page.setViewportSize({ width: viewport.width, height: 360 });
+        await checkSendChoiceRecovery(page, composer, true);
+      }
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
     finally { result.calls = state.calls; results.push(result); await context.close(); }
   }
@@ -2252,29 +2347,7 @@ try {
       }
       const field = page.getByRole('textbox', { name: '消息内容', exact: true });
       await field.fill('长按后立即发送');
-      const before = state.calls.filter(call => call.path.endsWith('/messages')).length;
-      const enqueue = page.getByRole('button', { name: '加入队列', exact: true, disabled: false });
-      const choices = page.getByRole('menu', { name: '发送方式', exact: true });
-      await enqueue.press('ArrowDown');
-      await choices.waitFor();
-      await page.keyboard.press('End');
-      const immediate = choices.getByRole('menuitem', { name: '立即发送', exact: true });
-      assert.ok(await immediate.evaluate(focusedMenuItemVisible), '按 End 后立即发送操作获得焦点且完整可见');
-      await page.keyboard.press('Escape');
-      await choices.waitFor({ state: 'hidden' });
-      assert.ok(await enqueue.evaluate(button => button === document.activeElement), '退出发送方式后焦点回到发送按钮');
-      assert.equal(await field.innerText(), '长按后立即发送');
-      assert.equal(state.calls.filter(call => call.path.endsWith('/messages')).length, before, '选择发送方式后退出不投递');
-      await enqueue.click({ delay: 600 });
-      assert.ok(await choices.getByRole('menuitem', { name: '加入队列' }).evaluate(focusedMenuItemVisible),
-        '长按重新打开发送方式时聚焦首项');
-      await immediate.click();
-      await page.waitForFunction(() => !document.querySelector('.composer-input')?.innerText.trim());
-      const sent = state.calls.filter(call => call.path.endsWith('/messages')).slice(before);
-      assert.equal(sent.length, 1);
-      assert.equal(sent[0].input.mode, 'now');
-      assert.equal(sent[0].input.steer, true);
-      assert.equal(sent[0].input.bridgeQueue, undefined);
+      await checkSendChoiceRecovery(page, field, mobile);
       assert.equal(state.queue.messages[0].id, 'bridge-next');
       // 发送后会恢复输入焦点。这里结束编辑，继续验证空闲时新请求会自动展开。
       await field.blur();
