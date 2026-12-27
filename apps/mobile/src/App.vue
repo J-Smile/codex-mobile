@@ -2899,6 +2899,7 @@ onUnmounted(() => {
             <p v-if="historyError" class="error-text small" role="alert">历史消息加载失败。{{ historyError }}</p>
             <button v-if="historyCursor || historyError || loadingHistory" :key="selectedId" type="button" class="older-button"
               :aria-disabled="loadingHistory || undefined" :style="loadingHistory ? { cursor: 'default', opacity: 0.4 } : undefined"
+              @keydown.enter="$event.repeat && !$event.isComposing && $event.preventDefault()"
               @keydown.space.stop @click="!loadingHistory && loadOlder()" @vue:before-unmount="focusAfterHistoryButton">{{ loadingHistory ? '加载中…' : historyError ? '重试加载历史消息' : '加载更早的消息' }}</button>
             <div v-if="(loadingInitial || streamStatus === 'connecting' || (streamStatus === 'disconnected' && !showDisconnect)) && !turns.length && !visiblePending.length && !currentMessageReceipt" class="conversation-loading" role="status">
               <span class="sr-only">正在读取对话…</span>

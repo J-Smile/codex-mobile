@@ -517,23 +517,37 @@ try {
     const fullHistoryText = items[39].text + '\n\n' + '较早消息的完整 Markdown 段落。\n\n'.repeat(16) + '历史正文到齐';
     Object.assign(items[39], { detailsAvailable: true, detailVersion: 'history-text-v1',
       deferredText: { version: 'history-text-v1', length: fullHistoryText.length, tail: '' } });
-    turns = [{ id: 'window-turn', status: 'inProgress', itemsPartial: true, items: items.slice(40) }];
-    nextCursor = 'before-40';
+    turns = [{ id: 'window-turn', status: 'inProgress', itemsPartial: true, items: items.slice(41) }];
+    nextCursor = 'before-41';
     historyPage = { thread, turns: [{ ...turns[0], items: items.slice(0, 40) }], nextCursor: null };
     await page.goto(origin + '/?' + (viewport.width >= 1000 ? 'workspace=desktop&client=native&' : '') + 'thread=' + thread.id);
     await page.locator('#md-window-79').waitFor();
     assert.equal(await page.locator('#md-window-0').count(), 0);
+    assert.equal(await page.locator('#md-window-40').count(), 0);
     const historyRoute = Promise.withResolvers(), detailRoute = Promise.withResolvers();
-    let historyRequests = 0;
+    const historyCursors = [];
     await page.route(/\/history\?/, route => {
-      if (++historyRequests === 1) return route.fulfill({ status: 503, json: { message: '历史暂不可用' } });
+      historyCursors.push(new URL(route.request().url()).searchParams.get('cursor'));
+      if (historyCursors.length === 1) return route.fulfill({ json: {
+        thread, turns: [{ ...turns[0], items: [items[40]] }], nextCursor: 'before-40',
+      } });
+      if (historyCursors.length === 2) return route.fulfill({ status: 503, json: { message: '历史暂不可用' } });
       historyRoute.resolve(route);
     });
     await page.route(/\/item\?itemId=window-39&/, route => detailRoute.resolve(route), { times: 1 });
     const older = page.locator('.older-button');
     await older.focus();
-    await page.keyboard.press('Enter');
+    await page.keyboard.down('Enter');
+    await page.locator('#md-window-40').waitFor();
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    assert.ok(await older.evaluate(button => button === document.activeElement && button.textContent === '加载更早的消息'), '补页后按住 Enter 不继续加载');
+    assert.deepEqual(historyCursors, ['before-41']);
+    await page.keyboard.down('Enter');
     await page.getByRole('button', { name: '重试加载历史消息', exact: true }).waitFor();
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    assert.deepEqual(historyCursors, ['before-41', 'before-40'], '失败后按住 Enter 不自动重试');
     assert.ok(await older.evaluate(button => button === document.activeElement && !button.hasAttribute('aria-disabled')), '失败后原位重试');
     await page.keyboard.press('Space');
     await page.getByRole('button', { name: '加载中…', exact: true }).waitFor();
@@ -565,7 +579,7 @@ try {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const afterDetails = await readingOffset();
     assert.ok(Math.abs(afterDetails - beforePage) <= 2, '较早消息异步完成排版后仍保持同一行的偏移');
-    assert.equal(historyRequests, 2, '在途键盘和点击操作不能再次请求历史');
+    assert.deepEqual(historyCursors, ['before-41', 'before-40', 'before-40'], '在途键盘和点击操作不能再次请求历史');
     if (viewport.width === 402) {
       assert.ok(await input.evaluate(el => el === document.activeElement), '等待期间移到输入框后不抢回焦点');
     } else {
