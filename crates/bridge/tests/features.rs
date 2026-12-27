@@ -176,10 +176,11 @@ async fn saved_notifications_reuse_keys_and_follow_repaired_sessions() {
     assert!(disk[0]["enabledAt"].as_i64().unwrap() > 0);
     let mut mismatched = subscription.clone();
     mismatched["keys"]["auth"] = json!(URL_SAFE_NO_PAD.encode([8u8; 16]));
-    assert!(notifications
+    let error = notifications
         .status(&mismatched, "other", expires)
         .await
-        .is_err());
+        .unwrap_err();
+    assert_eq!(error.status, 400);
     notifications
         .remove_for_owner("new-session", None)
         .await
@@ -196,7 +197,7 @@ async fn saved_notifications_reuse_keys_and_follow_repaired_sessions() {
         saved_keys
     );
 
-    // 固定旧启用时间，模拟首次登记回执丢失后用同一订阅重试。
+    // 登记回执丢失后，同一地址重试或更换密钥都应保留首次启用时间。
     drop(notifications);
     let path = directory.join("push-subscriptions.json");
     let mut previous = disk;
@@ -204,18 +205,41 @@ async fn saved_notifications_reuse_keys_and_follow_repaired_sessions() {
     fs::write(&path, previous.to_string()).unwrap();
     let notifications = Notifications::open(directory).unwrap();
     let owner = "retry-session";
-    for _ in 0..2 {
+    for current in [&subscription, &subscription, &mismatched] {
         let result = notifications
-            .add(&subscription, owner, expires, "https://phone.example")
+            .add(current, owner, expires, "https://phone.example")
             .await
             .unwrap();
         assert_eq!(result, json!({"enabled":true}));
         let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.as_array().unwrap().len(), 1);
-        assert_eq!(saved[0]["subscription"], subscription);
+        assert_eq!(&saved[0]["subscription"], current);
         assert_eq!(saved[0]["owner"], owner);
         assert_eq!(saved[0]["enabledAt"], previous[0]["enabledAt"]);
     }
+
+    // 浏览器换地址后，即使密钥相同，新地址也要单独登记。
+    let mut moved = mismatched.clone();
+    moved["endpoint"] = json!("https://web.push.apple.com/isolated-replacement");
+    assert_eq!(
+        notifications.status(&moved, owner, expires).await.unwrap(),
+        json!({"enabled":false,"error":""})
+    );
+    let started = codex_mobile_bridge::now_ms();
+    notifications
+        .add(&moved, owner, expires, "https://phone.example")
+        .await
+        .unwrap();
+    let saved: Vec<Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved.len(), 2);
+    assert!(saved.iter().any(|entry| {
+        entry["subscription"] == mismatched && entry["enabledAt"] == previous[0]["enabledAt"]
+    }));
+    let added = saved
+        .iter()
+        .find(|entry| entry["subscription"] == moved)
+        .unwrap();
+    assert!(added["enabledAt"].as_i64().unwrap() >= started);
 }
 
 #[tokio::test]
