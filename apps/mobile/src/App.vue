@@ -2628,16 +2628,28 @@ async function resumeTurn(turnId: string) {
   finally { resuming.value = false; }
 }
 
-async function stopTurn() {
+async function stopTurn(event?: MouseEvent) {
   if (!capabilities.value.interrupt) { error.value = '手机停止操作尚未开放，请在官方 Codex 停止任务。'; return; }
   const turn = runningTurn.value;
   if (!turn || stopping.value || streamStatus.value !== 'connected') return;
   const thread = selectedId.value;
+  const button = event?.currentTarget;
+  const focused = event?.detail === 0 && button instanceof HTMLButtonElement && document.activeElement === button;
   stopping.value = true;
   error.value = '';
-  try { await request(threadUrl(thread, 'interrupt'), { method: 'POST', body: JSON.stringify({ turnId: turn.id }) }); }
-  catch (failure) { if (selectedId.value === thread) error.value = (failure as Error).message; }
-  finally { stopping.value = false; }
+  try {
+    await request(threadUrl(thread, 'interrupt'), { method: 'POST', body: JSON.stringify({ turnId: turn.id }) });
+    return;
+  } catch (failure) {
+    if (selectedId.value !== thread) return;
+    error.value = (failure as Error).message;
+  } finally { stopping.value = false; }
+  if (!focused) return;
+  await nextTick();
+  if (view.value === 'chat' && selectedId.value === thread && runningTurn.value?.id === turn.id
+    && button.isConnected && !button.disabled && document.activeElement === document.body) {
+    button.focus({ preventScroll: true });
+  }
 }
 
 function onKeydown(event: KeyboardEvent) {
@@ -2940,7 +2952,10 @@ onUnmounted(() => {
             @click="desktopClient || desktopName ? openDesktopPicker() : openSettings($event)"><DesktopMonitor aria-hidden="true" /><span>{{ desktopName || '本机' }}</span><ChevronDown class="desktop-switch-chevron" aria-hidden="true" /></button>
           <div class="header-actions glass-control">
             <button v-if="newOutput && latestInHeader" ref="latestButton" type="button" class="icon-button" aria-label="回到最新消息" @mousedown.prevent @pointerup="jumpToLatest" @click="jumpToLatest"><ArrowDown /></button>
-            <button v-if="active && hasMessage && capabilities.interrupt" type="button" class="icon-button" aria-label="停止任务" :disabled="!capabilities.interrupt || stopping || streamStatus !== 'connected'" @click="stopTurn"><Loading v-if="stopping" class="is-spin" /><span v-else class="task-stop-mark" aria-hidden="true"></span></button>
+            <button v-if="active && hasMessage && capabilities.interrupt" type="button" class="icon-button" aria-label="停止任务"
+              :disabled="!capabilities.interrupt || stopping || streamStatus !== 'connected'"
+              @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()"
+              @click="stopTurn"><Loading v-if="stopping" class="is-spin" /><span v-else class="task-stop-mark" aria-hidden="true"></span></button>
             <button v-else type="button" class="icon-button" aria-label="新建聊天" :disabled="!capabilities.create" @click="startNewChat()"><component :is="desktopWorkspace ? SquarePen : EditPen" /></button>
             <button v-if="desktopWorkspace && selectedId" type="button" class="icon-button" aria-label="查找当前对话" aria-controls="chat-find" title="查找当前对话 (Ctrl / ⌘ F)" @keydown.enter="$event.repeat && $event.preventDefault()" @click="findConversation(false, $event.currentTarget as HTMLElement)"><DesktopSearch /></button>
             <button ref="chatMenuTrigger" type="button" class="icon-button settings-trigger" :aria-label="panelLabel" :title="panelLabel" :aria-haspopup="wideDesktop ? undefined : 'menu'" aria-controls="chat-options" :aria-expanded="dockedChatPanel || chatMenu" @keydown.enter="$event.repeat && $event.preventDefault()" @click="toggleChatPanel">

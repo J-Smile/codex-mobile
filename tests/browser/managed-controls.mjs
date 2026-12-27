@@ -106,28 +106,54 @@ async function checkSendChoiceRecovery(page, field, hasTouch) {
   capabilities.queueStart = true; publish();
   await page.locator('.send-button[aria-expanded="false"]').waitFor();
 
-  // 有草稿时从顶栏停止。等待拒绝期间继续输入，错误出现后不重新聚焦就能续写。
+  // 有草稿时键盘停止被拒，按住 Enter 不连发，松开后可以原位重试。
   const stop = page.locator('.chat-header').getByRole('button', { name: '停止任务', exact: true });
+  const disabledStop = page.locator('.chat-header [aria-label="停止任务"]:disabled');
+  const error = page.getByRole('alert').filter({ hasText: '合成停止失败' });
+  const pendingRetry = Promise.withResolvers();
   const pendingStop = Promise.withResolvers();
+  const stoppedTurns = [];
   await page.route(origin + '/api/threads/' + thread.id + '/interrupt', async route => {
-    await pendingStop.promise;
+    const attempt = stoppedTurns.push(route.request().postDataJSON().turnId);
+    if (attempt === 2) await pendingRetry.promise;
+    if (attempt === 3) await pendingStop.promise;
     await route.fulfill({ status: 409, json: { message: '合成停止失败' } });
-  }, { times: 1 });
+  }, { times: 3 });
+  const turnId = state.turns.at(-1).id;
+  await stop.focus();
+  try {
+    await page.keyboard.down('Enter');
+    await error.waitFor();
+    assert.ok(await stop.evaluate(focusedAndReachable), '停止被拒后原入口持焦且可操作');
+    await page.keyboard.down('Enter');
+  } finally { await page.keyboard.up('Enter'); }
+  assert.ok(await stop.evaluate(focusedAndReachable), '重复 Enter 不再次禁用停止入口');
+  assert.deepEqual(stoppedTurns, [turnId]);
+  try {
+    await page.keyboard.press('Enter');
+    await disabledStop.waitFor();
+    await field.focus();
+  } finally { pendingRetry.resolve(); }
+  await error.waitFor();
+  assert.ok(await field.evaluate(focusedAndReachable), '键盘重试期间已转到正文，拒绝后不抢回焦点');
+  assert.deepEqual(stoppedTurns, [turnId, turnId]);
+
+  // 点击或轻触停止后继续输入，错误出现后不重新聚焦就能续写。
   try {
     if (hasTouch) {
       const box = await stop.boundingBox();
       assert.ok(box.width >= 44 && box.height >= 44, '触屏顶栏停止入口至少 44×44');
       await stop.tap();
     } else await stop.click();
-    await page.locator('.chat-header [aria-label="停止任务"]:disabled').waitFor();
+    await disabledStop.waitFor();
     assert.equal(await enqueue.getAttribute('aria-haspopup'), null);
     if (hasTouch) await field.tap();
     else await field.click();
     await page.keyboard.press('End');
     await page.keyboard.insertText('，保留');
   } finally { pendingStop.resolve(); }
-  const error = page.getByRole('alert').filter({ hasText: '合成停止失败' });
   await error.getByRole('button', { name: '关闭提示' }).click({ trial: true });
+  assert.deepEqual(stoppedTurns, [turnId, turnId, turnId]);
   assert.ok(await stop.isEnabled());
   assert.ok(await field.evaluate(focusedAndReachable), '停止被拒后草稿仍持焦且可点击');
   await page.keyboard.insertText('新稿');
