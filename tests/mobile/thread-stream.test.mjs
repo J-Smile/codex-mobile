@@ -110,17 +110,32 @@ test('状态更新合并重复轮次时按首次位置保留最后一份正文�
   assert.equal(last.items[0].text, '正文');
 });
 
-test('紧凑追加后轮末状态和最后一段正文复用已读前缀，窗口换序、截尾和更正仍按新内容合并', () => {
+test('首次和紧凑追加后的轮末更新复用已读前缀，窗口换序、截尾和更正仍按新内容合并', () => {
   let reads = 0;
   const history = Array.from({ length: 1000 }, (_, index) => ({ get id() { reads++; return 'old-' + index; }, type: 'agentMessage', text: '历史' }));
   const tool = { id: 'tool', type: 'commandExecution' };
   const answer = { id: 'answer', type: 'agentMessage', text: '甲' };
   const append = { turnId: 'turn', itemId: 'answer', offset: 1, text: '乙' };
+  const window = { id: 'turn', status: 'completed', itemsPartial: true, itemOrder: ['tool', 'answer'] };
+  const update = { connection: 'live', turns: [window], updates: [] };
+  const draft = { ...answer, id: 'draft', text: '草稿' };
+  const snapshot = [{ id: 'turn', status: 'inProgress', items: [...history, draft, answer] }];
+  const first = { ...update, turns: [{ ...window, itemOrder: ['draft', 'answer'] }],
+    textAppends: [{ ...append, itemId: 'draft', offset: 2, text: '完' }, append] };
+  const merged = mergeStreamUpdate(snapshot, first);
+  assert.equal(reads, history.length, '首次两条正文追加与窗口合并只读一遍历史编号');
+  assert.equal(merged[0].status, 'completed');
+  assert.equal(merged[0].items[0], history[0]);
+  assert.deepEqual(merged[0].items.slice(-2).map(item => item.text), ['草稿完', '甲乙']);
+  assert.throws(() => mergeStreamUpdate(snapshot, { ...first, textAppends: [
+    first.textAppends[0], { ...append, offset: 2 },
+  ] }), StreamBaselineError);
+  assert.equal(snapshot[0].status, 'inProgress');
+  assert.deepEqual(snapshot[0].items.slice(-2).map(item => item.text), ['草稿', '甲']);
+
   const active = mergeStreamUpdate([{ id: 'turn', status: 'inProgress', items: [...history, tool, answer] }],
     { connection: 'live', textAppends: [append] });
   reads = 0;
-  const window = { id: 'turn', status: 'completed', itemsPartial: true, itemOrder: ['tool', 'answer'] };
-  const update = { connection: 'live', turns: [window], updates: [] };
   const finished = mergeStreamUpdate(active, update);
   assert.equal(finished[0].status, 'completed');
   assert.equal(active[0].status, 'inProgress');
@@ -175,10 +190,14 @@ test('部分窗口中旧条目编号重复时，首个重叠处之前的历史�
   const original = { id: 'answer', type: 'agentMessage', text: '初稿' };
   const corrected = { ...original, text: '更正' };
   const current = { id: 'turn', items: [history, original, { id: 'pending', type: 'userMessage' }, corrected] };
-  const merged = mergeStreamUpdate([current], {
+  const update = {
     turns: [{ id: 'turn', status: 'completed', itemsPartial: true, itemOrder: ['answer'] }], updates: [],
-  });
+  };
+  const merged = mergeStreamUpdate([current], update);
   assert.deepEqual(merged[0].items, [history, corrected]);
+  const appended = mergeStreamUpdate([current], { ...update,
+    textAppends: [{ turnId: 'turn', itemId: 'answer', offset: 2, text: '后续' }] });
+  assert.deepEqual(appended[0].items, [history, { ...original, text: '初稿后续' }]);
   assert.equal(findStreamEntry(current.items, 'answer'), original);
 });
 

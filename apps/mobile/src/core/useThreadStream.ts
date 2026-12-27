@@ -91,7 +91,12 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
     const items = changesFor(append.turnId);
     const index = turnPositions.get(append.turnId);
     const turn = index === undefined ? undefined : result[index];
-    const base = items.get(append.itemId) ?? (turn && findStreamEntry(turn.items, append.itemId));
+    let base = items.get(append.itemId);
+    if (!base && turn) {
+      // 只为需要读取旧正文的轮次建索引，后续合并窗口顺序时复用。
+      indexEntries(toRaw(turn.items));
+      base = findStreamEntry(turn.items, append.itemId);
+    }
     items.set(append.itemId, appendText(base, append.offset, append.text));
   }
   for (const { itemOrder, ...meta } of update.turns) {
