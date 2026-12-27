@@ -3,11 +3,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { effectScope, ref, nextTick } from 'vue';
-import { threadUrl } from '../../apps/mobile/src/api.ts';
+import { computed, effectScope, reactive, ref, nextTick, watch } from 'vue';
+import { request, threadUrl } from '../../apps/mobile/src/api.ts';
 import { composeDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 import { matchesGoal, useGoalDrafts } from '../../apps/mobile/src/features/goals/goals.ts';
-import { submissionFixture } from '../fixtures/submission.mjs';
+import { goal, goalPanelFixture, settled } from '../fixtures/goal-panel.mjs';
+import { emptyOperations, submissionFixture } from '../fixtures/submission.mjs';
 
 const source = readFileSync(new URL('../../apps/mobile/src/App.vue', import.meta.url), 'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
 const ast = ts.createSourceFile('App.ts', source, ts.ScriptTarget.Latest, true);
@@ -125,46 +126,485 @@ test('即使残留实时连接状态，停止、委派、目标和工具入口�
   assert.equal(f.turns.value[0].status, 'inProgress');
 });
 
-test('新目标只创建一次并等首轮确认，目标成功才清理原草稿', async t => {
-  const calls = [];
-  const storage = new Map();
+function goalCreationFixture(t, respond, { storage = new Map(), pending = [], operations = emptyOperations } = {}) {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
-    getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
+    getItem: key => storage.get(key),
+    setItem: (key, value) => storage.set(key, value),
   } });
   t.after(() => previous ? Object.defineProperty(globalThis, 'sessionStorage', previous) : delete globalThis.sessionStorage);
   const goalDrafts = useGoalDrafts('test-desktop');
-  const state = {capabilities:ref({goals:true}),newChat:ref(true),draftKey:ref('new:project'),draft:ref('原草稿'),drafts:{'new:project':'原草稿'},
-    draftParts:ref({contexts:[],text:'原草稿'}),modelSelection:ref({}),modelPicker: ref(), modelDrafts:{},creationSource:ref('source'),selectedProjectId:ref('project'),
-    selectedId:ref(''),goalOpen:ref(false),firstTurnPending:ref(true),authenticated:ref(true),recoveredCreations:ref([{id:'operation'}])};
-  const scope = effectScope();
-  t.after(() => scope.stop());
-  const createdThread = scope.run(() => useCreatedThread({ recoveredCreations: state.recoveredCreations, acknowledgeCreation() {} },
-    () => state.selectedId.value, () => state.authenticated.value, () => true));
-  const bindings = {...state, draftEdits: new Map(), createdThread, matchesGoal, goalDrafts, composeDraftContext, submissionReason:()=>'',
-    attachments:{readyImages:()=>[],clear:()=>calls.push('cleared')},
-    submissions:{createChat:async (_source, _project, input, started)=>{
-      started('operation'); calls.push({kind:'create', input});
-      goalDrafts.bind('new:project', 'operation', 'created');
-      return {id:'operation', receipt:{threadId:'created',firstTurnAccepted:false}};
-    }},
-    restoreCreation:()=>{state.selectedId.value='created';state.newChat.value=false;},
-    threadUrl:(id,action)=>`/api/threads/${id}/${action}`,request:async(url,options)=>{const body=JSON.parse(options.body);calls.push({url,body});return {goal:{threadId:'created',...body}};},
-    applyGoal:value=>{calls.push(value);goalDrafts.finish(value.threadId);}};
-  const functions = ['createGoal','captureDraft','clearSubmittedDraft','submitNewChat'];
-  const source = ast.statements.filter(node=>ts.isFunctionDeclaration(node)&&functions.includes(node.name?.text)).map(node=>node.getText(ast)).join('\n');
-  const code = ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
-  const create = new Function(...Object.keys(bindings),code+';return createGoal;')(...Object.values(bindings));
-  const saving = create({objective:'目标',tokenBudget:7000}, () => {}, new AbortController().signal);
-  await nextTick(); await nextTick();
-  assert.equal(calls.length,1);
-  assert.equal(state.drafts['new:project'],'原草稿');
-  assert.deepEqual(useGoalDrafts('test-desktop').entries.created.input, {objective:'目标',tokenBudget:7000});
-  createdThread.observe({thread:{id:'created'},connection:'live',firstTurnPending:false,capabilities:{goals:true}});
+  const submissions = submissionFixture(t, call => {
+    if (call.url.startsWith('/api/operations')) return operations(call.url);
+    if (call.url === '/api/goal-service') return { ready: true };
+    return respond(call);
+  }, pending);
+  submissions.operationsReady.value = true;
+  const { scope, recoveredCreations, calls } = submissions;
+  const selectedId = ref('');
+  const newChat = ref(true);
+  const drafts = reactive({ 'new:project': '原草稿' });
+  const clear = t.mock.fn();
+  const createdThread = scope.run(() => useCreatedThread(submissions, () => selectedId.value, () => true, () => true));
+  const bindings = {
+    watch, recoveredCreations, submissions, request, threadUrl, createdThread, matchesGoal, goalDrafts, composeDraftContext,
+    capabilities: ref({ goals: true }), selectedThread: ref(null), newChat, selectedId, computed,
+    drafts, draftEdits: new Map(), draftParts: ref({ contexts: [] }),
+    modelSelection: ref({}), modelDrafts: {}, creationSource: ref('source'), selectedProjectId: ref('project'),
+    attachments: { readyImages: () => [], clear },
+    normalProjectId: ref('project'), archivedCatalog: ref(false), returnToSearch: ref(false), search: ref(''),
+    firstTurnPending: createdThread.firstTurnPending, refreshCatalog() {},
+    openThread(thread) { selectedId.value = thread.id; newChat.value = false; },
+  };
+  const functions = ['createGoal', 'captureDraft', 'clearSubmittedDraft', 'submitNewChat', 'applyGoal', 'markDraftEdited', 'restoreCreation'];
+  const source = ast.statements.filter(node => ts.isFunctionDeclaration(node) && functions.includes(node.name?.text)
+    || ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => ['draftKey', 'draft'].includes(entry.name.getText(ast)))
+    || ts.isExpressionStatement(node) && node.getText(ast).startsWith('watch(recoveredCreations,'))
+    .map(node => node.getText(ast)).join('\n');
+  const code = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
+  const app = scope.run(() => new Function(...Object.keys(bindings),
+    code + ';return { createGoal, applyGoal, draft, draftKey, restoreCreation };')(...Object.values(bindings)));
+  return { ...app, loadOperations: submissions.loadOperations, newChat, selectedId, selectedProjectId: bindings.selectedProjectId,
+    drafts, clear, calls, goalDrafts, createdThread, recoveredCreations, storage };
+}
+
+test('创建目标聊天的回执晚于离开面板，仍按请求绑定草稿，不跳转或写入目标', async t => {
+  const sent = Promise.withResolvers();
+  const receipt = Promise.withResolvers();
+  const f = goalCreationFixture(t, call => {
+    sent.resolve(call);
+    return receipt.promise;
+  });
+  const input = { objective: '保留在原聊天', tokenBudget: 9000 };
+  const controller = new AbortController();
+  const onCreated = t.mock.fn();
+  const saving = f.createGoal(input, onCreated, controller.signal);
+  const post = await Promise.race([sent.promise, saving]);
+  assert.equal(post.method, 'POST');
+  assert.equal(post.url, '/api/threads');
+  const saved = { requestId: post.body.requestId, input };
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, { 'new:project': saved });
+
+  f.newChat.value = false;
+  f.selectedId.value = 'other';
+  controller.abort();
+  receipt.resolve({ threadId: 'created', firstTurnAccepted: false });
+  await assert.rejects(saving, { name: 'AbortError' });
+  assert.equal(f.selectedId.value, 'other');
+  assert.equal(onCreated.mock.callCount(), 0);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, { created: saved });
+  assert.equal(f.recoveredCreations.value[0].receipt.threadId, 'created');
+
+  f.selectedId.value = '';
+  f.newChat.value = true;
+  await assert.rejects(f.createGoal(input, onCreated, new AbortController().signal), /聊天已创建，请先查看原聊天/);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, { created: saved });
+  assert.equal(f.drafts['new:project'], '原草稿');
+  assert.equal(f.clear.mock.callCount(), 0);
+  assert.equal(f.calls.length, 1);
+});
+
+for (const readback of [false, true]) test(readback
+  ? '目标写入失败后同文重编项目草稿，重新确认目标时保留新稿'
+  : '目标草稿保存失败不创建，重试只创建一次，首轮确认且目标成功才清稿', async t => {
+  const patchStarted = Promise.withResolvers();
+  const patchResult = Promise.withResolvers();
+  const { createGoal, applyGoal, draft, newChat, drafts, clear, calls, goalDrafts, createdThread, storage } = goalCreationFixture(t, call => {
+    if (call.method === 'POST') return { threadId: 'created', firstTurnAccepted: false };
+    patchStarted.resolve(call);
+    return patchResult.promise;
+  });
+  const signal = new AbortController().signal;
+  const created = Promise.withResolvers();
+  if (!readback) {
+    const blocked = t.mock.method(sessionStorage, 'setItem', () => { throw new Error('存储空间不足'); });
+    await assert.rejects(createGoal({ objective: '初稿' }, created.resolve, signal), /无法保存目标草稿，聊天尚未创建/);
+    assert.ok(calls.every(call => call.method === 'GET'));
+    assert.equal(storage.size, 0);
+    assert.equal(drafts['new:project'], '原草稿');
+    assert.equal(clear.mock.callCount(), 0);
+    assert.deepEqual(goalDrafts.entries, {});
+    blocked.mock.restore();
+  }
+
+  const input = { objective: '修订后的目标', tokenBudget: 7000 };
+  const saving = createGoal(input, created.resolve, signal);
+  assert.equal(await Promise.race([created.promise, saving]), 'created');
+  const writes = () => calls.filter(call => call.method !== 'GET');
+  assert.deepEqual(writes().map(call => [call.method, call.url]), [['POST', '/api/threads']]);
+  assert.equal(createdThread.firstTurnPending.value, true);
+  assert.equal(drafts['new:project'], '原草稿');
+  assert.equal(goalDrafts.entries['new:project'], undefined);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, { created: { requestId: writes()[0].body.requestId, input } });
+
+  createdThread.observe({ thread: { id: 'created' }, connection: 'live', firstTurnPending: false, capabilities: { goals: true } });
+  const patch = await Promise.race([patchStarted.promise, saving]);
+  assert.deepEqual(patch, { method: 'PATCH', url: '/api/threads/created/goal', body: { ...input, status: 'active' } });
+  assert.equal(drafts['new:project'], '原草稿');
+  assert.equal(clear.mock.callCount(), 0);
+  const goal = { threadId: 'created', ...patch.body };
+  if (readback) {
+    patchResult.reject(new Error('目标写入未确认'));
+    await assert.rejects(saving, /目标写入未确认/);
+    assert.equal(clear.mock.callCount(), 0);
+    assert.deepEqual(useGoalDrafts('test-desktop').entries.created.input, input);
+    newChat.value = true;
+    draft.value = '';
+    assert.equal(drafts['new:project'], '');
+    draft.value = '原草稿';
+    newChat.value = false;
+    // 模拟重开目标面板读到匹配目标后发出的 changed。
+    applyGoal({ threadId: 'created', goal });
+    assert.equal(drafts['new:project'], '原草稿');
+  } else {
+    patchResult.resolve({ goal });
+    await saving;
+    assert.equal(drafts['new:project'], '');
+  }
+  assert.equal(writes().length, 2);
+  assert.equal(writes().filter(call => call.method === 'POST').length, 1);
+  assert.equal(clear.mock.callCount(), 1);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, {});
+});
+
+test('目标草稿绑定和完成的持久化失败保持键与存储一致，不提前清稿', t => {
+  const f = goalCreationFixture(t, () => ({ threadId: 'unused', firstTurnAccepted: false }));
+  const input = { objective: '待绑定目标' };
+  const clear = t.mock.fn();
+  f.goalDrafts.save('new:project', 'request-id', input, clear);
+  const saved = f.storage.get('test-desktop');
+  let blocked = true;
+  const setItem = sessionStorage.setItem;
+  t.mock.method(sessionStorage, 'setItem', (key, value) => {
+    if (blocked) throw new Error('存储空间不足');
+    return setItem(key, value);
+  });
+
+  assert.equal(f.goalDrafts.bind('new:project', 'request-id', 'created'), false);
+  assert.equal(f.goalDrafts.entries['new:project']?.requestId, 'request-id');
+  assert.equal(f.goalDrafts.entries.created, undefined);
+  assert.equal(f.storage.get('test-desktop'), saved);
+  assert.equal(f.goalDrafts.finish('new:project'), false);
+  assert.equal(f.goalDrafts.entries['new:project']?.requestId, 'request-id');
+  assert.equal(clear.mock.callCount(), 0);
+
+  blocked = false;
+  assert.equal(f.goalDrafts.bind('new:project', 'request-id', 'created'), true);
+  assert.equal(f.goalDrafts.entries['new:project'], undefined);
+  assert.equal(f.goalDrafts.entries.created?.requestId, 'request-id');
+  const bound = f.storage.get('test-desktop');
+  assert.deepEqual(JSON.parse(bound), { created: { requestId: 'request-id', input } });
+
+  blocked = true;
+  assert.equal(f.goalDrafts.finish('created'), false);
+  assert.equal(f.goalDrafts.entries.created?.requestId, 'request-id');
+  assert.equal(f.storage.get('test-desktop'), bound);
+  assert.equal(clear.mock.callCount(), 0);
+
+  blocked = false;
+  assert.equal(f.goalDrafts.finish('created'), true);
+  assert.deepEqual(f.goalDrafts.entries, {});
+  assert.deepEqual(JSON.parse(f.storage.get('test-desktop')), {});
+  assert.equal(clear.mock.callCount(), 1);
+});
+
+function openGoalPanel(t, f) {
+  return goalPanelFixture(t, (url, options) => request(url, options), {
+    threadId: f.selectedId, createGoal: f.createGoal, waitingForTurn: f.createdThread.firstTurnPending,
+    initialObjective: f.draft, pendingGoal: computed(() => f.goalDrafts.entries[f.draftKey.value]?.input),
+  }, f.applyGoal);
+}
+
+async function submitGoalFromPanel(t, f, input) {
+  const panel = openGoalPanel(t, f);
+  await settled();
+  panel.app.objective.value = input.objective;
+  panel.app.tokenBudget.value = String(input.tokenBudget);
+  const saving = panel.app.save();
+  await settled();
+  assert.equal(panel.props.waitingForTurn, true);
+  assert.deepEqual(f.calls.map(call => [call.method, call.url]), [['GET', '/api/goal-service'], ['POST', '/api/threads']]);
+  const saved = { created: { requestId: f.calls[1].body.requestId, input } };
+  return { panel, saving, saved };
+}
+
+test('建聊回执绑定失败，首轮确认前刷新后按原编号恢复草稿，查看原聊天只补写目标', async t => {
+  const input = { objective: '刷新后继续设置', tokenBudget: 7000 };
+  const f = goalCreationFixture(t, () => ({ threadId: 'created', firstTurnAccepted: false }));
+  const setItem = sessionStorage.setItem;
+  const binding = t.mock.method(sessionStorage, 'setItem', (key, value) => {
+    if (JSON.parse(value).created) throw new Error('无法持久化绑定');
+    setItem(key, value);
+  });
+  const { panel, saving, saved } = await submitGoalFromPanel(t, f, input);
+  const { requestId } = saved.created;
+  assert.equal(f.selectedId.value, 'created');
+  assert.ok(binding.mock.calls.some(call => call.error?.message === '无法持久化绑定'));
+  assert.equal(f.recoveredCreations.value[0].id, requestId);
+  assert.equal(f.goalDrafts.entries['new:project'].requestId, requestId);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, { 'new:project': saved.created });
+  assert.equal(f.clear.mock.callCount(), 0);
+  const pending = JSON.parse(localStorage.getItem('codex-mobile-pending-v2'));
+  assert.deepEqual(pending, [['new:project', { requestId }]]);
+  // 模拟刷新终止旧面板的等待，新页面仅沿用两份浏览器存储。
+  panel.props.open = false;
   await saving;
-  assert.equal(calls.filter(call=>call.kind==='create').length,1);
-  assert.deepEqual(calls[1],{url:'/api/threads/created/goal',body:{objective:'目标',tokenBudget:7000,status:'active'}});
-  assert.equal(state.drafts['new:project'],'');
+  assert.equal(f.calls.length, 2);
+
+  await t.test('从浏览器存储重新初始化页面并核对创建回执', async t => {
+    const restored = goalCreationFixture(t, call => call.method === 'GET' ? { goal: null }
+      : { goal: goal('active', { threadId: 'created', ...call.body }) }, {
+      storage: new Map(f.storage), pending,
+      operations: () => ({ operations: [], results: [{
+        id: requestId, kind: 'create', target: 'new:project', phase: 'accepted',
+        receipt: { threadId: 'created', firstTurnAccepted: true },
+      }] }),
+    });
+    await restored.loadOperations();
+    assert.deepEqual(useGoalDrafts('test-desktop').entries, saved);
+    assert.equal(restored.goalDrafts.entries['new:project'], undefined);
+    await assert.rejects(restored.createGoal(input, t.mock.fn(), new AbortController().signal), /请先查看原聊天/);
+    restored.restoreCreation(restored.recoveredCreations.value[0]);
+    assert.equal(restored.selectedId.value, 'created');
+    assert.deepEqual(restored.recoveredCreations.value, []);
+    const reopened = openGoalPanel(t, restored);
+    await settled();
+    assert.equal(reopened.app.objective.value, input.objective);
+    assert.equal(reopened.app.tokenBudget.value, String(input.tokenBudget));
+    assert.equal(restored.calls.length, 2);
+    await reopened.app.save();
+    assert.deepEqual(restored.calls, [
+      { method: 'GET', url: '/api/operations?ids=' + requestId },
+      { method: 'GET', url: '/api/threads/created/goal' },
+      { method: 'PATCH', url: '/api/threads/created/goal', body: { ...input, status: 'active' } },
+    ]);
+    assert.deepEqual(useGoalDrafts('test-desktop').entries, {});
+    assert.equal(restored.drafts['new:project'], '原草稿');
+    assert.equal(restored.clear.mock.callCount(), 0);
+  });
+});
+
+test('目标已写入但本地清稿失败，恢复存储后重开原聊天只读确认并清稿一次', async t => {
+  const input = { objective: '核对已写入目标', tokenBudget: 7000 };
+  const current = goal('active', { threadId: 'created', ...input });
+  const f = goalCreationFixture(t, call => call.method === 'POST'
+    ? { threadId: 'created', firstTurnAccepted: false } : { goal: current });
+  const { panel, saving, saved } = await submitGoalFromPanel(t, f, input);
+  const blocked = t.mock.method(sessionStorage, 'setItem', () => { throw new Error('无法持久化清稿'); });
+  f.createdThread.observe({ thread: { id: 'created' }, connection: 'live', firstTurnPending: false, capabilities: { goals: true } });
+  await saving;
+  assert.deepEqual(panel.events, [['close']]);
+  assert.equal(blocked.mock.callCount(), 1);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, saved);
+  assert.deepEqual(f.goalDrafts.entries.created.input, input);
+  assert.equal(f.drafts['new:project'], '原草稿');
+  assert.equal(f.clear.mock.callCount(), 0);
+
+  panel.props.open = false;
+  await settled();
+  blocked.mock.restore();
+  panel.props.open = true;
+  await settled();
+  assert.deepEqual(f.calls.slice(2), [
+    { method: 'PATCH', url: '/api/threads/created/goal', body: { ...input, status: 'active' } },
+    { method: 'GET', url: '/api/threads/created/goal' },
+  ]);
+  assert.deepEqual(panel.events.map(([name]) => name), ['close', 'changed']);
+  assert.deepEqual(f.goalDrafts.entries, {});
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, {});
+  assert.equal(f.drafts['new:project'], '');
+  assert.equal(f.clear.mock.callCount(), 1);
+});
+
+test('收到聊天编号后等待首轮时切到另一项目新聊天，旧目标不跟随，返回后确认首轮不补写', async t => {
+  const input = { objective: '留在原聊天', tokenBudget: 9000 };
+  const f = goalCreationFixture(t, call => call.method === 'POST'
+    ? { threadId: 'created', firstTurnAccepted: false } : { goal: null });
+  const { panel, saving, saved } = await submitGoalFromPanel(t, f, input);
+  f.drafts['new:other'] = '另一项目草稿';
+  f.selectedId.value = '';
+  f.selectedProjectId.value = 'other';
+  f.newChat.value = true;
+  await saving;
+  await settled();
+  const confirmed = { thread: { id: 'created' }, connection: 'live', firstTurnPending: false, capabilities: { goals: true } };
+  f.createdThread.observe(confirmed);
+  await settled();
+  assert.equal(f.recoveredCreations.value.length, 1);
+  assert.equal(panel.app.actionError.value, '');
+  assert.equal(panel.app.objective.value, '另一项目草稿');
+  assert.equal(panel.app.tokenBudget.value, '');
+  assert.equal(panel.app.canSave.value, true);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, saved);
+
+  f.newChat.value = false;
+  f.selectedProjectId.value = 'project';
+  f.selectedId.value = 'created';
+  await settled();
+  assert.equal(panel.app.canSave.value, false);
+  assert.equal(panel.app.objective.value, input.objective);
+  assert.equal(panel.app.tokenBudget.value, String(input.tokenBudget));
+  f.createdThread.observe(confirmed);
+  await settled();
+  assert.equal(f.recoveredCreations.value.length, 0);
+  assert.equal(panel.app.canSave.value, true);
+  assert.deepEqual(f.calls.slice(2).map(call => [call.method, call.url]), [
+    ['GET', '/api/goal-service'], ['GET', '/api/threads/created/goal'],
+  ]);
+  assert.deepEqual(panel.events, []);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, saved);
+  assert.deepEqual(f.drafts, { 'new:project': '原草稿', 'new:other': '另一项目草稿' });
+  assert.equal(f.clear.mock.callCount(), 0);
+});
+
+test('新聊天首轮等待超时后仅读取目标，迟到确认后按修改稿手动提交一次', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const input = { objective: '不应创建第二条聊天', tokenBudget: 7000 };
+  const f = goalCreationFixture(t, call => {
+    if (call.method === 'POST') return { threadId: 'created', firstTurnAccepted: false };
+    if (call.method === 'GET') return { goal: null };
+    return { goal: goal('active', { threadId: 'created', ...call.body }) };
+  });
+  const { panel, saving, saved } = await submitGoalFromPanel(t, f, input);
+  t.mock.timers.tick(60_000);
+  await saving;
+  assert.match(panel.app.actionError.value, /首轮或连接仍在确认/);
+  assert.equal(panel.app.canSave.value, false);
+  assert.deepEqual(f.calls.slice(2), [{ method: 'GET', url: '/api/threads/created/goal' }]);
+  panel.app.objective.value = '确认期间修订的目标';
+  panel.app.tokenBudget.value = '';
+  await panel.app.save();
+  f.createdThread.observe({ thread: { id: 'created' }, connection: 'live', firstTurnPending: false, capabilities: { goals: true } });
+  await settled();
+  assert.equal(panel.app.canSave.value, true);
+  assert.equal(f.calls.length, 3);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, saved);
+  assert.equal(f.drafts['new:project'], '原草稿');
+  assert.equal(f.clear.mock.callCount(), 0);
+
+  await panel.app.save();
+  assert.deepEqual(f.calls.slice(3), [{ method: 'PATCH', url: '/api/threads/created/goal',
+    body: { objective: '确认期间修订的目标', status: 'active' } }]);
+  assert.deepEqual(panel.events.map(([name]) => name), ['changed', 'close']);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, {});
+  assert.equal(f.drafts['new:project'], '');
+  assert.equal(f.clear.mock.callCount(), 1);
+});
+
+for (const leave of ['switch', 'reopen']) test('首轮超时后的目标回读在途时' + (leave === 'switch' ? '切到已有聊天' : '重开原聊天') + '，迟到结果不覆盖新表单或清稿', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const input = { objective: '原聊天目标', tokenBudget: 7000 };
+  const oldRead = Promise.withResolvers();
+  const original = goal('paused', { threadId: 'created', ...input });
+  let goalReads = 0;
+  const f = goalCreationFixture(t, call => {
+    if (call.method === 'POST') return { threadId: 'created', firstTurnAccepted: false };
+    if (call.method === 'GET') return { goal: null };
+    return { goal: original };
+  });
+  const panel = goalPanelFixture(t, url => {
+    if (url === '/api/goal-service') return { ready: true };
+    goalReads++;
+    return goalReads === 1 ? oldRead.promise : { goal: null, completedGoal: null };
+  }, {
+    threadId: f.selectedId, createGoal: f.createGoal, initialObjective: f.draft,
+    pendingGoal: computed(() => f.goalDrafts.entries[f.draftKey.value]?.input),
+    waitingForTurn: f.createdThread.firstTurnPending,
+  }, f.applyGoal);
+  await settled();
+  panel.app.objective.value = input.objective;
+  panel.app.tokenBudget.value = String(input.tokenBudget);
+  const saving = panel.app.save();
+  await settled();
+  assert.deepEqual(f.calls.map(call => [call.method, call.url]), [['GET', '/api/goal-service'], ['POST', '/api/threads']]);
+  t.mock.timers.tick(60_000);
+  await settled();
+  assert.equal(goalReads, 1);
+  assert.equal(panel.app.loading.value, true);
+  const saved = { created: { requestId: f.calls[1].body.requestId, input } };
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, saved);
+
+  if (leave === 'switch') {
+    f.drafts.other = '其他聊天原稿';
+    f.newChat.value = false;
+    f.selectedId.value = 'other';
+    await settled();
+    assert.equal(goalReads, 2);
+    assert.equal(panel.app.objective.value, '其他聊天原稿');
+    assert.equal(panel.app.tokenBudget.value, '');
+  } else {
+    f.newChat.value = false;
+    f.selectedId.value = 'created';
+    panel.props.open = false;
+    await settled();
+    panel.props.open = true;
+    await settled();
+    assert.equal(goalReads, 2);
+    assert.equal(panel.app.objective.value, input.objective);
+    assert.equal(panel.app.tokenBudget.value, String(input.tokenBudget));
+  }
+
+  oldRead.resolve({ goal: original, completedGoal: null });
+  await settled();
+  assert.equal(panel.app.objective.value, leave === 'switch' ? '其他聊天原稿' : input.objective);
+  assert.equal(panel.app.tokenBudget.value, leave === 'switch' ? '' : String(input.tokenBudget));
+  assert.deepEqual(panel.events, []);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, saved);
+  assert.deepEqual(f.drafts, leave === 'switch'
+    ? { 'new:project': '原草稿', other: '其他聊天原稿' }
+    : { 'new:project': '原草稿' });
+  assert.equal(f.clear.mock.callCount(), 0);
+  await saving;
+  assert.equal(f.calls.filter(call => call.method === 'PATCH').length, 0);
+});
+
+for (const { mismatch, confirmed } of [
+  { mismatch: { objective: '旧目标' }, confirmed: true },
+  { mismatch: { tokenBudget: 4000 }, confirmed: false },
+]) test(confirmed
+  ? '新聊天目标回执正文不符，自动读回本次目标后才清稿'
+  : '新聊天目标回执预算不符，自动读回仍不符时保留表单和草稿', async t => {
+  const input = { objective: '核对首轮目标', tokenBudget: 7000 };
+  const current = goal('active', { threadId: 'created', ...input });
+  const stale = { ...current, ...mismatch };
+  const readback = Promise.withResolvers();
+  const f = goalCreationFixture(t, call => {
+    if (call.method === 'POST') return { threadId: 'created', firstTurnAccepted: false };
+    if (call.method === 'GET') return readback.promise;
+    return { goal: stale };
+  });
+  const { panel, saving, saved } = await submitGoalFromPanel(t, f, input);
+  f.createdThread.observe({ thread: { id: 'created' }, connection: 'live', firstTurnPending: false, capabilities: { goals: true } });
+  await settled();
+  assert.equal(panel.app.loading.value, true);
+  assert.equal(panel.app.canSave.value, false);
+  assert.equal(f.drafts['new:project'], '原草稿');
+  assert.equal(f.clear.mock.callCount(), 0);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, saved);
+
+  readback.resolve({ goal: confirmed ? current : stale });
+  await saving;
+  assert.deepEqual(f.calls.slice(2), [
+    { method: 'PATCH', url: '/api/threads/created/goal', body: { ...input, status: 'active' } },
+    { method: 'GET', url: '/api/threads/created/goal' },
+  ]);
+  if (confirmed) {
+    assert.deepEqual(panel.events, [['changed', { threadId: 'created', goal: current, completedGoal: null }]]);
+    assert.equal(panel.app.formOpen.value, false);
+    assert.equal(panel.app.actionError.value, '');
+    assert.equal(f.drafts['new:project'], '');
+    assert.equal(f.clear.mock.callCount(), 1);
+    assert.deepEqual(useGoalDrafts('test-desktop').entries, {});
+  } else {
+    assert.deepEqual(panel.events, []);
+    assert.match(panel.app.actionError.value, /目标尚未确认/);
+    assert.equal(panel.app.canSave.value, true);
+    assert.equal(panel.app.objective.value, input.objective);
+    assert.equal(panel.app.tokenBudget.value, String(input.tokenBudget));
+    assert.deepEqual(useGoalDrafts('test-desktop').entries, saved);
+    assert.equal(f.drafts['new:project'], '原草稿');
+    assert.equal(f.clear.mock.callCount(), 0);
+  }
 });
 
 test('首轮等待绑定原聊天，重连取新能力，离开和超时释放等待', async t => {

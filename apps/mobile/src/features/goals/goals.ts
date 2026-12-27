@@ -45,29 +45,38 @@ export function useGoalDrafts(storageKey: string) {
       if (typeof draft?.requestId === 'string' && typeof draft.input?.objective === 'string') entries[key] = draft;
     }
   } catch { /* 无法恢复时仍可读取电脑上的目标。 */ }
-  function persist() {
-    sessionStorage.setItem(storageKey, JSON.stringify(entries));
+  function persist(nextEntries = entries) {
+    sessionStorage.setItem(storageKey, JSON.stringify(nextEntries));
   }
   return {
     entries,
     save(key: string, requestId: string, input: GoalInput, clearComposer: () => void) {
-      entries[key] = { requestId, input, clearComposer };
-      try { persist(); }
+      const entry = { requestId, input, clearComposer };
+      try { persist({ ...entries, [key]: entry }); }
       catch { throw new Error('无法保存目标草稿，聊天尚未创建。请检查浏览器存储空间。'); }
+      entries[key] = entry;
     },
     bind(key: string, requestId: string, threadId: string) {
       const entry = entries[key];
-      if (entry?.requestId !== requestId) return;
+      if (entry?.requestId !== requestId) return false;
+      const nextEntries = { ...entries, [threadId]: entry };
+      delete nextEntries[key];
+      try { persist(nextEntries); }
+      catch { return false; }
       entries[threadId] = entry;
       delete entries[key];
-      persist();
+      return true;
     },
     finish(threadId: string) {
       const entry = entries[threadId];
-      if (!entry) return;
-      entry.clearComposer?.();
+      if (!entry) return false;
+      const nextEntries = { ...entries };
+      delete nextEntries[threadId];
+      try { persist(nextEntries); }
+      catch { return false; }
       delete entries[threadId];
-      persist();
+      entry.clearComposer?.();
+      return true;
     },
     clear() {
       for (const key of Object.keys(entries)) delete entries[key];

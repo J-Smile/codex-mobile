@@ -1,55 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { setImmediate } from 'node:timers/promises';
-import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
-import ts from 'typescript';
 import * as vue from 'vue';
-import * as goals from '../../apps/mobile/src/features/goals/goals.ts';
+import { goal, goalPanelFixture as fixture, settled } from '../fixtures/goal-panel.mjs';
 
-const source = readFileSync(new URL('../../apps/mobile/src/features/goals/GoalPanel.vue', import.meta.url), 'utf8');
-const { descriptor } = parse(source);
-const id = 'goal-panel-test';
-const script = compileScript(descriptor, { id });
-const template = compileTemplate({
-  id, filename: 'GoalPanel.vue', source: descriptor.template.content, compilerOptions: { bindingMetadata: script.bindings },
-});
-const compiled = ts.transpileModule(script.content + '\n' + template.code, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
-const goal = (status = 'active', changes = {}) => ({ threadId: 'chat', objective: '完成手机目标', status, tokenBudget: 5000,
-  tokensUsed: 1234, timeUsedSeconds: 65, createdAt: 100, updatedAt: 200, ...changes });
-const settled = async () => { await vue.nextTick(); await setImmediate(); await vue.nextTick(); };
 function deferred() {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
-}
-function fixture(t, responder, overrides = {}) {
-  const props = vue.reactive({ open: true, threadId: 'chat', ...overrides });
-  const calls = [], events = [], cleanup = [];
-  const module = { exports: {} };
-  const observers = new Map();
-  new Function('require', 'module', 'exports', 'ResizeObserver', compiled)(name => {
-    if (name === '../../components/NativeSheet.vue') return { __esModule: true, default: {} };
-    if (name === '@element-plus/icons-vue') return {
-      Close: 'close-icon', Refresh: 'refresh-icon', EditPen: 'edit-icon', Loading: 'loading-icon', VideoPause: 'pause-icon', VideoPlay: 'play-icon',
-    };
-    if (name === 'vue') return { ...vue, useId: () => 'goal-test', onBeforeUnmount: callback => cleanup.push(callback) };
-    if (name === './goals') return goals;
-    if (name === '../../api') return {
-      threadUrl: (id, action) => '/api/threads/' + encodeURIComponent(id) + '/' + action,
-      request: async (url, options = {}) => { calls.push({ url, ...options }); return responder(url, options, calls.length); },
-    };
-    return {};
-  }, module, module.exports, class {
-    constructor(notify) { this.notify = notify; }
-    observe(panel) { this.panel = panel; observers.set(panel, this.notify); }
-    disconnect() { observers.delete(this.panel); }
-  });
-  const scope = vue.effectScope();
-  const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit: (...event) => events.push(event) }));
-  t.after(() => { cleanup.forEach(callback => callback()); scope.stop(); });
-  const renderPanel = () => module.exports.render({}, [], props, vue.proxyRefs(app)).children.default()[0];
-  return { props, app, calls, events, renderPanel, observers };
 }
 
 function panelElements(node) {
@@ -492,7 +449,9 @@ for (const anchor of [undefined, {}]) {
       assert.equal(f.calls.length, 1);
       const error = f.renderPanel().children.flatMap(panelElements).at(-1);
       assert.equal(error.props.class, 'goal-read-error');
-      const reading = error.children.at(-1).props.onClick();
+      const retryButton = error.children.at(-1);
+      assert.equal(retryButton.children.at(-1).children, '重新读取目标');
+      const reading = retryButton.props.onClick();
       await act();
       retry.resolve({ goal: goal() });
       await reading;
@@ -959,14 +918,107 @@ test('目标服务未就绪时新建目标不会调用创建回调', async t => 
   assert.match(f.app.loadError.value, /尚未就绪/);
 });
 
+test('新聊天重连目标服务只恢复项目目标草稿，手动提交才创建聊天', async t => {
+  const pendingGoal = { objective: '项目目标草稿', tokenBudget: 7200 };
+  const service = deferred();
+  const submitted = [];
+  const f = fixture(t, (_url, _options, count) => {
+    if (count === 1) throw new Error('连接目标服务失败');
+    return service.promise;
+  }, { threadId: '', pendingGoal, initialObjective: '普通草稿', createGoal: async input => { submitted.push(input); } });
+  await settled();
+  const last = () => f.renderPanel().children.flatMap(panelElements).at(-1);
+  const retry = last().children.at(-1);
+  assert.equal(retry.children.at(-1).children, '重新连接目标服务');
+  const reading = retry.props.onClick();
+  assert.equal(last().children, '正在连接目标服务…');
+  await f.app.save();
+  service.resolve({ ready: true });
+  await reading;
+  assert.deepEqual(submitted, []);
+  assert.deepEqual(f.events, []);
+  assert.equal(f.app.objective.value, pendingGoal.objective);
+  assert.equal(f.app.tokenBudget.value, '7200');
+  assert.equal(f.app.canSave.value, true);
+  await last().props.onSubmit({ preventDefault() {} });
+  assert.deepEqual(submitted, [pendingGoal]);
+  assert.deepEqual(f.events, [['close']]);
+  assert.deepEqual(f.calls.map(call => [call.method || 'GET', call.url]), [
+    ['GET', '/api/goal-service'], ['GET', '/api/goal-service'],
+  ]);
+});
+
+test('新聊天重连目标服务时切到已有聊天，迟到的成功或失败不打断当前目标或触发创建', async t => {
+  for (const anchor of [undefined, {}]) for (const failed of [false, true]) {
+    const service = deferred();
+    const createGoal = t.mock.fn();
+    const current = goal('paused');
+    const f = fixture(t, (_url, _options, count) => {
+      if (count === 1) throw new Error('目标服务连接失败');
+      if (count === 2) return service.promise;
+      return { goal: current };
+    }, { anchor, threadId: '', pendingGoal: { objective: '项目目标草稿' }, createGoal });
+    await settled();
+    const doc = { body: {}, activeElement: null };
+    const close = focusControl(doc);
+    f.app.closeButton.value = close;
+    const retry = f.renderPanel().children.flatMap(panelElements).at(-1).children.at(-1);
+    const reading = retry.props.onClick();
+    assert.equal(doc.activeElement, close);
+    f.props.threadId = 'chat';
+    f.props.pendingGoal = undefined;
+    await settled();
+    assert.equal(f.calls[1].signal.aborted, true);
+    const editing = f.app.edit();
+    const field = mountObjective(f, doc);
+    await editing;
+    await vue.nextTick();
+    assert.equal(doc.activeElement, field);
+
+    if (failed) service.reject(new Error('原目标服务重连失败'));
+    else service.resolve({ ready: true });
+    await reading;
+    assert.deepEqual(f.app.shownGoal.value, current);
+    assert.equal(f.app.objective.value, current.objective);
+    assert.equal(f.app.tokenBudget.value, String(current.tokenBudget));
+    assert.equal(f.app.canSave.value, true);
+    assert.equal(f.app.loadError.value, '');
+    assert.equal(doc.activeElement, field);
+    assert.equal(createGoal.mock.callCount(), 0);
+    assert.deepEqual(f.events, []);
+    assert.deepEqual(f.calls.map(call => [call.method || 'GET', call.url]), [
+      ['GET', '/api/goal-service'], ['GET', '/api/goal-service'], ['GET', '/api/threads/chat/goal'],
+    ]);
+  }
+});
+
 test('回到已创建聊天先读目标，已生效的目标直接展示，首轮待确认时保留草稿', async t => {
   const input = { objective: '原项目目标', tokenBudget: 8000 };
-  const f = fixture(t, async () => ({ goal: null }), { pendingGoal: input, waitingForTurn: true });
+  const createGoal = t.mock.fn();
+  const f = fixture(t, (_url, options) => ({ goal: options.method ? goal('active', JSON.parse(options.body)) : null }),
+    { pendingGoal: input, waitingForTurn: true, createGoal });
   await settled();
   assert.equal(f.app.objective.value, input.objective);
   assert.equal(f.app.tokenBudget.value, '8000');
-  await f.app.save();
+  const form = () => f.renderPanel().children.flatMap(panelElements).at(-1);
+  f.app.objective.value = '等待期间修改的目标';
+  f.app.tokenBudget.value = '9200';
+  assert.equal(form().children.at(-1).children[0].props.disabled, true);
+  await form().props.onSubmit({ preventDefault() {} });
   assert.equal(f.calls.length, 1);
+  f.props.waitingForTurn = false;
+  await settled();
+  assert.equal(form().children.at(-1).children[0].props.disabled, false);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.events, []);
+  await form().props.onSubmit({ preventDefault() {} });
+  assert.equal(createGoal.mock.callCount(), 0);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[1].url, '/api/threads/chat/goal');
+  assert.equal(f.calls[1].method, 'PATCH');
+  assert.deepEqual(JSON.parse(f.calls[1].body), { objective: '等待期间修改的目标', tokenBudget: 9200, status: 'active' });
+  assert.deepEqual(f.events.map(([name]) => name), ['changed', 'close']);
+
   const confirmed = goal('paused', input);
   const recovered = fixture(t, async () => ({ goal: confirmed }), { pendingGoal: input });
   await settled();
@@ -975,6 +1027,49 @@ test('回到已创建聊天先读目标，已生效的目标直接展示，首�
   assert.equal(recovered.events[0][0], 'changed');
   assert.equal(recovered.calls.length, 1);
   assert.equal(recovered.calls[0].method, undefined);
+});
+
+test('首轮确认后设置失败，自动读回原目标时保留修改稿，再编辑只更新该聊天', async t => {
+  const pendingGoal = { objective: '创建时的目标', tokenBudget: 8000 };
+  const original = goal('paused', pendingGoal);
+  for (const anchor of [undefined, {}]) {
+    const createGoal = t.mock.fn();
+    const readback = deferred();
+    const f = fixture(t, (_url, options, count) => {
+      if (count === 1) return { goal: null };
+      if (count === 2) throw new Error('设置目标失败');
+      if (count === 3) return readback.promise;
+      return { goal: { ...original, ...JSON.parse(options.body) } };
+    }, { anchor, pendingGoal, waitingForTurn: true, createGoal });
+    await settled();
+    f.app.objective.value = '  修改后的目标  ';
+    f.app.tokenBudget.value = '9200';
+    f.props.waitingForTurn = false;
+    await settled();
+    const saving = f.app.save();
+    await settled();
+    assert.equal(f.app.loading.value, true);
+    assert.equal(f.app.canSave.value, false);
+    await f.app.save();
+    assert.deepEqual(JSON.parse(f.calls[1].body), { objective: '修改后的目标', tokenBudget: 9200, status: 'active' });
+    readback.resolve({ goal: original });
+    await saving;
+    assert.equal(f.app.actionError.value, '设置目标失败');
+    assert.equal(f.app.objective.value, '  修改后的目标  ');
+    assert.equal(f.app.tokenBudget.value, '9200');
+    assert.equal(f.app.canSave.value, true);
+    assert.deepEqual(f.events, []);
+
+    f.app.objective.value = '再次修改';
+    f.app.tokenBudget.value = '';
+    await f.app.save();
+    assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['GET', 'PATCH', 'GET', 'PATCH']);
+    assert.ok(f.calls.every(call => call.url === '/api/threads/chat/goal'));
+    assert.deepEqual(JSON.parse(f.calls[3].body), { objective: '再次修改', tokenBudget: null });
+    assert.equal(createGoal.mock.callCount(), 0);
+    assert.deepEqual(f.events.map(([name]) => name), ['changed', 'close']);
+    assert.equal(f.events[0][1].goal.status, 'paused');
+  }
 });
 
 test('无当前目标时从普通草稿预填，输入后父级草稿变化不覆盖编辑', async t => {

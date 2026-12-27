@@ -161,7 +161,7 @@ async function load(preserveDraft = false, submitted?: GoalInput) {
 }
 
 watch([() => props.open, () => props.threadId], ([open, threadId]) => {
-  if (creatingThread && open && (!threadId || threadId === creatingThreadId)) return;
+  if (creatingThread && open && threadId === creatingThreadId) return;
   reader?.abort();
   creatingThread = false;
   busy.value = '';
@@ -320,7 +320,7 @@ async function endGoal() {
     <p v-if="loading" class="goal-description" role="status">{{ threadId ? '正在读取目标…' : '正在连接目标服务…' }}</p>
     <div v-else-if="!ready" class="goal-read-error">
       <p ref="feedback" class="error-text" role="alert" tabindex="-1">{{ loadError }}</p>
-      <button type="button" class="secondary-button" @click="load(true)"><Refresh />重新读取目标</button>
+      <button type="button" class="secondary-button" @click="load(true)"><Refresh />{{ threadId ? '重新读取目标' : '重新连接目标服务' }}</button>
     </div>
     <template v-else>
       <template v-if="shownGoal && !formOpen">
