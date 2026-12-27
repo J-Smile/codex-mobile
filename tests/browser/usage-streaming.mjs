@@ -882,7 +882,20 @@ try {
       await threadUsage.click();
       await pane.locator('.usage-total-focus').waitFor();
       assert.ok((await scope.innerText()).includes(thread.title));
-      await pane.getByRole('button', { name: '查看全部对话用量', exact: true }).click();
+      const directViewAll = pane.getByRole('button', { name: '查看全部对话用量', exact: true });
+      const directThreadsTab = pane.getByRole('button', { name: '对话明细', exact: true });
+      const beforeDirectList = fixture.calls.length;
+      await directViewAll.focus();
+      await page.keyboard.down('Enter');
+      await directThreadsTab.waitFor();
+      await waitForUsageCall(beforeDirectList + 1);
+      assert.ok(await directThreadsTab.evaluate(button => button === document.activeElement
+        && button.getAttribute('aria-current') === 'page'),
+        '聊天直达用量后键盘查看全部将焦点移到当前的对话明细页签');
+      await page.keyboard.down('Enter');
+      await page.keyboard.up('Enter');
+      assert.equal(fixture.calls.length, beforeDirectList + 1,
+        '持续按 Enter 查看全部对话用量只读取一次明细首页');
       await pane.getByRole('button', { name: /用量示例对话/ }).click();
       await pane.locator('.usage-total-focus').waitFor();
       assert.ok((await scope.innerText()).includes('用量示例对话'));
@@ -891,6 +904,8 @@ try {
       await chatRow.click();
       await page.locator('.desktop-workspace.show-chat').waitFor();
       assert.ok(await chatRow.evaluate(el => el === document.activeElement), '直接选聊天时用量入口不抢焦点');
+      assert.equal(await page.getByRole('textbox', { name: '消息内容', exact: true }).innerText(),
+        '从用量返回时保留的草稿', '从用量列表经侧栏回到 T1 时保留原聊天草稿');
       await threadUsage.click();
       await refreshReady.waitFor();
       await pane.locator('.usage-total-focus').waitFor();
