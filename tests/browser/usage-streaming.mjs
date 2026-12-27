@@ -1062,11 +1062,12 @@ try {
     assert.deepEqual(fixture.calls.slice(beforeRetry), [overviewRequest], '按住 Enter 不会连续重试失败的概览读取');
     await checkPollingFocus(retryUsage, 10_000, overviewRequest, false, refresh);
     assert.equal(await retryUsage.count(), 0);
+    const viewAll = pane.getByRole('button', { name: '查看全部', exact: true });
     const beforeList = fixture.calls.length;
     fixture.status = 'indexing';
     if (specimen.directTab) await threadsTab.click();
     else {
-      await pane.getByRole('button', { name: '查看全部', exact: true }).focus();
+      await viewAll.focus();
       await page.keyboard.down('Enter');
     }
     const progress = pane.getByRole('progressbar', { name: '用量记录整理进度' });
@@ -1106,6 +1107,20 @@ try {
     const firstList = fixture.calls[beforeList];
     assert.ok(firstList.threads && !firstList.cursor && firstList.period === '30d' && firstList.date === '2026-12-04');
     assert.deepEqual(fixture.calls.slice(beforeList), [firstList, firstList, firstList], '整理、自动读取失败和恢复只读取同一天的首页');
+    results.push({ feature: 'usage-list-polling', specimen, passed: true,
+      entry: specimen.directTab ? 'tab' : 'ranking-enter', reads: fixture.calls.length - beforeList });
+    if (specimen.directTab) {
+      const beforeReturn = fixture.calls.length;
+      await pane.getByRole('button', { name: '概览', exact: true }).click();
+      await refreshReady.waitFor();
+      if (mobile) await viewAll.tap();
+      else await viewAll.click();
+      await refreshReady.waitFor();
+      assert.ok(await threadsTab.evaluate(button => button !== document.activeElement && button.getAttribute('aria-current') === 'page'),
+        '点按排行查看全部后选中对话明细页签，不主动移焦到页签');
+      assert.deepEqual(fixture.calls.slice(beforeReturn), [overviewRequest, firstList], '返回概览再点按查看全部只各读一次，保留原选日');
+      results.push({ feature: 'usage-ranking-pointer', specimen, passed: true, entry: mobile ? 'tap' : 'click' });
+    }
     const listClearDate = pane.getByRole('button', { name: '查看整段时间', exact: true });
     await listClearDate.focus();
     const beforeHeldListClear = fixture.calls.length;
