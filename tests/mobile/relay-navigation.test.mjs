@@ -677,6 +677,39 @@ function retryFixture(t, url, pairedIds, overrides) {
   return { ...app, pageVisible };
 }
 
+test('非安全入口同时缺少 Service Worker 时优先提示 HTTPS，不读取账号', async t => {
+  const readAccount = t.mock.fn();
+  const app = retryFixture(t, 'http://mobile.example/', [], {
+    window: { isSecureContext: false }, navigator: {}, readAccount,
+  });
+  await app.initialize();
+  assert.match(app.accountError.value, /HTTPS/);
+  assert.doesNotMatch(app.accountError.value, /Service Worker/);
+  assert.equal(readAccount.mock.callCount(), 0);
+  assert.equal(app.loading.value, false);
+});
+
+for (const desktop of [false, true]) {
+  test(`HTTPS 下的${desktop ? '桌面工作区' : '普通网页'}缺少 Service Worker 时提示换用浏览器，恢复后可重试`, async t => {
+    const navigator = {};
+    const url = 'https://mobile.example/?desktop=current' + (desktop ? '&workspace=desktop&client=native' : '');
+    const app = retryFixture(t, url, ['current'], { navigator });
+    await app.initialize();
+    const message = desktop ? app.desktopPickerMessage.value : app.accountError.value;
+    assert.match(message, /Service Worker/);
+    assert.match(message, desktop ? /返回本机.*浏览器.*云端首页/ : /Safari.*Chrome.*打开此页/);
+    assert.doesNotMatch(message, /HTTPS/);
+    assert.equal(app.account.value, undefined);
+    assert.deepEqual(app.sessions, []);
+
+    navigator.serviceWorker = app.worker;
+    app.retryInitialization();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.accountError.value, '');
+    assert.deepEqual(app.sessions, [['current', '/api/session']]);
+  });
+}
+
 test('首访账号预取失败后，回前台与连续重试只读取一次新目录并预取一次会话', async t => {
   const retry = Promise.withResolvers();
   const readAccount = t.mock.fn(() => retry.promise);

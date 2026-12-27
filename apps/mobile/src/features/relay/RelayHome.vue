@@ -554,7 +554,12 @@ async function initialize(initialAccount?: Promise<AccountDirectory | undefined>
   loading.value = true;
   accountError.value = '';
   try {
-    if (!window.isSecureContext || !navigator.serviceWorker) throw new Error('请用 HTTPS 打开手机网页。');
+    if (!window.isSecureContext) throw new Error('请通过 HTTPS 打开云端网页。');
+    if (!navigator.serviceWorker) {
+      throw new Error(props.desktopWorkspace
+        ? '当前工作区无法使用 Service Worker。请返回本机，或用支持此功能的浏览器打开云端首页。'
+        : '当前浏览器无法使用 Service Worker。请用新版 Safari、Chrome 或 Edge 打开此页。');
+    }
     const current = await (initialAccount ?? readAccount());
     if (!current) {
       if (props.desktopWorkspace) throw new Error('电脑连接已过期，请返回本机重新选择。');
