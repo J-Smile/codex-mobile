@@ -630,12 +630,13 @@ const reviewedFile = computed(() => {
 const quoteSources = computed(() => [...draftText.value.matchAll(/^> (.+?) · 轮次 (\S+) · 记录 (\S+)\r?\n> ([^\r\n]*)/gm)]
   .map(([, label, turnId, rowId, excerpt]) => ({ label: label!, turnId: turnId!, rowId: rowId!, excerpt: excerpt! })));
 function showSource({ label, turnId, rowId, excerpt }: typeof quoteSources.value[number]) {
-  const item = turns.value.find(turn => turn.id === turnId)?.items.find(item => item.id === rowId);
+  const turn = findStreamEntry(turns.value, turnId);
+  const item = turn && findStreamEntry(turn.items, rowId);
   if (!item) { notice.value = '原记录已变化或尚未加载，草稿保留了原摘录。'; return; }
   if (item.type !== 'fileChange') { locateMessage(turnId, rowId); return; }
   const line = / · 原?第 (\d+) 行$/.exec(label);
   const path = line ? label.slice(0, line.index) : label;
-  if (!turnFileChanges([item]).some(file => file.path === path)) {
+  if (item.status !== 'completed' || !item.changes?.some((change: { path: string }) => change.path === path)) {
     notice.value = '未找到原文件记录，草稿保留了原摘录。';
     return;
   }

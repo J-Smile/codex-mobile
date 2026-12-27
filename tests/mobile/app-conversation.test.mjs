@@ -1106,20 +1106,41 @@ test('文件行引用在新轮输出时复用原轮审阅，更正时更新，�
   });
   let earlierReads = 0;
   let changeReads = 0;
+  let earlierItemReads = 0;
+  let lineCountReads = 0;
   const first = edit('B');
+  first.changes[0].additions = 2;
   app.turns.value = [
     { get id() { earlierReads++; return 'earlier'; }, status: 'completed', items: [edit('other')] },
-    { id: 'current', status: 'completed', items: [{ ...first, get changes() { changeReads++; return first.changes; } }, edit('A')] },
+    { id: 'current', status: 'completed', items: [
+      { ...first, get id() { earlierItemReads++; return 'B'; }, get changes() { changeReads++; return first.changes; } },
+      { ...edit('A'), status: 'inProgress' },
+    ] },
     { id: 'next', status: 'inProgress', items: [{ id: 'reply', type: 'agentMessage', text: '' }] },
   ];
   const quote = '> src/shared.ts · 原第 7 行 · 轮次 current · 记录 A\n> -A\n\n请保留原始值';
   app.draft.value = quote;
   app.showSource(app.quoteSources.value[0]);
+  assert.equal(app.reviewTarget.value, undefined, '原记录尚未完成，不能借同路径的 B 打开');
+  assert.equal(app.notice.value, '未找到原文件记录，草稿保留了原摘录。');
+  assert.equal(app.draft.value, quote);
+  app.notice.value = '';
+
+  const completed = edit('A');
+  completed.changes[0] = { ...completed.changes[0], get additions() { lineCountReads++; return 1; } };
+  app.applyUpdate({ connection: 'live', updates: [{ turnId: 'current', item: completed }] });
+  earlierReads = earlierItemReads = changeReads = lineCountReads = 0;
+  app.showSource(app.quoteSources.value[0]);
+  assert.equal(earlierReads, 0, '核对来源时复用轮次索引');
+  assert.equal(earlierItemReads, 0, '核对来源时复用原轮记录索引');
+  assert.equal(changeReads, 0, '核对来源只检查 A 的文件路径');
+  assert.equal(lineCountReads, 0, '核对路径不读取增删行数');
   assert.deepEqual(app.reviewTarget.value, {
     turnId: 'current', path, source: { itemId: 'A', number: 7, text: '-A' },
   });
   const reviewed = app.reviewedFile.value;
   assert.equal(reviewed.path, path);
+  assert.equal(reviewed.additions, 3, '实际打开后仍汇总同路径全部已完成记录');
   assert.deepEqual(ids(reviewed.items), ['B', 'A']);
   assert.ok(changeReads > 0);
   changeReads = 0;
