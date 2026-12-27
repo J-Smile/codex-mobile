@@ -31,7 +31,11 @@ const rowHeight = computed(() => {
   if (props.searchMode) return 52;
   return coarse.value ? 46 : 32;
 });
-const projectLabels = computed(() => new Map(props.projects.map(project => [project.projectId, project.label])));
+const projectLabels = computed(() => {
+  const labels = new Map<string, string>();
+  for (const project of props.projects) labels.set(project.projectId, project.label);
+  return labels;
+});
 const showProject = computed(() => props.searchMode || (!props.desktop && !props.project && !props.unassigned));
 const pinGroups = computed(() => {
   if (props.searchMode || props.archived) return;
