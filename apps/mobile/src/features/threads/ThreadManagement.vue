@@ -18,11 +18,15 @@ watchEffect(() => {
   target.value = props.thread;
   pendingText.value = props.pending;
 });
-const displayTitle = computed(() => target.value?.title || '未命名聊天');
+// 正文增量会替换整条聊天，面板只跟随可见字段的变化。
+const targetId = computed(() => target.value?.id);
+const archived = computed(() => !!target.value?.archived);
+const currentTitle = computed(() => target.value?.title);
+const displayTitle = computed(() => currentTitle.value || '未命名聊天');
 const draft = ref<string>();
 const title = computed({
-  get: () => draft.value ?? target.value?.title ?? '',
-  set: (value: string) => { draft.value = value === target.value?.title ? undefined : value; },
+  get: () => draft.value ?? currentTitle.value ?? '',
+  set: (value: string) => { draft.value = value === currentTitle.value ? undefined : value; },
 });
 const trimmedTitle = computed(() => title.value.trim());
 const composingTitle = ref(false);
@@ -38,7 +42,7 @@ const titleTooLong = computed(() => {
 const pinned = computed(() => typeof target.value?.pinnedIndex === 'number');
 // 通知可能在回执到达前切换聊天，同一聊天仍只允许一个管理请求。
 const pendingActions = shallowReactive(new Map<string, Action>());
-const busy = computed(() => target.value && pendingActions.get(target.value.id));
+const busy = computed(() => targetId.value === undefined ? null : pendingActions.get(targetId.value));
 const error = ref('');
 const feedback = ref<HTMLElement>();
 const confirmingDelete = ref(false);
@@ -46,8 +50,8 @@ const deleteButton = ref<HTMLButtonElement>();
 const cancelButton = ref<HTMLButtonElement>();
 let generation = 0;
 const canRename = computed(() => props.connected && props.capabilities.threadRename && !busy.value
-  && !composingTitle.value && title.value !== target.value?.title
-  && !!trimmedTitle.value && trimmedTitle.value !== target.value?.title && !titleTooLong.value);
+  && !composingTitle.value && title.value !== currentTitle.value
+  && !!trimmedTitle.value && trimmedTitle.value !== currentTitle.value && !titleTooLong.value);
 watch(() => props.open ? props.thread?.id : undefined, () => {
   generation++;
   if (props.open) resetForm();
@@ -126,20 +130,20 @@ async function apply(action: Action) {
     <section>
       <p class="management-title">{{ displayTitle }}</p>
       <header class="modal-heading"><h2 :id="titleId">管理聊天</h2><button type="button" class="icon-button" aria-label="关闭聊天管理" :disabled="!!busy" @click="emit('close')"><Close /></button></header>
-      <template v-if="target">
+      <template v-if="targetId !== undefined">
         <form v-if="capabilities.threadRename" class="thread-rename" @submit.prevent="apply('rename')">
           <label :for="titleId + '-title'">聊天名称</label>
-          <input :key="target.id" :id="titleId + '-title'" v-model="title" :disabled="!!busy" autocomplete="off"
+          <input :key="targetId" :id="titleId + '-title'" v-model="title" :disabled="!!busy" autocomplete="off"
             :aria-invalid="titleTooLong" :aria-describedby="titleTooLong ? titleId + '-limit' : undefined"
             @compositionstart="composingTitle = true" @compositionend="composingTitle = false" @change="composingTitle = false" />
           <button type="submit" class="text-button" :disabled="!canRename"><Loading v-if="busy === 'rename'" class="is-spin" />保存名称</button>
           <p v-if="titleTooLong" :id="titleId + '-limit'" class="error-text" role="status">聊天名称最多 {{ titleLimit }} 个字符，请缩短后保存。</p>
         </form>
-        <p v-if="pendingText && !target.archived" class="muted small" role="status">归档或删除前请核对，{{ pendingText }}。</p>
+        <p v-if="pendingText && !archived" class="muted small" role="status">归档或删除前请核对，{{ pendingText }}。</p>
         <div class="thread-actions">
           <button v-if="capabilities.threadReadState" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('read')"><span><ChatDotRound />标为未读并返回列表</span><Loading v-if="busy === 'read'" class="is-spin" /></button>
           <button v-if="capabilities.threadPin" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('pin')"><span><Top />{{ pinned ? '取消置顶' : '置顶聊天' }}</span><Loading v-if="busy === 'pin'" class="is-spin" /></button>
-          <button v-if="capabilities.threadArchive" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('archive')"><span><FolderOpened />{{ target.archived ? '恢复聊天' : '归档聊天' }}</span><Loading v-if="busy === 'archive'" class="is-spin" /></button>
+          <button v-if="capabilities.threadArchive" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('archive')"><span><FolderOpened />{{ archived ? '恢复聊天' : '归档聊天' }}</span><Loading v-if="busy === 'archive'" class="is-spin" /></button>
           <button v-if="capabilities.threadDelete && !confirmingDelete" ref="deleteButton" type="button" class="settings-row settings-action destructive" :disabled="!connected || !!busy" @click="setDeleteConfirmation(true)"><span><Delete />删除聊天</span></button>
         </div>
         <div v-if="confirmingDelete" class="thread-delete-confirm" role="group" aria-label="确认删除聊天" :aria-describedby="titleId + '-warning'">

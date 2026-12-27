@@ -37,8 +37,39 @@ function fixture(t, respond) {
   const view = { ...component, template: descriptor.template.content, setup: () => ({ ...app }),
     components: { NativeSheet: sheet, ChatDotRound: icon, Close: icon, Delete: icon,
       FolderOpened: icon, Loading: icon, Top: icon } };
-  return { props, calls, events, app, render: () => renderToString(vue.createSSRApp(view, props)) };
+  return { props, calls, events, app, view, render: () => renderToString(vue.createSSRApp(view, props)) };
 }
+
+test('正文更新只改变时间时不重绘管理内容，改名、归档和置顶仍分别更新', async t => {
+  const f = fixture(t);
+  let renders = 0;
+  // 在面板内读取真实模板插槽，只统计管理内容的渲染，不挂载原生对话框。
+  f.view.components.NativeSheet = {
+    inheritAttrs: false, emits: ['close', 'after-close'],
+    setup: (_, { slots }) => () => {
+      slots.default();
+      renders++;
+      return null;
+    },
+  };
+  const host = {};
+  const renderer = vue.createRenderer({ createComment: () => ({}), insert() {}, remove() {}, parentNode: () => host, nextSibling: () => null });
+  const page = renderer.createApp({ render: () => vue.h(f.view, { ...f.props }) });
+  page.mount(host);
+  t.after(() => page.unmount());
+  assert.equal(renders, 1);
+  for (const updatedAt of [1, 2]) {
+    f.props.thread = { ...f.props.thread, updatedAt };
+    await vue.nextTick();
+    assert.equal(renders, 1);
+  }
+  for (const change of [{ title: '新名称' }, { archived: true }, { pinnedIndex: 0 }]) {
+    const before = renders;
+    f.props.thread = { ...f.props.thread, ...change };
+    await vue.nextTick();
+    assert.equal(renders, before + 1);
+  }
+});
 
 test('从直达链接打开管理面板，详情到达前只可关闭，到达后按目标状态取消置顶', async t => {
   const result = { threadId: 'linked', pinned: false };
