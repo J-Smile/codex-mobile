@@ -684,7 +684,7 @@ impl Bridge {
                 200,
                 if let Some(source) = query.get("threadId").filter(|id| !id.is_empty()) {
                     json!({"projects":self.desktop.scoped_projects(source).await?})
-                } else if self.session.capabilities()["catalog"] == true {
+                } else if self.session.catalog_supported() {
                     json!({"projects":self.desktop.projects().await?})
                 } else {
                     json!({"projects":self.history.projects()?,"historyOnly":true,"capabilities":self.session.capabilities()})
@@ -793,7 +793,8 @@ impl Bridge {
                     .map(String::as_str)
                     .filter(|id| !id.is_empty())
             };
-            if archived || unassigned || self.session.capabilities()["catalog"] != true {
+            let catalog = self.session.catalog_supported();
+            if archived || unassigned || !catalog {
                 let mut page = self.history.navigation_catalog(
                     project_id,
                     search,
@@ -801,7 +802,7 @@ impl Bridge {
                     30,
                     archived,
                 )?;
-                page["historyOnly"] = json!(self.session.capabilities()["catalog"] != true);
+                page["historyOnly"] = json!(!catalog);
                 if !archived {
                     self.desktop.apply_catalog_status(&mut page).await?;
                 }
@@ -1188,7 +1189,7 @@ impl Bridge {
         }
     }
     async fn thread_list(self: &Arc<Self>, cursor: Option<&str>) -> Result<Value> {
-        if self.session.capabilities()["catalog"] != true {
+        if !self.session.catalog_supported() {
             let mut page = self.history.thread_list(cursor)?;
             page["historyOnly"] = json!(true);
             self.desktop.apply_catalog_status(&mut page).await?;
