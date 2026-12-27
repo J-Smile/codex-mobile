@@ -1217,6 +1217,18 @@ try {
         ], '归档目录继承历史项目，归档搜索只按名称订阅一次');
         await checkSearchReturn(page, archiveWindows[0], () => page.keyboard.press('Escape'));
         await page.locator('.navigation-search-launch:focus').waitFor();
+        const searchLaunch = page.locator('.navigation-search-launch');
+        await page.keyboard.press('Enter');
+        await archiveSearch.locator('input[type="search"]:focus').waitFor();
+        await archiveSearch.locator('.search-close').focus();
+        await checkSearchReturn(page, archiveWindows[0], () => page.keyboard.down('Enter'));
+        await page.locator('.navigation-search-launch:focus').waitFor();
+        await page.keyboard.down('Enter');
+        await page.keyboard.up('Enter');
+        assert.equal(await searchLaunch.getAttribute('aria-expanded'), 'false', '按住 Enter 关闭搜索后不会立即重开');
+        await page.keyboard.press('Enter');
+        await archiveSearch.locator('input[type="search"]:focus').waitFor();
+        await checkSearchReturn(page, archiveWindows[0], () => page.keyboard.press('Escape'));
         assert.equal(await page.locator('.project-filter').innerText(), '历史项目');
         await list.getByText('归档隔离聊天 457', { exact: true }).waitFor();
         const normalReturnStart = state.windows.length;
