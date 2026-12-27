@@ -10,13 +10,14 @@ import { preview } from '../fixtures/markdown-preview.mjs';
 import { previewFile } from '../../apps/mobile/src/features/conversation/preview/filePreview.ts';
 import { flushPendingMarkdown, markdownStreamRenderDelay } from '../../apps/mobile/src/features/conversation/preview/markdownRenderThrottle.ts';
 import { requestItem } from '../../apps/mobile/src/api.ts';
-import { quoteKey, useConversationHistory, useConversationItemDetail } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
+import { quoteKey, useConversationDisclosure, useConversationHistory, useConversationItemDetail } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 import { mergeStreamUpdate } from '../../apps/mobile/src/core/useThreadStream.ts';
 import * as presentation from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import * as subagentPresentation from '../../apps/mobile/src/features/conversation/subagentPresentation.ts';
 
-const compiled = Object.fromEntries(['ActivityGroup', 'ItemView', 'TurnView', 'FileChangeSummary'].map(name => {
-  const source = readFileSync(new URL('../../apps/mobile/src/features/conversation/' + name + '.vue', import.meta.url), 'utf8');
+const compiled = Object.fromEntries(['ActivityGroup', 'ItemView', 'TurnView', 'FileChangeSummary', 'CollapseMotion'].map(name => {
+  const directory = name === 'CollapseMotion' ? 'components' : 'features/conversation';
+  const source = readFileSync(new URL('../../apps/mobile/src/' + directory + '/' + name + '.vue', import.meta.url), 'utf8');
   const { descriptor } = parse(source);
   const id = name + '-connection-test';
   const script = compileScript(descriptor, { id });
@@ -28,7 +29,7 @@ const compiled = Object.fromEntries(['ActivityGroup', 'ItemView', 'TurnView', 'F
 }));
 
 function loadView(t, component, {
-  requestItem, copyText, runtime = vue, ResizeObserver = globalThis.ResizeObserver, useItemDetail = useConversationItemDetail,
+  requestItem, copyText, runtime = vue, ResizeObserver = globalThis.ResizeObserver, useItemDetail = useConversationItemDetail, useDisclosure = () => vue.ref(),
 }) {
   const previous = { matchMedia: globalThis.matchMedia, document: globalThis.document };
   globalThis.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
@@ -39,7 +40,9 @@ function loadView(t, component, {
     return { ...module.exports.default, render: module.exports.render };
   }
   function dependency(name) {
+    if (component === 'TurnView' && name === '../../components/CollapseMotion.vue') return { __esModule: true, default: load('CollapseMotion') };
     if (component === 'TurnView' || component === 'FileChangeSummary') {
+      if (name === './SubagentActivity.vue') return { __esModule: true, default: 'subagent-activity' };
       if (name === './ActivityGroup.vue') return { __esModule: true, default: load('ActivityGroup') };
       if (name === './ItemView.vue') return { __esModule: true, default: load('ItemView') };
       if (name === './ActivityIcon.vue') return { __esModule: true, default: 'activity-icon' };
@@ -50,7 +53,7 @@ function loadView(t, component, {
     if (name === './subagentPresentation') return subagentPresentation;
     if (name === './useConversationHistory') return {
       quoteKey,
-      useConversationDisclosure: () => vue.ref(),
+      useConversationDisclosure: useDisclosure,
       useConversationItemDetail: useItemDetail,
     };
     if (name === './preview/filePreview') return { previewFile };
@@ -317,7 +320,7 @@ function historyTurn(t, items, readItem = requestItem) {
   const measuring = new Set();
   let notify;
   const TurnView = loadView(t, 'TurnView', {
-    requestItem: readItem,
+    requestItem: readItem, useDisclosure: useConversationDisclosure,
     ResizeObserver: class {
       constructor(callback) { notify = entry => callback([entry], this); }
       observe(element) { measuring.add(element); }
@@ -339,7 +342,7 @@ function historyTurn(t, items, readItem = requestItem) {
           },
         },
       };
-      const element = {};
+      const element = type === 'div' ? { contains: () => false, getBoundingClientRect() {} } : {};
       elements[type]?.push(element);
       return element;
     },
@@ -634,6 +637,52 @@ test('历史长回复在宽度变化前后到齐，变宽时撤下旧占位，�
   assert.equal(style.contentVisibility, 'auto');
   t.mock.timers.tick(250);
   assert.equal(requests.length, 2);
+});
+
+test('运行组完成自动收起时暂停等待项换版读取，反向展开只取一次并保留在途结果', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests = mockItemRequests(t);
+  const wait = {
+    id: 'wait', type: 'collabAgentToolCall', tool: 'wait', status: 'inProgress',
+    receiverThreadIds: ['child'], detailsAvailable: true, detailVersion: 'v1',
+  };
+  const command = { id: 'cmd', type: 'commandExecution', command: 'pwd', status: 'inProgress' };
+  const finalWait = { ...wait, status: 'completed', detailVersion: 'v2' };
+  const { render, initialTurn, elements, loadedItem } = historyTurn(t, [finalWait, { ...command, status: 'completed' }]);
+  await render(true, 402, { ...initialTurn, status: 'inProgress', items: [wait, command] });
+  elements.summary[0].onClick({ preventDefault() {} });
+  await vue.nextTick();
+  t.mock.timers.tick(0);
+  await requests[0].respond({ item: { ...wait, prompt: '执行中' } });
+
+  await render(true);
+  const toggle = elements.button.find(node => node.class === 'activity-toggle');
+  assert.equal(toggle['aria-expanded'], false);
+  assert.deepEqual(elements.summary.map(node => node['aria-expanded']), [true, false]);
+  t.mock.timers.tick(50);
+  assert.deepEqual(requests.map(entry => entry.version), ['v1'], '外组已收起，内卡仍挂载时不取终态');
+
+  async function toggleGroup() {
+    toggle.onClick();
+    await vue.nextTick();
+  }
+  await toggleGroup();
+  await toggleGroup();
+  t.mock.timers.tick(50);
+  assert.equal(requests.length, 1, '反向展开后立即再收起会撤销排队的读取');
+  await toggleGroup();
+  t.mock.timers.tick(0);
+  assert.deepEqual(requests.map(entry => [entry.itemId, entry.version]), [['wait', 'v1'], ['wait', 'v2']]);
+  await toggleGroup();
+  await requests[1].respond({ item: { ...finalWait, prompt: '最终结果' } });
+  assert.equal(loadedItem('history', finalWait).prompt, '最终结果');
+
+  t.mock.timers.tick(320);
+  await vue.nextTick();
+  await toggleGroup();
+  t.mock.timers.tick(250);
+  assert.deepEqual(elements.summary.slice(2).map(node => node['aria-expanded']), [true, false], '退场结束后重挂仍保留内卡选择');
+  assert.equal(requests.length, 2, '重挂复用退场期间收到的同版详情');
 });
 
 test('历史快照补文件数后保留已展开活动和长回复，同版不重读，换版只取变化的详情', async t => {

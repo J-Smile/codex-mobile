@@ -46,7 +46,7 @@ const icon = computed(() => {
       </button>
       <CollapseMotion :id="contentId" :open="expanded" :focus-target="toggle">
         <div class="activity-items">
-          <ItemView v-for="row in rows" :key="row.key" :data-history-row="row.key" :item="row.item" :active="running && live && row.item.id === (activeItemId || latestRunning?.id)" :change-path="row.changePath" :thread-id="threadId" :theme="theme" :live="live" :streaming="running" @rendered="running && emit('rendered')" />
+          <ItemView v-for="row in rows" :key="row.key" :data-history-row="row.key" :item="row.item" :panel-hidden="!expanded" :active="running && live && row.item.id === (activeItemId || latestRunning?.id)" :change-path="row.changePath" :thread-id="threadId" :theme="theme" :live="live" :streaming="running" @rendered="running && emit('rendered')" />
         </div>
       </CollapseMotion>
     </template>
