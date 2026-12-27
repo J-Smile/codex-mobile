@@ -5,9 +5,9 @@ import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { computed, effectScope, reactive, ref, nextTick, watch } from 'vue';
 import { request, threadUrl } from '../../apps/mobile/src/api.ts';
-import { composeDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
+import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 import { useImageAttachments } from '../../apps/mobile/src/features/composer/useImageAttachments.ts';
-import { matchesGoal, useGoalDrafts } from '../../apps/mobile/src/features/goals/goals.ts';
+import { goalStatusLabels, matchesGoal, useGoalDrafts } from '../../apps/mobile/src/features/goals/goals.ts';
 import { goal, goalPanelFixture, settled } from '../fixtures/goal-panel.mjs';
 import { emptyOperations, submissionFixture } from '../fixtures/submission.mjs';
 
@@ -175,30 +175,35 @@ function goalCreationFixture(t, respond, { storage = new Map(), pending = [], op
   submissions.operationsReady.value = true;
   const { scope, recoveredCreations, calls } = submissions;
   const selectedId = ref('');
+  const selectedThread = ref(null);
   const newChat = ref(true);
   const drafts = reactive({ 'new:project': '原草稿' });
   const clear = t.mock.fn();
   const createdThread = scope.run(() => useCreatedThread(submissions, () => selectedId.value, () => true, () => true));
   const bindings = {
-    watch, recoveredCreations, submissions, request, threadUrl, createdThread, matchesGoal, goalDrafts, composeDraftContext,
-    capabilities: ref({ goals: true }), selectedThread: ref(null), newChat, selectedId, computed,
-    drafts, draftEdits: new Map(), draftParts: ref({ contexts: [] }),
+    watch, recoveredCreations, submissions, request, threadUrl, createdThread, matchesGoal, goalDrafts, goalStatusLabels,
+    capabilities: ref({ goals: true }), selectedThread, newChat, selectedId, computed,
+    drafts, draftEdits: new Map(), composeDraftContext, splitDraftContext,
+    shortcuts: { consume: () => false }, closeContext() {},
     modelSelection: ref({}), modelDrafts: {}, creationSource: ref('source'), selectedProjectId: ref('project'),
     attachments: { readyImages: () => [], clear },
     normalProjectId: ref('project'), archivedCatalog: ref(false), returnToSearch: ref(false), search: ref(''),
     firstTurnPending: createdThread.firstTurnPending, refreshCatalog() {},
-    openThread(thread) { selectedId.value = thread.id; newChat.value = false; },
+    projects: ref([{ projectId: 'project' }]), updateCatalogThread: t.mock.fn(),
+    openThread(thread) { newChat.value = false; selectedId.value = thread.id; selectedThread.value = thread; },
   };
-  const functions = ['createGoal', 'captureDraft', 'clearSubmittedDraft', 'submitNewChat', 'applyGoal', 'markDraftEdited', 'restoreCreation'];
+  const functions = ['createGoal', 'captureDraft', 'clearSubmittedDraft', 'submitNewChat', 'applyGoal', 'markDraftEdited',
+    'restoreCreation', 'insertContext', 'updateThread', 'threadProjectId'];
+  const fields = ['draftKey', 'draft', 'draftParts', 'draftText', 'goalSummary'];
   const source = ast.statements.filter(node => ts.isFunctionDeclaration(node) && functions.includes(node.name?.text)
-    || ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => ['draftKey', 'draft'].includes(entry.name.getText(ast)))
+    || ts.isVariableStatement(node) && node.declarationList.declarations.some(entry => fields.includes(entry.name.getText(ast)))
     || ts.isExpressionStatement(node) && node.getText(ast).startsWith('watch(recoveredCreations,'))
     .map(node => node.getText(ast)).join('\n');
   const code = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
   const app = scope.run(() => new Function(...Object.keys(bindings),
-    code + ';return { createGoal, applyGoal, draft, draftKey, restoreCreation, markDraftEdited };')(...Object.values(bindings)));
+    code + ';return { createGoal, applyGoal, draft, draftKey, draftText, insertContext, goalSummary, restoreCreation, markDraftEdited };')(...Object.values(bindings)));
   return { ...app, scope, attachments: bindings.attachments, loadOperations: submissions.loadOperations,
-    newChat, selectedId, selectedProjectId: bindings.selectedProjectId,
+    newChat, selectedId, selectedProjectId: bindings.selectedProjectId, updateCatalogThread: bindings.updateCatalogThread,
     drafts, clear, calls, goalDrafts, createdThread, recoveredCreations, storage };
 }
 
@@ -342,16 +347,18 @@ test('目标草稿绑定和完成的持久化失败保持键与存储一致，�
   assert.equal(clear.mock.callCount(), 1);
 });
 
-function openGoalPanel(t, f) {
-  return goalPanelFixture(t, (url, options) => request(url, options), {
+function openGoalPanel(t, f, respond = (url, options) => request(url, options)) {
+  return goalPanelFixture(t, respond, {
     threadId: f.selectedId, createGoal: f.createGoal, waitingForTurn: f.createdThread.firstTurnPending,
-    initialObjective: f.draft, pendingGoal: computed(() => f.goalDrafts.entries[f.draftKey.value]?.input),
+    // 面板打开时，initial-objective 和输入框都读取页面的 draftParts.text。
+    initialObjective: f.draftText, pendingGoal: computed(() => f.goalDrafts.entries[f.draftKey.value]?.input),
   }, f.applyGoal);
 }
 
 async function submitGoalFromPanel(t, f, input) {
   const panel = openGoalPanel(t, f);
   await settled();
+  const initialObjective = panel.app.objective.value;
   panel.app.objective.value = input.objective;
   panel.app.tokenBudget.value = String(input.tokenBudget);
   const saving = panel.app.save();
@@ -359,8 +366,45 @@ async function submitGoalFromPanel(t, f, input) {
   assert.equal(panel.props.waitingForTurn, true);
   assert.deepEqual(f.calls.map(call => [call.method, call.url]), [['GET', '/api/goal-service'], ['POST', '/api/threads']]);
   const saved = { created: { requestId: f.calls[1].body.requestId, input } };
-  return { panel, saving, saved };
+  return { panel, saving, saved, initialObjective };
 }
+
+test('带引用建聊只预填正文，首轮提示保留引用，目标确认后更新当前聊天摘要和目录', async t => {
+  const input = { objective: '对照讨论检查改动', tokenBudget: 7000 };
+  const current = goal('active', { threadId: 'created', ...input });
+  const f = goalCreationFixture(t, call => call.method === 'POST'
+    ? { threadId: 'created', firstTurnAccepted: false } : { goal: current });
+  const file = '[入口](</src/index.ts>)';
+  const chat = '[讨论](codex://threads/review)';
+  f.insertContext(file);
+  f.insertContext(chat);
+  f.draftText.value = '检查这两处引用';
+  const { panel, saving, saved, initialObjective } = await submitGoalFromPanel(t, f, input);
+  assert.equal(initialObjective, '检查这两处引用');
+  assert.equal(f.calls[1].body.prompt, `${file}\n${chat}\n\n请准备完成以下目标，等我设置目标与预算后再开始：\n${input.objective}`);
+  assert.equal(f.drafts['new:project'], `${file}\n${chat}\n\n检查这两处引用`);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, saved);
+  assert.equal(f.goalSummary.value, undefined);
+  assert.equal(f.updateCatalogThread.mock.callCount(), 0);
+
+  f.createdThread.observe({ thread: { id: 'created' }, connection: 'live', firstTurnPending: false, capabilities: { goals: true } });
+  await saving;
+  assert.deepEqual(f.calls.slice(2), [
+    { method: 'PATCH', url: '/api/threads/created/goal', body: { ...input, status: 'active' } },
+  ]);
+  assert.deepEqual(panel.events, [['close']]);
+  assert.deepEqual(useGoalDrafts('test-desktop').entries, {});
+  assert.equal(f.drafts['new:project'], '');
+  assert.equal(f.clear.mock.callCount(), 1);
+  assert.deepEqual(f.goalSummary.value, { objective: input.objective, detail: '进行中 · 1,234 Token / 7,000' });
+  assert.deepEqual(f.updateCatalogThread.mock.calls.map(call => call.arguments[0]), [
+    { id: 'created', title: '新对话', projectId: 'project', goal: current, completedGoal: undefined },
+  ]);
+
+  f.applyGoal({ threadId: 'other', goal: goal('paused', { threadId: 'other' }) });
+  assert.equal(f.goalSummary.value.objective, input.objective);
+  assert.equal(f.updateCatalogThread.mock.callCount(), 1);
+});
 
 test('建聊回执绑定失败，首轮确认前刷新后按原编号恢复草稿，查看原聊天只补写目标', async t => {
   const input = { objective: '刷新后继续设置', tokenBudget: 7000 };
@@ -600,15 +644,11 @@ for (const leave of ['switch', 'reopen']) test('首轮超时后的目标回读�
     if (call.method === 'GET') return { goal: null };
     return { goal: original };
   });
-  const panel = goalPanelFixture(t, url => {
+  const panel = openGoalPanel(t, f, url => {
     if (url === '/api/goal-service') return { ready: true };
     goalReads++;
     return goalReads === 1 ? oldRead.promise : { goal: null, completedGoal: null };
-  }, {
-    threadId: f.selectedId, createGoal: f.createGoal, initialObjective: f.draft,
-    pendingGoal: computed(() => f.goalDrafts.entries[f.draftKey.value]?.input),
-    waitingForTurn: f.createdThread.firstTurnPending,
-  }, f.applyGoal);
+  });
   await settled();
   panel.app.objective.value = input.objective;
   panel.app.tokenBudget.value = String(input.tokenBudget);
