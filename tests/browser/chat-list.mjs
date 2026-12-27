@@ -953,15 +953,32 @@ try {
       const after = await page.locator('#md-list-answer').textContent();
       if (desktop) {
         assert.notEqual(after, before, '侧栏收起不停止可见正文');
+        const assertVisibleCollapseSidebar = async message => {
+          assert.ok(await collapseSidebar.evaluate(button => {
+            const rect = button.getBoundingClientRect();
+            const pane = button.closest('.navigation-content').getBoundingClientRect();
+            return button === document.activeElement && rect.top >= Math.max(0, pane.top) && rect.bottom <= Math.min(innerHeight, pane.bottom)
+              && rect.left >= Math.max(0, pane.left) && rect.right <= Math.min(innerWidth, pane.right)
+              && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+          }), message);
+        };
         await page.getByRole('button', { name: '展开对话列表', exact: true }).click();
-        assert.ok(await collapseSidebar.evaluate(button => {
-          const rect = button.getBoundingClientRect();
-          const pane = button.closest('.navigation-content').getBoundingClientRect();
-          return button === document.activeElement && rect.top >= Math.max(0, pane.top) && rect.bottom <= Math.min(innerHeight, pane.bottom)
-            && rect.left >= Math.max(0, pane.left) && rect.right <= Math.min(innerWidth, pane.right)
-            && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
-        }), '重新展开后收起按钮持焦、完整可见且能点中');
+        await assertVisibleCollapseSidebar('重新展开后收起按钮持焦、完整可见且能点中');
         assert.equal(await list.evaluate(element => element.scrollTop), 32, '回焦不移动目录内的聊天行');
+        const expandSidebar = page.getByRole('button', { name: '展开对话列表', exact: true });
+        await collapseSidebar.click();
+        await expandSidebar.waitFor();
+        await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '展开对话列表');
+        const beforeHeldExpand = await page.locator('#md-list-answer').textContent();
+        await page.keyboard.down('Enter');
+        await collapseSidebar.waitFor();
+        await assertVisibleCollapseSidebar('按住 Enter 展开后收起按钮持焦、完整可见且能点中');
+        await page.keyboard.down('Enter');
+        await page.keyboard.up('Enter');
+        assert.equal(await page.locator('.navigation-pane').isVisible(), true, '按住 Enter 的重复键不会反向收起对话列表');
+        assert.ok(await collapseSidebar.evaluate(button => button === document.activeElement), '重复键后焦点仍在收起对话列表');
+        assert.equal(await list.evaluate(element => element.scrollTop), 32, '重复键后保留目录内的聊天位置');
+        await page.waitForFunction(previous => document.querySelector('#md-list-answer')?.textContent !== previous, beforeHeldExpand);
         await page.setViewportSize(viewport);
       } else {
         assert.equal(after, before, '返回列表后隐藏正文不继续更新');
