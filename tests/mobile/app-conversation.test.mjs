@@ -8,7 +8,7 @@ import { setImmediate } from 'node:timers/promises';
 import ts from 'typescript';
 import { computed, createRenderer, effectScope, h, isReactive, nextTick, onScopeDispose, reactive, ref, shallowRef, toRaw, watch } from 'vue';
 import { threadUrl } from '../../apps/mobile/src/api.ts';
-import { mergeStreamUpdate, useThreadStream } from '../../apps/mobile/src/core/useThreadStream.ts';
+import { findStreamEntry, mergeStreamUpdate, useThreadStream } from '../../apps/mobile/src/core/useThreadStream.ts';
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
 import { threadActive } from '../../apps/mobile/src/features/threads/useThreadCatalog.ts';
 import { InteractionReplyState } from '../../apps/mobile/src/features/conversation/interactions.ts';
@@ -194,7 +194,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
     readRetryMessages: () => [], persistRetryMessages() {}, ApiError: class ApiError extends Error {},
     ...state, useCreatedThread, captureReadingPlace,
     restoreReadingPlace: (...args) => { restoreCalls.push(args); return restoreReadingPlace(...args); },
-    request, computed, reactive, ref, shallowRef, nextTick, watch, threadUrl, mergeStreamUpdate,
+    request, computed, reactive, ref, shallowRef, nextTick, watch, threadUrl, findStreamEntry, mergeStreamUpdate,
     normalCatalog: catalog(state.threads), subagentTargets, emit() {},
     requestAnimationFrame: callback => { void nextTick(callback); return 1; },
     cancelAnimationFrame() {},
@@ -4882,6 +4882,30 @@ test('目标条目稳定移除后回到幸存轮次，重复恢复不再次定�
   app.restoreHistoryAnchor();
   app.restoreHistoryAnchor();
   assert.equal(app.restoreCalls.length, after, '同一尺寸和内容不重复执行阅读定位');
+});
+
+test('流式重排定位复用已有索引，仍等待当前详情，重复条目按首个匹配定位', t => {
+  const app = fixture(t, assert.fail);
+  let reads = 0;
+  const history = Array.from({ length: 1000 }, (_, i) => ({ get id() { reads++; return 'old-' + i; }, items: [] }));
+  const items = Array.from({ length: 1000 }, (_, i) => ({ get id() { reads++; return 'item-' + i; }, type: 'commandExecution' }));
+  const body = { id: 'body', type: 'agentMessage', text: '预览', detailsAvailable: true, deferredBody: true };
+  const tail = { id: 'tail', type: 'agentMessage', text: '' };
+  const append = { connection: 'live', textAppends: [{ turnId: 'active', itemId: tail.id, offset: 0, text: '新回复' }] };
+  const active = { id: 'active', status: 'inProgress', items: [...items, body, tail] };
+  app.turns.value = mergeStreamUpdate([...history, active], append);
+  const row = {};
+  const turn = { querySelector: () => row };
+  const place = { turnId: 'active', rowId: 'body' };
+  reads = 0;
+  assert.equal(app.resolveReadingPlace(turn, place), 'pending');
+  app.detailReady.add(JSON.stringify([app.selectedId.value, body.id]));
+  assert.deepEqual(app.resolveReadingPlace(turn, place), { turn, row });
+  assert.equal(reads, 0, '排版前后都不应再扫描旧轮次和旧条目');
+
+  app.detailReady.clear();
+  app.turns.value = mergeStreamUpdate([{ ...active, items: [body, { ...body, deferredBody: false }, tail] }], append);
+  assert.equal(app.resolveReadingPlace(turn, place), 'pending', '同 ID 后一项不能掩盖首项仍在等详情');
 });
 
 test('已恢复的正文在同尺寸排版帧只核对轮次节点，重排时仍重新定位', async t => {

@@ -48,7 +48,7 @@ import {
   type ConversationFrame, type ConversationReadingPlace, type ConversationReadingTarget,
 } from './features/conversation/useConversationHistory';
 import { useNotifications } from './features/settings/useNotifications';
-import { mergeStreamUpdate, useThreadStream } from './core/useThreadStream';
+import { findStreamEntry, mergeStreamUpdate, useThreadStream } from './core/useThreadStream';
 import { threadActive, useThreadCatalog, type ThreadCatalog } from './features/threads/useThreadCatalog';
 import { useAppUpdate } from './useAppUpdate';
 import { navigateDesktopHost } from './desktopHost';
@@ -1503,7 +1503,7 @@ function resolveReadingPlace(
   if (turn && !rowId) return { turn, row: null };
   // 末页合并后仍持有请求锁，此时已能按更新后的正文判断轮次是否缺失。
   if (!turn && loadingHistory.value) return 'pending';
-  const dataTurn = turns.value.find(entry => entry.id === turnId);
+  const dataTurn = findStreamEntry(turns.value, turnId);
   if (!turn) {
     if (!dataTurn) return 'missing';
     if (dataTurn.itemsPartial || dataTurn.status !== 'completed' || dataTurn.plan?.steps.length || dataTurn.modelReroute) return 'pending';
@@ -1516,7 +1516,7 @@ function resolveReadingPlace(
   // 合组后的旧摘要键不再代表稳定的正文行，优先回到仍存在的轮次。
   if (!row && groupedPrefix) return { turn, row };
   const itemId = groupedPrefix ? rowId.slice(groupedPrefix.length) : rowId;
-  const item = dataTurn.items.find(entry => entry.id === itemId);
+  const item = findStreamEntry(dataTurn.items, itemId);
   if (item?.detailsAvailable && (item.deferredText || item.deferredBody)
     && conversationHistory.loadedItem(selectedId.value, item) === item) return 'pending';
   if (!row && dataTurn.itemsPartial) return 'pending';

@@ -6,8 +6,25 @@ import { desktopEvents } from '../desktopEvents.ts';
 
 export class StreamBaselineError extends Error {}
 
-const turnPositions = new WeakMap<Turn[], Map<string, number>>();
-const itemPositions = new WeakMap<ThreadItem[], Map<string, number>>();
+type StreamEntry = Turn | ThreadItem;
+const positionsByList = new WeakMap<StreamEntry[], Map<string, number>>();
+
+function indexEntries(entries: StreamEntry[]) {
+  let positions = positionsByList.get(entries);
+  if (!positions) {
+    positions = new Map(entries.map((entry, index) => [entry.id, index]));
+    positionsByList.set(entries, positions);
+  }
+  return positions;
+}
+
+export function findStreamEntry<T extends StreamEntry>(entries: T[], id: string) {
+  // 恢复读处只借用紧凑增量已有的索引。未建表或同 ID 有多个条目时仍取首个匹配项。
+  const positions = positionsByList.get(toRaw(entries));
+  if (positions?.size !== entries.length) return entries.find(entry => entry.id === id);
+  const index = positions.get(id);
+  return index === undefined ? undefined : entries[index];
+}
 
 function appendText(item: ThreadItem | undefined, offset: number, text: string): ThreadItem {
   const deferred = item?.deferredText;
@@ -20,8 +37,7 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
   if (!update.turns) {
     if (!update.updates?.length && !update.textAppends?.length) return turns;
     const source = toRaw(turns);
-    const positions = turnPositions.get(source) ?? new Map(source.map((turn, index) => [turn.id, index]));
-    turnPositions.set(source, positions);
+    const positions = indexEntries(source);
     const result = source.slice();
     const changed = new Set<number>();
     function updateItem(turnId: string, itemId: string, replace: (item: ThreadItem) => ThreadItem) {
@@ -29,25 +45,21 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
       const turn = position === undefined ? undefined : result[position];
       if (!turn || position === undefined) throw new StreamBaselineError('消息已变化，正在重新同步…');
       const items = toRaw(turn.items);
-      let indexes = itemPositions.get(items);
-      if (!indexes) {
-        indexes = new Map(items.map((item, index) => [item.id, index]));
-        itemPositions.set(items, indexes);
-      }
+      const indexes = indexEntries(items);
       const index = indexes.get(itemId);
       if (index === undefined) {
         throw new StreamBaselineError('消息已变化，正在重新同步…');
       }
       if (!changed.has(position)) {
         result[position] = { ...turn, items: items.slice() };
-        itemPositions.set(result[position]!.items, indexes);
+        positionsByList.set(result[position]!.items, indexes);
         changed.add(position);
       }
       result[position]!.items[index] = replace(items[index]!);
     }
     for (const { turnId, item } of update.updates || []) updateItem(turnId, item.id, () => item);
     for (const append of update.textAppends || []) updateItem(append.turnId, append.itemId, item => appendText(item, append.offset, append.text));
-    turnPositions.set(result, positions);
+    positionsByList.set(result, positions);
     return result;
   }
   const values = new Map(turns.map((turn) => [turn.id, turn]));
@@ -68,7 +80,7 @@ export function mergeStreamUpdate(turns: Turn[], update: StreamUpdate): Turn[] {
     const sameMeta = current && Object.entries(meta).every(([key, value]) => current[key as keyof Turn] === value);
     // 紧凑增量已记录条目位置。仅状态变化时，完整顺序须逐项相同，部分窗口须恰好对齐末尾。
     if (current && !changes.has(meta.id) && itemOrder.length) {
-      const positions = itemPositions.get(toRaw(current.items));
+      const positions = positionsByList.get(toRaw(current.items));
       const start = current.items.length - itemOrder.length;
       if (positions?.size === current.items.length && (start === 0 || (meta.itemsPartial && start > 0))
         && itemOrder.every((id, index) => positions.get(id) === start + index)) {
