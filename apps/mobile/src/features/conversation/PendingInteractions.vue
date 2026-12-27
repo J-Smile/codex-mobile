@@ -4,7 +4,7 @@ import { ArrowDown, ArrowLeft, ArrowRight, ChatDotRound, Check, Close, EditPen, 
 import { request, threadUrl } from '../../api';
 import CollapseMotion from '../../components/CollapseMotion.vue';
 import type PlainTextInput from '../composer/PlainTextInput.vue';
-import { InteractionReplyState, questionAnswers, replyQuestions, type InteractionAuthority, type InteractionDraft, type InteractionField, type PendingInteraction } from './interactions';
+import { InteractionReplyState, questionAnswer, questionAnswers, replyQuestions, type InteractionAuthority, type InteractionDraft, type InteractionField, type PendingInteraction } from './interactions';
 
 const props = defineProps<{ threadId: string; interactions: PendingInteraction[]; state?: InteractionReplyState; ready?: InteractionAuthority; disabled?: boolean; unavailableReason?: string; checkingLabel?: string; desktopSupported?: boolean; compact?: boolean; keyboardOpen?: boolean; composer?: Pick<InstanceType<typeof PlainTextInput>, 'isEditing' | 'captureFocus'> }>();
 const emit = defineEmits<{ desktop: []; state: [value: { expanded: boolean; pending: boolean }] }>();
@@ -79,7 +79,11 @@ watch([responseBody, replyNotice, minimized, () => draft.value?.busy], ([body, n
   if (props.disabled && !body.closest('[inert]')) body.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
 }, { flush: 'post' });
 const deliveryLabel = computed(() => draft.value?.deliveryStatus === 'dispatching' ? '回复正在提交' : '回复结果待确认');
-const currentAnswered = computed(() => !!(entry.value && draft.value && question.value && questionAnswers(entry.value, draft.value)[question.value.id]?.length));
+const currentAnswered = computed(() => {
+  const current = question.value;
+  const currentDraft = draft.value;
+  return !!(current && currentDraft && !currentDraft.skipped[current.id] && questionAnswer(current, currentDraft));
+});
 const lastQuestion = computed(() => (draft.value?.step || 0) >= questions.value.length - 1);
 watch([active, minimized, () => props.disabled, () => draft.value?.deliveryStatus, () => draft.value?.busy], ([current, closed, disabled, delivery], [previous, wasClosed, wasDisabled, priorDelivery]) => {
   if (!current || closed) replying.value = false;

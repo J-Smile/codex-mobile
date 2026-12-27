@@ -1089,6 +1089,9 @@ test('回到已跳过题改为自填，空白不能前进，填写后只发送�
   app.draft.value.text.details = '已写好的补充';
   app.customInput();
   await app.changeQuestion(0);
+  const details = app.draft.value.text.details;
+  const readDetails = t.mock.fn(() => details);
+  Object.defineProperty(app.draft.value.text, 'details', { get: readDetails });
   app.draft.value.text.choice = '   ';
   app.customInput();
   app.advance();
@@ -1099,6 +1102,8 @@ test('回到已跳过题改为自填，空白不能前进，填写后只发送�
 
   app.draft.value.text.choice = '  手动确认  ';
   app.customInput();
+  assert.equal(app.currentAnswered.value, true);
+  assert.equal(readDetails.mock.callCount(), 0, '当前题从空白改为有效回复时不读取下一题的答案');
   app.advance();
   await settled();
   assert.equal(app.question.value.id, 'details');

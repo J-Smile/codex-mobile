@@ -73,10 +73,14 @@ export function replyQuestions(entry: PendingInteraction) {
   return (entry.questions || []).filter(question => question.deliveryStatus !== 'accepted');
 }
 
+export function questionAnswer(question: InteractionQuestion, draft: InteractionDraft) {
+  const choice = draft.choices[question.id];
+  return choice !== undefined && choice >= 0 ? question.options[choice]?.label : draft.text[question.id]?.trim();
+}
+
 export function questionAnswers(entry: PendingInteraction, draft: InteractionDraft) {
   return Object.fromEntries(replyQuestions(entry).filter(question => !draft.skipped[question.id]).map((question) => {
-    const choice = draft.choices[question.id];
-    const answer = choice !== undefined && choice >= 0 ? question.options[choice]?.label : draft.text[question.id]?.trim();
+    const answer = questionAnswer(question, draft);
     return [question.id, answer ? [answer] : []];
   }));
 }
