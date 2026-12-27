@@ -26,19 +26,27 @@ let rowsByTurn = new WeakMap<Turn, ComputedRef<NavigationRows>>();
 let questionTextByContent = new WeakMap<unknown[], string>();
 const rows = computed<NavigationRows>(previous => {
   if (!props.desktop && !open.value) return [];
-  const list = props.turns.flatMap(turn => {
+  const list: NavigationRows = [];
+  let unchanged = true;
+  for (const turn of props.turns) {
     let messages = rowsByTurn.get(turn);
     if (!messages) {
       messages = computed(() => navigationMessages([turn], includeReplies.value, props.resolve, questionTextByContent));
       rowsByTurn.set(turn, messages);
     }
-    return messages.value;
-  });
-  // 只看提问时，流式回复不应刷新桌面刻度。
-  return !includeReplies.value && previous?.length === list.length && list.every((row, index) => {
-    const before = previous[index]!;
-    return row === before || (before.own && row.turnId === before.turnId && row.rowId === before.rowId && row.text === before.text);
-  }) ? previous : list;
+    // 追加会替换整轮，保留同位置未变的行，继续复用命中和未命中的匹配结果。
+    for (const row of messages.value) {
+      const before = previous?.[list.length];
+      if (row === before || (before && row.turnId === before.turnId && row.rowId === before.rowId
+        && row.own === before.own && row.text === before.text)) {
+        list.push(before);
+      } else {
+        list.push(row);
+        unchanged = false;
+      }
+    }
+  }
+  return unchanged && previous?.length === list.length ? previous : list;
 });
 const prompts = computed<NavigationRows>(previous => {
   if (!props.desktop) return [];

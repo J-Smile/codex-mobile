@@ -268,6 +268,39 @@ test('切到我的提问后只查提问，关闭时释放桌面刻度仍在使�
   assert.deepEqual(reads, ['q']);
 });
 
+test('全部正文同轮连续追加时只匹配变化的回复，保留长提问和已结束回复的命中与未命中', async t => {
+  const { props, nav, events } = fixture(t);
+  const question = { id: 'q', type: 'userMessage', content: [{ type: 'text', text: '甲'.repeat(6000) + 'Key' }] };
+  const done = { id: 'done', type: 'agentMessage', text: 'KEY 已核对' };
+  const miss = { id: 'miss', type: 'agentMessage', text: '未命中'.repeat(2000) };
+  const turn = text => ({ id: 'live', status: 'inProgress', items: [
+    question, done, miss, { id: 'stream', type: 'agentMessage', text },
+  ] });
+  props.turns = [turn('正')];
+  await nav.find();
+  nav.query.value = 'key';
+  await vue.nextTick();
+  const original = nav.results.value;
+  assert.deepEqual(original.map(row => row.match), ['KEY', 'Key']);
+
+  for (const text of ['正在', '正在生成', '正在生成回复']) {
+    props.turns = [turn(text)];
+    // 先求出本轮行，再记录匹配读取，排除复用前的原文比较。
+    const reads = trackTextReads(nav, 'live');
+    await vue.nextTick();
+    assert.equal(nav.results.value, original);
+    assert.deepEqual(reads, ['stream']);
+  }
+
+  props.turns = [turn('正在生成回复 key')];
+  await vue.nextTick();
+  assert.deepEqual(nav.results.value.map(row => row.rowId), ['stream', 'done', 'q']);
+  assert.equal(nav.results.value[1], original[0]);
+  assert.equal(nav.results.value[2], original[1]);
+  nav.keys({ key: 'Enter', preventDefault() {} });
+  assert.deepEqual(events, [['locate', 'live', 'done']]);
+});
+
 test('流式尾轮未命中时保留结果列表，命中后只增加新摘录，换词或补齐旧详情重新匹配', async t => {
   const { props, nav, details } = fixture(t);
   const old = { id: 'old', items: [message('a'), message('b')] };
