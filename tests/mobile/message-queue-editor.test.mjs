@@ -1353,6 +1353,52 @@ test('撤权换版不能采用新引用，权限恢复后键盘确认保留正�
   assert.deepEqual(editRequests(edit), [['a', '[新引用](codex://threads/new)\n\n本地正文', 'r2']]);
 });
 
+function keyboardEvent(repeat = false) {
+  return {
+    key: 'Enter', repeat, isComposing: false, keyCode: 13, defaultPrevented: false,
+    preventDefault() { this.defaultPrevented = true; },
+  };
+}
+
+test('行内和更多菜单按 Enter 打开队列编辑时不误换行，松键落在外部也不锁住下次连续换行', async t => {
+  assert.match(source, /<button[^>]*title="编辑消息"[^>]*@keydown\.enter="trackEditorEnter" @click="edit\(message\)"/);
+  assert.match(source, /<button[^>]*role="menuitem"[^>]*@keydown\.enter="trackEditorEnter" @click="edit\(menuRow\)"/);
+  assert.match(source, /<Teleport to="body">\s*<div ref="menu"[^>]*@keydown="menuKeys"[^>]*@keyup\.enter="releaseEditorEnter"/);
+  assert.match(source, /<form[^>]*@keyup\.enter="releaseEditorEnter"/);
+  assert.match(source, /<textarea ref="editor"[^>]*autofocus\s+@keydown\.enter="preserveCopySelection"/);
+
+  for (const { desktop, fromMenu } of [{ desktop: true, fromMenu: false }, { desktop: false, fromMenu: true }]) {
+    const app = setupQueue(t, vue.reactive({
+      desktop, capabilities: { queueEdit: true },
+      queue: { revision: 'r1', messages: [{ id: 'a', prompt: '行内稿' }, { id: 'b', prompt: '菜单稿' }] },
+    }));
+    if (fromMenu) {
+      app.openMenu('b', { currentTarget: {} });
+      await vue.nextTick();
+    }
+    const first = keyboardEvent();
+    app.trackEditorEnter(first);
+    assert.equal(first.defaultPrevented, false);
+    app.edit(fromMenu ? app.menuRow.value : app.rows.value[0]);
+    const focus = t.mock.fn();
+    app.editor.value = { focus };
+    await setImmediate();
+    assert.equal(app.editing.value.prompt, fromMenu ? '菜单稿' : '行内稿');
+    assert.equal(focus.mock.callCount(), desktop ? 1 : 0, '桌面主动聚焦，手机由面板处理 autofocus');
+
+    function prevented(event) {
+      app.preserveCopySelection(event);
+      return event.defaultPrevented;
+    }
+    assert.equal(prevented({ ...keyboardEvent(true), isComposing: true }), false);
+    assert.equal(prevented({ ...keyboardEvent(true), keyCode: 229 }), false);
+    assert.equal(prevented(keyboardEvent(true)), true, '打开编辑框的同一次 Enter 不写入正文');
+    if (!fromMenu) app.releaseEditorEnter(keyboardEvent());
+    assert.equal(prevented(keyboardEvent()), false, '正文主动按下 Enter 可以换行');
+    assert.equal(prevented(keyboardEvent(true)), false, '未收到旧按键的 keyup 也能连续换行');
+  }
+});
+
 test('键盘确认保留输入时只拦截原 Enter 的正文重复键，松开后允许主动换行', async t => {
   assert.match(source, /@keydown.enter="trackEditorEnter" @click="keepEditing"/);
   assert.match(source, /@keyup.enter="releaseEditorEnter"/);
@@ -1372,11 +1418,6 @@ test('键盘确认保留输入时只拦截原 Enter 的正文重复键，松开�
     setSelectionRange() {},
   });
   app.editor.value = field;
-  const keyboardEvent = (repeat = false) => ({
-    key: 'Enter', repeat, isComposing: false, keyCode: 13, defaultPrevented: false,
-    preventDefault() { this.defaultPrevented = true; },
-  });
-
   const first = keyboardEvent();
   app.trackEditorEnter(first);
   assert.equal(first.defaultPrevented, false);
@@ -1420,11 +1461,6 @@ test('键盘重读成功移焦到正文时只拦截原 Enter 的重复键', asyn
     form: { focus() {} },
   });
   app.editor.value = field;
-  const keyboardEvent = (repeat = false) => ({
-    key: 'Enter', repeat, isComposing: false, keyCode: 13, defaultPrevented: false,
-    preventDefault() { this.defaultPrevented = true; },
-  });
-
   app.trackEditorEnter(keyboardEvent());
   const reading = reloadQueue({ currentTarget: button, detail: 0 });
   retry.resolve(Response.json(initial));

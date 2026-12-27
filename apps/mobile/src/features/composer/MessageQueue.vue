@@ -155,7 +155,9 @@ async function copyEdits() {
   }
 }
 function preserveCopySelection(event: KeyboardEvent) {
-  if (!event.repeat || event.isComposing || event.keyCode === 229) return;
+  // 用户可能在编辑器外松键，正文里新按下的 Enter 已是另一次输入。
+  if (!event.repeat) return releaseEditorEnter(event);
+  if (event.isComposing || event.keyCode === 229) return;
   if (editorEnterHeld.value && copyResult.value !== 'selectEditor') {
     event.preventDefault();
     return;
@@ -261,7 +263,7 @@ function onMenuToggle() {
         </div>
         <div class="queue-actions">
           <button v-if="capabilities?.queueStart" type="button" class="icon-button queue-send" :disabled="!canSend(message.id)" :title="active ? '立即追加到当前任务' : '立即执行'" :aria-label="'立即发送第 ' + (index + 1) + ' 条消息'" @click="send(message)"><Send aria-hidden="true" /><span>立即发送</span></button>
-          <button v-if="capabilities?.queueEdit" type="button" class="icon-button" :disabled="!canEdit" title="编辑消息" :aria-label="'编辑第 ' + (index + 1) + ' 条消息'" @click="edit(message)"><Pencil /></button>
+          <button v-if="capabilities?.queueEdit" type="button" class="icon-button" :disabled="!canEdit" title="编辑消息" :aria-label="'编辑第 ' + (index + 1) + ' 条消息'" @keydown.enter="trackEditorEnter" @click="edit(message)"><Pencil /></button>
           <button v-if="desktop || !capabilities?.queueEdit" type="button" class="icon-button" :disabled="locked || message.sending" :aria-label="'删除第 ' + (index + 1) + ' 条消息'" @click="remove(message.id)"><Trash2 /></button>
           <button v-if="capabilities?.queueEdit || capabilities?.queueReorder && rows.length > 1" type="button" class="icon-button" :disabled="capabilities.queueEdit ? locked || message.sending : !canReorder" :aria-label="'第 ' + (index + 1) + ' 条消息更多操作'" aria-haspopup="menu" :aria-expanded="menuMessage === message.id" @click="openMenu(message.id, $event)"><Ellipsis /></button>
         </div>
@@ -270,9 +272,9 @@ function onMenuToggle() {
   </section>
   <Teleport to="body">
     <div ref="menu" popover="auto" class="composer-menu queue-menu" :class="{ 'desktop-queue-menu': desktop }" role="menu" tabindex="-1" aria-label="待执行消息操作"
-      @vue:before-update="preserveMenuFocus" @toggle="onMenuToggle" @keydown="menuKeys" @keydown.esc.prevent="closeMenuOnEscape">
+      @vue:before-update="preserveMenuFocus" @toggle="onMenuToggle" @keydown="menuKeys" @keydown.esc.prevent="closeMenuOnEscape" @keyup.enter="releaseEditorEnter">
       <template v-if="menuRow">
-        <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="!canEdit" @click="edit(menuRow)"><Pencil />编辑消息</button>
+        <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="!canEdit" @keydown.enter="trackEditorEnter" @click="edit(menuRow)"><Pencil />编辑消息</button>
         <button v-if="capabilities?.queueReorder && menuIndex > 0" type="button" role="menuitem" :disabled="!canReorder" @click="move(-1)"><ArrowUp />上移消息</button>
         <button v-if="capabilities?.queueReorder && menuIndex < rows.length - 1" type="button" role="menuitem" :disabled="!canReorder" @click="move(1)"><ArrowDown />下移消息</button>
         <button v-if="capabilities?.queueEdit" type="button" role="menuitem" :disabled="locked || menuRow.sending" @click="remove(menuMessage); closeMenu()"><Trash2 />删除消息</button>
