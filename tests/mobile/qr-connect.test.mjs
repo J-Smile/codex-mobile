@@ -340,6 +340,38 @@ test('启动失败后旧帧失效，重试使用新的取景流', async () => {
   f.unmount();
 });
 
+test('前台取景结束后暂停并保留相册，手动重试后旧视频结束不打断新取景', async () => {
+  const f = await mount({ relay: false });
+  const [old] = f.scanners;
+  old.frame('无效二维码');
+  await vue.nextTick();
+  assert.match(f.issue, /这不是 Codex 连接二维码/);
+  old.video.onEnded({ currentTarget: old.video });
+  await setImmediate();
+  assert.deepEqual(old.pauses, [true]);
+  assert.equal(old.destroys, 1);
+  assert.equal(f.dialog.open, true);
+  assert.match(f.issue, /扫描已暂停/);
+  assert.equal(f.album.disabled, false);
+  assert.equal(f.retry.disabled, false);
+  assert.equal(f.scanners.length, 1);
+
+  f.retry.onClick();
+  await setImmediate();
+  const next = f.scanners[1];
+  assert.notEqual(next.video, old.video);
+  old.video.onEnded({ currentTarget: old.video });
+  old.frame();
+  await vue.nextTick();
+  assert.deepEqual(f.events, []);
+  assert.equal(f.issue, undefined);
+  assert.equal(f.retry, undefined);
+  assert.equal(next.destroys, 0);
+  next.frame();
+  assert.deepEqual(f.events, [['connect', key]]);
+  f.unmount();
+});
+
 test('等待相机权限时取消选图并重试，旧启动失败不关闭新相机', async () => {
   const startup = Promise.withResolvers();
   const f = await mount({ startup: startup.promise });
