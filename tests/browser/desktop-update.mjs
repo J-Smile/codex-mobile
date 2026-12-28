@@ -903,6 +903,8 @@ try {
   await settings.setViewportSize({ width: 874, height: 700 });
   const beforeTitleOpen = await statusCount();
   await openSettings();
+  // 上次关闭时仍是横排。等 ResizeObserver 确认宽窗布局，再缩回同一窄窗尺寸。
+  await settings.locator('.settings-navigation[data-orientation="vertical"]').waitFor();
   await settings.waitForFunction(() => document.activeElement?.id === 'settings-title');
   assert.equal(await statusCount(), beforeTitleOpen + 1, '宽窗首次打开设置只读取一次宿主状态');
   const settingsContent = settings.locator('.settings-content');
