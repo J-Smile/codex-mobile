@@ -139,7 +139,7 @@ async function checkReplyBeforeDetail(viewport, desktop, failFirst) {
   });
   await Promise.all([page.waitForRequest(/\/item\?/),
     page.goto(origin + '/?' + (desktop ? 'workspace=desktop&client=native&' : '') + 'thread=' + thread.id)]);
-  const row = page.locator('[data-history-row="early-reply"]');
+  const row = page.locator('.chat-pane:not([inert]) [data-history-row="early-reply"]');
   await row.getByText(preview, { exact: true }).waitFor();
   const input = page.getByRole('textbox', { name: '消息内容', exact: true });
   const draft = '保留原草稿';
@@ -152,13 +152,25 @@ async function checkReplyBeforeDetail(viewport, desktop, failFirst) {
   finished.resolve();
   const retry = row.getByRole('button', { name: '重新读取完整消息' });
   if (failFirst) await retry.waitFor();
-  // 重试按钮出现会改变长回复高度，先把正文滚到操作区，避免点击时外层横向翻页。
-  await page.locator('.conversation-scroll').evaluate(list => { list.scrollTop = list.scrollHeight; });
-  await page.waitForFunction(() => {
-    const list = document.querySelector('.conversation-scroll');
-    return list.scrollHeight - list.clientHeight - list.scrollTop <= 1;
-  });
   await nextFrame(page);
+
+  // 重试、复制反馈和引用后的草稿都会改变布局。只滚动正文，避免定位器带动外层横向翻页。
+  async function clickReplyAction(button) {
+    await button.waitFor();
+    await button.evaluate(element => {
+      const list = element.closest('.conversation-scroll');
+      list.scrollTop = list.scrollHeight;
+    });
+    await nextFrame(page);
+    const point = await button.evaluate(element => {
+      const rect = element.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      return { x, y, hit: !element.disabled && element.contains(document.elementFromPoint(x, y)) };
+    });
+    assert.ok(point.hit, `长回复操作中心应可点击 ${button} (${point.x}, ${point.y})`);
+    await page.mouse.click(point.x, point.y);
+  }
 
   const copy = row.getByRole('button', { name: '复制回复', exact: true });
   const quote = row.getByRole('button', { name: '引用到草稿', exact: true });
@@ -170,11 +182,11 @@ async function checkReplyBeforeDetail(viewport, desktop, failFirst) {
   await page.evaluate(() => getSelection().removeAllRanges());
   const copyEnabled = await copy.isVisible() && await copy.isEnabled();
   const quoteEnabled = await quote.isVisible() && await quote.isEnabled();
-  if (copyEnabled) await copy.click();
+  if (copyEnabled) await clickReplyAction(copy);
   await nextFrame(page);
   const copied = await clipboard();
   await page.evaluate(() => getSelection().removeAllRanges());
-  if (quoteEnabled) await quote.click();
+  if (quoteEnabled) await clickReplyAction(quote);
   await nextFrame(page);
   const before = await input.textContent();
   // 全文未到时的行为交给版本验收单独判读，不计入通过数。
@@ -188,7 +200,7 @@ async function checkReplyBeforeDetail(viewport, desktop, failFirst) {
   const target = ['/api/threads/' + thread.id + '/item', item.id, version];
   assert.deepEqual(reads, [target]);
   assert.ok(observation.originalDraftKept);
-  if (failFirst) await Promise.all([page.waitForRequest(/\/item\?/), retry.click()]);
+  if (failFirst) await Promise.all([page.waitForRequest(/\/item\?/), clickReplyAction(retry)]);
   release.resolve();
   await row.getByText(marker, { exact: true }).waitFor();
   const tail = row.getByText(append, { exact: true });
@@ -199,12 +211,12 @@ async function checkReplyBeforeDetail(viewport, desktop, failFirst) {
   assert.ok(observation.draftUnchangedOnLoad, '详情到达不能自动回填或改写草稿');
 
   await page.evaluate(() => getSelection().removeAllRanges());
-  await copy.click();
+  await clickReplyAction(copy);
   await row.getByRole('button', { name: '已复制回复' }).waitFor();
   observation.fullCopied = await clipboard() === complete;
   assert.ok(observation.fullCopied, '重新复制应包含全文尾标和最后追加');
   await page.evaluate(() => getSelection().removeAllRanges());
-  await quote.click();
+  await clickReplyAction(quote);
   await nextFrame(page);
   const withFull = before + quoted(complete);
   observation.fullQuoted = await input.textContent() === withFull;
@@ -216,7 +228,7 @@ async function checkReplyBeforeDetail(viewport, desktop, failFirst) {
     return getSelection().toString();
   }, selected);
   assert.equal(selection, selected);
-  await quote.click();
+  await clickReplyAction(quote);
   await nextFrame(page);
   observation.selectionOnly = await input.textContent() === withFull + quoted(selected);
   assert.ok(observation.selectionOnly, '有选区时只追加所选片段');
