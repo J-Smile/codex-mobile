@@ -167,7 +167,8 @@ export function useNotifications(authenticated: () => boolean, openThread: (thre
             continue;
           }
           enabled.value = result.enabled;
-          error.value = result.error;
+          // 回前台补查仍未开启时保留本次登记错误，订阅变化时已清除旧提示。
+          error.value = result.error || (pendingOpenSubscription && !result.enabled ? error.value : '');
           if (!result.enabled || result.error) notice.value = '';
           return;
         }
