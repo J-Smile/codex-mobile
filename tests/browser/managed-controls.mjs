@@ -1987,7 +1987,7 @@ try {
           if (change === '仅刷新列表') {
             assert.ok(prompt.includes(movedTarget.agentPath));
             state.turns = [{ ...delegationTurn, items: [
-              { ...secondTarget, agentPath: movedTarget.agentPath }, { ...movedTarget, id: 'completed-one', kind: 'completed' },
+              { ...secondTarget, agentPath: movedTarget.agentPath }, { ...movedTarget, kind: 'completed' },
             ] }];
             assert.ok([...state.streams.values()].includes('managed-created-goal'), '核对委派回执时仍在接收当前聊天的快照');
             publish();
