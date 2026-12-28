@@ -1029,7 +1029,18 @@ try {
         state.snapshotGate = undefined;
         await page.locator('.header-status .connection-dot.online').waitFor();
         state.waitingFlags = ['waitingOnUserInput'];
-        await page.getByRole('button', { name: '返回项目与聊天', exact: true }).press('Enter');
+        // 正文订阅可在横向翻页落位前恢复。等顶栏按钮持焦且能点中，再从键盘返回。
+        const headerBack = page.getByRole('button', { name: '返回项目与聊天', exact: true });
+        await headerBack.focus();
+        await page.waitForFunction(() => {
+          const button = document.querySelector('.chat-header .back-project:focus');
+          if (!button) return false;
+          const rect = button.getBoundingClientRect();
+          const pane = button.closest('.chat-pane');
+          return Math.abs(pane.getBoundingClientRect().left - pane.closest('.app-shell').getBoundingClientRect().left) <= 2
+            && button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+        });
+        await page.keyboard.press('Enter');
         await checkFocusedRow(list, rows[0].title);
         assert.equal(await list.evaluate(element => element.scrollTop), listTop, '键盘从顶栏直接返回时保留目录位置');
       }
