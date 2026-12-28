@@ -1047,6 +1047,7 @@ async function checkLongApproval(page, composer) {
     const error = panel.getByRole('alert');
     await error.waitFor();
     assert.equal(await error.textContent(), state.formError);
+    await waitForActions(false);
     assert.ok(await scroll.evaluate(element => element.scrollTop === 0 && element.scrollWidth <= element.clientWidth + 1),
       '失败后回到说明顶部，完整保留长错误');
     assert.ok(await scroll.evaluate(element => {
@@ -1657,7 +1658,8 @@ try {
       state.interactions = []; publish();
       await page.locator('.pending-interactions').waitFor({ state: 'hidden' });
       await composer.fill('');
-      const delegationDraft = await composer.innerText();
+      // 空编辑器的占位 br 在 innerText 中是换行，实际主稿没有这个字符。
+      const delegationDraft = await composer.textContent();
       result.ids.push('INTERACT-010', 'INTERACT-011', 'INTERACT-012');
       state.turns = []; state.interactions = []; publish();
       const menu = async () => {
@@ -1761,7 +1763,7 @@ try {
       assert.equal(await taskField.inputValue(), beforeNewline + '\n', '松开后再按 Enter 可在任务正文换行');
       await page.keyboard.press('Escape');
       await delegationSheet.waitFor({ state: 'hidden' });
-      assert.equal(await composer.innerText(), delegationDraft, '关闭委派不改主稿');
+      assert.equal(await composer.textContent(), delegationDraft, '关闭委派不改主稿');
       assert.equal(state.calls.slice(keyboardDelegationStart).filter(call => call.method === 'POST' && call.path.endsWith('/messages')).length, 0,
         '键盘打开委派场景不提交任务');
       const parentMessages = '/api/threads/managed-created-goal/messages';
@@ -2585,9 +2587,10 @@ try {
       const nextThread = desktop && viewport.width === 1440
         ? { ...thread, id: 'managed-question', title: 'Mobile 新建验收' } : undefined;
       if (nextThread) {
-        await page.route(origin + '/api/thread-catalog*', route => route.fulfill({
-          json: { threads: [thread, nextThread], nextCursor: null },
-        }));
+        await page.route(url => url.pathname === '/api/threads' || url.pathname === '/api/thread-catalog', route => {
+          if (route.request().method() !== 'GET') return route.fallback();
+          return route.fulfill({ json: { threads: [thread, nextThread], nextCursor: null } });
+        });
       }
       await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
@@ -2883,7 +2886,15 @@ try {
       const beforeDraft = state.calls.length;
       const sendCalls = () => queueCalls().slice(beforeSend).map(call => [call.method, call.input]);
       const write = ['POST', { action: 'send', messageId: 'new-row', revision: state.queue.revision }];
+      const queueUrl = origin + '/api/threads/' + thread.id + '/queue';
+      // 由隔离服务记录实际请求，再交给浏览器 408，避免复用 HTTP 连接时浏览器自行重发。
+      const timeoutNextSend = () => page.route(queueUrl, async route => {
+        const response = await route.fetch();
+        assert.equal(response.status(), 408);
+        await route.fulfill({ response });
+      }, { times: 1 });
       state.timeoutQueueSend = true;
+      await timeoutNextSend();
       await sendNow.click();
       const timeout = page.locator('.message-queue').getByRole('alert').filter({ hasText: '等待操作结果超时' });
       await timeout.waitFor();
@@ -2918,7 +2929,6 @@ try {
 
       const rows = page.locator('.queue-row');
       const [other] = state.queue.messages;
-      const queueUrl = origin + '/api/threads/' + thread.id + '/queue';
       await rows.first().locator('.queue-send:enabled').waitFor();
       for (const removed of [true, false]) {
         const messageId = removed ? 'removed-row' : 'revised-row';
@@ -2929,6 +2939,7 @@ try {
         await rows.first().getByText(original.prompt, { exact: true }).waitFor();
         const originalButton = await rows.first().locator('.queue-send').elementHandle();
         state.timeoutQueueSend = true;
+        await timeoutNextSend();
         await originalButton.click();
         await timeout.waitFor();
         state.timeoutQueueSend = false;

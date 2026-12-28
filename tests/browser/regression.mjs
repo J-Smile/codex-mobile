@@ -2629,9 +2629,10 @@ try {
         await page.keyboard.press('End');
         assert.ok(await navigation.evaluate(focusedMenuItemVisible), '短窗常驻面板按 End 后末项完整可见且可点击');
         const dockedPanel = page.locator('#chat-options');
+        // 操作栏移焦到编辑器会改变面板可滚动范围，以开始编辑后的读处核对撤权和恢复。
+        await input.click();
         const panelScroll = await dockedPanel.evaluate(panel => panel.scrollTop);
         assert.ok(panelScroll > 0, '常驻面板已滚动到下方操作');
-        await input.click();
         await setDesktopNavigation(false);
         assert.ok(await input.evaluate(el => el === document.activeElement), '移焦后撤权不打断草稿编辑');
         assert.equal(await dockedPanel.evaluate(panel => panel.scrollTop), panelScroll, '编辑时撤权保留常驻面板阅读位置');
