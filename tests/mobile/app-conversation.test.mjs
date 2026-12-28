@@ -6391,6 +6391,24 @@ test('列表与用量页不测量隐藏输入框，回到聊天后仍按内容�
   assert.deepEqual(app.measurements.heights, ['80px']);
 });
 
+test('用量返回聊天时横向滚动被打断，恢复到聊天并结束退场', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const hasEndEvent of [true, false]) {
+    const app = navigationFixture({ initialView: 'chat', scrollLeft: 780 });
+    app.usagePresented.value = true;
+    app.usageReturnToChat.value = true;
+    app.alignNavigation(true);
+    app.shell.value.scrollLeft = 540;
+    app.onNavigationScroll();
+    if (hasEndEvent) app.onNavigationScrollEnd();
+    t.mock.timers.tick(500);
+    assert.equal(app.shell.value.scrollLeft, 390);
+    app.onNavigationScrollEnd();
+    assert.equal(app.usagePresented.value, false);
+    assert.equal(app.view.value, 'chat');
+  }
+});
+
 test('根列表右滑不打开用量，用量右滑遵循原入口', () => {
   const root = navigationFixture({ initialView: 'projects' });
   root.onNavigationScrollEnd();

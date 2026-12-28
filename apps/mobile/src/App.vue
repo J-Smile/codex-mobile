@@ -1535,8 +1535,8 @@ function onNavigationScrollEnd() {
   const position = shell.value.scrollLeft;
   if (navigationTarget !== undefined) {
     if (Math.abs(position - navigationTarget) > 2) {
-      // 选项目后面板退场和键盘弹出可能中断横向滚动。触摸接管时已清掉目标。
-      if (newChat.value && navigationTarget === chatStart && !navigationTouching) alignNavigation();
+      // 新建聊天或用量退场时，改宽可能中断横向滚动。触摸接管时已清掉目标。
+      if ((newChat.value || usagePresented.value) && navigationTarget === chatStart && !navigationTouching) alignNavigation();
       return;
     }
     navigationTarget = undefined;
@@ -1562,7 +1562,7 @@ function onNavigationScrollEnd() {
 function onNavigationScroll() {
   clearTimeout(navigationTimer);
   // 程序滚动被中断时可能没有 scrollend。手势仍等原生吸附结束，不能在手指停顿时翻页。
-  if (shell.value && !navigationTouching && (!('onscrollend' in shell.value) || (newChat.value && navigationTarget === chatStart))) {
+  if (shell.value && !navigationTouching && (!('onscrollend' in shell.value) || ((newChat.value || usagePresented.value) && navigationTarget === chatStart))) {
     navigationTimer = setTimeout(onNavigationScrollEnd, 180);
   }
 }
