@@ -152,6 +152,13 @@ async function checkReplyBeforeDetail(viewport, desktop, failFirst) {
   finished.resolve();
   const retry = row.getByRole('button', { name: '重新读取完整消息' });
   if (failFirst) await retry.waitFor();
+  // 重试按钮出现会改变长回复高度，先把正文滚到操作区，避免点击时外层横向翻页。
+  await page.locator('.conversation-scroll').evaluate(list => { list.scrollTop = list.scrollHeight; });
+  await page.waitForFunction(() => {
+    const list = document.querySelector('.conversation-scroll');
+    return list.scrollHeight - list.clientHeight - list.scrollTop <= 1;
+  });
+  await nextFrame(page);
 
   const copy = row.getByRole('button', { name: '复制回复', exact: true });
   const quote = row.getByRole('button', { name: '引用到草稿', exact: true });
