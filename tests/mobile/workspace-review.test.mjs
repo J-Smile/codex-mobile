@@ -205,6 +205,7 @@ function mountReview(t, { turns, path, live }) {
     desktopWorkspace: true, selectedId: 'a', dockedChatPanel: true, chatMenu: false,
     turns, threadCwd: '/fixture', livePresentation: live, reviewRequests: [],
     locateMessage: id => locations.push(id), reviewTarget: undefined,
+    openReview: (turnId, reviewPath) => { page.reviewTarget = { turnId, path: reviewPath }; },
   });
   // 使用页面实际的开合条件、聊天键和事件绑定，让 KeepAlive 移动已挂载的审阅节点。
   const host = { children: [] };
