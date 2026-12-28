@@ -71,8 +71,11 @@ watch([answerInput, () => draft.value?.text[question.value?.id || '']], async ([
 }, { flush: 'post' });
 const inactive = computed(() => checking.value || props.disabled || !active.value || !!draft.value?.busy || !!draft.value?.deliveryStatus);
 const replyNotice = computed(() => props.disabled ? props.unavailableReason || '连接恢复后可回复，已填写的答案会保留。' : draft.value?.error);
-watch([responseBody, replyNotice, minimized, () => draft.value?.busy], ([body, notice, closed, busy]) => {
+watch([responseBody, replyNotice, minimized, () => draft.value?.busy], async ([body, notice, closed, busy]) => {
   if (!body || !notice || !active.value || closed || busy) return;
+  // 提交时正文由 v-show 隐藏，等子组件重新显示后再定位错误。
+  await nextTick();
+  if (body !== responseBody.value || notice !== replyNotice.value || !active.value || minimized.value || draft.value?.busy) return;
   body.scrollTo({ top: 0, behavior: 'instant' });
   if (panel.value) panel.value.scrollTop = panel.value.scrollHeight;
   // 权限撤销后普通输入栏重新占位，短屏下还需滚动外层。离开聊天时不带动横向分页。
@@ -443,7 +446,6 @@ function advance() {
 .interaction-body > :deep(.collapse-clip) { display: flex; flex-direction: column; min-height: 0; }
 .interaction-form { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
 .interaction-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-wrap: anywhere; }
-.interaction-scroll:has(> .error-text, > .interaction-status) { overflow-anchor: none; }
 .question-form { display: flex; flex-direction: column; flex: 1; overflow: hidden; }
 .interaction-heading > svg { width: 17px; height: 17px; flex: none; color: var(--muted); }
 .interaction-heading h3 { flex: 1; min-width: 0; max-height: 3em; overflow-y: auto; font-size: 14px; line-height: 1.5; font-weight: 500; margin: 0; overflow-wrap: anywhere; }
