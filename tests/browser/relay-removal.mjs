@@ -329,7 +329,7 @@ try {
       await page.keyboard.up('Enter');
       await scanTarget.click();
       await retryCamera.waitFor();
-      assert.ok(await page.evaluate(() => window.cameraStarts > cameraStartsAfterOpen));
+      assert.ok((await page.evaluate(() => window.cameraStarts)) > cameraStartsAfterOpen, '重新打开扫码后再次启动取景');
       const other = { ...invitation, name: '其他电脑 C', expiresAt: Date.now() + 180_000 };
       const payload = Buffer.from(JSON.stringify(other)).toString('base64url');
       await scanner.getByLabel('选择二维码图片').setInputFiles({
