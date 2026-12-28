@@ -114,7 +114,7 @@ watch(() => props.open, (open) => {
             aria-describedby="delegation-hint" placeholder="交给它什么任务？" @focus="revealTask"
             @input.stop="emit('edit', true)" @keydown.enter="onTaskEnter" @keyup.enter="releaseOpeningEnter" @blur="releaseOpeningEnter"></textarea>
           <div class="delegation-options">
-            <div v-memo="[targets, targetId, busy]" class="delegation-field-row">
+            <div class="delegation-field-row">
               <label for="delegation-target">执行者</label>
               <select id="delegation-target" v-model="targetId" :disabled="busy" :aria-describedby="target ? 'delegation-detail' : undefined">
                 <option value="">新建子智能体</option>
