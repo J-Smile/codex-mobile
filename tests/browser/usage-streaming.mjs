@@ -1879,13 +1879,15 @@ try {
           await waitForUsageAlignment();
           await page.setViewportSize({ width: following ? width : 340, height: 620 });
           await nextFrame(page);
+          await waitForUsageAlignment();
           const displaced = following ? await bottomGap() : await readingOffset();
           assert.ok(Math.abs(displaced - before) > 10, '用量页仍打开时，聊天排版已变化');
-          const resumed = page.waitForResponse(response => new URL(response.url()).searchParams.get('checkpoint') === usageCheckpoint);
+          // 先确认退场，再核对浏览器收到的首个 SSE 事件。服务端仅在聊天和检查点都匹配时返回 ready。
           await backToChat.click();
-          await resumed;
           await pane.waitFor({ state: 'hidden' });
           await page.locator('.app-shell.show-chat:not(.usage-visible)').waitFor();
+          const deadline = performance.now() + 30_000;
+          while (!events.length && performance.now() < deadline) await nextFrame(page);
           await nextFrame(page);
           assert.equal(new URL(page.url()).searchParams.get('thread'), thread.id);
           assert.deepEqual(events.splice(0), [['ready', usageCheckpoint]], '同一检查点返回后仅收到 ready');
