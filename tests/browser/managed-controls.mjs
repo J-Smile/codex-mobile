@@ -1113,7 +1113,7 @@ async function checkRequestRecovery(page) {
   await composer.fill('继续编辑普通草稿');
   event('snapshot', { ...snapshot(), connection: 'history', interactions: [], syncError: null });
   await page.getByText('历史阅读', { exact: true }).waitFor();
-  assert.equal(await waiting.filter({ hasText: '等待连接后核对' }).isVisible(), true);
+  await waiting.filter({ hasText: '等待连接后核对' }).waitFor({ state: 'visible' });
   event('snapshot', { ...snapshot(), interactions: undefined });
   await waiting.filter({ hasText: '正在核对请求' }).waitFor();
   const native = { ...snapshot(), syncMode: 'desktop-poll', capabilities: { ...capabilities, interactions: false } };
@@ -1121,7 +1121,7 @@ async function checkRequestRecovery(page) {
   await page.getByLabel('切换请求').waitFor();
   event('snapshot', { ...native, interactions: [] });
   await page.getByLabel('切换请求').waitFor({ state: 'hidden' });
-  assert.equal(await waiting.filter({ hasText: '正在核对请求' }).isVisible(), true);
+  await waiting.filter({ hasText: '正在核对请求' }).waitFor({ state: 'visible' });
   assert.equal(await page.getByRole('button', { name: '有问题待回复', exact: true }).count(), 0);
   state.interactions = [entry]; publish();
   const open = page.getByRole('button', { name: '有问题待回复', exact: true });
