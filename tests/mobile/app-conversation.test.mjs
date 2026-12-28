@@ -94,6 +94,8 @@ methods.add('findHistoryTurn');
 methods.add('locateMessage');
 methods.add('resolveReadingPlace');
 methods.add('returnToReading');
+methods.add('readingFocusTarget');
+methods.add('restoreReadingFocus');
 methods.add('clearReadingHit');
 declarations.add('currentHit');
 declarations.add('readingTurn');

@@ -225,15 +225,15 @@ test('委派面板编辑不受主稿听写修订影响，收起回焦后保留�
     'composerMenu', 'delegationOpen', 'delegationParts', 'delegationEditVersions', 'delegationRevision', 'delegationError',
   ], ['openDelegation', 'markDelegationEdited', 'closeDelegation', afterClose]);
   const panel = setupScript(readFileSync(new URL('../../apps/mobile/src/features/composer/AgentDelegation.vue', import.meta.url), 'utf8'));
-  const panelSource = selectScript(panel, ['task', 'targetId', 'mode'], [], ['watch(() => props.open,']);
+  const panelSource = selectScript(panel, ['task', 'targetId', 'mode', 'openingEnterPending'], [], ['watch(() => props.open,']);
   const contexts = [{ mention: '[引用](plugin://example)' }];
 
   for (const ended of [true, false]) {
-    const { voice, instances, fullDraft, draftParts, writes } = contextFixture(t, composeDraftContext(contexts, '原稿'));
+    const { voice, instances, fullDraft, draftKey, draftParts, writes } = contextFixture(t, composeDraftContext(contexts, '原稿'));
     const focus = t.mock.fn(() => voice[focusHandler]());
     const page = vm.runInNewContext(pageSource + `
       ({ delegationOpen, delegationParts, openDelegation, closeDelegation, afterClose: ${afterClose} })`, {
-      ref, shallowRef, nextTick, voice, draft: fullDraft, draftParts, capabilities: ref({ send: true, delegation: true }),
+      ref, shallowRef, nextTick, voice, draftKey, draft: fullDraft, draftParts, capabilities: ref({ send: true, delegation: true }),
       view: ref('chat'), interactionState: ref({ expanded: false }), newChat: ref(false), composer: ref({ focus }), resizeComposer() {},
     });
     const props = {

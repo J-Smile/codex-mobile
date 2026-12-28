@@ -813,7 +813,7 @@ try {
           if (archived) {
             const archiveProjectFilter = page.locator('.project-filter');
             await archiveProjectFilter.press('Enter');
-            await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button', { name: '空项目', exact: true }).click();
+            await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button').filter({ has: page.getByText('空项目', { exact: true }) }).click();
             await page.locator('.project-filter:focus').waitFor();
             await list.getByText('没有已归档聊天', { exact: true }).waitFor();
             const emptyArchiveStart = state.windows.length;
@@ -1301,7 +1301,7 @@ try {
       }
       // 主动移焦后再次从空列表恢复，不能抢回用户已经选择的搜索入口。
       await projectFilter.press('Enter');
-      await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button', { name: '空项目', exact: true }).click();
+      await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button').filter({ has: page.getByText('空项目', { exact: true }) }).click();
       await page.getByText('这个项目还没有聊天', { exact: true }).waitFor();
       const defocusStart = state.windows.length;
       const defocusAll = page.getByRole('button', { name: '查看全部项目', exact: true });
@@ -1316,7 +1316,7 @@ try {
 
       // 项目元数据移除后显示失效提示，键盘返回全部项目仍回焦筛选并保留范围。
       await projectFilter.press('Enter');
-      await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button', { name: '历史项目', exact: true }).click();
+      await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button').filter({ has: page.getByText('历史项目', { exact: true }) }).click();
       await firstRow.getByText(rows[450].title, { exact: true }).waitFor();
       const oldProjectIndex = projects.findIndex(project => project.projectId === 'old');
       const [oldProject] = projects.splice(oldProjectIndex, 1);

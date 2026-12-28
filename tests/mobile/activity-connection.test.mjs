@@ -1076,6 +1076,7 @@ test('长回复只给实际排版的内容转换链接，查找和回前台取�
   assert.equal(rendered(), formatted + '甲乙丙丁');
   view.props.streaming = false;
   await vue.nextTick();
+  notifyReplyRendered(view.render);
   await replyAction(view.render, '复制回复').props.onClick();
   assert.deepEqual(copied, [full + '甲乙丙丁']);
   assert.equal(links.mock.callCount(), 3);
@@ -1108,6 +1109,7 @@ test('长回复在排版窗口内结束时立即复制最新尾段，不补读�
   view.props.streaming = false;
   await vue.nextTick();
   assert.equal(current.render().props['model-value'], full + tail);
+  notifyReplyRendered(view.render);
   await replyAction(view.render, '复制回复').props.onClick();
   assert.deepEqual(copied, [full + tail]);
   assert.equal(view.app.copied.value, true);

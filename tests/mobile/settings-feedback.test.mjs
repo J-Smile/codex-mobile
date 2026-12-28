@@ -20,7 +20,10 @@ function fixture(t, file, initialProps, request = async () => ({})) {
     : name === './subagentDelegation' ? { delegationPrompt }
     : name === '../../api' ? { request: (url, options) => { calls.push({ url, ...options }); return request(url, options); } }
     : {}, module, module.exports);
-  const props = vue.reactive(initialProps);
+  // 直接调用 setup 时，Vue 不会自动填充组件声明的默认属性。
+  const props = vue.reactive(file === 'composer/AgentDelegation.vue'
+    ? { delegationEnabled: module.exports.default.props.delegationEnabled.default, ...initialProps }
+    : initialProps);
   const scope = vue.effectScope();
   const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit: (...args) => events.push(args) }));
   t.after(() => { cleanup.forEach(callback => callback()); scope.stop(); });

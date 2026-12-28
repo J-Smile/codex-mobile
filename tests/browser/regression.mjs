@@ -88,7 +88,7 @@ const server = http.createServer(async (request, response) => {
       if (scenario.pendingBatch && url.searchParams.has('ids')) {
         const entries = scenario.pendingBatch.entries;
         const ids = url.searchParams.get('ids').split(',');
-        return json({ results: ids.map(id => {
+        return json({ operations: [], results: ids.map(id => {
           const entry = entries.find(value => value.id === id);
           if (!entry || entry.phase === 'missing') return { id, phase: 'missing' };
           return { id, kind: entry.kind, target: entry.target, phase: entry.phase, closed: scenario.closedOperationIds?.includes(id) || false };

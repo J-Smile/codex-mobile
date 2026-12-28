@@ -83,7 +83,7 @@ test('长命令按来源首次展开才格式化，折叠和导航复用详情�
   assert.equal(reads, 0);
 
   const summary = descriptor.template.content.match(/<summary\b[^>]*>/)[0];
-  const { onKeydown } = vue.compile(summary + '</summary>')(vue.proxyRefs(app), []).props;
+  const { onKeydown } = vue.compile(summary + '</summary>')(vue.proxyRefs({ ...app, ...app.data.value.sources[0] }), []).props;
   function prevented(options) {
     const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat: true }, options);
     onKeydown(event);

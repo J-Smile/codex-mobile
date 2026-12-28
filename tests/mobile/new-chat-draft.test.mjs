@@ -45,7 +45,7 @@ function fixture(t, respond = async () => ({ threadId: 'created-chat' })) {
   const images = ref([{ id: 'a'.repeat(32) + '.png', name: '手机截图.png', url: '/api/images/test' }]);
   const bindings = {
     selectedThread: ref(null), threadActive, watch,
-    readRetryMessages: () => [],
+    readRetryMessages: () => [], syncDelegationCapability() {},
     ...state, useCreatedThread, composeDraftContext, splitDraftContext, computed, reactive, ref, crypto: webcrypto, ApiError, persistRetryMessages() {}, loadOperations:async()=>{},
     draftImages: images, hasMessage: computed(() => !!images.value.length || !!state.drafts[state.newChat.value ? 'new:project-a' : state.selectedId.value]),
     voice: { busy: ref(false) }, nextTick: async()=>{}, resizeComposer() {}, scrollBottom() {}, reconcilePending() {},

@@ -47,7 +47,7 @@ function fixture(t, request, initialImages) {
     enterApp: async () => { state.authenticated.value = true; entries++; },
     watch, toRaw, draftsStorageKey: 'fixture-drafts', sessionStorage: { setItem: (_, value) => draftWrites.push(JSON.parse(value)) },
     voice: { clear: () => cleared.push('voice') }, conversationHistory: { clear: () => cleared.push('history') },
-    goalDrafts: { clear() {} }, createdDrafts: new Map(), draftEdits: new Map(),
+    goalDrafts: { clear() {} }, createdDrafts: new Map(), reviewDrafts: new Map(), draftEdits: new Map(),
     attachments: { clearAll() { cleared.push('attachments'); return attachments.clearAll(); } } };
   const actions = new Function(...Object.keys(bindings), script + '\nreturn { login, disconnectBrowser, stopTurn, openDesktop, openingDesktop };')(...Object.values(bindings));
   return { ...state, ...actions, submissions, attachments, openImages, cleared, draftWrites, get entries() { return entries; } };
