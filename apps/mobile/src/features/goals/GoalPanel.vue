@@ -308,7 +308,8 @@ async function save() {
     }
     if (!lifetime?.signal.aborted) emit('close');
   } catch (failure) {
-    if (lifetime?.signal.aborted || props.draftKey !== draftKey) return;
+    // 新聊天创建后，草稿键由项目切换为本次拿到的聊天编号。
+    if (lifetime?.signal.aborted || props.draftKey !== (creatingThreadId || draftKey)) return;
     actionError.value = (failure as Error).message;
     if (needsReadback && props.threadId) {
       creatingThread = false;

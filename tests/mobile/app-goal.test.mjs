@@ -29,7 +29,7 @@ function fixture(t, { desktopWorkspace = false, coarse = true } = {}) {
     draftText: ref(''), composer: ref(null), composerPlus: ref(null), voice: { clear() {}, busy: ref(false) },
     shortcuts: { input: t.mock.fn(), dismiss: t.mock.fn() },
     newChat: ref(false), draftKey: ref('chat'), hasMessage: ref(true), resumableTurn: ref(),
-    draftImages: ref([]), firstTurnPending: ref(false), delegationError: ref(''),
+    draftImages: ref([]), firstTurnPending: ref(false), delegationError: ref(''), delegationUnavailable: ref('当前连接暂不支持委派，草稿已保留。'),
     request: t.mock.fn(() => assert.fail('关闭的控制入口不能发出请求')),
     sendMessage: t.mock.fn(() => assert.fail('关闭的委派入口不能发送消息')),
   };
