@@ -182,14 +182,16 @@ async function checkToolbarBoundary(page, viewport, { keyboardExpected = true, c
       `${size.width}x${height}px 时主输入应保留焦点`);
     assert.equal(await page.locator('.composer-region.keyboard-open').count(), expectedKeyboard ? 1 : 0,
       `${size.width}x${height}px 的键盘状态应与视口类型一致`);
-    const input = await region.locator('.composer-content').boundingBox();
-    const tools = await region.locator('.composer-toolbar').boundingBox();
-    assert.ok(input && tools, `${height}px 时输入区和工具行均可见`);
-    const composer = await region.locator('.composer').boundingBox();
-    assert.ok(composer && tools.x >= composer.x - 1 && tools.y >= composer.y - 1
+    // 改宽时桌面分栏会重新排版，三个边界必须取自同一帧。
+    const [input, tools, composer] = await region.evaluate(element =>
+      ['.composer-content', '.composer-toolbar', '.composer'].map(selector =>
+        element.querySelector(selector)?.getBoundingClientRect().toJSON()));
+    assert.ok([input, tools, composer].every(rect => rect?.width > 0 && rect.height > 0),
+      `${height}px 时输入容器、输入区和工具行均可见`);
+    assert.ok(tools.x >= composer.x - 1 && tools.y >= composer.y - 1
       && tools.x + tools.width <= composer.x + composer.width + 1
       && tools.y + tools.height <= composer.y + composer.height + 1,
-    `${size.width}x${height}px 时工具行不能越出输入容器`);
+    `${size.width}x${height}px 时工具行不能越出输入容器 ${JSON.stringify({ composer, tools })}`);
     if (expectedCompact) {
       const center = input.y + input.height / 2;
       assert.ok(input.x + input.width <= tools.x + 1 && tools.y <= center && center <= tools.y + tools.height,
