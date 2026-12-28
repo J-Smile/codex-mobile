@@ -236,8 +236,8 @@ function render(statusChanged = false, previousRelease?: Status['release']) {
   const settings = state.updateSettings;
   const mode = settings.mode === 'source' ? '当前为源码运行。发布安装包后可使用自动升级。' : settings.mode === 'paused' ? '自动升级已暂停，可手动检查更新。' : '自动检查正式版本。';
   statusText('update-status', state.update.message || mode);
-  if (state.update.phase === 'checking' && button('check-update').getAttribute('aria-busy') === 'true') feedback(state.update.message);
   element('update-status').classList.toggle('error-text', state.update.phase === 'error');
+  statusText('check-update', state.update.phase === 'error' ? '重试更新' : '检查更新');
   const release = state.release;
   element('release-preview').toggleAttribute('hidden', !release);
   if (release) {
@@ -499,8 +499,14 @@ async function run(id: string, message: string, action: () => Promise<void>) {
   busy = true;
   trigger.setAttribute('aria-busy', 'true');
   const notice = form?.querySelector<HTMLElement>('.notice') ?? element('notice');
-  trigger.closest('[data-feedback]')?.append(notice);
-  feedback(message, false, notice);
+  const updating = id === 'check-update' || id === 'apply-update';
+  if (updating && state) {
+    if (notice.closest('#settings-updates')) feedback('');
+    state.update = { phase: id === 'check-update' ? 'checking' : 'applying', message };
+  } else {
+    trigger.closest('[data-feedback]')?.append(notice);
+    feedback(message, false, notice);
+  }
   render();
   // 检查更新期间仍可轮询，沿用本页正在确认二维码的读取。
   if (id !== 'check-update' || relayPairing?.confirmation !== 'pending') scheduleStatus();
@@ -508,6 +514,10 @@ async function run(id: string, message: string, action: () => Promise<void>) {
   try {
     await action();
   } catch (error) {
+    if (updating && state) {
+      state.update = { phase: 'error', message: errorMessage(error) };
+      return;
+    }
     // 短窗内首个输入框和表单末尾无法同时显示，错误跟随提交字段。
     focusTarget.closest('.settings-field')?.append(notice);
     feedback(errorMessage(error), true, notice);
@@ -520,6 +530,7 @@ async function run(id: string, message: string, action: () => Promise<void>) {
     scheduleStatus();
     if (hadFocus && document.activeElement === document.body) {
       if (focusTarget.getClientRects().length) focusTarget.focus({ preventScroll: formFailed });
+      else if (id === 'apply-update' && state?.update.phase === 'error') button('check-update').focus();
       else if (trigger.closest('#connection-issues')) element('connection-summary').focus();
     }
     // 长错误从名称移到地址时，地址框可能一直持焦，仍需按新位置滚动。
@@ -847,13 +858,7 @@ field('launch-on-login').addEventListener('change', () => { void updateAutostart
 button('retry-autostart').addEventListener('click', () => { void updateAutostart(); });
 button('check-update').addEventListener('keydown', preventHeldRelayEnter);
 on('check-update', '正在检查并准备更新…', async () => {
-  try {
-    state = await request<Status>('check_update');
-  } catch (error) {
-    if (!state) throw error;
-    state.update = { phase: 'error', message: errorMessage(error) };
-  }
-  feedback('');
+  state = await request<Status>('check_update');
 });
 on('apply-update','正在完成当前请求并切换版本…', async () => { await request('apply_update'); });
 on('release-page','', async () => { await request('open_external',{destination:'releases'}); });

@@ -609,7 +609,7 @@ try {
     }, { stage, message });
     await page.clock.runFor(2500);
     await page.waitForFunction(message => document.querySelector('#update-status').textContent === message, message);
-    assert.equal(await page.locator('#notice').innerText(), message);
+    assert.equal(await page.getByText(message, { exact: true }).count(), 1);
     assert.equal(await check.isDisabled(), true);
     assert.equal(await page.locator('#apply-update').isVisible(), false);
   }
@@ -640,6 +640,7 @@ try {
   await page.locator('#apply-update').waitFor({ state: 'visible' });
   assert.equal(await check.isEnabled(), true);
   assert.equal(await page.locator('#apply-update').innerText(), '安装 v0.3.29 并重启');
+  assert.equal(await page.getByText('更新已下载并通过校验。', { exact: true }).count(), 1);
   results.push({ id: 'UPDATE-004', scenario: 'only-ready-exposes-install', status: 'passed' });
 
   await check.focus();
@@ -659,6 +660,10 @@ try {
   } finally { await page.keyboard.up('Enter'); }
   await page.clock.runFor(2500);
   assert.equal(await page.locator('#restart-reminder').isVisible(), false);
+  await page.waitForFunction(() => document.querySelector('#update-status').textContent === '合成安装包校验失败');
+  assert.equal(await page.getByText('合成安装包校验失败', { exact: true }).count(), 1);
+  assert.equal(await check.innerText(), '重试更新');
+  await page.screenshot({ path: path.join(output, 'desktop-update-retry.png') });
   assert.equal(await check.isEnabled(), true);
   assert.equal(await page.locator('#apply-update').isVisible(), false);
   await check.press('Enter');
@@ -670,6 +675,7 @@ try {
   await page.waitForFunction(() => document.querySelector('#check-update').disabled === false);
   assert.equal(await page.evaluate(() => window.updateFixture.calls.filter(value => value === 'check_update').length), 3);
   assert.equal(await page.locator('#update-status').innerText(), '当前已是最新正式版本。');
+  assert.equal(await check.innerText(), '检查更新');
   results.push({ id: 'UPDATE-003', scenario: 'failure-releases-check-and-can-retry', status: 'passed' });
   await page.evaluate(() => { window.updateFixture.status.updateSettings.mode = 'paused'; window.updateFixture.status.update.message = ''; });
   await page.clock.runFor(2500);
@@ -1994,18 +2000,21 @@ try {
     fixture.status.update = { phase: 'error', message };
     fixture.finish();
   }, installError);
-  const installNotice = settings.locator('#settings-updates #notice.error-text');
+  const installNotice = settings.locator('#update-status.error-text');
   await installNotice.waitFor();
   assert.equal(await installNotice.innerText(), installError);
   assert.equal(await install.getAttribute('aria-busy'), null);
-  // 记录下一次宿主回读前能否再次安装，不把旧版本按钮仍可点击定为要求。
+  assert.equal(await settings.getByText(installError, { exact: true }).count(), 1);
   const retryEnabledBeforeRead = await install.isVisible() && await install.isEnabled();
+  assert.equal(await install.isVisible(), false, '切换失败立即撤下旧安装入口');
+  assert.equal(await checkUpdate.innerText(), '重试更新');
   await settings.clock.runFor(2500);
   assert.equal(await settings.locator('#update-status.error-text').innerText(), installError);
   assert.equal(await install.isVisible(), false);
   assert.equal(await checkUpdate.isEnabled(), true);
   await prepareUpdate();
   assert.equal(await installNotice.isVisible(), false);
+  assert.equal(await checkUpdate.innerText(), '检查更新');
   assert.deepEqual(await settings.evaluate(start => window.updateFixture.calls.slice(start), beforeInstall),
     ['check_update', 'apply_update', 'status', 'check_update'], '一次安装失败后手动检查只恢复安装入口，不自动安装');
   results.push({ id: 'UPDATE-004', scenario: 'install-failure-refresh-and-manual-recheck', retryEnabledBeforeRead, status: 'passed' });
