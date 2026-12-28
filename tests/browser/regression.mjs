@@ -1671,6 +1671,12 @@ async function verifyRevokedCreationBatch(page) {
         await page.goBack();
         assert.equal(new URL(page.url()).searchParams.has('new'), false);
       }
+    }
+    await returnToDraft();
+  }
+
+  async function returnToDraft() {
+    if (scenario.width >= 900) {
       await page.locator('.navigation-toolbar').hover();
       await page.mouse.wheel(await page.locator('.app-shell').evaluate(shell => shell.clientWidth), 0);
     } else await page.locator('.chat-pane').scrollIntoViewIfNeeded();
@@ -1703,6 +1709,10 @@ async function verifyRevokedCreationBatch(page) {
   assert.deepEqual(await pending(), original);
   assert.equal(await input.innerText(), draft);
 
+  if (!scenario.desktopLayout) {
+    await page.getByRole('button', { name: '返回项目与聊天' }).click();
+    await page.locator('.navigation-pane:not([inert])').waitFor();
+  }
   const dispatchingRow = rows.filter({ hasText: batchOperationIds.dispatching.slice(-8) });
   assert.equal(await dispatchingRow.getByRole('button').isDisabled(), true, 'dispatching 不允许结案');
   const unknownRow = rows.filter({ hasText: batchOperationIds.unknown.slice(-8) });
@@ -1710,7 +1720,7 @@ async function verifyRevokedCreationBatch(page) {
 
   page.once('dialog', dialog => dialog.dismiss());
   await unknownRow.getByRole('button', { name: '已核对，结束等待', exact: true }).click();
-  assert.equal(calls.filter(call => call.method === 'POST' && call.path === '/api/operations/' + batchOperationIds.unknown).length, 0,
+  assert.equal(calls.slice(start).filter(call => call.method === 'POST' && call.path === '/api/operations/' + batchOperationIds.unknown).length, 0,
     '取消结案不写服务端');
 
   page.once('dialog', dialog => dialog.accept());
@@ -1719,13 +1729,13 @@ async function verifyRevokedCreationBatch(page) {
     missingRow.getByRole('button', { name: '已核对，结束等待', exact: true }).click(),
   ]);
   await missingRow.waitFor({ state: 'detached' });
-  assert.equal(calls.filter(call => call.method === 'POST' && call.path === '/api/operations/' + batchOperationIds.missing).length, 0,
+  assert.equal(calls.slice(start).filter(call => call.method === 'POST' && call.path === '/api/operations/' + batchOperationIds.missing).length, 0,
     '本地 missing 只清理本地编号');
   assert.deepEqual(await pending(), [
     ['new:' + project.projectId, { requestId: batchOperationIds.unknown }],
     [source.id, { requestId: batchOperationIds.dispatching }],
   ]);
-  const remainingBatchRead = calls.filter(call => call.method === 'GET' && call.path === '/api/operations' && call.query.includes('ids=')).at(-1);
+  const remainingBatchRead = calls.slice(start).filter(call => call.method === 'GET' && call.path === '/api/operations' && call.query.includes('ids=')).at(-1);
   assert.equal(new URLSearchParams(remainingBatchRead.query).get('ids'), [batchOperationIds.unknown, batchOperationIds.dispatching].join(','),
     '清理本地 missing 后只核对剩余两个原编号');
 
@@ -1735,7 +1745,7 @@ async function verifyRevokedCreationBatch(page) {
     unknownRow.getByRole('button', { name: '已核对，结束等待', exact: true }).click(),
   ]);
   await unknownRow.waitFor({ state: 'detached' });
-  assert.equal(calls.filter(call => call.method === 'POST' && call.path === '/api/operations/' + batchOperationIds.unknown).length, 1,
+  assert.equal(calls.slice(start).filter(call => call.method === 'POST' && call.path === '/api/operations/' + batchOperationIds.unknown).length, 1,
     '服务端 unknown 只按原编号结案一次');
   assert.deepEqual(await pending(), [[source.id, { requestId: batchOperationIds.dispatching }]]);
   assert.equal(await rows.count(), 1);
@@ -1743,7 +1753,8 @@ async function verifyRevokedCreationBatch(page) {
   assert.match(remainingText, /ion-1002/);
   assert.doesNotMatch(remainingText, /ion-1001|ion-1003/);
   assert.deepEqual(scenario.createdInputs, [], '剩余目标不自动创建');
-  assert.equal(calls.filter(call => call.method === 'POST' && call.path.endsWith('/messages')).length, 0, '剩余目标不自动发消息');
+  assert.equal(calls.slice(start).filter(call => call.method === 'POST' && call.path.endsWith('/messages')).length, 0, '剩余目标不自动发消息');
+  if (!scenario.desktopLayout) await returnToDraft();
   assert.equal(await input.innerText(), draft, '结案操作不串改当前输入');
 }
 

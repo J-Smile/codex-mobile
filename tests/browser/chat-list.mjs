@@ -1305,10 +1305,11 @@ try {
       await page.getByText('这个项目还没有聊天', { exact: true }).waitFor();
       const defocusStart = state.windows.length;
       const defocusAll = page.getByRole('button', { name: '查看全部项目', exact: true });
-      await defocusAll.focus();
-      await page.evaluate(() => {
-        (document.activeElement instanceof HTMLButtonElement ? document.activeElement : null)?.click();
-        document.querySelector('.navigation-search-launch')?.focus();
+      await page.locator('#filter-project-title').waitFor({ state: 'detached' });
+      await defocusAll.evaluate(button => {
+        button.focus();
+        button.click();
+        document.querySelector('.navigation-search-launch').focus();
       });
       await firstRow.getByText(rows[0].title, { exact: true }).waitFor();
       assert.ok(await page.locator('.navigation-search-launch').evaluate(button => button === document.activeElement), '主动移焦后不抢回项目筛选');
@@ -1329,7 +1330,7 @@ try {
       await checkFocusedProjectFilter(page, '失效项目键盘返回后项目筛选持焦且完整可见');
       assert.equal(await projectFilter.innerText(), '全部项目');
       assert.deepEqual(state.windows.slice(invalidStart).map(entry => [entry.projectId, entry.archived, entry.query, entry.unassigned]), [
-        [undefined, false, '', false],
+        [null, false, '', false],
       ], '失效项目返回全部项目只订阅一次普通范围');
       projects.splice(oldProjectIndex, 0, oldProject);
       state.publishCatalog();

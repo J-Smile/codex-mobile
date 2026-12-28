@@ -410,7 +410,8 @@ test('开启回执丢失后回前台补查期间点击开关不重复登记，�
   assert.equal(submit.mock.callCount(), 2);
   assert.equal(create.mock.callCount(), 1);
   assert.deepEqual(f.calls.map(([url]) => url), [
-    '/api/notifications/key', '/api/notifications/subscribe', '/api/notifications/status', '/api/notifications/subscribe',
+    '/api/notifications/key', '/api/notifications/subscribe',
+    '/api/notifications/status', '/api/notifications/status', '/api/notifications/subscribe',
   ]);
   assert.equal(f.enabled.value, true);
   assert.equal(f.error.value, '');

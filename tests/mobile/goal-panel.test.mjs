@@ -1009,12 +1009,13 @@ test('新建目标中已创建聊天但后续失败时保留表单，重新读�
   let creates = 0;
   const f = fixture(t, async (url, options) => url === '/api/goal-service' ? { ready: true }
     : { goal: options.method ? goal('active', {threadId:'created-chat', ...JSON.parse(options.body)}) : null, completedGoal: null },
-    { threadId: '', createGoal: async (_input, onCreated) => { creates++; onCreated('created-chat'); await pending.promise; } });
+    { threadId: '', draftKey: 'new:project', createGoal: async (_input, onCreated) => { creates++; onCreated('created-chat'); await pending.promise; } });
   await settled();
   f.app.objective.value = '不应创建第二条聊天';
   f.app.tokenBudget.value = 123456789;
   const saving = f.app.save();
   f.props.threadId = 'created-chat';
+  f.props.draftKey = 'created-chat';
   await settled();
   pending.reject(new Error('绑定目标失败'));
   await saving;
