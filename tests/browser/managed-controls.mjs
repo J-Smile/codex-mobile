@@ -1987,9 +1987,11 @@ try {
           if (change === '仅刷新列表') {
             assert.ok(prompt.includes(movedTarget.agentPath));
             state.turns = [{ ...delegationTurn, items: [
-              { ...secondTarget, agentPath: movedTarget.agentPath }, { ...movedTarget, kind: 'completed' },
+              { ...secondTarget, agentPath: movedTarget.agentPath }, { ...movedTarget, id: 'completed-one', kind: 'completed' },
             ] }];
+            assert.ok([...state.streams.values()].includes('managed-created-goal'), '核对委派回执时仍在接收当前聊天的快照');
             publish();
+            await executor.locator('option[value="one"]').filter({ hasText: '已完成' }).waitFor({ state: 'attached' });
             await executorDetail.filter({ hasText: '已完成' }).waitFor();
             assert.equal(await executor.inputValue(), 'one');
             assert.deepEqual(await executor.locator('optgroup option').allTextContents(), [
