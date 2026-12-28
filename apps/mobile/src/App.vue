@@ -1528,6 +1528,11 @@ function onNavigationPointerDown(event: PointerEvent) {
   if (event.pointerType === 'touch') navigationTarget = undefined;
 }
 
+function shouldRestoreChatScroll() {
+  // 从列表打开用量时，目标位置可能与聊天页重合。
+  return view.value === 'chat' && navigationTarget === chatStart && (newChat.value || usagePresented.value);
+}
+
 function onNavigationScrollEnd() {
   if (props.desktopWorkspace) return;
   clearTimeout(navigationTimer);
@@ -1536,7 +1541,7 @@ function onNavigationScrollEnd() {
   if (navigationTarget !== undefined) {
     if (Math.abs(position - navigationTarget) > 2) {
       // 新建聊天或用量退场时，改宽可能中断横向滚动。触摸接管时已清掉目标。
-      if ((newChat.value || usagePresented.value) && navigationTarget === chatStart && !navigationTouching) alignNavigation();
+      if (!navigationTouching && shouldRestoreChatScroll()) alignNavigation();
       return;
     }
     navigationTarget = undefined;
@@ -1562,7 +1567,7 @@ function onNavigationScrollEnd() {
 function onNavigationScroll() {
   clearTimeout(navigationTimer);
   // 程序滚动被中断时可能没有 scrollend。手势仍等原生吸附结束，不能在手指停顿时翻页。
-  if (shell.value && !navigationTouching && (!('onscrollend' in shell.value) || ((newChat.value || usagePresented.value) && navigationTarget === chatStart))) {
+  if (shell.value && !navigationTouching && (!('onscrollend' in shell.value) || shouldRestoreChatScroll())) {
     navigationTimer = setTimeout(onNavigationScrollEnd, 180);
   }
 }

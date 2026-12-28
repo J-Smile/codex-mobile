@@ -76,7 +76,7 @@ methods.add('readVisibleThread');
 declarations.add('markingRead');
 methods.add('captureHistoryAnchor');
 methods.add('onViewportResize');
-for (const name of ['openUsage', 'closeUsage', 'finishUsageExit', 'measureNavigation', 'onNavigationScrollEnd']) methods.add(name);
+for (const name of ['openUsage', 'closeUsage', 'finishUsageExit', 'measureNavigation', 'shouldRestoreChatScroll', 'onNavigationScrollEnd']) methods.add(name);
 for (const name of ['usagePaused', 'usageThreadId', 'usageThreadTitle', 'usageReturnToChat', 'usagePanel', 'usageNavigationButton',
   'navigationStart', 'chatStart', 'usageStart', 'navigationTarget', 'navigationTimer', 'navigationTouching']) declarations.add(name);
 for (const name of ['cancelHistoryLoad', 'historyBeforeGap', 'historyBoundary', 'syncHistoryGap']) methods.add(name);
@@ -6125,7 +6125,7 @@ test('轻微上翻暂停流式跟随，视口变化保留跟随，手动回到�
 });
 
 const navigationMethods = new Set([
-  'onNavigationScroll', 'onNavigationScrollEnd', 'measureNavigation', 'alignNavigation',
+  'onNavigationScroll', 'onNavigationScrollEnd', 'shouldRestoreChatScroll', 'measureNavigation', 'alignNavigation',
   'onViewportResize', 'resizeComposer', 'finishUsageExit', 'onNavigationPointerDown',
 ]);
 const navigationDeclarations = new Set([
@@ -6437,11 +6437,16 @@ test('用量尚未滑入就返回时取消旧滚动，移除页面后仍对齐�
   assert.equal(app.view.value, 'projects');
 });
 
-test('打开用量时忽略前一段滚动的结束事件，手势仍可中断进入动画', () => {
+test('打开用量时忽略前一段滚动的结束事件，手势仍可中断进入动画', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const app = navigationFixture({ initialView: 'usage' });
   app.alignNavigation(true);
   app.shell.value.scrollLeft = 0;
+  app.onNavigationScroll();
+  t.mock.timers.tick(500);
+  assert.equal(app.shell.value.scrollLeft, 0, '从列表进入用量时不触发聊天页的滚动补偿');
   app.onNavigationScrollEnd();
+  assert.equal(app.shell.value.scrollLeft, 0, '迟到的结束事件不抢回滚动位置');
   assert.equal(app.view.value, 'usage');
   assert.deepEqual(app.calls, []);
   app.onNavigationPointerDown({ pointerType: 'touch' });
