@@ -882,6 +882,12 @@ try {
     const entry = workspace ? '/?workspace=desktop&client=native&thread=' + thread.id : '/';
     await page.goto(origin + (desktop ? '/desktop/' : entry));
     const pane = page.locator('.usage-pane');
+    // 宽屏上的移动视图居中显示，横向翻页结束时用量页应贴齐应用容器。
+    const waitForUsageAlignment = () => page.waitForFunction(() => {
+      const usage = document.querySelector('.usage-pane');
+      const shell = usage.closest('.app-shell');
+      return !usage.inert && Math.abs(usage.getBoundingClientRect().left - shell.getBoundingClientRect().left) <= 2;
+    });
     const usageButton = page.getByRole('button', { name: desktop ? '本机用量' : 'Codex Token 用量', exact: true });
     const chatRow = page.locator('.navigation-pane .browser-thread').filter({ hasText: thread.title });
     const threadUsage = page.getByRole('menuitem', { name: /Token 用量/ });
@@ -1468,7 +1474,7 @@ try {
         '重开前目录两层均已滚离顶部，用量入口完整可见、持焦且能点中');
       await page.keyboard.press('Enter');
       await refreshReady.waitFor();
-      await page.waitForFunction(() => Math.abs(document.querySelector('.usage-pane').getBoundingClientRect().left) <= 2);
+      await waitForUsageAlignment();
       assert.deepEqual(fixture.calls.slice(beforeReopen), [firstList], '松开后再按 Enter 重开用量，只核对一次原筛选首页');
       await returnWithEnter();
       await pane.waitFor({ state: 'hidden' });
@@ -1870,7 +1876,7 @@ try {
           await menu.click();
           await threadUsage.click();
           await pane.locator('.usage-total-focus').waitFor();
-          await page.waitForFunction(() => Math.abs(document.querySelector('.usage-pane').getBoundingClientRect().left) <= 2);
+          await waitForUsageAlignment();
           await page.setViewportSize({ width: following ? width : 340, height: 620 });
           await nextFrame(page);
           const displaced = following ? await bottomGap() : await readingOffset();
