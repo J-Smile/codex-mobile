@@ -1387,10 +1387,7 @@ mod tests {
         let regular_after_failure = regular.borrow().clone();
         assert!(regular_after_failure.error.is_none());
         assert_eq!(regular_after_failure.revision, initial_regular.revision);
-        assert_eq!(
-            regular_after_failure.data,
-            Some(std::sync::Arc::new(regular_data.clone()))
-        );
+        assert_eq!(regular_after_failure.data, initial_regular.data);
         assert!(failed.data.is_none());
 
         mock.broadcasts

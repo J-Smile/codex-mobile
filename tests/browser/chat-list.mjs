@@ -248,7 +248,7 @@ const server = http.createServer((request, response) => {
       state.windows.push({ limit, projectId, unassigned, archived, query, rows: entries.length });
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       const current = state;
-      const publishCatalog = (success = true, snapshot = entries) => {
+      const publishCatalog = (success = true, snapshot = entries, visibleProjects = projects) => {
         if (response.destroyed) return;
         if (!success) return response.write('event: scope-error\ndata: ' + JSON.stringify({ message: query ? '暂时无法搜索' : '暂时无法加载更早聊天' }) + '\n\n');
         // 仅用于跨组件回焦夹具，模拟管理操作后的搜索快照移除原行。
@@ -260,7 +260,7 @@ const server = http.createServer((request, response) => {
           status: row.id === 'fixture-2' ? { type: 'active', activeFlags: current.waitingFlags } : row.status,
         }));
         const nextCursor = matches.length > limit && visibleEntries.length === limit ? 'next' : null;
-        response.write('event: scope\ndata: ' + JSON.stringify({ scope: 'catalog', epoch: 'list-fixture', revision: ++current.revision, mode: 'snapshot', data: { threads, nextCursor, projects, capabilities } }) + '\n\n');
+        response.write('event: scope\ndata: ' + JSON.stringify({ scope: 'catalog', epoch: 'list-fixture', revision: ++current.revision, mode: 'snapshot', data: { threads, nextCursor, projects: visibleProjects, capabilities } }) + '\n\n');
       };
       current.publishCatalog = publishCatalog;
       const gate = query ? current.searchGate : current.pageGate;
@@ -1319,9 +1319,8 @@ try {
       await projectFilter.press('Enter');
       await page.getByRole('dialog', { name: '选择项目', exact: true }).getByRole('button').filter({ has: page.getByText('历史项目', { exact: true }) }).click();
       await firstRow.getByText(rows[450].title, { exact: true }).waitFor();
-      const oldProjectIndex = projects.findIndex(project => project.projectId === 'old');
-      const [oldProject] = projects.splice(oldProjectIndex, 1);
-      state.publishCatalog();
+      await page.locator('#filter-project-title').waitFor({ state: 'detached' });
+      state.publishCatalog(true, undefined, projects.filter(project => project.projectId !== 'old'));
       const invalidProject = page.getByRole('button', { name: '返回全部项目', exact: true });
       await invalidProject.waitFor();
       const invalidStart = state.windows.length;
@@ -1332,8 +1331,6 @@ try {
       assert.deepEqual(state.windows.slice(invalidStart).map(entry => [entry.projectId, entry.archived, entry.query, entry.unassigned]), [
         [null, false, '', false],
       ], '失效项目返回全部项目只订阅一次普通范围');
-      projects.splice(oldProjectIndex, 0, oldProject);
-      state.publishCatalog();
       const beforePaging = state.windows.length;
       if (desktop) await firstRow.press('End');
       else await list.evaluate(element => { element.scrollTop = element.scrollHeight; });
