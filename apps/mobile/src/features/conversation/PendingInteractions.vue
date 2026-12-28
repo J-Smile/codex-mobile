@@ -443,6 +443,7 @@ function advance() {
 .interaction-body > :deep(.collapse-clip) { display: flex; flex-direction: column; min-height: 0; }
 .interaction-form { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
 .interaction-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-wrap: anywhere; }
+.interaction-scroll:has(> .error-text, > .interaction-status) { overflow-anchor: none; }
 .question-form { display: flex; flex-direction: column; flex: 1; overflow: hidden; }
 .interaction-heading > svg { width: 17px; height: 17px; flex: none; color: var(--muted); }
 .interaction-heading h3 { flex: 1; min-width: 0; max-height: 3em; overflow-y: auto; font-size: 14px; line-height: 1.5; font-weight: 500; margin: 0; overflow-wrap: anywhere; }

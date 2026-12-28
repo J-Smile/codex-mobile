@@ -1048,8 +1048,9 @@ async function checkLongApproval(page, composer) {
     await error.waitFor();
     assert.equal(await error.textContent(), state.formError);
     await waitForActions(false);
-    assert.ok(await scroll.evaluate(element => element.scrollTop === 0 && element.scrollWidth <= element.clientWidth + 1),
-      '失败后回到说明顶部，完整保留长错误');
+    const bounds = await scroll.evaluate(({ scrollTop, scrollWidth, clientWidth }) => ({ scrollTop, scrollWidth, clientWidth }));
+    assert.equal(bounds.scrollTop, 0, '失败后回到说明顶部');
+    assert.ok(bounds.scrollWidth <= bounds.clientWidth + 1, '长错误完整换行，无需横向滚动');
     assert.ok(await scroll.evaluate(element => {
       element.scrollTop = element.scrollHeight;
       const last = element.querySelector('.interaction-detail').getBoundingClientRect();
@@ -1904,7 +1905,9 @@ try {
             assert.equal(await panelError.count(), 0, '手动重试在途时应已清除上次错误');
             assert.equal(await notDispatched.count(), 0, '新请求开始后主输入区不再提示上次未送达');
           }
-          assert.ok(await taskField.isDisabled() && await executor.isDisabled() && await timing.isDisabled());
+          assert.ok(await taskField.isDisabled(), '提交期间任务内容不可编辑');
+          assert.ok(await executor.isDisabled(), '提交期间不可更换执行者');
+          assert.ok(await timing.isDisabled(), '提交期间不可更改处理时间');
           assert.ok(await closeDelegation.isDisabled() && await closeHandle.isDisabled());
           await page.keyboard.press('Escape');
           assert.ok(await closeDelegation.isVisible(), '提交仍在途时 Escape 不应关闭委派面板');
