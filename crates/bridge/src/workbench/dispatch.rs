@@ -182,12 +182,6 @@ impl Bridge {
                 "请使用未担任主控、没有在途派发的独立执行对话。",
             ));
         }
-        let project = self.desktop.project_assignment(&group.thread_id).await;
-        let project_id = project
-            .as_ref()
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| BridgeError::new(403, "官方桌面未确认主对话的项目。"))?;
         // 新建首轮的回执归普通聊天账本，工作台不能跳过首次确认。
         if read_only(&self.paths.data_home.join("operations.sqlite"))?.prepare(
             "SELECT 1 FROM operations WHERE kind='create' AND phase='accepted'
@@ -213,6 +207,17 @@ impl Bridge {
                 "执行对话尚未空闲，请先核对当前任务和队列。",
             ));
         }
+        // 快照和队列会重读单聊，读回的元数据可能不含项目。最后从官方目录补齐归属。
+        self.desktop
+            .hydrate_project_assignment(&group.thread_id)
+            .await?;
+        let project = self.desktop.project_assignment(&group.thread_id).await;
+        let project_id = project
+            .as_ref()
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| BridgeError::new(403, "官方桌面未确认主对话的项目。"))?;
+        self.desktop.hydrate_project_assignment(&target).await?;
         if self.desktop.project_assignment(&target).await.as_ref() != project.as_ref() {
             return Err(BridgeError::new(403, "只能向同一官方项目的执行对话派发。"));
         }

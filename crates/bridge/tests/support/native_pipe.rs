@@ -22,6 +22,7 @@ pub const CREATED: &str = "33333333-3333-4333-8333-333333333333";
 pub struct NativePipe {
     pub calls: Mutex<Vec<Value>>,
     pub reads: Mutex<HashMap<String, Value>>,
+    pub catalog: Mutex<Vec<Value>>,
     pub projects: Mutex<Value>,
     pub hold_reads: AtomicBool,
     pub release_reads: Semaphore,
@@ -43,6 +44,7 @@ impl NativePipe {
                 "schemaVersion":1,"thread":{"id":id,"kind":"codex","hostId":"local",
                 "title":"隔离原生聊天","projectId":"project","status":"idle"},"turns":[]
             }))).collect()),
+            catalog: Mutex::new(Vec::new()),
             projects: Mutex::new(json!({"projects":[{"projectId":"project","projectKind":"local","hostId":"local","label":"隔离项目","path":"/fixture/project"}]})),
             hold_reads: AtomicBool::new(false), release_reads: Semaphore::new(0),
             hold_sends: AtomicBool::new(false), release_sends: Semaphore::new(0),
@@ -140,7 +142,7 @@ impl NativePipe {
                     .unwrap_or(Value::Null)
             }
             "list_projects" => self.projects.lock().await.clone(),
-            "list_threads" => json!({"threads":[],"nextCursor":null}),
+            "list_threads" => json!({"threads":*self.catalog.lock().await,"nextCursor":null}),
             "create_thread" => {
                 if let Some(reply) = self.create_reply.lock().await.clone() {
                     return reply;

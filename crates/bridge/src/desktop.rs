@@ -677,7 +677,7 @@ impl Desktop {
             Err(error) => Err(error),
         }
     }
-    async fn hydrate_project_assignment(&self, id: &str) -> Result<()> {
+    pub(crate) async fn hydrate_project_assignment(&self, id: &str) -> Result<()> {
         if self.project_assignment(id).await.is_some() {
             return Ok(());
         }

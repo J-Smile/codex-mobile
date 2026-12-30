@@ -655,6 +655,47 @@ async fn dispatch_requires_manual_confirmation_and_verified_idle_project() {
 }
 
 #[tokio::test]
+async fn dispatch_checks_the_desktop_catalog_when_thread_reads_omit_the_project() {
+    let client = Client::new().await;
+    let dispatch = client.linked_task().await;
+    // 桌面单聊读取可省略项目，仅目录携带真实归属。相同的工作目录不能替代项目编号。
+    for id in [CHAT, OTHER] {
+        let mut reads = client.peer.reads.lock().await;
+        let thread = &mut reads.get_mut(id).unwrap()["thread"];
+        thread.as_object_mut().unwrap().remove("projectId");
+        thread["status"] = json!({"type":"idle"});
+        thread["cwd"] = json!("/fixture/project");
+    }
+    assert_eq!(
+        client
+            .post(CHAT, 4, dispatch.clone())
+            .await
+            .unwrap_err()
+            .status,
+        403
+    );
+    *client.peer.catalog.lock().await = vec![
+        json!({"kind":"codex","hostId":"local","id":CHAT,"projectId":"official"}),
+        json!({"kind":"codex","hostId":"local","id":OTHER,"projectId":"other"}),
+    ];
+    assert_eq!(
+        client
+            .post(CHAT, 4, dispatch.clone())
+            .await
+            .unwrap_err()
+            .status,
+        403
+    );
+    assert_eq!(client.peer.count("send_message_to_thread").await, 0);
+    client.peer.catalog.lock().await[1]["projectId"] = json!("official");
+    let sent = client.post(CHAT, 4, dispatch).await.unwrap();
+    let receipt = &sent["tasks"][0]["attempts"][0]["dispatch"];
+    assert_eq!(receipt["projectId"], "official");
+    assert_eq!(receipt["phase"], "accepted");
+    assert_eq!(client.peer.count("send_message_to_thread").await, 1);
+}
+
+#[tokio::test]
 async fn dispatch_matches_exact_input_and_turn_after_handoff_and_needs_review() {
     let client = Client::new().await;
     let dispatch = client.linked_task().await;
