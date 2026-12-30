@@ -199,6 +199,55 @@ async fn idle_queue_send_uses_atomic_official_start() {
 }
 
 #[tokio::test]
+async fn provider_rejection_preserves_the_original_thread_and_queued_message() {
+    for (active, method, kind, hint) in [
+        (
+            false,
+            "thread/queue/start",
+            "modelProviderPolicyConflict",
+            "管理策略",
+        ),
+        (true, "turn/steer", "modelProviderMismatch", "不匹配"),
+    ] {
+        let fixture = Fixture::new();
+        let mock = MockDesktop::start_control_fixture(&fixture).await;
+        let original = seed(&mock, active).await;
+        mock.threads.lock().await.get_mut(THREAD).unwrap()["thread"]["modelProvider"] =
+            json!("private-b");
+        let client = desktop(&fixture).await;
+        *mock.provider_rejection.lock().await =
+            Some(("thread/resume", "modelProviderNotConfigured"));
+        let error = client.snapshot(THREAD).await.unwrap_err();
+        assert!(error.message.contains("未配置"), "{}", error.message);
+        assert!(!error.message.contains("private"));
+        assert_eq!(mock.count("thread/resume").await, 1);
+
+        let _stream = live(&client).await;
+        let before = client.queue(THREAD).await.unwrap();
+        *mock.provider_rejection.lock().await = Some((method, kind));
+        let error = client
+            .update_queue(THREAD, send_change(&before))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains(hint), "{}", error.message);
+        assert!(!serde_json::to_string(&error).unwrap().contains("private"));
+        assert_eq!(
+            error.rpc_error.as_deref(),
+            Some(&json!({"code":-32600,"data":{"type":kind}}))
+        );
+        assert!(!error.before_send);
+        assert_eq!(client.queue(THREAD).await.unwrap(), before);
+        assert_eq!(mock.queues.lock().await[THREAD], original);
+        assert_eq!(mock.count(method).await, 1);
+        assert_eq!(mock.count("thread/queue/delete").await, 0);
+        assert_eq!(mock.count("model/list").await, 0);
+        assert_eq!(mock.count("modelProvider/default/set").await, 0);
+        assert_no_interrupt_or_replay(&mock).await;
+        client.close().await;
+    }
+}
+
+#[tokio::test]
 async fn rejected_active_queue_send_preserves_revision_and_rows() {
     let fixture = Fixture::new();
     let mock = MockDesktop::start_control_fixture(&fixture).await;

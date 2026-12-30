@@ -30,22 +30,9 @@ async fn model_catalog_rpc(
     if rpc.is_some_and(|v| v["code"] == -32601) {
         return Ok(None);
     }
-    let reason = rpc
-        .filter(|v| v["code"] == -32600)
-        .and_then(|v| v["data"]["type"].as_str());
-    Err(match reason {
-        Some("modelProviderMismatch") => {
-            BridgeError::new(409, "当前聊天的模型供应商不匹配，请在电脑上核对原渠道。")
-        }
-        Some("modelProviderNotConfigured") => {
-            BridgeError::unavailable("当前聊天的模型供应商未配置，请在电脑上恢复原渠道后重试。")
-        }
-        Some("modelProviderPolicyConflict") => BridgeError::new(
-            409,
-            "当前聊天的模型供应商与管理策略冲突，请在电脑上核对策略。",
-        ),
-        _ => BridgeError::unavailable("未能确认当前聊天的模型目录，请重新读取。"),
-    })
+    Err(rpc
+        .and_then(crate::app_server::model_provider_error)
+        .unwrap_or_else(|| BridgeError::unavailable("未能确认当前聊天的模型目录，请重新读取。")))
 }
 
 pub struct Session {

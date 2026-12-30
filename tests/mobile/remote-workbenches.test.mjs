@@ -118,6 +118,52 @@ test('折叠标题按组统计待验收，刷新后保留总数，切换同名�
   assert.ok(f.calls.every(call => call.options.method === 'GET' && call.url === '/api/workbench/summary'));
 });
 
+test('只筛所选电脑的待验任务，同机刷新归零后可切回全部，换机重置', async t => {
+  const f = fixture(t);
+  const group = { threadId: 'one', title: '第一组', cwd: '/demo', revision: 1, tasks: [
+    { id: '1', title: '等待核收', status: 'review' },
+    { id: '2', title: '待回收', status: 'linked', dispatchPhase: 'completed' },
+  ] };
+  const other = { ...group, threadId: 'two', title: '第二组', tasks: [{ id: '3', title: '返工', status: 'returned' }] };
+  const third = { ...group, threadId: 'three', title: '第三组', tasks: [{ id: '4', title: '检查结果', status: 'review' }] };
+  const refresh = async groups => {
+    const request = f.readSummary();
+    f.calls.at(-1).resolve(Response.json({ groups }));
+    await request;
+    return f.render();
+  };
+  f.selected.value = 'b';
+  const all = await refresh([group, other, third]);
+  assert.match(all, /aria-pressed="true">全部 4/);
+  assert.match(all, /aria-pressed="false">待验收 2/);
+  f.reviewOnly.value = true;
+  const filtered = await f.render();
+  assert.match(filtered, /aria-pressed="true">待验收 2/);
+  assert.match(filtered, /第一组.*2 项任务.*等待核收.*第三组.*检查结果/s);
+  assert.doesNotMatch(filtered, /待回收|第二组|返工/);
+  assert.equal(f.calls.length, 1);
+  group.tasks[0].status = 'accepted';
+  group.revision++;
+  const empty = await refresh([group, other]);
+  assert.match(empty, /aria-pressed="true">待验收 0/);
+  assert.match(empty, /没有待验收的任务/);
+  assert.doesNotMatch(empty, /remote-group/);
+  f.reviewOnly.value = false;
+  assert.match(await f.render(), /已接受.*待回收回复.*已退回/s);
+  assert.equal(f.calls.length, 2);
+  f.reviewOnly.value = true;
+  assert.match(await refresh([third]), /检查结果/);
+  f.selected.value = 'c';
+  assert.doesNotMatch(await f.render(), /remote-filters|检查结果/);
+  assert.match(await refresh([other]), /aria-pressed="true">全部 1/);
+  f.reviewOnly.value = true;
+  f.props.rows = [device('b'), { ...device('c'), online: false }];
+  assert.equal(f.reviewOnly.value, false);
+  assert.doesNotMatch(await f.render(), /remote-filters|没有待验收的任务/);
+  assert.deepEqual(f.calls.map(call => call.connection.desktop.id), ['b', 'b', 'b', 'c']);
+  assert.ok(f.calls.every(call => call.options.method === 'GET' && call.url === '/api/workbench/summary'));
+});
+
 test('跨机摘要区分关联、执行和验收，不接受未知阶段或相互冲突的进度', async t => {
   const f = fixture(t);
   f.selected.value = 'b';

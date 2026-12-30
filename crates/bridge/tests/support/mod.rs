@@ -146,6 +146,7 @@ pub struct MockDesktop {
     pub pending_turn_threads: Mutex<HashSet<String>>,
     pub reject_queue_delete: AtomicBool,
     pub reject_queue_list: AtomicBool,
+    pub provider_rejection: Mutex<Option<(&'static str, &'static str)>>,
     pub reject_thread_list: AtomicBool,
     pub ignore_attachment_filter: AtomicBool,
     pub reject_init: AtomicBool,
@@ -216,6 +217,7 @@ impl MockDesktop {
             pending_turn_threads: Mutex::new(HashSet::new()),
             reject_queue_delete: AtomicBool::new(false),
             reject_queue_list: AtomicBool::new(false),
+            provider_rejection: Mutex::new(None),
             reject_thread_list: AtomicBool::new(false),
             ignore_attachment_filter: AtomicBool::new(false),
             reject_init: AtomicBool::new(false),
@@ -882,6 +884,21 @@ async fn serve(
             break;
         };
         mock.calls.lock().await.push(value.clone());
+        let rejection = mock
+            .provider_rejection
+            .lock()
+            .await
+            .take_if(|(method, _)| value["method"] == *method);
+        if let Some((_, kind)) = rejection {
+            let reply = json!({"jsonrpc":"2.0","id":value["id"],"error":{"code":-32600,
+                "message":"private upstream","data":{"type":kind,"modelProvider":"private-b",
+                "currentModelProvider":"private-a"}}});
+            socket
+                .send(Message::Text(reply.to_string().into()))
+                .await
+                .unwrap();
+            continue;
+        }
         let mutating = mutation(&value);
         if mutating {
             tokio::time::sleep(Duration::from_millis(mock.delay_ms.load(Ordering::Acquire))).await;
