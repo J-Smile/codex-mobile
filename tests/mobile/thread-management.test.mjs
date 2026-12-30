@@ -823,8 +823,15 @@ test('删除先聚焦取消，取消后返回入口，撤权再恢复也须重�
   await f.app.setDeleteConfirmation(true);
   f.props.capabilities.threadDelete = false;
   await vue.nextTick();
-  assert.doesNotMatch(await f.render(), /确认删除|删除聊天/);
+  const revoked = await f.render();
+  assert.deepEqual(deleteButtonStates(revoked), {});
+  assert.doesNotMatch(revoked, /确认删除|永久删除/);
+  assert.match(revoked, /role="status"[^>]*>当前连接不支持删除聊天/);
   f.props.capabilities.threadDelete = true;
+  await vue.nextTick();
+  const restored = await f.render();
+  assert.deepEqual(deleteButtonStates(restored), { 删除聊天: '可用' });
+  assert.doesNotMatch(restored, /当前连接不支持删除聊天/);
   await f.app.apply('delete');
   assert.deepEqual(f.calls, []);
   await f.app.setDeleteConfirmation(true);
