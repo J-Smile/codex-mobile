@@ -177,10 +177,15 @@ function syncViewport(element: HTMLElement, height: number, top = element.scroll
     && threads.value.length > 0 && element.scrollHeight - top - height < 240) void props.catalog.load();
 }
 function select(thread: DesktopThread) { if (!stale.value) emit('select', thread); }
+let managementOpener: HTMLButtonElement | undefined;
 function manage(thread: DesktopThread, event: MouseEvent | KeyboardEvent) {
   hidePreview();
   if (stale.value) return;
   const opener = event.currentTarget as HTMLButtonElement;
+  // 部分桌面 WebView 不派发 contextmenu，按下右键时就打开。随后到达的菜单事件由同一面板接管。
+  if (event.type === 'mousedown') event.preventDefault();
+  if (event.type === 'contextmenu' && opener === managementOpener) return;
+  managementOpener = opener;
   const position = Number(opener.dataset.rowIndex) - firstThreadIndex.value;
   opener.focus({ preventScroll: true });
   // 右键松开时遮罩可能已经接管了指针，列表收不到 pointerup。
@@ -190,6 +195,7 @@ function manage(thread: DesktopThread, event: MouseEvent | KeyboardEvent) {
     if (props.active && list.value) scrollRowIntoView(list.value, Number(opener.dataset.rowIndex));
   }, { once: true });
   emit('manage', thread, async () => {
+    if (managementOpener === opener) managementOpener = undefined;
     if (!props.active || !list.value?.clientHeight) return false;
     if (!stale.value) {
       if (opener.isConnected) {
@@ -410,7 +416,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
         <template v-for="({ thread, executing, attention }, index) in displayRows" :key="thread?.id ?? 'pinned-heading'">
           <button v-if="!thread" type="button" class="pinned-heading" :aria-expanded="pinnedOpen !== false" @keydown.enter="$event.repeat && $event.preventDefault()" @click="emit('update:pinnedOpen', pinnedOpen === false)"><span><Pin v-if="desktop" aria-hidden="true" />置顶</span><component :is="desktop ? ChevronRight : ArrowRight" :class="{ expanded: pinnedOpen !== false }" aria-hidden="true" /></button>
           <div v-else class="catalog-row" :class="{ 'last-pin': desktop && pinnedOpen !== false && start + index === pinGroups?.pinned.length }">
-            <button type="button" :data-row-index="start + index" :data-current-thread="!desktop && selectedId === thread.id ? '' : undefined" :class="['thread-button', 'browser-thread', { selected: desktop && selectedId === thread.id }]" :aria-current="desktop && selectedId === thread.id ? 'true' : undefined" :aria-description="desktop && thread.isUnread ? '有未读回复' : undefined" :aria-keyshortcuts="canManageWithKeyboard ? 'Shift+F10 ContextMenu' : undefined" :title="!compact || coarse ? thread.title : undefined" @pointermove="schedulePreview($event, thread.id)" @focus="schedulePreview($event, thread.id)" @pointerleave="leavePreview" @blur="hidePreview" @pointerdown="hidePreview" @contextmenu.prevent="manage(thread, $event)" @keydown="resultKeys($event, thread)" @click="select(thread)">
+            <button type="button" :data-row-index="start + index" :data-current-thread="!desktop && selectedId === thread.id ? '' : undefined" :class="['thread-button', 'browser-thread', { selected: desktop && selectedId === thread.id }]" :aria-current="desktop && selectedId === thread.id ? 'true' : undefined" :aria-description="desktop && thread.isUnread ? '有未读回复' : undefined" :aria-keyshortcuts="canManageWithKeyboard ? 'Shift+F10 ContextMenu' : undefined" :title="!compact || coarse ? thread.title : undefined" @pointermove="schedulePreview($event, thread.id)" @focus="schedulePreview($event, thread.id)" @pointerleave="leavePreview" @blur="hidePreview" @pointerdown="hidePreview" @mousedown.right="desktop && manage(thread, $event)" @contextmenu.prevent="manage(thread, $event)" @keydown="resultKeys($event, thread)" @click="select(thread)">
               <ChatDotRound v-if="!desktop" class="browser-thread-icon" aria-hidden="true" />
               <span class="browser-thread-copy">
                 <span class="thread-title">{{ thread.title || '未命名聊天' }}</span>

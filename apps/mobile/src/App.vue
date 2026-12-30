@@ -1165,6 +1165,9 @@ function threadProjectId(thread: DesktopThread) {
 const active = computed(() => !!runningTurn.value);
 const shouldQueue = computed(() => !newChat.value && (active.value
   || !!selectedThread.value && threadActive(selectedThread.value) || !!queueState.value?.messages.length));
+const queueModelHint = computed(() => shouldQueue.value && hasMessage.value && capabilities.value.queue
+  && !capabilities.value.bridgeQueue && (modelSelection.value.model || modelSelection.value.thinking)
+  ? '排队沿用对话模型，所选模型和思考强度保留到下次直接发送。' : '');
 const resumableTurn = computed(() => {
   if (!capabilities.value.resume || newChat.value || !selectedId.value || shouldQueue.value) return;
   const turn = turns.value.at(-1);
@@ -2418,9 +2421,9 @@ async function send(immediate = false) {
   error.value = '';
   notice.value = '';
   try {
-    await sendMessage(sent.prompt + sent.annotations, mode, images, sent.selection, immediate);
+    const { keepSelection } = await sendMessage(sent.prompt + sent.annotations, mode, images, sent.selection, immediate);
     const textBeforeClear = selectedId.value === threadId ? draftText.value : '';
-    clearSubmittedDraft(sent);
+    clearSubmittedDraft(sent, keepSelection);
     if (selectedId.value === threadId) {
       await nextTick();
       // 清空正文由监听统一测高，纯图片、只有引用或已改稿时仍需在回执后测量。
@@ -2439,11 +2442,18 @@ async function sendMessage(prompt: string, mode: MessageMode, images: UploadedIm
   }
   // 原生纯文字回执仅含目标聊天。带图与直连输入携带可与正式消息对应的客户端 ID。
   const receiptOnly = !!capabilities.value.native && !images.length;
+  function receipt(queued: boolean) {
+    const keepSelection = queued && !bridgeQueue && !!(selection.model || selection.thinking);
+    if (keepSelection && selectedId.value === threadId && mode === 'now') {
+      notice.value = '任务已开始，已按对话模型排队。所选设置保留到下次直接发送。';
+    }
+    return { queued, keepSelection };
+  }
   let requestId = '';
   try {
     const result = await submissions.sendMessage(threadId, { prompt, images: images.map(image => image.id), mode,
       ...(bridgeQueue ? { bridgeQueue: true } : {}),
-      ...(steer ? { steer: true } : {}), ...selection },
+      ...(steer ? { steer: true } : {}), ...(mode === 'now' || bridgeQueue ? selection : {}) },
       id => {
         requestId = id;
         submissions.messageReceipts.delete(threadId);
@@ -2462,11 +2472,11 @@ async function sendMessage(prompt: string, mode: MessageMode, images: UploadedIm
     if (selectedId.value === threadId && mode === 'now') {
       void scrollBottom();
     }
-    return result.queued === true;
+    return receipt(result.queued === true || mode === 'queue');
   } catch (failure) {
     pendingMessages.value = pendingMessages.value.filter(message => message.requestId !== requestId);
     const recovered = submissions.messageReceipts.get(threadId);
-    if (recovered?.requestId === requestId) return recovered.queued || mode === 'queue';
+    if (recovered?.requestId === requestId) return receipt(recovered.queued || mode === 'queue');
     if (requestId && selectedId.value === threadId && (failure as Error).name !== 'AbortError' && !submissions.notDispatched.has(threadId)) {
       // 首次核对也可能断网。只接受本次发送的迟到回执，切聊天或再次发送就停止等待。
       const message = (failure as Error).message;
@@ -2738,10 +2748,10 @@ async function delegate(request: DelegationRequest) {
   delegationError.value = '';
   notice.value = '';
   try {
-    const queued = await sendMessage(composeDraftContext(original.contexts, request.prompt) + sent.annotations,
+    const { queued, keepSelection } = await sendMessage(composeDraftContext(original.contexts, request.prompt) + sent.annotations,
       request.mode, images, sent.selection, request.mode === 'now', isCurrent);
     const textBeforeClear = isCurrent() ? draftText.value : '';
-    clearSubmittedDraft(sent);
+    clearSubmittedDraft(sent, keepSelection);
     if (isCurrent()) {
       if (subagentInputRejected.value) error.value = '';
       if (!queued) notice.value = '已发送委派请求';
@@ -2792,7 +2802,7 @@ function captureDraft(images = attachments.readyImages(), prompt = draft.value) 
   const submittedImages = images.map(({ id, notes }) => ({ id, notes }));
   return { key, prompt, annotations, edit: draftEdits.get(key), images: submittedImages, selection: modelSelection.value };
 }
-function clearSubmittedDraft(sent: ReturnType<typeof captureDraft> & { delegationEditVersion?: number; delegationEdited?: boolean }) {
+function clearSubmittedDraft(sent: ReturnType<typeof captureDraft> & { delegationEditVersion?: number; delegationEdited?: boolean }, keepSelection = false) {
   const delegationEdited = sent.delegationEdited === true
     || (sent.delegationEditVersion !== undefined && sent.delegationEditVersion !== (delegationEditVersions.get(sent.key) || 0));
   const draftEdited = draftEdits.get(sent.key) !== sent.edit;
@@ -2807,7 +2817,7 @@ function clearSubmittedDraft(sent: ReturnType<typeof captureDraft> & { delegatio
     images = images.filter(image => current.has(image.id) && current.get(image.id) === image.notes);
   }
   attachments.clear(sent.key, images.map(image => image.id));
-  if (modelDrafts[sent.key] === sent.selection) delete modelDrafts[sent.key];
+  if (!keepSelection && modelDrafts[sent.key] === sent.selection) delete modelDrafts[sent.key];
 }
 function submitNewChat(sent: ReturnType<typeof captureDraft>, prompt: string, started?: (id: string) => void) {
   return submissions.createChat(creationSource.value, selectedProjectId.value, {
@@ -3312,13 +3322,13 @@ onUnmounted(() => {
         <MessageQueue ref="queuePanel" :editor-host="desktopWorkspace ? composerDock : undefined" @edited="restoreComposerFocus" v-if="selectedId && capabilities.queue" :key="selectedId" :thread-id="selectedId" :desktop="desktopWorkspace" :queue="queueState" :loading="queueLoading" :busy="queueBusy" :error="queueError" :actions="messageQueue" :capabilities="capabilities" :active="active" :disabled="!capabilities.queue || sending || streamStatus !== 'connected'" @reload="messageQueue.reload" />
         <PendingInteractions ref="pendingPanel" v-if="selectedId" :state="interactionReplies" :ready="interactionAuthority" :composer="composer" :keyboard-open="keyboardOpen" :thread-id="selectedId" :interactions="interactions" :desktop-supported="!!capabilities.desktopNavigation" :opening-desktop="openingDesktop" :disabled="!canReplyToInteraction" :checking-label="streamStatus === 'disconnected' || streamStatus === 'history' ? '等待连接后核对' : undefined" unavailable-reason="当前连接不支持回复此请求，请在电脑上的 Codex 处理。" @state="interactionState = $event" @desktop="openDesktop" />
         <Transition name="composer-notice">
-          <div v-if="(visibleNotice || subagentInputRejected) && !interactionState.expanded" class="composer-notice" role="status">
+          <div v-if="(visibleNotice || queueModelHint || subagentInputRejected) && !interactionState.expanded" class="composer-notice" role="status">
             <template v-if="subagentInputRejected">
               <button v-if="conversationHistory.canGoBack.value" type="button" class="text-button composer-parent-link"
                 @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()" @click="backToPrevious">在上级对话继续<ArrowRight aria-hidden="true" /></button>
               <span v-else>请在发起任务的对话继续。</span>
             </template>
-            <span v-else>{{ visibleNotice }}</span>
+            <span v-else>{{ visibleNotice || queueModelHint }}</span>
           </div>
         </Transition>
         </div>

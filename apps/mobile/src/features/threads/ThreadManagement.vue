@@ -153,6 +153,7 @@ async function apply(action: Action) {
           <button v-if="capabilities.threadArchive" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('archive')"><span><FolderOpened />{{ archived ? '恢复聊天' : '归档聊天' }}</span><Loading v-if="busy === 'archive'" class="is-spin" /></button>
           <button v-if="capabilities.threadDelete && !confirmingDelete" ref="deleteButton" type="button" class="settings-row settings-action destructive" :disabled="!connected || !!busy" @keydown.enter="$event.repeat && $event.preventDefault()" @click="setDeleteConfirmation(true)"><span><Delete />删除聊天</span></button>
         </div>
+        <p v-if="connected && capabilities.threadDelete === false" class="muted small" role="status">当前连接不支持删除聊天。请在电脑端启用共享连接后重试。</p>
         <div v-if="confirmingDelete" class="thread-delete-confirm" role="group" aria-label="确认删除聊天" :aria-describedby="titleId + '-warning'">
           <p :id="titleId + '-warning'">永久删除“{{ displayTitle }}”？其子对话和附属聊天也会删除，无法恢复。</p>
           <div>

@@ -2278,7 +2278,27 @@ try {
     try {
       await page.goto(origin + '/?workspace=desktop&client=native&thread=' + thread.id);
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
+      await composer.click();
+      assert.ok(await composer.evaluate(input => {
+        const background = getComputedStyle(input).backgroundColor;
+        return background === getComputedStyle(input.closest('.composer')).backgroundColor
+          && background !== 'rgba(0, 0, 0, 0)' && background !== 'transparent';
+      }), '点按后正文输入层与外框保持相同实底');
       await composer.fill('保留的桌面草稿');
+      if (viewport.width === 1440) {
+        const row = page.locator('.navigation-pane .browser-thread').first();
+        const panel = page.getByRole('dialog', { name: '管理聊天', exact: true });
+        for (const nativeMenu of [false, true]) {
+          if (nativeMenu) await row.click({ button: 'right' });
+          else await row.dispatchEvent('mousedown', { button: 2, buttons: 2 });
+          await panel.getByRole('button', { name: '删除聊天', exact: true }).click();
+          await panel.getByRole('button', { name: '取消', exact: true }).click();
+          await page.keyboard.press('Escape');
+          await page.locator('.thread-management').waitFor({ state: 'detached' });
+          assert.equal(await composer.innerText(), '保留的桌面草稿');
+        }
+        assert.ok(!state.calls.some(call => call.query.includes('action=delete')), '右键与取消不发删除请求');
+      }
       if (viewport.width === 880) {
         assert.ok((await page.locator('.navigation-pane .browser-thread').first().boundingBox()).height >= 44);
         const header = page.locator('.navigation-header');

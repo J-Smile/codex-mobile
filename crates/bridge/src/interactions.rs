@@ -197,11 +197,15 @@ pub fn normalize(request: &Value) -> Option<Value> {
 }
 
 fn reply_answers(body: &str) -> Option<Vec<Value>> {
+    // 桌面可在结构化答案之后追加正文。按 JSON 边界读取，答案中出现结束标签也不会截断。
     let body = body
-        .trim()
-        .strip_prefix("<send_user_message_question_reply>")?
-        .strip_suffix("</send_user_message_question_reply>")?;
-    let value: Value = serde_json::from_str(body.trim()).ok()?;
+        .trim_start()
+        .strip_prefix("<send_user_message_question_reply>")?;
+    let mut values = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+    let value = values.next()?.ok()?;
+    body[values.byte_offset()..]
+        .trim_start()
+        .strip_prefix("</send_user_message_question_reply>")?;
     let entries = match value {
         Value::Array(entries) => entries,
         value => vec![value],
@@ -291,7 +295,10 @@ pub fn async_pending(turns: &[Value]) -> Vec<Value> {
             if let Some(entries) = reply_answers(body) {
                 answers.extend(entries.into_iter().map(|a| {
                     (
-                        a["questionItemId"].as_str().unwrap().to_string(),
+                        // 桌面返回的题号是 JSON 字符串，数组分隔符两侧的空格不改变题号。
+                        serde_json::from_str::<(String, String, usize)>(text(&a["questionItemId"]))
+                            .map(|id| json!(id).to_string())
+                            .unwrap_or_else(|_| text(&a["questionItemId"]).to_owned()),
                         turn_index,
                     )
                 }));

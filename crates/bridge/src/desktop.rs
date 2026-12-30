@@ -592,6 +592,13 @@ impl Desktop {
                                     .before_send()
                             })?;
                             for row in rows {
+                                // 旧服务可能忽略附属聊天筛选。整批核实归属后才进入删除阶段。
+                                if row["attachedToThreadId"] != targets[index] {
+                                    return Err(BridgeError::unavailable(
+                                        "官方未确认附属聊天归属，尚未删除。",
+                                    )
+                                    .before_send());
+                                }
                                 let child = row["id"]
                                     .as_str()
                                     .filter(|id| uuid::Uuid::parse_str(id).is_ok())
@@ -1994,11 +2001,7 @@ impl Desktop {
                         .is_some_and(|rows| !rows.is_empty())
                 }))
         {
-            if !selection.is_empty() {
-                return Err(
-                    BridgeError::new(409, "任务已开始，队列暂不支持覆盖模型设置。").before_send(),
-                );
-            }
+            // 官方队列按对话设置执行。返回 queued，客户端据此保留本轮模型选择。
             return Self::enqueue_on(&connection, id, prompt, message_id, images).await;
         }
         let mut params = json!({"threadId":id,"input":Self::input(prompt,images),"clientUserMessageId":message_id});

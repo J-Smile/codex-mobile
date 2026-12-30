@@ -272,7 +272,9 @@ impl Session {
             "contextPlugins":connected,"contextBrowser":controls,"delegation":connected,
             "threadRename":management("set_thread_title"),"threadPin":management("set_thread_pinned"),
             "threadReadState":management("set_thread_read_state"),
-            "threadArchive":management("set_thread_archived"),"threadDelete":management("delete_thread"),
+            "threadArchive":management("set_thread_archived"),
+            // 共享连接通过同实例的 thread/delete 删除，只有纯原生连接依赖 App Tools。
+            "threadDelete":controls || management("delete_thread"),
             "modelSelection":native && self.model_efforts().is_some(),
             "resume":connected && native,"resumeInterrupted":connected && native,"asyncReplies":connected && native,
             "queueStart":connected,"queueReorder":connected,"queueEdit":connected,

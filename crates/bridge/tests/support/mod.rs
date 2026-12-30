@@ -147,6 +147,7 @@ pub struct MockDesktop {
     pub reject_queue_delete: AtomicBool,
     pub reject_queue_list: AtomicBool,
     pub reject_thread_list: AtomicBool,
+    pub ignore_attachment_filter: AtomicBool,
     pub reject_init: AtomicBool,
     pub native_images: AtomicBool,
     pub native_text_thread: Mutex<Option<String>>,
@@ -216,6 +217,7 @@ impl MockDesktop {
             reject_queue_delete: AtomicBool::new(false),
             reject_queue_list: AtomicBool::new(false),
             reject_thread_list: AtomicBool::new(false),
+            ignore_attachment_filter: AtomicBool::new(false),
             reject_init: AtomicBool::new(false),
             native_images: AtomicBool::new(false),
             native_text_thread: Mutex::new(None),
@@ -467,7 +469,9 @@ impl MockDesktop {
                 let data: Vec<_> = threads
                     .values()
                     .filter(|state| {
-                        state["thread"]["attachedToThreadId"] == params["attachedToThreadId"]
+                        (self.ignore_attachment_filter.load(Ordering::Acquire)
+                            || state["thread"]["attachedToThreadId"]
+                                == params["attachedToThreadId"])
                             && (state["thread"]["archived"] == true) == (params["archived"] == true)
                             && params["includedThreadIds"]
                                 .as_array()
@@ -523,10 +527,12 @@ impl MockDesktop {
                 if self.missing_desktop_tools.load(Ordering::Acquire) {
                     json!({"data":[]})
                 } else {
+                    // 共享连接只提供 thread/delete，不依赖原生删除工具。
                     let tools = app_tools_catalog()["tools"]
                         .as_array()
                         .unwrap()
                         .iter()
+                        .filter(|tool| tool["name"] != "delete_thread")
                         .cloned()
                         .map(|mut tool| {
                             tool.as_object_mut().unwrap().remove("namespace");
