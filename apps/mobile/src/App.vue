@@ -2444,7 +2444,7 @@ async function sendMessage(prompt: string, mode: MessageMode, images: UploadedIm
   const receiptOnly = !!capabilities.value.native && !images.length;
   function receipt(queued: boolean) {
     const keepSelection = queued && !bridgeQueue && !!(selection.model || selection.thinking);
-    if (keepSelection && selectedId.value === threadId && mode === 'now') {
+    if (keepSelection && mode === 'now' && !steer && selectedId.value === threadId) {
       notice.value = '任务已开始，已按对话模型排队。所选设置保留到下次直接发送。';
     }
     return { queued, keepSelection };

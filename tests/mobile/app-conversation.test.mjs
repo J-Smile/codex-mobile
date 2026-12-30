@@ -34,6 +34,7 @@ methods.add('closeContext');
 declarations.add('draftParts');
 declarations.add('draftText');
 declarations.add('shouldQueue');
+declarations.add('modelSelection');
 declarations.add('currentOperation');
 methods.add('deferUntilSearchCloses');
 methods.add('searchShortcut');
@@ -152,7 +153,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
     chatPane: shallowRef(), chatTopbar: shallowRef(), composerRegion: shallowRef(), latestInHeader: ref(false),
     creationSource: ref('source'),
     capabilities: ref({ send: true, create: true, resume: true, interrupt: true, images: true, queue: true }),
-    modelSelection: ref({}), modelPicker: ref(), modelDrafts: reactive({}),
+    modelPicker: ref(), modelDrafts: reactive({}),
     authenticated: ref(true), selectedId: ref('child'), selectedProjectId: ref('project'),
     selectedThread: ref({ id: 'child', title: '子对话' }), threads: shallowRef([]),
     archiveCatalog: catalog(), searchCatalog: catalog(), projects: ref([]), search: ref(''), chatMenuTrigger: shallowRef(),
@@ -244,7 +245,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   bindings.submissions = submissions;
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), script
-    + '\nreturn { ' + [...methods].join(', ') + ', view, usagePaused, managementThread, managementPending, canReplyToInteraction, reviewRequests, reviewTarget, reviewedFile, quoteSources, normalCatalog, delegationParts, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, desktopDelegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, draftParts, draftText, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, currentOperation, conversationHistory, capture: conversationHistory.capture };')(...Object.values(bindings)));
+    + '\nreturn { ' + [...methods].join(', ') + ', view, usagePaused, managementThread, managementPending, canReplyToInteraction, reviewRequests, reviewTarget, reviewedFile, quoteSources, normalCatalog, delegationParts, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, desktopDelegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, draftParts, draftText, modelSelection, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, currentOperation, conversationHistory, capture: conversationHistory.capture };')(...Object.values(bindings)));
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
@@ -2403,6 +2404,7 @@ test('仅文字连接由目标电脑托管，保留原聊天身份且不做即�
   const calls = [];
   const app = fixture(t, async (url, options) => { calls.push({url, ...JSON.parse(options.body)}); return { queued: true }; });
   app.capabilities.value = { send: true, native: true, queue: true, bridgeQueue: true };
+  app.modelSelection.value = { model: 'selected-model', thinking: 'high' };
   app.turns.value = [{ id: 'busy', status: 'inProgress', items: [] }];
   assert.equal(app.composerAction.value.label, '加入队列');
   await app.send();
@@ -2410,6 +2412,9 @@ test('仅文字连接由目标电脑托管，保留原聊天身份且不做即�
   assert.match(calls[0].url, /threads\/child\/messages$/);
   assert.equal(calls[0].mode, 'queue');
   assert.equal(calls[0].bridgeQueue, true);
+  assert.equal(calls[0].model, 'selected-model');
+  assert.equal(calls[0].thinking, 'high');
+  assert.equal(app.modelDrafts.child, undefined);
   assert.equal(app.pendingMessages.value.length, 0);
 });
 test('电脑代排报错时主稿和委派都保留，队列恢复后仍需手动提交', async t => {
@@ -2489,10 +2494,33 @@ test('同实例原生消息通道接入控制后，忙时提交官方队列', as
   const calls = [];
   const app = fixture(t, async (url, options) => { calls.push(JSON.parse(options.body)); return { queued: true }; });
   app.capabilities.value = { send: true, native: true, queue: true, interrupt: true };
+  app.modelSelection.value = { model: 'selected-model', thinking: 'high' };
   app.turns.value = [{ id: 'busy', status: 'inProgress', items: [] }];
   assert.equal(app.composerAction.value.label, '加入队列');
   await app.send();
   assert.equal(calls[0].mode, 'queue');
+  assert.equal(calls[0].model, undefined);
+  assert.equal(calls[0].thinking, undefined);
+  assert.deepEqual(app.modelDrafts.child, { model: 'selected-model', thinking: 'high' });
+  assert.equal(app.notice.value, '');
+});
+test('普通发送转入官方队列时说明模型沿用规则，下次直接发送使用原选择', async t => {
+  const app = fixture(t, () => ({ queued: app.submissions.calls.length === 1 }));
+  app.modelSelection.value = { model: 'selected-model', thinking: 'high' };
+  await app.send();
+  assert.equal(app.submissions.calls[0].body.mode, 'now');
+  assert.match(app.notice.value, /已按对话模型排队/);
+  assert.deepEqual(app.modelDrafts.child, { model: 'selected-model', thinking: 'high' });
+  assert.equal(app.draft.value, '');
+
+  app.draft.value = '下次直接发送';
+  await app.send();
+  const sent = app.submissions.calls[1].body;
+  assert.equal(sent.mode, 'now');
+  assert.equal(sent.model, 'selected-model');
+  assert.equal(sent.thinking, 'high');
+  assert.equal(app.modelDrafts.child, undefined);
+  assert.equal(app.notice.value, '');
 });
 const snapshot = (from, through, nextCursor) => ({ capabilities: { send: true, resume: true, interrupt: true }, ...page(from, through, nextCursor), connection: 'live' });
 const saved = () => ({ threadId: 'parent', projectId: 'project', thread: { id: 'parent', title: '父对话' },
