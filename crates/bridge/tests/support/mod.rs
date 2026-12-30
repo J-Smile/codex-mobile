@@ -469,9 +469,16 @@ impl MockDesktop {
                 let data: Vec<_> = threads
                     .values()
                     .filter(|state| {
+                        // 普通目录未指定供应商时，官方只返回默认渠道的对话。
+                        let provider = &state["thread"]["modelProvider"];
+                        let matches_provider = match params["modelProviders"].as_array() {
+                            Some(ids) => ids.is_empty() || ids.contains(provider),
+                            None => !params["attachedToThreadId"].is_null() || provider.is_null(),
+                        };
                         (self.ignore_attachment_filter.load(Ordering::Acquire)
                             || state["thread"]["attachedToThreadId"]
                                 == params["attachedToThreadId"])
+                            && matches_provider
                             && (state["thread"]["archived"] == true) == (params["archived"] == true)
                             && params["includedThreadIds"]
                                 .as_array()

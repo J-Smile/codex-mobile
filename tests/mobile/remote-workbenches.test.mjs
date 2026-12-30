@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { compileScript, parse } from '@vue/compiler-sfc';
+import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
 import { renderToString } from 'vue/server-renderer';
@@ -11,14 +11,15 @@ import { bindRelayDesktop, relayDesktop, RelayError } from '../../apps/mobile/sr
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/workbench/RemoteWorkbenches.vue', import.meta.url), 'utf8');
 const descriptor = parse(source).descriptor;
-function compile(inlineTemplate) {
-  const script = compileScript(descriptor, { id: 'remote-workbenches', inlineTemplate });
-  return ts.transpileModule(script.content, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-  }).outputText;
-}
-const setup = compile(false);
-const view = compile(true);
+const id = 'remote-workbenches';
+const script = compileScript(descriptor, { id });
+const template = compileTemplate({
+  id, filename: descriptor.filename, source: descriptor.template.content,
+  compilerOptions: { bindingMetadata: script.bindings, expressionPlugins: ['typescript'] },
+});
+const compiled = ts.transpileModule(script.content + '\n' + template.code, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+}).outputText;
 const device = id => ({
   id, name: '同名电脑', online: true, status: '在线', paired: { id, publicKey: id },
 });
@@ -39,18 +40,18 @@ function fixture(t) {
   }
   const imports = { vue, '../../transport': { RelayError }, '../relay/connection': { RelayConnection }, '../relay/devices': { formatDesktopName },
     './workbench': { dispatchLabels } };
-  function load(script) {
-    const module = { exports: {} };
-    new Function('require', 'module', 'exports', script)(name => imports[name], module, module.exports);
-    return module.exports.default;
-  }
+  const module = { exports: {} };
+  new Function('require', 'module', 'exports', compiled)(name => imports[name], module, module.exports);
   const props = vue.shallowReactive({ current: 'a', rows: [
     device('a'), device('b'), device('c'), { ...device('d'), paired: undefined },
   ] });
   const scope = vue.effectScope();
   t.after(() => scope.stop());
-  const state = scope.run(() => load(setup).setup(props, { expose() {} }));
-  return { calls, props, scope, ...state, render: () => renderToString(vue.createSSRApp(load(view), props)) };
+  const component = module.exports.default;
+  const state = scope.run(() => component.setup(props, { expose() {} }));
+  // 让模板复用已读取的摘要，核对折叠标题时不再创建一份空状态。
+  const view = { ...component, setup: () => state, render: module.exports.render };
+  return { calls, props, scope, ...state, render: () => renderToString(vue.createSSRApp(view, props)) };
 }
 
 test('跨机只显示其他已配对电脑，明确读取后只请求摘要，当前传输不变', async t => {
@@ -78,6 +79,43 @@ test('跨机只显示其他已配对电脑，明确读取后只请求摘要，�
   assert.equal(f.groups.value[0].title, '目标项目');
   assert.equal(call.connection.closed, true);
   assert.equal(relayDesktop(), 'a');
+});
+
+test('折叠标题按组统计待验收，刷新后保留总数，切换同名电脑和失效时清除旧提示', async t => {
+  const f = fixture(t);
+  const title = '项目'.repeat(60);
+  const tasks = ['review', 'linked', 'accepted', 'returned', 'unassigned', 'review'].map((status, index) =>
+    ({ id: String(index), title: '任务' + index, status }));
+  tasks[1].dispatchPhase = 'completed';
+  const group = { threadId: 't', title, cwd: '/demo', revision: 3, tasks };
+  const read = async response => {
+    const request = f.readSummary();
+    f.calls.at(-1).resolve(response);
+    await request;
+    const html = await f.render();
+    return [...html.matchAll(/<details class="remote-group"><summary>(.*?)<\/summary>/gs)]
+      .map(match => match[1].replace(/<[^>]*>/g, ''));
+  };
+  f.selected.value = 'b';
+  const headers = await read(Response.json({ groups: [group, { ...group, threadId: 'empty', title: '', tasks: [] }] }));
+  assert.equal(headers.length, 2);
+  assert.match(headers[0], /^2 项待验收/);
+  assert.ok(headers[0].includes(title));
+  assert.match(headers[0], /版本 3 · 6 项任务/);
+  assert.match(headers[1], /未命名对话.*0 项任务/);
+  assert.doesNotMatch(headers[1], /待验收/);
+  for (const task of tasks) if (task.status === 'review') task.status = 'accepted';
+  const [updated] = await read(Response.json({ groups: [{ ...group, revision: 4 }] }));
+  assert.match(updated, /版本 4 · 6 项任务/);
+  assert.doesNotMatch(updated, /待验收/);
+  assert.match((await read(result('电脑乙')))[0], /1 项待验收/);
+  f.selected.value = 'c';
+  assert.doesNotMatch(await f.render(), /电脑乙|待验收/);
+  assert.match((await read(result('电脑丙')))[0], /1 项待验收.*电脑丙/);
+  assert.deepEqual(await read(new Response(null, { status: 403 })), []);
+  assert.doesNotMatch(await f.render(), /电脑丙|待验收/);
+  assert.deepEqual(f.calls.map(call => call.connection.desktop.id), ['b', 'b', 'b', 'c', 'c']);
+  assert.ok(f.calls.every(call => call.options.method === 'GET' && call.url === '/api/workbench/summary'));
 });
 
 test('跨机摘要区分关联、执行和验收，不接受未知阶段或相互冲突的进度', async t => {

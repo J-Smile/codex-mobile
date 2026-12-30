@@ -18,6 +18,9 @@ const choices = computed(() => props.rows
 const selected = ref('');
 const target = computed(() => choices.value.find(row => row.id === selected.value));
 const groups = shallowRef<Group[]>();
+const groupSummaries = computed(() => groups.value?.map(group => ({
+  group, reviewCount: group.tasks.filter(task => task.status === 'review').length,
+})));
 const error = ref('');
 const pending = shallowRef<AbortController>();
 
@@ -104,8 +107,9 @@ async function readSummary() {
     <p v-else-if="pending" role="status">正在读取摘要…</p>
     <p v-else-if="error" role="alert">{{ error }}</p>
     <p v-else-if="groups?.length === 0" role="status">没有可查看的已启用工作台。</p>
-    <details v-for="group in groups" :key="group.threadId" class="remote-group">
+    <details v-for="{ group, reviewCount } in groupSummaries" :key="group.threadId" class="remote-group">
       <summary>
+        <span v-if="reviewCount" class="review">{{ reviewCount }} 项待验收</span>
         {{ group.title || '未命名对话' }}
         <span class="remote-note">{{ group.cwd }} · 版本 {{ group.revision }} · {{ group.tasks.length }} 项任务</span>
       </summary>
@@ -135,5 +139,6 @@ p { margin: 6px 0; }
 ul { margin: 0; padding: 0; }
 li { padding-block: 5px; }
 li span + span { flex: none; }
-li .review { color: var(--signal); font-weight: 600; }
+.remote-group .review { color: var(--signal); font-weight: 600; }
+summary .review { margin-inline-end: 6px; white-space: nowrap; font-size: 13px; font-variant-numeric: tabular-nums; }
 </style>

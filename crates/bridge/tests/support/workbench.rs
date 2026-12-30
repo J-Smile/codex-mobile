@@ -696,6 +696,27 @@ async fn dispatch_checks_the_desktop_catalog_when_thread_reads_omit_the_project(
 }
 
 #[tokio::test]
+async fn dispatch_uses_the_updated_leader_project_when_loading_the_worker() {
+    let client = Client::new().await;
+    let dispatch = client.linked_task().await;
+    // 只有执行对话需要补查，返回的同页目录也更新了主对话的项目。
+    client.peer.reads.lock().await.get_mut(OTHER).unwrap()["thread"]
+        .as_object_mut()
+        .unwrap()
+        .remove("projectId");
+    *client.peer.catalog.lock().await = vec![
+        json!({"kind":"codex","hostId":"local","id":CHAT,"projectId":"moved"}),
+        json!({"kind":"codex","hostId":"local","id":OTHER,"projectId":"project"}),
+    ];
+    assert_eq!(
+        client.post(CHAT, 4, dispatch).await.unwrap_err().status,
+        403
+    );
+    assert_eq!(client.peer.count("send_message_to_thread").await, 0);
+    assert_eq!(client.get(CHAT).await["revision"], 4);
+}
+
+#[tokio::test]
 async fn dispatch_matches_exact_input_and_turn_after_handoff_and_needs_review() {
     let client = Client::new().await;
     let dispatch = client.linked_task().await;

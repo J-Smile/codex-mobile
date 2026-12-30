@@ -380,7 +380,7 @@ function historyTurn(t, items, readItem = requestItem, copyText) {
           },
         },
       };
-      const element = type === 'div' ? { contains: () => false, getBoundingClientRect() {} } : {};
+      const element = type === 'div' ? { contains: () => false, getBoundingClientRect() {}, closest: () => null } : {};
       element.children = [];
       elements[type]?.push(element);
       return element;
@@ -2083,4 +2083,69 @@ test('当前轮次追加文字不刷新已有工具分组，工具结果、顺�
   props.turn = { ...props.turn, items: [user, answer] };
   assert.deepEqual(app.blocks.value.map(block => block.id), ['user', 'reply']);
   assert.deepEqual(original[0].items, [command]);
+});
+
+test('长执行组按正文可读高度显示末尾收起，输出变短、视口变高和关闭后释放入口', async t => {
+  const observed = new Set();
+  let measure;
+  const view = loadView(t, 'ActivityGroup', {
+    runtime: { ...vue, useId: () => 'long-group' },
+    ResizeObserver: class {
+      constructor(callback) { measure = callback; }
+      observe(node) { observed.add(node); }
+      disconnect() { observed.clear(); }
+    },
+  });
+  const style = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => ({ scrollPaddingTop: '12px', scrollPaddingBottom: '18px' });
+  t.after(() => {
+    if (style) globalThis.getComputedStyle = style;
+    else delete globalThis.getComputedStyle;
+  });
+  const scope = vue.effectScope();
+  t.after(() => scope.stop());
+  const props = vue.reactive({ threadId: 'fixture', running: false, live: true,
+    items: ['a', 'b'].map(id => ({ id, type: 'commandExecution', status: 'completed' })) });
+  const group = scope.run(() => view.setup(props, { expose() {}, emit() {} }));
+  const viewport = { clientHeight: 430 };
+  const list = vue.markRaw({ offsetHeight: 356, closest: selector => selector === '.conversation-scroll' ? viewport : null });
+  const calls = [];
+  group.records.value = list;
+  group.toggle.value = vue.markRaw({
+    offsetHeight: 44,
+    focus(options) { calls.push(['focus', options.preventScroll]); },
+    scrollIntoView(options) { calls.push(['scroll', options.block, options.behavior]); },
+  });
+  await vue.nextTick();
+  assert.equal(observed.size, 0);
+  group.expandedByUser.value = true;
+  await vue.nextTick();
+  assert.deepEqual(observed, new Set([viewport, list]));
+  measure();
+  assert.equal(group.showCollapse.value, false, '一屏内只用原标题收起');
+  list.offsetHeight += 1;
+  measure();
+  assert.equal(group.showCollapse.value, true);
+  viewport.clientHeight = 650;
+  measure();
+  assert.equal(group.showCollapse.value, false);
+  list.offsetHeight = 850;
+  measure();
+  assert.equal(group.showCollapse.value, true);
+  list.offsetHeight = 120;
+  measure();
+  assert.equal(group.showCollapse.value, false);
+  list.offsetHeight = 850;
+  measure();
+  group.collapseFromEnd();
+  await vue.nextTick();
+  assert.equal(group.expanded.value, false);
+  assert.deepEqual(calls, [['focus', true], ['scroll', 'start', 'instant']]);
+  assert.equal(group.showCollapse.value, false);
+  assert.equal(observed.size, 0);
+  group.toggle.value = undefined;
+  props.summaryHidden = true;
+  await vue.nextTick();
+  assert.equal(group.expanded.value, true);
+  assert.equal(observed.size, 0, '没有摘要的运行组不显示额外入口');
 });

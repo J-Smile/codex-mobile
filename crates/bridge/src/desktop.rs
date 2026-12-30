@@ -233,12 +233,12 @@ impl Desktop {
         if connection.is_native() {
             return Ok(statuses);
         }
-        // 目录身份与分页沿用历史来源；当前运行状态一次批量读取，不依赖是否打开聊天。
+        // 省略供应商会漏掉非默认渠道。成员和分页仍由已授权的历史目录决定。
         for batch in ids.chunks(100) {
             let response = connection
                 .rpc(
                     "thread/list",
-                    json!({"includedThreadIds":batch,"limit":100,"useStateDbOnly":true,
+                    json!({"includedThreadIds":batch,"modelProviders":[],"limit":100,"useStateDbOnly":true,
                         "sourceKinds":["cli","vscode"],"archived":false}),
                 )
                 .await?;

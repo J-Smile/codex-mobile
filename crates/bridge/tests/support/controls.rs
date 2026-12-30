@@ -190,8 +190,11 @@ async fn catalog_runtime_status_batches_pins_and_does_not_change_page_membership
     let mut rows = Vec::new();
     for index in 0..205 {
         let id = uuid::Uuid::new_v4().to_string();
-        mock.set_thread(&id, support::official_thread(&id, index % 2 == 0))
-            .await;
+        let mut state = support::official_thread(&id, index % 2 == 0);
+        if index % 100 == 0 {
+            state["thread"]["modelProvider"] = json!("other-provider");
+        }
+        mock.set_thread(&id, state).await;
         rows.push(json!({"id":id,"status":"idle","title":"历史标题","pinnedIndex":index + 1,"isUnread":true}));
     }
     let mut page = json!({"threads":rows,"nextCursor":"preserved-cursor"});
