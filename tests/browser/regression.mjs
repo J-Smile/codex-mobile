@@ -66,9 +66,53 @@ const server = http.createServer(async (request, response) => {
     calls.push({ scenario: scenario.name, viewport: scenario.width, method: request.method,
       path: url.pathname, query: url.search, input, contract: request.headers['x-codex-mobile-contract'] });
     const currentCapabilities = { ...capabilities, desktopNavigation: !!scenario.desktopNavigation, contextReferences: !!scenario.references || !!scenario.desktopChat,
+      ...(scenario.workbench ? { workbench: true, workbenchDispatch: true } : {}),
       ...(scenario.composerMenu ? { settings: true } : {}),
       ...(scenario.historyOnly ? { native: false, readLive: false, send: false, create: false, images: false, modelSelection: false } : {}) };
     if (url.pathname === '/api/session') return json({ capabilities: currentCapabilities });
+    if (scenario.workbench && url.pathname === '/api/workbench') {
+      if (request.method === 'GET') return json({ group: scenario.group ?? null });
+      if (input?.action === 'create') {
+        // 用户在另一端已启用并记录了一条依据和任务，本端只可重新读取。
+        scenario.group = {
+          id: 'group-1', threadId: source.id, enabled: true, revision: 3, handoffs: [],
+          sources: [{ id: 's1', threadId: source.id, turnId: 'desktop-turn', itemId: 'desktop-user', text: '检查项目首页的构建结果。' }],
+          tasks: [{ id: 't1', title: '另一端登记的首页核对', scope: '项目首页', acceptance: '核对结果与版本', attempts: [
+            { id: 'a1', threadId: 'fixture-worker', sourceIds: ['s1'] },
+          ] }],
+        };
+        return json({ message: '协作记录已由另一端更新。' }, 409);
+      }
+      if (input?.action === 'setEnabled' && scenario.group) {
+        scenario.group.enabled = input.enabled;
+        scenario.group.revision++;
+        return json({ group: scenario.group });
+      }
+      if (input?.action === 'dispatch' && scenario.group) {
+        scenario.group.tasks[0].attempts[0].dispatch = {
+          requestId: 'fixture-dispatch', leaderThreadId: source.id, projectId: project.projectId, phase: 'unknown',
+        };
+        scenario.group.revision += 2;
+        return json({ group: scenario.group });
+      }
+      if (input?.action === 'collect' && scenario.group) {
+        const attempt = scenario.group.tasks[0].attempts[0];
+        attempt.dispatch.phase = 'completed';
+        attempt.result = '首页通过合成检查';
+        attempt.evidence = '隔离样例';
+        attempt.unverified = '尚未实机验证';
+        scenario.group.revision++;
+        return json({ group: scenario.group });
+      }
+      if (input?.action === 'handoff' && scenario.group) {
+        scenario.group.handoffs.push({ from: input.threadId, to: input.targetThreadId, sourceIds: input.sourceIds });
+        scenario.group.threadId = input.targetThreadId;
+        scenario.group.revision++;
+        return json({ group: scenario.group });
+      }
+      return json({ message: '未预期的协作操作。' }, 400);
+    }
+    if (scenario.workbench && url.pathname === '/api/thread-catalog') return json({ threads: [source, referencedChat], nextCursor: null });
     if (scenario.desktopChat && url.pathname.startsWith('/api/usage')) return json({ message: '合成用量暂不可用，请重试。' }, 503);
     if (url.pathname === '/api/update-settings') {
       if (scenario.idleRead) await scenario.idleRead.promise;
@@ -448,6 +492,73 @@ async function verifyConnectionRecovery(page) {
   assert.deepEqual(writes, [], '所有恢复只读，不重发unknown或创建聊天');
 }
 
+async function verifyWorkbench(page) {
+  const start = calls.length;
+  await page.goto(origin + '/?thread=' + source.id + (scenario.desktopLayout ? '&workspace=desktop' : ''));
+  await page.locator('.user-message').filter({ hasText: '检查项目首页的构建结果。' }).waitFor();
+  const draft = page.getByRole('textbox', { name: '消息内容' });
+  await draft.fill('协作前保留的草稿');
+  assert.ok(!calls.slice(start).some(call => call.path === '/api/workbench'), '普通聊天不预取协作记录');
+  if (!scenario.desktopLayout) await page.getByRole('button', { name: '对话更多操作' }).click();
+  await page.getByRole('menuitem', { name: '协作工作台', exact: true }).click();
+  const panel = page.locator('.workbench');
+  await panel.getByRole('button', { name: '启用协作', exact: true }).click();
+  const otherTask = panel.locator('summary').filter({ hasText: '另一端登记的首页核对' });
+  await otherTask.waitFor();
+  await panel.getByRole('alert').filter({ hasText: '已刷新' }).waitFor();
+  await panel.getByRole('button', { name: '停用协作' }).click();
+  await panel.getByRole('button', { name: '重新启用协作' }).waitFor();
+  assert.ok(await otherTask.isVisible(), '停用后仍可查阅已有任务');
+  await panel.getByRole('button', { name: '重新启用协作' }).click();
+  await otherTask.click();
+  const dispatch = panel.getByRole('button', { name: '派发任务', exact: true });
+  await dispatch.click();
+  assert.ok(await dispatch.isDisabled(), '发送前须单独确认这一版');
+  await panel.locator('form summary').filter({ hasText: '依据' }).click();
+  const form = await panel.locator('form').innerText();
+  assert.match(form, /fixture-worker/);
+  assert.match(form, /检查项目首页的构建结果/);
+  await panel.getByRole('checkbox', { name: /确认发送本版任务/ }).check();
+  await dispatch.click();
+  await panel.getByText(/未确认是否送达/).waitFor();
+  assert.equal(await dispatch.count(), 0, '未知结果不能再次派发');
+  await panel.getByRole('button', { name: '核对进度与结果' }).click();
+  await panel.getByRole('button', { name: '验收交付' }).waitFor();
+  assert.match(await otherTask.innerText(), /待验收/);
+  assert.match(await panel.locator('.task .delivery').innerText(), /首页通过合成检查/);
+  await panel.getByRole('button', { name: '更换主对话' }).click();
+  await panel.getByRole('searchbox').fill('参考');
+  await panel.getByRole('combobox').selectOption(referencedChat.id);
+  const confirm = panel.getByRole('button', { name: '确认换主' });
+  await panel.getByRole('checkbox', { name: /我已核对/ }).check();
+  assert.ok(await confirm.isDisabled(), '尚未核对原文和未决任务不能换主');
+  await panel.getByRole('checkbox', { name: /检查项目首页的构建结果/ }).check();
+  assert.ok(await confirm.isDisabled(), '未决任务必须单独确认');
+  await panel.getByRole('checkbox', { name: /另一端登记的首页核对/ }).check();
+  await confirm.click();
+  await panel.getByRole('status').getByRole('link').filter({ hasText: referencedChat.id }).waitFor();
+  assert.equal(await panel.getByRole('button', { name: /启用协作|停用协作|登记任务|更换主对话/ }).count(), 0);
+  assert.ok(await otherTask.isVisible());
+  assert.ok(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1), '工作台内容不横向溢出');
+  await panel.getByRole('button', { name: '关闭协作工作台' }).click();
+  await panel.waitFor({ state: 'hidden' });
+  assert.equal(await draft.innerText(), '协作前保留的草稿');
+  const actions = calls.slice(start).filter(call => call.path === '/api/workbench');
+  assert.deepEqual(actions.map(call => call.method === 'GET' ? call.query : call.input), [
+    '?threadId=' + source.id,
+    { threadId: source.id, revision: 0, action: 'create' },
+    '?threadId=' + source.id,
+    { threadId: source.id, revision: 3, action: 'setEnabled', enabled: false },
+    { threadId: source.id, revision: 4, action: 'setEnabled', enabled: true },
+    { threadId: source.id, revision: 5, action: 'dispatch', taskId: 't1', attemptId: 'a1', confirm: 'send-task' },
+    { threadId: source.id, revision: 7, action: 'collect', taskId: 't1', attemptId: 'a1' },
+    { threadId: source.id, revision: 8, action: 'handoff', targetThreadId: referencedChat.id, sourceIds: ['s1'] },
+  ], '冲突后只刷新，下一次手动操作使用最新版本');
+  assert.ok(actions.every(call => call.contract === '2'));
+  assert.ok(!calls.slice(start).some(call => call.method !== 'GET' && call.path.startsWith('/api/threads')),
+    '工作台操作不能创建或发送聊天');
+}
+
 async function verifyConversationFind(page) {
   await page.goto(origin + '/?thread=' + source.id + (scenario.desktopLayout ? '&workspace=desktop' : ''));
   await page.locator('[data-history-row="find-a-31"]').waitFor();
@@ -456,6 +567,7 @@ async function verifyConversationFind(page) {
   if (scenario.desktopLayout) {
     await page.getByRole('button', { name: '全部正文', exact: true }).click();
   } else {
+    assert.equal(await page.getByRole('menuitem', { name: '协作工作台' }).count(), 0, '旧版电脑未声明支持时隐藏工作台');
     await page.getByRole('menuitem', { name: '查找当前对话', exact: true }).click();
   }
   const search = page.getByRole('searchbox', { name: '搜索对话内容' });
@@ -3206,6 +3318,8 @@ try {
       { name: 'context-references-existing-chat', ids: ['CONTROL-009', 'CONTROL-010', 'SEND-003', 'SEND-004', 'SEND-009'], references: true, contextFailure: true },
       { name: 'context-references-new-chat', ids: ['CONTROL-009', 'CONTROL-010', 'SEND-002', 'SEND-004', 'SEND-009'], references: true, referenceCreation: true },
       { name: 'conversation-find-return', ids: [], conversationFind: true, hasTouch: viewport.width < 900 },
+      { name: 'workbench-conflict', ids: [], workbench: true, desktopChat: true, hasTouch: viewport.width < 900 },
+      ...(viewport.width >= 1180 ? [{ name: 'desktop-workbench-conflict', ids: [], workbench: true, desktopChat: true, desktopLayout: true, hasTouch: false }] : []),
       ...(viewport.width >= 900 ? [{ name: 'desktop-conversation-rail', ids: [], conversationFind: true, desktopLayout: true, hasTouch: false }] : []),
       { name: 'history-back-to-filtered-list', ids: ['RELAY-008'], historyReturn: true },
       { name: viewport.width < 900 ? 'foreground-draft-tap' : 'foreground-draft-enter',
@@ -3224,6 +3338,7 @@ try {
         if (item.draftCheckpoint) await verifyForegroundDraft(page);
         else if (item.connectionRecovery) await verifyConnectionRecovery(page);
         else if (item.conversationFind) await verifyConversationFind(page);
+        else if (item.workbench) await verifyWorkbench(page);
         else if (item.historyReturn) await verifyHistoryReturn(page);
         else if (item.composerMenu) await verifyComposerMenu(page);
         else if (item.stickyCode) await verifyStickyCode(page);

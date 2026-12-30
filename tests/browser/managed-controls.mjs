@@ -1082,6 +1082,9 @@ async function checkLongApproval(page, composer) {
       assert.equal(replyCount(), before, '禁用操作和恢复权限都不应提交审批');
     }
     await waitForActions(false);
+    // 先回看未投递的说明，再单独点按重试，避免把连续两次触碰误作两次审批。
+    await error.tap();
+    assert.equal(state.calls.filter(call => call.path.endsWith('/interactions/' + id)).length, 1);
     state.formError = '';
     await action.tap();
     await panel.waitFor({ state: 'hidden' });
@@ -3160,7 +3163,8 @@ try {
         assert.equal(uploads, 7, '一批五张图各上传一次');
         assert.ok(await field.evaluate(element => element.closest('.composer-content').scrollTop > 0), '输入区已滚过部分缩略图');
         assert.ok(await field.evaluate(focusedAndReachable), '多行缩略图出现后普通输入框仍持焦且可点击');
-        await page.keyboard.press('End');
+        await page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowRight' : 'End');
+        assert.equal(await field.evaluate(() => getSelection().focusOffset), '子对话仅文字'.length);
         await page.keyboard.insertText('继续');
         assert.equal(await field.innerText(), '子对话仅文字继续');
       }

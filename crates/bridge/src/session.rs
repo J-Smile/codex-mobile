@@ -16,6 +16,38 @@ pub(crate) fn client_version(agent: &str) -> Option<&str> {
     agent.split_once('/')?.1.split_whitespace().next()
 }
 
+// 两次只读查询都可能被拒绝。只传递协议明确的原因，避免把配置或上游原文返回手机。
+async fn model_catalog_rpc(
+    connection: &AppServerConnection,
+    method: &str,
+    params: Value,
+) -> Result<Option<Value>> {
+    let error = match connection.rpc(method, params).await {
+        Ok(value) => return Ok(Some(value)),
+        Err(error) => error,
+    };
+    let rpc = error.rpc_error.as_deref();
+    if rpc.is_some_and(|v| v["code"] == -32601) {
+        return Ok(None);
+    }
+    let reason = rpc
+        .filter(|v| v["code"] == -32600)
+        .and_then(|v| v["data"]["type"].as_str());
+    Err(match reason {
+        Some("modelProviderMismatch") => {
+            BridgeError::new(409, "当前聊天的模型供应商不匹配，请在电脑上核对原渠道。")
+        }
+        Some("modelProviderNotConfigured") => {
+            BridgeError::unavailable("当前聊天的模型供应商未配置，请在电脑上恢复原渠道后重试。")
+        }
+        Some("modelProviderPolicyConflict") => BridgeError::new(
+            409,
+            "当前聊天的模型供应商与管理策略冲突，请在电脑上核对策略。",
+        ),
+        _ => BridgeError::unavailable("未能确认当前聊天的模型目录，请重新读取。"),
+    })
+}
+
 pub struct Session {
     paths: Paths,
     #[cfg(test)]
@@ -229,6 +261,8 @@ impl Session {
         {
             let available = status["connected"] == true && !self.cancel.is_cancelled();
             return json!({"native":status["native"]==true,"create":status["native"]==true,"asyncReplies":status["native"]==true,
+                "workbench":true,
+                "workbenchDispatch":available,
                 "readLive":available,"send":available,"images":available,
                 "queue":available,"queueStart":available,"queueReorder":available,"queueEdit":available,
                 "interrupt":available,"interactions":available,"resume":available,"settings":available,"goals":available,
@@ -263,6 +297,9 @@ impl Session {
         };
         // 全局桌面目录没有无上下文入口，不借任意聊天或临时控制线程代替。
         json!({"readLive":connected,"send":connected,"queue":connected,"bridgeQueue":connected && !controls,"catalog":self.catalog_supported(),
+            // 工作台记录来自本机 Bridge，写入时另行核对官方对话归属。
+            "workbench":true,
+            "workbenchDispatch":connected,
             "catalogEvents":connected && self.catalog_events_supported(),
             "native":native,"create":native,"images":controls && self.current.read().unwrap().as_ref()
                 .is_some_and(|connection| connection.initialized["codexMobileNativeImages"] == true),
@@ -298,27 +335,58 @@ impl Session {
             .filter(|connection| connection.is_alive() && connection.owner_valid())
             .and_then(|connection| crate::native::model_efforts(&connection.tool_catalog()))
     }
-    // 复用当前共享实例。仅有 App Tools 时不能用它调用 App Server。
-    pub(crate) async fn model_catalog(&self, efforts: &[String]) -> Option<Vec<Value>> {
-        let connection = self.current.read().unwrap().clone()?;
-        if connection.is_native() || !connection.is_alive() {
-            return None;
+    // 仅有 App Tools 时没有官方目录，仍可使用当前聊天的型号和手填 ID。
+    pub(crate) async fn model_catalog(
+        &self,
+        thread: Option<&str>,
+        efforts: &[String],
+    ) -> Result<Vec<Value>> {
+        let connection = self.current.read().unwrap().clone();
+        let Some(connection) = connection.filter(|c| !c.is_native() && c.is_alive()) else {
+            return Ok(Vec::new());
+        };
+        let mut params = json!({});
+        if let Some(id) = thread {
+            // 只相信同一官方连接读回的归属，省略选择参数会误查当前默认供应商。
+            let Some(read) = model_catalog_rpc(
+                &connection,
+                "thread/read",
+                json!({"threadId":id,"includeTurns":false}),
+            )
+            .await?
+            else {
+                return Ok(Vec::new());
+            };
+            let provider = read["thread"]["modelProvider"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty() && read["thread"]["id"] == id)
+                .ok_or_else(|| BridgeError::unavailable("未能确认当前聊天的模型供应商。"))?;
+            params["modelProvider"] = json!(provider);
         }
         let mut models = Vec::new();
-        let mut params = json!({});
+        let mut cursors = std::collections::HashSet::new();
         loop {
-            let page = connection.rpc("model/list", params).await.ok()?;
-            for row in page["data"].as_array()? {
+            let Some(page) = model_catalog_rpc(&connection, "model/list", params.clone()).await?
+            else {
+                return Ok(Vec::new());
+            };
+            let rows = page["data"]
+                .as_array()
+                .ok_or_else(|| BridgeError::unavailable("模型目录格式无效。"))?;
+            for row in rows {
                 if let Some(model) = crate::native::model_option(row, efforts) {
                     models.push(model);
                 }
             }
-            let Some(cursor) = page["nextCursor"].as_str().filter(|v| !v.is_empty()) else {
-                break;
-            };
-            params = json!({"cursor":cursor});
+            match &page["nextCursor"] {
+                Value::Null => return Ok(models),
+                Value::String(cursor) if cursor.is_empty() => return Ok(models),
+                Value::String(cursor) if cursors.insert(cursor.clone()) => {
+                    params["cursor"] = json!(cursor);
+                }
+                _ => return Err(BridgeError::unavailable("模型目录分页无效。")),
+            }
         }
-        (!models.is_empty()).then_some(models)
     }
     pub fn require(&self, capability: &str) -> Result<()> {
         let capabilities = self.capabilities();

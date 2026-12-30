@@ -22,6 +22,7 @@ import { useDesktopAccess } from './useDesktopAccess';
 
 const App = defineAsyncComponent(() => import('../../App.vue'));
 const QrConnect = defineAsyncComponent(() => import('../pairing/QrConnect.vue'));
+const RemoteWorkbenches = defineAsyncComponent(() => import('../workbench/RemoteWorkbenches.vue'));
 const props = defineProps<{ desktopWorkspace?: boolean; initialAccount?: Promise<AccountDirectory | undefined> }>();
 const selectionKey = (accountId: string) => 'codex-mobile-active-desktop:' + accountId;
 const account = shallowRef<AccountDirectory>();
@@ -683,7 +684,11 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <App v-if="active" ref="workspaceApp" :initial-session="initialSession" :desktop-workspace="desktopWorkspace" :desktop-name="desktopLabel(active.id, active.name)" :desktop-status="desktopStatus" :device-picker-open="pickerOpen || scanOpen || !!binding || pairing" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened" />
+  <App v-if="active" ref="workspaceApp" :initial-session="initialSession" :desktop-workspace="desktopWorkspace" :desktop-name="desktopLabel(active.id, active.name)" :desktop-status="desktopStatus" :device-picker-open="pickerOpen || scanOpen || !!binding || pairing" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened">
+    <template #remote-workbenches>
+      <RemoteWorkbenches v-if="account" :key="account.id + ':' + active.id" :current="active.id" :rows="deviceRows" />
+    </template>
+  </App>
   <main v-else-if="!desktopWorkspace" class="login-screen relay-entry" :class="{ 'relay-welcome': showingWelcome, 'relay-directory': account }">
     <section class="login-card relay-card">
       <header class="relay-intro">

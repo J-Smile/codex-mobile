@@ -84,6 +84,32 @@ async function openEditorWithQueue(t, fetch, options) {
   return fixture;
 }
 
+test('行号跟随当前队列顺序，发送和待核对只标在对应消息，重读后撤下旧状态', async t => {
+  const a = { id: 'a', prompt: '同文' };
+  const b = { id: 'b', prompt: '同文' };
+  const { app, props } = await setupQueueWithRequests(t, async (_, options) => {
+    if (options.method === 'POST') return Response.json({ message: '超时' }, { status: 408 });
+    return Response.json({ revision: 'r1', messages: [a, b] });
+  });
+  const marker = source.slice(source.indexOf('<span class="queue-marker">'), source.indexOf('<div class="queued-content"'));
+  const render = vue.compile(marker, { isCustomElement: tag => tag === 'ListEnd' });
+  function markers() {
+    const rows = app.rows.value;
+    return rows.map((message, index) => {
+      const slot = render({ rows, message, index, actions: props.actions }, []);
+      return [message.id, ...slot.children.filter(node => node.type === 'span').map(node => node.children)];
+    });
+  }
+  props.capabilities.queueStart = true;
+  assert.deepEqual(markers(), [['a', '1'], ['b', '2']]);
+  assert.equal(await app.send(app.rows.value[1]), false);
+  assert.deepEqual(markers(), [['a', '1'], ['b', '2', '待核对']]);
+  props.actions.acceptSnapshot({ revision: 'r2', messages: [b, { ...a, sending: true }] });
+  assert.deepEqual(markers(), [['b', '1'], ['a', '2', '发送中']]);
+  props.actions.acceptSnapshot({ revision: 'r3', messages: [b] });
+  assert.deepEqual(markers(), [['b']]);
+});
+
 test('菜单打开后队列换序，移动和编辑按原消息与当前版本执行，目标移除后不移动替补行', async t => {
   const snapshot = (revision, ids) => ({ revision, messages: ids.map(id => ({ id, prompt: id + '-' + revision })) });
   const reorder = t.mock.fn();
@@ -792,6 +818,14 @@ test('列表和编辑面板互斥展示读取状态，手动重读期间保留�
     assert.match(notice, /role="status".*正在读取队列…/);
     assert.match(notice, /<button v-if="error \|\| retrying"[^>]*:disabled="busy" :aria-disabled="loading \|\| undefined"/);
     assert.match(notice, /@keydown.enter="trackEditorEnter" @click="reload">重新读取/);
+    const render = vue.compile(notice, { isCustomElement: tag => tag === 'Loading' });
+    const state = { error: '重读期间收到错误', loading: true, retrying: true, busy: false,
+      showEditorStatus: notice === notices[1], trackEditorEnter() {}, reload() {} };
+    const [message, retry] = render(state, []).children;
+    assert.equal(message.children, state.error);
+    assert.equal(retry.props['aria-busy'], true);
+    assert.equal(retry.props['aria-disabled'], true);
+    assert.equal(retry.props.disabled, false, '保留原按钮的键盘焦点');
   }
 });
 
@@ -828,13 +862,21 @@ for (const { name, desktop = false, editing = false, empty = false, disabled = f
     const event = { currentTarget: button, detail };
     const focused = [];
     app.queueViewport.value = { focus() { focused.push('queue'); } };
+    const restoreRange = t.mock.fn();
     app.editor.value = {
-      disabled, focus() { focused.push('editor'); },
+      disabled, selectionStart: 1, selectionEnd: 3, selectionDirection: 'backward',
+      focus() {
+        focused.push('editor');
+        this.selectionStart = this.selectionEnd = 0;
+        this.selectionDirection = 'none';
+      },
+      setSelectionRange: restoreRange,
       form: { focus() { focused.push('form'); } },
     };
     await reloadQueue(event);
     assert.equal(props.error, '重读失败');
     assert.deepEqual(focused, []);
+    assert.equal(restoreRange.mock.callCount(), 0);
     assert.deepEqual(events, ['reload']);
     assert.equal(app.retrying.value, undefined);
     const pending = reloadQueue(event);
@@ -853,6 +895,7 @@ for (const { name, desktop = false, editing = false, empty = false, disabled = f
     assert.deepEqual(requests, ['GET', 'GET', 'GET']);
     assert.deepEqual(events, target === 'composer' ? ['reload', 'reload', 'edited'] : ['reload', 'reload']);
     assert.deepEqual(focused, target && target !== 'composer' ? [target] : []);
+    assert.deepEqual(restoreRange.mock.calls.map(call => call.arguments), target === 'editor' ? [[1, 3, 'backward']] : []);
     assert.equal(app.retrying.value, undefined);
     if (editing) {
       assert.equal(app.editingOpen.value, true);
@@ -1623,6 +1666,8 @@ test('键盘重读成功移焦到正文时只拦截原 Enter 的重复键', asyn
   const field = vue.markRaw({
     ownerDocument, disabled: false,
     focus() { ownerDocument.activeElement = field; },
+    selectionStart: 2, selectionEnd: 2, selectionDirection: 'none',
+    setSelectionRange(start, end) { assert.deepEqual([start, end], [2, 2]); },
     form: { focus() {} },
   });
   app.editor.value = field;

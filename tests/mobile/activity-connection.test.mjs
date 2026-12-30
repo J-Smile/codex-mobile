@@ -27,6 +27,8 @@ const compiled = Object.fromEntries(['ActivityGroup', 'ItemView', 'TurnView', 'F
   }).code;
   return [name, ts.transpileModule(script.content + '\n' + template, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText];
 }));
+const activityGroupSource = readFileSync(new URL('../../apps/mobile/src/features/conversation/ActivityGroup.vue', import.meta.url), 'utf8');
+const activityIconSource = readFileSync(new URL('../../apps/mobile/src/features/conversation/ActivityIcon.vue', import.meta.url), 'utf8');
 
 function loadView(t, component, {
   requestItem, copyText, runtime = vue, ResizeObserver = globalThis.ResizeObserver, useItemDetail = useConversationItemDetail, useDisclosure = () => vue.ref(),
@@ -293,6 +295,15 @@ test('断线的执行摘要等待同步，保持缓存状态和展开选择，�
   assert.equal(app.label.value, '已运行 npm test');
   props.items[0].status = 'failed';
   assert.equal(app.label.value, '未成功 npm test');
+});
+
+test('活动组入口保留层级状态、失败说明和减弱动画下的可读文字', () => {
+  assert.match(activityGroupSource, /<button[^>]*type="button"[^>]*:aria-label="toggleLabel"[^>]*:aria-describedby="failed && !running \? failureId : undefined"/s);
+  assert.match(activityGroupSource, /:data-activity-state="activityState"/);
+  assert.match(activityGroupSource, /function preventRepeatedEnter\(event: KeyboardEvent\)/);
+  assert.match(activityGroupSource, /\.activity-title\.execution-sheen \{ animation: none; background: none; color: inherit;/);
+  assert.match(activityIconSource, /class="activity-icon activity-icon-command"[^>]*focusable="false"/);
+  assert.match(activityIconSource, /class="activity-icon activity-icon-connection"/);
 });
 
 // 桥接按码点截取预览，流式追加的偏移仍按完整前缀的 UTF-16 长度计算。

@@ -87,6 +87,151 @@ test('大目录只读取一次置顶序号，折叠复用分组，搜索与归�
   assert.equal(reads, threads.length, '折叠、展开和切换范围无需重读置顶序号');
 });
 
+test('按项目分组只用已加载聊天，保留官方置顶顺序、同名项目和未分配项目', async t => {
+  const projects = ['a', 'b'].map(projectId => ({ projectId, label: '同名', path: '/demo/' + projectId }));
+  const f = fixture(t, { projects });
+  f.catalog.nextCursor.value = null;
+  const threads = ['b', 'a', 'b', null, 'a', 'a'].map((projectId, index) => ({
+    id: 't' + index, projectId, title: '合成聊天 ' + index,
+  }));
+  threads[1].pinnedIndex = 1;
+  threads[4].pinnedIndex = 0;
+  f.catalog.threads.value = threads;
+  await vue.nextTick();
+  const order = () => f.app.rows.value.map(row => row === null ? '置顶' : row.id ?? row.projectId);
+  assert.deepEqual(order(), ['置顶', 't4', 't1', 't0', 't2', 't3', 't5']);
+  f.app.toggleGrouping();
+  await vue.nextTick();
+  assert.deepEqual(order(), ['置顶', 't4', 't1', 'b', 't0', 't2', '', 't3', 'a', 't5']);
+  const groups = f.app.displayRows.value.filter(row => row.group).map(row => row.group);
+  assert.deepEqual(groups.map(g => [g.name, g.path, g.count]), [
+    ['置顶', undefined, 2], ['同名', '/demo/b', 2], ['未分配项目', undefined, 1], ['同名', '/demo/a', 1],
+  ]);
+  f.app.toggleGroup(groups[1].row);
+  assert.deepEqual(order(), ['置顶', 't4', 't1', 'b', '', 't3', 'a', 't5']);
+  f.props.project = projects[0];
+  await vue.nextTick();
+  assert.equal(f.app.grouped.value, false);
+  assert.deepEqual(order(), ['置顶', 't4', 't1', 't0', 't2', 't3', 't5']);
+  f.props.project = null;
+  f.props.archived = true;
+  assert.equal(f.app.canGroup.value, false);
+  assert.equal(f.app.rows.value, threads);
+  f.props.archived = false;
+  f.props.searchMode = true;
+  assert.equal(f.app.canGroup.value, false);
+  assert.equal(f.app.rows.value, threads);
+  assert.equal(f.loaded(), 0);
+  assert.deepEqual(f.emitted, []);
+});
+
+test('项目和置顶折叠后只汇总已确认的运行和待处理，连接失败即撤回，恢复按本次结果展示', async t => {
+  const f = fixture(t, { desktop: true, pinnedOpen: false });
+  f.catalog.nextCursor.value = null;
+  const rows = entries(5).map(row => ({ ...row, projectId: 'demo', status: 'active' }));
+  rows[0].pinnedIndex = 0;
+  f.catalog.threads.value = rows;
+  f.catalog.statuses.value = new Map([
+    ['chat-0', '待回答'], ['chat-1', '执行中'], ['chat-2', '待审批'], ['chat-3', '待回答'],
+  ]);
+  f.app.toggleGrouping();
+  await vue.nextTick();
+  const group = f.app.rows.value[1];
+  assert.equal(f.app.displayRows.value[2].executing, true);
+  assert.equal(f.app.displayRows.value[3].attention, '待审批');
+  assert.equal(f.app.displayRows.value[4].attention, '待回答');
+  assert.equal(f.app.displayRows.value[5].executing, false);
+  f.app.toggleGroup(group);
+  const counts = () => f.app.displayRows.value.map(({ group }) => [group.running, group.waiting]);
+  assert.deepEqual(counts(), [[0, 1], [1, 2]]);
+  f.catalog.statuses.value = undefined;
+  f.catalog.error.value = '连接失败';
+  await vue.nextTick();
+  assert.deepEqual(counts(), [[0, 0], [0, 0]]);
+  f.catalog.error.value = '';
+  f.catalog.statuses.value = new Map([['chat-3', '执行中']]);
+  assert.deepEqual(counts(), [[0, 0], [1, 0]]);
+  f.app.toggleGroup(group);
+  assert.equal(f.app.displayRows.value[4].executing, true);
+  assert.equal(f.app.displayRows.value[4].attention, undefined);
+  assert.deepEqual(f.emitted, []);
+});
+
+test('分组左右键进入和返回，收展不打开聊天，菜单键连按不重复管理，触屏保留整行', async t => {
+  const f = fixture(t, { desktop: true });
+  f.catalog.nextCursor.value = null;
+  const threads = entries(3).map((row, i) => ({ ...row, projectId: i < 2 ? 'a' : 'b' }));
+  f.catalog.threads.value = threads;
+  f.app.toggleGrouping();
+  await vue.nextTick();
+  const buttons = Array.from({ length: 5 }, (_, index) => rowButton(index));
+  f.element.querySelector = selector => buttons[Number(selector.match(/\d+/)[0])];
+  async function key(index, key, options = {}) {
+    const target = buttons[index];
+    target.focus();
+    f.app.resultKeys({ key, target, currentTarget: target, preventDefault() {}, ...options }, f.app.rows.value[index]);
+    await vue.nextTick();
+    return document.activeElement;
+  }
+  assert.equal(await key(0, 'ArrowRight'), buttons[1]);
+  assert.equal(await key(2, 'ArrowLeft'), buttons[0]);
+  assert.equal(await key(0, 'ArrowLeft'), buttons[0]);
+  assert.equal(f.app.rows.value.length, 3);
+  await key(0, 'ArrowRight', { repeat: true });
+  await key(0, 'ArrowRight', { altKey: true });
+  assert.equal(f.app.rows.value.length, 3);
+  assert.equal(await key(0, 'ArrowDown'), buttons[1]);
+  assert.equal(await key(0, 'ArrowRight'), buttons[0]);
+  assert.equal(f.app.rows.value.length, 5);
+  await key(0, 'ContextMenu');
+  await key(1, 'ContextMenu', { repeat: true });
+  assert.deepEqual(f.emitted, []);
+  await key(1, 'ContextMenu');
+  assert.equal(f.emitted.length, 1);
+  assert.equal(f.emitted[0][1], threads[0]);
+  f.app.coarse.value = true;
+  assert.equal(f.app.rowHeight.value, 46);
+  f.props.desktop = false;
+  assert.equal(f.app.rowHeight.value, 64);
+});
+
+test('向前面的项目补页保持原行位置，不因仍在底部连续加载，退出分组恢复最近活动书签', async t => {
+  const f = fixture(t, { desktop: true });
+  const threads = entries(12).map((row, index) => ({ ...row, projectId: index < 6 ? 'a' : 'b' }));
+  f.element.clientHeight = 96;
+  f.catalog.nextCursor.value = null;
+  f.catalog.threads.value = threads;
+  await vue.nextTick();
+  const height = f.app.rowHeight.value;
+  f.element.scrollTop = 4 * height;
+  f.app.onScroll();
+  f.app.toggleGrouping();
+  await vue.nextTick();
+  assert.equal(f.element.scrollTop, 0);
+  f.catalog.nextCursor.value = '下一页';
+  f.element.scrollTop = 10 * height;
+  f.app.onScroll();
+  assert.equal(f.loaded(), 1);
+  // 浏览器先将焦点行滚入视野，补页到达时 scroll 事件还在等待。
+  const focused = rowButton(12);
+  f.element.contains = target => target === focused;
+  focused.focus();
+  f.element.scrollTop = 11 * height;
+  const anchor = f.app.rows.value[12];
+  f.catalog.threads.value = [...threads, { id: 'extra-1', projectId: 'a' }, { id: 'extra-2', projectId: 'a' }];
+  await vue.nextTick();
+  await vue.nextTick();
+  f.app.onScroll();
+  assert.equal(f.element.scrollTop, 13 * height);
+  assert.equal(f.app.rows.value[14], anchor);
+  assert.equal(f.loaded(), 1);
+  f.catalog.nextCursor.value = null;
+  f.app.toggleGrouping();
+  await vue.nextTick();
+  assert.equal(f.element.scrollTop, 4 * height);
+  assert.equal(f.app.rows.value, f.catalog.threads.value);
+});
+
 test('列表深处预览和打开管理只读取渲染窗口内的聊天编号', async t => {
   const f = fixture(t, { desktop: true });
   let reads = 0;

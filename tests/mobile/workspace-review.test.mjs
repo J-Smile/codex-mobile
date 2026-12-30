@@ -45,6 +45,10 @@ function fileButtons(nodes) {
   return nodes.filter(node => node.type === 'button' && node.props?.['aria-haspopup'] === 'dialog');
 }
 
+function fileLabels(nodes) {
+  return nodes.filter(node => node.type === 'bdi').map(node => node.children.map(part => part.children).join(''));
+}
+
 function checkTurnButton(button, disabled) {
   assert.equal(button.disabled, undefined);
   assert.equal(button['aria-disabled'], disabled);
@@ -202,7 +206,7 @@ test('审阅文件和查看来源按住 Enter 不误关或重开，面板内选�
 function mountReview(t, { turns, path, live }) {
   const locations = [];
   const page = shallowReactive({
-    desktopWorkspace: true, selectedId: 'a', dockedChatPanel: true, chatMenu: false,
+    desktopWorkspace: true, selectedId: 'a', dockedChatPanel: true, chatMenu: false, workbenchOpen: false,
     turns, threadCwd: '/fixture', livePresentation: live, reviewRequests: [],
     locateMessage: id => locations.push(id), reviewTarget: undefined,
     openReview: (turnId, reviewPath) => { page.reviewTarget = { turnId, path: reviewPath }; },
@@ -281,6 +285,14 @@ test('桌面审阅收起期间补页，重开保留固定轮并刷新行数，�
   ];
   await nextTick();
   page.dockedChatPanel = true;
+  await nextTick();
+  assert.equal(host.children[0], section);
+  checkTurnButton(check('shared', '前 1 轮', ['+7', '−4']), false);
+
+  page.workbenchOpen = true;
+  await nextTick();
+  assert.equal(fileButtons(reviewNodes(host)).length, 0);
+  page.workbenchOpen = false;
   await nextTick();
   assert.equal(host.children[0], section);
   checkTurnButton(check('shared', '前 1 轮', ['+7', '−4']), false);
@@ -504,7 +516,7 @@ test('追加回复不重算审阅中的文件和命令，同 ID 更新只刷新�
   props.cwd = '/fixture';
   const updated = check('+8', '失败 · 退出码 2', true);
   assert.equal(updated.commands, changed.commands);
-  assert.equal(renderNodes().find(node => node.type === 'bdi').children, 'client/src/live.ts');
+  assert.deepEqual(fileLabels(renderNodes()), ['client/src/live.ts']);
   updated.file.props.onClick();
   assert.deepEqual(events, [['file', 'turn', path]]);
 });
@@ -576,7 +588,7 @@ test('同轮两个路径缩写相同，未知行数只影响所属文件，点�
     }],
   }]);
   const nodes = renderNodes();
-  assert.deepEqual(nodes.filter(node => node.type === 'bdi').map(node => node.children), ['src/shared.ts', 'src/shared.ts']);
+  assert.deepEqual(fileLabels(nodes), ['src/shared.ts', 'src/shared.ts']);
   const files = fileButtons(nodes);
   const known = files.find(node => node.props.title === left);
   const unknown = files.find(node => node.props.title === right);
@@ -588,7 +600,6 @@ test('同轮两个路径缩写相同，未知行数只影响所属文件，点�
 });
 
 test('工作目录补齐后仅目录内文件显示相对路径，Windows 与 macOS 的文件事件保留原分隔符', () => {
-  const labels = nodes => nodes.filter(node => node.type === 'bdi').map(node => node.children);
   for (const [cwd, inside, outside] of [
     ['C:\\work\\app\\', 'C:\\work\\app\\client\\src\\shared.ts', 'C:\\work\\app-tools\\src\\shared.ts'],
     ['/work/app/', '/work/app/client/src/shared.ts', '/work/app-tools/src/shared.ts'],
@@ -598,10 +609,10 @@ test('工作目录补齐后仅目录内文件显示相对路径，Windows 与 ma
         id: 'files', type: 'fileChange', status: 'completed', changes: [{ path: inside }, { path: outside }],
       }],
     }]);
-    assert.deepEqual(labels(renderNodes()), ['src/shared.ts', 'src/shared.ts']);
+    assert.deepEqual(fileLabels(renderNodes()), ['src/shared.ts', 'src/shared.ts']);
     props.cwd = cwd;
     const nodes = renderNodes();
-    assert.deepEqual(labels(nodes), ['client/src/shared.ts', 'src/shared.ts']);
+    assert.deepEqual(fileLabels(nodes), ['client/src/shared.ts', 'src/shared.ts']);
     const files = fileButtons(nodes);
     assert.deepEqual(files.map(file => file.props.title), [inside, outside]);
     for (const file of files) file.props.onClick();
@@ -620,7 +631,7 @@ test('超长文件名只在末尾不同，审阅入口保留各自的完整路�
   for (const name of names) {
     const button = buttons.find(entry => entry.includes(`title="/fixture/src/${name}"`));
     assert.match(button, /<span[^>]*dir="rtl"/);
-    assert.ok(button.includes(`<bdi dir="ltr">src/${name}</bdi>`));
+    assert.ok(button.includes(`<bdi dir="ltr"><span>src/</span><strong>${name}</strong></bdi>`));
   }
 });
 

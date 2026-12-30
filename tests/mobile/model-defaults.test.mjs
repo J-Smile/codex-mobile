@@ -28,8 +28,9 @@ function fixture(t, responder, overrides = {}) {
     : name === '../../api' ? api : {}, module, module.exports);
   const scope = vue.effectScope();
   const app = scope.run(() => module.exports.default.setup(props, { expose() {}, emit: (...args) => events.push(args) }));
-  t.after(() => { cleanup.forEach(callback => callback()); scope.stop(); });
-  return { props, app, calls, events };
+  function unmount() { cleanup.splice(0).forEach(callback => callback()); scope.stop(); }
+  t.after(unmount);
+  return { props, app, calls, events, unmount };
 }
 
 function deferred() {
@@ -263,4 +264,89 @@ test('短目录里的长型号可按末尾区分，沿用和指定当前型号�
   f.app.modelChoice.value = other;
   f.app.save();
   assert.deepEqual(f.events, [['update:selection', { model: other }]]);
+});
+
+test('渠道失效后清除旧目录和强度，保留当前型号与草稿，重试成功后才可选择', async t => {
+  const recovery = deferred();
+  const f = fixture(t, (_, __, index) => {
+    if (index === 0) return {
+      models: [{ model: 'old-only', efforts: ['low'] }], recentModels: ['old-recent'], efforts: ['low'],
+    };
+    if (index === 1) throw new Error('当前聊天的模型供应商未配置，请在电脑上恢复原渠道后重试。');
+    return recovery.promise;
+  }, { newThread: false, thread: { id: 'chat-a', model: 'gpt-current' }, selection: { model: 'old-only', thinking: 'low' } });
+  f.app.open.value = true;
+  await settled();
+  assert.deepEqual(f.app.modelIds.value, ['old-only']);
+  f.app.open.value = false;
+  await settled();
+  f.app.open.value = true;
+  await settled();
+  assert.match(f.app.error.value, /未配置/);
+  assert.equal(f.app.fieldsDisabled.value, true);
+  assert.deepEqual(f.app.modelIds.value, []);
+  assert.deepEqual(f.app.recentModels.value, []);
+  assert.deepEqual(f.app.efforts.value, []);
+  assert.equal(f.app.modelOptions.value[0].name, 'Current（当前对话）');
+  assert.equal(f.app.model.value, 'old-only');
+  assert.equal(f.app.effort.value, 'low');
+  assert.equal(f.app.modelOptions.value.some(row => row.id === f.app.modelChoice.value), true);
+  assert.equal(f.app.effortOptions.value.some(row => row.id === 'low'), true);
+  f.app.save();
+  assert.deepEqual(f.events, []);
+  const retry = f.app.readOptions();
+  assert.equal(f.app.fieldsDisabled.value, true);
+  assert.equal(f.app.error.value, '');
+  recovery.resolve({ models: [{ model: 'restored', efforts: ['high'] }], recentModels: [], efforts: ['high'] });
+  await retry;
+  assert.deepEqual(f.calls.map(call => call.url), Array(3).fill('/api/model-options?threadId=chat-a'));
+  assert.deepEqual(f.app.modelIds.value, ['restored']);
+  assert.equal(f.app.fieldsDisabled.value, false);
+  assert.equal(f.app.customModel.value, true);
+  f.app.modelChoice.value = 'restored';
+  f.app.effort.value = 'high';
+  f.app.save();
+  assert.deepEqual(f.events, [['update:selection', { model: 'restored', thinking: 'high' }]]);
+});
+
+test('切换聊天卸载旧面板，迟到的响应不能覆盖新聊天目录或草稿', async t => {
+  const late = deferred();
+  const first = fixture(t, () => late.promise, { newThread: false, thread: { id: 'first', model: 'a' } });
+  first.app.open.value = true;
+  await settled();
+  first.unmount();
+  assert.equal(first.calls[0].signal.aborted, true);
+  const second = fixture(t, () => ({ models: [{ model: 'b', efforts: ['high'] }], recentModels: [], efforts: ['high'] }),
+    { newThread: false, thread: { id: 'second', model: 'b' }, desktop: true });
+  second.app.open.value = true;
+  await settled();
+  late.resolve({ models: [{ model: 'a', efforts: ['low'] }], recentModels: ['old'], efforts: ['low'] });
+  await settled();
+  assert.equal(first.app.loaded.value, false);
+  assert.equal(second.calls[0].url, '/api/model-options?threadId=second');
+  assert.deepEqual(second.app.modelIds.value, ['b']);
+  assert.deepEqual(second.app.efforts.value, ['high']);
+  assert.equal(second.app.model.value, '');
+  assert.deepEqual(second.events, []);
+  second.props.connected = false;
+  await settled();
+  assert.deepEqual(second.app.modelIds.value, []);
+  assert.equal(second.app.modelLabel.value, 'B');
+  assert.equal(second.app.fieldsDisabled.value, true);
+  second.props.connected = true;
+  await settled();
+  assert.equal(second.calls.length, 2);
+  assert.deepEqual(second.app.modelIds.value, ['b']);
+});
+
+test('已有聊天尚无编号时不请求默认目录，确认编号后再读取', async t => {
+  const f = fixture(t, () => ({ recentModels: ['actual'], efforts: ['high'] }), { newThread: false });
+  f.app.open.value = true;
+  await settled();
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.app.fieldsDisabled.value, true);
+  f.props.thread = { id: 'actual', model: 'actual' };
+  await settled();
+  assert.deepEqual(f.calls.map(call => call.url), ['/api/model-options?threadId=actual']);
+  assert.equal(f.app.fieldsDisabled.value, false);
 });

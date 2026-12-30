@@ -405,6 +405,29 @@ impl Bridge {
             Some(phone) => phone.owner().to_owned(),
             None => format!("local:{}", crate::digest(self.auth.lock().await.key())),
         };
+        if route == "workbench" && parts.len() == 3 && parts[2] == "summary" {
+            if method != Method::GET {
+                return Err(not_allowed());
+            }
+            return Ok(json_response(
+                200,
+                json!({"groups":self.workbench_summaries()?}),
+            ));
+        }
+        if route == "workbench" && parts.len() == 2 {
+            let group = match method {
+                Method::GET => {
+                    let id = query
+                        .get("threadId")
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or_else(|| BridgeError::invalid("请选择主对话。"))?;
+                    self.workbench_group(id)?
+                }
+                Method::POST => Some(self.change_workbench(body(request).await?).await?),
+                _ => return Err(not_allowed()),
+            };
+            return Ok(json_response(200, json!({"group":group})));
+        }
         if route == "operations" {
             if method == Method::GET {
                 let mut result =
@@ -696,6 +719,9 @@ impl Bridge {
             let thread = query.get("threadId").map(String::as_str);
             let preview = query.get("preview").is_some_and(|value| value == "1");
             if let Some(id) = thread {
+                if id.trim().is_empty() {
+                    return Err(BridgeError::invalid("请选择聊天。"));
+                }
                 self.desktop.authorize(id).await?;
             }
             let mut options = if thread.is_none() {
@@ -705,18 +731,23 @@ impl Bridge {
             };
             if !preview {
                 let efforts = self.session.model_efforts().unwrap_or_default();
-                // 目录不可用时仍允许选历史型号和手填 ID。
                 let catalog = tokio::time::timeout(
                     Duration::from_secs(3),
-                    self.session.model_catalog(&efforts),
+                    self.session.model_catalog(thread, &efforts),
                 )
-                .await
-                .ok()
-                .flatten();
-                if let Some(models) = catalog {
-                    options["models"] = json!(models);
+                .await;
+                match catalog {
+                    Ok(Ok(models)) if !models.is_empty() => options["models"] = json!(models),
+                    Ok(Err(error)) if thread.is_some() => return Err(error),
+                    Err(_) if thread.is_some() => {
+                        return Err(BridgeError::unavailable(
+                            "读取当前聊天的模型目录超时，请重试。",
+                        ));
+                    }
+                    _ => {}
                 }
-                options["recentModels"] = json!(self.history.recent_models().unwrap_or_default());
+                options["recentModels"] =
+                    json!(self.history.recent_models_for(thread).unwrap_or_default());
                 options["efforts"] = json!(efforts);
             }
             return Ok(json_response(200, options));
@@ -2309,6 +2340,14 @@ fn stream_update(
     }
     Some(result)
 }
+
+#[cfg(test)]
+#[path = "../tests/support/model_catalog.rs"]
+mod model_catalog_tests;
+
+#[cfg(test)]
+#[path = "../tests/support/workbench.rs"]
+mod workbench_tests;
 
 #[cfg(test)]
 mod stream_tests {

@@ -64,6 +64,7 @@ const ItemView = defineAsyncComponent(() => import('./features/conversation/Item
 const ModelSettings = defineAsyncComponent(() => import('./features/settings/ModelSettings.vue'));
 const PermissionSettings = defineAsyncComponent(() => import('./features/settings/PermissionSettings.vue'));
 const HookReview = defineAsyncComponent(() => import('./features/settings/HookReview.vue'));
+const WorkbenchPanel = defineAsyncComponent(() => import('./features/workbench/WorkbenchPanel.vue'));
 const AgentDelegation = defineAsyncComponent(() => import('./features/composer/AgentDelegation.vue'));
 const props = defineProps<{ initialSession?: Promise<unknown>; desktopName?: string; desktopStatus?: 'online' | 'offline'; devicePickerOpen?: boolean; desktopWorkspace?: boolean }>();
 const emit = defineEmits<{ chooseDesktop: [message?: string]; notifiedThreadOpened: [] }>();
@@ -423,8 +424,25 @@ const dockedChatPanel = computed(() => wideDesktop.value && panelExpanded.value)
 const panelLabel = computed(() => wideDesktop.value ? (panelExpanded.value ? '收起对话面板' : '展开对话面板') : '对话更多操作');
 const chatPanel = ref<HTMLElement>();
 const chatActions = ref<HTMLElement>();
+const workbenchOpen = ref(false);
+const workbenchTrigger = ref<HTMLButtonElement>();
+watch([selectedId, authenticated, view, () => capabilities.value.workbench], () => { workbenchOpen.value = false; });
+function openWorkbench() {
+  if (!wideDesktop.value) chatMenuTrigger.value?.focus({ preventScroll: true });
+  chatMenu.value = false;
+  panelExpanded.value = true;
+  workbenchOpen.value = true;
+}
+async function closeWorkbench() {
+  workbenchOpen.value = false;
+  await nextTick();
+  if (view.value === 'chat' && !workbenchOpen.value) {
+    (dockedChatPanel.value ? workbenchTrigger : chatMenuTrigger).value?.focus();
+  }
+}
 
 function updatePanelLayout(event: MediaQueryListEvent) {
+  if (!panelExpanded.value) workbenchOpen.value = false;
   wideDesktop.value = event.matches;
   chatMenu.value = false;
   if (!dockedChatPanel.value && chatPanel.value?.contains(document.activeElement)) {
@@ -787,7 +805,7 @@ function canReloadApp(switchingDevice = false) {
   return (switchingDevice || !props.devicePickerOpen) && (switchingDevice || !booting.value) && !pendingSends.size && !stopping.value && !voice.busy.value && !settingsOpen.value && !updateSettingsOpen.value && !goalOpen.value && !modeBusy.value
     && !pendingMessages.value.some(message => !message.accepted) && !scanOpen.value && !projectPickerOpen.value && !filterOpen.value
     && !notifications.busy.value && !delegationOpen.value && !contextOpen.value && !queueBusy.value && !interactions.value.some(entry => entry.replySupported)
-    && attachments.canReload.value && !document.querySelector('.composer-popover, .queue-edit-form')
+    && attachments.canReload.value && !document.querySelector('.composer-popover, .queue-edit-form, .workbench')
     && !document.querySelector(switchingDevice ? 'dialog[open]:not([aria-labelledby="desktop-picker-title"])' : 'dialog[open]');
 }
 function openConversationLink(event: MouseEvent) {
@@ -3224,28 +3242,37 @@ onUnmounted(() => {
         </div>
         <Transition name="menu">
           <div v-show="chatMenu || dockedChatPanel" id="chat-options" ref="chatPanel" class="composer-menu chat-menu" tabindex="-1" @keydown.esc.stop.prevent="closeChatPanel">
-            <div v-if="desktopWorkspace" class="chat-panel-context">
+            <WorkbenchPanel v-if="workbenchOpen && selectedId" :key="selectedId" :thread-id="selectedId"
+              :can-dispatch="!!capabilities.workbenchDispatch"
+              :docked="wideDesktop" :turns="turns" :threads="threads" :more="!!historyCursor"
+              :loading="loadingHistory" :history-error="historyError" :catalog-events="!!capabilities.catalogEvents"
+              :known-thread="knownThread" :desktop-name="desktopName" @older="loadOlder()" @expired="expireConnection"
+              @open-link="openConversationLink" @close="closeWorkbench">
+              <slot name="remote-workbenches" />
+            </WorkbenchPanel>
+            <div v-if="desktopWorkspace" v-show="!workbenchOpen" class="chat-panel-context">
               <div><DesktopMonitor aria-hidden="true" /><strong :title="desktopName">{{ desktopName || '本机' }}</strong></div>
               <div v-if="workspaceDirectory"><FolderOpen aria-hidden="true" /><span :title="workspaceDirectory">{{ workspaceDirectory }}</span></div>
             </div>
             <KeepAlive v-if="desktopWorkspace && selectedId" :key="selectedId">
-              <WorkspaceReview v-if="dockedChatPanel || chatMenu" :turns="turns" :cwd="threadCwd"
+              <WorkspaceReview v-if="!workbenchOpen && (dockedChatPanel || chatMenu)" :turns="turns" :cwd="threadCwd"
                 :live="livePresentation" :pending="reviewRequests"
                 @request="chatMenu = false; pendingPanel?.showRequest($event)" @locate="locateMessage" @file="openReview" />
             </KeepAlive>
-            <nav v-if="desktopWorkspace && selectedId && (dockedChatPanel || chatMenu) && desktopDelegationTargets.length"
+            <nav v-if="desktopWorkspace && selectedId && !workbenchOpen && (dockedChatPanel || chatMenu) && desktopDelegationTargets.length"
               v-memo="[desktopDelegationTargets]" class="chat-panel-threads" aria-label="子对话" @click="openConversationLink">
               <h2>子对话</h2>
               <a v-for="agent in desktopDelegationTargets" :key="agent.id" :href="conversationLink(agent.id)" :title="agent.title" :aria-label="agent.accessibleLabel">
                 <MessageSquare aria-hidden="true" /><span>{{ agent.label }}</span><small>{{ agent.status }}</small>
               </a>
             </nav>
-            <h2 v-if="desktopWorkspace && selectedId" class="chat-panel-more">更多操作</h2>
-            <div ref="chatActions" class="chat-panel-actions" role="menu" aria-label="对话操作" tabindex="-1" @keydown="!$event.defaultPrevented && menuKeys($event)">
+            <h2 v-if="desktopWorkspace && selectedId && !workbenchOpen" class="chat-panel-more">更多操作</h2>
+            <div v-show="!workbenchOpen" ref="chatActions" class="chat-panel-actions" role="menu" aria-label="对话操作" tabindex="-1" @keydown="!$event.defaultPrevented && menuKeys($event)">
               <button v-if="!desktopWorkspace && selectedId" type="button" role="menuitem" aria-controls="chat-find" @click="findConversation(false, chatMenuTrigger)"><Search />查找当前对话</button>
               <button type="button" role="menuitem" :disabled="!capabilities.modelSelection || !(newChat ? authenticated : streamStatus === 'connected') || sending" @vue:before-update="preserveChatActionFocus" @click="openConversationSettings"><component :is="desktopWorkspace ? SlidersHorizontal : Setting" />对话设置</button>
               <button v-if="selectedId" type="button" role="menuitem" @click="openManagement"><component :is="desktopWorkspace ? SquarePen : EditPen" />管理聊天</button>
               <button v-if="selectedId" type="button" role="menuitem" @click="openUsage(true)"><component :is="desktopWorkspace ? ChartNoAxesColumn : Histogram" />Token 用量<span class="menu-item-detail">此对话</span></button>
+              <button v-if="selectedId && capabilities.workbench" ref="workbenchTrigger" type="button" role="menuitem" @click="openWorkbench"><component :is="desktopWorkspace ? PanelRight : Connection" aria-hidden="true" />协作工作台</button>
               <div v-if="desktopWorkspace && selectedId" class="chat-panel-divider" role="separator"></div>
               <HookReview v-if="selectedId" :thread-id="selectedId" :desktop-supported="!!capabilities.desktopNavigation" @open="chatMenu = false" @after-close="restoreComposerFocus" />
               <button v-if="selectedId" type="button" role="menuitem" :disabled="!capabilities.desktopNavigation || openingDesktop" :aria-busy="openingDesktop || undefined" @vue:before-update="preserveChatActionFocus" @click="openDesktop(); chatMenu = false"><component :is="desktopWorkspace ? ArrowUpRight : Connection" aria-hidden="true" />在电脑上打开</button>

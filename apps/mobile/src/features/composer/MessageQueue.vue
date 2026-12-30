@@ -107,8 +107,11 @@ watch([retrying, () => props.loading], ([retry, loading]) => {
   if (!trigger || props.error || !props.queue || trigger.ownerDocument.activeElement !== trigger) return;
   if (editingOpen.value) {
     const field = editor.value;
-    if (field?.disabled) field.form?.focus();
-    else field?.focus();
+    if (!field) return;
+    if (field.disabled) return field.form?.focus();
+    const { selectionStart, selectionEnd, selectionDirection } = field;
+    field.focus();
+    field.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
   } else if (props.queue.messages.length || props.queue.error) queueViewport.value?.focus({ preventScroll: true });
   else emit('edited');
 });
@@ -272,16 +275,20 @@ function onMenuToggle() {
   <section v-if="showQueue" ref="queueViewport" class="message-queue" :class="{ 'desktop-queue': desktop }" tabindex="-1" aria-label="待执行消息" @keyup.enter="releaseEditorEnter">
     <p v-if="queue?.error" class="queue-error small" role="alert">{{ queue.error }}</p>
     <p v-if="(error || loading) && !showEditorStatus" class="queue-error small" :role="error ? 'alert' : undefined">
-      <span v-if="loading" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</span>
-      {{ error }}
+      <span v-if="!error" class="muted small" role="status"><Loading class="is-spin" aria-hidden="true" />正在读取队列…</span>
+      <span v-else>{{ error }}</span>
       <button v-if="error || retrying" type="button" class="text-button" :disabled="busy" :aria-disabled="loading || undefined"
-        @keydown.enter="trackEditorEnter" @click="reload">重新读取</button>
+        :aria-busy="loading || undefined" @keydown.enter="trackEditorEnter" @click="reload">重新读取</button>
     </p>
-    <ol class="queue-list" :inert="desktop && editingOpen">
+    <ol class="queue-list" role="list" :inert="desktop && editingOpen">
       <li v-for="(message, index) in rows" :key="message.id" class="queue-row">
-        <ListEnd class="queue-row-icon" aria-hidden="true" />
+        <span class="queue-marker">
+          <span v-if="rows.length > 1" aria-hidden="true">{{ index + 1 }}</span>
+          <span v-if="actions.unconfirmedSends.has(message.id)" role="status">待核对</span>
+          <span v-else-if="message.sending" role="status">发送中</span>
+          <ListEnd v-else-if="rows.length === 1" class="queue-row-icon" aria-hidden="true" />
+        </span>
         <div class="queued-content" :class="{ editable: canEdit }" :title="message.preview.text" @click="edit(message)">
-          <Loading v-if="message.sending" class="is-spin" aria-label="正在发送" />
           <div v-if="message.preview.contexts.length" class="queued-contexts" aria-label="消息引用"><span v-for="context in message.preview.contexts" :key="context.mention" :title="context.label">{{ context.label }}</span></div>
           <p>{{ message.summary }}</p>
           <div v-if="message.thumbnailUrls.length" class="queued-images">
@@ -334,10 +341,10 @@ function onMenuToggle() {
         <textarea v-if="copyResult === 'selectDraft'" ref="manualCopy" class="queue-editor" aria-label="手动复制的完整修改" readonly rows="2" :value="draftText" />
       </div>
       <p v-if="(error || loading) && showEditorStatus" class="queue-error" :role="error ? 'alert' : undefined">
-        <span v-if="!error" class="muted small" role="status"><Loading class="is-spin" />正在读取队列…</span>
-        {{ error }}
+        <span v-if="!error" class="muted small" role="status"><Loading class="is-spin" aria-hidden="true" />正在读取队列…</span>
+        <span v-else>{{ error }}</span>
         <button v-if="error || retrying" type="button" class="text-button" :disabled="busy" :aria-disabled="loading || undefined"
-          @keydown.enter="trackEditorEnter" @click="reload">重新读取</button>
+          :aria-busy="loading || undefined" @keydown.enter="trackEditorEnter" @click="reload">重新读取</button>
       </p>
       <div class="queue-edit-actions"><button type="button" class="secondary-button" :disabled="busy" @click="closeEditor">取消</button>
       <button type="submit" class="primary-button" :disabled="!canEdit || !editingMessage || editingChanged"><Loading v-if="busy" class="is-spin" />{{ busy ? '正在保存…' : '保存' }}</button></div>
@@ -358,10 +365,13 @@ function onMenuToggle() {
 .queue-actions .icon-button > svg { width: 14px; height: 14px; }
 .queue-actions .queue-send { display: inline-flex; width: auto; gap: 4px; padding-inline: 8px; background: transparent; font: inherit; font-size: 12px; }
 .queue-actions .icon-button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
-.queue-error { color: var(--muted); }
-.queue-error .text-button { min-height: 44px; }
+.queue-error { display: flex; align-items: center; gap: 8px; margin: 0; min-height: 44px; color: var(--muted); overflow-wrap: anywhere; }
+.queue-error [role="status"] { display: inline-flex; align-items: center; gap: 6px; }
+.queue-error .is-spin { flex: none; width: 14px; height: 14px; }
+.queue-error .text-button { flex: none; margin-inline-start: auto; min-height: 44px; }
 .queue-error .text-button[aria-disabled="true"] { cursor: default; opacity: .4; }
-.message-queue:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.message-queue:focus-visible, .queue-edit-form:focus-visible, .queue-editor:focus-visible,
+.queue-error .text-button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .queue-edit-form { display: flex; flex-direction: column; gap: 16px; }
 .desktop-editor {
   min-height: 0; max-height: 45dvh; overflow: auto; overscroll-behavior: contain;
@@ -400,7 +410,9 @@ function onMenuToggle() {
 .queued-images img { width: 80px; height: 80px; object-fit: cover; border: 1px solid var(--border); border-radius: 8px; }
 .message-queue > p, .message-queue .muted { overflow-wrap: anywhere; }
 .desktop-queue, .desktop-queue .queue-row { min-height: 36px; }
-.queue-row-icon { flex: none; width: 16px; height: 16px; color: var(--muted); }
+.queue-marker { display: grid; flex: none; min-width: 16px; justify-items: center; color: var(--muted); font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; }
+.queue-marker [role="status"] { color: var(--text); font-weight: 550; }
+.queue-row-icon { width: 16px; height: 16px; }
 .desktop-queue .queued-content p { font-size: 13px; }
 .queued-content .queued-images { order: -1; flex: none; gap: 4px; margin: 0; }
 .queued-content .queued-images img { width: 24px; height: 24px; border-radius: 4px; }
@@ -418,7 +430,8 @@ function onMenuToggle() {
 @media (max-width: 480px) {
   .message-queue { width: calc(100% - 12px); padding-inline: 12px 2px; }
   .queue-row { gap: 0; }
-  .queue-row-icon, .queue-send > span { display: none; }
+  .queue-marker:has(.queue-row-icon), .queue-send > span { display: none; }
+  .queue-marker { margin-inline-end: 4px; }
   .queue-actions .queue-send { padding-inline: 16px 4px; }
   .queue-actions [aria-haspopup="menu"] { padding-inline: 4px 16px; }
 }
@@ -429,7 +442,7 @@ function onMenuToggle() {
   }
   .message-queue:not(.desktop-queue) .queued-content .queued-contexts { grid-area: 1 / 2; max-width: 100%; }
   .queued-content:has(.queued-contexts) p { grid-area: 2 / 2; }
-  .queued-content :is(.queued-images, .queued-attachment-count, .is-spin) { grid-row: 1 / -1; }
+  .queued-content :is(.queued-images, .queued-attachment-count) { grid-row: 1 / -1; }
 }
 @media (pointer: coarse) {
   .desktop-editor .queue-edit-actions button, .desktop-editor .modal-heading .icon-button { min-width: 44px; min-height: 44px; }

@@ -274,6 +274,71 @@ function fixture(t, entries, responder = async () => ({ resolved: true }), initi
   return { props, app, calls, events, scope, observers };
 }
 
+test('切换请求显示异步未答题、普通问题及服务来源，已接受题不再计入进度', async t => {
+  const entry = question({ source: 'async-message' });
+  const other = question({ id: 'other' });
+  const form = { id: 'form', kind: 'form', server: 'demo-server', title: '确认', message: '选择范围', replySupported: true };
+  const { app, props, calls } = fixture(t, [entry, other, form]);
+  assert.deepEqual(app.requestOptions.value.map(option => option.label), [
+    '异步问题 · 使用哪种方式？', 'Codex 问题 · 使用哪种方式？', 'demo-server · 选择范围',
+  ]);
+  assert.equal(app.answerStatus.value, '待答');
+  app.skipQuestion();
+  await settled();
+  assert.equal(app.questionIndex.value, 1);
+  assert.equal(app.requestOptions.value[0].label, '异步问题 · 补充要求？');
+  await app.changeQuestion(0);
+  assert.equal(app.answerStatus.value, '已跳过');
+  await app.changeQuestion(1);
+  app.draft.value.text.details = '隔离草稿';
+  app.customInput();
+  const updated = question({ source: 'async-message' });
+  updated.questions[0].deliveryStatus = 'accepted';
+  props.interactions = [updated, other, form];
+  await settled();
+  assert.equal(app.questionIndex.value, 0);
+  assert.equal(app.questions.value.length, 1);
+  assert.equal(app.answerStatus.value, '已填');
+  assert.equal(app.requestOptions.value[0].label, '异步问题 · 补充要求？');
+  props.ready = 'async';
+  await settled();
+  assert.match(app.requestOptions.value[1].label, /待核对/);
+  assert.equal(calls.length, 0);
+});
+
+test('选项与自填回复可切回，组合输入、失去权限和恢复焦点不误提交', async t => {
+  const { app, props, calls } = fixture(t, [question()], undefined, { keyboardOpen: true });
+  const input = new AnswerTextarea();
+  let focused = 0;
+  input.focus = () => focused++;
+  input.contentHeight = 150;
+  app.answerInput.value = vue.markRaw(input);
+  app.draft.value.text.choice = '保留的自填回复';
+  app.customInput();
+  app.selectOption(1);
+  app.customInput({ isComposing: true });
+  assert.equal(app.answerStatus.value, '已选 2');
+  assert.deepEqual(questionAnswers(app.active.value, app.draft.value).choice, ['排队']);
+  props.disabled = true;
+  await settled();
+  app.restoreAnswer();
+  assert.equal(focused, 0);
+  assert.equal(app.answerStatus.value, '已选 2');
+  props.disabled = false;
+  await settled();
+  app.restoreAnswer();
+  assert.equal(focused, 1);
+  assert.equal(app.answerStatus.value, '已填');
+  assert.equal(input.style.height, '96px');
+  assert.deepEqual(questionAnswers(app.active.value, app.draft.value).choice, ['保留的自填回复']);
+  assert.equal(calls.length, 0);
+  await app.changeQuestion(1);
+  app.draft.value.text.details = '合成补充';
+  app.customInput();
+  await app.submit();
+  assert.deepEqual(calls.map(call => JSON.parse(call.body)), [{ answers: { choice: ['保留的自填回复'], details: ['合成补充'] } }]);
+});
+
 test('请求到达保留编辑，主动展开后收起或电脑解决会恢复来源；切聊天放弃旧焦点', async t => {
   const f = fixture(t, []);
   let editing = true, restored = 0, focused = 0;
@@ -1356,6 +1421,43 @@ test('HTTP 在途释放普通输入，下一问题优先，完成后待确认请
   f.app.draft.value.minimized = false; await f.app.minimize();
   assert.equal(f.app.draft.value.minimized, true);
   await f.app.submit(); assert.equal(f.calls.length, 1);
+});
+
+test('连续审批只接受当前卡片的明确操作，忽略表单提交、旧按钮和连点，未投递可改为拒绝', async t => {
+  const first = { id: 'first', kind: 'approval', title: '确认操作', replySupported: true };
+  const second = { ...first, id: 'second', detail: '示例命令 ' + '长参数'.repeat(200) + '\n目录：/demo' };
+  const { app, calls } = fixture(t, [first, second], async count => {
+    if (count === 2) throw Object.assign(new Error('未投递'), { outcome: 'not-dispatched' });
+    return { resolved: true };
+  });
+  const original = {}, next = {};
+  let button = original;
+  app.panel.value = { ownerDocument: { activeElement: null }, contains: target => target === button };
+  app.advance();
+  let prevented = false;
+  app.preventRepeatedEnter({ repeat: true, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(calls.length, 0);
+  app.decide({ detail: 1, currentTarget: original }, 'accept');
+  await settled();
+  assert.equal(app.active.value.id, 'second');
+  button = next;
+  app.decide({ detail: 1, currentTarget: original }, 'decline');
+  app.decide({ detail: 2, currentTarget: next }, 'accept');
+  app.minimize();
+  app.decide({ detail: 1, currentTarget: next }, 'accept');
+  assert.equal(calls.length, 1);
+  await app.selectRequest({ target: { value: second.id } });
+  app.decide({ detail: 0, currentTarget: next }, 'accept');
+  await settled();
+  assert.equal(app.replyNotice.value, '未投递');
+  assert.equal(app.entry.value.detail, second.detail);
+  app.decide({ detail: 1, currentTarget: next }, 'decline');
+  await settled();
+  assert.deepEqual(calls.map(call => [call.url.split('/').at(-1), JSON.parse(call.body).decision]), [
+    ['first', 'accept'], ['second', 'accept'], ['second', 'decline'],
+  ]);
+  assert.equal(app.active.value, undefined);
 });
 
 test('审批发送中禁止重复提交，允许操作明确未投递后可改为拒绝，成功后旧快照不复活', async t => {

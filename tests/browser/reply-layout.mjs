@@ -399,7 +399,8 @@ try {
       if (plainPc) {
         await checkTouchTarget(reopen, shortened, '短窗展开问题按钮');
         // 将光标留在行首，区分还原选区和只把焦点移回末尾。
-        await page.keyboard.press('Home');
+        await page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowLeft' : 'Home');
+        assert.equal(await composer.evaluate(() => getSelection().focusOffset), 0, '展开问题前核对草稿光标位置');
         assert.equal(scenarioPosts().length, 0, '键鼠收起问题和缩窗不提交草稿或答案');
       } else {
         await visibleBounds(reopen, shortened, '缩短视口的展开按钮', true);
@@ -424,7 +425,8 @@ try {
         await close.tap();
         await waitDock(page, false);
         await composer.tap();
-        await page.keyboard.press('End');
+        await page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowRight' : 'End');
+        assert.equal(await composer.evaluate(() => getSelection().focusOffset), '收起问题时编辑的普通消息草稿'.length, '展开问题前核对草稿光标位置');
         await reopen.tap();
         await waitDock(page, true);
         await failure.waitFor();

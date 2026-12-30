@@ -62,7 +62,21 @@ watch([active, () => replies.threadId], ([value, threadId], [, previousThread]) 
   draft.value = value ? replies.drafts[value.id] : undefined;
 }, { immediate: true });
 const questions = computed(() => entry.value ? replyQuestions(entry.value) : []);
-const question = computed(() => questions.value[Math.min(draft.value?.step || 0, Math.max(0, questions.value.length - 1))]);
+const questionIndex = computed(() => Math.min(draft.value?.step || 0, Math.max(0, questions.value.length - 1)));
+const question = computed(() => questions.value[questionIndex.value]);
+function questionSource(request: PendingInteraction) {
+  return request.source === 'async-message' ? '异步问题' : 'Codex 问题';
+}
+const requestOptions = computed(() => {
+  if (visibleRequests.value.length < 2) return [];
+  return visibleRequests.value.map(request => {
+    const source = request.server || (request.kind === 'questions' ? questionSource(request) : request.title);
+    const pending = replyQuestions(request);
+    const current = pending[replies.drafts[request.id]?.step || 0] || pending[0];
+    const summary = current?.question || request.message;
+    return { id: request.id, label: source + (summary ? ' · ' + summary : '') + (replies.confirmed(request) ? '' : '（待核对）') };
+  });
+});
 watch([answerInput, () => draft.value?.text[question.value?.id || '']], async ([field]) => {
   await nextTick();
   if (!(field instanceof HTMLTextAreaElement)) return;
@@ -87,7 +101,16 @@ const currentAnswered = computed(() => {
   const currentDraft = draft.value;
   return !!(current && currentDraft && !currentDraft.skipped[current.id] && questionAnswer(current, currentDraft));
 });
-const lastQuestion = computed(() => (draft.value?.step || 0) >= questions.value.length - 1);
+const answerStatus = computed(() => {
+  const item = question.value;
+  const current = draft.value;
+  if (!item || !current || !entry.value?.replySupported || current.deliveryStatus) return '';
+  if (current.skipped[item.id]) return '已跳过';
+  if (!currentAnswered.value) return '待答';
+  const choice = current.choices[item.id];
+  return choice !== undefined && choice >= 0 ? '已选 ' + (choice + 1) : '已填';
+});
+const lastQuestion = computed(() => questionIndex.value >= questions.value.length - 1);
 watch([active, minimized, () => props.disabled, () => draft.value?.deliveryStatus, () => draft.value?.busy], ([current, closed, disabled, delivery], [previous, wasClosed, wasDisabled, priorDelivery]) => {
   if (!current || closed) replying.value = false;
   const expanded = !!current?.replySupported && !inactive.value && !closed;
@@ -215,11 +238,16 @@ function selectOption(index: number) {
   draft.value.error = '';
 }
 
-function customInput() {
-  if (!draft.value || !question.value) return;
-  draft.value.choices[question.value.id] = -1;
-  delete draft.value.skipped[question.value.id];
-  draft.value.error = '';
+function customInput(event?: Event) {
+  // 组合输入尚未落到 v-model 时，先保留原选择。
+  if ((event as InputEvent | undefined)?.isComposing) return;
+  selectOption(-1);
+}
+
+function restoreAnswer() {
+  if (inactive.value || minimized.value) return;
+  selectOption(-1);
+  answerInput.value?.focus();
 }
 
 async function changeQuestion(step: number) {
@@ -291,8 +319,15 @@ async function submit(action = 'accept') {
   }
 }
 
+function decide(event: MouseEvent, decision: 'accept' | 'decline') {
+  // 换卡后旧按钮失效，连点的第二次也不能替下一项做决定。
+  if (minimized.value || event.detail > 1 || !panel.value?.contains(event.currentTarget as Node)) return;
+  void submit(decision);
+}
+
 function advance() {
-  if (!draft.value || inactive.value) return;
+  // 审批仅由明确的操作按钮触发，表单的隐式提交不代表同意。
+  if (!draft.value || inactive.value || entry.value?.kind === 'approval') return;
   if (entry.value?.kind === 'questions' && !lastQuestion.value) {
     if (!currentAnswered.value) return;
     void changeQuestion(draft.value.step + 1);
@@ -307,20 +342,24 @@ function advance() {
         <label v-if="visibleRequests.length > 1" class="interaction-picker">
           <span>{{ visibleRequests.length }} 项请求</span>
           <select ref="requestPicker" :value="active?.id" aria-label="切换请求" @change="selectRequest">
-            <option v-for="(request, index) in visibleRequests" :key="request.id" :value="request.id">{{ index + 1 }}. {{ request.questions?.[0]?.question || request.message || request.title }}{{ replies.confirmed(request) ? '' : '（待核对）' }}</option>
+            <option v-for="(request, index) in requestOptions" :key="request.id" :value="request.id">{{ index + 1 }}. {{ request.label }}</option>
           </select>
         </label>
         <div v-if="checking || draft.busy" class="interaction-reopen" role="status">
           <Loading v-if="draft.busy && !checking" class="is-spin" aria-hidden="true" /><ChatDotRound v-else aria-hidden="true" />
-          <span :id="prefix + '-title'">{{ checking ? checkingLabel || '正在核对请求' : '正在发送…' }} · {{ entry.kind === 'questions' ? '问题' : entry.title }}</span>
+          <span :id="prefix + '-title'">{{ checking ? checkingLabel || '正在核对请求' : '正在发送…' }} · {{ entry.kind === 'questions' ? questionSource(entry) : entry.title }}</span>
         </div>
         <button v-else-if="minimized" ref="reopen" type="button" class="interaction-reopen" :aria-expanded="false"
           @keydown.enter="preventRepeatedEnter" @click="expand">
-          <ChatDotRound /><span :id="prefix + '-title'">{{ draft.deliveryStatus ? deliveryLabel : entry.kind === 'questions' ? '有问题待回复' : entry.title }}</span><ArrowDown />
+          <ChatDotRound aria-hidden="true" /><span :id="prefix + '-title'">{{ draft.deliveryStatus ? deliveryLabel : entry.kind === 'questions' ? '有问题待回复' : entry.title }}</span>
+          <span v-if="answerStatus && questions.length > 1" class="question-progress" aria-hidden="true">{{ questionIndex + 1 }} / {{ questions.length }}</span>
+          <ArrowDown aria-hidden="true" />
         </button>
         <div v-else class="interaction-heading">
-          <ChatDotRound /><h3 :id="prefix + '-title'">{{ entry.kind === 'questions' ? '问题' : entry.title }}</h3>
-          <span v-if="entry.kind === 'questions' && questions.length > 1" class="question-progress" :aria-label="'第 ' + (draft.step + 1) + ' 题，共 ' + questions.length + ' 题'">{{ draft.step + 1 }} / {{ questions.length }}</span>
+          <ChatDotRound aria-hidden="true" />
+          <h3 :id="prefix + '-title'">{{ entry.kind === 'questions' ? questionSource(entry) : entry.title }}<span v-if="answerStatus && question?.header && question.header !== question.question"> · {{ question.header }}</span></h3>
+          <span v-if="answerStatus" class="answer-status" role="status">{{ answerStatus }}</span>
+          <span v-if="answerStatus && questions.length > 1" class="question-progress" :aria-label="'第 ' + (questionIndex + 1) + ' 题，共 ' + questions.length + ' 题'">{{ questionIndex + 1 }} / {{ questions.length }}</span>
           <button ref="closeButton" type="button" class="interaction-close" :aria-label="entry.kind === 'questions' ? '收起待回复的问题' : '收起待处理请求'" @click="minimize"><Close /></button>
         </div>
       </div>
@@ -333,7 +372,7 @@ function advance() {
           <p v-for="item in questions" :key="item.id" class="question-prompt">{{ item.question }}</p>
         </div>
         <template v-else-if="!entry.replySupported">
-          <div class="interaction-scroll">
+          <div class="interaction-scroll" :tabindex="entry.detail ? 0 : undefined" role="group" :aria-labelledby="prefix + '-title'">
           <p v-if="entry.message" class="interaction-message">{{ entry.message }}</p>
           <pre v-if="entry.detail" class="interaction-detail">{{ entry.detail }}</pre>
           <div v-for="item in questions" :key="item.id">
@@ -347,7 +386,7 @@ function advance() {
               :aria-busy="openingDesktop || undefined" @click="openDesktop">在电脑上打开<ArrowRight /></button>
           </div>
         </template>
-        <form v-else class="interaction-form" :class="{ 'question-form': entry.kind === 'questions' }" @submit.prevent="advance">
+        <form v-else class="interaction-form" :class="{ 'question-form': entry.kind === 'questions', 'approval-form': entry.kind === 'approval' }" @submit.prevent="advance">
           <fieldset v-if="entry.kind === 'questions' && question" :key="question.id" :disabled="inactive" class="question-fieldset">
             <legend class="sr-only">{{ question.question }}</legend>
             <div ref="responseBody" class="question-scroll" tabindex="-1" role="group" :aria-label="question.question">
@@ -363,6 +402,10 @@ function advance() {
                 <span class="choice-copy"><strong>{{ option.label }}</strong><small v-if="option.description">{{ option.description }}</small></span>
                 <Check v-if="draft.choices[question.id] === optionIndex" class="choice-check" aria-hidden="true" />
               </label>
+              <button v-if="question.options.length && draft.choices[question.id] !== -1 && draft.text[question.id]?.trim()"
+                type="button" class="restore-answer" @keydown.enter="preventRepeatedEnter" @click="restoreAnswer">
+                <EditPen aria-hidden="true" />使用自填回复
+              </button>
             </div>
             </div>
             <div class="question-footer" :class="{ 'multiple-questions': questions.length > 1 }">
@@ -378,7 +421,8 @@ function advance() {
             </div>
             </div>
           </fieldset>
-          <div v-if="entry.kind !== 'questions'" ref="responseBody" class="interaction-scroll" tabindex="-1">
+          <div v-if="entry.kind !== 'questions'" ref="responseBody" class="interaction-scroll" :tabindex="entry.kind === 'approval' ? 0 : -1"
+            role="group" :aria-labelledby="prefix + '-title'">
           <p v-if="replyNotice" :class="disabled ? 'interaction-status' : 'error-text'" :role="disabled ? 'status' : 'alert'">{{ replyNotice }}</p>
           <p v-if="entry.message" class="interaction-message">{{ entry.message }}</p>
           <pre v-if="entry.detail" class="interaction-detail">{{ entry.detail }}</pre>
@@ -402,9 +446,10 @@ function advance() {
             </fieldset>
           </template>
           </div>
-          <div v-if="entry.kind !== 'questions'" class="interaction-actions">
-            <button type="button" class="interaction-decline" :disabled="inactive" @click="submit('decline')">拒绝</button>
-            <button type="submit" class="interaction-submit" :disabled="inactive">{{ entry.approveLabel || '确认' }}</button>
+          <div v-if="entry.kind !== 'questions'" class="interaction-actions" @keydown.enter="preventRepeatedEnter">
+            <button type="button" class="interaction-decline" :disabled="inactive" @click="decide($event, 'decline')">拒绝</button>
+            <button :type="entry.kind === 'approval' ? 'button' : 'submit'" class="interaction-submit" :disabled="inactive"
+              @click="entry.kind === 'approval' && decide($event, 'accept')">{{ entry.approveLabel || '确认' }}</button>
           </div>
         </form>
       </CollapseMotion>
@@ -433,7 +478,7 @@ function advance() {
 @media (min-height: 501px) {
   .pending-interactions:not(.keyboard-open) .interaction-header { grid-auto-flow: row; }
 }
-.interaction-heading { display: flex; flex: none; align-items: center; gap: 8px; min-height: 44px; color: var(--text); }
+.interaction-heading { display: flex; flex: none; align-items: center; gap: 8px; min-height: 44px; min-width: 0; color: var(--text); container: request-heading / inline-size; }
 .interaction-picker { display: flex; flex: none; align-items: center; gap: 8px; min-width: 0; margin: 0; color: var(--muted); font-size: 12px; }
 .interaction-picker > span { flex: none; }
 .interaction-picker select { flex: 1; width: 0; min-width: 0; min-height: 44px; color: var(--text); background: var(--page); font-size: 16px; text-overflow: ellipsis; }
@@ -445,32 +490,37 @@ function advance() {
 .interaction-body.collapse-expanded:has(.interaction-form:not(.question-form), .interaction-desktop) { min-height: 90px; }
 .interaction-body > :deep(.collapse-clip) { display: flex; flex-direction: column; min-height: 0; }
 .interaction-form { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
-.interaction-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-wrap: anywhere; }
+.interaction-scroll { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; overflow-wrap: anywhere; }
 .question-form { display: flex; flex-direction: column; flex: 1; overflow: hidden; }
 .interaction-heading > svg { width: 17px; height: 17px; flex: none; color: var(--muted); }
 .interaction-heading h3 { flex: 1; min-width: 0; max-height: 3em; overflow-y: auto; font-size: 14px; line-height: 1.5; font-weight: 500; margin: 0; overflow-wrap: anywhere; }
-.question-progress { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.answer-status, .question-progress { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+@container request-heading (max-width: 230px) {
+  .interaction-heading > svg, .answer-status { display: none; }
+}
 .interaction-close, .interaction-previous { display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--muted); flex: none; }
 .interaction-close { margin-right: -10px; }
 .interaction-close svg { width: 18px; height: 18px; }
 .interaction-close:hover, .interaction-previous:hover { color: var(--text); }
 .interaction-reopen { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 44px; margin-bottom: -8px; padding: 4px 0; border: 0; background: none; color: var(--text); font-size: 13px; text-align: left; }
-.interaction-reopen > span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.interaction-reopen > span:first-of-type { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .interaction-reopen > svg { width: 16px; height: 16px; color: var(--muted); }
 .interaction-reopen > svg:first-child { color: var(--signal); }
 .interaction-message { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.55; margin: 4px 0 10px; }
-.interaction-detail { padding: 12px; margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--terminal); color: var(--terminal-text); border-radius: 10px; font-size: 12px; line-height: 1.6; }
+.interaction-detail { padding: 12px; margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; -webkit-user-select: text; user-select: text; background: var(--terminal); color: var(--terminal-text); border-radius: 10px; font-size: 12px; line-height: 1.6; }
 fieldset { min-width: 0; padding: 0; margin: 12px 0 0; border: 0; }
 .question-fieldset { display: flex; flex-direction: column; flex: 1; min-height: 0; margin-top: 2px; }
 .question-scroll { flex: 1; min-height: 0; overflow-y: auto; }
-.question-scroll:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.question-scroll:focus-visible, .interaction-scroll:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .question-prompt { margin: 0 0 12px; font-size: 16px; font-weight: 500; line-height: 1.55; overflow-wrap: anywhere; }
 legend:not(.sr-only) { display: block; width: 100%; padding: 0; margin-bottom: 10px; font-size: 14px; font-weight: 500; line-height: 1.55; overflow-wrap: anywhere; }
 .question-options { display: grid; gap: 2px; }
 .interaction-choice { position: relative; display: flex; align-items: center; gap: 9px; min-height: 44px; padding: 7px 8px; border-radius: 12px; cursor: pointer; font-size: 14px; line-height: 1.45; transition: background-color .12s ease; }
 @media (hover: hover) { .interaction-choice:hover { background: var(--hover); } }
 .interaction-choice input { flex: none; width: 17px; height: 17px; margin: 0; accent-color: var(--text); }
-.question-choice input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+/* 键盘移到选项时按整行滚入视野，勾号出现时不改变文字宽度。 */
+.question-choice input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: inherit; }
+.question-choice:not(:has(input:checked)) .choice-copy { margin-inline-end: 25px; }
 .question-choice:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: -2px; }
 .choice-number { display: grid; place-items: center; width: 24px; height: 24px; flex: none; border-radius: 6px; background: var(--panel); color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .choice-copy { flex: 1; min-width: 0; overflow-wrap: anywhere; }
@@ -489,12 +539,19 @@ textarea::placeholder, input::placeholder { color: var(--muted); }
 .custom-answer :is(textarea, input) { flex: 1; width: 0; min-width: 0; min-height: 44px; max-height: clamp(44px, min(var(--app-height, 100dvh) * .18, var(--app-height, 100dvh) - 300px), 96px); padding: 10px 0; border: 0; outline: none; border-radius: 0; background: transparent; }
 .custom-answer:focus-within { outline: 2px solid var(--focus); outline-offset: -2px; background: var(--panel); }
 .custom-answer.chosen { color: var(--text); }
+.question-fieldset:has(.restore-answer) .custom-answer :is(textarea, input) { color: var(--muted); }
+.restore-answer { display: inline-flex; align-items: center; justify-self: start; gap: 8px; min-height: 44px; padding: 0 8px; color: var(--text); background: transparent; border: 0; border-radius: 10px; font-size: 14px; }
+.restore-answer svg { width: 18px; height: 18px; }
+.restore-answer:focus-visible { outline-offset: -2px; }
+@media (hover: hover) { .restore-answer:hover { background: var(--hover); } }
 .field-description, .field-optional { font-size: 12px; font-weight: 400; color: var(--muted); }
 .field-description { line-height: 1.6; margin: 0 0 8px; }
 .field-rule { overflow-wrap: anywhere; white-space: pre-wrap; }
 .interaction-status { font-size: 12px; color: var(--muted); }
 .interaction-status, .error-text { margin: 0 0 8px; }
 .interaction-actions { display: flex; flex: none; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 2px; }
+.approval-form .interaction-actions { gap: 16px; justify-content: space-between; }
+.approval-form .interaction-actions button { min-height: 44px; touch-action: manipulation; }
 .question-footer .interaction-actions { margin: 0; }
 .question-footer .interaction-skip { margin-right: auto; }
 .interaction-previous { margin-right: auto; }
@@ -514,6 +571,7 @@ button:disabled, .interaction-desktop[aria-disabled="true"] { opacity: .45; curs
 @media (max-width: 380px) {
   .interaction-picker + :is(.interaction-reopen, .interaction-heading) > svg:first-child { display: none; }
   .interaction-picker select { padding-inline: 4px; }
+  .multiple-questions .interaction-submit svg { display: none; }
 }
 @media (max-width: 499px) {
   /* 单行题目连同下边距占满预留的 44px，避免空间充足时回复框也被挤到按钮旁。 */
@@ -529,6 +587,9 @@ button:disabled, .interaction-desktop[aria-disabled="true"] { opacity: .45; curs
 @media (max-height: 500px) {
   .pending-interaction { padding: 0 12px 8px; }
   .question-footer { gap: 4px; padding-top: 4px; }
+  .question-choice { padding-block: 5px; }
+  .question-choice small { margin-top: 2px; }
+  .interaction-detail { padding: 8px; margin-block: 4px; }
 }
 @media (max-height: 300px) {
   .interaction-reopen[role="status"] { min-height: 32px; }
@@ -539,7 +600,7 @@ button:disabled, .interaction-desktop[aria-disabled="true"] { opacity: .45; curs
 }
 @container minimized-request (max-width: 220px) {
   .interaction-header:has(.interaction-picker) { grid-template-columns: minmax(110px, 1fr) minmax(0, 1fr); }
-  .interaction-picker + .interaction-reopen > svg:first-child { display: none; }
+  .interaction-picker + .interaction-reopen > svg:first-child, .interaction-reopen .question-progress { display: none; }
 }
 @media (min-width: 500px) and (max-width: 900px) and (max-height: 300px) {
   /* 收键盘后安全区重新占位，避免卡片留白挤掉题干或操作栏。 */

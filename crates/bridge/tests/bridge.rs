@@ -39,11 +39,13 @@ async fn history_mode_rejects_all_native_mutations_and_old_clients_without_rpc()
         .json()
         .await
         .unwrap();
+    assert_eq!(state["capabilities"]["workbench"], true);
+    assert_eq!(state["capabilities"]["workbenchDispatch"], false);
     assert!(state["capabilities"]
         .as_object()
         .unwrap()
-        .values()
-        .all(|value| *value == false));
+        .iter()
+        .all(|(name, value)| name == "workbench" || *value == false));
     for (method, route, body) in [
         (
             "POST",

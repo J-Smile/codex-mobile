@@ -50,6 +50,7 @@ mod test_support;
 pub mod transport;
 pub mod updates;
 pub mod usage;
+mod workbench;
 
 pub use error::{BridgeError, Result};
 
