@@ -633,8 +633,10 @@ mod tests {
 
     #[tokio::test]
     async fn slow_post_keeps_receiving_cancel_and_releases_core_subscription() {
+        let started = std::time::Instant::now();
         tokio::time::timeout(Duration::from_secs(12), async {
             let fixture = Fixture::new();
+            eprintln!("中转样例就绪 {:?}", started.elapsed());
             let mock = MockDesktop::start_control_fixture(&fixture).await;
             let id = crate::native_test_support::CHAT;
             let mut thread = crate::test_support::official_thread(id, true);
@@ -645,6 +647,7 @@ mod tests {
             app.session.enable_shared_fixture();
             app.session.connect().await.unwrap();
             let server = app.start().await.unwrap();
+            eprintln!("桥接已启动 {:?}", started.elapsed());
             let mut image = vec![7; 256 * 1024];
             image[..8].copy_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
             let image = (crate::images::Images { directory: fixture.paths.data_home.join("images") })
@@ -688,6 +691,7 @@ mod tests {
             encrypt_record(&mut phone, &record(REQUEST, 1, &serde_json::to_vec(&json!({"method":"GET","path":format!("/api/threads/{id}/events"),"length":0,"responseWindow":8})).unwrap()), &mut batch).unwrap();
             send.send(batch.into()).await.unwrap();
             let mut posted = received.recv().await.unwrap();
+            eprintln!("首批实时数据已扣留 {:?}", started.elapsed());
             assert_eq!(release.available_permits(), 0);
 
             // 第一份实时POST被扣住时开始文件读取，让两个有界通道都持续有数据。
@@ -749,6 +753,7 @@ mod tests {
             assert!(file_bytes.len() < 256 * 1024, "文件仍在传输才能验收取消");
             assert_eq!(&file_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
             assert!(file_bytes[8..].iter().all(|byte| *byte == 7));
+            eprintln!("实时与文件并发传输已核对 {:?}", started.elapsed());
 
             let mut batch = Vec::new();
             encrypt_record(&mut phone, &record(CANCEL, 2, &[]), &mut batch).unwrap();
@@ -760,6 +765,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }).await.expect("发送回执未完成时也必须处理取消并释放原 core 订阅");
+            eprintln!("已释放原订阅 {:?}", started.elapsed());
             assert_eq!(release.available_permits(), 0);
             release.add_permits(1);
             loop {
@@ -775,6 +781,7 @@ mod tests {
             assert_eq!(mock.count("turn/start").await, 0);
             drop(send);
             let _ = task.await.unwrap();
+            eprintln!("取消后的会话响应已核对，中转已退出 {:?}", started.elapsed());
             server.stop().await.unwrap();
             sink.abort();
         }).await.unwrap();

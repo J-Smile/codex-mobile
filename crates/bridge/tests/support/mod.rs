@@ -80,14 +80,19 @@ impl Fixture {
         )
         .unwrap();
         std::fs::write(paths.codex_home.join(".codex-global-state.json"), json!({"unrelated":"preserved","queued-follow-ups":{"chat":[],"other":[{"id":"untouched"}]}}).to_string()).unwrap();
-        let state = Connection::open(paths.codex_home.join("state_5.sqlite")).unwrap();
+        // 每个样例库一次提交，避免逐条建表和插入占用异步回归的时限。
+        let mut state = Connection::open(paths.codex_home.join("state_5.sqlite")).unwrap();
+        let state = state.transaction().unwrap();
         state.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, cwd TEXT, model TEXT, reasoning_effort TEXT, rollout_path TEXT, history_mode TEXT, project_id TEXT, recency_at_ms INTEGER, updated_at_ms INTEGER, archived INTEGER, source TEXT, thread_source TEXT, tokens_used INTEGER, attached_thread_parent_id TEXT);").unwrap();
         state.execute_batch("CREATE TABLE thread_read_receipts (thread_id TEXT PRIMARY KEY, first_unread_turn TEXT, revision TEXT NOT NULL, last_published_turn TEXT);").unwrap();
         state.execute_batch("CREATE TABLE projects (id TEXT PRIMARY KEY,name TEXT,metadata TEXT,position INTEGER,created_at_ms INTEGER,updated_at_ms INTEGER); CREATE TABLE project_roots (project_id TEXT,position INTEGER,path TEXT); INSERT INTO projects VALUES ('project','样例项目','{}',0,100,100); INSERT INTO project_roots VALUES ('project',0,'/fixture/project');").unwrap();
         for id in ["chat", "other"] {
             state.execute("INSERT INTO threads VALUES (?,NULL,?,?,'desktop-default','high',NULL,'paginated',NULL,100,100,0,'vscode','user',0,NULL)",params![id,format!("样例 {id}"),root.to_string_lossy()]).unwrap();
         }
-        let history = Connection::open(paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+        state.commit().unwrap();
+        let mut history =
+            Connection::open(paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+        let history = history.transaction().unwrap();
         history.execute_batch("CREATE TABLE thread_turns (thread_id TEXT,turn_id TEXT,rollout_ordinal INTEGER,status TEXT,error_json TEXT,started_at INTEGER,completed_at INTEGER); CREATE TABLE thread_items (thread_id TEXT,turn_id TEXT,item_id TEXT,rollout_ordinal INTEGER,item_json TEXT,item_type TEXT,updated_at_ordinal INTEGER);").unwrap();
         for n in 1..=3 {
             let turn = format!("turn-{n}");
@@ -111,6 +116,7 @@ impl Fixture {
                 )
                 .unwrap();
         }
+        history.commit().unwrap();
         Self { temp, paths }
     }
     pub fn queue(&self) -> Value {

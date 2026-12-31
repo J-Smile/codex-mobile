@@ -403,7 +403,9 @@ fn assert_reread_calls(calls: &[Value], first_write_refresh: bool) {
 }
 
 async fn late_queue_delete_reply(rejected: bool, cancel_read: bool) {
+    let started = std::time::Instant::now();
     let fixture = Fixture::new();
+    eprintln!("队列样例就绪 {:?}", started.elapsed());
     // 让 GET 的元数据命中历史库，排除元数据缺失时额外的桌面归属查询。
     rusqlite::Connection::open(fixture.paths.codex_home.join("state_5.sqlite"))
         .unwrap()
@@ -423,6 +425,7 @@ async fn late_queue_delete_reply(rejected: bool, cancel_read: bool) {
         .await
         .unwrap();
     let change = send_body(&before);
+    eprintln!("收到初始队列 {:?}", started.elapsed());
     let (processed, held) = oneshot::channel();
     let (release, resume) = oneshot::channel();
     mock.reject_queue_delete.store(rejected, Ordering::Release);
@@ -439,6 +442,7 @@ async fn late_queue_delete_reply(rejected: bool, cancel_read: bool) {
         result = queue_http(&app, Some(&change)) => panic!("首次回执提前返回 {result}"),
         result = held => result.unwrap(),
     };
+    eprintln!("移除已处理，回执待放行 {:?}", started.elapsed());
     assert_queue_delivery(&mock, &original[1], 1).await;
     if rejected {
         assert_eq!(reply["error"]["message"], "fixture queue delete rejected");
@@ -468,6 +472,7 @@ async fn late_queue_delete_reply(rejected: bool, cancel_read: bool) {
         id = pending => assert_eq!(id.unwrap(), THREAD),
     }
     assert_eq!(mock.calls.lock().await.len(), first);
+    eprintln!("重读已等待移除回执 {:?}", started.elapsed());
 
     let mut queue = if cancel_read {
         // 拒绝分支没有事件和首写刷新。丢弃第一次 GET 的等待方，等独立路由刷新后再手动重读。
@@ -491,6 +496,7 @@ async fn late_queue_delete_reply(rejected: bool, cancel_read: bool) {
         assert_reread_calls(&mock.calls.lock().await[first..], !rejected);
         queue
     };
+    eprintln!("移除后重读完成 {:?}", started.elapsed());
     if rejected {
         assert_eq!(queue, before);
         assert_queue_delivery(&mock, &original[1], 1).await;
@@ -500,6 +506,7 @@ async fn late_queue_delete_reply(rejected: bool, cancel_read: bool) {
     assert_eq!(mock.queues.lock().await[THREAD], remaining);
     assert_queue_delivery(&mock, &original[1], if rejected { 2 } else { 1 }).await;
     assert_no_interrupt_or_replay(&mock).await;
+    eprintln!("投递与清理已核对 {:?}", started.elapsed());
     app.desktop.close().await;
     app.session.close().await;
 }
