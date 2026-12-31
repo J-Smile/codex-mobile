@@ -11,7 +11,9 @@ const prologue = encoder.encode('codex-mobile-relay/v1');
 // 两片上传给窗口确认留出空间，仍保持原16KiB批次上限。
 const chunkSize = 8 * 1024 - 64;
 const batchRecords = 8;
-const batchBytes = 16 * 1024;
+const batchBytes = batchRecords * (chunkSize + 23);
+const liveBatchBytes = 16 * 1024;
+const duplexBatchBytes = 8 * 1024;
 const receiveWindow = 8;
 const sessionHeader = 'x-codex-relay-session';
 const maxBody = 20 * 1024 * 1024;
@@ -103,7 +105,7 @@ async function* relayFrames(events: AsyncIterable<RelayEvent>, onActivity: () =>
 class Uplink {
   private readonly queue: { data: Bytes; priority: boolean; id?: number; resolve: () => void; reject: (error: unknown) => void }[] = [];
   cipher?: Cipher;
-  realtime = () => false;
+  batchLimit = () => batchBytes;
   private sending = false;
   private readonly endpoint: URL;
   private readonly session: string;
@@ -138,7 +140,7 @@ class Uplink {
     const signal = this.controller.signal;
     while (this.queue.length) {
       const batch: typeof this.queue = [];
-      const limit = this.realtime() ? batchBytes : batchRecords * (chunkSize + 23);
+      const limit = this.batchLimit();
       let bytes = 0;
       while (this.queue.length && batch.length < batchRecords) {
         // 控制消息先行，每批也允许一片上传前进；同请求仍保持顺序。
@@ -148,6 +150,8 @@ class Uplink {
         const preceding = this.queue.findIndex(entry => entry.id === selected.id);
         if (preceding >= 0 && preceding < index) index = preceding;
         const size = this.queue[index].data.byteLength + 18;
+        // 图片双向传输时，窗口确认不再捎带下一片上传，避免正文被图片处理阻塞。
+        if (limit === duplexBatchBytes && batch.length && !this.queue[index].priority) break;
         if (batch.length && bytes + size > limit) break;
         batch.push(this.queue.splice(index, 1)[0]);
         bytes += size;
@@ -192,6 +196,7 @@ export function createPhoneIdentity(): PhoneIdentity {
 }
 
 interface Pending {
+  imageDownload: boolean;
   subscription?: 'waiting' | 'streaming';
   head: (status: number, headers: Record<string, string>) => void;
   chunk: (bytes: Bytes) => void;
@@ -214,7 +219,12 @@ class Channel {
 
   close() { this.closeTransport(); }
 
-  hasRealtime() { return [...this.pending.values()].some(request => request.subscription); }
+  batchLimit() {
+    const requests = [...this.pending.values()];
+    if (!requests.some(request => request.subscription)) return batchBytes;
+    // 图片下载与实时正文共用隧道时，每批只发一片满额上传，让正文和窗口确认及时通过。
+    return requests.some(request => request.imageDownload) ? duplexBatchBytes : liveBatchBytes;
+  }
 
   canResume() { return [...this.pending.values()].every(request => request.subscription === 'streaming'); }
 
@@ -306,6 +316,7 @@ class Channel {
         cancelRemote();
       };
       const pending: Pending = {
+        imageDownload: method === 'GET' && path.startsWith('/api/images/'),
         subscription: path.split('?')[0].endsWith('/events') ? 'waiting' : undefined,
         head: (status, responseHeaders) => {
           const readable = method === 'HEAD' || [204, 205, 304].includes(status) ? null : new ReadableStream<Bytes>({
@@ -450,7 +461,7 @@ export class RelayConnection {
       if (decoder.decode(result.subarray(5)) !== 'ok') throw rejected();
 
       const channel = new Channel(() => controller.abort(unavailable()), send);
-      uplink.realtime = () => channel.hasRealtime();
+      uplink.batchLimit = () => channel.batchLimit();
       const disconnected = () => channel.fail(signal.reason);
       signal.throwIfAborted();
       signal.addEventListener('abort', disconnected, { once: true });
