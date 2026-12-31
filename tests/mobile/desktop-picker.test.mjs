@@ -62,6 +62,6 @@ test('本机无测速，离线和未知状态不沿用旧样本，互访同步�
   assert.match(await row({ latency: null }), /到电脑 暂不可测/);
   assert.match(await row({ latency: 0 }), /到电脑 &lt;1 ms/);
   const pending = await row({ desktopWorkspace: 'relay', paired: false, showSyncHint: true });
-  assert.match(pending, /待手机同步.*保持「工作电脑」在线即可同步/);
+  assert.match(pending, /未开启远程访问.*请在「工作电脑」的客户端登录账号并开启远程访问/);
   assert.doesNotMatch(pending, /测量中/);
 });

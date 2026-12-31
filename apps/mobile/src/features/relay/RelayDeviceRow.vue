@@ -69,7 +69,7 @@ function navigateChoices(event: KeyboardEvent) {
         :aria-label="'移除 ' + name" :aria-expanded="!!confirmRemoval" :aria-controls="removalId"
         @keydown.enter="preventRepeatedEnter" @click="$emit('toggleRemoval', $event)"><Close /></button>
     </div>
-    <p v-if="showSyncHint" :id="statusId + '-hint'" class="relay-device-hint" role="status">在已配对的手机上打开 Codex Mobile，保持「{{ name }}」在线即可同步。</p>
+    <p v-if="showSyncHint" :id="statusId + '-hint'" class="relay-device-hint" role="status">请在「{{ name }}」的客户端登录账号并开启远程访问。旧账号也可用已配对的手机同步。</p>
     <div v-if="confirmRemoval && !desktopWorkspace" :id="removalId" class="relay-remove">
       <p class="muted">从云账号移除「{{ name }}」后，所有客户端都将断开这台电脑，它也不能再访问账号中的其他电脑。再次访问时需要在电脑端重新登录。电脑上的聊天和文件保留。</p>
       <button type="button" class="text-button relay-confirm-removal" :disabled="disabled" :aria-busy="removing === 'account'" @click="$emit('removeAccount')">
