@@ -1,6 +1,5 @@
 use super::{conflict, save, Attempt, Group, Source, SourceUse, Task, DATABASE};
 use crate::{
-    delivery::Delivery,
     history::read_only,
     http::Bridge,
     images::Images,
@@ -11,7 +10,6 @@ use crate::{
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -142,11 +140,6 @@ impl Task {
 }
 
 impl Bridge {
-    // 普通消息账本由 HTTP 服务独占。工作台沿用相同的账本和投递逻辑，以组为操作所有者。
-    fn workbench_operations(&self) -> Result<Operations> {
-        Operations::open(&self.paths.data_home.join("workbench-operations"))
-    }
-
     pub(super) async fn dispatch_task(
         &self,
         group: &mut Group,
@@ -221,12 +214,7 @@ impl Bridge {
         if self.desktop.project_assignment(&target).await.as_ref() != project.as_ref() {
             return Err(BridgeError::new(403, "只能向同一官方项目的执行对话派发。"));
         }
-        let delivery = Delivery::new(
-            self.workbench_operations()?,
-            self.session.clone(),
-            TaskTracker::new(),
-            CancellationToken::new(),
-        );
+        let delivery = self.workbench_delivery()?;
         let submissions = Submissions::new(
             delivery.clone(),
             self.session.clone(),
@@ -285,7 +273,8 @@ impl Bridge {
         let attempt = Group::attempt(&mut group.tasks, task_id, attempt_id)?;
         let dispatch = attempt.dispatch.as_mut().unwrap();
         if dispatch.unconfirmed() {
-            dispatch.receipt(&self.workbench_operations()?, &group.id, &attempt.thread_id)?;
+            let delivery = self.workbench_delivery()?;
+            dispatch.receipt(&delivery.operations, &group.id, &attempt.thread_id)?;
             if dispatch.unconfirmed() || dispatch.failed() {
                 return Ok(());
             }

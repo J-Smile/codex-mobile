@@ -806,6 +806,82 @@ async fn dispatch_matches_exact_input_and_turn_after_handoff_and_needs_review() 
 }
 
 #[tokio::test]
+async fn independent_dispatch_and_receipt_check_share_the_workbench_ledger() {
+    use std::sync::atomic::Ordering;
+
+    let client = Client::new().await;
+    let first = client.linked_task().await;
+    let group = client
+        .post(
+            CHAT,
+            4,
+            json!({
+                "action":"addTask","title":"核对回执","scope":"结果","acceptance":"逐一匹配"
+            }),
+        )
+        .await
+        .unwrap();
+    let linked = client
+        .post(
+            CHAT,
+            5,
+            json!({
+                "action":"link","taskId":group["tasks"][1]["id"],"targetThreadId":CREATED,
+                "sourceIds":[group["sources"][0]["id"]]
+            }),
+        )
+        .await
+        .unwrap();
+    let second = json!({"action":"dispatch","confirm":"send-task",
+        "taskId":linked["tasks"][1]["id"],"attemptId":linked["tasks"][1]["attempts"][0]["id"]});
+    client.peer.hold_sends.store(true, Ordering::Release);
+    let (sent, saved) = tokio::join!(client.post(CHAT, 6, first.clone()), async {
+        client.peer.wait_calls("send_message_to_thread", 1).await;
+        let pending = client.get(CHAT).await;
+        assert_eq!(pending["revision"], 7);
+        assert_eq!(
+            client
+                .post(CHAT, 6, second.clone())
+                .await
+                .unwrap_err()
+                .status,
+            409
+        );
+        // 第一条继续等回执，只让后续独立发送立即返回。
+        client.peer.hold_sends.store(false, Ordering::Release);
+        let other = client.post(CHAT, 7, second).await.unwrap();
+        assert_eq!(
+            other["tasks"][1]["attempts"][0]["dispatch"]["phase"],
+            "accepted"
+        );
+        let checked = client.post(CHAT, 9, collect(&first)).await.unwrap();
+        assert_eq!(checked["tasks"][0], pending["tasks"][0]);
+        assert_eq!(
+            checked["tasks"][0]["attempts"][0]["dispatch"]["phase"],
+            "unknown"
+        );
+        assert_eq!(client.peer.count("send_message_to_thread").await, 2);
+        client.peer.release_sends.add_permits(1);
+        checked
+    });
+    // 第一条的旧版本不能覆盖第二条，沿原编号核对即可找回。
+    assert_eq!(sent.unwrap_err().status, 409);
+    let recovered = client
+        .post(CHAT, saved["revision"].as_u64().unwrap(), collect(&first))
+        .await
+        .unwrap();
+    let receipt = &recovered["tasks"][0]["attempts"][0]["dispatch"];
+    assert_eq!(
+        receipt["requestId"],
+        saved["tasks"][0]["attempts"][0]["dispatch"]["requestId"]
+    );
+    assert_eq!(receipt["phase"], "accepted");
+    assert_eq!(recovered["tasks"][1], saved["tasks"][1]);
+    assert_eq!(client.peer.count("send_message_to_thread").await, 2);
+    assert_eq!(client.peer.count("create_thread").await, 0);
+}
+
+#[tokio::test]
 async fn concurrent_change_recovers_accepted_receipt_without_sending_again() {
     use std::sync::atomic::Ordering;
     let client = Client::new().await;

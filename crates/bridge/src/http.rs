@@ -74,6 +74,7 @@ pub struct Bridge {
     usage: Mutex<Option<Arc<Usage>>>,
     submissions: Arc<Submissions>,
     delivery: Arc<Delivery>,
+    workbench_delivery: std::sync::Mutex<Option<Arc<Delivery>>>,
     closing: AtomicBool,
     streams: CancellationToken,
     rotations: broadcast::Sender<()>,
@@ -211,6 +212,7 @@ impl Bridge {
             usage: Mutex::new(None),
             submissions,
             delivery,
+            workbench_delivery: std::sync::Mutex::new(None),
             closing: AtomicBool::new(false),
             streams: CancellationToken::new(),
             rotations,
@@ -218,6 +220,22 @@ impl Bridge {
             abort_work,
         }))
     }
+    // 工作台单独持有一份账本。只在首次使用时打开，等待桌面回执期间不持有初始化锁。
+    pub(crate) fn workbench_delivery(&self) -> Result<Arc<Delivery>> {
+        let mut slot = self.workbench_delivery.lock().unwrap();
+        if let Some(delivery) = slot.as_ref() {
+            return Ok(delivery.clone());
+        }
+        let delivery = Delivery::new(
+            Operations::open(&self.paths.data_home.join("workbench-operations"))?,
+            self.session.clone(),
+            self.work.clone(),
+            self.abort_work.clone(),
+        );
+        *slot = Some(delivery.clone());
+        Ok(delivery)
+    }
+
     pub async fn start(self: &Arc<Self>) -> Result<Server> {
         let listener = Self::bind_listener(&self.config).await?;
         self.start_on(listener)
@@ -1900,6 +1918,10 @@ impl Server {
         };
         self.app.desktop.close().await;
         self.app.delivery.operations.interrupted()?;
+        if let Some(delivery) = self.app.workbench_delivery.lock().unwrap().take() {
+            delivery.operations.interrupted()?;
+            delivery.operations.release()?;
+        }
         self.app.goals.close().await;
         self.app.session.close().await;
         if let Some(usage) = self.app.usage.lock().await.as_ref() {
