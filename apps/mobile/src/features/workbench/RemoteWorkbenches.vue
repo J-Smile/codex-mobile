@@ -57,10 +57,10 @@ watch([selected, () => target.value?.paired?.publicKey, () => target.value?.onli
 onScopeDispose(clearSummary);
 
 // 等待刷新时仍可浏览旧摘要，只在正在操作的控件被移除后回焦。
-watch(groups, async () => {
+watch([groups, () => target.value?.online], async () => {
   const root = panel.value;
   if (!root?.open) return;
-  const focused = root.querySelector('.remote-group :focus, .remote-filters :focus');
+  const focused = root.querySelector('.remote-group :focus, .remote-filters :focus, .remote-controls button:focus');
   if (!focused) return;
   await nextTick();
   if (focused.isConnected || document.activeElement !== document.body) return;
