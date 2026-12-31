@@ -324,6 +324,14 @@ export function useThreadCatalog(options: {
     if (visible) threads.value = visible.rows;
   }
   function removeCatalogThread(id: string) {
+    // 断线后的同版本续订沿用快照，不能恢复已移除聊天的待处理标记。
+    const confirmed = statuses.value ?? baseline?.statuses;
+    if (confirmed?.has(id)) {
+      const remaining = new Map(confirmed);
+      remaining.delete(id);
+      if (baseline) baseline.statuses = remaining;
+      if (statuses.value) statuses.value = remaining;
+    }
     threads.value = threads.value.filter(thread => thread.id !== id);
     if (pending.value) pending.value = { ...pending.value, threads: pending.value.threads.filter(thread => thread.id !== id) };
   }

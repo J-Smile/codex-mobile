@@ -79,7 +79,7 @@ methods.add('captureHistoryAnchor');
 methods.add('onViewportResize');
 for (const name of ['openUsage', 'closeUsage', 'finishUsageExit', 'measureNavigation', 'shouldRestoreChatScroll', 'onNavigationScrollEnd']) methods.add(name);
 for (const name of ['usagePaused', 'usageThreadId', 'usageThreadTitle', 'usageReturnToChat', 'usagePanel', 'usageNavigationButton',
-  'navigationStart', 'chatStart', 'usageStart', 'navigationTarget', 'navigationTimer', 'navigationTouching']) declarations.add(name);
+  'navigationStart', 'chatStart', 'usageStart', 'navigationTarget', 'pendingListFocus', 'navigationTimer', 'navigationTouching']) declarations.add(name);
 for (const name of ['cancelHistoryLoad', 'historyBeforeGap', 'historyBoundary', 'syncHistoryGap']) methods.add(name);
 methods.add('currentReadingPlace');
 methods.add('restoreHistoryAnchor');
@@ -6157,7 +6157,7 @@ const navigationMethods = new Set([
   'onViewportResize', 'resizeComposer', 'finishUsageExit', 'onNavigationPointerDown',
 ]);
 const navigationDeclarations = new Set([
-  'view', 'navigationStart', 'chatStart', 'usageStart', 'navigationTarget', 'navigationTimer', 'navigationTouching', 'catalogScope',
+  'view', 'navigationStart', 'chatStart', 'usageStart', 'navigationTarget', 'pendingListFocus', 'navigationTimer', 'navigationTouching', 'catalogScope',
 ]);
 const navigationScript = ast.statements.filter(node => {
   if (ts.isFunctionDeclaration(node)) return navigationMethods.has(node.name?.text);

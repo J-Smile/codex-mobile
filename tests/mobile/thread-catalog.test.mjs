@@ -589,6 +589,23 @@ test('目录只标记官方活动状态中的审批或等待输入，浏览中�
   assert.equal(f.calls.length, 1, '整个过程仅订阅目录');
 });
 
+test('从目录移除聊天立即撤下待处理计数，断线重连不恢复旧标记', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  await f.catalog.refresh(); await settle();
+  f.send(rows(0, 3).map(row => ({ ...row, status: { type: 'active', activeFlags: ['waitingOnUserInput'] } })));
+  await settle();
+  f.catalog.removeCatalogThread('chat-0');
+  assert.deepEqual([...f.catalog.attentionIds.value], ['chat-1', 'chat-2']);
+  f.streams[0].drop(); await settle();
+  f.catalog.removeCatalogThread('chat-1');
+  assert.equal(f.catalog.statuses.value, undefined);
+  t.mock.timers.tick(900); await settle();
+  f.streams.at(-1).send('scope', { scope: 'catalog', mode: 'ready', epoch: 'fixture', revision: 1 });
+  await settle();
+  assert.deepEqual([...f.catalog.attentionIds.value], ['chat-2']);
+});
+
 test('目录短断立即撤下等待标记，快速恢复不闪提示，持续断线和离线仍可见', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fixture(t);

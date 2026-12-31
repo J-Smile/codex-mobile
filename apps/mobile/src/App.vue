@@ -1381,6 +1381,8 @@ function backToPrevious() {
   if (!conversationHistory.back()) openProjects();
 }
 
+let pendingListFocus: (() => void) | undefined;
+
 function backFromHeader(event: MouseEvent) {
   const opener = event.currentTarget as HTMLButtonElement;
   const row = !props.desktopWorkspace && !conversationHistory.canGoBack.value && !returnToSearch.value
@@ -1388,14 +1390,19 @@ function backFromHeader(event: MouseEvent) {
     ? shell.value?.querySelector<HTMLButtonElement>('.navigation-pane [data-current-thread]') : undefined;
   backToPrevious();
   if (!row) return;
-  // 等目录恢复原滚动位置，只接回仍完整可见的原行，不定位虚拟列表或选择邻行。
-  requestAnimationFrame(() => {
+  const restore = () => {
     if (!listVisible.value || !row.isConnected || !canRestorePanelFocus(opener)) return;
     const area = row.closest('.browser-list')?.getBoundingClientRect();
     const box = row.getBoundingClientRect();
     if (!area || !box.height || box.top < Math.max(0, area.top) || box.bottom > Math.min(innerHeight, area.bottom)
       || box.left < Math.max(0, area.left) || box.right > Math.min(innerWidth, area.right)) return;
     row.focus({ preventScroll: true });
+  };
+  requestAnimationFrame(() => {
+    // 横向翻页晚于首帧时，等原有滚动结束事件再核对原行，不滚动目录。
+    if (navigationTarget === navigationStart && shell.value && Math.abs(shell.value.scrollLeft - navigationStart) > 2) {
+      pendingListFocus = restore;
+    } else restore();
   });
 }
 
@@ -1546,6 +1553,7 @@ function finishUsageExit() {
 
 function onNavigationPointerDown(event: PointerEvent) {
   // A deliberate swipe can interrupt a programmatic transition.
+  pendingListFocus = undefined;
   if (event.pointerType === 'touch') navigationTarget = undefined;
 }
 
@@ -1574,7 +1582,11 @@ function onNavigationScrollEnd() {
   }
   if (Math.abs(position - navigationStart) <= 2) {
     if (!navigationOpen.value) backToPrevious();
-    else finishUsageExit();
+    else {
+      finishUsageExit();
+      pendingListFocus?.();
+      pendingListFocus = undefined;
+    }
   } else if ((selectedId.value || newChat.value) && Math.abs(position - chatStart) <= 2 && view.value !== 'chat') {
     if (archivedCatalog.value || searchOpen.value) { alignNavigation(); return; }
     conversationHistory.reset(selectedId.value, true);
@@ -1594,6 +1606,7 @@ function onNavigationScroll() {
 }
 
 watch([view, authenticated], ([current, connected], [previous, wasConnected]) => {
+  if (current !== 'projects' || !connected) pendingListFocus = undefined;
   if (current !== 'chat' || !connected) voice.clear();
   const betweenChatAndList = !!selectedId.value && (previous === 'projects' && current === 'chat'
     || previous === 'chat' && current === 'projects');

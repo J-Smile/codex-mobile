@@ -381,6 +381,17 @@ function focusPageEnd() {
   }
   void focusRow(last);
 }
+function locateAttention() {
+  const ids = attentionIds.value;
+  if (!ids?.size) return;
+  const index = rows.value.findIndex(row => {
+    if (row && 'id' in row) return ids.has(row.id);
+    if (isExpanded(row)) return false;
+    const items = row ? row.items : pinGroups.value!.pinned;
+    return items.some(thread => ids.has(thread.id));
+  });
+  if (index >= 0) return focusRow(index);
+}
 async function focusRow(index: number) {
   const element = list.value;
   const row = rows.value[index];
@@ -389,7 +400,10 @@ async function focusRow(index: number) {
   const fromRetry = expectedFocus === retryButton.value;
   const height = element.clientHeight;
   const top = scrollRowIntoView(element, index, height);
-  if (props.active && height) syncViewport(element, height, top);
+  // 定位到已可见的行无需重新检查分页，尤其是所有聊天都折叠时。
+  if (props.active && height && (top !== scrollTop.value || height !== viewportHeight.value)) {
+    syncViewport(element, height, top);
+  }
   await nextTick();
   if (document.activeElement !== expectedFocus && document.activeElement !== document.body) return true;
   if (!props.active || stale.value || index >= rows.value.length || rowKey(rows.value[index]) !== rowKey(row)) return false;
@@ -520,7 +534,14 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
       </button>
       <button v-if="showUpdate" ref="catalogStatus" class="catalog-update text-button" type="button" @click="applyUpdate">列表有更新<ArrowDown aria-hidden="true" /></button>
       <span v-else ref="catalogStatus" class="catalog-label" tabindex="-1">{{ archived ? '已归档' : grouped ? '按项目' : '最近活动' }}</span>
-      <span v-if="!archived && threads.length && !stale && !pending" class="catalog-count">{{ !statuses ? '待同步' : attentionIds?.size ? '已核对范围 · ' + attentionIds.size + ' 个待处理' : '' }}</span>
+      <template v-if="!archived && threads.length && !stale && !pending">
+        <span v-if="!statuses" class="catalog-count">待同步</span>
+        <button v-else-if="attentionIds?.size" type="button" class="catalog-count"
+          :aria-label="'已核对范围 · ' + attentionIds.size + ' 个待处理，定位首个待处理聊天或折叠组'"
+          title="定位首个待处理聊天或折叠组" @keydown.enter="$event.repeat && $event.preventDefault()" @click="locateAttention">
+          已核对范围 · {{ attentionIds.size }} 个待处理
+        </button>
+      </template>
     </div>
     <Teleport to="body">
       <aside v-if="preview && previewThread" class="thread-preview" aria-hidden="true" :style="{ left: preview.left + 'px', top: preview.top + 'px' }">
@@ -620,6 +641,14 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
 .results-stale + .browser-error { order: -1; flex: none; display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; }
 .browser-error .secondary-button { flex: none; }
 .catalog-count { margin-inline-start: auto; min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+button.catalog-count {
+  align-self: stretch; border: 0; padding: 0; background: transparent;
+  color: var(--link, var(--signal)); font: inherit; cursor: pointer;
+}
+button.catalog-count:hover { text-decoration: underline; text-underline-offset: 3px; }
+.browser-list :is(.browser-thread, .catalog-heading):focus:has(.thread-attention) {
+  outline: 2px solid var(--focus); outline-offset: -3px;
+}
 .catalog-label { flex: none; }
 .catalog-status-bar { display: flex; align-items: center; min-height: 44px; padding-inline: var(--catalog-inset); color: var(--muted); font-size: 12px; flex: none; }
 .catalog-label:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }

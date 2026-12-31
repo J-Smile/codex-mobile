@@ -384,6 +384,9 @@ async fn three_handoffs_keep_pending_work_and_reject_previous_leaders_and_taken_
     assert_eq!(client.get(CHAT).await, pending);
     assert_eq!(client.get(CREATED).await, taken);
 
+    let attempt = &pending["tasks"][0]["attempts"][0]["id"];
+    let dispatch =
+        json!({"action":"dispatch","confirm":"send-task","taskId":id,"attemptId":attempt});
     let mut leader = CHAT;
     for (i, next) in NEXT.into_iter().enumerate() {
         let revision = 5 + i as u64;
@@ -396,6 +399,17 @@ async fn three_handoffs_keep_pending_work_and_reject_previous_leaders_and_taken_
         assert_eq!(moved["handoffs"][i]["to"], next);
         assert_eq!(client.get(next).await, moved);
         assert_eq!(client.get(CHAT).await, moved);
+        // 旧主读得到新版本和有效的任务编号，仍不能以旧主身份派发。
+        assert_eq!(
+            client
+                .post(leader, revision + 1, dispatch.clone())
+                .await
+                .unwrap_err()
+                .status,
+            409
+        );
+        assert_eq!(client.peer.count("send_message_to_thread").await, 0);
+        assert_eq!(client.get(next).await, moved);
         let disable = json!({"action":"setEnabled","enabled":false});
         assert_eq!(
             client
@@ -415,7 +429,6 @@ async fn three_handoffs_keep_pending_work_and_reject_previous_leaders_and_taken_
         );
         leader = next;
     }
-    let attempt = &pending["tasks"][0]["attempts"][0]["id"];
     let late = json!({"action":"deliver","taskId":id,"attemptId":attempt,
                       "result":"原执行对话的交付","evidence":"核对记录","unverified":""});
     let delivered = client.post(leader, 8, late).await.unwrap();

@@ -797,7 +797,14 @@ try {
         assert.equal(await heading.getAttribute('aria-expanded'), 'false');
         assert.ok(await label.evaluate(el => document.activeElement === el));
         await page.keyboard.press('Tab');
+        await statusBar.locator('button.catalog-count:focus').waitFor();
+        await page.keyboard.press('Tab');
         await list.locator('.pinned-heading:focus').waitFor();
+        await page.keyboard.press('Shift+Tab');
+        await statusBar.locator('button.catalog-count:focus').waitFor();
+        await page.keyboard.press('Enter');
+        await list.locator('.pinned-heading:focus').waitFor();
+        assert.equal(await heading.getAttribute('aria-expanded'), 'false', '定位到折叠置顶组不更改折叠偏好');
         assert.deepEqual(state.windows.slice(beforePins).map(entry => entry.limit), [50, 100, 150],
           '应用更新使列表再次变短，状态区持焦时新页直接折叠，不再连续扩窗');
         assert.ok(state.calls.every(call => call.method === 'GET'), '关闭管理不提交变更');
@@ -859,6 +866,14 @@ try {
       assert.equal(await waitingRow.locator('.thread-executing').count(), 0, '待审批优先于执行图标');
       assert.equal(await waitingRow.locator('.thread-unread').isVisible(), !desktop);
       assert.equal(await page.locator('.navigation-pane .thread-attention').count(), 1);
+      const locate = statusBar.getByRole('button', { name: /定位首个待处理/ });
+      const beforeLocate = state.windows.length;
+      assert.ok(await locate.evaluate(el => el.scrollWidth <= el.clientWidth), '待处理入口文字完整');
+      if (hasTouch) await locate.tap();
+      else await locate.press('Enter');
+      await focusedRow.getByText('隔离聊天 3', { exact: true }).waitFor();
+      assert.equal(state.windows.length, beforeLocate, '定位已加载的待处理聊天不重新订阅');
+      assert.ok(await attention.isVisible());
       if (desktop) {
         await waitingRow.hover();
         await preview.getByText('待审批', { exact: true }).waitFor();
@@ -1031,18 +1046,34 @@ try {
         state.waitingFlags = ['waitingOnUserInput'];
         // 正文订阅可在横向翻页落位前恢复。等顶栏按钮持焦且能点中，再从键盘返回。
         const headerBack = page.getByRole('button', { name: '返回项目与聊天', exact: true });
-        await headerBack.focus();
-        await page.waitForFunction(() => {
-          const button = document.querySelector('.chat-header .back-project:focus');
-          if (!button) return false;
-          const rect = button.getBoundingClientRect();
-          const pane = button.closest('.chat-pane');
-          return Math.abs(pane.getBoundingClientRect().left - pane.closest('.app-shell').getBoundingClientRect().left) <= 2
-            && button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
-        });
-        await page.keyboard.press('Enter');
-        await checkFocusedRow(list, rows[0].title);
-        assert.equal(await list.evaluate(element => element.scrollTop), listTop, '键盘从顶栏直接返回时保留目录位置');
+        for (const delayScroll of viewport.width === 402 ? [false, true] : [false]) {
+          if (delayScroll) {
+            await firstRow.press('Enter');
+            await page.locator('.header-status .connection-dot.online').waitFor();
+          }
+          await headerBack.focus();
+          await page.waitForFunction(() => {
+            const button = document.querySelector('.chat-header .back-project:focus');
+            if (!button) return false;
+            const rect = button.getBoundingClientRect();
+            const pane = button.closest('.chat-pane');
+            return Math.abs(pane.getBoundingClientRect().left - pane.closest('.app-shell').getBoundingClientRect().left) <= 2
+              && button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+          });
+          if (delayScroll) {
+            // 让真实横向滚动在首帧检查后才落位，仍按原时限核对行、位置和命中范围。
+            await page.locator('.app-shell').evaluate(shell => {
+              const scroll = shell.scrollTo.bind(shell);
+              shell.scrollTo = options => {
+                delete shell.scrollTo;
+                requestAnimationFrame(() => scroll(options));
+              };
+            });
+          }
+          await page.keyboard.press('Enter');
+          await checkFocusedRow(list, rows[0].title);
+          assert.equal(await list.evaluate(element => element.scrollTop), listTop, '键盘从顶栏直接返回时保留目录位置');
+        }
       }
       // 从目录进入待回答的任务，写到一半切走，再回到原任务继续作答。
       const backToList = page.getByRole('button', { name: '返回项目与聊天', exact: true });

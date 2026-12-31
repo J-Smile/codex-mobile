@@ -28,7 +28,10 @@ fn page(params: Value, model: &str, next: Option<&str>) -> Exchange {
     )
 }
 
-async fn respond(socket: &mut WebSocketStream<TcpStream>, (method, params, mut reply): Exchange) {
+async fn read_request(
+    socket: &mut WebSocketStream<TcpStream>,
+    (method, params, mut reply): Exchange,
+) -> Message {
     let message = socket.next().await.unwrap().unwrap();
     let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
     assert_eq!(request["method"], method);
@@ -36,10 +39,12 @@ async fn respond(socket: &mut WebSocketStream<TcpStream>, (method, params, mut r
         assert_eq!(request["params"], params);
     }
     reply["id"] = request["id"].clone();
-    socket
-        .send(Message::Text(reply.to_string().into()))
-        .await
-        .unwrap();
+    Message::Text(reply.to_string().into())
+}
+
+async fn respond(socket: &mut WebSocketStream<TcpStream>, exchange: Exchange) {
+    let reply = read_request(socket, exchange).await;
+    socket.send(reply).await.unwrap();
 }
 
 struct Client {
@@ -154,6 +159,59 @@ async fn model_catalog_scopes_all_pages_and_history_without_overriding_defaults(
         .await
         .unwrap_err();
     assert_eq!(denied.status, 403);
+}
+
+#[tokio::test]
+async fn model_catalog_keeps_overlapping_pages_on_their_own_channels() {
+    let mut client = Client::new().await;
+    let app = client.app.clone();
+    let first = app.session.model_catalog(Some(CHAT), &[]);
+    let second = async {
+        // A 的下一页暂不回复。B 在同一连接使用相同游标，拒绝只能结束 B 的读取。
+        respond(&mut client.socket, thread(CHAT, "a")).await;
+        respond(
+            &mut client.socket,
+            page(json!({"modelProvider":"a"}), "a1", Some("shared")),
+        )
+        .await;
+        let delayed = read_request(
+            &mut client.socket,
+            page(json!({"modelProvider":"a","cursor":"shared"}), "a2", None),
+        )
+        .await;
+        let error = client
+            .options(
+                &format!("threadId={OTHER}"),
+                vec![
+                    thread(OTHER, "b"),
+                    page(json!({"modelProvider":"b"}), "b1", Some("shared")),
+                    (
+                        "model/list",
+                        json!({"modelProvider":"b","cursor":"shared"}),
+                        json!({"error":{"code":-32600,"message":"private",
+                            "data":{"type":"modelProviderMismatch"}}}),
+                    ),
+                ],
+            )
+            .await
+            .unwrap_err();
+        client.socket.send(delayed).await.unwrap();
+        error
+    };
+    let (models, error) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(first, second)
+    })
+    .await
+    .unwrap();
+    assert_eq!(error.status, 409);
+    assert!(error.message.contains("不匹配"));
+    assert_eq!(
+        models.unwrap(),
+        [
+            json!({"model":"a1","efforts":[]}),
+            json!({"model":"a2","efforts":[]})
+        ]
+    );
 }
 
 #[tokio::test]

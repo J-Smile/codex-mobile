@@ -27,7 +27,7 @@ function rowButton(index) {
 function fixture(t, overrides = {}) {
   const previous = globalThis.document;
   globalThis.document = Object.assign(new EventTarget(), { body: {}, activeElement: null });
-  const catalog = { visiblePinIndex: thread => thread.pinnedIndex, threads: vue.shallowRef(entries()), statuses: vue.shallowRef(),
+  const catalog = { visiblePinIndex: thread => thread.pinnedIndex, threads: vue.shallowRef(entries()), statuses: vue.shallowRef(), attentionIds: vue.shallowRef(),
     nextCursor: vue.ref('next'), loading: vue.ref(false), error: vue.ref(''), stale: vue.ref(false), pending: vue.ref(), position: vue.ref(0), resetVersion: vue.ref(0),
     load() { loaded++; }, refresh() { refreshed++; }, setBrowsing() {}, applyPending() {} };
   let loaded = 0, refreshed = 0;
@@ -504,6 +504,34 @@ test('键盘定位跳过置顶标题，折叠后从第一条普通聊天开始�
   assert.equal(document.activeElement, input);
   await key('Enter');
   assert.deepEqual(f.emitted, [['select', threads[0]]]);
+});
+
+test('定位首个待处理项，滚动到屏外行或折叠组，不打开聊天或改变折叠偏好', async t => {
+  const f = fixture(t, { desktop: true, pinnedOpen: false });
+  f.element.querySelector = selector => rowButton(Number(selector.match(/\d+/)[0]));
+  const threads = entries(100).map(row => ({ ...row, projectId: 'demo' }));
+  threads[0].pinnedIndex = 0;
+  f.catalog.threads.value = threads;
+  f.catalog.attentionIds.value = new Set(['chat-91', 'chat-86']);
+  await vue.nextTick();
+  await f.app.locateAttention();
+  assert.equal(document.activeElement.dataset.rowIndex, '86');
+  assert.ok(f.element.scrollTop > 0);
+  assert.equal(f.loaded(), 0);
+  f.catalog.nextCursor.value = null;
+  f.app.toggleGrouping();
+  const group = f.app.rows.value[1];
+  f.app.toggleGroup(group);
+  await vue.nextTick();
+  f.catalog.nextCursor.value = 'next';
+  await f.app.locateAttention();
+  assert.equal(document.activeElement.dataset.rowIndex, '1');
+  f.catalog.attentionIds.value = new Set(['chat-0', 'chat-86']);
+  await f.app.locateAttention();
+  assert.equal(document.activeElement.dataset.rowIndex, '0');
+  assert.equal(f.app.rows.value.length, 2);
+  assert.deepEqual(f.emitted, []);
+  assert.equal(f.loaded(), 0);
 });
 
 test('键盘越过视口只滚动缺失部分，极矮窗口对齐行首，切换焦点后不抢回', async t => {

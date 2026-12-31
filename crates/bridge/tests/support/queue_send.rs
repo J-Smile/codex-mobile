@@ -222,7 +222,16 @@ async fn provider_rejection_preserves_the_original_thread_and_queued_message() {
         assert!(!error.message.contains("private"));
         assert_eq!(mock.count("thread/resume").await, 1);
 
-        let _stream = live(&client).await;
+        // 新订阅会重新恢复聊天，首个快照到达前仍可读到上次拒绝。
+        let mut stream = client.subscribe(THREAD);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            stream.wait_for(|view| view.error.is_none() && view.snapshot.is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(mock.count("thread/resume").await, 2);
         let before = client.queue(THREAD).await.unwrap();
         *mock.provider_rejection.lock().await = Some((method, kind));
         let error = client
