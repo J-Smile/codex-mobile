@@ -341,7 +341,7 @@ function submit(decision?: 'accept' | 'return') {
               <button v-if="canDispatch" type="button" class="primary-button" :disabled="busy" @click="show('dispatch', entry)">派发任务</button>
               <button type="button" class="secondary-button" :disabled="busy" @click="show('deliver', entry)">登记交付</button>
             </template>
-            <button v-else-if="dispatchFailed(last)" type="button" class="secondary-button" :disabled="busy" @click="show('review', entry)">退回修改</button>
+            <button v-else-if="dispatchFailed(last.dispatch?.phase)" type="button" class="secondary-button" :disabled="busy" @click="show('review', entry)">退回修改</button>
             <template v-else-if="!last.result">
               <p v-if="last.dispatch?.phase === 'unknown'" class="note">未确认是否送达。核对原派发不会再次发送。</p>
               <button type="button" class="secondary-button" :disabled="busy"

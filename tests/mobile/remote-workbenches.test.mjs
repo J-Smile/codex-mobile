@@ -6,7 +6,7 @@ import ts from 'typescript';
 import * as vue from 'vue';
 import { renderToString } from 'vue/server-renderer';
 import { formatDesktopName } from '../../apps/mobile/src/features/relay/devices.ts';
-import { dispatchLabels } from '../../apps/mobile/src/features/workbench/workbench.ts';
+import { dispatchFailed, dispatchLabels } from '../../apps/mobile/src/features/workbench/workbench.ts';
 import { bindRelayDesktop, relayDesktop, RelayError } from '../../apps/mobile/src/transport.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/workbench/RemoteWorkbenches.vue', import.meta.url), 'utf8');
@@ -39,7 +39,7 @@ function fixture(t) {
     close() { this.closed = true; }
   }
   const imports = { vue, '../../transport': { RelayError }, '../relay/connection': { RelayConnection }, '../relay/devices': { formatDesktopName },
-    './workbench': { dispatchLabels } };
+    './workbench': { dispatchFailed, dispatchLabels } };
   const module = { exports: {} };
   new Function('require', 'module', 'exports', compiled)(name => imports[name], module, module.exports);
   const props = vue.shallowReactive({ current: 'a', rows: [
@@ -201,6 +201,37 @@ test('待核对只列送达未知和待回收回复，按组定位，刷新归�
   assert.doesNotMatch(empty, /remote-group|丢失回执/);
   f.taskFilter.value = 'review';
   assert.match(await f.render(), /重新核对后.*设计/s);
+  assert.equal(f.calls.length, 2);
+});
+
+test('异常只列未派发、失败和中断，退回或重新关联后不再计入旧异常', async t => {
+  const f = fixture(t);
+  f.selected.value = 'b';
+  const tasks = ['not-dispatched', 'failed', 'interrupted', 'running', 'completed', 'unknown', undefined]
+    .map((dispatchPhase, i) => ({ id: String(i), title: '任务' + i, status: 'linked', dispatchPhase }));
+  const group = { threadId: 'one', title: '混合进度', cwd: '/demo', revision: 1, tasks };
+  const other = { ...group, threadId: 'two', title: '等待验收', tasks: [{ id: '8', title: '交付', status: 'review' }] };
+  const request = f.readSummary();
+  f.calls[0].resolve(Response.json({ groups: [group, other] }));
+  await request;
+  assert.match(await f.render(), /2 项待核对.*3 项异常.*混合进度/s);
+  f.taskFilter.value = 'failed';
+  const filtered = await f.render();
+  assert.match(filtered, /aria-pressed="true">异常 3/);
+  assert.match(filtered, /3 项异常.*混合进度.*7 项任务.*任务0.*未派发.*任务1.*执行失败.*任务2.*已中断/s);
+  assert.doesNotMatch(filtered, /等待验收|项待核对|任务[3-6]/);
+  assert.equal(f.calls.length, 1);
+  const refresh = f.readSummary();
+  f.calls[1].resolve(Response.json({ groups: [{ ...group, revision: 2, tasks: [
+    { id: '0', title: '任务0', status: 'returned' }, tasks[6], tasks[3],
+  ] }] }));
+  await refresh;
+  const empty = await f.render();
+  assert.match(empty, /aria-pressed="true">异常 0/);
+  assert.match(empty, /没有异常的任务/);
+  assert.doesNotMatch(empty, /remote-group|执行失败/);
+  f.taskFilter.value = 'all';
+  assert.match(await f.render(), /已退回.*已关联.*执行中/s);
   assert.equal(f.calls.length, 2);
 });
 

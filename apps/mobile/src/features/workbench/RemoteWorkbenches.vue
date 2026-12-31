@@ -3,7 +3,7 @@ import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue';
 import { RelayError } from '../../transport';
 import { RelayConnection } from '../relay/connection';
 import { formatDesktopName, type Desktop } from '../relay/devices';
-import { dispatchLabels } from './workbench';
+import { dispatchFailed, dispatchLabels } from './workbench';
 
 const states = {
   unassigned: '待关联', linked: '已关联', review: '待验收', accepted: '已接受', returned: '已退回',
@@ -18,20 +18,23 @@ const choices = computed(() => props.rows
 const selected = ref('');
 const target = computed(() => choices.value.find(row => row.id === selected.value));
 const groups = shallowRef<Group[]>();
-const filterLabels = { all: '全部', review: '待验收', check: '待核对' };
+const statusLabels = { review: '待验收', check: '待核对', failed: '异常' };
+const filterLabels = { all: '全部', ...statusLabels };
 const taskFilter = ref<keyof typeof filterLabels>('all');
 const groupSummaries = computed(() => (groups.value ?? []).map(group => ({
   group,
   all: group.tasks,
   review: group.tasks.filter(task => task.status === 'review'),
   check: group.tasks.filter(task => task.dispatchPhase === 'unknown' || task.dispatchPhase === 'completed'),
+  failed: group.tasks.filter(task => dispatchFailed(task.dispatchPhase)),
 })));
 const counts = computed(() => groupSummaries.value.reduce((total, summary) => {
   total.all += summary.all.length;
   total.review += summary.review.length;
   total.check += summary.check.length;
+  total.failed += summary.failed.length;
   return total;
-}, { all: 0, review: 0, check: 0 }));
+}, { all: 0, review: 0, check: 0, failed: 0 }));
 const visibleGroups = computed(() => taskFilter.value === 'all' ? groupSummaries.value
   : groupSummaries.value.filter(summary => summary[taskFilter.value].length));
 const error = ref('');
@@ -131,8 +134,10 @@ async function readSummary() {
     <details v-for="summary in visibleGroups" :key="taskFilter + ':' + summary.group.threadId"
       class="remote-group" :open="taskFilter !== 'all'">
       <summary>
-        <span v-if="taskFilter !== 'check' && summary.review.length" class="review">{{ summary.review.length }} 项待验收</span>
-        <span v-if="taskFilter !== 'review' && summary.check.length" class="review">{{ summary.check.length }} 项待核对</span>
+        <template v-for="(label, key) in statusLabels" :key="key">
+          <span v-if="(taskFilter === 'all' || taskFilter === key) && summary[key].length"
+            class="review">{{ summary[key].length }} 项{{ label }}</span>
+        </template>
         {{ summary.group.title || '未命名对话' }}
         <span class="remote-note">{{ summary.group.cwd }} · 版本 {{ summary.group.revision }} · {{ summary.all.length }} 项任务</span>
       </summary>
@@ -158,7 +163,7 @@ button[aria-disabled="true"] { cursor: default; color: var(--muted); }
 p { margin: 6px 0; }
 [role="alert"] { color: var(--error); }
 .remote-note, li span + span { display: block; font-size: 13px; color: var(--muted); font-weight: 400; }
-.remote-filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; margin-block: 8px; }
+.remote-filters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; margin-block: 8px; }
 .remote-filters button {
   padding: 4px; border: 0; border-radius: 10px; background: transparent;
   color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums;

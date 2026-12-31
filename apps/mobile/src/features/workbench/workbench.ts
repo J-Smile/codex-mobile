@@ -40,8 +40,8 @@ export function attemptStatus(current?: Attempt) {
   return current.dispatch ? dispatchLabels[current.dispatch.phase] : '待登记交付';
 }
 
-export function dispatchFailed(current: Attempt) {
-  return !!current.dispatch && ['not-dispatched', 'failed', 'interrupted'].includes(current.dispatch.phase);
+export function dispatchFailed(phase?: keyof typeof dispatchLabels) {
+  return phase === 'not-dispatched' || phase === 'failed' || phase === 'interrupted';
 }
 
 // 保留空白、附件说明和问题回复原文。聊天展示用的文字会去除包装，不能当作依据。

@@ -75,7 +75,7 @@ test('派发须确认，未知回执只核对同一版，失败不能接受', as
   app.submit();
   assert.equal(calls.length, 2);
   await app.sync({ action: 'collect', taskId: task.id, attemptId: attempt.id });
-  assert.equal(workbench.dispatchFailed(app.current), true);
+  assert.equal(workbench.dispatchFailed(app.current.dispatch.phase), true);
   app.show('review', task);
   app.submit('accept');
   assert.equal(calls.length, 3);

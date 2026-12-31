@@ -889,11 +889,17 @@ async fn failed_dispatch_allows_only_a_reviewed_return_and_a_fresh_attempt() {
     let first = &failed["tasks"][0]["attempts"][0];
     assert_eq!(first["dispatch"]["phase"], "failed");
     assert!(first.get("result").is_none());
+    let summary = client.app.workbench_summaries().unwrap();
+    assert_eq!(summary[0]["tasks"][0]["status"], "linked");
+    assert_eq!(summary[0]["tasks"][0]["dispatchPhase"], "failed");
     let mut review = json!({"action":"review","taskId":dispatch["taskId"],
         "attemptId":dispatch["attemptId"],"decision":"accept","feedback":"补充验证"});
     assert!(client.post(CHAT, 7, review.clone()).await.is_err());
     review["decision"] = json!("return");
     client.post(CHAT, 7, review).await.unwrap();
+    let summary = client.app.workbench_summaries().unwrap();
+    assert_eq!(summary[0]["tasks"][0]["status"], "returned");
+    assert!(summary[0]["tasks"][0].get("dispatchPhase").is_none());
     let new_link = json!({"action":"link","taskId":dispatch["taskId"],"targetThreadId":CREATED,
         "sourceIds":[sent["sources"][0]["id"]]});
     let linked = client.post(CHAT, 8, new_link).await.unwrap();
@@ -906,6 +912,8 @@ async fn failed_dispatch_allows_only_a_reviewed_return_and_a_fresh_attempt() {
     assert_eq!(attempts[0]["dispatch"], first["dispatch"]);
     assert_eq!(attempts[0]["decision"], "return");
     assert_eq!(attempts[1]["dispatch"]["phase"], "accepted");
+    let summary = client.app.workbench_summaries().unwrap();
+    assert_eq!(summary[0]["tasks"][0]["dispatchPhase"], "accepted");
     assert_ne!(
         attempts[0]["dispatch"]["requestId"],
         attempts[1]["dispatch"]["requestId"]
