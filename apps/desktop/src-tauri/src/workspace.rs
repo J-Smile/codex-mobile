@@ -288,9 +288,6 @@ async fn show_workspace(
             ("workspace-remote", url, None)
         }
     };
-    url.query_pairs_mut()
-        .append_pair("workspace", "desktop")
-        .append_pair("client", "native");
     if let Some(id) = &thread_id {
         if bridge.is_none() || id.is_empty() {
             return Err(BridgeError::invalid("请在本机打开关联对话。"));

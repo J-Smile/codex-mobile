@@ -570,7 +570,7 @@ async function checkGoalRetry(page, desktop) {
     await page.keyboard.down('Enter');
   } finally { await page.keyboard.up('Enter'); }
   assert.equal(await objective.inputValue(), draft, '按住重读的 Enter 不改预填目标');
-  assert.equal(await objective.evaluate(el => !!el.closest('dialog[open]')), !desktop, '普通网页与手机使用原生面板，桌面工作区使用浮层');
+  assert.equal(await objective.evaluate(el => !!el.closest('dialog[open]')), !desktop, '单栏使用底部面板，桌面工作区使用浮层');
   if (desktop) {
     await page.keyboard.press('End');
     await page.keyboard.down('Enter');
@@ -1307,7 +1307,7 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
 try {
-  for (const native of [false, true]) for (const viewport of [phone, landscape, { width: 1280, height: 900 }]) {
+  for (const native of [false, true]) for (const viewport of [phone, landscape, { width: 960, height: 900 }]) {
     capabilities = { ...sharedCapabilities, native, asyncReplies: native };
     state = { calls: [], streams: new Map(), turns: [], interactions: [], queue: { revision: 'empty', messages: [] } };
     const context = await browser.newContext({ viewport, hasTouch: true, isMobile: viewport.width < 900, serviceWorkers: 'block', reducedMotion: 'reduce' });
@@ -1320,7 +1320,7 @@ try {
       await page.getByRole('heading', { name: thread.title, exact: true }).waitFor();
       assert.equal(await page.locator('.chat-header .runtime-label').count(), 0);
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
-      if (!native && viewport.width === 1280) await checkGoalRetry(page, false);
+      if (!native && viewport.width === 960) await checkGoalRetry(page, false);
       capabilities.settings = false; capabilities.images = false; publish();
       await page.getByRole('button', { name: '更多操作', exact: true }).click();
       const modeHint = page.locator('#composer-menu .composer-menu-hint');
@@ -1502,7 +1502,7 @@ try {
       await page.locator('dialog[open]').waitFor({state:'hidden'});
       await composer.fill('新目标原草稿');
       const beforeService = state.calls.length;
-      const retryService = viewport === phone || (!native && viewport.width === 1280);
+      const retryService = viewport === phone || (!native && viewport.width === 960);
       if (retryService) {
         // 让首次探测也经过合成服务计数，仅替换就绪状态。
         await page.route(origin + '/api/goal-service', async route => {
@@ -1948,7 +1948,7 @@ try {
       ] : [['任务']];
       for (const [change, phase = 'accepted'] of scenarios) {
         const receipt = phase === 'not-dispatched' ? notDispatched
-          : page.locator('.composer-status').filter({ hasText: '电脑已回执，等待正文同步' });
+          : page.locator('.composer-support .sr-only[role=status]').filter({ hasText: '电脑已接收消息' });
         await openDelegation();
         await taskField.fill('旧委派任务');
         await executor.selectOption('one');
@@ -2213,7 +2213,7 @@ try {
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
     finally { await page.screenshot({ path: path.join(output, `managed-controls-${native ? 'native-' : ''}${viewport.width}.png`) }); result.calls = state.calls; results.push(result); await context.close(); }
   }
-  for (const viewport of [phone, landscape, { width: 1280, height: 900 }]) {
+  for (const viewport of [phone, landscape, { width: 960, height: 900 }]) {
     capabilities = { ...sharedCapabilities, native: true, asyncReplies: true };
     const queueFailure = '当前 Codex 版本不支持读取待执行队列。请检查官方 Codex 与 Codex Mobile 更新后重试。';
     state = { calls: [], streams: new Map(), turns: [], interactions: [], queue: { revision: 'empty', messages: [] }, queueError: queueFailure };
@@ -2287,7 +2287,8 @@ try {
       });
     }
     try {
-      await page.goto(origin + '/?workspace=desktop&client=native&thread=' + thread.id);
+      await page.addInitScript(() => { window.isTauri = true; });
+      await page.goto(origin + '/?thread=' + thread.id);
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
       await composer.click();
       assert.ok(await composer.evaluate(input => {
@@ -2588,7 +2589,8 @@ try {
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, desktop, ids: ['READ-067'], status: 'passed' };
     try {
-      await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
+      if (desktop) await page.addInitScript(() => { window.isTauri = true; });
+      await page.goto(origin + '/?thread=' + thread.id);
       await page.locator('.queued-content p').waitFor();
       assert.equal(await page.locator('.queued-content').getAttribute('title'), '空\n空\n\n这个也要优化一下');
       assert.doesNotMatch(await page.locator('.queued-content').innerText(), /send_user_message|questionItemId|call_fixture/);
@@ -2637,7 +2639,8 @@ try {
           return route.fulfill({ json: { threads: [thread, nextThread], nextCursor: null } });
         });
       }
-      await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
+      if (desktop) await page.addInitScript(() => { window.isTauri = true; });
+      await page.goto(origin + '/?thread=' + thread.id);
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
       if (viewport === phone || viewport.width === 880) await checkSettingsRetry(page, desktop);
       await checkGoalRetry(page, desktop);
@@ -2713,7 +2716,7 @@ try {
     [phone, 'mobile'], [landscape, 'mobile'], [{ width: 1280, height: 800 }, 'web'],
     [{ width: 880, height: 580 }, 'desktop'], [{ width: 1440, height: 900 }, 'desktop'],
   ]) {
-    const desktop = entry === 'desktop';
+    const desktop = entry !== 'mobile';
     const mobile = entry === 'mobile';
     const web = entry === 'web';
     // 每个尺寸从官方队列开始，避免上一组在撤权或代排时失败后影响下一组。
@@ -2729,14 +2732,15 @@ try {
     const page = await context.newPage(); page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, desktop, entry, ids: ['DETAIL-STATE-001'], status: 'passed' };
-    const address = origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : '');
+    if (entry === 'desktop') await page.addInitScript(() => { window.isTauri = true; });
+    const address = origin + '/?thread=' + thread.id;
     try {
       if (web) {
         await page.goto(origin + '/');
         const row = page.locator('.thread-browser .browser-thread').filter({ hasText: thread.title });
         await row.waitFor();
         assert.ok(await page.evaluate(() => location.pathname === '/' && !location.search && !location.hash
-          && !document.documentElement.matches('[data-desktop-workspace], [data-desktop-client]')
+          && document.documentElement.matches('[data-desktop-workspace]:not([data-desktop-client])')
           && !navigator.maxTouchPoints && matchMedia('(hover: hover) and (pointer: fine)').matches),
           '普通 PC 从无参数目录进入，使用鼠标和键盘');
         await row.click();
@@ -3234,7 +3238,8 @@ try {
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, desktop, ids: ['DETAIL-PLAN-FORM-001'], status: 'passed' };
     try {
-      await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
+      if (desktop) await page.addInitScript(() => { window.isTauri = true; });
+      await page.goto(origin + '/?thread=' + thread.id);
       const toggle = page.getByRole('button', { name: /执行计划 · 已完成 1\/3/ });
       await toggle.waitFor();
       assert.equal(await toggle.getAttribute('aria-expanded'), 'false');

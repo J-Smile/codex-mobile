@@ -663,12 +663,12 @@ function fixture(url, pairedIds = ['current', 'previous'], pairingBindings) {
   const worker = Object.assign(new EventTarget(), {
     controller: {}, register: async () => { throw new Error('已有控制器时不应阻塞进入聊天'); },
   });
-  const desktopWorkspace = new URL(url).searchParams.get('workspace') === 'desktop';
-  const bindings = { ...state, computed, nextTick, formatDesktopName, location, history, props: { desktopWorkspace }, workspaceIdentity: desktopWorkspace ? {} : undefined,
+  const desktopClient = pairingBindings?.desktopClient ?? false;
+  const bindings = { ...state, computed, nextTick, formatDesktopName, location, history, desktopClient, workspaceIdentity: desktopClient ? {} : undefined,
     window: { isSecureContext: true }, navigator: { serviceWorker: worker },
     request: async path => { sessions.push([state.active.value.id, path]); return sessionReplies.shift() ?? { capabilities: {} }; },
     selectionKey: id => 'active:' + id, localStorage: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key) },
-    readAccount: async () => ({ id: 'account', sourceDesktopId: desktopWorkspace ? 'local' : undefined, desktops: [
+    readAccount: async () => ({ id: 'account', sourceDesktopId: desktopClient ? 'local' : undefined, desktops: [
       { id: 'current', name: '当前电脑', online: true, publicKey: 'current-key' },
       { id: 'previous', name: '原电脑', online: false, publicKey: 'previous-key' },
     ] }),
@@ -676,7 +676,7 @@ function fixture(url, pairedIds = ['current', 'previous'], pairingBindings) {
     RelayConnection: class { request() {} close() {} }, bindRelayDesktop: () => () => {}, listenForRelayMedia: () => () => {}, cancelApproval() {}, ...pairingBindings };
   const actions = new Function(...Object.keys(bindings),
     'let initializationFailed, activeConnection, initialSession, releaseConnection, removalTrigger, approvalRequest;\n'
-    + actionsSource + (pairingBindings ? '\n' + pairingWatch : '')
+    + actionsSource + (pairingBindings?.watch ? '\n' + pairingWatch : '')
     + (bindings.useRelayLatency ? '\n' + latencySource : '')
     + '\nreturn { initialize, retryInitialization, updateVisibility, switchRemote, choose, desktopPickerMessage, openPicker, closePicker, selectDesktop, scanForDesktop, closeScan, incomingLink, add, removeFromAccount, signOut, notifiedThreadOpened, session: () => initialSession, connection: () => activeConnection };')(...Object.values(bindings));
   return { ...state, ...actions, saved, location, sessions, sessionReplies, worker };
@@ -719,8 +719,8 @@ test('非安全入口同时缺少 Service Worker 时优先提示 HTTPS，不读�
 for (const desktop of [false, true]) {
   test(`HTTPS 下的${desktop ? '桌面工作区' : '普通网页'}缺少 Service Worker 时提示换用浏览器，恢复后可重试`, async t => {
     const navigator = {};
-    const url = 'https://mobile.example/?desktop=current' + (desktop ? '&workspace=desktop&client=native' : '');
-    const app = retryFixture(t, url, ['current'], { navigator });
+    const url = 'https://mobile.example/?desktop=current';
+    const app = retryFixture(t, url, ['current'], { navigator, desktopClient: desktop });
     await app.initialize();
     const message = desktop ? app.desktopPickerMessage.value : app.accountError.value;
     assert.match(message, /Service Worker/);
@@ -775,7 +775,8 @@ test('桌面预取过期后，普通账号目录不能接管同编号电脑，�
   const readAccount = t.mock.fn(async () => ({ id: 'next', sourceDesktopId: 'local', desktops: [target] }));
   readAccount.mock.mockImplementationOnce(async () => ({ id: 'account', desktops: [target] }));
   const loadDesktops = t.mock.fn(async () => [target]);
-  const app = retryFixture(t, 'https://mobile.example/?workspace=desktop&client=native&desktop=current', [], {
+  const app = retryFixture(t, 'https://mobile.example/?desktop=current', [], {
+    desktopClient: true,
     readAccount, loadDesktops,
   });
   await app.initialize(Promise.resolve(undefined));
@@ -808,7 +809,7 @@ test('桌面直达只在目标缺少互访公钥时提示同步，补齐后主�
     id: 'account', accountEvents: true, sourceDesktopId: 'local',
     desktops: [other, target],
   };
-  const app = fixture('https://mobile.example/?workspace=desktop&client=native&desktop=previous', []);
+  const app = fixture('https://mobile.example/?desktop=previous', [], { desktopClient: true });
   const f = directoryFixture(t, app);
 
   await app.initialize(Promise.resolve(directory));
@@ -840,7 +841,7 @@ test('桌面直达公钥补齐后的断流回读不能覆盖新目录或重复�
     id: 'account', accountEvents: true, sourceDesktopId: 'local',
     desktops: [{ id: 'current', name: '本机', online: true, publicKey: 'current-key' }, target],
   };
-  const app = fixture('https://mobile.example/?workspace=desktop&client=native&desktop=previous', []);
+  const app = fixture('https://mobile.example/?desktop=previous', [], { desktopClient: true });
   const f = directoryFixture(t, app);
   const recovered = () => ({
     ...directory,
@@ -884,7 +885,7 @@ test('桌面直达目标移除后同编号带新公钥重现，移除期间不�
   const target = { id: 'previous', name: '目标电脑', online: true };
   const current = { id: 'current', name: '本机', online: true, publicKey: 'current-key' };
   const directory = { id: 'account', accountEvents: true, sourceDesktopId: 'local', desktops: [current, target] };
-  const app = fixture('https://mobile.example/?workspace=desktop&client=native&desktop=previous', []);
+  const app = fixture('https://mobile.example/?desktop=previous', [], { desktopClient: true });
   const f = directoryFixture(t, app);
 
   await app.initialize(Promise.resolve(directory));
@@ -1199,7 +1200,8 @@ async function latencyFixture(t, url, pairedIds, overrides) {
 async function openDesktopLatencyList(t) {
   const desktops = ['current', 'second', 'third', 'fourth'].map(id => ({ id, name: id, publicKey: id + '-key', online: true }));
   const snapshot = { id: 'account', sourceDesktopId: 'local', accountEvents: true, desktops };
-  const app = await latencyFixture(t, 'https://mobile.example/?workspace=desktop&client=native&desktop=current', [], {
+  const app = await latencyFixture(t, 'https://mobile.example/?desktop=current', [], {
+    desktopClient: true,
     readAccount: async () => snapshot,
   });
   app.openPicker();
@@ -1262,7 +1264,8 @@ test('两台电脑测速期间首次补齐互访公钥，重复推送后只在�
   const target = { id: 'target', name: '待同步电脑', online: true };
   const second = { id: 'second', name: '另一台电脑', publicKey: 'second-key', online: true };
   const snapshot = { id: 'account', sourceDesktopId: 'local', accountEvents: true, desktops: [current, target] };
-  const app = await latencyFixture(t, 'https://mobile.example/?workspace=desktop&client=native&desktop=current', [], {
+  const app = await latencyFixture(t, 'https://mobile.example/?desktop=current', [], {
+    desktopClient: true,
     readAccount: async () => snapshot,
   });
   const { directory, probes, health, closed } = app;
@@ -2036,7 +2039,7 @@ test('通知进入收起电脑列表、扫码、尚未确认的绑定与移除�
 });
 
 test('桌面切换先检查未完成的操作，再原地换到指定电脑并清除原对话地址', async t => {
-  const f = await latencyFixture(t, 'https://mobile.example/?workspace=desktop&client=native&desktop=current#thread=original', []);
+  const f = await latencyFixture(t, 'https://mobile.example/?desktop=current#thread=original', [], { desktopClient: true });
   f.location.replace = () => assert.fail('切换远程电脑不能重新加载页面');
   f.openPicker();
   await nextTick();
@@ -2063,11 +2066,11 @@ test('桌面切换先检查未完成的操作，再原地换到指定电脑并�
   assert.ok(f.health[1].signal.aborted && f.probes[1].signal.aborted);
   assert.equal(f.active.value.id, 'previous');
   assert.equal(f.saved.get('active:account'), 'previous');
-  assert.equal(f.location.href, 'https://mobile.example/?workspace=desktop&client=native&desktop=previous');
+  assert.equal(f.location.href, 'https://mobile.example/?desktop=previous');
 });
 
 test('切换在线电脑后原会话预取晚到，新电脑的会话、地址与选择保持一致', async () => {
-  const app = fixture('https://mobile.example/?workspace=desktop&client=native&desktop=current#thread=old');
+  const app = fixture('https://mobile.example/?desktop=current#thread=old', undefined, { desktopClient: true });
   const first = Promise.withResolvers();
   const current = { capabilities: { send: true } };
   app.sessionReplies.push(first.promise, current);
@@ -2082,7 +2085,7 @@ test('切换在线电脑后原会话预取晚到，新电脑的会话、地址�
   assert.equal(app.session(), selected);
   assert.equal(app.active.value.id, 'previous');
   assert.equal(app.saved.get('active:account'), 'previous');
-  assert.equal(app.location.href, 'https://mobile.example/?workspace=desktop&client=native&desktop=previous');
+  assert.equal(app.location.href, 'https://mobile.example/?desktop=previous');
   assert.deepEqual(app.sessions, [['current', '/api/session'], ['previous', '/api/session']]);
 });
 
@@ -2108,7 +2111,8 @@ test('同账号切机后同一聊天的审核配置与导航各走对应连接�
     navigationSignal = signal;
     return navigation.promise;
   });
-  const app = retryFixture(t, 'https://mobile.example/?workspace=desktop&client=native&desktop=A', [], {
+  const app = retryFixture(t, 'https://mobile.example/?desktop=A', [], {
+    desktopClient: true,
     RelayConnection,
     bindRelayDesktop: (...args) => {
       const release = bindRelayDesktop(...args);
@@ -2137,7 +2141,7 @@ test('同账号切机后同一聊天的审核配置与导航各走对应连接�
 });
 
 test('同账号切换电脑复用目录流，状态未知不预取，迟到的旧读取不能移除新电脑', async t => {
-  const app = fixture('https://mobile.example/?workspace=desktop&client=native&desktop=current');
+  const app = fixture('https://mobile.example/?desktop=current', undefined, { desktopClient: true });
   const f = directoryFixture(t, app);
   const current = { id: 'current', name: '原电脑', online: true, publicKey: 'current-key' };
   const previous = { id: 'previous', name: '目标电脑', online: true, publicKey: 'previous-key' };
@@ -2174,7 +2178,7 @@ test('未完成操作阻止切换电脑，不改变选择缓存或地址', async
   assert.equal(f.saved.get('active:account'), 'current');
   f.workspaceApp.value.prepareDeviceSwitch = () => true;
   f.choose({ id: 'previous' });
-  assert.equal(new URL(f.location.href).searchParams.get('client'), 'native');
+  assert.equal(new URL(f.location.href).searchParams.has('client'), false);
   assert.equal(new URL(f.location.href).searchParams.get('desktop'), 'previous');
 });
 

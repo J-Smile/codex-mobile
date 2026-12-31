@@ -138,7 +138,7 @@ async function checkReplyBeforeDetail(viewport, desktop, failFirst) {
     await route.fulfill({ json: { item: { id: item.id, type: item.type, text: full } } });
   });
   await Promise.all([page.waitForRequest(/\/item\?/),
-    page.goto(origin + '/?' + (desktop ? 'workspace=desktop&client=native&' : '') + 'thread=' + thread.id)]);
+    page.goto(origin + '/?thread=' + thread.id)]);
   const row = page.locator('.chat-pane:not([inert]) [data-history-row="early-reply"]');
   await row.getByText(preview, { exact: true }).waitFor();
   const input = page.getByRole('textbox', { name: '消息内容', exact: true });
@@ -244,7 +244,7 @@ try {
       const page = await context.newPage();
       page.on('pageerror', error => errors.push(error.message));
       turns = [{ id: 'turn', status: 'inProgress', items: [{ id: 'history', type: 'agentMessage', text: historical }] }];
-      await page.goto(origin + '/?' + (viewport.width >= 1000 ? 'workspace=desktop&client=native&' : '') + 'thread=' + thread.id);
+      await page.goto(origin + '/?thread=' + thread.id);
       await page.locator('#md-history').getByText(historical).waitFor();
       await page.clock.install();
       await page.clock.pauseAt(new Date(Date.now() + 1000));
@@ -466,7 +466,8 @@ try {
     const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(error.message));
-    await page.goto(origin + '/?' + (viewport.width >= 1000 ? 'workspace=desktop&client=native' : ''));
+    if (viewport.width >= 1000) await page.addInitScript(() => { window.isTauri = true; });
+    await page.goto(origin + '/');
     const row = page.locator('.thread-button').filter({ hasText: '未打开的实时聊天' }).first();
     await row.waitFor();
     if (viewport.width >= 1000) {
@@ -558,7 +559,7 @@ try {
     turns = [{ id: 'window-turn', status: 'inProgress', itemsPartial: true, items: items.slice(41) }];
     nextCursor = 'before-41';
     historyPage = { thread, turns: [{ ...turns[0], items: items.slice(0, 40) }], nextCursor: null };
-    await page.goto(origin + '/?' + (viewport.width >= 1000 ? 'workspace=desktop&client=native&' : '') + 'thread=' + thread.id);
+    await page.goto(origin + '/?thread=' + thread.id);
     await page.locator('#md-window-79').waitFor();
     assert.equal(await page.locator('#md-window-0').count(), 0);
     assert.equal(await page.locator('#md-window-40').count(), 0);
@@ -641,8 +642,8 @@ try {
     await context.close();
     nextCursor = null; historyPage = undefined;
   }
-  for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }, { width: 1440, height: 900 }]) {
-    const desktop = viewport.width === 1440;
+  for (const viewport of [{ width: 402, height: 874 }, { width: 960, height: 900 }, { width: 1280, height: 900 }, { width: 1440, height: 900 }]) {
+    const desktop = viewport.width >= 1000;
     const context = await browser.newContext({ viewport, reducedMotion: 'reduce', serviceWorkers: 'block' });
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(error.message));
@@ -663,7 +664,7 @@ try {
       await release.promise;
       await route.fulfill({ json: { item: { id: 'original', type: 'agentMessage', text: full } } });
     });
-    await page.goto(origin + '/?' + (desktop ? 'workspace=desktop&client=native&' : '') + 'thread=' + thread.id);
+    await page.goto(origin + '/?thread=' + thread.id);
     const original = page.locator('[data-history-row="original"]');
     const retry = original.getByRole('button', { name: '重新读取完整消息' });
     await retry.waitFor();
@@ -752,7 +753,7 @@ try {
     const deferred = { id: 'large-reply', type: 'agentMessage', text: '# 大正文\n\n预览内容', detailsAvailable: true, detailVersion: version,
       deferredText: { version, length: full.length, tail: '' } };
     turns = [{ id: 'large-turn', status: 'inProgress', items: [deferred] }];
-    await page.goto(origin + '/?' + (viewport.width >= 1000 ? 'workspace=desktop&client=native&' : '') + 'thread=' + thread.id);
+    await page.goto(origin + '/?thread=' + thread.id);
     await page.locator('#md-large-reply').getByText('预览内容').waitFor();
     for (let attempt = 0; !detailReply && attempt < 50; attempt++) await new Promise(resolve => setTimeout(resolve, 10));
     assert.ok(detailReply, '轻量正文应自动读取原详情接口');
@@ -798,6 +799,7 @@ try {
     { surface: 'desktop', width: 1440, height: 900 },
     { surface: 'desktop', width: 800, height: 600, dark: true, reduce: true, lateUsageFailure: true, directTab: true },
     { surface: 'desktop', width: 390, height: 640 },
+    { surface: 'web', width: 960, height: 900 },
     { surface: 'web', width: 1280, height: 900 },
     { surface: 'workspace', width: 1280, height: 900 },
     { surface: 'mobile', width: 402, height: 874, checkReading: true },
@@ -807,7 +809,7 @@ try {
     const { surface, width, height, dark, reduce } = specimen;
     const desktop = surface === 'desktop';
     const mobile = surface === 'mobile';
-    const workspace = surface === 'workspace';
+    const workspace = surface === 'workspace' || (surface === 'web' && width >= 1000);
     const context = await browser.newContext({ viewport: { width, height }, reducedMotion: reduce ? 'reduce' : 'no-preference',
       colorScheme: dark ? 'dark' : 'light', serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile });
     const page = await context.newPage();
@@ -879,7 +881,8 @@ try {
         catch (error) { await route.fulfill({ status: 503, json: { message: error.message } }); }
       });
     }
-    const entry = workspace ? '/?workspace=desktop&client=native&thread=' + thread.id : '/';
+    if (surface === 'workspace') await context.addInitScript(() => { window.isTauri = true; });
+    const entry = workspace ? '/?thread=' + thread.id : '/';
     await page.goto(origin + (desktop ? '/desktop/' : entry));
     const pane = page.locator('.usage-pane');
     // 宽屏上的移动视图居中显示，横向翻页结束时用量页应贴齐应用容器。
@@ -1415,7 +1418,7 @@ try {
     assert.equal(fixture.calls.length - beforeFailure, 1, '首次手动刷新只读一次');
     assert.ok(await second.isVisible(), '手动刷新失败后保留第二页');
     const beforeReopen = fixture.calls.length;
-    const shortReturn = surface === 'web' || (mobile && width === 874);
+    const shortReturn = (surface === 'web' && !workspace) || (mobile && width === 874);
     let safeArea;
     let catalogTop;
     if (shortReturn) {

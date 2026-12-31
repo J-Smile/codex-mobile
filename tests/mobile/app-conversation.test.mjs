@@ -12,7 +12,7 @@ import { findStreamEntry, mergeStreamUpdate, useThreadStream } from '../../apps/
 import { useVoiceInput } from '../../apps/mobile/src/features/composer/useVoiceInput.ts';
 import { threadActive } from '../../apps/mobile/src/features/threads/useThreadCatalog.ts';
 import { InteractionReplyState } from '../../apps/mobile/src/features/conversation/interactions.ts';
-import { chatCreationRequestText, isVisibleConversationItem, navigationMessages, turnFileChanges } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
+import { chatCreationRequestText, isVisibleConversationItem, navigationMessages, turnFileChanges, userMessageText } from '../../apps/mobile/src/features/conversation/itemPresentation.ts';
 import { captureReadingPlace, restoreReadingPlace, useConversationHistory, useConversationItemDetail } from '../../apps/mobile/src/features/conversation/useConversationHistory.ts';
 import { composeDraftContext, splitDraftContext } from '../../apps/mobile/src/features/composer/composerContext.ts';
 import { delegationPrompt, subagentTargets } from '../../apps/mobile/src/features/composer/subagentDelegation.ts';
@@ -54,7 +54,7 @@ methods.add('recentQuestion');
 methods.add('operationLabel');
 for (const name of ['onPageVisibility', 'retryDesktopConnection', 'loadOperations', 'retryOperations']) methods.add(name);
 for (const name of ['previewRefresh', 'operationCheck', 'operationsReady', 'unresolvedOperations', 'operationsError', 'operationRetryFocus']) declarations.add(name);
-for (const name of ['visiblePending', 'pendingBubbles', 'sendingNativeText', 'currentMessageReceipt']) declarations.add(name);
+for (const name of ['pendingBubbles', 'currentMessageReceipt']) declarations.add(name);
 methods.add('clearSubmittedDraft');
 methods.add('delegate');
 methods.add('markDelegationEdited');
@@ -218,7 +218,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
       observe(element) { element.resize = this.notify; }
       disconnect() {}
     },
-    composeDraftContext, splitDraftContext, chatCreationRequestText, isVisibleConversationItem, navigationMessages, turnFileChanges,
+    composeDraftContext, splitDraftContext, chatCreationRequestText, isVisibleConversationItem, navigationMessages, turnFileChanges, userMessageText,
     location: { origin: 'https://example.test' },
     getComputedStyle: () => ({ paddingLeft: '0px' }),
     messageQueue: { acceptSnapshot: (...args) => queueSnapshots.push(args) },
@@ -245,7 +245,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   bindings.submissions = submissions;
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), script
-    + '\nreturn { ' + [...methods].join(', ') + ', view, usagePaused, managementThread, managementPending, canReplyToInteraction, reviewRequests, reviewTarget, reviewedFile, quoteSources, normalCatalog, delegationParts, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, desktopDelegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, draftParts, draftText, modelSelection, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, sendingNativeText, currentMessageReceipt, currentOperation, conversationHistory, capture: conversationHistory.capture };')(...Object.values(bindings)));
+    + '\nreturn { ' + [...methods].join(', ') + ', view, usagePaused, managementThread, managementPending, canReplyToInteraction, reviewRequests, reviewTarget, reviewedFile, quoteSources, normalCatalog, delegationParts, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, desktopDelegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, draftParts, draftText, modelSelection, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, currentMessageReceipt, currentOperation, conversationHistory, capture: conversationHistory.capture };')(...Object.values(bindings)));
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
@@ -1900,7 +1900,7 @@ for (const [mode, change] of [
     assert.equal(app.currentMessageReceipt.value?.requestId, queued ? undefined : id);
     assert.equal(app.delegationUnavailable.value, '');
     assert.equal(app.delegationOpen.value, change !== '保持原面板');
-    assert.equal(app.notice.value, !queued && change === '保持原面板' ? '已发送委派请求' : '');
+    assert.equal(app.notice.value, '', '委派成功不额外插入状态行');
     assert.equal(app.draft.value, change === '关闭后重开' ? '新草稿' : change === '修改后还原' ? '未发送的草稿' : '');
     assert.equal(calls.length, 2);
   });
@@ -2008,7 +2008,7 @@ for (const phase of ['accepted', 'not-dispatched']) {
     assert.equal(app.sending.value, false);
     assert.equal(app.delegationOpen.value, false);
     assert.equal(app.draft.value, '');
-    assert.equal(app.notice.value, '已发送委派请求');
+    assert.equal(app.notice.value, '');
     assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => call.url), [
       '/api/threads/child/messages', '/api/threads/other/messages',
     ]);
@@ -2081,7 +2081,7 @@ test('委派明确未投递后原样手动重试，旧核对返回不关闭面�
   await retry;
   assert.equal(app.sending.value, false);
   assert.equal(app.delegationOpen.value, false);
-  assert.equal(app.notice.value, '已发送委派请求');
+  assert.equal(app.notice.value, '');
   assert.equal(app.draft.value, '');
   assert.deepEqual(calls.map(call => call.method), ['POST', 'GET', 'POST']);
 });
@@ -4210,6 +4210,7 @@ test('发送回执只清理未再编辑的草稿，改回同文、切聊天或�
     const app = fixture(t, (url, options) => { writes.push([url, JSON.parse(options.body).prompt]); return receipt.promise; });
     app.draft.value = '第一段';
     const sending = app.send();
+    assert.equal(app.drafts.child, '第一段', '回执前仍保留可恢复的原稿');
     for (const edit of edits) app.draft.value = edit;
     if (switchChat) {
       app.selectedId.value = 'other';
@@ -4301,7 +4302,7 @@ test('切换聊天后，旧发送回执仍按原聊天的通道处理等待消�
     response.resolve({ accepted: true });
     await sending;
     assert.deepEqual(app.pendingMessages.value.map(message => [message.threadId, message.accepted]),
-      native ? [] : [['child', true]]);
+      [['child', true]]);
     assert.equal(app.currentMessageReceipt.value, undefined);
     app.selectedId.value = 'child';
     assert.equal(!!app.currentMessageReceipt.value, native);
@@ -4314,10 +4315,10 @@ test('原生纯文字的两次同文按各自的 ID 核对，其他用户和工�
   app.capabilities.value.native = true;
   for (let i = 0; i < 2; i++) {
     const sending = app.sendMessage('相同正文', 'now');
-    assert.equal(app.sendingNativeText.value, true);
-    assert.equal(app.pendingBubbles.value.length, 0);
+    assert.equal(app.pendingBubbles.value.length, i + 1);
+    assert.equal(app.pendingBubbles.value[i].accepted, false);
     await sending;
-    assert.equal(app.sendingNativeText.value, false);
+    assert.equal(app.pendingBubbles.value[i].accepted, true);
     assert.equal(app.currentMessageReceipt.value.requestId, writes[i].requestId);
     assert.equal(app.canReloadApp(true), true);
   }
@@ -4335,6 +4336,28 @@ test('原生纯文字的两次同文按各自的 ID 核对，其他用户和工�
   } }], textAppends: [] });
   assert.equal(app.currentMessageReceipt.value, undefined);
   assert.equal(writes.length, 2);
+});
+
+test('原生回显只合并新增的那一条同文气泡，不据此销掉回执或合并另一条', async t => {
+  const app = fixture(t, async () => ({ accepted: true }));
+  const item = id => ({ id, type: 'userMessage', content: [{ type: 'text', text: '同文' }] });
+  const snapshot = items => app.applySnapshot({ thread: { id: 'child' }, connection: 'live',
+    capabilities: { native: true, send: true }, turns: [{ id: 't', status: 'inProgress', items }] });
+  snapshot([item('old')]);
+  await app.sendMessage('同文', 'now');
+  await app.sendMessage('同文', 'now');
+  const id = app.currentMessageReceipt.value.requestId;
+  const other = { ...item('other'), clientId: 'another-device' };
+  snapshot([item('old'), other]);
+  assert.equal(app.pendingBubbles.value.length, 2);
+  snapshot([item('old'), other, item('echo')]);
+  snapshot([item('old'), other, item('echo')]);
+  assert.deepEqual(app.pendingBubbles.value.map(row => row.requestId), [id]);
+  snapshot([item('old'), other, item('echo'), item('second')]);
+  assert.equal(app.pendingBubbles.value.length, 0);
+  assert.equal(app.currentMessageReceipt.value.requestId, id);
+  snapshot([item('old'), other, item('echo'), { ...item('second'), clientId: id }]);
+  assert.equal(app.currentMessageReceipt.value, undefined);
 });
 
 test('正式消息先于原生接受回执到达时不重新显示待同步提示', async t => {

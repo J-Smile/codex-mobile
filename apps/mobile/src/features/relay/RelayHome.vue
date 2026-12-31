@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { navigateDesktopHost } from '../../desktopHost';
+import { desktopClient, navigateDesktopHost } from '../../desktopHost';
 import { computed, defineAsyncComponent, effectScope, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { ArrowDown, Close, FullScreen, Key, Loading, Monitor, Iphone } from '@element-plus/icons-vue';
 import NativeSheet from '../../components/NativeSheet.vue';
@@ -67,7 +67,7 @@ const remove = ref('');
 const removing = ref<'' | 'phone' | 'account'>('');
 const pageVisible = ref(!document.hidden);
 const statusKnown = ref(false);
-const workspaceIdentity = props.desktopWorkspace ? createPhoneIdentity() : undefined;
+const workspaceIdentity = desktopClient ? createPhoneIdentity() : undefined;
 const connectionDesktops = computed<Desktop[]>(() => {
   if (!account.value?.sourceDesktopId || !workspaceIdentity) return desktops.value;
   return account.value.desktops.flatMap(device => device.publicKey && device.id !== account.value?.sourceDesktopId
@@ -115,7 +115,7 @@ let removalTrigger: HTMLButtonElement | undefined;
 const currentConnection = (id: string) => id === active.value?.id ? activeConnection : undefined;
 const { accessState, accessSample } = useDesktopAccess(() => {
   const current = account.value;
-  if (!current || current.sourceDesktopId || props.desktopWorkspace || loading.value || !pageVisible.value
+  if (!current || current.sourceDesktopId || desktopClient || loading.value || !pageVisible.value
     || !statusKnown.value || pairing.value || changingAccount.value || removing.value) return [];
   const missing = new Set(current.desktops.filter(row => row.online && !row.publicKey).map(row => row.id));
   return desktops.value.filter(desktop => missing.has(desktop.id));
@@ -332,7 +332,7 @@ async function switchRemote(id: string) {
 
 function choose(desktop?: Desktop, accountId = account.value?.id) {
   if (!accountId) return;
-  if (props.desktopWorkspace) { returnToLocal(); return; }
+  if (desktopClient) { returnToLocal(); return; }
   if (desktop && active.value && !workspaceApp.value?.prepareDeviceSwitch()) { closePicker(); return; }
   const key = selectionKey(accountId);
   if (desktop) localStorage.setItem(key, desktop.id);
@@ -343,9 +343,7 @@ function choose(desktop?: Desktop, accountId = account.value?.id) {
 }
 
 function directoryUrl() {
-  const url = new URL('/', location.origin);
-  if (new URL(location.href).searchParams.get('client') === 'native') url.searchParams.set('client', 'native');
-  return url;
+  return new URL('/', location.origin);
 }
 
 // 直接粘贴时没有指定电脑，重开列表也要使上次校验失效。
@@ -388,7 +386,7 @@ function selectDesktop(target: PairingTarget, desktop?: Desktop) {
 }
 
 async function add(value: string | PairingInvitation = link.value, confirmed = false) {
-  if (props.desktopWorkspace || pairing.value || removing.value) return;
+  if (desktopClient || pairing.value || removing.value) return;
   // 校验期间撤下旧确认，避免到期或新链接的错误被挡住。
   scanOpen.value = false;
   binding.value = undefined;
@@ -483,7 +481,7 @@ async function add(value: string | PairingInvitation = link.value, confirmed = f
 }
 
 function incomingLink() {
-  if (props.desktopWorkspace) return false;
+  if (desktopClient) return false;
   const url = new URL(location.href);
   if (pairing.value || !new URLSearchParams(url.hash.slice(1)).has('pair')) return false;
   const invitation = url.href;
@@ -562,13 +560,13 @@ async function initialize(initialAccount?: Promise<AccountDirectory | undefined>
   try {
     if (!window.isSecureContext) throw new Error('请通过 HTTPS 打开云端网页。');
     if (!navigator.serviceWorker) {
-      throw new Error(props.desktopWorkspace
+      throw new Error(desktopClient
         ? '当前工作区无法使用 Service Worker。请返回本机，或用支持此功能的浏览器打开云端首页。'
         : '当前浏览器无法使用 Service Worker。请用新版 Safari、Chrome 或 Edge 打开此页。');
     }
     const current = await (initialAccount ?? readAccount());
     if (!current) {
-      if (props.desktopWorkspace) throw new Error('电脑连接已过期，请返回本机重新选择。');
+      if (desktopClient) throw new Error('电脑连接已过期，请返回本机重新选择。');
       incomingLink();
       return;
     }
@@ -590,7 +588,7 @@ async function initialize(initialAccount?: Promise<AccountDirectory | undefined>
         if (navigator.serviceWorker.controller) ready();
       });
     }
-    if (props.desktopWorkspace && !current.sourceDesktopId) throw new Error('请返回客户端，通过手机扫码绑定本机后再打开电脑列表。');
+    if (desktopClient && !current.sourceDesktopId) throw new Error('请返回客户端，通过手机扫码绑定本机后再打开电脑列表。');
     desktops.value = current.sourceDesktopId ? [] : await loadDesktops(current.id);
     account.value = current;
     statusKnown.value = true;
@@ -615,7 +613,7 @@ async function initialize(initialAccount?: Promise<AccountDirectory | undefined>
       attachDesktop(current.id, { ...desktop, name: listed.name });
     } else if (linkedDesktop) {
       if (!listed) error.value = '当前账号中找不到链接指定的电脑。';
-      else if (!props.desktopWorkspace) error.value = `请用手机重新扫码，授权连接「${listed.name}」后再打开这条链接。`;
+      else if (!desktopClient) error.value = `请用手机重新扫码，授权连接「${listed.name}」后再打开这条链接。`;
     }
   } catch (failure) {
     initializationFailed = true;
@@ -689,7 +687,7 @@ onUnmounted(() => {
       <RemoteWorkbenches v-if="account" :key="account.id + ':' + active.id" :current="active.id" :rows="deviceRows" />
     </template>
   </App>
-  <main v-else-if="!desktopWorkspace" class="login-screen relay-entry" :class="{ 'relay-welcome': showingWelcome, 'relay-directory': account }">
+  <main v-else-if="!desktopClient" class="login-screen relay-entry" :class="{ 'relay-welcome': showingWelcome, 'relay-directory': account }">
     <section class="login-card relay-card">
       <header class="relay-intro">
         <div class="relay-brand"><img src="/icon.svg" alt="" width="28" height="28" /><span v-if="account">Codex Mobile</span></div>
@@ -768,7 +766,7 @@ onUnmounted(() => {
       </div>
     </section>
   </main>
-  <DesktopPicker v-if="desktopWorkspace" :open="pickerOpen || (!active && !loading)"
+  <DesktopPicker v-if="desktopClient" :open="pickerOpen || (!active && !loading)"
     :computers="pickerComputers"
     :server-latency="serverLatency" :current="active?.id" :message="desktopPickerMessage"
     @select="switchRemote" @local="returnToLocal" @close="active ? closePicker() : returnToLocal()" />

@@ -27,13 +27,18 @@ function bootstrap(url, session, cloud = false, secure = true) {
   const page = Promise.withResolvers(), mounted = Promise.withResolvers();
   const calls = [], imports = [], failures = [];
   const bindings = {
-    document: { documentElement: { dataset: { theme: 'light' } } }, location: new URL(url),
+    desktopClient: false,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    document: { documentElement: { dataset: { theme: 'light' }, toggleAttribute() {}, classList: { toggle() {} } } }, location: new URL(url),
     relayMode: () => cloud, navigator: { serviceWorker: {} },
     readAccount() { calls.push('/relay/account'); return session; },
     request(path) { calls.push(path); return session; },
     loadModule(name) {
       imports.push(name);
-      return name === 'vue' ? Promise.resolve({ createApp: (Page, props) => ({ mount: target => mounted.resolve({ Page, props, target }) }) }) : page.promise;
+      return name === 'vue' ? Promise.resolve({
+        ref, onScopeDispose() {}, h: (Page, props) => ({ Page, props }),
+        createApp: root => ({ mount: target => mounted.resolve({ ...root.setup()(), target }) }),
+      }) : page.promise;
     },
     window: { isSecureContext: secure, addEventListener() {}, dispatchEvent: event => failures.push(event.type) }, Event,
   };

@@ -181,7 +181,6 @@
 .desktop-workspace .user-message-text { min-width: 0; max-width: 100%; padding: 10px 14px; border-radius: 14px; background: var(--workspace-bubble, var(--panel)); }
 .desktop-workspace .user-attachments { order: -1; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; max-width: 100%; }
 .desktop-workspace .user-attachments .result-image { width: 80px; height: 80px; margin: 0; border: 1px solid var(--border); border-radius: 12px; object-fit: cover; object-position: top; background: var(--page); }
-.desktop-workspace .user-message .message-pending { margin: 0; padding-inline: 4px; }
 .desktop-workspace .composer-region {
   --composer-gutter: var(--workspace-gutter);
   width: min(100%, var(--desktop-content-width));

@@ -34,9 +34,9 @@ function fixture(t, overrides = {}) {
   const emitted = [];
   let resize;
   const module = { exports: {} };
-  new Function('require', 'module', 'exports', 'ResizeObserver', 'FocusEvent', 'window', compiled)(name => name === 'vue'
-    ? { ...vue, onMounted() {} } : name === './useThreadCatalog' ? { threadActive: () => false, relativeTime: () => '' } : {},
-  module, module.exports, class { constructor(callback) { resize = callback; } observe() {} disconnect() {} }, RowFocusEvent, { innerWidth: 1280, innerHeight: 900 });
+  new Function('require', 'module', 'exports', 'ResizeObserver', 'FocusEvent', 'window', 'matchMedia', compiled)(name => name === 'vue'
+    ? { ...vue, onMounted() {}, onBeforeUnmount() {} } : name === './useThreadCatalog' ? { threadActive: () => false, relativeTime: () => '' } : {},
+  module, module.exports, class { constructor(callback) { resize = callback; } observe() {} disconnect() {} }, RowFocusEvent, { innerWidth: 1280, innerHeight: 900 }, () => ({ matches: false }));
   const scope = vue.effectScope();
   const componentProps = vue.shallowReactive({ catalog, active: true, projects: [], ...overrides });
   const app = scope.run(() => module.exports.default.setup(componentProps, { expose() {}, emit: (...args) => emitted.push(args) }));
@@ -556,6 +556,33 @@ test('键盘越过视口只滚动缺失部分，极矮窗口对齐行首，切�
   assert.equal(document.activeElement, filter, '等待虚拟窗口更新时用户已转到筛选按钮');
 });
 
+test('深处聊天跨单栏与侧栏保留原窗口，缩回时只滚动键盘焦点行缺失的部分', async t => {
+  const f = fixture(t);
+  f.element.clientHeight = 480;
+  await vue.nextTick();
+  f.element.scrollTop = 151 * 64 - 480;
+  f.app.onScroll();
+  const focused = rowButton(150);
+  focused.matches = selector => selector === ':focus-visible';
+  f.element.contains = target => target === focused;
+  focused.focus();
+  f.element.clientHeight = 704;
+  f.props.desktop = true;
+  await vue.nextTick();
+  assert.equal(f.element.scrollTop, 151 * 32 - 240);
+  assert.ok(f.app.visibleRows.value.includes(f.catalog.threads.value[150]));
+  assert.equal(f.loaded(), 0);
+
+  // 在宽屏下移到原先单栏看不到的行，再缩回单栏。
+  focused.dataset.rowIndex = '164';
+  f.element.clientHeight = 480;
+  f.props.desktop = false;
+  await vue.nextTick();
+  assert.equal(f.element.scrollTop, 165 * 64 - 480);
+  assert.ok(f.app.visibleRows.value.includes(f.catalog.threads.value[164]));
+  assert.equal(f.loaded(), 0);
+});
+
 test('窗口缩短时保留原键盘焦点行，主动滚动或移焦不回跳', async t => {
   const f = fixture(t, { desktop: true });
   await vue.nextTick();
@@ -1033,6 +1060,7 @@ test('桌面管理快捷键只打开目标聊天的面板，旧结果和手机�
   open('ContextMenu');
   f.catalog.stale.value = false;
   f.props.desktop = false;
+  f.app.coarse.value = true;
   open('F10', true);
   assert.equal(intercepted, 2);
   assert.deepEqual(f.emitted.map(([event, target]) => [event, target]), [['manage', thread], ['manage', thread]]);

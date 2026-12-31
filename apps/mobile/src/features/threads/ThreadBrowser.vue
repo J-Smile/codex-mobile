@@ -17,15 +17,13 @@ const catalogStatus = ref<HTMLElement>();
 const showUpdate = computed(() => !!pending.value && !stale.value);
 const viewportHeight = ref(0);
 const compact = computed(() => props.desktop && !props.searchMode);
-const coarse = ref<boolean>();
-const canManageWithKeyboard = computed(() => props.desktop || coarse.value === false);
-onMounted(() => {
-  const touch = matchMedia('(pointer: coarse)');
-  function updatePointer() { coarse.value = touch.matches; }
-  updatePointer();
-  touch.addEventListener('change', updatePointer);
-  onBeforeUnmount(() => touch.removeEventListener('change', updatePointer));
-});
+// 首次渲染就用实际行高，避免重开目录时再次换算已保存的触屏位置。
+const touch = matchMedia('(pointer: coarse)');
+const coarse = ref(touch.matches);
+const canManageWithKeyboard = computed(() => props.desktop || !coarse.value);
+function updatePointer() { coarse.value = touch.matches; }
+onMounted(() => touch.addEventListener('change', updatePointer));
+onBeforeUnmount(() => touch.removeEventListener('change', updatePointer));
 const rowHeight = computed(() => {
   if (!props.desktop) return 64;
   if (props.searchMode) return 52;
@@ -491,9 +489,9 @@ watch([rows, threads], ([current, items], [previous, before]) => {
 });
 // 等虚拟列表高度更新后再定位，避免旧滚动位置覆盖补页前的阅读锚点。
 // 新页也全部折叠时，行数不变，不再连续补页。
-watch([() => rows.value.length, rowHeight, grouped], ([, , byProject], [, , wasGrouped]) => {
+watch([() => rows.value.length, rowHeight, grouped], ([, height, byProject], [, previousHeight, wasGrouped]) => {
   if (!props.active || !list.value) return;
-  if (byProject || wasGrouped) list.value.scrollTop = scrollTop.value;
+  if (height !== previousHeight || byProject || wasGrouped) list.value.scrollTop = scrollTop.value;
   onScroll();
 }, { flush: 'post' });
 watch(() => props.active, active => {
@@ -510,6 +508,13 @@ watch(() => props.active, active => {
     const height = element.clientHeight;
     if (height) syncViewport(element, height);
   });
+});
+// 渲染前按新行高换算原窗口，避免焦点行先被卸载。渲染后再按实际可见高度补齐缺口。
+watch(rowHeight, (height, previous) => {
+  const scale = height / previous;
+  recentPosition.value = Math.round(recentPosition.value * scale);
+  if (grouped.value) groupPosition.value = Math.round(groupPosition.value * scale);
+  viewportHeight.value = Math.round(viewportHeight.value * scale);
 });
 onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.focus({ preventScroll: true }); });
 </script>

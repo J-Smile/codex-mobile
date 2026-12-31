@@ -20,7 +20,8 @@ const DesktopQueueEditor: FunctionalComponent = (_, { slots }) => h(Teleport, { 
 DesktopQueueEditor.inheritAttrs = false;
 const queueViewport = ref<HTMLElement>();
 const keyboardQueueAction = ref(false);
-const showQueue = computed(() => !!(props.queue?.messages.length || props.loading || props.error || props.queue?.error || keyboardQueueAction.value));
+const retrying = shallowRef<{ trigger?: HTMLButtonElement }>();
+const showQueue = computed(() => !!(props.queue?.messages.length || retrying.value || props.error || props.queue?.error || keyboardQueueAction.value));
 const { menu, anchor, showMenu, closeMenu, closeMenuOnEscape } = useComposerMenu(queueViewport);
 const menuMessage = ref('');
 const menuIndex = computed(() => menuMessage.value ? rows.value.findIndex(message => message.id === menuMessage.value) : -1);
@@ -75,7 +76,6 @@ function edit(message: QueuedMessage) {
 }
 function closeEditor() { if (!props.busy) editingOpen.value = false; }
 const showEditorStatus = computed(() => !props.desktop && editingOpen.value);
-const retrying = shallowRef<{ trigger?: HTMLButtonElement }>();
 function keyboardTrigger(event?: MouseEvent) {
   const button = event?.currentTarget as HTMLButtonElement | null;
   return event?.detail === 0 && button && button.ownerDocument.activeElement === button ? button : undefined;
@@ -274,10 +274,10 @@ function onMenuToggle() {
 <template>
   <section v-if="showQueue" ref="queueViewport" class="message-queue" :class="{ 'desktop-queue': desktop }" tabindex="-1" aria-label="待执行消息" @keyup.enter="releaseEditorEnter">
     <p v-if="queue?.error" class="queue-error small" role="alert">{{ queue.error }}</p>
-    <p v-if="(error || loading) && !showEditorStatus" class="queue-error small" :role="error ? 'alert' : undefined">
+    <p v-if="(error || retrying) && !showEditorStatus" class="queue-error small" :role="error ? 'alert' : undefined">
       <span v-if="!error" class="muted small" role="status"><Loading class="is-spin" aria-hidden="true" />正在读取队列…</span>
       <span v-else>{{ error }}</span>
-      <button v-if="error || retrying" type="button" class="text-button" :disabled="busy" :aria-disabled="loading || undefined"
+      <button type="button" class="text-button" :disabled="busy" :aria-disabled="loading || undefined"
         :aria-busy="loading || undefined" @keydown.enter="trackEditorEnter" @click="reload">重新读取</button>
     </p>
     <ol class="queue-list" role="list" :inert="desktop && editingOpen">
@@ -340,10 +340,10 @@ function onMenuToggle() {
         <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
         <textarea v-if="copyResult === 'selectDraft'" ref="manualCopy" class="queue-editor" aria-label="手动复制的完整修改" readonly rows="2" :value="draftText" />
       </div>
-      <p v-if="(error || loading) && showEditorStatus" class="queue-error" :role="error ? 'alert' : undefined">
+      <p v-if="(error || retrying) && showEditorStatus" class="queue-error" :role="error ? 'alert' : undefined">
         <span v-if="!error" class="muted small" role="status"><Loading class="is-spin" aria-hidden="true" />正在读取队列…</span>
         <span v-else>{{ error }}</span>
-        <button v-if="error || retrying" type="button" class="text-button" :disabled="busy" :aria-disabled="loading || undefined"
+        <button type="button" class="text-button" :disabled="busy" :aria-disabled="loading || undefined"
           :aria-busy="loading || undefined" @keydown.enter="trackEditorEnter" @click="reload">重新读取</button>
       </p>
       <div class="queue-edit-actions"><button type="button" class="secondary-button" :disabled="busy" @click="closeEditor">取消</button>

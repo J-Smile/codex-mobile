@@ -808,15 +808,30 @@ test('换位丢失焦点后回到菜单继续导航，原焦点仍在、已移�
   assert.equal(focus.mock.callCount(), 1);
 });
 
+test('后台读取空队列不占位，有消息或需要恢复时保留队列区域', t => {
+  const props = vue.reactive({ threadId: 'quiet', loading: true, queue: null, error: '' });
+  const app = setupQueue(t, props);
+  assert.equal(app.showQueue.value, false);
+  props.queue = { messages: [] };
+  assert.equal(app.showQueue.value, false);
+  props.queue.messages.push({ id: 'existing' });
+  assert.equal(app.showQueue.value, true);
+  assert.equal(app.locked.value, true);
+  props.queue.messages = [];
+  props.loading = false;
+  props.error = '读取失败';
+  assert.equal(app.showQueue.value, true);
+});
+
 test('列表和编辑面板互斥展示读取状态，手动重读期间保留同一按钮且不响应长按', () => {
-  const notices = source.match(/<p v-if="\(error \|\| loading\) && !?showEditorStatus"[\s\S]*?<\/p>/g);
+  const notices = source.match(/<p v-if="\(error \|\| retrying\) && !?showEditorStatus"[\s\S]*?<\/p>/g);
   assert.equal(notices.length, 2);
   assert.match(notices[0], /&& !showEditorStatus"/);
   assert.match(notices[1], /&& showEditorStatus"/);
   for (const notice of notices) {
     assert.match(notice, /:role="error \? 'alert' : undefined"/);
     assert.match(notice, /role="status".*正在读取队列…/);
-    assert.match(notice, /<button v-if="error \|\| retrying"[^>]*:disabled="busy" :aria-disabled="loading \|\| undefined"/);
+    assert.match(notice, /<button[^>]*:disabled="busy" :aria-disabled="loading \|\| undefined"/);
     assert.match(notice, /@keydown.enter="trackEditorEnter" @click="reload">重新读取/);
     const render = vue.compile(notice, { isCustomElement: tag => tag === 'Loading' });
     const state = { error: '重读期间收到错误', loading: true, retrying: true, busy: false,

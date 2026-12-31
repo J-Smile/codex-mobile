@@ -210,19 +210,22 @@ const origin = 'http://127.0.0.1:' + server.address().port;
 try {
   const regular = ['reply-layout-draft-and-short-viewport', 'reply-layout-new-chat-clears-view'];
   const short = ['reply-layout-short-queue', 'reply-layout-short-questions'];
-  for (const { viewport, scenarios, shortHeight, query = '', hasTouch = true, isMobile = viewport.width < 900,
+  for (const { viewport, scenarios, shortHeight, native = false, hasTouch = true, isMobile = viewport.width < 900,
     toolbarOnly = false, toolbarOptions } of [
     { viewport: { width: 402, height: 874 }, scenarios: regular },
     { viewport: { width: 874, height: 402 }, scenarios: regular },
-    { viewport: { width: 1280, height: 900 }, scenarios: regular },
-    { viewport: { width: 1440, height: 900 }, scenarios: ['reply-layout-pc-keyboard'], hasTouch: false, isMobile: false },
+    { viewport: { width: 960, height: 900 }, scenarios: regular },
+    { viewport: { width: 960, height: 900 }, scenarios: ['reply-layout-pc-keyboard'], hasTouch: false, isMobile: false },
     { viewport: { width: 568, height: 320 }, scenarios: short, shortHeight: 168 },
     { viewport: { width: 667, height: 375 }, scenarios: short, shortHeight: 198 },
     { viewport: { width: 844, height: 430 }, scenarios: ['reply-layout-keyboard-boundary'], shortHeight: 319 },
-    { viewport: { width: 1280, height: 900 }, scenarios: ['reply-layout-toolbar-pc-touch'], shortHeight: 319,
+    { viewport: { width: 960, height: 900 }, scenarios: ['reply-layout-toolbar-pc-touch'], shortHeight: 319,
       hasTouch: true, isMobile: false, toolbarOnly: true, toolbarOptions: { keyboardExpected: true, compactExpected: true } },
+    { viewport: { width: 1280, height: 900 }, scenarios: ['reply-layout-toolbar-wide-web'], shortHeight: 319,
+      hasTouch: false, isMobile: false, toolbarOnly: true,
+      toolbarOptions: { keyboardExpected: false, compactExpected: false } },
     { viewport: { width: 1280, height: 900 }, scenarios: ['reply-layout-toolbar-desktop'], shortHeight: 319,
-      query: 'workspace=desktop&client=native&', hasTouch: false, isMobile: false, toolbarOnly: true,
+      native: true, hasTouch: false, isMobile: false, toolbarOnly: true,
       toolbarOptions: { keyboardExpected: false, compactExpected: false } },
   ]) {
    for (const scenario of scenarios) {
@@ -261,7 +264,8 @@ try {
         await row.click();
         await page.waitForURL(url => url.searchParams.get('thread') === thread.id);
       } else {
-        await page.goto(origin + '/?' + query + 'thread=' + thread.id);
+        if (native) await page.addInitScript(() => { window.isTauri = true; });
+        await page.goto(origin + '/?thread=' + thread.id);
       }
       if (shortHeight) await page.addStyleTag({ content: ':root { --safe-left: 44px; --safe-right: 44px; --safe-bottom: 21px; }' });
       const dock = page.locator('.composer-dock');

@@ -239,8 +239,7 @@ async function copy(value: string) {
         <img v-for="(image, index) in userImages" :key="index" :src="mediaUrl(image)" class="result-image" alt="消息图片" loading="lazy" role="button" tabindex="0" aria-label="查看消息图片" aria-haspopup="dialog" />
       </div>
       <button v-if="detailError && deferred" ref="retryButton" class="text-button" type="button" @click="retry++">重新读取完整消息</button>
-      <Transition name="pending-label" mode="out-in"><span v-if="item.pending" :key="item.pendingLabel || '正在发送…'" class="message-pending">{{ item.pendingLabel || '正在发送…' }}</span></Transition>
-      <div v-if="userCopy && !item.pending" class="message-actions"><button type="button" :aria-label="copied ? '已复制消息' : '复制消息'" @keydown.enter="preventRepeatedEnter" @click="copy(userCopy)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><button v-if="quote" type="button" aria-label="引用到草稿" title="引用选中文字或整条消息" @mousedown.prevent @keydown.enter="preventRepeatedEnter" @click="quoteMessage($event, userCopy)"><TextQuote /></button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
+      <div v-if="userCopy" class="message-actions" :inert="item.pending || undefined"><button type="button" :aria-label="copied ? '已复制消息' : '复制消息'" @keydown.enter="preventRepeatedEnter" @click="copy(userCopy)"><CopyDocument />{{ copied ? '已复制' : '' }}</button><button v-if="quote" type="button" aria-label="引用到草稿" title="引用选中文字或整条消息" @mousedown.prevent @keydown.enter="preventRepeatedEnter" @click="quoteMessage($event, userCopy)"><TextQuote /></button><span v-if="copyError" role="alert">{{ copyError }}</span></div>
     </div>
   </article>
   <article v-else-if="item.type === 'agentMessage' || item.type === 'plan'" :tabindex="deferred ? -1 : undefined" :class="['agent-row', { 'agent-progress': item.phase === 'commentary', 'agent-plan': item.type === 'plan' }]">
@@ -321,6 +320,7 @@ article:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 .message-actions button:focus-visible { outline: 2px solid var(--focus); }
 .message-actions svg { width: 16px; height: 16px; }
 .user-bubble .message-actions { justify-content: end; }
+.user-bubble .message-actions[inert] { visibility: hidden; }
 .completion-status { color: var(--muted); font-size: 13px; }
 @media (pointer: coarse) {
   .message-actions { gap: 0; margin: 0 -12px -10px; }
