@@ -16,7 +16,7 @@ const server = http.createServer((request, response) => {
   const json = (body, status = 200) => { response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); response.end(JSON.stringify(body)); };
   if (url.pathname === '/relay/auth/config') return json({ webOrigin: origin, loginOrigin: origin, githubEnabled: true });
   if (url.pathname === '/relay/account') {
-    if (request.method === 'DELETE') signed = false;
+    if (request.method === 'DELETE') { signed = false; response.writeHead(204); return response.end(); }
     return signed ? json({ id: 'synthetic', name: '合成账号', desktops: [] }) : json({}, 401);
   }
   if (url.pathname === '/relay/account/login') return json({ github: 'synthetic', clients });
@@ -52,6 +52,8 @@ try {
       await page.getByRole('link', { name: '使用 GitHub 登录' }).waitFor();
       assert.equal(await page.locator('input[type=password]').count(), 0);
       signed = true;
+      // 模拟离开账号页再完成登录回跳。仅改变片段不会重新加载账号状态。
+      await page.goto('about:blank');
       await page.goto(origin + '/account#authorize=synthetic-flow');
       await page.getByRole('button', { name: '确认登录并开启远程访问' }).waitFor();
       await page.reload();
@@ -66,7 +68,9 @@ try {
       assert.equal(await page.locator('html').evaluate(node => node.hasAttribute('data-desktop-workspace')), !mobile);
       assert.equal(new URL(page.url()).search, '');
       await page.goto(origin + '/account#authorize=synthetic-flow');
-      await page.getByRole('button', { name: '取消', exact: true }).click();
+      const cancel = page.getByRole('button', { name: '取消', exact: true });
+      await cancel.click();
+      await cancel.waitFor({ state: 'detached' });
       assert.equal(cancelled, true);
       await page.getByRole('button', { name: '退出当前设备', exact: true }).click();
       await page.getByRole('link', { name: '使用 GitHub 登录' }).waitFor();

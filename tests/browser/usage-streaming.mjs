@@ -519,7 +519,7 @@ try {
       assert.ok(await sheet.getByRole('button', { name: '关闭设备列表' }).evaluate(button => button === document.activeElement),
         '回到前台自动补读后不抢回已移走的焦点');
       await sheet.getByRole('button', { name: '家里电脑' }).click();
-      await sheet.getByText(/在已配对的手机上打开/).waitFor();
+      await sheet.getByText('请在「家里电脑」的客户端登录账号并开启远程访问。旧账号也可用已配对的手机同步。', { exact: true }).waitFor();
       assert.equal(await sheet.getByRole('button', { name: '本机' }).getAttribute('aria-current'), 'true');
       await page.screenshot({ path: path.join(output, 'chat-switch-computers.png') });
       await page.keyboard.press('Escape');
