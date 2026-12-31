@@ -209,8 +209,11 @@ async function checkSendChoiceRecovery(page, field, hasTouch) {
   await enqueue.click({ delay: 600 });
   assert.ok(await choices.getByRole('menuitem', { name: '加入队列' }).evaluate(focusedMenuItemVisible),
     '长按重新打开发送方式时聚焦首项');
-  if (hasTouch) await immediate.tap();
-  else await immediate.click();
+  await Promise.all([
+    page.waitForResponse(response => response.url() === origin + '/api/threads/' + thread.id + '/messages'
+      && response.request().method() === 'POST' && response.ok()),
+    hasTouch ? immediate.tap() : immediate.click(),
+  ]);
   await page.waitForFunction(() => !document.querySelector('.composer-input')?.innerText.trim());
   const sent = messageCalls().slice(before);
   assert.equal(sent.length, 1);
