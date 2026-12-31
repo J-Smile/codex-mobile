@@ -645,7 +645,7 @@ const draft = computed({
   },
 });
 const modelSelection = computed({
-  get: () => modelDrafts[draftKey.value] || {},
+  get: () => newChat.value ? {} : modelDrafts[draftKey.value] || {},
   set: (value: MessageModel) => {
     if (value.model || value.thinking) modelDrafts[draftKey.value] = value;
     else delete modelDrafts[draftKey.value];
@@ -1660,7 +1660,7 @@ function startNewChat(projectId = '', restoring = false) {
     creationError.value = '';
     projectPickerOpen.value = true;
     if (pickerSource.value) void chooseCreationSource(pickerSource.value);
-    else void loadCreationSources();
+    else void loadCreationSources(true);
     return;
   }
   requestedCreationProject = '';
@@ -1681,17 +1681,25 @@ function readPickerOptions(event: MouseEvent, source?: string) {
   // 当前按钮即将移除。标题不会响应连续的 Enter，也不会唤起软键盘。
   if (event.currentTarget === document.activeElement) projectPickerTitle.value?.focus();
   if (source !== undefined) return chooseCreationSource(source);
+  const automatic = !pickerSource.value;
   pickerSource.value = '';
-  return loadCreationSources();
+  return loadCreationSources(automatic);
 }
 
-async function loadCreationSources() {
+async function loadCreationSources(automatic: boolean) {
+  creationSources.value = [];
   creationRequest?.abort();
   const controller = creationRequest = new AbortController();
   creationLoading.value = true; creationError.value = '';
   try {
     const result = await request<{ threads: DesktopThread[] }>('/api/threads', { signal: controller.signal });
-    if (!controller.signal.aborted) creationSources.value = result.threads;
+    if (controller.signal.aborted) return;
+    creationSources.value = result.threads.filter(thread => !thread.archived && thread.id);
+    if (automatic) {
+      const projectId = requestedCreationProject || filterProjectId.value;
+      const source = creationSources.value.find(thread => projectId && thread.projectId === projectId) ?? creationSources.value[0];
+      if (source) await chooseCreationSource(source.id);
+    }
   } catch (failure) { if (!controller.signal.aborted) creationError.value = (failure as Error).message; }
   finally { if (!controller.signal.aborted) creationLoading.value = false; }
 }
@@ -2583,7 +2591,7 @@ const shortcuts = useComposerShortcuts({
   canRecall: () => !!selectedId.value && !draftImages.value.length && !draftParts.value.contexts.length && !voice.busy.value,
   turns: () => turns.value,
   commands: () => [
-    { id: 'model', label: '模型与思考强度', enabled: !!capabilities.value.modelSelection && composerConnected.value && !sending.value, run: () => modelPicker.value?.review() },
+    { id: 'model', label: '模型与思考强度', enabled: !newChat.value && !!capabilities.value.modelSelection && composerConnected.value && !sending.value, run: () => modelPicker.value?.review() },
     { id: 'permissions', label: '访问权限', enabled: composerConnected.value && !sending.value, run: () => permissionPicker.value?.review() },
     { id: 'context', label: '添加上下文', enabled: canReference.value, run: () => openContext(true) },
     { id: 'plan', label: '切换到规划模式', enabled: canSwitchMode.value, run: () => changeMode('plan') },
@@ -2852,7 +2860,7 @@ function clearSubmittedDraft(sent: ReturnType<typeof captureDraft> & { delegatio
 }
 function submitNewChat(sent: ReturnType<typeof captureDraft>, prompt: string, started?: (id: string) => void) {
   return submissions.createChat(creationSource.value, selectedProjectId.value, {
-    prompt: prompt + sent.annotations, images: sent.images.map(image => image.id), ...sent.selection,
+    prompt: prompt + sent.annotations, images: sent.images.map(image => image.id),
   }, started);
 }
 async function createChat() {
@@ -3282,7 +3290,7 @@ onUnmounted(() => {
             <h2 v-if="desktopWorkspace && selectedId && !workbenchOpen" class="chat-panel-more">更多操作</h2>
             <div v-show="!workbenchOpen" ref="chatActions" class="chat-panel-actions" role="menu" aria-label="对话操作" tabindex="-1" @keydown="!$event.defaultPrevented && menuKeys($event)">
               <button v-if="!desktopWorkspace && selectedId" type="button" role="menuitem" aria-controls="chat-find" @click="findConversation(false, chatMenuTrigger)"><Search />查找当前对话</button>
-              <button type="button" role="menuitem" :disabled="!capabilities.modelSelection || !(newChat ? authenticated : streamStatus === 'connected') || sending" @vue:before-update="preserveChatActionFocus" @click="openConversationSettings"><component :is="desktopWorkspace ? SlidersHorizontal : Setting" />对话设置</button>
+              <button v-if="selectedId" type="button" role="menuitem" :disabled="!capabilities.modelSelection || streamStatus !== 'connected' || sending" @vue:before-update="preserveChatActionFocus" @click="openConversationSettings"><component :is="desktopWorkspace ? SlidersHorizontal : Setting" />对话设置</button>
               <button v-if="selectedId" type="button" role="menuitem" @click="openManagement"><component :is="desktopWorkspace ? SquarePen : EditPen" />管理聊天</button>
               <button v-if="selectedId" type="button" role="menuitem" @click="openUsage(true)"><component :is="desktopWorkspace ? ChartNoAxesColumn : Histogram" />Token 用量<span class="menu-item-detail">此对话</span></button>
               <button v-if="selectedId && capabilities.workbench" ref="workbenchTrigger" type="button" role="menuitem" @click="openWorkbench"><component :is="desktopWorkspace ? PanelRight : Connection" aria-hidden="true" />协作工作台</button>
@@ -3488,12 +3496,12 @@ onUnmounted(() => {
       @status-changed="syncGoalSummary" @after-close="finishGoalClose" />
     <NativeSheet :open="projectPickerOpen" labelledby="project-picker-title" panel-class="settings-modal workspace-sheet"
       @keydown.enter="preventRepeatedFilterEnter" @close="projectPickerOpen = false" @after-close="newChat && restoreComposerFocus()">
-      <div class="modal-heading"><h2 id="project-picker-title" ref="projectPickerTitle" tabindex="-1">{{ pickerSource ? '选择项目' : '选择来源聊天' }}</h2><button type="button" class="icon-button" aria-label="关闭新建选择" @click="projectPickerOpen = false"><Close aria-hidden="true" /></button></div>
+      <div class="modal-heading"><h2 id="project-picker-title" ref="projectPickerTitle" tabindex="-1">{{ !pickerSource && !creationLoading && creationSources.length ? '选择来源聊天' : '选择项目' }}</h2><button type="button" class="icon-button" aria-label="关闭新建选择" @click="projectPickerOpen = false"><Close aria-hidden="true" /></button></div>
       <div v-if="!pickerSource" class="settings-cluster">
-        <p v-if="creationLoading" class="settings-empty muted" role="status">正在读取来源聊天…</p>
+        <p v-if="creationLoading" class="settings-empty muted" role="status">正在读取官方项目…</p>
         <p v-if="creationError" role="alert">{{ creationError }} <button type="button" class="text-button" @click="readPickerOptions">重试</button></p>
         <button v-for="thread in creationSources" :key="thread.id" type="button" class="settings-row settings-action" :disabled="creationLoading" @click="readPickerOptions($event, thread.id)"><span><strong>{{ thread.title || '未命名聊天' }}</strong></span><ArrowRight aria-hidden="true" /></button>
-        <p v-if="!creationSources.length && !creationLoading && !creationError" class="settings-empty muted">暂无来源聊天，请先在官方桌面新建。</p>
+        <p v-if="!creationSources.length && !creationLoading && !creationError" class="settings-empty muted">当前电脑暂无可用聊天，请先在官方 Codex 新建一条聊天。<button type="button" class="text-button" @click="readPickerOptions">重新读取</button></p>
       </div>
       <p v-else-if="creationLoading" class="settings-empty navigation-list-state muted" role="status"><Loading class="is-spin" aria-hidden="true" />正在读取官方项目…</p>
       <div v-else-if="creationError" class="settings-empty"><p class="error-text" role="alert">{{ creationError }}</p><button type="button" class="secondary-button" @click="readPickerOptions($event, pickerSource)">重新读取</button><button type="button" class="text-button" @click="readPickerOptions">改选来源聊天</button></div>
@@ -3509,7 +3517,6 @@ onUnmounted(() => {
             <p v-if="!filterProjects.length" class="settings-empty muted">没有匹配的项目</p>
           </div>
         </template>
-        <button type="button" class="text-button" @click="readPickerOptions">改选来源聊天</button>
       </template>
     </NativeSheet>
     <NativeSheet :open="settingsOpen" labelledby="settings-title" panel-class="settings-modal workspace-sheet app-settings" @close="settingsOpen = false">

@@ -2278,6 +2278,14 @@ try {
     const page = await context.newPage(); page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, ids: ['UI-012', 'UI-042', 'CONTROL-026'], status: 'passed' };
+    const other = { ...thread, id: 'other-chat', title: '另一条未选中聊天' };
+    if (viewport.width === 1440) {
+      await page.route(origin + '/api/threads', route => route.fulfill({ json: { threads: [thread, other], nextCursor: null } }));
+      await page.addInitScript(() => {
+        window.copiedIds = [];
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: async id => window.copiedIds.push(id) } });
+      });
+    }
     try {
       await page.goto(origin + '/?workspace=desktop&client=native&thread=' + thread.id);
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
@@ -2300,7 +2308,16 @@ try {
           await page.locator('.thread-management').waitFor({ state: 'detached' });
           assert.equal(await composer.innerText(), '保留的桌面草稿');
         }
-        assert.ok(!state.calls.some(call => call.query.includes('action=delete')), '右键与取消不发删除请求');
+        await page.locator('.navigation-pane .browser-thread').filter({ hasText: other.title }).click({ button: 'right' });
+        await panel.locator('.management-title').filter({ hasText: other.title }).waitFor();
+        await panel.getByRole('button', { name: '复制对话 ID' }).click();
+        await panel.getByText('已复制对话 ID').waitFor();
+        assert.deepEqual(await page.evaluate(() => window.copiedIds), [other.id]);
+        assert.equal(new URL(page.url()).searchParams.get('thread'), thread.id);
+        await page.keyboard.press('Escape');
+        await page.locator('.thread-management').waitFor({ state: 'detached' });
+        assert.equal(await composer.innerText(), '保留的桌面草稿');
+        assert.ok(!state.calls.some(call => call.path.endsWith('/manage')), '打开、复制或取消不修改聊天');
       }
       if (viewport.width === 880) {
         assert.ok((await page.locator('.navigation-pane .browser-thread').first().boundingBox()).height >= 44);

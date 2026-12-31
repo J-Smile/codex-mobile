@@ -1390,58 +1390,46 @@ async function verifyProjectPickerFocus(page) {
   await page.goto(origin);
   await checkHeldEnter(page.locator('.browser-state').getByRole('button', { name: '新聊天' }), close);
   await checkHeldEnter(page.locator('.navigation-create:enabled'), handle);
-  await page.keyboard.press('Enter');
-
   const projectsUrl = origin + '/api/projects?threadId=' + source.id;
-  await sourceButton.waitFor();
-  await page.route(projectsUrl, fail, { times: 1 });
-  await sourceButton.focus();
-  await page.keyboard.down('Enter');
-  await reload.waitFor();
-  await focused(title);
-  await page.keyboard.down('Enter');
-  await page.keyboard.up('Enter');
-  await focused(title);
-  await tabTo(close, reload);
-  await page.keyboard.press('Enter');
-  await projectButton.waitFor();
-  await focused(title);
-  await tabTo(close, search, projectButton, change);
-
   await page.route(origin + '/api/threads', fail, { times: 1 });
   await page.keyboard.press('Enter');
   const retry = button('重试');
   await retry.waitFor();
-  await focused(title);
-  await tabTo(close, retry);
-
-  // 重试期间用户已移焦，来源列表返回时不再抢回。
+  await retry.focus();
   const ready = Promise.withResolvers();
   await page.route(origin + '/api/threads', async route => {
     await ready.promise;
-    await route.continue();
+    await route.fulfill({ json: { threads: [], nextCursor: null } });
   }, { times: 1 });
   try {
     await page.keyboard.press('Enter');
-    await picker.getByText('正在读取来源聊天…').waitFor();
+    await picker.getByText('正在读取官方项目…').waitFor();
     await focused(title);
     await tabTo(close);
   } finally {
     ready.resolve();
   }
-  await sourceButton.waitFor();
+  await picker.getByText('当前电脑暂无可用聊天', { exact: false }).waitFor();
   await focused(close);
-
-  // 来源按钮没有持焦时，保留原焦点，并从项目错误页改选。
+  assert.equal(await sourceButton.count(), 0);
+  assert.equal(await projectButton.count(), 0);
   await page.route(projectsUrl, fail, { times: 1 });
-  await sourceButton.evaluate(el => el.click());
-  await reload.waitFor();
-  await focused(close);
-  await tabTo(reload, change);
+  await reload.focus();
+  await page.keyboard.press('Enter');
+  await change.waitFor();
+  await focused(title);
+  await tabTo(close, reload, change);
+
+  // 来源失效后可手动改选，正常打开和重试均不要求先选聊天。
   await page.keyboard.press('Enter');
   await sourceButton.waitFor();
   await focused(title);
   await tabTo(close, sourceButton);
+  await page.route(projectsUrl, fail, { times: 1 });
+  await page.keyboard.press('Enter');
+  await reload.waitFor();
+  await focused(title);
+  await tabTo(close, reload);
   await page.keyboard.press('Enter');
   await projectButton.waitFor();
   await focused(title);
@@ -1456,7 +1444,6 @@ async function verifyCreation(page) {
   if (page.viewportSize().width === 402) await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.goto(origin);
   await page.getByRole('button', { name: '新聊天', exact: true }).click();
-  await page.locator('dialog[open]').getByRole('button', { name: source.title }).click();
   await page.locator('dialog[open]').getByRole('button', { name: project.label }).click();
   await page.locator('dialog[open]').waitFor({ state: 'hidden' });
   const input = page.getByRole('textbox', { name: '消息内容' });
@@ -1466,13 +1453,8 @@ async function verifyCreation(page) {
     return !chat.inert && Math.abs(chat.getBoundingClientRect().left - shell.getBoundingClientRect().left) <= 2
       && document.activeElement === chat.querySelector('.composer-input');
   });
-  const options = page.getByRole('button', { name: '模型与思考强度', exact: true });
-  assert.match(await options.innerText(), /桌面默认/);
-  await options.click();
-  await page.locator('#chat-model').selectOption('gpt-6.1-sol');
-  await page.locator('#chat-effort').selectOption('high');
-  await page.getByRole('button', { name: '用于下次发送', exact: true }).click();
-  await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+  await page.locator('.model-button .model-name').filter({ hasText: '桌面默认' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '模型与思考强度' }).count(), 0);
   await page.getByLabel('选择发送的图片').setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: syntheticImage });
   await input.fill('新建发送隔离验证');
   const send = page.getByRole('button', { name: '创建对话并发送' });
@@ -1489,8 +1471,8 @@ async function verifyCreation(page) {
   for (const submitted of scenario.createdInputs) {
     assert.equal(submitted.sourceThreadId, source.id);
     assert.equal(submitted.projectId, project.projectId);
-    assert.equal(submitted.model, 'gpt-6.1-sol');
-    assert.equal(submitted.thinking, 'high');
+    assert.equal('model' in submitted, false);
+    assert.equal('thinking' in submitted, false);
     assert.deepEqual(submitted.images, [imageId]);
   }
   assert.notEqual(scenario.createdInputs[0].requestId, scenario.createdInputs[1].requestId);
@@ -1503,6 +1485,7 @@ async function verifyCreation(page) {
   assert.equal(await page.locator('dialog[open] input[type=radio]').count(), 0);
   await page.getByRole('button', { name: '知道了', exact: true }).click();
   await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+  const options = page.getByRole('button', { name: '模型与思考强度', exact: true });
   assert.ok((await options.boundingBox()).height >= 44);
   const writes = calls.filter(call => call.scenario === scenario.name && call.viewport === scenario.width && call.method === 'POST');
   assert.equal(writes.filter(call => call.path === '/api/threads').length, 2);
@@ -1658,7 +1641,6 @@ async function verifyUpgrade(page) {
 
 async function openSavedCreationDraft(page) {
   await page.locator('.navigation-pane').getByRole('button', { name: '新聊天', exact: true }).click();
-  await page.locator('dialog[open]').getByRole('button', { name: source.title }).click();
   await page.locator('dialog[open]').getByRole('button', { name: project.label }).click();
   await page.locator('dialog[open]').waitFor({ state: 'hidden' });
   const input = page.getByRole('textbox', { name: '消息内容' });
@@ -2156,12 +2138,13 @@ async function verifyFailedFirstTurn(page) {
   scenario.composerModel = { model: 'gpt-6.3-astra', reasoningEffort: 'high' };
   await page.goto(origin);
   await page.getByRole('button', { name: '新聊天', exact: true }).click();
-  await page.locator('dialog[open]').getByRole('button', { name: source.title }).click();
   await page.locator('dialog[open]').getByRole('button', { name: project.label }).click();
   await page.locator('dialog[open]').waitFor({ state: 'hidden' });
   const input = page.getByRole('textbox', { name: '消息内容' });
   await page.locator('.model-button .model-name').filter({ hasText: '6.3 Astra' }).waitFor();
   assert.equal(await page.locator('dialog[open]').count(), 0);
+  await page.locator('.model-button .model-effort').filter({ hasText: '高' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '模型与思考强度' }).count(), 0);
   await input.fill('桌面默认模型的首次请求');
   await page.getByRole('button', { name: '创建对话并发送', exact: true }).click();
   await page.getByRole('heading', { name: '已创建隔离聊天', exact: true }).waitFor();
@@ -2224,7 +2207,6 @@ async function verifyContextReferences(page) {
   if (scenario.referenceCreation) {
     await page.goto(origin);
     await page.getByRole('button', { name: '新聊天', exact: true }).click();
-    await page.locator('dialog[open]').getByRole('button', { name: source.title }).click();
     await page.locator('dialog[open]').getByRole('button', { name: project.label }).click();
     await page.locator('dialog[open]').waitFor({ state: 'hidden' });
   } else await page.goto(origin + '/?thread=' + source.id);
@@ -2252,10 +2234,14 @@ async function verifyContextReferences(page) {
   await verifyDraft();
   await uploadDraftImage(page);
   const model = page.getByRole('button', { name: '模型与思考强度', exact: true });
-  await model.click();
-  await page.locator('#chat-model').selectOption('gpt-6.1-sol');
-  await page.locator('#chat-effort').selectOption('high');
-  await page.getByRole('button', { name: '用于下次发送', exact: true }).click();
+  if (scenario.referenceCreation) {
+    assert.equal(await model.count(), 0);
+  } else {
+    await model.click();
+    await page.locator('#chat-model').selectOption('gpt-6.1-sol');
+    await page.locator('#chat-effort').selectOption('high');
+    await page.getByRole('button', { name: '用于下次发送', exact: true }).click();
+  }
   await page.locator('dialog[open]').waitFor({ state: 'hidden' });
 
   async function selectReference(query, label) {
@@ -2303,8 +2289,10 @@ async function verifyContextReferences(page) {
   await verifyDraft();
   assert.equal(await page.locator('.composer-attachments img').count(), 1);
   await selectReference('review', referencedFile.label);
-  assert.equal(await model.getAttribute('title'), 'gpt-6.1-sol');
-  assert.match(await model.innerText(), /高/);
+  if (!scenario.referenceCreation) {
+    assert.equal(await model.getAttribute('title'), 'gpt-6.1-sol');
+    assert.match(await model.innerText(), /高/);
+  }
   const expectedPrompt = '[参考 \\[聊天\\]](codex://threads/fixture-reference-chat)\n' + referencedFile.mention + '\n\n' + body;
   assert.equal(await page.evaluate(key => JSON.parse(sessionStorage.getItem('codex-mobile-drafts'))[key], target), expectedPrompt,
     '文字引用沿用原草稿格式与持久化入口');
@@ -2334,8 +2322,8 @@ async function verifyContextReferences(page) {
   assert.equal(writes[0].path, scenario.referenceCreation ? '/api/threads' : '/api/threads/' + source.id + '/messages');
   assert.equal(writes[0].input.prompt, expectedPrompt);
   assert.deepEqual(writes[0].input.images, [imageId], '文件聊天引用仅存在于正文，不冒充图片附件');
-  assert.equal(writes[0].input.model, 'gpt-6.1-sol');
-  assert.equal(writes[0].input.thinking, 'high');
+  assert.equal(writes[0].input.model, scenario.referenceCreation ? undefined : 'gpt-6.1-sol');
+  assert.equal(writes[0].input.thinking, scenario.referenceCreation ? undefined : 'high');
   assert.equal(writes[0].contract, '2');
   if (scenario.referenceCreation) {
     assert.equal(writes[0].input.sourceThreadId, source.id);

@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowReactive, shallowRef, useId, watch, watchEffect } from 'vue';
-import { ChatDotRound, Close, Delete, FolderOpened, Loading, Top } from '@element-plus/icons-vue';
+import { ChatDotRound, Close, CopyDocument, Delete, FolderOpened, Loading, Top } from '@element-plus/icons-vue';
 import { request, threadUrl } from '../../api';
 import type { DesktopThread } from '../../types';
+import { copyText } from '../conversation/clipboard';
 import NativeSheet from '../../components/NativeSheet.vue';
 
 const props = defineProps<{ open: boolean; pending?: string; thread: DesktopThread | null; capabilities: Record<string, boolean>; connected: boolean }>();
@@ -44,6 +45,7 @@ const pinned = computed(() => typeof target.value?.pinnedIndex === 'number');
 const pendingActions = shallowReactive(new Map<string, Action>());
 const busy = computed(() => targetId.value === undefined ? null : pendingActions.get(targetId.value));
 const error = ref('');
+const copyStatus = ref('');
 const feedback = ref<HTMLElement>();
 const confirmingDelete = ref(false);
 const deleteButton = ref<HTMLButtonElement>();
@@ -71,7 +73,21 @@ watch(feedback, (element, previous) => {
 }, { flush: 'post' });
 onBeforeUnmount(() => { generation++; });
 
+async function copyThreadId() {
+  const id = targetId.value;
+  if (!id) return;
+  const current = generation;
+  copyStatus.value = '';
+  try {
+    await copyText(id);
+    if (current === generation) copyStatus.value = '已复制对话 ID';
+  } catch {
+    if (current === generation) copyStatus.value = '复制失败，请手动复制：' + id;
+  }
+}
+
 function resetForm() {
+  copyStatus.value = '';
   draft.value = undefined;
   composingTitle.value = false;
   error.value = '';
@@ -148,6 +164,8 @@ async function apply(action: Action) {
         </form>
         <p v-if="pendingText && !archived" class="muted small" role="status">归档或删除前请核对，{{ pendingText }}。</p>
         <div class="thread-actions">
+          <button type="button" class="settings-row settings-action" :disabled="!!busy" @click="copyThreadId"><span><CopyDocument />复制对话 ID</span></button>
+          <p v-if="copyStatus" class="muted small copy-status" role="status">{{ copyStatus }}</p>
           <button v-if="capabilities.threadReadState" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('read')"><span><ChatDotRound />标为未读并返回列表</span><Loading v-if="busy === 'read'" class="is-spin" /></button>
           <button v-if="capabilities.threadPin" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('pin')"><span><Top />{{ pinned ? '取消置顶' : '置顶聊天' }}</span><Loading v-if="busy === 'pin'" class="is-spin" /></button>
           <button v-if="capabilities.threadArchive" type="button" class="settings-row settings-action" :disabled="!connected || !!busy" @click="apply('archive')"><span><FolderOpened />{{ archived ? '恢复聊天' : '归档聊天' }}</span><Loading v-if="busy === 'archive'" class="is-spin" /></button>
@@ -170,6 +188,7 @@ async function apply(action: Action) {
 </template>
 
 <style scoped>
+.copy-status { overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 section :is(button, input, [tabindex]) { scroll-margin-block: 8px max(8px, var(--safe-bottom-visible)); }
 @media (min-height: 451px) {
   section :is(button, input, [tabindex]) { scroll-margin-block-start: 60px; }

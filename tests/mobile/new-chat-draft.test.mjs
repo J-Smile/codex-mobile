@@ -172,7 +172,7 @@ function liveCreationSnapshot() {
   return { thread: { id: 'created-chat', title: '新聊天' }, connection: 'live', turns: [], nextCursor: null, interactions: [] };
 }
 
-test('纯图新建携带图片和明确选择，首轮确认只清理本次提交内容', async t => {
+test('纯图新建忽略旧草稿中的模型与强度，首轮确认只清理本次提交内容', async t => {
   const app = fixture(t, async()=>({threadId:'created-chat',firstTurnAccepted:false}));
   app.capabilities.value.create = true; app.creationSource.value = 'chosen-source';
   app.draft.value = '';
@@ -180,8 +180,8 @@ test('纯图新建携带图片和明确选择，首轮确认只清理本次提�
   await app.createChat();
   assert.equal(app.requests[0].body.prompt, '');
   assert.deepEqual(app.requests[0].body.images, ['a'.repeat(32) + '.png']);
-  assert.equal(app.requests[0].body.model, 'selected-model');
-  assert.equal(app.requests[0].body.thinking, 'high');
+  assert.equal('model' in app.requests[0].body, false);
+  assert.equal('thinking' in app.requests[0].body, false);
   assert.deepEqual(app.cleared, []);
   app.drafts['new:project-a'] = '之后补充的内容';
   app.modelDrafts['new:project-a'] = { model: 'next-model' };

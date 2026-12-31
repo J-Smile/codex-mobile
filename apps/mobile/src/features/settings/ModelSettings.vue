@@ -33,7 +33,7 @@ const connectionEfforts = ref<string[]>([]);
 const composerPermission = ref<string>();
 const customModel = ref(false);
 const fieldsDisabled = computed(() => !loaded.value || loading.value || !props.connected);
-defineExpose({ composerPermission, review: () => { open.value = true; } });
+defineExpose({ composerPermission, review: () => { if (!props.newThread) open.value = true; } });
 const inheritLabel = computed(() => props.newThread ? '桌面默认' : '沿用当前对话');
 const modelName = (value: string) => value.replace(/^gpt-/, '').replace(/(^|[- ])([a-z])/g, (_, prefix, char) => (prefix ? ' ' : '') + char.toUpperCase());
 const effortName = (value: string) => ({ none: '无', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: props.desktop ? 'Max' : '最高', ultra: props.desktop ? 'Ultra' : '超高' }[value] || value);
@@ -219,11 +219,14 @@ function save() {
 </script>
 
 <template>
-  <button v-if="!desktop" type="button" class="model-button" :disabled="!connected || sending" aria-label="模型与思考强度" aria-haspopup="dialog" :aria-expanded="presented" :title="selection.model || currentModel || (newThread ? '桌面默认' : '模型与思考强度')"
+  <span v-if="newThread" class="model-button" role="status" :title="[modelLabel, effortLabel].filter(Boolean).join(' · ')">
+    <span class="model-name">{{ modelLabel }}</span><span v-if="effortLabel" class="model-effort">{{ effortLabel }}</span>
+  </span>
+  <button v-else-if="!desktop" type="button" class="model-button" :disabled="!connected || sending" aria-label="模型与思考强度" aria-haspopup="dialog" :aria-expanded="presented" :title="selection.model || currentModel || (newThread ? '桌面默认' : '模型与思考强度')"
     @click="openSheet">
     <span class="model-name">{{ modelLabel }}</span><span v-if="effortLabel" class="model-effort">{{ effortLabel }}</span><ArrowDown />
   </button>
-  <component :is="desktop ? DesktopComposerPopover : NativeSheet" :open="open"
+  <component v-if="!newThread" :is="desktop ? DesktopComposerPopover : NativeSheet" :open="open"
     v-bind="desktop ? { align: 'end' as const, label: '模型与思考强度' } : { labelledby: 'model-title', panelClass: 'settings-modal' }"
     @open="open = true" @close="open = false" @after-close="presented = false">
     <template #trigger>

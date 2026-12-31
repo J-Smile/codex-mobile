@@ -221,7 +221,7 @@
   .desktop-workspace .composer .composer-toolbar .model-button { height: 36px; }
   .desktop-workspace .composer .composer-toolbar :is(.permission-control, .voice-button, .composer-plus) { border-radius: 8px; }
   .desktop-workspace .composer-toolbar button:not(.send-button, .recording, :disabled):is(:hover, [aria-expanded="true"]) { background: var(--hover); }
-  .desktop-workspace .composer .composer-toolbar .model-button:is(:hover, [aria-expanded="true"]):enabled { background: var(--selected); color: var(--text); }
+  .desktop-workspace .composer .composer-toolbar button.model-button:is(:hover, [aria-expanded="true"]):enabled { background: var(--selected); color: var(--text); }
 }
 .desktop-workspace .activity-toggle, .desktop-workspace .activity-items .tool-card > summary { min-height: 28px; }
 .desktop-workspace .activity-items .agent-row { margin-block: 8px 12px; }
