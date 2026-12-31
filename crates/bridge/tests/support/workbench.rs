@@ -868,6 +868,9 @@ async fn wrong_native_target_stays_unknown_even_when_ledger_entry_is_missing() {
     let attempt = &pending["tasks"][0]["attempts"][0];
     assert_eq!(attempt["dispatch"]["phase"], "unknown");
     assert!(attempt.get("result").is_none());
+    let summary = client.app.workbench_summaries().unwrap();
+    assert_eq!(summary[0]["tasks"][0]["status"], "linked");
+    assert_eq!(summary[0]["tasks"][0]["dispatchPhase"], "unknown");
     assert!(client
         .post(CHAT, pending["revision"].as_u64().unwrap(), dispatch)
         .await
@@ -945,6 +948,9 @@ async fn ambiguous_turns_and_commentary_cannot_become_deliveries() {
     let attempt = &completed["tasks"][0]["attempts"][0];
     assert_eq!(attempt["dispatch"]["phase"], "completed");
     assert!(attempt.get("result").is_none());
+    let summary = client.app.workbench_summaries().unwrap();
+    assert_eq!(summary[0]["tasks"][0]["status"], "linked");
+    assert_eq!(summary[0]["tasks"][0]["dispatchPhase"], "completed");
     let result =
         json!({"id":"final","type":"agentMessage","phase":"final_answer","text":"迟到的交付"});
     db.execute(
@@ -955,5 +961,8 @@ async fn ambiguous_turns_and_commentary_cannot_become_deliveries() {
     .unwrap();
     let done = client.post(CHAT, 7, collect(&dispatch)).await.unwrap();
     assert_eq!(done["tasks"][0]["attempts"][0]["result"], "迟到的交付");
+    let summary = client.app.workbench_summaries().unwrap();
+    assert_eq!(summary[0]["tasks"][0]["status"], "review");
+    assert!(summary[0]["tasks"][0].get("dispatchPhase").is_none());
     assert_eq!(client.peer.count("send_message_to_thread").await, 1);
 }

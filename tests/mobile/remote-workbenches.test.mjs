@@ -136,7 +136,7 @@ test('只筛所选电脑的待验任务，同机刷新归零后可切回全部�
   const all = await refresh([group, other, third]);
   assert.match(all, /aria-pressed="true">全部 4/);
   assert.match(all, /aria-pressed="false">待验收 2/);
-  f.reviewOnly.value = true;
+  f.taskFilter.value = 'review';
   const filtered = await f.render();
   assert.match(filtered, /aria-pressed="true">待验收 2/);
   assert.match(filtered, /第一组.*2 项任务.*等待核收.*第三组.*检查结果/s);
@@ -148,19 +148,85 @@ test('只筛所选电脑的待验任务，同机刷新归零后可切回全部�
   assert.match(empty, /aria-pressed="true">待验收 0/);
   assert.match(empty, /没有待验收的任务/);
   assert.doesNotMatch(empty, /remote-group/);
-  f.reviewOnly.value = false;
+  f.taskFilter.value = 'all';
   assert.match(await f.render(), /已接受.*待回收回复.*已退回/s);
   assert.equal(f.calls.length, 2);
-  f.reviewOnly.value = true;
+  f.taskFilter.value = 'review';
   assert.match(await refresh([third]), /检查结果/);
   f.selected.value = 'c';
   assert.doesNotMatch(await f.render(), /remote-filters|检查结果/);
   assert.match(await refresh([other]), /aria-pressed="true">全部 1/);
-  f.reviewOnly.value = true;
+  f.taskFilter.value = 'review';
   f.props.rows = [device('b'), { ...device('c'), online: false }];
-  assert.equal(f.reviewOnly.value, false);
+  assert.equal(f.taskFilter.value, 'all');
   assert.doesNotMatch(await f.render(), /remote-filters|没有待验收的任务/);
   assert.deepEqual(f.calls.map(call => call.connection.desktop.id), ['b', 'b', 'b', 'c']);
+  assert.ok(f.calls.every(call => call.options.method === 'GET' && call.url === '/api/workbench/summary'));
+});
+
+test('待核对只列送达未知和待回收回复，按组定位，刷新归零不混入待验收', async t => {
+  const f = fixture(t);
+  const group = { threadId: 'one', title: '第一组', cwd: '/demo', revision: 1, tasks: [
+    { id: '1', title: '等验收', status: 'review' },
+    { id: '2', title: '丢失回执', status: 'linked', dispatchPhase: 'unknown' },
+    { id: '3', title: '等回复', status: 'linked', dispatchPhase: 'completed' },
+  ] };
+  const other = { ...group, threadId: 'two', title: '第二组', tasks: [
+    ...['not-dispatched', 'accepted', 'queued', 'running', 'failed', 'interrupted', undefined]
+      .map((dispatchPhase, i) => ({ id: String(i), title: '其他进度', status: 'linked', dispatchPhase })),
+  ] };
+  const third = { ...group, threadId: 'three', title: '第三组', tasks: [group.tasks[1]] };
+  f.selected.value = 'b';
+  const request = f.readSummary();
+  f.calls[0].resolve(Response.json({ groups: [group, other, third] }));
+  await request;
+  const all = await f.render();
+  assert.match(all, /全部 11/);
+  assert.match(all, /待验收 1/);
+  assert.match(all, /aria-pressed="false">待核对 3/);
+  assert.match(all, /1 项待验收.*2 项待核对.*第一组/s);
+  assert.match(all, /1 项待核对.*第三组/s);
+  f.taskFilter.value = 'check';
+  const filtered = await f.render();
+  assert.match(filtered, /aria-pressed="true">待核对 3/);
+  assert.match(filtered, /第一组.*3 项任务.*丢失回执.*派发待核对.*等回复.*待回收回复.*第三组.*丢失回执/s);
+  assert.doesNotMatch(filtered, /等验收|第二组|其他进度/);
+  assert.equal(f.calls.length, 1);
+  const refresh = f.readSummary();
+  f.calls[1].resolve(result('重新核对后'));
+  await refresh;
+  const empty = await f.render();
+  assert.match(empty, /aria-pressed="true">待核对 0/);
+  assert.match(empty, /没有待核对的任务/);
+  assert.doesNotMatch(empty, /remote-group|丢失回执/);
+  f.taskFilter.value = 'review';
+  assert.match(await f.render(), /重新核对后.*设计/s);
+  assert.equal(f.calls.length, 2);
+});
+
+test('待核对遇拒绝时撤下旧结果，手动恢复后只看新记录，换配对清空筛选', async t => {
+  const f = fixture(t);
+  f.selected.value = 'b';
+  const read = async response => {
+    const request = f.readSummary();
+    f.calls.at(-1).resolve(response);
+    await request;
+    return f.render();
+  };
+  const summary = title => Response.json({ groups: [{ threadId: 't', title, cwd: '/demo', revision: 1,
+    tasks: [{ id: '1', title: '核对进度', status: 'linked', dispatchPhase: 'unknown' }] }] });
+  await read(summary('原记录'));
+  f.taskFilter.value = 'check';
+  const denied = await read(new Response(null, { status: 403 }));
+  assert.match(denied, /没有读取权限/);
+  assert.doesNotMatch(denied, /原记录|待核对|核对进度|remote-filters/);
+  const restored = await read(summary('新记录'));
+  assert.match(restored, /aria-pressed="true">待核对 1.*新记录/s);
+  assert.doesNotMatch(restored, /原记录/);
+  f.props.rows = [{ ...device('b'), paired: { id: 'b', publicKey: 'new' } }];
+  assert.doesNotMatch(await f.render(), /新记录|待核对|remote-filters/);
+  assert.equal(f.calls.length, 3);
+  assert.match(await read(result('新配对')), /aria-pressed="true">全部 1/);
   assert.ok(f.calls.every(call => call.options.method === 'GET' && call.url === '/api/workbench/summary'));
 });
 

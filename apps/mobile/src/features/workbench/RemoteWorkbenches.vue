@@ -18,15 +18,22 @@ const choices = computed(() => props.rows
 const selected = ref('');
 const target = computed(() => choices.value.find(row => row.id === selected.value));
 const groups = shallowRef<Group[]>();
-const reviewOnly = ref(false);
+const filterLabels = { all: '全部', review: '待验收', check: '待核对' };
+const taskFilter = ref<keyof typeof filterLabels>('all');
 const groupSummaries = computed(() => (groups.value ?? []).map(group => ({
-  group, reviews: group.tasks.filter(task => task.status === 'review'),
+  group,
+  all: group.tasks,
+  review: group.tasks.filter(task => task.status === 'review'),
+  check: group.tasks.filter(task => task.dispatchPhase === 'unknown' || task.dispatchPhase === 'completed'),
 })));
-const taskCount = computed(() => groupSummaries.value.reduce((total, { group }) => total + group.tasks.length, 0));
-const reviewCount = computed(() => groupSummaries.value.reduce((total, { reviews }) => total + reviews.length, 0));
-const visibleGroups = computed(() => reviewOnly.value
-  ? groupSummaries.value.filter(({ reviews }) => reviews.length)
-  : groupSummaries.value);
+const counts = computed(() => groupSummaries.value.reduce((total, summary) => {
+  total.all += summary.all.length;
+  total.review += summary.review.length;
+  total.check += summary.check.length;
+  return total;
+}, { all: 0, review: 0, check: 0 }));
+const visibleGroups = computed(() => taskFilter.value === 'all' ? groupSummaries.value
+  : groupSummaries.value.filter(summary => summary[taskFilter.value].length));
 const error = ref('');
 const pending = shallowRef<AbortController>();
 
@@ -34,7 +41,7 @@ function clearSummary() {
   pending.value?.abort();
   pending.value = undefined;
   groups.value = undefined;
-  reviewOnly.value = false;
+  taskFilter.value = 'all';
   error.value = '';
 }
 
@@ -115,18 +122,22 @@ async function readSummary() {
     <p v-else-if="error" role="alert">{{ error }}</p>
     <p v-else-if="groups?.length === 0" role="status">没有可查看的已启用工作台。</p>
     <div v-if="groups?.length" class="remote-filters" role="group" aria-label="筛选所选电脑的任务">
-      <button type="button" :aria-pressed="!reviewOnly" @click="reviewOnly = false">全部 {{ taskCount }}</button>
-      <button type="button" :aria-pressed="reviewOnly" @click="reviewOnly = true">待验收 {{ reviewCount }}</button>
+      <button v-for="(label, key) in filterLabels" :key="key" type="button"
+        :aria-pressed="taskFilter === key" @click="taskFilter = key">{{ label }} {{ counts[key] }}</button>
     </div>
-    <p v-if="groups?.length && reviewOnly && !reviewCount && !pending" role="status">这台电脑没有待验收的任务。</p>
-    <details v-for="{ group, reviews } in visibleGroups" :key="group.threadId" class="remote-group" :open="reviewOnly">
+    <p v-if="groups?.length && taskFilter !== 'all' && !counts[taskFilter] && !pending" role="status">
+      这台电脑没有{{ filterLabels[taskFilter] }}的任务。
+    </p>
+    <details v-for="summary in visibleGroups" :key="taskFilter + ':' + summary.group.threadId"
+      class="remote-group" :open="taskFilter !== 'all'">
       <summary>
-        <span v-if="reviews.length" class="review">{{ reviews.length }} 项待验收</span>
-        {{ group.title || '未命名对话' }}
-        <span class="remote-note">{{ group.cwd }} · 版本 {{ group.revision }} · {{ group.tasks.length }} 项任务</span>
+        <span v-if="taskFilter !== 'check' && summary.review.length" class="review">{{ summary.review.length }} 项待验收</span>
+        <span v-if="taskFilter !== 'review' && summary.check.length" class="review">{{ summary.check.length }} 项待核对</span>
+        {{ summary.group.title || '未命名对话' }}
+        <span class="remote-note">{{ summary.group.cwd }} · 版本 {{ summary.group.revision }} · {{ summary.all.length }} 项任务</span>
       </summary>
-      <ul v-if="group.tasks.length">
-        <li v-for="task in reviewOnly ? reviews : group.tasks" :key="task.id">
+      <ul v-if="summary[taskFilter].length">
+        <li v-for="task in summary[taskFilter]" :key="task.id">
           <span>{{ task.title }}</span>
           <span :class="{ review: task.status === 'review' }">{{ task.dispatchPhase ? dispatchLabels[task.dispatchPhase] : states[task.status] }}</span>
         </li>
@@ -147,7 +158,7 @@ button[aria-disabled="true"] { cursor: default; color: var(--muted); }
 p { margin: 6px 0; }
 [role="alert"] { color: var(--error); }
 .remote-note, li span + span { display: block; font-size: 13px; color: var(--muted); font-weight: 400; }
-.remote-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin-block: 8px; }
+.remote-filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; margin-block: 8px; }
 .remote-filters button {
   padding: 4px; border: 0; border-radius: 10px; background: transparent;
   color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums;
