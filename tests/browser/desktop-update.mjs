@@ -123,6 +123,13 @@ function installDesktopFixture() {
       return structuredClone(status);
     }
     if (command === 'revoke_relay_phone') { status.relay.phones = status.relay.phones.filter(phone => phone.id !== args.phone); return structuredClone(status); }
+    if (command === 'begin_relay_login') return { url: 'https://login.example/account#authorize=synthetic-login' };
+    if (command === 'poll_relay_login') {
+      if (fixture.loginApproved) status.relay.state = 'online';
+      return !!fixture.loginApproved;
+    }
+    if (command === 'cancel_relay_login') return null;
+    if (command === 'logout_relay_account') { status.relay.state = 'unlinked'; return null; }
     if (command === 'start_service') {
       status.service = { running: true, error: null };
       status.sync = { state: 'connecting', message: '正在连接 Codex…' };
@@ -2513,6 +2520,38 @@ try {
   assert.equal(await settings.evaluate(() => window.updateFixture.calls.includes('retry_sync')), false);
   results.push({ id: 'HOST-065', scenario: 'manual-reminder-restores-button-or-summary-after-connection-recovery', status: 'passed' });
   await settingsContext.close();
+
+  const loginContext = await desktopContext();
+  const login = await loginContext.newPage();
+  login.setDefaultTimeout(10_000);
+  login.on('pageerror', error => errors.push(error.message));
+  await login.clock.install();
+  await login.goto(origin);
+  await login.waitForFunction(() => window.updateFixture.calls.includes('open_workspace'));
+  await login.evaluate(() => {
+    window.updateFixture.status.relay = { state: 'unlinked', url: 'https://codex.example', name: '合成电脑', linkExpiresAt: null, phones: [] };
+    window.dispatchEvent(new CustomEvent('codex-desktop-navigation', { detail: { source: 'workspace-local', action: 'settings' } }));
+  });
+  await login.locator('#connection-page').waitFor();
+  await login.clock.runFor(2500);
+  await login.locator('#login-account').click();
+  await login.locator('#account-login-qr').waitFor();
+  assert.equal(await login.locator('#login-account').isDisabled(), true);
+  await login.locator('#cancel-account-login').click();
+  await login.locator('#account-login-qr').waitFor({ state: 'hidden' });
+  await login.locator('#login-account').click();
+  await login.evaluate(() => { window.updateFixture.failure = 'poll_relay_login'; });
+  await login.clock.runFor(2100);
+  assert.match(await login.locator('#account-login-state').innerText(), /可取消后重新登录/);
+  await login.evaluate(() => { window.updateFixture.loginApproved = true; });
+  await login.clock.runFor(2100);
+  await login.getByText('已登录，可从聊天中的电脑名称切换电脑。', { exact: true }).waitFor();
+  await login.locator('#logout-account').click();
+  await login.getByText('已退出账号。本机聊天和文件保留。', { exact: true }).waitFor();
+  assert.equal(await login.locator('#logout-account').isVisible(), false);
+  assert.equal(await login.evaluate(() => window.updateFixture.calls.filter(call => call === 'cancel_relay_login').length), 1);
+  results.push({ id: 'AUTH-GH-003', scenario: 'desktop-login-cancel-retry-return-logout', status: 'passed' });
+  await loginContext.close();
 
   assert.deepEqual(errors, [], '桌面更新页面不能产生未处理异常');
 } catch (error) {

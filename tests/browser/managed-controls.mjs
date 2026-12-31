@@ -1,3 +1,4 @@
+import { emulateDesktopHost } from './workspace-host.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -1322,7 +1323,7 @@ try {
     state = { calls: [], streams: new Map(), turns: [], interactions: [], queue: { revision: 'empty', messages: [] } };
     const context = await browser.newContext({ viewport, hasTouch: true, isMobile: viewport.width < 900, serviceWorkers: 'block', reducedMotion: 'reduce' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-    const page = await context.newPage(); page.setDefaultTimeout(12000);
+    const page = await context.newPage(); await emulateDesktopHost(page); page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, native, ids: ['MANAGED-003', 'MANAGED-004', 'MANAGED-005', 'MANAGED-006', ...(native ? ['CONTROL-014'] : [])], status: 'passed' };
     try {
@@ -2229,7 +2230,7 @@ try {
     state = { calls: [], streams: new Map(), turns: [], interactions: [], queue: { revision: 'empty', messages: [] }, queueError: queueFailure };
     const context = await browser.newContext({ viewport, hasTouch: true, isMobile: viewport.width < 900, serviceWorkers: 'block', reducedMotion: 'reduce' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-    const page = await context.newPage(); page.setDefaultTimeout(12000);
+    const page = await context.newPage(); await emulateDesktopHost(page); page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, native: true, ids: ['CONTROL-024'], status: 'passed' };
     try {
@@ -2285,7 +2286,7 @@ try {
       queue: { revision: 'desktop', messages: [{ id: 'desktop-first', prompt, status: 'queued', attachmentCount: queuedImages.length, images: queuedImages }, { id: 'desktop-second', prompt: '第二条待执行消息', status: 'queued' }] } };
     const context = await browser.newContext({ viewport, colorScheme, hasTouch: viewport.width === 880, serviceWorkers: 'block', reducedMotion: 'reduce' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-    const page = await context.newPage(); page.setDefaultTimeout(12000);
+    const page = await context.newPage(); await emulateDesktopHost(page); page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, ids: ['UI-012', 'UI-042', 'CONTROL-026'], status: 'passed' };
     const other = { ...thread, id: 'other-chat', title: '另一条未选中聊天' };
@@ -2595,7 +2596,7 @@ try {
       queue: { revision: 'question-reply', messages: [{ id: 'question-reply-row', prompt, status: 'queued' }] } };
     const context = await browser.newContext({ viewport, isMobile: !desktop, hasTouch: !desktop, serviceWorkers: 'block', reducedMotion: 'reduce' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-    const page = await context.newPage(); page.setDefaultTimeout(12000);
+    const page = await context.newPage(); await emulateDesktopHost(page); page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, desktop, ids: ['READ-067'], status: 'passed' };
     try {
@@ -2637,7 +2638,7 @@ try {
     state = { calls: [], streams: new Map(), interactions: [], turns: [{ id: 'question-turn', status: 'inProgress', items: [{ id: 'intro', type: 'agentMessage', text: '已完成检查，请选择接下来要处理的内容。' }] }], queue: { revision: 'question-empty', messages: [] } };
     const context = await browser.newContext({ viewport, colorScheme, isMobile: !desktop, hasTouch: !desktop, serviceWorkers: 'block', reducedMotion: 'reduce' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-    const page = await context.newPage(); page.setDefaultTimeout(12000);
+    const page = await context.newPage(); await emulateDesktopHost(page); page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, desktop, ids: ['INTERACT-013'], status: 'passed' };
     try {
@@ -2739,7 +2740,7 @@ try {
     const context = await browser.newContext({ viewport, isMobile: mobile, hasTouch: mobile,
       colorScheme: desktop ? 'dark' : 'light', serviceWorkers: 'block', reducedMotion: 'reduce' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-    const page = await context.newPage(); page.setDefaultTimeout(12000);
+    const page = await context.newPage(); await emulateDesktopHost(page); page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, desktop, entry, ids: ['DETAIL-STATE-001'], status: 'passed' };
     if (entry === 'desktop') await page.addInitScript(() => { window.isTauri = true; });
@@ -3244,7 +3245,7 @@ try {
     const context = await browser.newContext({ viewport, isMobile: !desktop, hasTouch: !desktop,
       colorScheme: desktop ? 'dark' : 'light', serviceWorkers: 'block', reducedMotion: 'reduce' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-    const page = await context.newPage(); page.setDefaultTimeout(12000);
+    const page = await context.newPage(); await emulateDesktopHost(page); page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, desktop, ids: ['DETAIL-PLAN-FORM-001'], status: 'passed' };
     try {

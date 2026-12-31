@@ -8,6 +8,7 @@ defineProps<{
   status: string;
   online: boolean;
   paired: boolean;
+  legacyPairing?: boolean;
   latency?: number | null;
   current?: boolean;
   disabled?: boolean;
@@ -53,7 +54,7 @@ function navigateChoices(event: KeyboardEvent) {
           <strong>{{ name }}</strong>
           <span :id="statusId" class="relay-device-status">
             <span class="relay-device-presence"><span class="connection-dot" :class="{ online }" aria-hidden="true"></span>{{ status }}</span>
-            <span v-if="!paired" class="relay-device-unpaired">{{ desktopWorkspace ? '待手机同步' : '待配对' }}</span>
+            <span v-if="!paired" class="relay-device-unpaired">未开启远程访问</span>
             <span v-else-if="online && accessState === 'checking'" class="relay-device-latency">正在同步互访</span>
             <span v-else-if="online && accessState === 'failed'" class="relay-device-unpaired">互访待重试</span>
             <span v-else-if="online && desktopWorkspace !== 'host'" class="relay-device-latency"
@@ -68,13 +69,13 @@ function navigateChoices(event: KeyboardEvent) {
         :aria-label="'移除 ' + name" :aria-expanded="!!confirmRemoval" :aria-controls="removalId"
         @keydown.enter="preventRepeatedEnter" @click="$emit('toggleRemoval', $event)"><Close /></button>
     </div>
-    <p v-if="showSyncHint" :id="statusId + '-hint'" class="relay-device-hint" role="status">在已配对的手机上打开 Codex Mobile，保持「{{ name }}」在线即可同步。</p>
+    <p v-if="showSyncHint" :id="statusId + '-hint'" class="relay-device-hint" role="status">请在「{{ name }}」的客户端登录账号并开启远程访问。旧账号也可用已配对的手机同步。</p>
     <div v-if="confirmRemoval && !desktopWorkspace" :id="removalId" class="relay-remove">
-      <p class="muted">从云账号移除「{{ name }}」后，所有客户端都将断开这台电脑，它也不能再访问账号中的其他电脑。再次访问时需要重新扫码绑定。电脑上的聊天和文件保留。</p>
+      <p class="muted">从云账号移除「{{ name }}」后，所有客户端都将断开这台电脑，它也不能再访问账号中的其他电脑。再次访问时需要在电脑端重新登录。电脑上的聊天和文件保留。</p>
       <button type="button" class="text-button relay-confirm-removal" :disabled="disabled" :aria-busy="removing === 'account'" @click="$emit('removeAccount')">
         {{ removing === 'account' ? '正在移除…' : '从云账号移除' }}
       </button>
-      <button v-if="paired" type="button" class="text-button" :disabled="disabled" :aria-busy="removing === 'phone'" @click="$emit('forget')">
+      <button v-if="paired && legacyPairing !== false" type="button" class="text-button" :disabled="disabled" :aria-busy="removing === 'phone'" @click="$emit('forget')">
         {{ removing === 'phone' ? '正在移除此手机配对…' : '仅移除此手机配对' }}
       </button>
       <button type="button" class="text-button" :disabled="disabled" @click="$emit('cancelRemoval')">取消</button>

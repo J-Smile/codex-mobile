@@ -113,7 +113,7 @@ function choose(computer: Computer) {
         :paired="row.paired" :current="row.id === current" :latency="row.latency"
         :show-sync-hint="row.id === waiting && !row.paired" @select="choose(row)" />
     </div>
-    <p v-if="!choices.length && !error && !message" class="note muted" role="status">{{ loading ? '正在读取电脑列表…' : '暂无其他电脑。用手机绑定后会显示在这里。' }}</p>
+    <p v-if="!choices.length && !error && !message" class="note muted" role="status">{{ loading ? '正在读取电脑列表…' : '暂无其他电脑。在其他电脑登录同一账号后会显示在这里。' }}</p>
   </NativeSheet>
 </template>
 

@@ -1,6 +1,7 @@
 mod accounts;
 mod desktop_approval;
 mod desktop_link;
+mod login;
 mod passkeys;
 mod workspace;
 
@@ -19,6 +20,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::{Stream, StreamExt};
+pub use login::LoginConfig;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{hash_map::Entry, HashMap},
@@ -54,6 +56,7 @@ struct Relay {
     passkeys: Option<Arc<passkeys::Passkeys>>,
     approvals: desktop_approval::Approvals,
     desktop_links: desktop_link::DesktopLinks,
+    login: Arc<login::Login>,
     online: OnlineDesktops,
     account_changes: broadcast::Sender<AccountChange>,
 }
@@ -191,10 +194,10 @@ impl Relay {
     }
 
     fn mobile_allowed(&self, headers: &HeaderMap) -> bool {
-        headers
+        let origin = headers
             .get(header::ORIGIN)
-            .and_then(|origin| origin.to_str().ok())
-            == Some(&self.origin)
+            .and_then(|origin| origin.to_str().ok());
+        origin == Some(&self.origin) || origin == Some(self.login.config.origin.as_str())
     }
 
     fn mobile_session(&self, key: SessionKey) -> Result<(Account, u64), StatusCode> {
@@ -467,8 +470,9 @@ async fn logout(
         return Err(StatusCode::FORBIDDEN);
     }
     if let Some(key) = session_key(&headers) {
-        relay.accounts.logout(key).map_err(database_error)?;
-        relay.close_session(key);
+        for key in relay.accounts.logout_client(key).map_err(database_error)? {
+            relay.close_session(key);
+        }
     }
     Ok((
         [(header::SET_COOKIE, secure_cookie(ACCOUNT_COOKIE, "", 0))],
@@ -595,7 +599,7 @@ impl MobileSessions {
         if self.active.len() + self.pending.len() >= MAX_SESSIONS {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
-        if source.is_none() {
+        if source.is_none() && !headers.contains_key("x-codex-client-key") {
             return Ok(None);
         }
         let peer = headers
@@ -663,7 +667,8 @@ fn open_mobile(
     let key = session_key(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let (account, _) = relay.mobile_session(key)?;
     let source_desktop = relay.accounts.device_session(key).map_err(database_error)?;
-    if source_desktop.is_some()
+    let account_access = source_desktop.is_some() || headers.contains_key("x-codex-client-key");
+    if account_access
         && !relay
             .accounts
             .has_device_access(&account.id, &id)
@@ -672,7 +677,7 @@ fn open_mobile(
         return Err(StatusCode::FORBIDDEN);
     }
     let desktop = relay.desktop(&(account.id, id))?;
-    if source_desktop.is_some() && !desktop.workspace {
+    if account_access && !desktop.workspace {
         return Err(StatusCode::CONFLICT);
     }
     let (session, close, remaining, receiver, closed) = {
@@ -886,10 +891,16 @@ async fn desktop_close(
 }
 
 pub fn router(origin: String, accounts: Accounts) -> Router {
+    let login = LoginConfig::disabled(origin.clone());
+    router_with_login(origin, accounts, login)
+}
+
+pub fn router_with_login(origin: String, accounts: Accounts, login_config: LoginConfig) -> Router {
     let relay = Relay {
         passkeys: passkeys::Passkeys::new(&origin).map(Arc::new),
         approvals: Default::default(),
         desktop_links: Default::default(),
+        login: Arc::new(login::Login::new(login_config)),
         origin: origin.into(),
         accounts: Arc::new(accounts),
         online: Arc::default(),
@@ -901,6 +912,7 @@ pub fn router(origin: String, accounts: Accounts) -> Router {
             get(get_account).post(login).delete(logout),
         )
         .merge(passkeys::routes())
+        .merge(login::routes())
         .route("/relay/account/events", get(account_events))
         .route("/relay/account/desktops/{id}", delete(remove_desktop))
         .merge(desktop_approval::routes())

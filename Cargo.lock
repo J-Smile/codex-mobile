@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "codex-mobile-bridge"
-version = "0.14.2"
+version = "0.15.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -932,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "codex-mobile-desktop"
-version = "0.14.2"
+version = "0.15.0"
 dependencies = [
  "codex-mobile-bridge",
  "serde",
@@ -947,12 +947,13 @@ dependencies = [
 
 [[package]]
 name = "codex-mobile-relay"
-version = "0.14.2"
+version = "0.15.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "futures-util",
  "rand 0.9.5",
+ "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",
@@ -960,6 +961,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "url",
  "uuid",
  "webauthn-rs",
  "webauthn-rs-proto",

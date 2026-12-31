@@ -6,6 +6,8 @@ use std::{path::Path, sync::Mutex, time::Duration};
 use uuid::Uuid;
 use webauthn_rs::prelude::{AuthenticationResult, CredentialID, Passkey};
 
+mod login;
+
 pub struct Accounts(Mutex<Connection>);
 
 #[derive(Serialize)]
@@ -47,6 +49,10 @@ fn issue_session(
     db.execute(
         "INSERT INTO sessions(key, account_id, expires) VALUES (?1, ?2, unixepoch() + ?3)",
         params![key, account_id, SESSION_SECONDS],
+    )?;
+    db.execute(
+        "INSERT INTO session_clients(key, client_id, label, created) VALUES (?1, ?2, '浏览器', unixepoch())",
+        params![key, Uuid::new_v4().simple().to_string()],
     )?;
     Ok(())
 }
@@ -130,6 +136,7 @@ impl Accounts {
                 FOREIGN KEY(account_id, desktop_id) REFERENCES device_access(account_id, desktop_id) ON DELETE CASCADE
              );",
         )?;
+        login::migrate(&db)?;
         Ok(Self(Mutex::new(db)))
     }
 

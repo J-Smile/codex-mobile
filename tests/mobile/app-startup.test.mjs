@@ -28,6 +28,9 @@ function bootstrap(url, session, cloud = false, secure = true) {
   const calls = [], imports = [], failures = [];
   const bindings = {
     desktopClient: false,
+    readLoginConfig: async () => undefined,
+    restoreLoginDestination() {},
+    history: { state: {}, replaceState() {} },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
     document: { documentElement: { dataset: { theme: 'light' }, toggleAttribute() {}, classList: { toggle() {} } } }, location: new URL(url),
     relayMode: () => cloud, navigator: { serviceWorker: {} },
@@ -78,7 +81,8 @@ test('云网页并行读取一次账号和页面，不在配对前访问桌面 A
   const account = Promise.resolve({ id: 'test', desktops: [] });
   const boot = bootstrap('https://fixture.invalid/', account, true);
   assert.deepEqual(boot.calls, ['/relay/account']);
-  assert.deepEqual(boot.imports, ['./features/relay/RelayHome.vue', 'vue']);
+  await new Promise(setImmediate);
+  assert.deepEqual(boot.imports, ['vue', './features/relay/RelayHome.vue']);
   boot.showPage();
   assert.equal((await boot.mounted).props.initialAccount, account);
   assert.deepEqual(bootstrap('http://fixture.invalid/', undefined, true, false).calls, []);
@@ -105,7 +109,8 @@ test('首次连接复用预取会话，聊天和目录无需等待未决操作',
   const operations = Promise.withResolvers();
   const boot = bootstrap('https://fixture.invalid/?thread=chat&project=project', session.promise);
   assert.deepEqual(boot.calls, ['/api/session']);
-  assert.deepEqual(boot.imports, ['./App.vue', 'vue']);
+  await new Promise(setImmediate);
+  assert.deepEqual(boot.imports, ['vue', './App.vue']);
   boot.showPage();
   const mounted = await boot.mounted;
   assert.equal(mounted.props.initialSession, session.promise);
