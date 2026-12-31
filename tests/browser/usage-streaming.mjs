@@ -674,6 +674,8 @@ try {
       const element = document.querySelector('.conversation-scroll');
       return element.scrollTop > 0 && element.scrollHeight - element.clientHeight - element.scrollTop <= 1;
     });
+    // 首次到底后仍有正文排版和跟随帧，等它们落位再模拟上翻。
+    await nextFrame(page);
     // 让原行跨过视口顶边，避免把相邻行或整轮误当作返回目标。
     const offset = () => original.evaluate(row => row.getBoundingClientRect().top - row.closest('.conversation-scroll').getBoundingClientRect().top);
     const withinTurn = () => original.evaluate(row => row.getBoundingClientRect().top - row.closest('[data-history-turn]').getBoundingClientRect().top);
