@@ -182,6 +182,8 @@ function show(next: Page, selected?: Task) {
   if (!stale.value) error.value = '';
   void nextTick(() => {
     if (alert.value) return focusPanel(alert.value);
+    // 概览刷新后保留仍在面板内的焦点，控件消失时才回到标题。
+    if (next === 'overview' && previous === 'overview' && panel.value?.contains(panel.value.ownerDocument.activeElement)) return;
     if (next === 'overview' && previous !== 'overview') {
       // 验收后任务可能移出当前筛选，留在筛选入口，不跳到另一项的操作按钮。
       const selector = selected ? '.current-task > summary' : `[data-entry="${previous}"]`;
@@ -275,7 +277,7 @@ function submit(decision?: 'accept' | 'return') {
       <header class="modal-heading">
         <button v-if="page !== 'overview'" type="button" class="icon-button" aria-label="返回工作台" :disabled="busy" @click="show('overview', task)"><ArrowLeft /></button>
         <h2 :id="titleId" ref="heading" tabindex="-1">{{ pages[page] }}</h2>
-        <button v-if="page === 'overview' && group && !stale" type="button" class="icon-button" aria-label="刷新工作台" :disabled="busy" @click="sync()"><Refresh /></button>
+        <button v-if="page === 'overview' && group && !stale" type="button" class="icon-button" aria-label="刷新工作台" :aria-disabled="busy" @click="sync()"><Refresh /></button>
         <button type="button" class="icon-button" aria-label="关闭协作工作台" @click="close"><Close /></button>
       </header>
       <p class="note">{{ desktopName || '当前电脑' }} · {{ canDispatch ? '仅确认派发后发送消息。' : '手动登记，不会向对话发送消息。' }}</p>
@@ -510,6 +512,7 @@ function submit(decision?: 'accept' | 'return') {
 .workbench [role="alert"] { color: var(--error); }
 .workbench :is([role="alert"], summary, button, a, input, select, textarea) { scroll-margin-block: 60px 16px; }
 .workbench a, .workbench .text-button { color: var(--signal); }
+.workbench .icon-button[aria-disabled="true"] { cursor: default; opacity: .4; transform: none; }
 .workbench .text-button { font-size: inherit; min-height: 44px; padding-inline: 4px; }
 .section-heading, .review-actions { display: flex; align-items: center; gap: 8px; justify-content: space-between; flex-wrap: wrap; }
 .section-heading { border-top: 1px solid var(--border); padding-top: 8px; }

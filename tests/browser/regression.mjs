@@ -556,8 +556,36 @@ async function verifyWorkbench(page) {
   await panel.getByRole('status').getByRole('link').filter({ hasText: referencedChat.id }).waitFor();
   assert.equal(await panel.getByRole('button', { name: /启用协作|停用协作|登记任务|更换主对话/ }).count(), 0);
   assert.ok(await otherTask.isVisible());
+  const refresh = panel.getByRole('button', { name: '刷新工作台' });
+  const close = panel.getByRole('button', { name: '关闭协作工作台' });
+  const url = origin + '/api/workbench?threadId=' + source.id;
+  for (const next of [refresh, close]) {
+    // 第二次在等待中移焦，同时模拟另一端更新了记录。
+    const resume = Promise.withResolvers();
+    await page.route(url, async route => {
+      await resume.promise;
+      await route.continue();
+    }, { times: 1 });
+    await refresh.focus();
+    const [pending] = await Promise.all([page.waitForRequest(url), page.keyboard.press('Enter')]);
+    try {
+      assert.ok(await refresh.isDisabled());
+      assert.ok(await refresh.evaluate(button => button === document.activeElement));
+      await page.keyboard.press('Enter');
+      await refresh.evaluate(button => button.click());
+      if (next === close) {
+        scenario.group.revision++;
+        await close.focus();
+      }
+    } finally {
+      resume.resolve();
+    }
+    await pending.response();
+    await page.locator('.workbench[aria-busy=false]').waitFor();
+    assert.ok(await next.evaluate(button => button === document.activeElement));
+  }
   scenario.denyWorkbench = 'GET';
-  await panel.getByRole('button', { name: '刷新工作台' }).click();
+  await refresh.click();
   await denied.waitFor();
   assert.equal(await otherTask.count(), 0);
   assert.equal(await panel.getByRole('link').count(), 0);
@@ -565,7 +593,7 @@ async function verifyWorkbench(page) {
   await otherTask.waitFor();
   assert.equal(await panel.getByRole('button', { name: '登记任务' }).count(), 0);
   assert.ok(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1), '工作台内容不横向溢出');
-  await panel.getByRole('button', { name: '关闭协作工作台' }).click();
+  await close.click();
   await panel.waitFor({ state: 'hidden' });
   assert.equal(await draft.innerText(), '协作前保留的草稿');
   const actions = calls.slice(start).filter(call => call.path === '/api/workbench');
@@ -580,6 +608,8 @@ async function verifyWorkbench(page) {
     { threadId: source.id, revision: 8, action: 'handoff', targetThreadId: referencedChat.id, sourceIds: ['s1'] },
     '?threadId=' + source.id,
     { threadId: source.id, revision: 8, action: 'handoff', targetThreadId: referencedChat.id, sourceIds: ['s1'] },
+    '?threadId=' + source.id,
+    '?threadId=' + source.id,
     '?threadId=' + source.id,
     '?threadId=' + source.id,
   ], '冲突后只刷新，下一次手动操作使用最新版本');
