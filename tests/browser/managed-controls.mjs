@@ -27,8 +27,14 @@ function snapshot(id = thread.id) {
     interactions: state.interactions, queue: state.queue, queueError: state.queueError ?? null, nextCursor: null, connection: 'live', syncMode: state.syncMode, firstTurnPending: !!state.creatingGoal,
     capabilities: state.creatingGoal ? {...capabilities, goals:false, send:false} : capabilities };
 }
+function streamEvent(id) {
+  // 断线期间会自动补订阅，只有下一次正常发布才能恢复在线快照。
+  if (id === thread.id && state.recoveryEvent) return state.recoveryEvent;
+  return 'event: snapshot\ndata: ' + JSON.stringify(snapshot(id)) + '\n\n';
+}
 function publish() {
-  for (const [stream, id] of state.streams) stream.write('event: snapshot\ndata: ' + JSON.stringify(snapshot(id)) + '\n\n');
+  state.recoveryEvent = undefined;
+  for (const [stream, id] of state.streams) stream.write(streamEvent(id));
 }
 
 function focusedAndReachable(element) {
@@ -1106,7 +1112,8 @@ async function checkRequestRecovery(page) {
   await answer.fill('只保留在手机中的答案');
   const previousButton = await page.locator('.interaction-submit').elementHandle();
   function event(name, data) {
-    for (const stream of state.streams.keys()) stream.write('event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n');
+    state.recoveryEvent = 'event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n';
+    for (const [stream, id] of state.streams) if (id === thread.id) stream.write(state.recoveryEvent);
   }
   event('desktop-error', { message: '合成断线' });
   const waiting = page.locator('.pending-interaction [role="status"]');
@@ -1228,7 +1235,7 @@ const server = http.createServer(async (request, response) => {
     if (url.pathname.endsWith('/events')) {
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       const id = url.pathname.split('/')[3]; state.streams.set(response, id);
-      response.write('event: snapshot\ndata: ' + JSON.stringify(snapshot(id)) + '\n\n');
+      response.write(streamEvent(id));
       response.on('close', () => state.streams.delete(response)); return;
     }
     if (url.pathname.endsWith('/history')) return json(snapshot());
