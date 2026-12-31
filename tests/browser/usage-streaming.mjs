@@ -175,7 +175,8 @@ async function checkReplyBeforeDetail(viewport, desktop, failFirst) {
 
   const copy = row.getByRole('button', { name: '复制回复', exact: true });
   const quote = row.getByRole('button', { name: '引用到草稿', exact: true });
-  const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+  // Windows 剪贴板会把 LF 转成 CRLF。统一换行后仍逐字比较完整正文。
+  const clipboard = () => page.evaluate(async () => (await navigator.clipboard.readText()).replaceAll('\r\n', '\n'));
   const quoted = text => '\n\n> 回复 · 轮次 ' + turn.id + ' · 记录 ' + item.id + '\n> ' + text.replaceAll('\n', '\n> ') + '\n\n';
   const complete = full + item.deferredText.tail;
   const seed = '原剪贴板';
@@ -519,7 +520,7 @@ try {
       assert.ok(await sheet.getByRole('button', { name: '关闭设备列表' }).evaluate(button => button === document.activeElement),
         '回到前台自动补读后不抢回已移走的焦点');
       await sheet.getByRole('button', { name: '家里电脑' }).click();
-      await sheet.getByText(/在已配对的手机上打开/).waitFor();
+      await sheet.getByText(/请在「家里电脑」的客户端登录账号并开启远程访问。旧账号也可用已配对的手机同步。/).waitFor();
       assert.equal(await sheet.getByRole('button', { name: '本机' }).getAttribute('aria-current'), 'true');
       await page.screenshot({ path: path.join(output, 'chat-switch-computers.png') });
       await page.keyboard.press('Escape');
