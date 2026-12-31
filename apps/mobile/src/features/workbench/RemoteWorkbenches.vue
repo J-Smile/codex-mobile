@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onScopeDispose, ref, shallowRef, watch } from 'vue';
 import { RelayError } from '../../transport';
 import { RelayConnection } from '../relay/connection';
 import { formatDesktopName, type Desktop } from '../relay/devices';
@@ -16,6 +16,7 @@ const choices = computed(() => props.rows
   .filter(row => row.id !== props.current && row.paired)
   .map(row => ({ ...row, label: formatDesktopName(row.name, row.id, props.rows) })));
 const selected = ref('');
+const panel = ref<HTMLDetailsElement>();
 const target = computed(() => choices.value.find(row => row.id === selected.value));
 const groups = shallowRef<Group[]>();
 const statusLabels = { review: '待验收', check: '待核对', failed: '异常' };
@@ -54,6 +55,19 @@ watch([selected, () => target.value?.paired?.publicKey, () => target.value?.onli
   if (!target.value) selected.value = '';
 }, { flush: 'sync' });
 onScopeDispose(clearSummary);
+
+// 等待刷新时仍可浏览旧摘要，只在正在操作的控件被移除后回焦。
+watch(groups, async () => {
+  const root = panel.value;
+  if (!root?.open) return;
+  const focused = root.querySelector('.remote-group :focus, .remote-filters :focus');
+  if (!focused) return;
+  await nextTick();
+  if (focused.isConnected || document.activeElement !== document.body) return;
+  const filter = root.querySelector<HTMLButtonElement>('.remote-filters [aria-pressed="true"]');
+  const control = root.querySelector<HTMLButtonElement>('.remote-controls button');
+  (filter ?? control ?? root.querySelector('select'))?.focus();
+});
 
 function validSummary(value: { groups?: Group[] } | null): value is { groups: Group[] } {
   return Array.isArray(value?.groups) && value.groups.every(group =>
@@ -105,7 +119,7 @@ async function readSummary() {
 </script>
 
 <template>
-  <details v-if="choices.length" class="remote-workbenches" @toggle="!($event.target as HTMLDetailsElement).open && (selected = '')">
+  <details v-if="choices.length" ref="panel" class="remote-workbenches" @toggle="!($event.target as HTMLDetailsElement).open && (selected = '')">
     <summary>其他电脑的工作台</summary>
     <div class="remote-controls">
       <select v-model="selected" aria-label="选择已配对电脑">
