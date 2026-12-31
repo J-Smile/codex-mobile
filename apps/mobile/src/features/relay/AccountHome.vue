@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref, shallowRef } from 'vue';
-import { readAccount, removeAccountDesktop, type AccountDirectory } from './devices';
+import { accountChangeKey, accountPath, readAccount, removeAccountDesktop, type AccountDirectory } from './devices';
 import { approveLogin, type LoginConfig } from './login';
 import { useBrowserTheme } from '../../browserChrome';
 
@@ -66,9 +66,10 @@ function cancel() {
 
 function signOut() {
   void act(async () => {
-    const response = await fetch('/relay/account', { method: 'DELETE' });
+    const response = await fetch(accountPath, { method: 'DELETE' });
     if (!response.ok) throw new Error('退出失败，请重试。');
     account.value = undefined; details.value = undefined; pending.value = undefined; complete.value = false;
+    localStorage.setItem(accountChangeKey, crypto.randomUUID());
   });
 }
 

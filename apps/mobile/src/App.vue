@@ -1395,7 +1395,8 @@ function backFromHeader(event: MouseEvent) {
     ? shell.value?.querySelector<HTMLButtonElement>('.navigation-pane [data-current-thread]') : undefined;
   backToPrevious();
   if (!row) return;
-  const restore = () => {
+  // history.back 可能晚于下一帧才切回目录，等目录实际显示并落位后再回焦。
+  pendingListFocus = () => {
     if (!listVisible.value || !row.isConnected || !canRestorePanelFocus(opener)) return;
     const area = row.closest('.browser-list')?.getBoundingClientRect();
     const box = row.getBoundingClientRect();
@@ -1403,12 +1404,6 @@ function backFromHeader(event: MouseEvent) {
       || box.left < Math.max(0, area.left) || box.right > Math.min(innerWidth, area.right)) return;
     row.focus({ preventScroll: true });
   };
-  requestAnimationFrame(() => {
-    // 横向翻页晚于首帧时，等原有滚动结束事件再核对原行，不滚动目录。
-    if (navigationTarget === navigationStart && shell.value && Math.abs(shell.value.scrollLeft - navigationStart) > 2) {
-      pendingListFocus = restore;
-    } else restore();
-  });
 }
 
 async function activateConversation(threadId: string, projectId: string, saved?: ConversationFrame, thread?: DesktopThread) {
@@ -1624,7 +1619,14 @@ watch([view, authenticated], ([current, connected], [previous, wasConnected]) =>
   if (current !== 'chat' || !connected) voice.clear();
   const betweenChatAndList = !!selectedId.value && (previous === 'projects' && current === 'chat'
     || previous === 'chat' && current === 'projects');
-  void nextTick(() => alignNavigation(connected && wasConnected && !betweenChatAndList));
+  void nextTick(() => {
+    alignNavigation(connected && wasConnected && !betweenChatAndList);
+    // 已在目录位置时不会再有 scrollend。
+    if (navigationTarget === undefined && pendingListFocus) {
+      pendingListFocus();
+      pendingListFocus = undefined;
+    }
+  });
 });
 
 function openProject(projectId: string) {

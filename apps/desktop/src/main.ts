@@ -445,10 +445,10 @@ let accountLoginTimer: ReturnType<typeof setTimeout> | undefined;
 let accountLoginWaiting = false;
 
 function renderAccountLogin() {
-  button('login-account').disabled = busy || accountLoginWaiting;
-  button('cancel-account-login').hidden = !accountLoginWaiting;
-  button('logout-account').hidden = accountLoginWaiting || !state?.relay.url || ['disabled', 'unlinked'].includes(state.relay.state);
-  element('account-login-qr').hidden = !accountLoginWaiting;
+  button('login-account').toggleAttribute('disabled', busy || accountLoginWaiting);
+  button('cancel-account-login').toggleAttribute('hidden', !accountLoginWaiting);
+  button('logout-account').toggleAttribute('hidden', accountLoginWaiting || !state?.relay.url || ['disabled', 'unlinked'].includes(state.relay.state));
+  element('account-login-qr').toggleAttribute('hidden', !accountLoginWaiting);
 }
 
 async function checkAccountLogin() {

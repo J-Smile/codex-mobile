@@ -1135,8 +1135,13 @@ try {
               && button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
           });
           if (delayScroll) {
-            // 让真实横向滚动在首帧检查后才落位，仍按原时限核对行、位置和命中范围。
+            // 浏览器可能在下一帧后才处理历史返回，目录也要等横向滚动落位。
             await page.locator('.app-shell').evaluate(shell => {
+              const back = history.back.bind(history);
+              history.back = () => {
+                delete history.back;
+                requestAnimationFrame(() => back());
+              };
               const scroll = shell.scrollTo.bind(shell);
               shell.scrollTo = options => {
                 delete shell.scrollTo;

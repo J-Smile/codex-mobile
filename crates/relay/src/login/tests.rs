@@ -139,9 +139,10 @@ async fn desktop_approval_returns_to_its_credential_and_cancel_cannot_authorize(
             .unwrap_err(),
         StatusCode::NOT_FOUND
     );
-    approve(State(relay.clone()), Path(flow.clone()), headers.clone())
+    let approved = approve(State(relay.clone()), Path(flow.clone()), headers.clone())
         .await
         .unwrap();
+    assert_eq!(approved.0, json!({ "redirect": null }));
     assert_eq!(
         desktop_poll(State(relay.clone()), Path(flow.clone()), native.clone())
             .await
