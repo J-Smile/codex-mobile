@@ -146,7 +146,7 @@ async function verifySameNameDesktop(browser, viewport) {
     await page.getByRole('button', { name: `移除 ${labels[0]}`, exact: true }).waitFor();
     assert.deepEqual(await page.locator('.relay-device-choice strong').allTextContents(), labels);
     await page.getByRole('button', { name: `移除 ${labels[1]}`, exact: true }).click();
-    await page.getByText(`从云账号移除「${labels[1]}」后，所有客户端都将断开这台电脑，它也不能再访问账号中的其他电脑。再次访问时需要重新扫码绑定。电脑上的聊天和文件保留。`, { exact: true }).waitFor();
+    await page.getByText(`从云账号移除「${labels[1]}」后，所有客户端都将断开这台电脑，它也不能再访问账号中的其他电脑。再次访问时需要在电脑端重新登录。电脑上的聊天和文件保留。`, { exact: true }).waitFor();
     await page.getByRole('button', { name: '取消', exact: true }).click();
     await page.evaluate(async ({ rows, selectionKey }) => {
       await new Promise((resolve, reject) => {

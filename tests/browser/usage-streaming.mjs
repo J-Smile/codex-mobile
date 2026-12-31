@@ -175,7 +175,8 @@ async function checkReplyBeforeDetail(viewport, desktop, failFirst) {
 
   const copy = row.getByRole('button', { name: '复制回复', exact: true });
   const quote = row.getByRole('button', { name: '引用到草稿', exact: true });
-  const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+  // Windows 剪贴板会把 LF 转成 CRLF。统一换行后仍逐字比较完整正文。
+  const clipboard = () => page.evaluate(async () => (await navigator.clipboard.readText()).replaceAll('\r\n', '\n'));
   const quoted = text => '\n\n> 回复 · 轮次 ' + turn.id + ' · 记录 ' + item.id + '\n> ' + text.replaceAll('\n', '\n> ') + '\n\n';
   const complete = full + item.deferredText.tail;
   const seed = '原剪贴板';
