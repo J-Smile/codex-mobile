@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { navigateDesktopHost } from '../../desktopHost';
+import { isNativeDesktop, navigateDesktopHost } from '../../desktopHost';
 import { computed, defineAsyncComponent, effectScope, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { ArrowDown, Close, FullScreen, Key, Loading, Monitor, Iphone } from '@element-plus/icons-vue';
 import NativeSheet from '../../components/NativeSheet.vue';
@@ -15,14 +15,18 @@ import DesktopPicker, { preventRepeatedPickerEnter } from './DesktopPicker.vue';
 import RelayServerLatency from './RelayServerLatency.vue';
 import RelayWelcomePreview from './RelayWelcomePreview.vue';
 import { requestDesktopApproval } from './desktopApproval';
-import { accountChangeKey, accountPath, formatDesktopName, readAccount, type AccountDirectory, forgetDesktop, grantDesktopAccess, linkDesktop, loadDesktops, readPairingInvitation, removeAccountDesktop, saveDesktop, type Desktop, type PairingInvitation, type PairingTarget } from './devices';
+import { accountChangeKey, accountPath, formatDesktopName, readAccount, type AccountDirectory, forgetDesktop, grantDesktopAccess, linkDesktop, loadClientIdentity, loadDesktops, readPairingInvitation, removeAccountDesktop, saveDesktop, type Desktop, type PairingInvitation, type PairingTarget } from './devices';
 import { createPasskey, signInWithPasskey, signUpWithPasskey, supportsPasskeys } from './passkeys';
 import { useRelayLatency } from './useRelayLatency';
 import { useDesktopAccess } from './useDesktopAccess';
 
+import { approveLogin, startWebLogin, type LoginConfig } from './login';
+
+const nativeWorkspace = isNativeDesktop();
+const legacyLogin = location.pathname === '/legacy-login';
 const App = defineAsyncComponent(() => import('../../App.vue'));
 const QrConnect = defineAsyncComponent(() => import('../pairing/QrConnect.vue'));
-const props = defineProps<{ desktopWorkspace?: boolean; initialAccount?: Promise<AccountDirectory | undefined> }>();
+const props = defineProps<{ desktopWorkspace?: boolean; initialAccount?: Promise<AccountDirectory | undefined>; loginConfig?: LoginConfig }>();
 const selectionKey = (accountId: string) => 'codex-mobile-active-desktop:' + accountId;
 const account = shallowRef<AccountDirectory>();
 const directoryHeading = ref<HTMLElement>();
@@ -66,11 +70,18 @@ const remove = ref('');
 const removing = ref<'' | 'phone' | 'account'>('');
 const pageVisible = ref(!document.hidden);
 const statusKnown = ref(false);
-const workspaceIdentity = props.desktopWorkspace ? createPhoneIdentity() : undefined;
+const workspaceIdentity = shallowRef(createPhoneIdentity());
 const connectionDesktops = computed<Desktop[]>(() => {
-  if (!account.value?.sourceDesktopId || !workspaceIdentity) return desktops.value;
-  return account.value.desktops.flatMap(device => device.publicKey && device.id !== account.value?.sourceDesktopId
-    ? [{ id: device.id, name: device.name, publicKey: device.publicKey, phone: workspaceIdentity, authorization: 'account' as const }] : []);
+  if (!account.value) return desktops.value;
+  return account.value.desktops.flatMap(device => {
+    if (device.id === account.value?.sourceDesktopId) return [];
+    const saved = desktops.value.find(saved => saved.id === device.id && (!device.publicKey || saved.publicKey === device.publicKey));
+    // 已有配对继续使用原身份，保留通知订阅和操作归属；新客户端使用账号授权。
+    if (saved) return [saved];
+    return device.publicKey
+      ? [{ id: device.id, name: device.name, publicKey: device.publicKey, phone: workspaceIdentity.value, authorization: 'account' as const }]
+      : [];
+  });
 });
 const deviceRows = computed(() => {
   const paired = new Map(connectionDesktops.value.map(desktop => [desktop.id, desktop]));
@@ -90,7 +101,7 @@ const desktopPickerMessage = computed(() => {
   const id = new URL(location.href).searchParams.get('desktop');
   const target = account.value?.desktops.find(item => item.id === id);
   if (!target || connectionDesktops.value.some(item => item.id === id)) return '';
-  return `请在已配对的手机上打开 Codex Mobile，同步「${desktopLabel(target.id, target.name)}」的互访权限。`;
+  return `请在「${desktopLabel(target.id, target.name)}」的客户端登录账号并开启远程访问。`;
 });
 const desktopStatus = computed(() => {
   const row = account.value?.desktops.find(item => item.id === active.value?.id);
@@ -114,7 +125,7 @@ let removalTrigger: HTMLButtonElement | undefined;
 const currentConnection = (id: string) => id === active.value?.id ? activeConnection : undefined;
 const { accessState, accessSample } = useDesktopAccess(() => {
   const current = account.value;
-  if (!current || current.sourceDesktopId || props.desktopWorkspace || loading.value || !pageVisible.value
+  if (!current || current.sourceDesktopId || nativeWorkspace || loading.value || !pageVisible.value
     || !statusKnown.value || pairing.value || changingAccount.value || removing.value) return [];
   const missing = new Set(current.desktops.filter(row => row.online && !row.publicKey).map(row => row.id));
   return desktops.value.filter(desktop => missing.has(desktop.id));
@@ -278,8 +289,16 @@ async function enrollPasskey() {
   } finally { accountAction.value = ''; }
 }
 
+async function continueMigration() {
+  const flow = new URLSearchParams(location.hash.slice(1)).get('authorize');
+  if (!flow) { location.assign((props.loginConfig?.loginOrigin || location.origin) + '/relay/auth/migration'); return; }
+  try { const result = await approveLogin(flow); if (result.redirect) location.replace(result.redirect); }
+  catch (failure) { error.value = (failure as Error).message; }
+}
+
 async function signOut() {
   if (!account.value || changingAccount.value || removing.value) return;
+  if (workspaceApp.value && !workspaceApp.value.prepareDeviceSwitch()) return;
   accountAction.value = 'sign-out';
   error.value = '';
   try {
@@ -287,7 +306,7 @@ async function signOut() {
     if (!response.ok) throw new Error('退出失败，请重试。');
     releaseConnection?.();
     localStorage.setItem(accountChangeKey, crypto.randomUUID());
-    location.replace(directoryUrl().href);
+    location.replace(props.loginConfig ? props.loginConfig.loginOrigin + '/account' : directoryUrl().href);
   } catch (failure) {
     error.value = (failure as Error).message;
     accountAction.value = '';
@@ -331,7 +350,7 @@ async function switchRemote(id: string) {
 
 function choose(desktop?: Desktop, accountId = account.value?.id) {
   if (!accountId) return;
-  if (props.desktopWorkspace) { returnToLocal(); return; }
+  if (nativeWorkspace) { returnToLocal(); return; }
   if (desktop && active.value && !workspaceApp.value?.prepareDeviceSwitch()) { closePicker(); return; }
   const key = selectionKey(accountId);
   if (desktop) localStorage.setItem(key, desktop.id);
@@ -342,9 +361,7 @@ function choose(desktop?: Desktop, accountId = account.value?.id) {
 }
 
 function directoryUrl() {
-  const url = new URL('/', location.origin);
-  if (new URL(location.href).searchParams.get('client') === 'native') url.searchParams.set('client', 'native');
-  return url;
+  return new URL('/', location.origin);
 }
 
 // 直接粘贴时没有指定电脑，重开列表也要使上次校验失效。
@@ -387,7 +404,7 @@ function selectDesktop(target: PairingTarget, desktop?: Desktop) {
 }
 
 async function add(value: string | PairingInvitation = link.value, confirmed = false) {
-  if (props.desktopWorkspace || pairing.value || removing.value) return;
+  if (nativeWorkspace || pairing.value || removing.value) return;
   // 校验期间撤下旧确认，避免到期或新链接的错误被挡住。
   scanOpen.value = false;
   binding.value = undefined;
@@ -482,7 +499,7 @@ async function add(value: string | PairingInvitation = link.value, confirmed = f
 }
 
 function incomingLink() {
-  if (props.desktopWorkspace) return false;
+  if (nativeWorkspace) return false;
   const url = new URL(location.href);
   if (pairing.value || !new URLSearchParams(url.hash.slice(1)).has('pair')) return false;
   const invitation = url.href;
@@ -561,13 +578,14 @@ async function initialize(initialAccount?: Promise<AccountDirectory | undefined>
   try {
     if (!window.isSecureContext) throw new Error('请通过 HTTPS 打开云端网页。');
     if (!navigator.serviceWorker) {
-      throw new Error(props.desktopWorkspace
+      throw new Error(nativeWorkspace
         ? '当前工作区无法使用 Service Worker。请返回本机，或用支持此功能的浏览器打开云端首页。'
         : '当前浏览器无法使用 Service Worker。请用新版 Safari、Chrome 或 Edge 打开此页。');
     }
     const current = await (initialAccount ?? readAccount());
     if (!current) {
-      if (props.desktopWorkspace) throw new Error('电脑连接已过期，请返回本机重新选择。');
+      if (!nativeWorkspace && !legacyLogin && props.loginConfig?.githubEnabled) { startWebLogin(); return; }
+      if (nativeWorkspace) throw new Error('电脑连接已过期，请返回本机重新选择。');
       incomingLink();
       return;
     }
@@ -589,10 +607,12 @@ async function initialize(initialAccount?: Promise<AccountDirectory | undefined>
         if (navigator.serviceWorker.controller) ready();
       });
     }
-    if (props.desktopWorkspace && !current.sourceDesktopId) throw new Error('请返回客户端，通过手机扫码绑定本机后再打开电脑列表。');
+    if (nativeWorkspace && !current.sourceDesktopId) throw new Error('请返回客户端，在设置中登录账号后再打开电脑列表。');
+    if (!nativeWorkspace) workspaceIdentity.value = await loadClientIdentity(current.id, createPhoneIdentity());
     desktops.value = current.sourceDesktopId ? [] : await loadDesktops(current.id);
     account.value = current;
     statusKnown.value = true;
+    if (legacyLogin) return;
     if (incomingLink()) return;
     if (pendingPairingLink.value) {
       const invitation = pendingPairingLink.value;
@@ -614,7 +634,7 @@ async function initialize(initialAccount?: Promise<AccountDirectory | undefined>
       attachDesktop(current.id, { ...desktop, name: listed.name });
     } else if (linkedDesktop) {
       if (!listed) error.value = '当前账号中找不到链接指定的电脑。';
-      else if (!props.desktopWorkspace) error.value = `请用手机重新扫码，授权连接「${listed.name}」后再打开这条链接。`;
+      else if (!nativeWorkspace) error.value = `请在「${listed.name}」的客户端登录账号并开启远程访问，或使用已有配对。`;
     }
   } catch (failure) {
     initializationFailed = true;
@@ -684,13 +704,13 @@ onUnmounted(() => {
 
 <template>
   <App v-if="active" ref="workspaceApp" :initial-session="initialSession" :desktop-workspace="desktopWorkspace" :desktop-name="desktopLabel(active.id, active.name)" :desktop-status="desktopStatus" :device-picker-open="pickerOpen || scanOpen || !!binding || pairing" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened" />
-  <main v-else-if="!desktopWorkspace" class="login-screen relay-entry" :class="{ 'relay-welcome': showingWelcome, 'relay-directory': account }">
+  <main v-else-if="!nativeWorkspace" class="login-screen relay-entry" :class="{ 'relay-welcome': showingWelcome, 'relay-directory': account }">
     <section class="login-card relay-card">
       <header class="relay-intro">
         <div class="relay-brand"><img src="/icon.svg" alt="" width="28" height="28" /><span v-if="account">Codex Mobile</span></div>
         <h1 ref="directoryHeading" tabindex="-1">{{ account ? '电脑' : 'Codex Mobile' }}</h1>
         <p v-if="!account && !approval && pendingPairingLink">登录后会继续连接「{{ pendingPairingLink.name }}」。</p>
-        <p v-else-if="showingWelcome">在手机上继续电脑里的 Codex 对话。</p>
+        <p v-else-if="showingWelcome">在电脑和手机上继续你的 Codex 对话。</p>
       </header>
       <RelayWelcomePreview v-if="showingWelcome" />
       <div class="relay-body">
@@ -702,13 +722,13 @@ onUnmounted(() => {
           <div v-if="!deviceRows.length" class="relay-directory-empty">
             <div class="relay-guide-icons" aria-hidden="true"><span><Monitor /></span><i></i><span><Iphone /></span></div>
             <h2>连接第一台电脑</h2>
-            <p>在电脑端点「设置 → 手机连接 → 生成二维码」，再用手机扫描。</p>
+            <p>在电脑客户端设置中登录账号并开启远程访问，即可在这里选择。</p>
           </div>
           <section v-else class="relay-directory-list" aria-labelledby="relay-directory-title">
             <div class="relay-directory-heading"><h2 id="relay-directory-title">已添加</h2><span>{{ deviceRows.length }} 台</span></div>
             <div class="relay-device-list">
               <RelayDeviceRow v-for="{ id, name, paired, online, status } in deviceRows" :key="id"
-                :access-state="paired && accessState(paired)"
+                :legacy-pairing="paired?.authorization !== 'account'" :access-state="paired && accessState(paired)"
                 :name="desktopLabel(id, name)" :paired="!!paired" :online="online" :status="status" :latency="desktopLatency.get(id)" :disabled="changingAccount || pairing || !!removing"
                 :confirm-removal="remove === id" :removing="removing" @select="selectDesktop({ id, name }, paired)"
                 @toggle-removal="toggleRemoval(id, $event)" @cancel-removal="cancelRemoval" @forget="paired && forget(paired)" @remove-account="removeFromAccount(id)" />
@@ -721,6 +741,8 @@ onUnmounted(() => {
           <button class="text-button" type="button" @click="openPicker()">使用连接链接</button>
           <div class="relay-account-row">
             <span class="relay-account-name">{{ accountLabel }}</span>
+            <button v-if="legacyLogin" class="text-button" @click="continueMigration">继续迁移此账号</button>
+            <a v-else-if="loginConfig" class="text-button" :href="loginConfig.loginOrigin + '/account'">账号管理</a>
             <div class="relay-account-actions">
               <button v-if="passkeysSupported && !hasPasskey" class="text-button" type="button" :disabled="changingAccount || pairing" @click="enrollPasskey">{{ accountAction === 'create' ? '正在创建…' : '创建通行密钥' }}</button>
               <button class="text-button" type="button" :disabled="changingAccount || pairing" @click="signOut">{{ accountAction === 'sign-out' ? '正在退出…' : '退出账号' }}</button>
@@ -730,7 +752,8 @@ onUnmounted(() => {
           <p v-if="passkeyError" class="relay-feedback error-text" role="alert">{{ passkeyError }}</p>
         </template>
         <div v-else class="relay-login" :aria-busy="changingAccount || pairing">
-          <template v-if="passkeysSupported">
+          <a v-if="loginConfig && !legacyLogin" class="primary-button relay-primary" href="/relay/auth/web">前往登录</a>
+          <template v-if="legacyLogin || !loginConfig"><template v-if="passkeysSupported">
             <button class="primary-button relay-primary" type="button" :disabled="changingAccount || pairing" @click="signIn('sign-up')">
               <Loading v-if="accountAction === 'sign-up'" class="is-spin" aria-hidden="true" /><Key v-else aria-hidden="true" />
               {{ accountAction === 'sign-up' ? '正在创建…' : '用通行密钥创建账号' }}
@@ -759,11 +782,12 @@ onUnmounted(() => {
             </div>
           </Transition>
           <p v-if="accountError" ref="directoryFeedback" class="relay-feedback error-text" tabindex="-1" role="alert">{{ accountError }}</p>
+          </template>
         </div>
       </div>
     </section>
   </main>
-  <DesktopPicker v-if="desktopWorkspace" :open="pickerOpen || (!active && !loading)"
+  <DesktopPicker v-if="nativeWorkspace" :open="pickerOpen || (!active && !loading)"
     :computers="pickerComputers"
     :server-latency="serverLatency" :current="active?.id" :message="desktopPickerMessage"
     @select="switchRemote" @local="returnToLocal" @close="active ? closePicker() : returnToLocal()" />
@@ -784,7 +808,7 @@ onUnmounted(() => {
       <RelayServerLatency class="relay-picker-latency" :sample="serverLatency" />
       <div v-if="deviceRows.length" class="relay-device-list">
         <RelayDeviceRow v-for="{ id, name, paired, online, status } in deviceRows" :key="id"
-          :access-state="paired && accessState(paired)"
+          :legacy-pairing="paired?.authorization !== 'account'" :access-state="paired && accessState(paired)"
           :name="desktopLabel(id, name)" :paired="!!paired" :online="online" :status="status" :latency="desktopLatency.get(id)" :current="id === active?.id"
           :disabled="pairing || changingAccount || !!removing" :confirm-removal="remove === id" :removing="removing"
           @select="selectDesktop({ id, name }, paired)" @toggle-removal="toggleRemoval(id, $event)" @cancel-removal="cancelRemoval"
@@ -810,6 +834,8 @@ onUnmounted(() => {
       </div>
       <div v-if="active" class="relay-account-row">
         <span class="relay-account-name">{{ accountLabel }}</span>
+            <button v-if="legacyLogin" class="text-button" @click="continueMigration">继续迁移此账号</button>
+            <a v-else-if="loginConfig" class="text-button" :href="loginConfig.loginOrigin + '/account'">账号管理</a>
         <div class="relay-account-actions">
           <button v-if="passkeysSupported && !hasPasskey" class="text-button" type="button" :disabled="changingAccount || pairing" @click="enrollPasskey">{{ accountAction === 'create' ? '正在创建…' : '创建通行密钥' }}</button>
           <button class="text-button" type="button" :disabled="changingAccount || pairing" @click="signOut">{{ accountAction === 'sign-out' ? '正在退出…' : '退出账号' }}</button>

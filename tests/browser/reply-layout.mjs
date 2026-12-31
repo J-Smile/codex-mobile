@@ -1,3 +1,4 @@
+import { emulateDesktopHost } from './workspace-host.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -245,7 +246,7 @@ try {
     await context.addInitScript(({ id, projectId }) => sessionStorage.setItem('codex-mobile-drafts', JSON.stringify({
       [id]: '问题出现前的普通消息草稿', ['new:' + projectId]: '原先保留的新建草稿',
     })), { id: thread.id, projectId: project.projectId });
-    const page = await context.newPage();
+    const page = await context.newPage(); await emulateDesktopHost(page);
     page.setDefaultTimeout(10_000);
     page.on('pageerror', error => errors.push({ scenario, viewport, message: error.message }));
     const result = { scenario, ids: ['UI-001', 'INTERACT-001', 'INTERACT-004', 'INTERACT-005', ...(newChat ? ['SEND-001'] : [])],

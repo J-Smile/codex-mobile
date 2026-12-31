@@ -198,6 +198,19 @@ impl Host {
         self.start().await?;
         self.relay.link_from_phone().await
     }
+    pub async fn begin_relay_login(self: &Arc<Self>) -> Result<Value> {
+        self.start().await?;
+        self.relay.begin_account_login().await
+    }
+    pub async fn poll_relay_login(&self) -> Result<bool> {
+        self.relay.poll_account_login().await
+    }
+    pub async fn cancel_relay_login(&self) -> Result<()> {
+        self.relay.cancel_account_login().await
+    }
+    pub async fn logout_relay_account(&self) -> Result<()> {
+        self.relay.logout_account().await
+    }
     pub async fn decide_relay_approval(&self, request: &str, approve: bool) -> Result<()> {
         self.relay.decide_approval(request, approve).await
     }

@@ -109,6 +109,34 @@ async fn link_relay_desktop(state: State<'_, AppState>) -> Result<Value> {
     state.host.link_relay_desktop().await
 }
 #[tauri::command]
+async fn begin_relay_login(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<Value> {
+    let result = state.host.begin_relay_login().await?;
+    let url = result["url"]
+        .as_str()
+        .ok_or_else(|| BridgeError::unavailable("登录地址无效。"))?;
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|error| BridgeError::unavailable(error.to_string()))?;
+    Ok(result)
+}
+#[tauri::command]
+async fn poll_relay_login(state: State<'_, AppState>) -> Result<bool> {
+    state.host.poll_relay_login().await
+}
+#[tauri::command]
+async fn cancel_relay_login(state: State<'_, AppState>) -> Result<()> {
+    state.host.cancel_relay_login().await
+}
+#[tauri::command]
+async fn logout_relay_account(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<()> {
+    state.host.logout_relay_account().await?;
+    if let Some(view) = app.get_webview("workspace-remote") {
+        view.close()
+            .map_err(|error| BridgeError::unavailable(error.to_string()))?;
+    }
+    Ok(())
+}
+#[tauri::command]
 async fn decide_relay_approval(
     state: State<'_, AppState>,
     request: &str,
@@ -228,6 +256,10 @@ fn main() {
         configure_relay,
         relay_approval,
         link_relay_desktop,
+        begin_relay_login,
+        poll_relay_login,
+        cancel_relay_login,
+        logout_relay_account,
         decide_relay_approval,
         revoke_relay_phone,
         retry_sync,

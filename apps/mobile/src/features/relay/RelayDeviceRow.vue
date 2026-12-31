@@ -3,7 +3,7 @@ import { useId } from 'vue';
 import { ArrowRight, Check, Close, Monitor } from '@element-plus/icons-vue';
 import { formatRelayLatency } from './useRelayLatency';
 
-defineProps<{ name: string; status: string; online: boolean; paired: boolean; latency?: number | null; current?: boolean; disabled?: boolean; confirmRemoval?: boolean; removing?: '' | 'phone' | 'account'; desktopWorkspace?: boolean; accessState?: 'checking' | 'failed' | 'done' }>();
+defineProps<{ name: string; status: string; online: boolean; paired: boolean; legacyPairing?: boolean; latency?: number | null; current?: boolean; disabled?: boolean; confirmRemoval?: boolean; removing?: '' | 'phone' | 'account'; desktopWorkspace?: boolean; accessState?: 'checking' | 'failed' | 'done' }>();
 defineEmits<{ select: []; toggleRemoval: [event: MouseEvent]; cancelRemoval: []; forget: []; removeAccount: [] }>();
 const statusId = useId();
 const removalId = useId();
@@ -25,7 +25,7 @@ function preventRepeatedRemovalEnter(event: KeyboardEvent) {
           <strong>{{ name }}</strong>
           <span :id="statusId" class="relay-device-status">
             <span class="relay-device-presence"><span class="connection-dot" :class="{ online }" aria-hidden="true"></span>{{ status }}</span>
-            <span v-if="!paired" class="relay-device-unpaired">{{ desktopWorkspace ? '待手机同步' : '待配对' }}</span>
+            <span v-if="!paired" class="relay-device-unpaired">未开启远程访问</span>
             <span v-else-if="accessState === 'checking'" class="relay-device-latency">正在同步互访</span>
             <span v-else-if="accessState === 'failed'" class="relay-device-unpaired">互访待重试</span>
             <span v-else-if="online && (!desktopWorkspace || latency !== undefined)" class="relay-device-latency">到电脑 {{ formatRelayLatency(latency) }}</span>
@@ -39,11 +39,11 @@ function preventRepeatedRemovalEnter(event: KeyboardEvent) {
         @keydown.enter="preventRepeatedRemovalEnter" @click="$emit('toggleRemoval', $event)"><Close /></button>
     </div>
     <div v-if="confirmRemoval && !desktopWorkspace" :id="removalId" class="relay-remove">
-      <p class="muted">从云账号移除「{{ name }}」后，所有客户端都将断开这台电脑，它也不能再访问账号中的其他电脑。再次访问时需要重新扫码绑定。电脑上的聊天和文件保留。</p>
+      <p class="muted">从云账号移除「{{ name }}」后，所有客户端都将断开这台电脑，它也不能再访问账号中的其他电脑。再次访问时需要在电脑端重新登录。电脑上的聊天和文件保留。</p>
       <button type="button" class="text-button relay-confirm-removal" :disabled="disabled" :aria-busy="removing === 'account'" @click="$emit('removeAccount')">
         {{ removing === 'account' ? '正在移除…' : '从云账号移除' }}
       </button>
-      <button v-if="paired" type="button" class="text-button" :disabled="disabled" :aria-busy="removing === 'phone'" @click="$emit('forget')">
+      <button v-if="paired && legacyPairing !== false" type="button" class="text-button" :disabled="disabled" :aria-busy="removing === 'phone'" @click="$emit('forget')">
         {{ removing === 'phone' ? '正在移除此手机配对…' : '仅移除此手机配对' }}
       </button>
       <button type="button" class="text-button" :disabled="disabled" @click="$emit('cancelRemoval')">取消</button>

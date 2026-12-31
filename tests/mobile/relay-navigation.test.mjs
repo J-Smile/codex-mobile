@@ -63,7 +63,7 @@ test('只有可见列表和显示延迟的电脑参与测速，互访同步和�
     { online: false, paired: { id: 'offline' } },
     { online: true },
   ]);
-  const bindings = {
+  const bindings = { workspaceApp: ref(), props: {},
     active, pickerOpen, binding, scanOpen, pageVisible, deviceRows, account: ref({ id: 'account' }),
     loading: ref(false), pairing: ref(false), changingAccount: ref(false), currentConnection() {}, accessSample() {},
     accessState: desktop => ({ synced: 'done', checking: 'checking', failed: 'failed' })[desktop.id],
@@ -160,7 +160,7 @@ function directoryFixture(t, {
   const runTimer = timer => { timer.cancelled = true; timer.callback(); };
   const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
   const logout = Promise.withResolvers();
-  const bindings = {
+  const bindings = { workspaceApp: ref(), props: {},
     watch, account, active, pageVisible, statusKnown, accountAction, loading, removing,
     changingAccount: computed(() => !!accountAction.value), error: ref(''),
     fetch: t.mock.fn(() => logout.promise), localStorage: { setItem: t.mock.fn() }, accountChangeKey: 'account-change',
@@ -611,7 +611,7 @@ test('已有云站目录的切换面板不监听本机目录或发起宿主刷�
 test('无推送时复用首访快照，后台和云端移除暂停目录读取，仅清除手机配对不中断读取', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const account = ref(), pageVisible = ref(true), removing = ref(''), pending = [];
-  const bindings = {
+  const bindings = { workspaceApp: ref(), props: {},
     watch, account, pageVisible, removing, accountAction: ref(''), loading: ref(false), statusKnown: ref(false), active: ref(),
     readAccount: signal => new Promise(resolve => pending.push({ signal, resolve })),
   };
@@ -664,13 +664,14 @@ function fixture(url, pairedIds = ['current', 'previous'], pairingBindings) {
     controller: {}, register: async () => { throw new Error('已有控制器时不应阻塞进入聊天'); },
   });
   const desktopWorkspace = new URL(url).searchParams.get('workspace') === 'desktop';
-  const bindings = { ...state, computed, nextTick, formatDesktopName, location, history, props: { desktopWorkspace }, workspaceIdentity: desktopWorkspace ? {} : undefined,
+  const bindings = { ...state, computed, nextTick, formatDesktopName, location, history, props: { desktopWorkspace }, nativeWorkspace: desktopWorkspace, legacyLogin: false, workspaceIdentity: ref({}),
+    createPhoneIdentity: () => ({}), loadClientIdentity: async (_, identity) => identity,
     window: { isSecureContext: true }, navigator: { serviceWorker: worker },
     request: async path => { sessions.push([state.active.value.id, path]); return sessionReplies.shift() ?? { capabilities: {} }; },
     selectionKey: id => 'active:' + id, localStorage: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key) },
     readAccount: async () => ({ id: 'account', sourceDesktopId: desktopWorkspace ? 'local' : undefined, desktops: [
-      { id: 'current', name: '当前电脑', online: true, publicKey: 'current-key' },
-      { id: 'previous', name: '原电脑', online: false, publicKey: 'previous-key' },
+      { id: 'current', name: '当前电脑', online: true, publicKey: desktopWorkspace || pairedIds.includes('current') ? 'current-key' : undefined },
+      { id: 'previous', name: '原电脑', online: false, publicKey: desktopWorkspace || pairedIds.includes('previous') ? 'previous-key' : undefined },
     ] }),
     loadDesktops: async () => pairedIds.map(id => ({ id })), relayLinkAccountError,
     RelayConnection: class { request() {} close() {} }, bindRelayDesktop: () => () => {}, listenForRelayMedia: () => () => {}, cancelApproval() {}, ...pairingBindings };
@@ -813,7 +814,7 @@ test('桌面直达只在目标缺少互访公钥时提示同步，补齐后主�
 
   await app.initialize(Promise.resolve(directory));
   await nextTick();
-  const hint = '请在已配对的手机上打开 Codex Mobile，同步「目标电脑」的互访权限。';
+  const hint = '请在「目标电脑」的客户端登录账号并开启远程访问。';
   assert.equal(app.desktopPickerMessage.value, hint);
   const ready = { ...other, publicKey: 'current-key' };
   f.sources[0].send({ ...directory, desktops: [ready, target] });
@@ -1069,7 +1070,7 @@ test('通知目标的账号已切换、电脑已移除或手机未配对时说�
   for (const [target, account, paired, reason] of [
     ['current', 'former-account', ['current', 'previous'], /另一个账号/],
     ['removed', 'account', ['removed', 'previous'], /找不到链接指定的电脑/],
-    ['current', 'account', ['previous'], /重新扫码.*当前电脑/],
+    ['current', 'account', ['previous'], /当前电脑.*登录账号并开启远程访问/],
   ]) {
     const f = fixture(`https://mobile.example/?desktop=${target}#thread=same-id&account=${account}`, paired);
     await f.initialize();
@@ -1139,7 +1140,7 @@ const pairingWatch = stripTypeScriptTypes(ast.statements.find(node =>
   ts.isExpressionStatement(node) && node.getText(ast).startsWith('watch(account,')).getText(ast));
 
 async function pairingFixture(t, { url = 'https://mobile.example/?desktop=current', ...overrides } = {}) {
-  const bindings = {
+  const bindings = { workspaceApp: ref(), props: {},
     watch, link: ref('粘贴内容'), changingAccount: ref(false), approval: ref(),
     directoryFeedback: ref(), pickerFeedback: ref({ focus: t.mock.fn() }), forgetDesktop: async () => {}, ...overrides,
   };
@@ -2174,7 +2175,7 @@ test('未完成操作阻止切换电脑，不改变选择缓存或地址', async
   assert.equal(f.saved.get('active:account'), 'current');
   f.workspaceApp.value.prepareDeviceSwitch = () => true;
   f.choose({ id: 'previous' });
-  assert.equal(new URL(f.location.href).searchParams.get('client'), 'native');
+  assert.equal(new URL(f.location.href).searchParams.get('client'), null);
   assert.equal(new URL(f.location.href).searchParams.get('desktop'), 'previous');
 });
 
@@ -2248,4 +2249,16 @@ test('在线电脑首屏预取未完成时快速收起再打开列表，只刷�
   assert.deepEqual(closed, []);
   assert.equal(app.directory.sources.length, 1);
   assert.deepEqual(prefetch.mock.calls.map(call => call.arguments), [['/api/session']]);
+});
+
+
+test('同账号网页没有旧手机配对也能连接已开启远程访问的电脑，桌面布局不授予原生身份', async () => {
+  const app = fixture('https://mobile.example/?desktop=current', [], {
+    watch, props: { desktopWorkspace: true }, nativeWorkspace: false,
+    readAccount: async () => ({ id: 'account', desktops: [{ id: 'current', name: '已授权电脑', online: true, publicKey: 'current-key' }] }),
+  });
+  await app.initialize();
+  assert.equal(app.active.value.authorization, 'account');
+  assert.equal(app.active.value.name, '已授权电脑');
+  assert.deepEqual(app.sessions, [['current', '/api/session']]);
 });

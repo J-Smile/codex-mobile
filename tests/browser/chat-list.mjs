@@ -1,3 +1,4 @@
+import { emulateDesktopHost } from './workspace-host.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -341,7 +342,7 @@ try {
     if (shortCatalog && entry === 'mobile') state.operations = [{ id: 'short-notice-0001', target: rows[0].id, kind: 'message', phase: 'unknown' }];
     const task = setInterval(() => state.tick++, 100);
     const context = await browser.newContext({ viewport, hasTouch, reducedMotion: 'reduce', serviceWorkers: 'block', colorScheme: viewport.width === 402 ? 'dark' : 'light' });
-    const page = await context.newPage(); page.setDefaultTimeout(12_000);
+    const page = await context.newPage(); await emulateDesktopHost(page); page.setDefaultTimeout(12_000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     const result = { viewport, entry, desktop, status: 'passed', requests: state.windows };

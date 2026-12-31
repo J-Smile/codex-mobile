@@ -1,3 +1,4 @@
+import { emulateDesktopHost } from './workspace-host.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -44,7 +45,7 @@ async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false)
   sourceDesktopId = desktopWorkspace ? 'c'.repeat(64) : undefined;
   desktops = [{ id: a, name: '工作电脑 A', online: false, publicKey: desktopWorkspace ? a : undefined }, { id: b, name: '备用电脑 B', online: true, publicKey: b }];
   const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
-  const page = await context.newPage();
+  const page = await context.newPage(); await emulateDesktopHost(page);
   page.on('pageerror', error => errors.push(String(error)));
   const origin = 'http://127.0.0.1:' + server.address().port;
   const entry = origin + (desktopWorkspace ? '/?workspace=desktop&client=native' : '');
@@ -119,8 +120,8 @@ async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false)
     assert.equal(new URL(page.url()).searchParams.get('desktop'), b);
     if (desktopWorkspace) {
       assert.equal(await page.evaluate(() => window.preservedWorkspace), true);
-      assert.equal(new URL(page.url()).searchParams.get('workspace'), 'desktop');
-      assert.equal(new URL(page.url()).searchParams.get('client'), 'native');
+      assert.equal(new URL(page.url()).searchParams.get('workspace'), null);
+      assert.equal(new URL(page.url()).searchParams.get('client'), null);
     }
     assert.equal(await page.evaluate(key => localStorage.getItem(key), selectionKey), b);
     await page.goto(entry);
@@ -135,7 +136,7 @@ async function verifySameNameDesktop(browser, viewport) {
   desktops = [{ id: a, name: '同名电脑', online: true }, { id: b, name: '同名电脑', online: true }];
   const labels = ['同名电脑 · aaaaaaaa', '同名电脑 · bbbbbbbb'];
   const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
-  const page = await context.newPage();
+  const page = await context.newPage(); await emulateDesktopHost(page);
   page.on('pageerror', error => errors.push(String(error)));
   const origin = 'http://127.0.0.1:' + server.address().port;
   const selectionKey = 'codex-mobile-active-desktop:synthetic-account';
@@ -263,7 +264,7 @@ try {
       await page.keyboard.up('Enter');
       assert.ok(await sheet.locator('.native-sheet-panel').evaluate(panel =>
         !panel.inert && !!panel.querySelector('.native-sheet-handle:focus')), '按住 Enter 打开远程设备列表后，抓手不会误关面板');
-      await choice.getByText('待配对').waitFor();
+      await choice.getByText('未开启远程访问').waitFor();
       // 静态资源经 Service Worker 转发，在上下文拦住首次组件导入，保留真实扫码库。
       const pending = Promise.withResolvers();
       await page.context().route(/\/assets\/QrConnect-[^/]+\.js$/, route => pending.resolve(route), { times: 1 });
@@ -455,7 +456,7 @@ try {
   desktops = [original, target];
   const desktopContext = await browser.newContext({ viewport: desktopViewport });
   try {
-    const page = await desktopContext.newPage();
+    const page = await desktopContext.newPage(); await emulateDesktopHost(page);
     page.on('pageerror', error => errors.push(String(error)));
     const entry = 'http://127.0.0.1:' + server.address().port + '/?workspace=desktop&client=native&desktop=' + original.id;
     const connected = page.waitForResponse(response => response.url().endsWith('/relay/account/events'));
@@ -465,15 +466,15 @@ try {
     await page.getByRole('dialog', { name: '切换电脑' }).waitFor();
     assert.equal(await page.getByRole('heading', { name: '其他电脑' }).count(), 0);
     const choice = page.getByRole('button', { name: target.name, exact: true });
-    await page.getByText('待手机同步', { exact: true }).waitFor();
+    await page.getByText('未开启远程访问', { exact: true }).waitFor();
     await choice.click();
-    const hint = page.getByText(/在已配对的手机上打开/);
+    const hint = page.getByText(/客户端登录账号并开启远程访问/);
     await hint.waitFor();
     await page.screenshot({ path: path.join(output, 'relay-access-pending.png') });
     desktops = [original, { ...target, publicKey: target.id }];
     for (const stream of accountStreams) stream.write('event: account\ndata: ' + JSON.stringify(accountDirectory()) + '\n\n');
     await hint.waitFor({ state: 'detached' });
-    assert.equal(await page.getByText('待手机同步', { exact: true }).count(), 0);
+    assert.equal(await page.getByText('未开启远程访问', { exact: true }).count(), 0);
     await choice.click();
     await page.getByRole('heading', { name: target.name }).waitFor();
     assert.equal(new URL(page.url()).searchParams.get('desktop'), target.id);
@@ -486,7 +487,7 @@ try {
     accountEvents = true; accountReads = 0;
     desktops = [{ id: 'a'.repeat(64), name: '实时电脑', online: true }];
     const context = await browser.newContext({ viewport });
-    const page = await context.newPage();
+    const page = await context.newPage(); await emulateDesktopHost(page);
     page.on('pageerror', error => errors.push(String(error)));
     try {
       await page.clock.install();

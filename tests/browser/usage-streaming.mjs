@@ -1,3 +1,4 @@
+import { emulateDesktopHost } from './workspace-host.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -112,7 +113,7 @@ async function checkLatestFocus(page) {
 
 async function checkReplyBeforeDetail(viewport, desktop, failFirst) {
   const context = await browser.newContext({ viewport, reducedMotion: 'reduce', serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] });
-  const page = await context.newPage();
+  const page = await context.newPage(); await emulateDesktopHost(page);
   page.on('pageerror', error => errors.push(error.message));
   const preview = '阶段正文'.repeat(512);
   const marker = '全文边界🙂';
@@ -241,7 +242,7 @@ try {
   for (const viewport of [{ width: 402, height: 874 }, { width: 874, height: 402 }, { width: 1280, height: 900 }]) {
     for (const reducedMotion of ['no-preference', 'reduce']) {
       const context = await browser.newContext({ viewport, reducedMotion, colorScheme: viewport.width === 402 ? 'dark' : 'light', serviceWorkers: 'block', hasTouch: true });
-      const page = await context.newPage();
+      const page = await context.newPage(); await emulateDesktopHost(page);
       page.on('pageerror', error => errors.push(error.message));
       turns = [{ id: 'turn', status: 'inProgress', items: [{ id: 'history', type: 'agentMessage', text: historical }] }];
       await page.goto(origin + '/?' + (viewport.width >= 1000 ? 'workspace=desktop&client=native&' : '') + 'thread=' + thread.id);
@@ -343,7 +344,7 @@ try {
   }
   {
     const context = await browser.newContext({ viewport: { width: 402, height: 874 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
-    const page = await context.newPage();
+    const page = await context.newPage(); await emulateDesktopHost(page);
     page.on('pageerror', error => errors.push(error.message));
     const body = '长回复 **已确认内容** 与 `代码标记`。\n\n'.repeat(150);
     turns = [{ id: 'turn', status: 'inProgress', items: [{ id: 'long-reply', type: 'agentMessage', text: body }] }];
@@ -464,7 +465,7 @@ try {
     catalogEnabled = true; catalogReads = 0; catalogRevision = 0;
     catalogRows = [{ id: 'unopened', title: '未打开的实时聊天', status: 'idle', updatedAt: 100 }];
     const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
-    const page = await context.newPage();
+    const page = await context.newPage(); await emulateDesktopHost(page);
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(origin + '/?' + (viewport.width >= 1000 ? 'workspace=desktop&client=native' : ''));
     const row = page.locator('.thread-button').filter({ hasText: '未打开的实时聊天' }).first();
@@ -549,7 +550,7 @@ try {
   }
   for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }]) {
     const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
-    const page = await context.newPage();
+    const page = await context.newPage(); await emulateDesktopHost(page);
     page.on('pageerror', error => errors.push(error.message));
     const items = Array.from({ length: 80 }, (_, index) => ({ id: 'window-' + index, type: 'agentMessage', text: `窗口消息 ${index}。` }));
     const fullHistoryText = items[39].text + '\n\n' + '较早消息的完整 Markdown 段落。\n\n'.repeat(16) + '历史正文到齐';
@@ -644,7 +645,7 @@ try {
   for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }, { width: 1440, height: 900 }]) {
     const desktop = viewport.width === 1440;
     const context = await browser.newContext({ viewport, reducedMotion: 'reduce', serviceWorkers: 'block' });
-    const page = await context.newPage();
+    const page = await context.newPage(); await emulateDesktopHost(page);
     page.on('pageerror', error => errors.push(error.message));
     const full = '原行完整正文。\n\n'.repeat(24) + '重试正文到齐';
     const version = 'text:reading-v1';
@@ -743,7 +744,7 @@ try {
   }
   for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }]) {
     const context = await browser.newContext({ viewport, reducedMotion: 'reduce', serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] });
-    const page = await context.newPage();
+    const page = await context.newPage(); await emulateDesktopHost(page);
     page.on('pageerror', error => errors.push(error.message));
     const full = '# 大正文\n\n' + '完整正文。'.repeat(70000) + '\n\n全文边界🙂';
     const version = 'text:fixture-v1';
@@ -810,7 +811,7 @@ try {
     const workspace = surface === 'workspace';
     const context = await browser.newContext({ viewport: { width, height }, reducedMotion: reduce ? 'reduce' : 'no-preference',
       colorScheme: dark ? 'dark' : 'light', serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile });
-    const page = await context.newPage();
+    const page = await context.newPage(); await emulateDesktopHost(page);
     page.on('pageerror', error => errors.push(error.message));
     await page.clock.install();
     const fixture = { calls: [], readAt: 0, fail: false, revision: 0, status: 'ready', empty: false };

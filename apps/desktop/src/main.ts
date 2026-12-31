@@ -25,9 +25,16 @@ document.querySelector('#app')!.insertAdjacentHTML('beforeend', `
       <div class="settings-content">
     <div id="connection-page" class="settings-panel" hidden>
       <p class="connection-summary" role="status"><span id="connection-dot" class="status-dot" aria-hidden="true"></span><span id="connection-summary" tabindex="-1">正在读取…</span></p>
+      <section class="phones-section" aria-labelledby="account-title" data-feedback>
+        <h2 id="account-title">云账号</h2>
+        <p class="hint">登录后可访问同账号的电脑。确认开启远程访问后，电脑和手机也能访问本机。</p>
+        <div class="connect-actions"><button id="login-account" class="primary-button" type="button">使用 GitHub 登录</button><button id="cancel-account-login" class="quiet-button" type="button" hidden>取消登录</button><button id="logout-account" class="quiet-button" type="button" hidden>退出账号并关闭远程访问</button></div>
+        <p id="account-login-state" class="hint" role="status"></p>
+        <canvas id="account-login-qr" width="200" height="200" role="img" aria-label="扫描以批准此电脑登录" hidden></canvas>
+      </section>
       <section id="relay-access" class="relay-access" aria-labelledby="connect-title" data-feedback>
         <div class="connect-copy">
-          <h1 id="connect-title" tabindex="-1">手机绑定</h1>
+          <h1 id="connect-title" tabindex="-1">备用扫码连接</h1>
           <p id="connect-description" class="connect-description">正在读取连接配置…</p>
           <div class="connect-actions"><button id="link-phone" class="primary-button" type="button" disabled>添加手机</button><button id="copy-relay" class="quiet-button" type="button" hidden>复制连接链接</button></div>
           <p id="invite-hint" class="hint" hidden>手机网页 <strong id="mobile-address"></strong></p>
@@ -262,7 +269,7 @@ function render(statusChanged = false, previousRelease?: Status['release']) {
   }
   const relay = state.relay;
   statusText('relay-state', ({
-    disabled: '未启用', stopped: '等待启动服务', unlinked: '待手机扫码', connecting: '连接中…', online: '已连接',
+    disabled: '未启用', stopped: '等待启动服务', unlinked: '未登录账号', connecting: '连接中…', online: '已连接',
     offline: '暂未连接，正在重连',
   })[relay.state]);
   const relayIssue = !!relay.url && ['connecting', 'offline', 'stopped'].includes(relay.state);
@@ -275,7 +282,7 @@ function render(statusChanged = false, previousRelease?: Status['release']) {
     statusText('connection-summary', !running ? '本机连接服务未启动' : !synced ? syncLabel : '本机已连接');
     if (focused?.closest('#connection-issues') && focused.closest('[hidden]')) element('connection-summary').focus();
     element('connect-description').classList.remove('error-text');
-    statusText('connect-description', relay.url ? '用手机网页的「添加电脑」扫描二维码。确认绑定后，本机可使用账号中的其他电脑。' : '需要从其他设备访问本机时，再设置云连接。本机聊天始终直接连接。');
+    statusText('connect-description', relay.url ? '日常连接请先登录云账号；旧设备仍可通过二维码添加。' : '需要从其他设备访问本机时，再设置云连接。本机聊天始终直接连接。');
   }
   const saveRelay = button('save-relay');
   saveRelay.toggleAttribute('disabled', busy);
@@ -283,6 +290,7 @@ function render(statusChanged = false, previousRelease?: Status['release']) {
   const saving = saveRelay.getAttribute('aria-busy') === 'true';
   for (const id of ['relay-url', 'relay-name']) field(id).toggleAttribute('disabled', saving);
   renderInvitation(relay);
+  renderAccountLogin();
   // 隐藏期间也要撤掉已消失设备的确认，避免同一设备再次出现时直接撤销。
   if (confirmPhone && !relay.phones.some(phone => phone.id === confirmPhone)) confirmPhone = '';
   renderPhones(relay);
@@ -433,6 +441,70 @@ function scheduleStatus(resume = false) {
 
 const openingWorkspace = ref(false);
 let activeWorkspace: 'local' | 'remote' | undefined;
+let accountLoginTimer: ReturnType<typeof setTimeout> | undefined;
+let accountLoginWaiting = false;
+
+function renderAccountLogin() {
+  button('login-account').disabled = busy || accountLoginWaiting;
+  button('cancel-account-login').hidden = !accountLoginWaiting;
+  button('logout-account').hidden = accountLoginWaiting || !state?.relay.url || ['disabled', 'unlinked'].includes(state.relay.state);
+  element('account-login-qr').hidden = !accountLoginWaiting;
+}
+
+async function checkAccountLogin() {
+  if (!accountLoginWaiting) return;
+  try {
+    const complete = await request<boolean>('poll_relay_login');
+    if (!accountLoginWaiting) return;
+    if (complete === true) {
+      accountLoginWaiting = false;
+      state = await request<Status>('status');
+      renderAccountLogin();
+      statusText('account-login-state', '已登录，可从聊天中的电脑名称切换电脑。');
+      scheduleStatus(true);
+      return;
+    }
+  } catch (error) {
+    if (!accountLoginWaiting) return;
+    statusText('account-login-state', errorMessage(error) + ' 可取消后重新登录。');
+    if (typeof error === 'object' && error && 'status' in error && [400, 410].includes(Number(error.status))) {
+      accountLoginWaiting = false;
+      renderAccountLogin();
+    }
+  }
+  if (accountLoginWaiting) accountLoginTimer = setTimeout(checkAccountLogin, 2000);
+}
+
+button('login-account').addEventListener('click', () => {
+  if (accountLoginWaiting) return;
+  if (!state?.relay.url) { selectSettings('remote'); field('relay-url').focus(); return; }
+  void run('login-account', '正在打开 GitHub 登录…', async () => {
+    const attempt = await request<{ url: string }>('begin_relay_login');
+    accountLoginWaiting = true;
+    statusText('account-login-state', '请在系统浏览器完成登录并确认这台电脑。也可用手机扫描下方二维码批准，完成后此窗口会自动更新。');
+    renderAccountLogin();
+    accountLoginTimer = setTimeout(checkAccountLogin, 2000);
+    await QRCode.toCanvas(element<HTMLCanvasElement>('account-login-qr'), attempt.url, { width: 200, margin: 3 });
+  });
+});
+button('cancel-account-login').addEventListener('click', () => {
+  void run('cancel-account-login', '正在取消登录…', async () => {
+    await request('cancel_relay_login');
+    accountLoginWaiting = false;
+    clearTimeout(accountLoginTimer);
+    renderAccountLogin();
+    statusText('account-login-state', '已取消登录，可重新开始或返回本机聊天。');
+  });
+});
+button('logout-account').addEventListener('click', () => {
+  void run('logout-account', '正在退出账号…', async () => {
+    await request('logout_relay_account');
+    state = await request<Status>('status');
+    renderAccountLogin();
+    statusText('account-login-state', '已退出账号。本机聊天和文件保留。');
+    if (activeWorkspace === 'remote') { activeWorkspace = undefined; await openWorkspace({ target: 'local' }); }
+  });
+});
 function renderWorkspace() {
   button('open-chat').disabled = openingWorkspace.value || button('save-relay').getAttribute('aria-busy') === 'true';
   const feedback = element('workspace-feedback');

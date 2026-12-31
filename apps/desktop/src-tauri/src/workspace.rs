@@ -288,9 +288,6 @@ async fn show_workspace(
             ("workspace-remote", url, None)
         }
     };
-    url.query_pairs_mut()
-        .append_pair("workspace", "desktop")
-        .append_pair("client", "native");
     if let Some(id) = &thread_id {
         if bridge.is_none() || id.is_empty() {
             return Err(BridgeError::invalid("请在本机打开关联对话。"));
@@ -354,6 +351,9 @@ async fn show_workspace(
     let opener = app.clone();
     let navigator = app.clone();
     let mut builder = WebviewBuilder::new(label, WebviewUrl::External(initial_url))
+        .initialization_script(
+            "Object.defineProperty(window, '__CODEX_DESKTOP_HOST__', {value: true});",
+        )
         .on_navigation(move |next| {
             if next.scheme() == "codex-mobile" && next.host_str() == Some("workspace") {
                 workspace_navigation(&navigator, label, next);

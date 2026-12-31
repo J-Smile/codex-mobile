@@ -89,8 +89,11 @@ export async function readPairingInvitation(value: string, target?: PairingTarge
 
 function openDevices(accountId: string) {
   return new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('codex-mobile-relay:' + accountId, 1);
-    request.onupgradeneeded = () => request.result.createObjectStore('desktops', { keyPath: 'id' });
+    const request = indexedDB.open('codex-mobile-relay:' + accountId, 2);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains('desktops')) request.result.createObjectStore('desktops', { keyPath: 'id' });
+      if (!request.result.objectStoreNames.contains('client')) request.result.createObjectStore('client');
+    };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
@@ -111,6 +114,24 @@ async function editDevices<T>(accountId: string, mode: IDBTransactionMode, actio
 export const loadDesktops = (accountId: string) => editDevices<Desktop[]>(accountId, 'readonly', store => store.getAll());
 export const saveDesktop = (accountId: string, desktop: Desktop) => editDevices(accountId, 'readwrite', store => store.put(desktop));
 export const forgetDesktop = (accountId: string, id: string) => editDevices(accountId, 'readwrite', store => store.delete(id));
+
+export async function loadClientIdentity(accountId: string, initial: PhoneIdentity) {
+  const db = await openDevices(accountId);
+  try {
+    return await new Promise<PhoneIdentity>((resolve, reject) => {
+      const tx = db.transaction('client', 'readwrite');
+      const store = tx.objectStore('client');
+      const request = store.get('identity');
+      let identity = initial;
+      request.onsuccess = () => {
+        if (request.result) identity = request.result;
+        else store.put(initial, 'identity');
+      };
+      tx.oncomplete = () => resolve(identity);
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally { db.close(); }
+}
 
 export async function removeAccountDesktop(id: string) {
   const response = await fetch('/relay/account/desktops/' + encodeURIComponent(id), { method: 'DELETE', redirect: 'error' });

@@ -27,7 +27,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let origin = std::env::var("CODEX_MOBILE_WEB_ORIGIN")?;
-    let router = codex_mobile_relay::router(origin, accounts);
+    let login = codex_mobile_relay::LoginConfig::from_env(&origin)?;
+    let router = codex_mobile_relay::router_with_login(origin, accounts, login);
     let addr = std::env::var("CODEX_MOBILE_RELAY_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("Codex Mobile relay listening on {}", listener.local_addr()?);

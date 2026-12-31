@@ -1,5 +1,6 @@
 mod approval;
 mod link;
+mod login;
 mod tunnel;
 
 use crate::{
@@ -87,6 +88,7 @@ pub struct RemoteAccess {
     trust: Mutex<Trust>,
     revoked: broadcast::Sender<String>,
     link_requested: Notify,
+    pending_login: Mutex<Option<login::LoginAttempt>>,
 }
 
 fn origin(url: &str) -> Result<String> {
@@ -208,6 +210,7 @@ impl RemoteAccess {
         let approver = read_json_optional(&directory.join("relay-approver.json"))?
             .map(serde_json::from_value)
             .transpose()?;
+        let pending_login = login::restore(&directory)?;
         Ok(Self {
             directory,
             settings: watch::channel(settings).0,
@@ -221,6 +224,7 @@ impl RemoteAccess {
             }),
             revoked: broadcast::channel(16).0,
             link_requested: Notify::new(),
+            pending_login: Mutex::new(pending_login),
         })
     }
 
@@ -310,10 +314,11 @@ impl RemoteAccess {
     }
 
     pub async fn workspace_session(&self, previous: Option<String>) -> Result<(String, String)> {
-        let settings =
-            self.settings.borrow().clone().ok_or_else(|| {
-                BridgeError::invalid("请先在手机连接中配置云连接地址并扫码绑定。")
-            })?;
+        let settings = self
+            .settings
+            .borrow()
+            .clone()
+            .ok_or_else(|| BridgeError::invalid("请先配置云连接地址并登录账号。"))?;
         let id = Identity::open(&self.directory)?.id()?;
         let response = reqwest::Client::builder()
             .timeout(link::CONNECT_TIMEOUT)
@@ -327,7 +332,7 @@ impl RemoteAccess {
         if response.status() == reqwest::StatusCode::FORBIDDEN {
             return Err(BridgeError::new(
                 403,
-                "请在已配对的手机上打开 Codex Mobile，等待本机同步互访权限后重试。首次使用请先绑定本机。",
+                "请在客户端设置中登录账号并开启远程访问，再打开电脑列表。",
             ));
         }
         if !response.status().is_success() {
