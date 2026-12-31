@@ -27,6 +27,13 @@ async function start() {
   const [{ createApp, h, ref, onScopeDispose }, config] = await Promise.all([import('vue'), cloud ? readLoginConfig() : undefined]);
   const portal = config && !desktopClient && location.pathname !== '/legacy-login'
     && (location.pathname === '/account' || (location.origin === config.loginOrigin && config.loginOrigin !== config.webOrigin));
+  if (portal) {
+    // 浏览器复用当前账号页打开授权链接时，只有片段变化。沿用首次进入的账号核对和授权预览。
+    window.addEventListener('hashchange', () => {
+      const fragment = new URLSearchParams(location.hash.slice(1));
+      if (fragment.has('authorize') || fragment.has('error')) location.reload();
+    });
+  }
   if (!portal && cloud && await initialSession?.catch(() => undefined)) restoreLoginDestination();
   const { default: Page } = portal ? await import('./features/relay/AccountHome.vue')
     : cloud ? await import('./features/relay/RelayHome.vue') : await import('./App.vue');

@@ -1120,7 +1120,7 @@ try {
         state.waitingFlags = ['waitingOnUserInput'];
         // 正文订阅可在横向翻页落位前恢复。等顶栏按钮持焦且能点中，再从键盘返回。
         const headerBack = page.getByRole('button', { name: '返回项目与聊天', exact: true });
-        const returns = viewport.width === 402 ? ['normal', 'scroll', 'history']
+        const returns = viewport.width === 402 ? ['normal', 'scroll', 'history', 'both']
           : viewport.width === 874 ? ['normal', 'history'] : ['normal'];
         for (const deferred of returns) {
           if (deferred !== 'normal') {
@@ -1136,7 +1136,7 @@ try {
             return Math.abs(pane.getBoundingClientRect().left - pane.closest('.app-shell').getBoundingClientRect().left) <= 2
               && button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
           });
-          if (deferred === 'history') {
+          if (deferred === 'history' || deferred === 'both') {
             // 让真实 popstate 晚于返回按钮的首帧，目录仍需原位回焦。
             await page.evaluate(() => {
               const back = history.back.bind(history);
@@ -1145,7 +1145,8 @@ try {
                 requestAnimationFrame(() => back());
               };
             });
-          } else if (deferred === 'scroll') {
+          }
+          if (deferred === 'scroll' || deferred === 'both') {
             // 让真实横向滚动在首帧检查后才落位，仍按原时限核对行、位置和命中范围。
             await page.locator('.app-shell').evaluate(shell => {
               const scroll = shell.scrollTo.bind(shell);

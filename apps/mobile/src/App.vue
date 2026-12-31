@@ -1395,10 +1395,8 @@ function backFromHeader(event: MouseEvent) {
     ? shell.value?.querySelector<HTMLButtonElement>('.navigation-pane [data-current-thread]') : undefined;
   backToPrevious();
   if (!row) return;
-  // history.back() 可能晚于首帧才切到目录。等目录显示且横向翻页落位，再检查原行。
+  // history.back 可能晚于下一帧才切回目录，等目录实际显示并落位后再回焦。
   pendingListFocus = () => {
-    if (!shell.value || Math.abs(shell.value.scrollLeft - navigationStart) > 2) return;
-    pendingListFocus = undefined;
     if (!listVisible.value || !row.isConnected || !canRestorePanelFocus(opener)) return;
     const area = row.closest('.browser-list')?.getBoundingClientRect();
     const box = row.getBoundingClientRect();
@@ -1587,6 +1585,7 @@ function onNavigationScrollEnd() {
     else {
       finishUsageExit();
       pendingListFocus?.();
+      pendingListFocus = undefined;
     }
   } else if ((selectedId.value || newChat.value) && Math.abs(position - chatStart) <= 2 && view.value !== 'chat') {
     if (archivedCatalog.value || searchOpen.value) { alignNavigation(); return; }
@@ -1622,7 +1621,11 @@ watch([view, authenticated], ([current, connected], [previous, wasConnected]) =>
     || previous === 'chat' && current === 'projects');
   void nextTick(() => {
     alignNavigation(connected && wasConnected && !betweenChatAndList);
-    if (current === 'projects') pendingListFocus?.();
+    // 已在目录位置时不会再有 scrollend。
+    if (navigationTarget === undefined && pendingListFocus) {
+      pendingListFocus();
+      pendingListFocus = undefined;
+    }
   });
 });
 

@@ -52,10 +52,10 @@ try {
       await page.getByRole('link', { name: '使用 GitHub 登录' }).waitFor();
       assert.equal(await page.locator('input[type=password]').count(), 0);
       signed = true;
-      // 模拟离开账号页再完成登录回跳。仅改变片段不会重新加载账号状态。
-      await page.goto('about:blank');
+      // 保留已打开的账号页，模拟浏览器在同一标签接到扫码授权地址。
       await page.goto(origin + '/account#authorize=synthetic-flow');
       await page.getByRole('button', { name: '确认登录并开启远程访问' }).waitFor();
+      assert.equal(new URL(page.url()).hash, '');
       await page.reload();
       await page.getByRole('button', { name: '确认登录并开启远程访问' }).click();
       await page.getByText('电脑已登录，请返回 Codex Mobile 客户端。').waitFor();
@@ -68,12 +68,15 @@ try {
       assert.equal(await page.locator('html').evaluate(node => node.hasAttribute('data-desktop-workspace')), !mobile);
       assert.equal(new URL(page.url()).search, '');
       await page.goto(origin + '/account#authorize=synthetic-flow');
-      const cancel = page.getByRole('button', { name: '取消', exact: true });
-      await cancel.click();
-      await cancel.waitFor({ state: 'detached' });
+      await page.getByRole('button', { name: '取消', exact: true }).click();
+      await page.getByRole('button', { name: '确认登录并开启远程访问' }).waitFor({ state: 'detached' });
       assert.equal(cancelled, true);
+      const otherTab = await context.newPage();
+      await otherTab.goto(origin + '/account');
+      await otherTab.getByRole('button', { name: '退出账号', exact: true }).waitFor();
       await page.getByRole('button', { name: '退出当前设备', exact: true }).click();
       await page.getByRole('link', { name: '使用 GitHub 登录' }).waitFor();
+      await otherTab.getByRole('link', { name: '使用 GitHub 登录' }).waitFor();
       assert.equal(signed, false);
       results.push({ viewport, passed: true });
     } finally { await context.close(); }
