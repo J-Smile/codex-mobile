@@ -259,9 +259,6 @@ impl Submissions {
                 if bridge_queue != (self.session.capabilities()["bridgeQueue"] == true) {
                     return Err(BridgeError::new(409, "队列通道已变化，请刷新后再发送。"));
                 }
-                if !selection.is_empty() {
-                    return Err(BridgeError::invalid("队列暂不支持覆盖模型设置。").before_send());
-                }
             }
             if !images.is_empty() {
                 self.session.require("images")?;
@@ -272,6 +269,9 @@ impl Submissions {
         .await
         .map_err(|error: BridgeError| error.before_send())?;
         let mut identity = json!([id, prompt, mode, images]);
+        if !selection.is_empty() {
+            identity.as_array_mut().unwrap().push(json!(selection));
+        }
         if bridge_queue {
             let operation = OperationIdentity {
                 owner: operation_owner,
@@ -282,14 +282,11 @@ impl Submissions {
             };
             let result = self
                 .desktop
-                .enqueue_text(operation, prompt, self.delivery.clone())
+                .enqueue_text(operation, prompt, selection, self.delivery.clone())
                 .await?;
             return Ok(
                 json!({"accepted":true,"queued":result["status"] == "queued","result":result}),
             );
-        }
-        if !selection.is_empty() {
-            identity.as_array_mut().unwrap().push(json!(selection));
         }
         if steer {
             identity.as_array_mut().unwrap().push(json!({"steer":true}));

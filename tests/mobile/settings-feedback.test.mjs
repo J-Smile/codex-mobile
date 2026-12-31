@@ -103,6 +103,7 @@ function delegationFixture(t, respond) {
     ref: vue.ref, shallowRef: vue.shallowRef, computed: vue.computed, nextTick: vue.nextTick, watch: vue.watch,
     composeDraftContext, splitDraftContext, submissions,
     selectedId: vue.ref('parent'), drafts: vue.reactive({ parent: '原稿' }), modelDrafts: {}, streamStatus: vue.ref('connected'), authenticated: vue.ref(true),
+    turns: vue.shallowRef([]),
     capabilities: vue.ref({ native: true, send: true, delegation: true, images: true, queue: true, contextReferences: true }), firstTurnPending: vue.ref(false),
     voice: { busy: vue.ref(false) }, useImageAttachments, shortcuts: { consume() {} }, scrollBottom() {}, resizeComposer() {},
   };

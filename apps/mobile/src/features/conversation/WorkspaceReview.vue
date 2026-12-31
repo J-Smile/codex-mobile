@@ -82,7 +82,8 @@ function move(offset: number) {
         type="button" class="review-row" :title="entry.path" aria-haspopup="dialog"
         @keydown.enter="$event.repeat && !$event.isComposing && $event.keyCode !== 229 && $event.preventDefault()"
         @click="emit('file', turn.id, entry.path)">
-        <FileCode /><span class="review-path" dir="rtl"><bdi dir="ltr">{{ changePathLabel(entry.path, cwd) }}</bdi></span>
+        <FileCode aria-hidden="true" />
+        <span class="review-path" dir="rtl"><bdi dir="ltr"><span>{{ changePathLabel(entry.path, cwd).replace(/[^/]+$/, '') }}</span><strong>{{ entry.path.split(/[\\/]/).at(-1) }}</strong></bdi></span>
         <small v-if="entry.additions != null && entry.deletions != null" class="file-counts" title="已完成编辑的累计行数"><span class="lines-added">+{{ entry.additions }}</span><span class="lines-removed">−{{ entry.deletions }}</span></small>
         <small v-else>行数未知</small>
       </button>
@@ -123,6 +124,10 @@ function move(offset: number) {
 .review h2, summary { font-weight: 550; margin-top: 5px; }
 .review-row { gap: 6px; text-align: left; }
 .review-row > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.review-row[aria-haspopup="dialog"]:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.review-row > svg:first-child, .review-row > small:not(.file-counts), .review-path bdi > span { color: var(--muted); }
+.review-row > small, .review-path bdi > span { font-size: 12px; white-space: nowrap; }
+.review-path strong { font-weight: 600; }
 .review .pending, .working { color: var(--link, var(--signal)); }
 summary { justify-content: space-between; min-height: 32px; border-radius: 6px; }
 summary::-webkit-details-marker { display: none; }

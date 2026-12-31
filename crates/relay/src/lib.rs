@@ -895,12 +895,12 @@ pub fn router(origin: String, accounts: Accounts) -> Router {
     router_with_login(origin, accounts, login)
 }
 
-pub fn router_with_login(origin: String, accounts: Accounts, login: LoginConfig) -> Router {
+pub fn router_with_login(origin: String, accounts: Accounts, login_config: LoginConfig) -> Router {
     let relay = Relay {
         passkeys: passkeys::Passkeys::new(&origin).map(Arc::new),
         approvals: Default::default(),
         desktop_links: Default::default(),
-        login: Arc::new(login::Login::new(login)),
+        login: Arc::new(login::Login::new(login_config)),
         origin: origin.into(),
         accounts: Arc::new(accounts),
         online: Arc::default(),

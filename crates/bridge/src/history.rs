@@ -1097,6 +1097,25 @@ impl History {
             .optional()?;
         Ok(parsed.transpose()?)
     }
+    pub(crate) fn user_message(
+        &self,
+        thread: &str,
+        turn: &str,
+        item: &str,
+    ) -> Result<Option<Value>> {
+        // 原始依据必须能回到同一轮的用户条目，不能用同名条目或实时摘要替代。
+        let parsed = self
+            .history()?
+            .query_row(
+                "SELECT i.item_json FROM thread_items i
+                 JOIN thread_turns t ON t.thread_id=i.thread_id AND t.turn_id=i.turn_id
+                 WHERE i.thread_id=? AND i.turn_id=? AND i.item_id=? AND i.item_type='userMessage'",
+                params![thread, turn, item],
+                |row| Ok(serde_json::from_str(item_json_text(row, 0)?)),
+            )
+            .optional()?;
+        Ok(parsed.transpose()?)
+    }
     // 仅在账号唯一时预览本机输入区，不使用其他主机的选择。
     pub fn composer_preview(&self) -> Option<Value> {
         const RECENT: &str = "composer-recent-model-configurations-v1";
@@ -1154,10 +1173,16 @@ impl History {
     }
 
     pub fn recent_models(&self) -> Result<Vec<String>> {
+        self.recent_models_for(None)
+    }
+    pub(crate) fn recent_models_for(&self, thread: Option<&str>) -> Result<Vec<String>> {
         let connection = self.state()?;
-        let mut statement=connection.prepare("SELECT DISTINCT model FROM threads WHERE model IS NOT NULL AND model!='' ORDER BY model")?;
+        let mut statement = connection.prepare(match thread {
+            Some(_) => "SELECT model FROM threads WHERE id=? AND model IS NOT NULL AND model!=''",
+            None => "SELECT DISTINCT model FROM threads WHERE model IS NOT NULL AND model!='' ORDER BY model",
+        })?;
         let values = statement
-            .query_map([], |r| r.get(0))?
+            .query_map(rusqlite::params_from_iter(thread), |r| r.get(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(values)
     }

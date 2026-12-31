@@ -276,7 +276,7 @@ const server = http.createServer((request, response) => {
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       state.threadStreams++;
       const current = state;
-      let text = current.manualReply
+      let text = current.manualReply || current.longReply
         ? Array.from({ length: 45 }, (_, index) => '隔离正文第 ' + (index + 1) + ' 段。用于检查流式追加后的阅读位置。').join('\n\n')
         : '隔离流式正文。';
       let tick = 0;
@@ -330,15 +330,16 @@ try {
     { width: 880, height: 210, entry: 'desktop', shortCatalog: true },
     { width: 881, height: 210, entry: 'desktop', hasTouch: true, shortCatalog: true },
     { width: 402, height: 874 }, { width: 874, height: 402 }, { width: 568, height: 320 },
-    { width: 1366, height: 768, entry: 'pc' }, { width: 1280, height: 900, entry: 'desktop' },
+    { width: 960, height: 768, entry: 'pc' }, { width: 1366, height: 768, entry: 'web' }, { width: 1280, height: 900, entry: 'desktop' },
     { width: 390, height: 844, firstPageRetry: true }, { width: 1440, height: 900, entry: 'pc', firstPageRetry: true },
     { width: 1280, height: 800, entry: 'desktop', firstPageRetry: true },
   ]) {
-    const desktop = entry === 'desktop';
+    const native = entry === 'desktop';
+    const desktop = native || viewport.width >= 1000;
     // 短横屏同时验证归档补页，其他尺寸保留原有的单页归档。
     const archivedRows = rows.slice(viewport.width === 568 ? -100 : -44).map(row => ({ ...row, id: 'archive-' + row.id, title: '归档' + row.title, archived: true }));
     state = { calls: [], windows: [], archivedRows, tick: 0, threadStreams: 0, closedThreadStreams: 0, revision: 0, waitingFlags: ['waitingOnApproval'] };
-    if (entry === 'pc' && !shortCatalog) state.pinnedId = rows[30].id;
+    if (entry === 'pc' && !shortCatalog && !desktop) state.pinnedId = rows[30].id;
     if (shortCatalog && entry === 'mobile') state.operations = [{ id: 'short-notice-0001', target: rows[0].id, kind: 'message', phase: 'unknown' }];
     const task = setInterval(() => state.tick++, 100);
     const context = await browser.newContext({ viewport, hasTouch, reducedMotion: 'reduce', serviceWorkers: 'block', colorScheme: viewport.width === 402 ? 'dark' : 'light' });
@@ -348,7 +349,8 @@ try {
     const result = { viewport, entry, desktop, status: 'passed', requests: state.windows };
     try {
       if (firstPageRetry) state.pageGate = Promise.withResolvers();
-      await page.goto(origin + (desktop ? '/?workspace=desktop&client=native' : '/'));
+      if (native) await page.addInitScript(() => { window.isTauri = true; });
+      await page.goto(origin + '/');
       const list = page.locator('.navigation-pane .browser-list');
       const firstRow = list.locator('.browser-thread').first();
       const footer = page.locator('.navigation-footer');
@@ -422,13 +424,23 @@ try {
         const header = page.locator('.navigation-header');
         if (hasTouch) {
           const touch = await context.newCDPSession(page);
-          const box = await header.boundingBox();
-          const x = box.x + box.width / 2;
-          await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: box.y + box.height - 4 }] });
-          for (const y of [box.height * 0.6, box.height * 0.3, 4]) {
-            await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: box.y + y }] });
+          const { x, start, end, overflow, hit } = await header.evaluate(element => {
+            const box = element.getBoundingClientRect();
+            const pane = element.closest('.navigation-content');
+            const x = box.left + box.width / 2;
+            const start = box.bottom - 4;
+            return { x, start, end: box.top + 4, overflow: pane.scrollHeight - pane.clientHeight,
+              hit: element.contains(document.elementFromPoint(x, start)) };
+          });
+          assert.ok(hit && overflow > 0, '手势从可滚动目录的头部开始');
+          // 固定匀速上滑、停稳抬手，避免相邻事件时间过近产生反向惯性。
+          const time = Date.now() / 1000 - 0.5;
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: start }], timestamp: time });
+          for (let step = 1; step <= 3; step++) {
+            const y = start + (end - start) * step / 3;
+            await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y }], timestamp: time + step / 10 });
           }
-          await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [], timestamp: time + 0.5 });
           await touch.detach();
         } else {
           await header.hover();
@@ -552,7 +564,7 @@ try {
             && box.left >= Math.max(0, area.left) && box.right <= Math.min(innerWidth, area.right)
             && button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
         }), '末行按 Tab 到达完整可见且能点中的重试按钮');
-        if (entry === 'pc') {
+        if (entry === 'pc' && !desktop) {
           // 补页已明确失败，临时离开列表再回来仍应等待手动重试。
           const retryPosition = await scrollTop();
           await openEmptySearch();
@@ -577,7 +589,7 @@ try {
           assert.deepEqual(await preview.locator('strong').allTextContents(), [last], '已在末行时继续向下不打断预览');
         }
         const nextRow = list.locator('[data-row-index="' + loaded + '"]');
-        if (entry === 'pc') {
+        if (entry === 'pc' && !desktop) {
           // 普通网页上先往回读一行，重试快照同时把首条聊天置顶。
           await page.keyboard.press('ArrowUp');
           const previous = matches[loaded - 2].title;
@@ -659,8 +671,8 @@ try {
         }
         assert.ok(await nextButton.evaluate(el => el === document.activeElement), 'Tab 能到达空归档的下一个操作');
       }
-      if (entry === 'pc') {
-        assert.equal(await page.locator('.desktop-workspace').count(), 0, '普通网页使用无参数入口');
+      if (entry === 'pc' && !desktop) {
+        assert.equal(await page.locator('.desktop-workspace').count(), 0, '窄窗网页使用单栏');
         // 在列表顶部跨到置顶项。面板接管焦点后，目录可以直接应用取消置顶的快照。
         await list.locator('[data-row-index="2"]').press('ArrowUp');
         await openManagement(rows[30], 'Shift+F10');
@@ -683,13 +695,34 @@ try {
 
         // 同一普通网页调宽，滚轮只移动视口，管理仍跟随键盘选中的聊天。
         const beforeResize = state.windows.length;
+        result.listResize = [];
+        async function recordWindow() {
+          const snapshot = await list.evaluate(element => {
+            const buttons = element.querySelectorAll('.browser-thread');
+            return {
+              width: innerWidth, top: element.scrollTop, height: element.clientHeight,
+              rowHeight: buttons[0].closest('.catalog-row').offsetHeight,
+              first: Number(buttons[0].dataset.rowIndex), last: Number(buttons[buttons.length - 1].dataset.rowIndex),
+              index: Number(document.activeElement.dataset.rowIndex),
+            };
+          });
+          const thread = rows[snapshot.index];
+          await checkFocusedRow(list, thread.title);
+          assert.ok(snapshot.last - snapshot.first + 1 <= Math.ceil(snapshot.height / snapshot.rowHeight) + 11,
+            '切换布局仍只渲染可见行、边缘残行和上下各五行');
+          result.listResize.push({ ...snapshot, id: thread.id });
+        }
+        await recordWindow();
         for (const width of [1280, 1440]) {
           const index = Number(await focusedRow.getAttribute('data-row-index'));
+          const original = await focusedRow.elementHandle();
           await page.setViewportSize({ width, height: 900 });
+          await page.locator('.app-shell.desktop-workspace').waitFor();
           assert.ok(await page.evaluate(() => location.pathname === '/' && !location.search
-            && !document.documentElement.matches('[data-desktop-workspace], [data-desktop-client]')
+            && document.documentElement.matches('[data-desktop-workspace]:not([data-desktop-client])')
             && !navigator.maxTouchPoints && matchMedia('(hover: hover) and (pointer: fine)').matches));
-          await checkFocusedRow(list, rows[index].title);
+          assert.ok(await original.evaluate(row => row === document.activeElement), '调宽保留原聊天按钮和键盘焦点');
+          await recordWindow();
           await focusedRow.hover();
           await list.locator('.browser-thread:hover').getByText(rows[index].title, { exact: true }).waitFor();
           const top = await list.evaluate(el => el.scrollTop);
@@ -706,7 +739,13 @@ try {
           assert.equal(state.windows.length, beforeResize, '调宽、滚轮和键盘管理不增加目录订阅');
           assert.equal(state.threadStreams, 0, '从悬停切回键盘管理不打开正文');
         }
+        // 缩到单栏后，搜索返回应保持原有的键盘行为。
+        const lastFocused = await focusedRow.locator('.thread-title').innerText();
         await page.setViewportSize(viewport);
+        await page.locator('.app-shell:not(.desktop-workspace)').waitFor();
+        await checkFocusedRow(list, lastFocused);
+        await recordWindow();
+        assert.equal(state.windows.length, beforeResize, '缩回单栏不额外补页');
 
         // 选择第二条，确保关闭嵌套管理后没有回到搜索框或第一条结果。
         const beforeSearch = state.windows.length;
@@ -798,7 +837,14 @@ try {
         assert.equal(await heading.getAttribute('aria-expanded'), 'false');
         assert.ok(await label.evaluate(el => document.activeElement === el));
         await page.keyboard.press('Tab');
+        await statusBar.locator('button.catalog-count:focus').waitFor();
+        await page.keyboard.press('Tab');
         await list.locator('.pinned-heading:focus').waitFor();
+        await page.keyboard.press('Shift+Tab');
+        await statusBar.locator('button.catalog-count:focus').waitFor();
+        await page.keyboard.press('Enter');
+        await list.locator('.pinned-heading:focus').waitFor();
+        assert.equal(await heading.getAttribute('aria-expanded'), 'false', '定位到折叠置顶组不更改折叠偏好');
         assert.deepEqual(state.windows.slice(beforePins).map(entry => entry.limit), [50, 100, 150],
           '应用更新使列表再次变短，状态区持焦时新页直接折叠，不再连续扩窗');
         assert.ok(state.calls.every(call => call.method === 'GET'), '关闭管理不提交变更');
@@ -860,6 +906,14 @@ try {
       assert.equal(await waitingRow.locator('.thread-executing').count(), 0, '待审批优先于执行图标');
       assert.equal(await waitingRow.locator('.thread-unread').isVisible(), !desktop);
       assert.equal(await page.locator('.navigation-pane .thread-attention').count(), 1);
+      const locate = statusBar.getByRole('button', { name: /定位首个待处理/ });
+      const beforeLocate = state.windows.length;
+      assert.ok(await locate.evaluate(el => el.scrollWidth <= el.clientWidth), '待处理入口文字完整');
+      if (hasTouch) await locate.tap();
+      else await locate.press('Enter');
+      await focusedRow.getByText('隔离聊天 3', { exact: true }).waitFor();
+      assert.equal(state.windows.length, beforeLocate, '定位已加载的待处理聊天不重新订阅');
+      assert.ok(await attention.isVisible());
       if (desktop) {
         await waitingRow.hover();
         await preview.getByText('待审批', { exact: true }).waitFor();
@@ -944,12 +998,14 @@ try {
         await checkFocusedRow(list, rows[0].title);
       }
       assert.equal(state.windows.length, 1, '置顶、取消置顶和键盘回焦共用首屏目录订阅');
+      state.longReply = entry === 'web';
       state.snapshotGate = Promise.withResolvers();
       await page.locator('.navigation-pane .browser-thread').first().click();
       await page.locator('.header-status').getByText('正在读取对话', { exact: true }).waitFor();
       state.snapshotGate.resolve();
       state.snapshotGate = undefined;
       await page.locator('#md-list-answer').waitFor();
+      state.longReply = false;
       if (desktop) {
         await waitingRow.focus();
         state.waitingFlags = ['waitingOnUserInput'];
@@ -959,7 +1015,36 @@ try {
       }
       await page.waitForTimeout(300);
       const collapseSidebar = page.getByRole('button', { name: '收起对话列表', exact: true });
-      if (desktop) {
+      if (entry === 'web') {
+        const input = page.getByRole('textbox', { name: '消息内容' });
+        await input.fill('缩窗前的草稿');
+        const scroller = page.locator('.conversation-scroll');
+        await scroller.hover();
+        await page.mouse.wheel(0, -600);
+        await page.getByRole('button', { name: '回到最新消息', exact: true }).waitFor();
+        const reading = await scroller.evaluate(element => {
+          const top = element.getBoundingClientRect().top;
+          return [...element.querySelectorAll('#md-list-answer p')].find(p => p.getBoundingClientRect().top >= top)?.textContent;
+        });
+        assert.ok(reading?.startsWith('隔离正文第 '), '从长正文中间缩窗');
+        const streams = state.threadStreams;
+        await page.setViewportSize({ width: 520, height: 420 });
+        await page.locator('.app-shell.show-chat:not(.desktop-workspace) .navigation-pane[inert]').waitFor({ state: 'attached' });
+        await page.locator('.chat-header').getByText(rows[0].title, { exact: true }).waitFor();
+        assert.equal(await collapseSidebar.count(), 0);
+        assert.equal(await input.innerText(), '缩窗前的草稿');
+        assert.ok(await input.evaluate(element => element === document.activeElement), '缩窗保留正在输入的焦点');
+        const previous = await page.locator('#md-list-answer').textContent();
+        await page.waitForFunction(text => document.querySelector('#md-list-answer')?.textContent !== text, previous);
+        assert.ok(await scroller.getByText(reading, { exact: true }).evaluate(paragraph => {
+          const box = paragraph.getBoundingClientRect();
+          const area = paragraph.closest('.conversation-scroll').getBoundingClientRect();
+          return box.bottom > area.top && box.top < area.bottom;
+        }), '单栏继续更新正文时原阅读段落仍可见');
+        assert.equal(state.threadStreams, streams, '缩窗不重新打开正文');
+        result.webResize = { width: 520, reading, streams };
+      }
+      if (native) {
         await page.setViewportSize({ width: 520, height: 420 });
         await page.waitForFunction(() => {
           const pane = document.querySelector('.navigation-content');
@@ -985,7 +1070,7 @@ try {
       const scrollerBefore = await page.locator('.conversation-scroll').evaluate(element => ({ top: element.scrollTop, height: element.scrollHeight }));
       await page.waitForTimeout(900);
       const after = await page.locator('#md-list-answer').textContent();
-      if (desktop) {
+      if (native) {
         assert.notEqual(after, before, '侧栏收起不停止可见正文');
         const assertVisibleCollapseSidebar = async message => {
           assert.ok(await collapseSidebar.evaluate(button => {
@@ -1029,21 +1114,45 @@ try {
         state.snapshotGate.resolve();
         state.snapshotGate = undefined;
         await page.locator('.header-status .connection-dot.online').waitFor();
+        if (entry === 'web') {
+          assert.equal(await page.getByRole('textbox', { name: '消息内容' }).innerText(), '缩窗前的草稿', '从单栏目录重新进入时草稿归属不变');
+        }
         state.waitingFlags = ['waitingOnUserInput'];
         // 正文订阅可在横向翻页落位前恢复。等顶栏按钮持焦且能点中，再从键盘返回。
         const headerBack = page.getByRole('button', { name: '返回项目与聊天', exact: true });
-        await headerBack.focus();
-        await page.waitForFunction(() => {
-          const button = document.querySelector('.chat-header .back-project:focus');
-          if (!button) return false;
-          const rect = button.getBoundingClientRect();
-          const pane = button.closest('.chat-pane');
-          return Math.abs(pane.getBoundingClientRect().left - pane.closest('.app-shell').getBoundingClientRect().left) <= 2
-            && button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
-        });
-        await page.keyboard.press('Enter');
-        await checkFocusedRow(list, rows[0].title);
-        assert.equal(await list.evaluate(element => element.scrollTop), listTop, '键盘从顶栏直接返回时保留目录位置');
+        for (const delayScroll of viewport.width === 402 ? [false, true] : [false]) {
+          if (delayScroll) {
+            await firstRow.press('Enter');
+            await page.locator('.header-status .connection-dot.online').waitFor();
+          }
+          await headerBack.focus();
+          await page.waitForFunction(() => {
+            const button = document.querySelector('.chat-header .back-project:focus');
+            if (!button) return false;
+            const rect = button.getBoundingClientRect();
+            const pane = button.closest('.chat-pane');
+            return Math.abs(pane.getBoundingClientRect().left - pane.closest('.app-shell').getBoundingClientRect().left) <= 2
+              && button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+          });
+          if (delayScroll) {
+            // 让真实横向滚动在首帧检查后才落位，仍按原时限核对行、位置和命中范围。
+            await page.locator('.app-shell').evaluate(shell => {
+              const scroll = shell.scrollTo.bind(shell);
+              shell.scrollTo = options => {
+                delete shell.scrollTo;
+                requestAnimationFrame(() => scroll(options));
+              };
+            });
+          }
+          await page.keyboard.press('Enter');
+          await checkFocusedRow(list, rows[0].title);
+          assert.equal(await list.evaluate(element => element.scrollTop), listTop, '键盘从顶栏直接返回时保留目录位置');
+        }
+        if (entry === 'web') {
+          await page.setViewportSize(viewport);
+          await page.locator('.app-shell.desktop-workspace').waitFor();
+          await checkFocusedRow(list, rows[0].title);
+        }
       }
       // 从目录进入待回答的任务，写到一半切走，再回到原任务继续作答。
       const backToList = page.getByRole('button', { name: '返回项目与聊天', exact: true });

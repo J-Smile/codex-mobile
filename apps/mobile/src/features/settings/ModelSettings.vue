@@ -33,7 +33,7 @@ const connectionEfforts = ref<string[]>([]);
 const composerPermission = ref<string>();
 const customModel = ref(false);
 const fieldsDisabled = computed(() => !loaded.value || loading.value || !props.connected);
-defineExpose({ composerPermission, review: () => { open.value = true; } });
+defineExpose({ composerPermission, review: () => { if (!props.newThread) open.value = true; } });
 const inheritLabel = computed(() => props.newThread ? '桌面默认' : '沿用当前对话');
 const modelName = (value: string) => value.replace(/^gpt-/, '').replace(/(^|[- ])([a-z])/g, (_, prefix, char) => (prefix ? ' ' : '') + char.toUpperCase());
 const effortName = (value: string) => ({ none: '无', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: props.desktop ? 'Max' : '最高', ultra: props.desktop ? 'Ultra' : '超高' }[value] || value);
@@ -59,21 +59,33 @@ function openSheet(event: MouseEvent) {
   (event.currentTarget as HTMLButtonElement).focus({ preventScroll: true });
   open.value = true;
 }
+const threadId = computed(() => props.newThread ? undefined : props.thread?.id);
 let optionsRequest: AbortController | undefined;
+function clearCatalog() {
+  loaded.value = false;
+  catalog.value = [];
+  recentModels.value = [];
+  connectionEfforts.value = [];
+}
 async function readOptions(background = false, initialOpen = false) {
   if ((!open.value && !background) || !props.connected) return;
   optionsRequest?.abort();
-  const controller = new AbortController();
-  optionsRequest = controller;
   if (!background) {
     focusSearch.value = false;
-    loading.value = true;
-    loaded.value = false;
+    clearCatalog();
     error.value = '';
   }
+  // 已有聊天等编号就绪后再查，不能借用新聊天的默认目录。
+  if (!props.newThread && !threadId.value) {
+    loading.value = false;
+    return;
+  }
+  const controller = new AbortController();
+  optionsRequest = controller;
+  if (!background) loading.value = true;
   try {
     const query = new URLSearchParams();
-    if (!props.newThread && props.thread?.id) query.set('threadId', props.thread.id);
+    if (threadId.value) query.set('threadId', threadId.value);
     if (background) query.set('preview', '1');
     const url = '/api/model-options' + (query.size ? '?' + query : '');
     const data = await request<{ composerModel?: ComposerModel | null; composerPermission?: string; models?: ModelOption[]; recentModels: string[]; efforts: string[] }>(url, { signal: controller.signal });
@@ -110,6 +122,7 @@ async function readOptions(background = false, initialOpen = false) {
 watch(open, value => {
   if (value) {
     filter.value = '';
+    customModel.value = false;
     if (!props.desktop) presented.value = true;
     model.value = props.selection.model || '';
     effort.value = props.selection.thinking || '';
@@ -119,15 +132,16 @@ watch(open, value => {
     loading.value = false;
   }
 });
-watch([() => props.connected, () => props.refresh], ([connected], old) => {
+watch([() => props.connected, () => props.refresh, threadId], ([connected, , id], old) => {
   if (!connected) {
     if (modelForm.value?.matches(':focus-within')) closeButton.value?.focus();
     optionsRequest?.abort();
     composerModel.value = undefined;
     composerPermission.value = undefined;
-    loaded.value = loading.value = false;
+    clearCatalog();
+    loading.value = false;
   } else if (open.value) {
-    if (!old[0]) void readOptions();
+    if (!old[0] || id !== old[2]) void readOptions();
   } else if (props.newThread) void readOptions(true);
 }, { immediate: true });
 onBeforeUnmount(() => { optionsRequest?.abort(); });
@@ -138,10 +152,12 @@ const useModelList = computed(() => loaded.value && (modelIds.value.length >= 11
 const modelOptions = computed<{ id: string; name: string; label?: string; detail?: string }[]>(() => {
   const current = modelName(currentModel.value);
   const suffix = props.newThread ? '（最近使用）' : '（当前对话）';
+  // 读取期间和失败时只回显已有选择，保留草稿，避免空白下拉框。
+  const visibleIds = !loaded.value && model.value ? [model.value] : modelIds.value;
   return [
     { id: '', name: current ? current + suffix : inheritLabel.value, label: inheritLabel.value,
       detail: current && (props.newThread ? '最近使用 ' + current : current) },
-    ...modelIds.value.map(id => {
+    ...visibleIds.map(id => {
       if (id === currentModel.value) return { id, name: current + '（本轮指定）', label: current, detail: '本轮指定' };
       return { id, name: modelName(id) };
     }),
@@ -155,7 +171,7 @@ const filteredModels = computed(() => {
 });
 const effortOptions = computed(() => [
   { id: '', name: currentEffort.value ? effortName(currentEffort.value) + (props.newThread ? '（最近）' : '（当前）') : inheritLabel.value },
-  ...efforts.value.map(id => ({ id, name: effortName(id) })),
+  ...(!loaded.value && effort.value ? [effort.value] : efforts.value).map(id => ({ id, name: effortName(id) })),
 ]);
 // 只能定位到桌面实际支持的档位，无法定位时保留继承档。
 const sliderEfforts = computed(() => efforts.value.includes(currentEffort.value) ? efforts.value : ['', ...efforts.value]);
@@ -203,11 +219,14 @@ function save() {
 </script>
 
 <template>
-  <button v-if="!desktop" type="button" class="model-button" :disabled="!connected || sending" aria-label="模型与思考强度" aria-haspopup="dialog" :aria-expanded="presented" :title="selection.model || currentModel || (newThread ? '桌面默认' : '模型与思考强度')"
+  <span v-if="newThread" class="model-button" role="status" :title="[modelLabel, effortLabel].filter(Boolean).join(' · ')">
+    <span class="model-name">{{ modelLabel }}</span><span v-if="effortLabel" class="model-effort">{{ effortLabel }}</span>
+  </span>
+  <button v-else-if="!desktop" type="button" class="model-button" :disabled="!connected || sending" aria-label="模型与思考强度" aria-haspopup="dialog" :aria-expanded="presented" :title="selection.model || currentModel || (newThread ? '桌面默认' : '模型与思考强度')"
     @click="openSheet">
     <span class="model-name">{{ modelLabel }}</span><span v-if="effortLabel" class="model-effort">{{ effortLabel }}</span><ArrowDown />
   </button>
-  <component :is="desktop ? DesktopComposerPopover : NativeSheet" :open="open"
+  <component v-if="!newThread" :is="desktop ? DesktopComposerPopover : NativeSheet" :open="open"
     v-bind="desktop ? { align: 'end' as const, label: '模型与思考强度' } : { labelledby: 'model-title', panelClass: 'settings-modal' }"
     @open="open = true" @close="open = false" @after-close="presented = false">
     <template #trigger>

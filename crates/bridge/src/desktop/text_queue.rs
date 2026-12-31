@@ -16,6 +16,7 @@ struct TextItem {
     request_id: String,
     instance: String,
     prompt: String,
+    selection: MessageModel,
 }
 
 impl LiveView {
@@ -215,6 +216,7 @@ impl Desktop {
         self: &Arc<Self>,
         operation: OperationIdentity,
         prompt: String,
+        selection: MessageModel,
         delivery: Arc<Delivery>,
     ) -> Result<Value> {
         let OperationIdentity {
@@ -261,6 +263,7 @@ impl Desktop {
             request_id: key,
             instance,
             prompt,
+            selection,
         }));
         queue.publish(&follow);
         if !queue.running {
@@ -551,7 +554,7 @@ impl Desktop {
                 id,
                 &item.prompt,
                 &item.request_id,
-                &MessageModel::default(),
+                &item.selection,
             )
             .await;
         // 已确认未写入时仍占用原排队编号，用户移除后按取消处理，避免旧请求重新入队。
@@ -807,8 +810,13 @@ mod tests {
         set_turn(&peer, &desktop, 1, "inProgress").await;
         assert_eq!(desktop.session.capabilities()["bridgeQueue"], true);
         for index in [1, 1, 2] {
+            let mut message = input(index);
+            if index == 1 {
+                message["model"] = json!("fixture-model");
+                message["thinking"] = json!("high");
+            }
             let receipt = submissions
-                .send("phone".into(), CHAT, input(index))
+                .send("phone".into(), CHAT, message)
                 .await
                 .unwrap();
             assert_eq!(receipt["queued"], true);
@@ -881,9 +889,10 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0]["prompt"], "合成消息1");
         assert_eq!(sent[1]["prompt"], "合成消息2");
-        assert!(sent
-            .iter()
-            .all(|args| args["threadId"] == CHAT && args.get("model").is_none()));
+        assert!(sent.iter().all(|args| args["threadId"] == CHAT));
+        assert_eq!(sent[0]["model"], "fixture-model");
+        assert_eq!(sent[0]["thinking"], "high");
+        assert!(sent[1].get("model").is_none() && sent[1].get("thinking").is_none());
         drop(calls);
         let rows = delivery
             .operations

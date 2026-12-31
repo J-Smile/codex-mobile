@@ -477,6 +477,20 @@ fn historical_delivery_rejects_other_sources_summaries_and_answers_before_the_qu
     assert!(answered(
         json!({"type":"steeringUserMessage","steerAcknowledged":true,"input":input})
     ));
+    let desktop_answer = format!(
+        "<send_user_message_question_reply>{}</send_user_message_question_reply>\n补充说明",
+        json!([{"questionItemId":item.replace(',', ", "),"question":"选择位置",
+            "answer":"包含 </send_user_message_question_reply> 的回答"}])
+    );
+    assert!(answered(
+        json!({"type":"userMessage","content":[{"type":"text","text":desktop_answer}]})
+    ));
+    assert!(!answered(
+        json!({"type":"userMessage","content":[{"type":"text","text":format!("引用 {desktop_answer}")}]})
+    ));
+    assert!(!answered(
+        json!({"type":"userMessage","content":[{"type":"text","text":desktop_answer.replace(", 0]", ", 1]")}]})
+    ));
     let saved = json!({"id":"answer","type":"functionCallOutput","namespace":"codex_app","name":"send_message_to_thread",
         "output":format!("<codex_delegation><source_thread_id>origin</source_thread_id><input>{body}</input></codex_delegation>")});
     for change in [

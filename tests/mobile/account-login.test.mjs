@@ -1,9 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readLoginConfig, startWebLogin, restoreLoginDestination, approveLogin } from '../../apps/mobile/src/features/relay/login.ts';
-import { navigateDesktopHost } from '../../apps/mobile/src/desktopHost.ts';
 
-for (const name of ['location', 'sessionStorage', 'history', 'window']) {
+for (const name of ['location', 'sessionStorage', 'history', 'window', 'isTauri']) {
   if (!(name in globalThis)) Object.defineProperty(globalThis, name, { value: undefined, writable: true, configurable: true });
 }
 
@@ -28,15 +27,17 @@ test('登录跳转保留目标聊天，返回后恢复一次；拒绝外站或�
   }
 });
 
-test('URL 参数不能伪装原生宿主，宿主标识可以在干净地址发起导航', t => {
+test('URL 参数不能伪装原生宿主，宿主标识可以在干净地址发起导航', async t => {
   const location = { href: 'https://codex.example/?workspace=desktop&client=native', search: '?workspace=desktop&client=native' };
   const window = {};
   t.mock.property(globalThis, 'window', window);
   t.mock.property(globalThis, 'location', location);
+  const { navigateDesktopHost } = await import('../../apps/mobile/src/desktopHost.ts?browser');
   assert.equal(navigateDesktopHost('local'), false);
-  window.__CODEX_DESKTOP_HOST__ = true;
+  t.mock.property(globalThis, 'isTauri', true);
   location.search = '';
-  assert.equal(navigateDesktopHost('local'), true);
+  const native = await import('../../apps/mobile/src/desktopHost.ts?native');
+  assert.equal(native.navigateDesktopHost('local'), true);
   assert.equal(location.href, 'codex-mobile://workspace/local');
 });
 

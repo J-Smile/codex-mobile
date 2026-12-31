@@ -190,8 +190,11 @@ async fn catalog_runtime_status_batches_pins_and_does_not_change_page_membership
     let mut rows = Vec::new();
     for index in 0..205 {
         let id = uuid::Uuid::new_v4().to_string();
-        mock.set_thread(&id, support::official_thread(&id, index % 2 == 0))
-            .await;
+        let mut state = support::official_thread(&id, index % 2 == 0);
+        if index % 100 == 0 {
+            state["thread"]["modelProvider"] = json!("other-provider");
+        }
+        mock.set_thread(&id, state).await;
         rows.push(json!({"id":id,"status":"idle","title":"历史标题","pinnedIndex":index + 1,"isUnread":true}));
     }
     let mut page = json!({"threads":rows,"nextCursor":"preserved-cursor"});
@@ -771,6 +774,7 @@ async fn shared_mcp_uses_the_same_tools_and_manages_archived_threads_without_loa
     let session = Session::new(f.paths.clone());
     let connection = session.connect().await.unwrap();
     assert!(connection.has_mcp_tools());
+    assert_eq!(session.capabilities()["threadDelete"], true);
     let desktop = Desktop::with_session(
         f.paths.clone(),
         Arc::new(History::new(f.paths.codex_home.clone())),
@@ -816,7 +820,16 @@ async fn shared_mcp_uses_the_same_tools_and_manages_archived_threads_without_loa
             .unwrap_err()
             .before_send
     );
+    mock.ignore_attachment_filter
+        .store(true, std::sync::atomic::Ordering::Release);
+    let error = desktop
+        .manage_thread(id, "delete", json!({"confirm":"delete-thread"}))
+        .await
+        .unwrap_err();
+    assert!(error.before_send);
     assert_eq!(mock.count("thread/delete").await, 0);
+    mock.ignore_attachment_filter
+        .store(false, std::sync::atomic::Ordering::Release);
     let child = crate::native_test_support::OTHER;
     let grandchild = crate::native_test_support::CREATED;
     for (child_id, parent, archived) in [(child, id, false), (grandchild, child, true)] {
@@ -1083,7 +1096,10 @@ async fn ordinary_send_queues_when_the_desktop_has_already_started_a_turn() {
             "等上一轮完成",
             "ordinary-send",
             &[],
-            &MessageModel::default(),
+            &MessageModel {
+                model: Some("fixture-model".into()),
+                thinking: Some("high".into()),
+            },
             false,
         )
         .await

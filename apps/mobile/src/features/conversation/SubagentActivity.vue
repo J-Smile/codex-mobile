@@ -12,6 +12,11 @@ const prompt = computed(() => {
   const value = props.item.prompt;
   return typeof value === 'string' ? value : '';
 });
+const listLabel = computed(() => `子任务${agents.value.length ? `，共 ${agents.value.length} 项` : ''}`);
+
+function agentState(agent: { completed: boolean; failed: boolean }) {
+  return agent.failed ? 'failed' : agent.completed ? 'completed' : 'active';
+}
 </script>
 
 <template>
@@ -20,14 +25,16 @@ const prompt = computed(() => {
       <div class="tool-section-label">任务内容</div>
       <div class="subagent-text" tabindex="0" role="group" aria-label="任务内容">{{ prompt }}</div>
     </template>
+    <div v-if="unlinkedError" class="tool-section-label subagent-result-label">失败详情</div>
     <div v-if="unlinkedError" class="subagent-text" tabindex="0" role="group" aria-label="子智能体执行失败">{{ unlinkedError }}</div>
-    <ul v-if="agents.length" class="subagent-list">
-      <li v-for="agent in agents" :key="agent.id" class="subagent-entry">
+    <ul v-if="agents.length" class="subagent-list" :aria-label="listLabel">
+      <li v-for="agent in agents" :key="agent.id" :class="['subagent-entry', `subagent-entry-${agentState(agent)}`]" :data-agent-id="agent.id" :data-agent-state="agentState(agent)">
         <div class="subagent-heading">
           <span class="subagent-name" :title="agent.path || agent.name">{{ agent.name }}</span>
-          <span :class="['subagent-status', { 'subagent-failed': agent.failed }]">{{ agent.status }}</span>
+          <span :class="['subagent-status', { 'subagent-failed': agent.failed }]" aria-live="polite">{{ agent.status }}</span>
         </div>
         <p v-if="agent.meta" class="subagent-meta">{{ agent.meta }}</p>
+        <div v-if="agent.message" class="tool-section-label subagent-result-label">返回</div>
         <div v-if="agent.message" class="subagent-text" tabindex="0" role="group"
           :aria-label="agent.status + ' · ' + agent.name + ' · ' + agent.id">{{ agent.message }}</div>
         <a class="subagent-link" :href="conversationLink(agent.id)" :aria-label="agent.linkLabel" :title="agent.id">
@@ -48,9 +55,15 @@ const prompt = computed(() => {
 .subagent-status { flex-shrink: 0; color: var(--muted); font-size: 12px; }
 .subagent-failed { color: var(--muted); }
 .subagent-meta, .subagent-empty { margin: 4px 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-.subagent-text { max-height: min(40vh, 320px); overflow: auto; overscroll-behavior: contain; margin: 6px 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.subagent-result-label { margin-top: 8px; }
+.subagent-text { max-height: min(40vh, 320px); overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; scroll-padding-block: 8px; margin: 6px 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2; }
 .subagent-link { display: inline-flex; align-items: center; gap: 5px; min-height: 44px; padding-inline: 4px; color: var(--signal); text-decoration: underline; text-underline-offset: 3px; }
 .subagent-link svg { width: 13px; height: 13px; }
 .subagent-link:hover { text-decoration-thickness: 2px; }
 .subagent-text:focus-visible, .subagent-link:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 3px; }
+.subagent-entry-active .subagent-status { color: var(--activity-text); }
+.subagent-entry-completed .subagent-status { color: var(--muted); }
+@media (prefers-reduced-motion: reduce) {
+  .subagent-link, .subagent-text { scroll-behavior: auto; }
+}
 </style>

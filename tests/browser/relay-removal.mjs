@@ -48,10 +48,11 @@ async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false)
   const page = await context.newPage(); await emulateDesktopHost(page);
   page.on('pageerror', error => errors.push(String(error)));
   const origin = 'http://127.0.0.1:' + server.address().port;
-  const entry = origin + (desktopWorkspace ? '/?workspace=desktop&client=native' : '');
+  if (desktopWorkspace) await page.addInitScript(() => { window.isTauri = true; });
+  const entry = origin + '/';
   const selectionKey = 'codex-mobile-active-desktop:synthetic-account';
   try {
-    await page.goto(desktopWorkspace ? entry + '&desktop=' + a : entry);
+    await page.goto(desktopWorkspace ? entry + '?desktop=' + a : entry);
     if (!desktopWorkspace) await page.getByRole('button', { name: '工作电脑 A', exact: true }).waitFor();
     if (desktopWorkspace) {
       assert.equal(await page.locator('.relay-entry, .relay-return-local').count(), 0);
@@ -120,8 +121,8 @@ async function verifyOfflineDesktop(browser, viewport, desktopWorkspace = false)
     assert.equal(new URL(page.url()).searchParams.get('desktop'), b);
     if (desktopWorkspace) {
       assert.equal(await page.evaluate(() => window.preservedWorkspace), true);
-      assert.equal(new URL(page.url()).searchParams.get('workspace'), null);
-      assert.equal(new URL(page.url()).searchParams.get('client'), null);
+      assert.equal(new URL(page.url()).searchParams.has('workspace'), false);
+      assert.equal(new URL(page.url()).searchParams.has('client'), false);
     }
     assert.equal(await page.evaluate(key => localStorage.getItem(key), selectionKey), b);
     await page.goto(entry);
@@ -456,9 +457,10 @@ try {
   desktops = [original, target];
   const desktopContext = await browser.newContext({ viewport: desktopViewport });
   try {
-    const page = await desktopContext.newPage(); await emulateDesktopHost(page);
+    const page = await desktopContext.newPage();
+    await page.addInitScript(() => { window.isTauri = true; });
     page.on('pageerror', error => errors.push(String(error)));
-    const entry = 'http://127.0.0.1:' + server.address().port + '/?workspace=desktop&client=native&desktop=' + original.id;
+    const entry = 'http://127.0.0.1:' + server.address().port + '/?desktop=' + original.id;
     const connected = page.waitForResponse(response => response.url().endsWith('/relay/account/events'));
     await page.goto(entry);
     await connected;

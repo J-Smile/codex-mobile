@@ -22,6 +22,25 @@ const QUEUED: u8 = 0;
 const WRITING: u8 = 1;
 const CANCELLED: u8 = 2;
 
+pub(crate) fn model_provider_error(rpc: &Value) -> Option<BridgeError> {
+    if rpc["code"] != -32600 {
+        return None;
+    }
+    Some(match rpc["data"]["type"].as_str() {
+        Some("modelProviderMismatch") => {
+            BridgeError::new(409, "当前聊天的模型供应商不匹配，请在电脑上核对原渠道。")
+        }
+        Some("modelProviderNotConfigured") => {
+            BridgeError::unavailable("当前聊天的模型供应商未配置，请在电脑上恢复原渠道后重试。")
+        }
+        Some("modelProviderPolicyConflict") => BridgeError::new(
+            409,
+            "当前聊天的模型供应商与管理策略冲突，请在电脑上核对策略。",
+        ),
+        _ => return None,
+    })
+}
+
 /// Open a local WebSocket without sending any RPC initialization messages.
 /// Unix sockets still use the normal HTTP WebSocket upgrade and framing.
 pub async fn connect_websocket(endpoint: &str) -> Result<AppServerSocket> {
@@ -629,7 +648,19 @@ impl AppServerConnection {
         .await
         {
             Ok(result) => result.map_err(|mut error| {
-                let code = error.rpc_error.as_ref().and_then(|rpc| rpc["code"].as_i64());
+                let rpc = error.rpc_error.as_deref();
+                if matches!(method, "thread/resume" | "turn/start" | "turn/steer")
+                    || method.starts_with("thread/queue/")
+                {
+                    if let Some(mut rejection) = rpc.and_then(model_provider_error) {
+                        // 保留官方拒绝标记，避免误判断线重试。手机只需错误类别，不传渠道配置。
+                        rejection.rpc_error = rpc.map(|value| Box::new(json!({
+                            "code":value["code"], "data":{"type":value["data"]["type"]}
+                        })));
+                        return rejection;
+                    }
+                }
+                let code = rpc.and_then(|rpc| rpc["code"].as_i64());
                 let unsupported = if code == Some(-32601) {
                     Some(match method {
                         "thread/queue/list" => "读取待执行队列",

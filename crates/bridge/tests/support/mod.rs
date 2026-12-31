@@ -2,7 +2,12 @@
 
 pub mod process;
 
-use codex_mobile_bridge::{paths::Paths, transport::Pipe};
+use codex_mobile_bridge::{
+    config::ServiceConfig,
+    http::{Bridge, Server},
+    paths::Paths,
+    transport::Pipe,
+};
 use futures_util::{stream::FuturesUnordered, SinkExt, StreamExt};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -21,6 +26,39 @@ use tokio::{
 };
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 use tokio_util::sync::CancellationToken;
+
+pub async fn server(f: &Fixture) -> Server {
+    Bridge::open(
+        f.paths.clone(),
+        ServiceConfig {
+            port: 0,
+            bind: "127.0.0.1".into(),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap()
+    .start()
+    .await
+    .unwrap()
+}
+pub async fn login(server: &Server, client: &reqwest::Client) -> String {
+    let key = server.app.auth.lock().await.key().to_string();
+    let response = client
+        .post(format!("http://{}/api/login", server.address))
+        .json(&json!({"accessKey":key}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .into()
+}
 
 pub struct Fixture {
     pub temp: tempfile::TempDir,
@@ -80,14 +118,19 @@ impl Fixture {
         )
         .unwrap();
         std::fs::write(paths.codex_home.join(".codex-global-state.json"), json!({"unrelated":"preserved","queued-follow-ups":{"chat":[],"other":[{"id":"untouched"}]}}).to_string()).unwrap();
-        let state = Connection::open(paths.codex_home.join("state_5.sqlite")).unwrap();
+        // 每个样例库一次提交，避免逐条建表和插入占用异步回归的时限。
+        let mut state = Connection::open(paths.codex_home.join("state_5.sqlite")).unwrap();
+        let state = state.transaction().unwrap();
         state.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, cwd TEXT, model TEXT, reasoning_effort TEXT, rollout_path TEXT, history_mode TEXT, project_id TEXT, recency_at_ms INTEGER, updated_at_ms INTEGER, archived INTEGER, source TEXT, thread_source TEXT, tokens_used INTEGER, attached_thread_parent_id TEXT);").unwrap();
         state.execute_batch("CREATE TABLE thread_read_receipts (thread_id TEXT PRIMARY KEY, first_unread_turn TEXT, revision TEXT NOT NULL, last_published_turn TEXT);").unwrap();
         state.execute_batch("CREATE TABLE projects (id TEXT PRIMARY KEY,name TEXT,metadata TEXT,position INTEGER,created_at_ms INTEGER,updated_at_ms INTEGER); CREATE TABLE project_roots (project_id TEXT,position INTEGER,path TEXT); INSERT INTO projects VALUES ('project','样例项目','{}',0,100,100); INSERT INTO project_roots VALUES ('project',0,'/fixture/project');").unwrap();
         for id in ["chat", "other"] {
             state.execute("INSERT INTO threads VALUES (?,NULL,?,?,'desktop-default','high',NULL,'paginated',NULL,100,100,0,'vscode','user',0,NULL)",params![id,format!("样例 {id}"),root.to_string_lossy()]).unwrap();
         }
-        let history = Connection::open(paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+        state.commit().unwrap();
+        let mut history =
+            Connection::open(paths.codex_home.join("thread_history_1.sqlite")).unwrap();
+        let history = history.transaction().unwrap();
         history.execute_batch("CREATE TABLE thread_turns (thread_id TEXT,turn_id TEXT,rollout_ordinal INTEGER,status TEXT,error_json TEXT,started_at INTEGER,completed_at INTEGER); CREATE TABLE thread_items (thread_id TEXT,turn_id TEXT,item_id TEXT,rollout_ordinal INTEGER,item_json TEXT,item_type TEXT,updated_at_ordinal INTEGER);").unwrap();
         for n in 1..=3 {
             let turn = format!("turn-{n}");
@@ -111,6 +154,7 @@ impl Fixture {
                 )
                 .unwrap();
         }
+        history.commit().unwrap();
         Self { temp, paths }
     }
     pub fn queue(&self) -> Value {
@@ -146,7 +190,9 @@ pub struct MockDesktop {
     pub pending_turn_threads: Mutex<HashSet<String>>,
     pub reject_queue_delete: AtomicBool,
     pub reject_queue_list: AtomicBool,
+    pub provider_rejection: Mutex<Option<(&'static str, &'static str)>>,
     pub reject_thread_list: AtomicBool,
+    pub ignore_attachment_filter: AtomicBool,
     pub reject_init: AtomicBool,
     pub native_images: AtomicBool,
     pub native_text_thread: Mutex<Option<String>>,
@@ -215,7 +261,9 @@ impl MockDesktop {
             pending_turn_threads: Mutex::new(HashSet::new()),
             reject_queue_delete: AtomicBool::new(false),
             reject_queue_list: AtomicBool::new(false),
+            provider_rejection: Mutex::new(None),
             reject_thread_list: AtomicBool::new(false),
+            ignore_attachment_filter: AtomicBool::new(false),
             reject_init: AtomicBool::new(false),
             native_images: AtomicBool::new(false),
             native_text_thread: Mutex::new(None),
@@ -467,7 +515,16 @@ impl MockDesktop {
                 let data: Vec<_> = threads
                     .values()
                     .filter(|state| {
-                        state["thread"]["attachedToThreadId"] == params["attachedToThreadId"]
+                        // 普通目录未指定供应商时，官方只返回默认渠道的对话。
+                        let provider = &state["thread"]["modelProvider"];
+                        let matches_provider = match params["modelProviders"].as_array() {
+                            Some(ids) => ids.is_empty() || ids.contains(provider),
+                            None => !params["attachedToThreadId"].is_null() || provider.is_null(),
+                        };
+                        (self.ignore_attachment_filter.load(Ordering::Acquire)
+                            || state["thread"]["attachedToThreadId"]
+                                == params["attachedToThreadId"])
+                            && matches_provider
                             && (state["thread"]["archived"] == true) == (params["archived"] == true)
                             && params["includedThreadIds"]
                                 .as_array()
@@ -523,10 +580,12 @@ impl MockDesktop {
                 if self.missing_desktop_tools.load(Ordering::Acquire) {
                     json!({"data":[]})
                 } else {
+                    // 共享连接只提供 thread/delete，不依赖原生删除工具。
                     let tools = app_tools_catalog()["tools"]
                         .as_array()
                         .unwrap()
                         .iter()
+                        .filter(|tool| tool["name"] != "delete_thread")
                         .cloned()
                         .map(|mut tool| {
                             tool.as_object_mut().unwrap().remove("namespace");
@@ -869,6 +928,21 @@ async fn serve(
             break;
         };
         mock.calls.lock().await.push(value.clone());
+        let rejection = mock
+            .provider_rejection
+            .lock()
+            .await
+            .take_if(|(method, _)| value["method"] == *method);
+        if let Some((_, kind)) = rejection {
+            let reply = json!({"jsonrpc":"2.0","id":value["id"],"error":{"code":-32600,
+                "message":"private upstream","data":{"type":kind,"modelProvider":"private-b",
+                "currentModelProvider":"private-a"}}});
+            socket
+                .send(Message::Text(reply.to_string().into()))
+                .await
+                .unwrap();
+            continue;
+        }
         let mutating = mutation(&value);
         if mutating {
             tokio::time::sleep(Duration::from_millis(mock.delay_ms.load(Ordering::Acquire))).await;

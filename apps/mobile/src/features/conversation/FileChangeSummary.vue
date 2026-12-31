@@ -127,8 +127,9 @@ if (props.compact) {
     </header>
     <details v-for="file in (compact ? files : visibleFiles)" :key="JSON.stringify([threadId, turnId, file.path])" class="file-summary-entry" @toggle="($event.target as HTMLDetailsElement).open ? expandedFiles.add(file.path) : expandedFiles.delete(file.path)">
       <summary :title="file.path" @keydown.enter="preventRepeatedEnter">
-        <span class="file-summary-path">{{ changePathLabel(file.path, cwd) }}</span>
+        <span class="file-summary-path" dir="rtl"><bdi dir="ltr"><span>{{ changePathLabel(file.path, cwd).replace(/[^/]+$/, '') }}</span><strong>{{ file.path.split(/[\\/]/).at(-1) }}</strong></bdi></span>
         <span v-if="file.additions != null && file.deletions != null" class="file-counts"><span class="lines-added">+{{ file.additions }}</span><span class="lines-removed">−{{ file.deletions }}</span></span>
+        <small v-else>行数未知</small>
         <ArrowDown class="file-summary-chevron" aria-hidden="true" />
       </summary>
       <div v-if="expandedFiles.has(file.path)" class="file-summary-details">
@@ -143,6 +144,13 @@ if (props.compact) {
 </template>
 
 <style scoped>
+.file-summary-entry > summary { gap: 8px; }
+.file-summary-entry > summary:focus-visible, .file-summary-more:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.file-summary-path { text-align: left; line-height: 20px; }
+.file-summary-path strong { font-weight: 600; color: var(--text); }
+.file-summary-path bdi > span, summary > small { color: var(--muted); font-size: 12px; }
+summary > small { white-space: nowrap; }
+.file-summary-entry[open] > summary { background: var(--panel); }
 .file-summary-live { border: 0; margin: 8px 0; overflow: visible; flex-shrink: 0; }
 .file-summary-compact { display: flex; align-items: center; justify-content: center; gap: 8px; max-width: 100%; min-height: 36px; padding: 6px 12px; margin-inline: auto; border: 1px solid var(--border); border-radius: 20px; background: var(--page); color: var(--muted); font: inherit; cursor: pointer; }
 .file-summary-compact:hover { background: var(--hover); }
@@ -150,5 +158,7 @@ if (props.compact) {
 .file-summary-popover { position: fixed; inset: auto; margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: 16px; background: var(--panel); color: var(--text); box-shadow: 0 8px 28px rgb(0 0 0 / .18); font-size: 13px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--muted) transparent; }
 .file-summary-popover:focus-visible { outline: 1px solid var(--focus); outline-offset: 2px; }
 .file-summary-popover .file-counts { font-variant-numeric: tabular-nums; }
-@media (pointer: coarse) { .file-summary-compact { min-height: 44px; } }
+@media (pointer: coarse) {
+  .file-summary-compact, .file-summary-entry > summary { min-height: 44px; }
+}
 </style>

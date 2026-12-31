@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, useId, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue';
 import { Loading, Top } from '@element-plus/icons-vue';
 import { ArrowUp, ListEnd, Send } from '@lucide/vue';
 import { menuKeys } from '../../components/menuKeys';
@@ -13,6 +13,11 @@ const props = defineProps<{
 const emit = defineEmits<{ stop: [event: MouseEvent]; send: [immediate: boolean] }>();
 const trigger = ref<HTMLButtonElement>();
 const menuId = useId();
+const actionTitle = computed(() => {
+  if (props.action.busy && props.action.kind === 'stop') return '正在停止任务…';
+  if (props.choice && !props.action.disabled) return props.action.label + '，长按或按 ↓ 选择发送方式';
+  return props.action.label;
+});
 const { menu, anchor, showMenu, closeMenu, closeMenuOnEscape } = useComposerMenu();
 let press: { x: number; y: number; timer: number } | undefined;
 let suppressClick = false;
@@ -61,16 +66,18 @@ onBeforeUnmount(cancelTimer);
 
 <template>
   <button ref="trigger" type="button" class="send-button" :class="{ 'stop-button': action.kind === 'stop', 'is-busy': action.busy }"
-    :disabled="action.disabled" :aria-label="action.label" :aria-haspopup="choice ? 'menu' : undefined"
-    :popovertarget="choice ? menuId : undefined" :aria-expanded="choice ? !!anchor : undefined" :title="choice ? '长按选择发送方式' : undefined"
+    :disabled="action.disabled" :aria-label="action.label" :aria-busy="action.busy || undefined" :title="actionTitle"
+    :aria-haspopup="choice ? 'menu' : undefined" :aria-keyshortcuts="choice && !action.disabled ? 'ArrowDown' : undefined"
+    :popovertarget="choice ? menuId : undefined" :aria-expanded="choice ? !!anchor : undefined"
     @pointerdown="startPress" @pointermove="movePress" @pointerup="cancelTimer" @pointercancel="cancelTimer"
     @contextmenu.prevent="openChoices" @keydown.down.prevent="openChoices"
     @keydown.enter="$event.repeat && $event.preventDefault()" @click.prevent="click">
     <Transition name="action-symbol" mode="out-in">
-      <span :key="action.busy ? 'busy' : action.kind" class="action-symbol">
+      <span :key="action.busy ? 'busy' : action.kind" class="action-symbol" aria-hidden="true">
         <Loading v-if="action.busy" class="is-spin" />
-        <span v-else-if="action.kind === 'stop'" class="stop-square"></span>
-        <component v-else :is="desktop ? ArrowUp : Top" />
+        <span v-if="action.kind === 'stop'" class="stop-square"></span>
+        <ListEnd v-else-if="!action.busy && choice" />
+        <component v-else-if="!action.busy" :is="desktop ? ArrowUp : Top" />
       </span>
     </Transition>
   </button>
@@ -86,6 +93,9 @@ onBeforeUnmount(cancelTimer);
 
 <style scoped>
 .send-button[aria-haspopup] { -webkit-touch-callout: none; user-select: none; touch-action: manipulation; }
+.send-button[aria-expanded="true"]::before { outline: 2px solid var(--focus); outline-offset: 2px; }
+.stop-button.is-busy .action-symbol > * { grid-area: 1 / 1; }
+.stop-button.is-busy .is-spin { width: 20px; height: 20px; }
 .composer-menu.send-choices { position: fixed; inset: auto; margin: 0; min-width: 168px; max-height: calc(var(--app-height, 100dvh) - var(--safe-top-visible) - var(--safe-bottom-visible) - 16px); }
 .send-choices svg { width: 18px; height: 18px; }
 </style>

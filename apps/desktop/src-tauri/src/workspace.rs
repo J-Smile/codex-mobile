@@ -351,9 +351,6 @@ async fn show_workspace(
     let opener = app.clone();
     let navigator = app.clone();
     let mut builder = WebviewBuilder::new(label, WebviewUrl::External(initial_url))
-        .initialization_script(
-            "Object.defineProperty(window, '__CODEX_DESKTOP_HOST__', {value: true});",
-        )
         .on_navigation(move |next| {
             if next.scheme() == "codex-mobile" && next.host_str() == Some("workspace") {
                 workspace_navigation(&navigator, label, next);

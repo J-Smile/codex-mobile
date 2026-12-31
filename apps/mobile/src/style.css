@@ -122,10 +122,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .turn + .turn { margin-top: 32px; }
 .user-row { display: flex; justify-content: flex-end; margin: 0 0 24px; }
 .user-bubble { background: var(--selected); padding: 12px 16px; max-width: 90%; border-radius: 18px 18px 5px 18px; min-width: 0; }
-.message-pending { display: block; font-size: 11px; color: var(--muted); margin-top: 6px; transform-origin: right center; }
-.pending-label-enter-active, .pending-label-leave-active { transition: opacity 120ms ease, transform 180ms var(--motion-ease); }
-.pending-label-enter-from { opacity: 0; transform: translateY(4px) scale(.96); }
-.pending-label-leave-to { opacity: 0; transform: translateY(-3px) scale(.96); }
 .message-arrival .user-bubble { transform-origin: bottom right; animation: message-arrive 380ms var(--motion-ease); }
 @keyframes message-arrive { from { opacity: .3; transform: translate(8px, 20px) scale(.95); } }
 .agent-row { margin: 0 0 20px; min-width: 0; }
@@ -337,7 +333,7 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .permission-indicator { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 11px; white-space: nowrap; }
 .permission-indicator.full-access { color: var(--permission); }
 .model-button { display: flex; flex: 0 1 auto; align-items: center; justify-content: flex-end; gap: 4px; height: 44px; min-width: 44px; max-width: 160px; margin-left: auto; padding: 0 6px; border: 0; border-radius: 4px; background: transparent; font-size: 13px; }
-@media (hover: hover) { .model-button:hover:not(:disabled) { color: var(--muted); } }
+@media (hover: hover) { button.model-button:hover:not(:disabled) { color: var(--muted); } }
 .model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-effort, .model-default { color: var(--muted); white-space: nowrap; }
 .model-default { min-width: 0; margin-left: auto; padding: 0 8px; font-size: 12px; }
@@ -609,7 +605,7 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
   }
   .goal-summary { min-height: 46px; margin-bottom: 5px; padding-block: 5px; }
   .header-detail:not(:has(.header-files)) { display: none; }
-  .composer:is(.expanded, :focus-within, :has(.model-button[aria-expanded="true"], .permission-control[aria-expanded="true"])) { padding-top: 6px; }
+  .composer:is(.expanded, :focus-within, :has(.model-button[aria-expanded="true"], .permission-control[aria-expanded="true"])) { padding-top: 4px; }
   .composer-contexts { max-height: 44px; }
   .composer-attachments { padding-bottom: 6px; }
   .draft-image { width: 80px; height: 56px; }
@@ -687,8 +683,8 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
   .icon-button:active:not(:disabled), .send-button:active:not(:disabled), :is(.composer-menu, .chat-panel-actions) > button:active:not(:disabled) { transform: none; }
   .thread-button { transition: none; }
   .message-arrival .user-bubble { animation: none; }
-  .pending-label-enter-active, .pending-label-leave-active, .working-indicator-enter-active, .working-indicator-leave-active { transition: opacity 100ms linear; }
-  .pending-label-enter-from, .pending-label-leave-to, .working-indicator-enter-from, .working-indicator-leave-to { transform: none; }
+  .working-indicator-enter-active, .working-indicator-leave-active { transition: opacity 100ms linear; }
+  .working-indicator-enter-from, .working-indicator-leave-to { transform: none; }
   .send-button::before { transition: opacity 100ms linear; transform: none; }
   .action-symbol-enter-active, .action-symbol-leave-active, .latest-output-enter-active, .latest-output-leave-active, .composer-notice-enter-active, .composer-notice-leave-active, .menu-shade-enter-active, .menu-shade-leave-active, .menu-enter-active, .menu-leave-active { transition: opacity 100ms linear; }
   .action-symbol-enter-from, .action-symbol-leave-to, .composer-notice-enter-from, .composer-notice-leave-to, .menu-enter-from, .menu-leave-to { transform: none; }

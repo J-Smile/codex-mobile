@@ -199,6 +199,64 @@ async fn idle_queue_send_uses_atomic_official_start() {
 }
 
 #[tokio::test]
+async fn provider_rejection_preserves_the_original_thread_and_queued_message() {
+    for (active, method, kind, hint) in [
+        (
+            false,
+            "thread/queue/start",
+            "modelProviderPolicyConflict",
+            "管理策略",
+        ),
+        (true, "turn/steer", "modelProviderMismatch", "不匹配"),
+    ] {
+        let fixture = Fixture::new();
+        let mock = MockDesktop::start_control_fixture(&fixture).await;
+        let original = seed(&mock, active).await;
+        mock.threads.lock().await.get_mut(THREAD).unwrap()["thread"]["modelProvider"] =
+            json!("private-b");
+        let client = desktop(&fixture).await;
+        *mock.provider_rejection.lock().await =
+            Some(("thread/resume", "modelProviderNotConfigured"));
+        let error = client.snapshot(THREAD).await.unwrap_err();
+        assert!(error.message.contains("未配置"), "{}", error.message);
+        assert!(!error.message.contains("private"));
+        assert_eq!(mock.count("thread/resume").await, 1);
+
+        // 新订阅会重新恢复聊天，首个快照到达前仍可读到上次拒绝。
+        let mut stream = client.subscribe(THREAD);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            stream.wait_for(|view| view.error.is_none() && view.snapshot.is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(mock.count("thread/resume").await, 2);
+        let before = client.queue(THREAD).await.unwrap();
+        *mock.provider_rejection.lock().await = Some((method, kind));
+        let error = client
+            .update_queue(THREAD, send_change(&before))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains(hint), "{}", error.message);
+        assert!(!serde_json::to_string(&error).unwrap().contains("private"));
+        assert_eq!(
+            error.rpc_error.as_deref(),
+            Some(&json!({"code":-32600,"data":{"type":kind}}))
+        );
+        assert!(!error.before_send);
+        assert_eq!(client.queue(THREAD).await.unwrap(), before);
+        assert_eq!(mock.queues.lock().await[THREAD], original);
+        assert_eq!(mock.count(method).await, 1);
+        assert_eq!(mock.count("thread/queue/delete").await, 0);
+        assert_eq!(mock.count("model/list").await, 0);
+        assert_eq!(mock.count("modelProvider/default/set").await, 0);
+        assert_no_interrupt_or_replay(&mock).await;
+        client.close().await;
+    }
+}
+
+#[tokio::test]
 async fn rejected_active_queue_send_preserves_revision_and_rows() {
     let fixture = Fixture::new();
     let mock = MockDesktop::start_control_fixture(&fixture).await;
@@ -345,7 +403,9 @@ fn assert_reread_calls(calls: &[Value], first_write_refresh: bool) {
 }
 
 async fn late_queue_delete_reply(rejected: bool, cancel_read: bool) {
+    let started = std::time::Instant::now();
     let fixture = Fixture::new();
+    eprintln!("队列样例就绪 {:?}", started.elapsed());
     // 让 GET 的元数据命中历史库，排除元数据缺失时额外的桌面归属查询。
     rusqlite::Connection::open(fixture.paths.codex_home.join("state_5.sqlite"))
         .unwrap()
@@ -365,6 +425,7 @@ async fn late_queue_delete_reply(rejected: bool, cancel_read: bool) {
         .await
         .unwrap();
     let change = send_body(&before);
+    eprintln!("收到初始队列 {:?}", started.elapsed());
     let (processed, held) = oneshot::channel();
     let (release, resume) = oneshot::channel();
     mock.reject_queue_delete.store(rejected, Ordering::Release);
@@ -381,6 +442,7 @@ async fn late_queue_delete_reply(rejected: bool, cancel_read: bool) {
         result = queue_http(&app, Some(&change)) => panic!("首次回执提前返回 {result}"),
         result = held => result.unwrap(),
     };
+    eprintln!("移除已处理，回执待放行 {:?}", started.elapsed());
     assert_queue_delivery(&mock, &original[1], 1).await;
     if rejected {
         assert_eq!(reply["error"]["message"], "fixture queue delete rejected");
@@ -410,6 +472,7 @@ async fn late_queue_delete_reply(rejected: bool, cancel_read: bool) {
         id = pending => assert_eq!(id.unwrap(), THREAD),
     }
     assert_eq!(mock.calls.lock().await.len(), first);
+    eprintln!("重读已等待移除回执 {:?}", started.elapsed());
 
     let mut queue = if cancel_read {
         // 拒绝分支没有事件和首写刷新。丢弃第一次 GET 的等待方，等独立路由刷新后再手动重读。
@@ -433,6 +496,7 @@ async fn late_queue_delete_reply(rejected: bool, cancel_read: bool) {
         assert_reread_calls(&mock.calls.lock().await[first..], !rejected);
         queue
     };
+    eprintln!("移除后重读完成 {:?}", started.elapsed());
     if rejected {
         assert_eq!(queue, before);
         assert_queue_delivery(&mock, &original[1], 1).await;
@@ -442,6 +506,7 @@ async fn late_queue_delete_reply(rejected: bool, cancel_read: bool) {
     assert_eq!(mock.queues.lock().await[THREAD], remaining);
     assert_queue_delivery(&mock, &original[1], if rejected { 2 } else { 1 }).await;
     assert_no_interrupt_or_replay(&mock).await;
+    eprintln!("投递与清理已核对 {:?}", started.elapsed());
     app.desktop.close().await;
     app.session.close().await;
 }

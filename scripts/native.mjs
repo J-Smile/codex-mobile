@@ -149,12 +149,12 @@ if (mode === 'dev-assets' || mode === 'build-assets') {
 } else if (mode === 'test') {
   run(cargo, ['test', '--locked', '-p', 'codex-mobile-bridge', '-p', 'codex-mobile-relay', '--tests']);
 } else if (mode === 'test-relay') {
-  run(cargo, ['test', '--locked', '-p', 'codex-mobile-bridge', '--test', 'relay', '--', '--include-ignored', '--nocapture'], {
-    env: { ...env, CODEX_MOBILE_TEST_NODE: process.execPath },
-  });
-  run(cargo, ['test', '--locked', '-p', 'codex-mobile-bridge', '--lib', 'realtime_large_transfers', '--', '--ignored', '--nocapture'], {
-    env: { ...env, CODEX_MOBILE_TEST_NODE: process.execPath },
-  });
+  // 多手机客户端和大传输各自占用独立的测试进程，避免挤占普通中转用例的超时预算。
+  const relayTests = ['test', '--locked', '-p', 'codex-mobile-bridge', '--test', 'relay', '--'];
+  const mobileClient = { env: { ...env, CODEX_MOBILE_TEST_NODE: process.execPath } };
+  run(cargo, [...relayTests, '--nocapture']);
+  run(cargo, [...relayTests, '--ignored', '--nocapture'], mobileClient);
+  run(cargo, ['test', '--locked', '-p', 'codex-mobile-bridge', '--lib', 'realtime_large_transfers', '--', '--ignored', '--nocapture'], mobileClient);
 } else if (mode === 'check') {
   npm('build:web');
   prepare(false);

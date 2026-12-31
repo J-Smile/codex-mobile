@@ -342,6 +342,26 @@ test('浮层关闭时撤回或恢复批注能力不遍历行，重展后内层�
   assert.equal(f.app.line.value, undefined);
 });
 
+test('七位旧行号给整段留出宽度，长行只读和可批注时保持原文，换版后跟随新行号', t => {
+  const old = '-' + '保留\t空白 '.repeat(200);
+  const f = fixture(t, { text: '@@ -1000000 +4 @@\n' + old + '\n+new' });
+  function check() {
+    const nodes = allNodes(f.render());
+    const output = nodes.find(node => node.type === 'pre');
+    assert.equal(output.props.style['--line-digits'], '7ch');
+    const removed = nodes.find(node => node.props?.class?.includes('diff-removed'));
+    assert.equal(removed.props['data-line'], 1000000);
+    assert.ok(removed.children.some(child => child.children === old + '\n'));
+    assert.equal(tabStops(output).length, 1);
+  }
+  check();
+  f.props.addQuote = () => false;
+  check();
+  assert.equal(lineButtons(f.render())[0].props['aria-label'], '批注原第 1000000 行');
+  f.props.text = '+短行';
+  assert.equal(allNodes(f.render()).find(node => node.type === 'pre').props.style['--line-digits'], '1ch');
+});
+
 test('长行浮层重开后取消批注，回焦当前行且只有首行进入 Tab 顺序', async t => {
   const popover = disclosure('DIV');
   popover.toggle(true);
@@ -376,6 +396,25 @@ test('长行浮层重开后取消批注，回焦当前行且只有首行进入 T
   assert.equal(output.scrollLeft, 320);
   const after = f.render();
   assert.deepEqual(tabStops(after), [lineButtons(after)[0]]);
+});
+
+test('回看摘录遇到重复段落撤销迟到定位，唯一恢复才重新高亮并滚动', async t => {
+  const block = '@@ -7 +7 @@\n-old\n+new';
+  const f = fixture(t, { text: block, sourceLine: { number: 7, text: '-old' } });
+  await vue.nextTick();
+  assert.equal(f.frames.size, 1);
+  f.props.text = block + '\n' + block;
+  await vue.nextTick();
+  f.runFrame();
+  assert.deepEqual(f.scrolls, []);
+  const nodes = allNodes(f.render());
+  assert.equal(nodes.some(node => node.props?.class?.includes('quoted-line')), false);
+  assert.equal(nodes.find(node => node.props?.role === 'status').children, '原行缺失或重复，草稿保留了摘录。');
+  f.props.text = 'diff file\n' + block;
+  await vue.nextTick();
+  f.runFrame();
+  assert.deepEqual(f.scrolls, [2]);
+  assert.equal(allNodes(f.render()).filter(node => node.props?.class?.includes('quoted-line')).length, 1);
 });
 
 test('来源行收起时停止定位，隐藏换版和替换来源后只滚动到最新匹配行', async t => {
@@ -683,6 +722,32 @@ test('紧凑浮层和文件标题按住 Enter 只切换一次，详情只读一�
   assert.deepEqual(requests.map(request => request.args), [['chat', 'edit', 'v1']]);
   await pressTitle();
   assert.equal(expanded(), false);
+});
+
+test('正文和浮层区分目录和文件名，保留完整路径，未知行数不冒充零', t => {
+  const changes = [
+    { path: 'C:\\work\\client\\index.ts', additions: 0, deletions: 1 },
+    { path: '/work/server/index.ts' },
+    { path: 'README.md', additions: 3, deletions: 0 },
+  ];
+  const items = vue.shallowRef([{ id: 'edit', type: 'fileChange', status: 'completed', changes }]);
+  for (const compact of [false, true]) {
+    const { root, body } = mountFileSummary(t, items, { compact });
+    const nodes = allNodes(compact ? body : root);
+    const titles = nodes.filter(node => node.type === 'summary');
+    assert.deepEqual(titles.map(title => title.props.title), changes.map(change => change.path));
+    assert.deepEqual(titles.map(title => {
+      const label = allNodes(title).find(node => node.type === 'bdi');
+      assert.equal(label.props.dir, 'ltr');
+      assert.equal(label.parent.props.dir, 'rtl');
+      const [directory, name] = label.children;
+      assert.equal(name.type, 'strong');
+      return [String(directory.children), name.children];
+    }), [['client/', 'index.ts'], ['server/', 'index.ts'], ['', 'README.md']]);
+    assert.equal(nodes.filter(node => node.children === '行数未知').length, 1);
+    assert.deepEqual(nodes.filter(node => node.props?.class === 'lines-added').map(node => node.children), ['+0', '+3']);
+    assert.equal(nodes.some(node => node.props?.class === 'file-summary-details'), false);
+  }
 });
 
 test('正文文件列表按住 Enter 只展开或收起一次，点按仍可显示全部', async t => {
@@ -1072,6 +1137,55 @@ test('选行及加入草稿失败后按住 Enter 均保留批注，松开再按�
   assert.equal(app.line.value, undefined);
 });
 
+test('拒收后保留批注并返回原行，换版后回到唯一匹配的删除行，重试成功再清除', async t => {
+  const calls = [];
+  const f = fixture(t, {
+    text: '@@ -7 +7 @@\n-old\n+new',
+    addQuote(...args) { calls.push(args); return calls.length > 1; },
+    onDraftChange(draft) {
+      f.props.draft = draft;
+      f.props.sourceLine = draft && { number: draft.number, text: draft.text };
+    },
+  });
+  lineButtons(f.render())[0].props.onClick();
+  await vue.nextTick();
+  f.app.field.value = { focus() {} };
+  f.active.value = f.app.field.value;
+  f.app.note.value = { contains: target => target === f.app.field.value };
+  f.runFrame();
+  assert.deepEqual(f.scrolls, [], '同步选中行时不把正在输入的批注框滚出视野');
+  f.render();
+  const visited = f.counts.visited;
+  f.app.comment.value = '核对原值';
+  await vue.nextTick();
+  f.render();
+  assert.equal(f.counts.visited, visited, '仅变更意见时不重新渲染差异列表');
+  assert.equal(f.frames.size, 0);
+  f.app.add();
+  const getNote = () => allNodes(f.render()).find(node => node.props?.class === 'line-note');
+  const back = () => allNodes(getNote()).find(node => node.children === '回到原第 7 行');
+  assert.ok(allNodes(getNote()).some(node => node.props?.role === 'alert'));
+  back().props.onClick();
+  assert.deepEqual(f.focus, [1]);
+  assert.equal(f.props.draft.comment, '核对原值');
+  f.props.text = '@@ -7 +7 @@\n-other\n+new';
+  await vue.nextTick();
+  assert.equal(back().props.disabled, true);
+  assert.equal(allNodes(f.render()).filter(node => node.props?.role === 'status').length, 1);
+  f.props.text = '@@ -6,2 +6,2 @@\n base\n-old\n+new';
+  await vue.nextTick();
+  assert.equal(back().props.disabled, false);
+  back().props.onClick();
+  assert.deepEqual(f.focus, [1, 2]);
+  assert.equal(f.app.comment.value, '核对原值');
+  f.app.add();
+  await vue.nextTick();
+  const quote = [7, '-old', true, '核对原值'];
+  assert.deepEqual(calls, [quote, quote]);
+  assert.equal(getNote(), undefined);
+  assert.equal(f.props.draft, undefined);
+});
+
 test('受控审阅批注在加入失败后关闭重开仍保留，换版禁用，取消或成功只清对应草稿', async t => {
   const panel = disclosure('DETAILS');
   panel.toggle(true);
@@ -1183,7 +1297,7 @@ test('换版后跟随同号删增中的原行，回看仍独立定位新增行',
     const labels = highlighted.map(row => lineButtons(row)[0].props['aria-label']);
     assert.deepEqual(labels, missing ? [] : ['批注第 24 行']);
     const status = nodes.find(node => node.props?.role === 'status');
-    assert.equal(status?.children, missing ? '此记录中未找到原行，草稿保留了摘录。' : undefined);
+    assert.equal(status?.children, missing ? '原行缺失或重复，草稿保留了摘录。' : undefined);
     assert.deepEqual(lineButtons(tree).map(button => button.props['aria-pressed']), [true, false]);
   }
 

@@ -28,8 +28,14 @@ function snapshot(id = thread.id) {
     interactions: state.interactions, queue: state.queue, queueError: state.queueError ?? null, nextCursor: null, connection: 'live', syncMode: state.syncMode, firstTurnPending: !!state.creatingGoal,
     capabilities: state.creatingGoal ? {...capabilities, goals:false, send:false} : capabilities };
 }
+function streamEvent(id) {
+  // 断线期间会自动补订阅，只有下一次正常发布才能恢复在线快照。
+  if (id === thread.id && state.recoveryEvent) return state.recoveryEvent;
+  return 'event: snapshot\ndata: ' + JSON.stringify(snapshot(id)) + '\n\n';
+}
 function publish() {
-  for (const [stream, id] of state.streams) stream.write('event: snapshot\ndata: ' + JSON.stringify(snapshot(id)) + '\n\n');
+  state.recoveryEvent = undefined;
+  for (const [stream, id] of state.streams) stream.write(streamEvent(id));
 }
 
 function focusedAndReachable(element) {
@@ -204,8 +210,11 @@ async function checkSendChoiceRecovery(page, field, hasTouch) {
   await enqueue.click({ delay: 600 });
   assert.ok(await choices.getByRole('menuitem', { name: '加入队列' }).evaluate(focusedMenuItemVisible),
     '长按重新打开发送方式时聚焦首项');
-  if (hasTouch) await immediate.tap();
-  else await immediate.click();
+  await Promise.all([
+    page.waitForResponse(response => response.url() === origin + '/api/threads/' + thread.id + '/messages'
+      && response.request().method() === 'POST' && response.ok()),
+    hasTouch ? immediate.tap() : immediate.click(),
+  ]);
   await page.waitForFunction(() => !document.querySelector('.composer-input')?.innerText.trim());
   const sent = messageCalls().slice(before);
   assert.equal(sent.length, 1);
@@ -571,7 +580,7 @@ async function checkGoalRetry(page, desktop) {
     await page.keyboard.down('Enter');
   } finally { await page.keyboard.up('Enter'); }
   assert.equal(await objective.inputValue(), draft, '按住重读的 Enter 不改预填目标');
-  assert.equal(await objective.evaluate(el => !!el.closest('dialog[open]')), !desktop, '普通网页与手机使用原生面板，桌面工作区使用浮层');
+  assert.equal(await objective.evaluate(el => !!el.closest('dialog[open]')), !desktop, '单栏使用底部面板，桌面工作区使用浮层');
   if (desktop) {
     await page.keyboard.press('End');
     await page.keyboard.down('Enter');
@@ -1083,6 +1092,9 @@ async function checkLongApproval(page, composer) {
       assert.equal(replyCount(), before, '禁用操作和恢复权限都不应提交审批');
     }
     await waitForActions(false);
+    // 先回看未投递的说明，再单独点按重试，避免把连续两次触碰误作两次审批。
+    await error.tap();
+    assert.equal(state.calls.filter(call => call.path.endsWith('/interactions/' + id)).length, 1);
     state.formError = '';
     await action.tap();
     await panel.waitFor({ state: 'hidden' });
@@ -1104,7 +1116,8 @@ async function checkRequestRecovery(page) {
   await answer.fill('只保留在手机中的答案');
   const previousButton = await page.locator('.interaction-submit').elementHandle();
   function event(name, data) {
-    for (const stream of state.streams.keys()) stream.write('event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n');
+    state.recoveryEvent = 'event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n';
+    for (const [stream, id] of state.streams) if (id === thread.id) stream.write(state.recoveryEvent);
   }
   event('desktop-error', { message: '合成断线' });
   const waiting = page.locator('.pending-interaction [role="status"]');
@@ -1226,7 +1239,7 @@ const server = http.createServer(async (request, response) => {
     if (url.pathname.endsWith('/events')) {
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       const id = url.pathname.split('/')[3]; state.streams.set(response, id);
-      response.write('event: snapshot\ndata: ' + JSON.stringify(snapshot(id)) + '\n\n');
+      response.write(streamEvent(id));
       response.on('close', () => state.streams.delete(response)); return;
     }
     if (url.pathname.endsWith('/history')) return json(snapshot());
@@ -1305,7 +1318,7 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
 const browser = await chromium.launch({ headless: true });
 try {
-  for (const native of [false, true]) for (const viewport of [phone, landscape, { width: 1280, height: 900 }]) {
+  for (const native of [false, true]) for (const viewport of [phone, landscape, { width: 960, height: 900 }]) {
     capabilities = { ...sharedCapabilities, native, asyncReplies: native };
     state = { calls: [], streams: new Map(), turns: [], interactions: [], queue: { revision: 'empty', messages: [] } };
     const context = await browser.newContext({ viewport, hasTouch: true, isMobile: viewport.width < 900, serviceWorkers: 'block', reducedMotion: 'reduce' });
@@ -1318,7 +1331,7 @@ try {
       await page.getByRole('heading', { name: thread.title, exact: true }).waitFor();
       assert.equal(await page.locator('.chat-header .runtime-label').count(), 0);
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
-      if (!native && viewport.width === 1280) await checkGoalRetry(page, false);
+      if (!native && viewport.width === 960) await checkGoalRetry(page, false);
       capabilities.settings = false; capabilities.images = false; publish();
       await page.getByRole('button', { name: '更多操作', exact: true }).click();
       const modeHint = page.locator('#composer-menu .composer-menu-hint');
@@ -1500,7 +1513,7 @@ try {
       await page.locator('dialog[open]').waitFor({state:'hidden'});
       await composer.fill('新目标原草稿');
       const beforeService = state.calls.length;
-      const retryService = viewport === phone || (!native && viewport.width === 1280);
+      const retryService = viewport === phone || (!native && viewport.width === 960);
       if (retryService) {
         // 让首次探测也经过合成服务计数，仅替换就绪状态。
         await page.route(origin + '/api/goal-service', async route => {
@@ -1946,7 +1959,7 @@ try {
       ] : [['任务']];
       for (const [change, phase = 'accepted'] of scenarios) {
         const receipt = phase === 'not-dispatched' ? notDispatched
-          : page.locator('.composer-status').filter({ hasText: '电脑已回执，等待正文同步' });
+          : page.locator('.composer-support .sr-only[role=status]').filter({ hasText: '电脑已接收消息' });
         await openDelegation();
         await taskField.fill('旧委派任务');
         await executor.selectOption('one');
@@ -2211,7 +2224,7 @@ try {
     } catch (error) { result.status = 'failed'; result.error = error.stack || String(error); console.error(result.error); }
     finally { await page.screenshot({ path: path.join(output, `managed-controls-${native ? 'native-' : ''}${viewport.width}.png`) }); result.calls = state.calls; results.push(result); await context.close(); }
   }
-  for (const viewport of [phone, landscape, { width: 1280, height: 900 }]) {
+  for (const viewport of [phone, landscape, { width: 960, height: 900 }]) {
     capabilities = { ...sharedCapabilities, native: true, asyncReplies: true };
     const queueFailure = '当前 Codex 版本不支持读取待执行队列。请检查官方 Codex 与 Codex Mobile 更新后重试。';
     state = { calls: [], streams: new Map(), turns: [], interactions: [], queue: { revision: 'empty', messages: [] }, queueError: queueFailure };
@@ -2276,10 +2289,48 @@ try {
     const page = await context.newPage(); await emulateDesktopHost(page); page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, ids: ['UI-012', 'UI-042', 'CONTROL-026'], status: 'passed' };
+    const other = { ...thread, id: 'other-chat', title: '另一条未选中聊天' };
+    if (viewport.width === 1440) {
+      await page.route(origin + '/api/threads', route => route.fulfill({ json: { threads: [thread, other], nextCursor: null } }));
+      await page.addInitScript(() => {
+        window.copiedIds = [];
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: async id => window.copiedIds.push(id) } });
+      });
+    }
     try {
-      await page.goto(origin + '/?workspace=desktop&client=native&thread=' + thread.id);
+      await page.addInitScript(() => { window.isTauri = true; });
+      await page.goto(origin + '/?thread=' + thread.id);
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
+      await composer.click();
+      assert.ok(await composer.evaluate(input => {
+        const background = getComputedStyle(input).backgroundColor;
+        return background === getComputedStyle(input.closest('.composer')).backgroundColor
+          && background !== 'rgba(0, 0, 0, 0)' && background !== 'transparent';
+      }), '点按后正文输入层与外框保持相同实底');
       await composer.fill('保留的桌面草稿');
+      if (viewport.width === 1440) {
+        const row = page.locator('.navigation-pane .browser-thread').first();
+        const panel = page.getByRole('dialog', { name: '管理聊天', exact: true });
+        for (const nativeMenu of [false, true]) {
+          if (nativeMenu) await row.click({ button: 'right' });
+          else await row.dispatchEvent('mousedown', { button: 2, buttons: 2 });
+          await panel.getByRole('button', { name: '删除聊天', exact: true }).click();
+          await panel.getByRole('button', { name: '取消', exact: true }).click();
+          await page.keyboard.press('Escape');
+          await page.locator('.thread-management').waitFor({ state: 'detached' });
+          assert.equal(await composer.innerText(), '保留的桌面草稿');
+        }
+        await page.locator('.navigation-pane .browser-thread').filter({ hasText: other.title }).click({ button: 'right' });
+        await panel.locator('.management-title').filter({ hasText: other.title }).waitFor();
+        await panel.getByRole('button', { name: '复制对话 ID' }).click();
+        await panel.getByText('已复制对话 ID').waitFor();
+        assert.deepEqual(await page.evaluate(() => window.copiedIds), [other.id]);
+        assert.equal(new URL(page.url()).searchParams.get('thread'), thread.id);
+        await page.keyboard.press('Escape');
+        await page.locator('.thread-management').waitFor({ state: 'detached' });
+        assert.equal(await composer.innerText(), '保留的桌面草稿');
+        assert.ok(!state.calls.some(call => call.path.endsWith('/manage')), '打开、复制或取消不修改聊天');
+      }
       if (viewport.width === 880) {
         assert.ok((await page.locator('.navigation-pane .browser-thread').first().boundingBox()).height >= 44);
         const header = page.locator('.navigation-header');
@@ -2549,7 +2600,8 @@ try {
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, desktop, ids: ['READ-067'], status: 'passed' };
     try {
-      await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
+      if (desktop) await page.addInitScript(() => { window.isTauri = true; });
+      await page.goto(origin + '/?thread=' + thread.id);
       await page.locator('.queued-content p').waitFor();
       assert.equal(await page.locator('.queued-content').getAttribute('title'), '空\n空\n\n这个也要优化一下');
       assert.doesNotMatch(await page.locator('.queued-content').innerText(), /send_user_message|questionItemId|call_fixture/);
@@ -2598,7 +2650,8 @@ try {
           return route.fulfill({ json: { threads: [thread, nextThread], nextCursor: null } });
         });
       }
-      await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
+      if (desktop) await page.addInitScript(() => { window.isTauri = true; });
+      await page.goto(origin + '/?thread=' + thread.id);
       const composer = page.getByRole('textbox', { name: '消息内容', exact: true });
       if (viewport === phone || viewport.width === 880) await checkSettingsRetry(page, desktop);
       await checkGoalRetry(page, desktop);
@@ -2674,7 +2727,7 @@ try {
     [phone, 'mobile'], [landscape, 'mobile'], [{ width: 1280, height: 800 }, 'web'],
     [{ width: 880, height: 580 }, 'desktop'], [{ width: 1440, height: 900 }, 'desktop'],
   ]) {
-    const desktop = entry === 'desktop';
+    const desktop = entry !== 'mobile';
     const mobile = entry === 'mobile';
     const web = entry === 'web';
     // 每个尺寸从官方队列开始，避免上一组在撤权或代排时失败后影响下一组。
@@ -2690,14 +2743,15 @@ try {
     const page = await context.newPage(); await emulateDesktopHost(page); page.setDefaultTimeout(12000);
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, desktop, entry, ids: ['DETAIL-STATE-001'], status: 'passed' };
-    const address = origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : '');
+    if (entry === 'desktop') await page.addInitScript(() => { window.isTauri = true; });
+    const address = origin + '/?thread=' + thread.id;
     try {
       if (web) {
         await page.goto(origin + '/');
         const row = page.locator('.thread-browser .browser-thread').filter({ hasText: thread.title });
         await row.waitFor();
         assert.ok(await page.evaluate(() => location.pathname === '/' && !location.search && !location.hash
-          && !document.documentElement.matches('[data-desktop-workspace], [data-desktop-client]')
+          && document.documentElement.matches('[data-desktop-workspace]:not([data-desktop-client])')
           && !navigator.maxTouchPoints && matchMedia('(hover: hover) and (pointer: fine)').matches),
           '普通 PC 从无参数目录进入，使用鼠标和键盘');
         await row.click();
@@ -3141,7 +3195,8 @@ try {
         assert.equal(uploads, 7, '一批五张图各上传一次');
         assert.ok(await field.evaluate(element => element.closest('.composer-content').scrollTop > 0), '输入区已滚过部分缩略图');
         assert.ok(await field.evaluate(focusedAndReachable), '多行缩略图出现后普通输入框仍持焦且可点击');
-        await page.keyboard.press('End');
+        await page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowRight' : 'End');
+        assert.equal(await field.evaluate(() => getSelection().focusOffset), '子对话仅文字'.length);
         await page.keyboard.insertText('继续');
         assert.equal(await field.innerText(), '子对话仅文字继续');
       }
@@ -3194,7 +3249,8 @@ try {
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, desktop, ids: ['DETAIL-PLAN-FORM-001'], status: 'passed' };
     try {
-      await page.goto(origin + '/?thread=' + thread.id + (desktop ? '&workspace=desktop&client=native' : ''));
+      if (desktop) await page.addInitScript(() => { window.isTauri = true; });
+      await page.goto(origin + '/?thread=' + thread.id);
       const toggle = page.getByRole('button', { name: /执行计划 · 已完成 1\/3/ });
       await toggle.waitFor();
       assert.equal(await toggle.getAttribute('aria-expanded'), 'false');

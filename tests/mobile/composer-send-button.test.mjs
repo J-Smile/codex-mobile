@@ -22,7 +22,7 @@ function setupButton(t) {
     }) };
     return {};
   }, module, module.exports, { setTimeout, clearTimeout });
-  const props = vue.reactive({ choice: true, action: { kind: 'send', disabled: false } });
+  const props = vue.reactive({ choice: true, action: { kind: 'send', label: '加入队列', busy: false, disabled: false } });
   const scope = vue.effectScope();
   t.after(() => scope.stop());
   const button = scope.run(() => module.exports.default.setup(props, {
@@ -32,10 +32,41 @@ function setupButton(t) {
   return { button, props, events, closeMenu };
 }
 
+function renderControl(button, props) {
+  const tag = source.match(/<button\b[^>]*ref="trigger"[^>]*>/)[0];
+  return vue.compile(tag + '</button>')(vue.proxyRefs({ ...button, ...props }), []).props;
+}
+
+test('发送方式快捷键只在可选时提示，停止等待和失败恢复沿用原按钮且不触发投递', t => {
+  const { button, props, events } = setupButton(t);
+  let control = renderControl(button, props);
+  assert.equal(control['aria-keyshortcuts'], 'ArrowDown');
+  assert.match(control.title, /加入队列.*长按.*↓/);
+
+  props.action = { kind: 'send', label: '发送中', disabled: true, busy: true };
+  control = renderControl(button, props);
+  assert.equal(control['aria-busy'], true);
+  assert.equal(control['aria-keyshortcuts'], undefined);
+  assert.equal(control.title, '发送中');
+
+  props.choice = false;
+  props.action = { kind: 'stop', label: '停止任务', disabled: true, busy: true };
+  control = renderControl(button, props);
+  assert.equal(control['aria-label'], '停止任务');
+  assert.equal(control['aria-busy'], true);
+  assert.equal(control.title, '正在停止任务…');
+  props.action.busy = false;
+  props.action.disabled = false;
+  control = renderControl(button, props);
+  assert.equal(control.title, '停止任务');
+  assert.equal(control['aria-busy'], undefined);
+  assert.equal(control['aria-keyshortcuts'], undefined);
+  assert.deepEqual(events, []);
+});
+
 test('主按钮按住 Enter 不会重发或误停，松开再按执行当前操作，方向下键仍打开菜单', t => {
   const { button, props, events } = setupButton(t);
-  const tag = source.match(/<button\b[^>]*ref="trigger"[^>]*>/)[0];
-  const control = vue.compile(tag + '</button>')(vue.proxyRefs({ ...button, ...props }), []).props;
+  const control = renderControl(button, props);
   function press(key, repeat = false) {
     const event = Object.assign(new Event('keydown', { cancelable: true }), { key, repeat });
     for (const handler of [control.onKeydown].flat()) handler(event);

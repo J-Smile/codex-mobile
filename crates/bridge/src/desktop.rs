@@ -233,12 +233,12 @@ impl Desktop {
         if connection.is_native() {
             return Ok(statuses);
         }
-        // 目录身份与分页沿用历史来源；当前运行状态一次批量读取，不依赖是否打开聊天。
+        // 省略供应商会漏掉非默认渠道。成员和分页仍由已授权的历史目录决定。
         for batch in ids.chunks(100) {
             let response = connection
                 .rpc(
                     "thread/list",
-                    json!({"includedThreadIds":batch,"limit":100,"useStateDbOnly":true,
+                    json!({"includedThreadIds":batch,"modelProviders":[],"limit":100,"useStateDbOnly":true,
                         "sourceKinds":["cli","vscode"],"archived":false}),
                 )
                 .await?;
@@ -592,6 +592,13 @@ impl Desktop {
                                     .before_send()
                             })?;
                             for row in rows {
+                                // 旧服务可能忽略附属聊天筛选。整批核实归属后才进入删除阶段。
+                                if row["attachedToThreadId"] != targets[index] {
+                                    return Err(BridgeError::unavailable(
+                                        "官方未确认附属聊天归属，尚未删除。",
+                                    )
+                                    .before_send());
+                                }
                                 let child = row["id"]
                                     .as_str()
                                     .filter(|id| uuid::Uuid::parse_str(id).is_ok())
@@ -670,7 +677,7 @@ impl Desktop {
             Err(error) => Err(error),
         }
     }
-    async fn hydrate_project_assignment(&self, id: &str) -> Result<()> {
+    pub(crate) async fn hydrate_project_assignment(&self, id: &str) -> Result<()> {
         if self.project_assignment(id).await.is_some() {
             return Ok(());
         }
@@ -1994,11 +2001,7 @@ impl Desktop {
                         .is_some_and(|rows| !rows.is_empty())
                 }))
         {
-            if !selection.is_empty() {
-                return Err(
-                    BridgeError::new(409, "任务已开始，队列暂不支持覆盖模型设置。").before_send(),
-                );
-            }
+            // 官方队列按对话设置执行。返回 queued，客户端据此保留本轮模型选择。
             return Self::enqueue_on(&connection, id, prompt, message_id, images).await;
         }
         let mut params = json!({"threadId":id,"input":Self::input(prompt,images),"clientUserMessageId":message_id});

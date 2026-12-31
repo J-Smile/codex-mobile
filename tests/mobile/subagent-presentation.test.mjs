@@ -174,8 +174,12 @@ test('短屏与短横屏保留长任务、结果滚动和链接入口，折叠�
   ]);
 
   assert.match(subagentSource, /\.subagent-list \{[^}]*max-height: min\(60vh, 640px\);[^}]*overflow: auto;/s);
-  assert.match(subagentSource, /\.subagent-text \{[^}]*max-height: min\(40vh, 320px\);[^}]*overflow: auto;[^}]*white-space: pre-wrap;[^}]*overflow-wrap: anywhere;/s);
+  assert.match(subagentSource, /\.subagent-text \{[^}]*max-height: min\(40vh, 320px\);[^}]*overflow: auto;[^}]*scrollbar-gutter: stable;[^}]*white-space: pre-wrap;[^}]*overflow-wrap: anywhere;/s);
   assert.match(subagentSource, /\.subagent-link \{[^}]*min-height: 44px;/s);
+  assert.match(subagentSource, /:data-agent-state="agentState\(agent\)"/);
+  assert.match(subagentSource, /<div[^>]*class="tool-section-label subagent-result-label">返回<\/div>/);
+  const list = subagentNodes(view.render(), node => node.props?.class === 'subagent-list')[0];
+  assert.equal(list.props['aria-label'], '子任务，共 1 项');
   assert.match(activityGroupSource, /<CollapseMotion[^>]*:focus-target="toggle"/s);
   assert.match(itemViewSource, /<CollapseMotion[^>]*:focus-target="summary"/s);
   assert.match(collapseSource, /:inert="!open"/);
