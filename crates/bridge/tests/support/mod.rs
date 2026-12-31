@@ -2,7 +2,12 @@
 
 pub mod process;
 
-use codex_mobile_bridge::{paths::Paths, transport::Pipe};
+use codex_mobile_bridge::{
+    config::ServiceConfig,
+    http::{Bridge, Server},
+    paths::Paths,
+    transport::Pipe,
+};
 use futures_util::{stream::FuturesUnordered, SinkExt, StreamExt};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -21,6 +26,39 @@ use tokio::{
 };
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 use tokio_util::sync::CancellationToken;
+
+pub async fn server(f: &Fixture) -> Server {
+    Bridge::open(
+        f.paths.clone(),
+        ServiceConfig {
+            port: 0,
+            bind: "127.0.0.1".into(),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap()
+    .start()
+    .await
+    .unwrap()
+}
+pub async fn login(server: &Server, client: &reqwest::Client) -> String {
+    let key = server.app.auth.lock().await.key().to_string();
+    let response = client
+        .post(format!("http://{}/api/login", server.address))
+        .json(&json!({"accessKey":key}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .into()
+}
 
 pub struct Fixture {
     pub temp: tempfile::TempDir,
