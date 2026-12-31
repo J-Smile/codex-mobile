@@ -21,7 +21,7 @@ const heading = ref<HTMLElement>();
 const alert = ref<HTMLElement>();
 const open = ref(true);
 const expired = () => emit('expired');
-const { group, busy, stale, owner, writable, error, sync } = useWorkbench(props.threadId, expired);
+const { group, version, busy, stale, owner, writable, error, sync } = useWorkbench(props.threadId, expired);
 const pages = { overview: '协作工作台', addSource: '登记原文', addTask: '登记任务', link: '关联执行对话',
   dispatch: '派发任务', deliver: '登记交付', review: '验收交付', handoff: '更换主对话' };
 type Page = keyof typeof pages;
@@ -111,7 +111,7 @@ watch([messageKey, () => message.value?.item.detailVersion, retry], async (_, __
 
 const targetQuery = ref('');
 const targetId = ref('');
-const picking = computed(() => page.value === 'link' || page.value === 'handoff');
+const picking = computed(() => !!group.value && (page.value === 'link' || page.value === 'handoff'));
 const catalog = useThreadCatalog({
   authenticated: () => open.value, active: () => picking.value, search: true,
   events: () => props.catalogEvents, scope: () => ({ query: targetQuery.value.trim() }), expired, metadata: () => {},
@@ -162,10 +162,10 @@ const canSubmit = computed(() => {
 function focusPanel(element?: HTMLElement) {
   const root = panel.value;
   if (!open.value || !root || !element) return;
-  const doc = root.ownerDocument;
-  const active = doc.activeElement;
+  const active = root.ownerDocument.activeElement;
   const surface = root.closest('dialog') ?? root;
-  if (active && active !== doc.body && active !== doc.documentElement && !surface.contains(active)) return;
+  // WebKit 点击按钮后可能仍聚焦外层面板。用户已移到聊天等其他区域时才跳过回焦。
+  if (active && !surface.contains(active) && !active.contains(root)) return;
   element.focus({ preventScroll: true });
   if (element === heading.value) root.scrollIntoView({ block: 'start' });
   else element.scrollIntoView({ block: element === alert.value ? 'start' : 'nearest' });
@@ -192,7 +192,7 @@ function show(next: Page, selected?: Task) {
     focusPanel(heading.value);
   });
 }
-watch(() => group.value?.revision, (_, previous) => {
+watch(version, (_, previous) => {
   if (previous === undefined) return;
   if (page.value === 'addTask') taskFilter.value = 'all';
   show('overview', task.value);
@@ -226,8 +226,8 @@ function onEscape(event: KeyboardEvent) {
   else show('overview', task.value);
 }
 async function reread() {
-  const revision = group.value?.revision;
-  if (await sync() && (revision === undefined || group.value?.revision === revision)) focusPanel(heading.value);
+  const previous = version.value;
+  if (await sync() && (previous === undefined || version.value === previous)) focusPanel(heading.value);
 }
 function preventRepeat(event: KeyboardEvent) {
   if (event.repeat && !event.isComposing && !(event.target instanceof HTMLTextAreaElement)) event.preventDefault();

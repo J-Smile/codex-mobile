@@ -71,6 +71,10 @@ const server = http.createServer(async (request, response) => {
       ...(scenario.historyOnly ? { native: false, readLive: false, send: false, create: false, images: false, modelSelection: false } : {}) };
     if (url.pathname === '/api/session') return json({ capabilities: currentCapabilities });
     if (scenario.workbench && url.pathname === '/api/workbench') {
+      if (scenario.denyWorkbench === request.method) {
+        scenario.denyWorkbench = undefined;
+        return json({ message: '对话不可访问。' }, 403);
+      }
       if (request.method === 'GET') return json({ group: scenario.group ?? null });
       if (input?.action === 'create') {
         // 用户在另一端已启用并记录了一条依据和任务，本端只可重新读取。
@@ -535,10 +539,29 @@ async function verifyWorkbench(page) {
   await panel.getByRole('checkbox', { name: /检查项目首页的构建结果/ }).check();
   assert.ok(await confirm.isDisabled(), '未决任务必须单独确认');
   await panel.getByRole('checkbox', { name: /另一端登记的首页核对/ }).check();
+  const denied = panel.getByRole('alert').filter({ hasText: '对话不可访问' });
+  const reread = panel.getByRole('button', { name: '重新读取记录' });
+  scenario.denyWorkbench = 'POST';
+  await confirm.click();
+  await denied.waitFor();
+  assert.ok(await denied.evaluate(element => document.activeElement === element));
+  assert.equal(await panel.locator('form').count(), 0);
+  assert.doesNotMatch(await panel.innerText(), /另一端登记的首页核对|检查项目首页的构建结果/);
+  await reread.click();
+  await confirm.waitFor();
+  assert.equal(await panel.getByRole('combobox').inputValue(), referencedChat.id);
   await confirm.click();
   await panel.getByRole('status').getByRole('link').filter({ hasText: referencedChat.id }).waitFor();
   assert.equal(await panel.getByRole('button', { name: /启用协作|停用协作|登记任务|更换主对话/ }).count(), 0);
   assert.ok(await otherTask.isVisible());
+  scenario.denyWorkbench = 'GET';
+  await panel.getByRole('button', { name: '刷新工作台' }).click();
+  await denied.waitFor();
+  assert.equal(await otherTask.count(), 0);
+  assert.equal(await panel.getByRole('link').count(), 0);
+  await reread.click();
+  await otherTask.waitFor();
+  assert.equal(await panel.getByRole('button', { name: '登记任务' }).count(), 0);
   assert.ok(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1), '工作台内容不横向溢出');
   await panel.getByRole('button', { name: '关闭协作工作台' }).click();
   await panel.waitFor({ state: 'hidden' });
@@ -553,6 +576,10 @@ async function verifyWorkbench(page) {
     { threadId: source.id, revision: 5, action: 'dispatch', taskId: 't1', attemptId: 'a1', confirm: 'send-task' },
     { threadId: source.id, revision: 7, action: 'collect', taskId: 't1', attemptId: 'a1' },
     { threadId: source.id, revision: 8, action: 'handoff', targetThreadId: referencedChat.id, sourceIds: ['s1'] },
+    '?threadId=' + source.id,
+    { threadId: source.id, revision: 8, action: 'handoff', targetThreadId: referencedChat.id, sourceIds: ['s1'] },
+    '?threadId=' + source.id,
+    '?threadId=' + source.id,
   ], '冲突后只刷新，下一次手动操作使用最新版本');
   assert.ok(actions.every(call => call.contract === '2'));
   assert.ok(!calls.slice(start).some(call => call.method !== 'GET' && call.path.startsWith('/api/threads')),
@@ -3319,7 +3346,10 @@ try {
       { name: 'context-references-new-chat', ids: ['CONTROL-009', 'CONTROL-010', 'SEND-002', 'SEND-004', 'SEND-009'], references: true, referenceCreation: true },
       { name: 'conversation-find-return', ids: [], conversationFind: true, hasTouch: viewport.width < 900 },
       { name: 'workbench-conflict', ids: [], workbench: true, desktopChat: true, hasTouch: viewport.width < 900 },
-      ...(viewport.width >= 1180 ? [{ name: 'desktop-workbench-conflict', ids: [], workbench: true, desktopChat: true, desktopLayout: true, hasTouch: false }] : []),
+      ...(viewport.width >= 1180 ? [false, true].map(webkit => ({
+        name: webkit ? 'webkit-desktop-workbench-conflict' : 'desktop-workbench-conflict',
+        ids: [], workbench: true, desktopChat: true, desktopLayout: true, hasTouch: false, webkit,
+      })) : []),
       ...(viewport.width >= 900 ? [{ name: 'desktop-conversation-rail', ids: [], conversationFind: true, desktopLayout: true, hasTouch: false }] : []),
       { name: 'history-back-to-filtered-list', ids: ['RELAY-008'], historyReturn: true },
       { name: viewport.width < 900 ? 'foreground-draft-tap' : 'foreground-draft-enter',
@@ -3332,7 +3362,7 @@ try {
       { name: 'official-model-without-routing', ids: ['CONTROL-033'], officialModel: true },
     ]) {
       scenario = { ...item, width: viewport.width, rejectCreation: !item.failedCreation && !item.referenceCreation, createdInputs: [], closedOperationIds: [] };
-      const { context, page } = await pageFor(viewport, item.stickyCode ? webkitBrowser : browser);
+      const { context, page } = await pageFor(viewport, item.stickyCode || item.webkit ? webkitBrowser : browser);
       const result = { scenario: item.name, ids: [...item.ids, 'UI-001'], viewport, status: 'passed' };
       try {
         if (item.draftCheckpoint) await verifyForegroundDraft(page);

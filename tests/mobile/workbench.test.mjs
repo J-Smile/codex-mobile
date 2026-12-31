@@ -261,7 +261,7 @@ test('桌面验收遇到冲突只重读，更新筛选后不抢回已移至聊�
     });
   }, { docked: true });
   await setImmediate();
-  const doc = { body: {}, activeElement: {} };
+  const doc = { activeElement: { contains: () => false } };
   const moved = () => assert.fail('聊天已获得焦点');
   const control = vue.markRaw({ focus: moved, scrollIntoView: moved });
   app.panel = vue.markRaw({ ownerDocument: doc, closest: () => null, contains: () => false, querySelector: () => control });
@@ -348,6 +348,74 @@ test('启用冲突只重读，停用后仍可读，重新启用使用最新版�
   assert.equal(calls[4].input.revision, 5);
   assert.equal(app.writable, true);
 });
+
+test('读取被拒后移除旧记录，手动重读通过前禁止写入', async t => {
+  const { app, calls } = panel(t, (_, n) => n === 2 ? failure(403) : response(group));
+  await setImmediate();
+  assert.equal(app.group.revision, 4);
+  assert.equal(await app.sync(), false);
+  assert.equal(app.group, undefined);
+  assert.deepEqual(app.visibleTasks, []);
+  assert.equal(app.stale, true);
+  assert.equal(app.writable, false);
+  assert.equal(await app.sync({ action: 'create' }), false);
+  assert.equal(calls.length, 2);
+  await app.reread();
+  assert.equal(app.writable, true);
+  assert.equal(app.error, '');
+});
+
+test('新关联目标被拒后隐藏原组，同版重读后保留选择且没有重发', async t => {
+  const { app, calls } = panel(t, (_, n) => n === 2 ? failure(403) : n === 3 ? failure(503) : response(group));
+  await setImmediate();
+  app.show('link', pending);
+  app.targetId = 'a';
+  app.sourceIds = ['s2'];
+  app.submit();
+  await setImmediate();
+  assert.equal(app.group, undefined);
+  assert.equal(app.writable, false);
+  assert.equal(app.canSubmit, false);
+  assert.match(app.error, /模拟失败/);
+  assert.doesNotMatch(app.error, /结果未确认/);
+  app.submit();
+  assert.equal(calls.length, 2);
+  await app.reread();
+  assert.equal(app.group, undefined);
+  assert.equal(app.stale, true);
+  await app.reread();
+  assert.equal(app.page, 'link');
+  assert.equal(app.task.id, pending.id);
+  assert.equal(app.targetId, 'a');
+  assert.deepEqual(app.sourceIds, ['s2']);
+  assert.equal(app.canSubmit, true);
+  assert.deepEqual(calls.map(call => call.input?.action), [undefined, 'link', undefined, undefined]);
+});
+
+for (const reason of ['组不可读', '已换主']) {
+  test(`写入被拒后重读发现${reason}，丢弃旧表单并回到概览`, async t => {
+    const { app, calls } = panel(t, (_, n) => {
+      if (n === 1) return response(group);
+      if (n === 2 || reason === '组不可读') return failure(403);
+      return response({ ...group, revision: 5, threadId: 'b' });
+    });
+    await setImmediate();
+    app.show('addTask');
+    app.title = '核对';
+    app.scope = '界面';
+    app.acceptance = '可读';
+    app.submit();
+    await setImmediate();
+    assert.equal(app.group, undefined);
+    assert.equal(app.stale, true);
+    await app.reread();
+    assert.equal(app.page, 'overview');
+    assert.equal(app.title, '');
+    assert.equal(app.writable, false);
+    assert.equal(app.group?.threadId, reason === '已换主' ? 'b' : undefined);
+    assert.deepEqual(calls.map(call => call.input?.action), [undefined, 'addTask', undefined]);
+  });
+}
 
 test('写入结果不明时保留输入、禁止重发，核对后只写一次', async t => {
   const { app, calls } = panel(t, (_, n) => {

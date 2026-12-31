@@ -54,6 +54,9 @@ export function sourceText(item: ThreadItem) {
 // 工作台随所属对话挂载和销毁。离开时只撤销本地等待，不推断写入已取消。
 export function useWorkbench(threadId: string, expired: () => void) {
   const group = shallowRef<Group | null>();
+  // 写入也可能只因新目标不可见而被拒。只保留版本标识，重读同一版才能继续原表单。
+  const deniedVersion = ref<string>();
+  const version = computed(() => group.value ? `${group.value.id}:${group.value.revision}` : deniedVersion.value);
   const busy = ref(false);
   const error = ref('');
   const stale = ref(false);
@@ -81,17 +84,24 @@ export function useWorkbench(threadId: string, expired: () => void) {
           body: JSON.stringify({ threadId, revision: group.value?.revision ?? 0, ...change }) })
         : await request<{ group: Group | null }>(url + '?threadId=' + encodeURIComponent(threadId), { signal });
       if (signal.aborted) return false;
+      deniedVersion.value = undefined;
       group.value = response.group;
       stale.value = false;
       return true;
     } catch (failure) {
       if (signal.aborted) return false;
-      if (failure instanceof ApiError && failure.status === 401) { expired(); return false; }
       const status = failure instanceof ApiError ? failure.status : 0;
+      if (status === 401) { expired(); return false; }
+      error.value = (failure as Error).message;
+      if (status === 403) {
+        deniedVersion.value = change ? version.value : undefined;
+        group.value = undefined;
+        stale.value = true;
+        return false;
+      }
       conflict = !!change && status === 409;
       // 断线、超时或成功响应损坏时，原操作可能已经入库。
       stale.value = !change || status < 400 || status >= 500 || status === 408 || conflict;
-      error.value = (failure as Error).message;
       if (change && stale.value && !conflict) error.value += ' 写入结果未确认，请刷新核对后再操作。';
     } finally {
       busy.value = false;
@@ -101,5 +111,5 @@ export function useWorkbench(threadId: string, expired: () => void) {
   }
 
   void sync();
-  return { group, busy, error, stale, owner, writable, sync };
+  return { group, version, busy, error, stale, owner, writable, sync };
 }
