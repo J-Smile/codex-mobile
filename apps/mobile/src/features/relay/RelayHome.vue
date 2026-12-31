@@ -683,8 +683,8 @@ onUnmounted(() => {
 
 <template>
   <App v-if="active" ref="workspaceApp" :initial-session="initialSession" :desktop-workspace="desktopWorkspace" :desktop-name="desktopLabel(active.id, active.name)" :desktop-status="desktopStatus" :device-picker-open="pickerOpen || scanOpen || !!binding || pairing" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened">
-    <template #remote-workbenches>
-      <RemoteWorkbenches v-if="account" :key="account.id + ':' + active.id" :current="active.id" :rows="deviceRows" />
+    <template #remote-workbenches="{ focusHeading }">
+      <RemoteWorkbenches v-if="account" :key="account.id + ':' + active.id" :current="active.id" :rows="deviceRows" @restore-focus="focusHeading" />
     </template>
   </App>
   <main v-else-if="!desktopClient" class="login-screen relay-entry" :class="{ 'relay-welcome': showingWelcome, 'relay-directory': account }">

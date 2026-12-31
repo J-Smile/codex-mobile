@@ -12,6 +12,7 @@ type Task = { id: string; title: string; status: keyof typeof states; dispatchPh
 type Group = { threadId: string; title: string; cwd: string; revision: number; tasks: Task[] };
 type Device = { id: string; name: string; paired?: Desktop; online: boolean; status: string };
 const props = defineProps<{ current: string; rows: Device[] }>();
+const emit = defineEmits<{ 'restore-focus': [] }>();
 const choices = computed(() => props.rows
   .filter(row => row.id !== props.current && row.paired)
   .map(row => ({ ...row, label: formatDesktopName(row.name, row.id, props.rows) })));
@@ -55,6 +56,11 @@ watch([selected, () => target.value?.paired?.publicKey, () => target.value?.onli
   if (!target.value) selected.value = '';
 }, { flush: 'sync' });
 onScopeDispose(clearSummary);
+
+// 最后一台可选电脑移除时，选择框也会消失，在卸载前把焦点交回工作台。
+watch(() => choices.value.length, count => {
+  if (!count && panel.value?.contains(document.activeElement)) emit('restore-focus');
+});
 
 // 等待刷新时仍可浏览旧摘要，只在正在操作的控件被移除后回焦。
 watch([groups, () => target.value?.online], async () => {

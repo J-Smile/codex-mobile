@@ -295,7 +295,7 @@ function submit(decision?: 'accept' | 'return') {
           <p>协作已停用，原文和任务记录已保留。</p>
           <button type="button" class="primary-button" :disabled="busy || stale" @click="sync({ action: 'setEnabled', enabled: true })">重新启用协作</button>
         </template>
-        <slot v-if="writable" />
+        <slot v-if="writable" :focusHeading="() => focusPanel(heading)" />
         <div class="section-heading">
           <h3>任务</h3>
           <button v-if="writable" type="button" class="text-button" :disabled="busy" data-entry="addTask" @click="show('addTask')">登记任务</button>

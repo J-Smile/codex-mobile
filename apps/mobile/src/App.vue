@@ -3310,13 +3310,13 @@ onUnmounted(() => {
         </div>
         <Transition name="menu">
           <div v-show="chatMenu || dockedChatPanel" id="chat-options" ref="chatPanel" class="composer-menu chat-menu" tabindex="-1" @keydown.esc.stop.prevent="closeChatPanel">
-            <WorkbenchPanel v-if="workbenchOpen && selectedId" :key="selectedId" :thread-id="selectedId"
+            <WorkbenchPanel v-if="workbenchOpen && selectedId" v-slot="workbench" :key="selectedId" :thread-id="selectedId"
               :can-dispatch="!!capabilities.workbenchDispatch"
               :docked="wideDesktop" :turns="turns" :threads="threads" :more="!!historyCursor"
               :loading="loadingHistory" :history-error="historyError" :catalog-events="!!capabilities.catalogEvents"
               :known-thread="knownThread" :desktop-name="desktopName" @older="loadOlder()" @expired="expireConnection"
               @open-link="openConversationLink" @close="closeWorkbench">
-              <slot name="remote-workbenches" />
+              <slot name="remote-workbenches" v-bind="workbench" />
             </WorkbenchPanel>
             <div v-if="desktopWorkspace" v-show="!workbenchOpen" class="chat-panel-context">
               <div><DesktopMonitor aria-hidden="true" /><strong :title="desktopName">{{ computerLabel }}</strong></div>
