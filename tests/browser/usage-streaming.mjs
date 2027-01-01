@@ -520,7 +520,7 @@ try {
       assert.ok(await sheet.getByRole('button', { name: '关闭设备列表' }).evaluate(button => button === document.activeElement),
         '回到前台自动补读后不抢回已移走的焦点');
       await sheet.getByRole('button', { name: '家里电脑' }).click();
-      await sheet.getByText(/请在「家里电脑」的客户端登录账号并开启远程访问。旧账号也可用已配对的手机同步。/).waitFor();
+      await sheet.getByText('请在「家里电脑」的客户端登录账号并开启远程访问。旧账号也可用已配对的手机同步。', { exact: true }).waitFor();
       assert.equal(await sheet.getByRole('button', { name: '本机' }).getAttribute('aria-current'), 'true');
       await page.screenshot({ path: path.join(output, 'chat-switch-computers.png') });
       await page.keyboard.press('Escape');
@@ -675,6 +675,8 @@ try {
       const element = document.querySelector('.conversation-scroll');
       return element.scrollTop > 0 && element.scrollHeight - element.clientHeight - element.scrollTop <= 1;
     });
+    // 首次到底后仍有正文排版和跟随帧，等它们落位再模拟上翻。
+    await nextFrame(page);
     // 让原行跨过视口顶边，避免把相邻行或整轮误当作返回目标。
     const offset = () => original.evaluate(row => row.getBoundingClientRect().top - row.closest('.conversation-scroll').getBoundingClientRect().top);
     const withinTurn = () => original.evaluate(row => row.getBoundingClientRect().top - row.closest('[data-history-turn]').getBoundingClientRect().top);

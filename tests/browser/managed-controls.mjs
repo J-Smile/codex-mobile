@@ -1324,6 +1324,8 @@ try {
     const context = await browser.newContext({ viewport, hasTouch: true, isMobile: viewport.width < 900, serviceWorkers: 'block', reducedMotion: 'reduce' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     const page = await context.newPage(); await emulateDesktopHost(page); page.setDefaultTimeout(12000);
+    // 保留页面路由，避免一次性拦截退出时重复放行在途请求。其余请求仍由上下文检查来源。
+    await page.route('**/*', route => route.fallback());
     page.on('pageerror', error => errors.push({ viewport, message: error.message }));
     const result = { viewport, native, ids: ['MANAGED-003', 'MANAGED-004', 'MANAGED-005', 'MANAGED-006', ...(native ? ['CONTROL-014'] : [])], status: 'passed' };
     try {

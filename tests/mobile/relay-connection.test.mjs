@@ -209,7 +209,7 @@ function relay(t, {
       requests.push({ attempt, method, path });
       if (path === '/api/images') {
         uploads.set(id, { length: head.length, received: 0 });
-      } else if (path === '/api/download' && responseGate) {
+      } else if ((path === '/api/download' || path === '/api/images/fixture.png') && responseGate) {
         send(packetTypes.response, id, JSON.stringify({ status: 200, headers: {} }));
         for (let index = 0; index < 8; index++) send(packetTypes.responseData, id, 'initial');
       } else if (path.split('?')[0].endsWith('/events')) {
@@ -571,7 +571,7 @@ test('切换电脑后旧会话迟到的 401 不触发新页面退出，当前会
 });
 
 test('实时订阅启停切换上传批次预算，取消订阅后恢复吞吐且 nonce 不重置', async t => {
-  const { connection, batches, attempts } = relay(t);
+  const { connection, batches, attempts } = relay(t, { responseGate: Promise.resolve() });
   async function upload() {
     const start = batches.length;
     const response = await connection.request('/api/images', { method: 'POST', body: new Blob([new Uint8Array(256 * 1024)]) });
@@ -581,32 +581,49 @@ test('实时订阅启停切换上传批次预算，取消订阅后恢复吞吐�
   assert.ok(await upload() > 16 * 1024, '没有实时订阅时恢复原较大批次');
   const stream = await connection.request('/api/threads/fixture/events');
   assert.ok(await upload() <= 16 * 1024, '实时订阅期间上传不能占住大批次');
+  const download = await connection.request('/api/images/fixture.png');
+  assert.ok(await upload() <= 8 * 1024, '实时正文与图片下载并发时，每批最多一片满额上传');
+  await download.body.cancel();
+  const resumed = await upload();
+  assert.ok(resumed > 8 * 1024 && resumed <= 16 * 1024, '下载结束后恢复两片实时上传');
   await stream.body.cancel();
   assert.ok(await upload() > 16 * 1024, '最后订阅关闭后不残留低吞吐模式');
   assert.equal(attempts(), 1);
 });
 
-test('实时订阅期间两片上传与窗口确认共用16KiB批次，不增加密文队列或重置连接', async t => {
-  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
-  t.after(() => gate.resolve());
-  const { connection, batches, batchPackets, attempts } = relay(t, {
-    uploadGate: gate.promise, uploadStarted: entered.resolve, responseGate: Promise.resolve(),
+for (const path of ['/api/download', '/api/images/fixture.png']) {
+  const image = path === '/api/images/fixture.png';
+  const title = image ? '实时订阅和图片下载期间窗口确认先于后续上传单独发送'
+    : '实时订阅期间两片上传与窗口确认共用16KiB批次，不增加密文队列或重置连接';
+  test(title, async t => {
+    const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+    t.after(() => gate.resolve());
+    const { connection, batches, batchPackets, attempts } = relay(t, {
+      uploadGate: gate.promise, uploadStarted: entered.resolve, responseGate: Promise.resolve(),
+    });
+    const events = await connection.request('/api/threads/fixture/events');
+    const download = await connection.request(path);
+    const reader = download.body.getReader();
+    const upload = connection.request('/api/images', { method: 'POST', body: new Blob([new Uint8Array(256 * 1024)]) });
+    await entered.promise;
+    for (let index = 0; index < 4; index++) await reader.read();
+    await new Promise(resolve => setImmediate(resolve));
+    gate.resolve();
+    assert.equal((await upload).status, 201);
+    await reader.cancel();
+    await events.body.cancel();
+    const credit = batchPackets.findIndex(kinds => kinds.includes(packetTypes.responseNext));
+    assert.ok(credit >= 0);
+    if (image) {
+      assert.ok(!batchPackets[credit].includes(packetTypes.requestData));
+      assert.ok(batchPackets.slice(credit + 1).some(kinds => kinds.includes(packetTypes.requestData)));
+    } else {
+      assert.ok(batchPackets.some(kinds => kinds.includes(10) && kinds.filter(kind => kind === 4).length === 2));
+    }
+    assert.ok(batches.every(bytes => bytes <= 16 * 1024));
+    assert.equal(attempts(), 1);
   });
-  const events = await connection.request('/api/threads/fixture/events');
-  const download = await connection.request('/api/download');
-  const reader = download.body.getReader();
-  const upload = connection.request('/api/images', { method: 'POST', body: new Blob([new Uint8Array(256 * 1024)]) });
-  await entered.promise;
-  for (let index = 0; index < 4; index++) await reader.read();
-  await new Promise(resolve => setImmediate(resolve));
-  gate.resolve();
-  assert.equal((await upload).status, 201);
-  await reader.cancel();
-  await events.body.cancel();
-  assert.ok(batchPackets.some(kinds => kinds.includes(10) && kinds.filter(kind => kind === 4).length === 2));
-  assert.ok(batches.every(bytes => bytes <= 16 * 1024));
-  assert.equal(attempts(), 1);
-});
+}
 
 function useRelayPage(t) {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
