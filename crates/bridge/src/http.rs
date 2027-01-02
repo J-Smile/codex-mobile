@@ -429,8 +429,24 @@ impl Bridge {
             }
             return Ok(json_response(
                 200,
-                json!({"groups":self.workbench_summaries()?}),
+                json!({"groups":self.workbench_summaries()?, "supportsTaskActions":true}),
             ));
+        }
+        if route == "workbench" && parts.len() == 3 && parts[2] == "task" {
+            let task = match method {
+                Method::GET => {
+                    let thread = query
+                        .get("threadId")
+                        .ok_or_else(|| BridgeError::invalid("请选择主对话。"))?;
+                    let task_id = query
+                        .get("taskId")
+                        .ok_or_else(|| BridgeError::invalid("请选择任务。"))?;
+                    self.read_workbench_task(thread, task_id).await?
+                }
+                Method::POST => self.change_workbench_task(body(request).await?).await?,
+                _ => return Err(not_allowed()),
+            };
+            return Ok(json_response(200, task));
         }
         if route == "workbench" && parts.len() == 2 {
             let group = match method {

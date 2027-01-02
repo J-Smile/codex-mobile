@@ -149,13 +149,20 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.account-screen { overflow: auto; padding: max(24px, var(--safe-top)) max(20px, var(--safe-right)) max(24px, var(--safe-bottom)) max(20px, var(--safe-left)); }
-.account-card { display: grid; gap: 18px; width: min(100%, 560px); margin: auto; }
+.account-screen { overflow: auto; background: var(--sidebar); padding: max(24px, var(--safe-top)) max(20px, var(--safe-right)) max(24px, var(--safe-bottom)) max(20px, var(--safe-left)); }
+.account-card {
+  display: grid; gap: 20px; width: min(100%, 560px); min-width: 0; margin: auto;
+  padding: clamp(20px, 5vw, 36px); border-radius: 16px; background: var(--raised); box-shadow: var(--composer-shadow);
+}
+@media (max-width: 520px) {
+  .account-screen, .account-card { background: var(--page); }
+  .account-card { padding: 0; box-shadow: none; }
+}
 h1 { margin: 14px 0 8px; font-size: 28px; } h2 { font-size: 16px; margin: 0 0 12px; }
 p { line-height: 1.6; overflow-wrap: anywhere; } .account-note { font-size: 13px; }
 .account-action { display: flex; justify-content: center; align-items: center; min-height: 44px; text-decoration: none; }
-.account-section { border-top: 1px solid var(--border); padding-top: 18px; }
+.account-section { border-top: 1px solid var(--hairline); padding-top: 20px; }
 .account-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 8px; }
 .account-row span { min-width: 0; overflow-wrap: anywhere; } .account-row small { display: block; color: var(--muted); margin-top: 5px; }
-.account-row button { flex-shrink: 0; min-height: 44px; } .account-computer + .account-computer { border-top: 1px solid var(--border); }
+.account-row button { flex-shrink: 0; min-height: 44px; color: var(--control); } .account-computer + .account-computer { border-top: 1px solid var(--border); }
 </style>

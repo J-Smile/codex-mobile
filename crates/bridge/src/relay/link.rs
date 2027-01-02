@@ -73,12 +73,20 @@ impl DesktopSender {
     }
 
     pub(super) async fn send(&self, session: &str, batch: Vec<u8>) -> Result<()> {
-        // 保留一个有序POST，按已有帧边界写入，首帧无需等待同批文件字节。
+        // 相邻小帧合成一次写入，仍在整帧边界分开大文件，保持同一 POST 内的密文顺序。
         let body = futures_util::stream::unfold(Bytes::from(batch), |mut remaining| async {
             if remaining.is_empty() {
                 return None;
             }
-            let size = usize::from(u16::from_be_bytes([remaining[0], remaining[1]])) + 2;
+            let mut size = 0;
+            while size < remaining.len() {
+                let length =
+                    usize::from(u16::from_be_bytes([remaining[size], remaining[size + 1]])) + 2;
+                if size > 0 && size + length > 1024 {
+                    break;
+                }
+                size += length;
+            }
             Some((Ok::<_, std::io::Error>(remaining.split_to(size)), remaining))
         });
         let response = self

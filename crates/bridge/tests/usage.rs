@@ -53,6 +53,16 @@ fn fixture() -> support::Fixture {
         .unwrap();
     f
 }
+fn detailed(input: u64, output: u64, cached: u64, cache_write: u64, reasoning: u64) -> Value {
+    json!({
+        "input_tokens": input,
+        "output_tokens": output,
+        "total_tokens": input + output,
+        "cached_input_tokens": cached,
+        "cache_write_input_tokens": cache_write,
+        "reasoning_output_tokens": reasoning
+    })
+}
 
 #[tokio::test]
 async fn usage_persists_verified_calls_and_handles_partial_lines_without_counting_twice() {
@@ -473,5 +483,170 @@ async fn repeated_reads_keep_null_metrics_and_refresh_picks_up_events_titles_and
         service.overview(&query(), None).unwrap()["generatedAt"],
         missing["generatedAt"]
     );
+    service.close().await;
+}
+
+#[tokio::test]
+async fn usage_cost_estimates_follow_selected_scope_and_leave_unpriced_tokens_unrecorded() {
+    let f = fixture();
+    let big = detailed(1_000_000, 100_000, 400_000, 100_000, 20_000);
+    records(
+        &f,
+        "A",
+        &[
+            meta("A"),
+            context("a-one", "openai/GPT-5-2-Codex[high]"),
+            token("2026-11-10T14:00:00Z", big.clone(), big),
+        ],
+    );
+    records(
+        &f,
+        "B",
+        &[
+            meta("B"),
+            context("b-one", "Mystery-Model"),
+            token("2026-11-10T15:00:00Z", vector(10, 5), vector(10, 5)),
+        ],
+    );
+    let incomplete = json!({"total_tokens":120,"input_tokens":100,"output_tokens":20});
+    records(
+        &f,
+        "C",
+        &[
+            meta("C"),
+            context("c-one", "gpt-5"),
+            token("2026-11-10T16:00:00Z", incomplete.clone(), incomplete),
+        ],
+    );
+    let service = Usage::open(f.paths.codex_home.clone(), f.paths.data_home.clone()).unwrap();
+    service.refresh().await.unwrap();
+    let all = query();
+    let overview = service.overview(&all, None).unwrap();
+    assert_eq!(overview["selected"]["totalTokens"], 1_100_135);
+    assert_eq!(
+        overview["figures"],
+        json!({
+            "cost": 2.52,
+            "cacheSaved": 0.63,
+            "pricedEvents": 1,
+            "pricedTokens": 1_100_000,
+            "unpricedTokens": 135
+        }),
+        "只按已标价的记录估算，未标价或缺字段的 tokens 单独列出，不当作零"
+    );
+    assert_eq!(
+        overview["pricing"],
+        json!({"estimated":true,"asOf":"2026-03-01","currency":"USD"})
+    );
+    let models = overview["models"].as_array().unwrap();
+    let by_name = |name: &str| {
+        models
+            .iter()
+            .find(|item| item["model"] == name)
+            .unwrap_or_else(|| panic!("缺少模型 {name}"))
+    };
+    let priced = by_name("openai/GPT-5-2-Codex[high]");
+    assert_eq!(priced["model"], "openai/GPT-5-2-Codex[high]", "原始模型名不改写");
+    assert_eq!(priced["figures"]["cost"], 2.52);
+    assert_eq!(priced["figures"]["cacheSaved"], 0.63);
+    assert_eq!(priced["figures"]["pricedEvents"], 1);
+    assert_eq!(priced["figures"]["unpricedTokens"], 0);
+    let mystery = by_name("Mystery-Model");
+    assert!(mystery["figures"]["cost"].is_null(), "未列出的模型不显示零费用");
+    assert!(mystery["figures"]["cacheSaved"].is_null());
+    assert_eq!(mystery["figures"]["pricedEvents"], 0);
+    assert_eq!(mystery["figures"]["unpricedTokens"], 15);
+    let partial = by_name("gpt-5");
+    assert!(partial["figures"]["cost"].is_null(), "缺少缓存字段的记录不估算");
+    assert_eq!(partial["figures"]["unpricedTokens"], 120);
+
+    let hours = overview["hours"].as_array().unwrap();
+    assert_eq!(hours.len(), 24);
+    for (index, item) in hours.iter().enumerate() {
+        assert_eq!(item["hour"], index);
+    }
+    let hour_total = |target: u64| {
+        hours
+            .iter()
+            .find(|item| item["hour"] == target)
+            .unwrap()["tokens"]
+            .as_u64()
+            .unwrap()
+    };
+    // 14:00Z、15:00Z、16:00Z 在 Asia/Shanghai 分别是 22、23、次日 0 点。
+    assert_eq!(hour_total(22), 1_100_000);
+    assert_eq!(hour_total(23), 15);
+    assert_eq!(hour_total(0), 120);
+    assert_eq!(
+        hours
+            .iter()
+            .map(|item| item["tokens"].as_u64().unwrap())
+            .sum::<u64>(),
+        1_100_135
+    );
+
+    let first_day = service
+        .overview(&all.clone().on_day(Some("2026-11-10")).unwrap(), None)
+        .unwrap();
+    assert_eq!(first_day["figures"]["cost"], 2.52);
+    assert_eq!(first_day["figures"]["unpricedTokens"], 15);
+    let second_day = service
+        .overview(&all.clone().on_day(Some("2026-11-11")).unwrap(), None)
+        .unwrap();
+    assert_eq!(second_day["selected"]["totalTokens"], 120);
+    assert!(second_day["figures"]["cost"].is_null());
+    assert_eq!(second_day["figures"]["unpricedTokens"], 120);
+    assert_eq!(second_day["hours"].as_array().unwrap().len(), 24);
+    assert_eq!(
+        second_day["hours"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["tokens"].as_u64().unwrap())
+            .sum::<u64>(),
+        120,
+        "按小时分布跟随所选范围"
+    );
+    service.close().await;
+}
+
+#[tokio::test]
+async fn usage_model_normalization_matches_priced_variants_without_rewriting_source_names() {
+    let f = fixture();
+    let variants = ["gpt-5-2", "gpt-5.2 (xhigh)", "anthropic/gpt-5.2-20260301", "gpt-9-unknown"];
+    let mut values = vec![meta("V")];
+    for (index, model) in variants.iter().enumerate() {
+        values.push(context(&format!("v-{index}"), model));
+        let cumulative = vector(1_000_000 * (index as u64 + 1), 0);
+        let delta = vector(1_000_000, 0);
+        let time = format!("2026-11-10T1{index}:00:00Z");
+        values.push(token(&time, cumulative, delta));
+    }
+    records(&f, "V", &values);
+    let service = Usage::open(f.paths.codex_home.clone(), f.paths.data_home.clone()).unwrap();
+    service.refresh().await.unwrap();
+    let overview = service.overview(&query(), None).unwrap();
+    let models = overview["models"].as_array().unwrap();
+    assert_eq!(models.len(), variants.len());
+    for (index, model) in variants.iter().enumerate() {
+        let item = models
+            .iter()
+            .find(|item| item["model"] == *model)
+            .unwrap_or_else(|| panic!("缺少模型 {model}"));
+        if *model == "gpt-9-unknown" {
+            assert!(item["figures"]["cost"].is_null());
+            assert_eq!(item["figures"]["unpricedTokens"], 1_000_000);
+        } else {
+            assert_eq!(
+                item["figures"]["cost"], 1.75,
+                "{model} 应命中 gpt-5.2 的参考价（第 {index} 项）"
+            );
+            assert_eq!(item["figures"]["cacheSaved"], 0.0);
+            assert_eq!(item["figures"]["unpricedTokens"], 0);
+        }
+    }
+    assert_eq!(overview["figures"]["pricedEvents"], 3);
+    assert_eq!(overview["figures"]["cost"], 5.25);
+    assert_eq!(overview["figures"]["unpricedTokens"], 1_000_000);
     service.close().await;
 }

@@ -6,7 +6,9 @@ use serde_json::Value;
 use std::{collections::HashSet, path::Path};
 use uuid::Uuid;
 
+mod continuity;
 mod dispatch;
+use continuity::ConfirmTakeover;
 use dispatch::{ConfirmDispatch, Dispatch};
 
 const DATABASE: &str = "workbench.sqlite";
@@ -42,10 +44,17 @@ enum Action {
         task_id: String,
         attempt_id: String,
         confirm: ConfirmDispatch,
+        expected_project_id: Option<String>,
     },
     Collect {
         task_id: String,
         attempt_id: String,
+    },
+    Takeover {
+        task_id: String,
+        attempt_id: String,
+        target_thread_id: String,
+        confirm: ConfirmTakeover,
     },
     Deliver {
         task_id: String,
@@ -73,6 +82,8 @@ pub(crate) struct Group {
     thread_id: String,
     enabled: bool,
     revision: u64,
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    supports_takeover: bool,
     sources: Vec<Source>,
     tasks: Vec<Task>,
     handoffs: Vec<Handoff>,
@@ -113,6 +124,8 @@ struct Attempt {
     thread_id: String,
     source_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    continued_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     dispatch: Option<Dispatch>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<String>,
@@ -124,6 +137,23 @@ struct Attempt {
     decision: Option<Decision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     feedback: Option<String>,
+}
+
+impl Attempt {
+    fn linked(thread_id: String, source_ids: Vec<String>, continued_from: Option<String>) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            thread_id,
+            source_ids,
+            continued_from,
+            dispatch: None,
+            result: None,
+            evidence: None,
+            unverified: None,
+            decision: None,
+            feedback: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -154,7 +184,7 @@ fn load(path: &Path, thread: &str) -> Result<Option<Group>> {
         return Ok(None);
     }
     let db = crate::history::read_only(path)?;
-    if !matches!(format_version(&db)?, 1 | 2) {
+    if !matches!(format_version(&db)?, 1..=3) {
         return Err(BridgeError::unavailable("工作台数据版本暂不支持。"));
     }
     let data: Option<String> = db
@@ -167,7 +197,13 @@ fn load(path: &Path, thread: &str) -> Result<Option<Group>> {
     Ok(data.map(|value| serde_json::from_str(&value)).transpose()?)
 }
 
-fn save(path: &Path, thread: &str, revision: u64, group: &Group) -> Result<()> {
+fn save(
+    path: &Path,
+    thread: &str,
+    revision: u64,
+    group: &Group,
+    takeover_target: Option<&str>,
+) -> Result<()> {
     let data = serde_json::to_string(group)?;
     let mut db = if revision == 0 {
         Connection::open(path)?
@@ -183,9 +219,19 @@ fn save(path: &Path, thread: &str, revision: u64, group: &Group) -> Result<()> {
                                   group_id TEXT NOT NULL REFERENCES workbenches(id));
              PRAGMA user_version=1;",
         )?,
+        // 旧版重写整组 JSON 会丢掉接手标记，使已接手的任务重新出现派发入口。
+        1 | 2
+            if group
+                .tasks
+                .iter()
+                .flat_map(|task| &task.attempts)
+                .any(|a| a.continued_from.is_some()) =>
+        {
+            tx.execute_batch("PRAGMA user_version=3;")?
+        }
         // 有派发记录后阻止旧版重写整组 JSON 时丢失防重依据。
         1 if group.dispatches().next().is_some() => tx.execute_batch("PRAGMA user_version=2;")?,
-        1 | 2 => {}
+        1..=3 => {}
         _ => return Err(BridgeError::unavailable("工作台数据版本暂不支持。")),
     }
     if revision == 0 {
@@ -201,6 +247,21 @@ fn save(path: &Path, thread: &str, revision: u64, group: &Group) -> Result<()> {
         )?;
         if updated != 1 {
             return Err(conflict());
+        }
+    }
+    if let Some(target) = takeover_target {
+        // 新版本已经计入本次事务。只允许这一项未决任务占用接手对话，含其他工作台。
+        let occupied: bool = tx.query_row(
+            "SELECT count(*) > 1 FROM workbenches w, json_each(w.data,'$.tasks') task
+             WHERE json_extract(task.value,'$.attempts[#-1].threadId')=?1
+               AND json_extract(task.value,'$.attempts[#-1].decision') IS NULL",
+            [target],
+            |row| row.get(0),
+        )?;
+        if occupied {
+            return Err(BridgeError::invalid(
+                "此对话已关联未决任务，请先核对现有执行者。",
+            ));
         }
     }
     if revision == 0 || group.thread_id != thread {
@@ -239,9 +300,9 @@ impl Group {
     fn attempt<'a>(tasks: &'a mut [Task], task: &str, id: &str) -> Result<&'a mut Attempt> {
         Self::task(tasks, task)?
             .attempts
-            .iter_mut()
-            .find(|attempt| attempt.id == id)
-            .ok_or_else(|| BridgeError::invalid("找不到此工作项的执行记录。"))
+            .last_mut()
+            .filter(|attempt| attempt.id == id)
+            .ok_or_else(conflict)
     }
 
     fn verify_sources(
@@ -366,27 +427,31 @@ impl Group {
                         "此工作项已有执行记录，退回后才能重新关联。",
                     ));
                 }
-                task.attempts.push(Attempt {
-                    id: Uuid::new_v4().to_string(),
-                    thread_id: target_thread_id,
-                    source_ids,
-                    dispatch: None,
-                    result: None,
-                    evidence: None,
-                    unverified: None,
-                    decision: None,
-                    feedback: None,
-                });
+                task.attempts
+                    .push(Attempt::linked(target_thread_id, source_ids, None));
             }
             Action::Dispatch {
                 task_id,
                 attempt_id,
                 confirm: ConfirmDispatch::SendTask,
-            } => app.dispatch_task(self, &task_id, &attempt_id).await?,
+                expected_project_id,
+            } => {
+                app.dispatch_task(self, &task_id, &attempt_id, expected_project_id.as_deref())
+                    .await?
+            }
             Action::Collect {
                 task_id,
                 attempt_id,
             } => app.collect_task(self, &task_id, &attempt_id)?,
+            Action::Takeover {
+                task_id,
+                attempt_id,
+                target_thread_id,
+                confirm: ConfirmTakeover::ExistingWorker,
+            } => {
+                app.takeover_task(self, &task_id, &attempt_id, target_thread_id)
+                    .await?
+            }
             Action::Deliver {
                 task_id,
                 attempt_id,
@@ -526,7 +591,7 @@ impl Bridge {
             return Ok(Vec::new());
         }
         let db = crate::history::read_only(&path)?;
-        if !matches!(format_version(&db)?, 1 | 2) {
+        if !matches!(format_version(&db)?, 1..=3) {
             return Err(BridgeError::unavailable("工作台数据版本暂不支持。"));
         }
         let mut statement = db.prepare(
@@ -563,7 +628,11 @@ impl Bridge {
                     if status == "linked" {
                         if let Some(dispatch) = latest.and_then(|a| a.dispatch.as_ref()) {
                             summary["dispatchPhase"] = serde_json::json!(dispatch.phase);
+                        } else if latest.is_some_and(|a| a.continued_from.is_some()) {
+                            summary["continued"] = Value::Bool(true);
                         }
+                    } else if status == "review" && latest.is_some_and(|a| a.dispatch.is_some()) {
+                        summary["collected"] = Value::Bool(true);
                     }
                     summary
                 })
@@ -577,9 +646,10 @@ impl Bridge {
     }
 
     pub(crate) fn workbench_group(&self, thread: &str) -> Result<Option<Group>> {
-        let group = load(&self.paths.data_home.join(DATABASE), thread)?;
-        if let Some(group) = &group {
+        let mut group = load(&self.paths.data_home.join(DATABASE), thread)?;
+        if let Some(group) = &mut group {
             self.check_workbench_threads(&group.threads())?;
+            group.supports_takeover = true;
         }
         Ok(group)
     }
@@ -607,6 +677,7 @@ impl Bridge {
                 thread_id: thread.clone(),
                 enabled: true,
                 revision: 0,
+                supports_takeover: false,
                 sources: vec![],
                 tasks: vec![],
                 handoffs: vec![],
@@ -623,6 +694,9 @@ impl Bridge {
         if let Action::Link {
             target_thread_id, ..
         }
+        | Action::Takeover {
+            target_thread_id, ..
+        }
         | Action::Handoff {
             target_thread_id, ..
         } = &action
@@ -636,10 +710,33 @@ impl Bridge {
         for id in ids {
             self.desktop.authorize(id).await?;
         }
+        let (collect, takeover_target) = match &action {
+            Action::Collect { task_id, .. } => (Some(task_id.clone()), None),
+            Action::Takeover {
+                target_thread_id, ..
+            } => (None, Some(target_thread_id.clone())),
+            _ => (None, None),
+        };
         group.apply(action, self).await?;
         let revision = group.revision;
         group.revision += 1;
-        save(&path, &thread, revision, &group)?;
+        save(&path, &thread, revision, &group, takeover_target.as_deref())?;
+        group.supports_takeover = true;
+        // 引用仅作本次核对的线索，不随工作台保存，也不在普通读取时搜索历史。
+        if let Some(Attempt {
+            thread_id,
+            dispatch: Some(dispatch),
+            ..
+        }) = collect
+            .and_then(|id| group.tasks.iter_mut().find(|task| task.id == id))
+            .and_then(|task| task.attempts.last_mut())
+        {
+            if let Some(stop) = dispatch.stop.as_ref().filter(|s| s.can_take_over()) {
+                dispatch.candidates = self
+                    .takeover_candidates(&thread, thread_id, &dispatch.project_id, stop)
+                    .ok();
+            }
+        }
         Ok(group)
     }
 }

@@ -3,7 +3,7 @@ use crate::{
     paths::normalized,
     BridgeError, Result,
 };
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Timelike, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -84,6 +84,196 @@ fn stamp(value: &Value) -> Option<String> {
             date.with_timezone(&Utc)
                 .to_rfc3339_opts(SecondsFormat::Millis, true)
         })
+}
+
+// 估算参考价目：人工摘录的公开标价（美元 / 百万 tokens），按 [输入, 输出, 缓存命中, 缓存写入] 排列。
+// 仅用于给出量级参考，不代表供应商账单；未列出的模型按“未记录”处理，不当作 0。
+const PRICES_AS_OF: &str = "2026-03-01";
+const EFFORTS: [&str; 11] = [
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "x-high",
+    "extra-high",
+    "max",
+    "persistent",
+    "none",
+    "off",
+];
+const PRICES: [(&str, [f64; 4]); 12] = [
+    ("gpt-5", [1.25, 10.0, 0.125, 1.25]),
+    ("gpt-5-codex", [1.25, 10.0, 0.125, 1.25]),
+    ("gpt-5-mini", [0.25, 2.0, 0.025, 0.25]),
+    ("gpt-5-nano", [0.05, 0.4, 0.005, 0.05]),
+    ("gpt-5.1", [1.25, 10.0, 0.125, 1.25]),
+    ("gpt-5.1-codex", [1.25, 10.0, 0.125, 1.25]),
+    ("gpt-5.2", [1.75, 14.0, 0.175, 1.75]),
+    ("gpt-5.2-codex", [1.75, 14.0, 0.175, 1.75]),
+    ("gpt-4.1", [2.0, 8.0, 0.5, 2.0]),
+    ("gpt-4.1-mini", [0.4, 1.6, 0.1, 0.4]),
+    ("o3", [2.0, 8.0, 0.5, 2.0]),
+    ("o4-mini", [1.1, 4.4, 0.275, 1.1]),
+];
+fn strip_model_tag(model: &str) -> Option<String> {
+    let trimmed = model.trim_end();
+    if let Some(rest) = trimmed.strip_suffix(']') {
+        let open = rest.rfind('[')?;
+        let inner = &rest[open + 1..];
+        if inner.contains('[') || inner.contains(']') {
+            return None;
+        }
+        return Some(rest[..open].trim_end().to_string());
+    }
+    if let Some(rest) = trimmed.strip_suffix(')') {
+        let open = rest.rfind('(')?;
+        let inner = rest[open + 1..].trim();
+        if EFFORTS.contains(&inner) || inner == "thinking" || inner == "tiered" {
+            return Some(rest[..open].trim_end().to_string());
+        }
+    }
+    None
+}
+fn strip_date_suffix(model: &str) -> String {
+    let bytes = model.as_bytes();
+    if bytes.len() >= 9 {
+        let tail = &bytes[bytes.len() - 8..];
+        if bytes[bytes.len() - 9] == b'-' && tail.iter().all(u8::is_ascii_digit) {
+            return model[..model.len() - 9].to_string();
+        }
+    }
+    if bytes.len() >= 11 {
+        let start = bytes.len() - 10;
+        if bytes[start - 1] == b'-'
+            && bytes[start..start + 4].iter().all(u8::is_ascii_digit)
+            && bytes[start + 4] == b'-'
+            && bytes[start + 5..start + 7]
+                .iter()
+                .all(u8::is_ascii_digit)
+            && bytes[start + 7] == b'-'
+            && bytes[start + 8..start + 10]
+                .iter()
+                .all(u8::is_ascii_digit)
+        {
+            return model[..start - 1].to_string();
+        }
+    }
+    model.to_string()
+}
+fn normalize_model(name: &str) -> String {
+    let mut model = name.trim().to_lowercase();
+    for _ in 0..3 {
+        let Some(next) = strip_model_tag(&model) else {
+            break;
+        };
+        let next = next.trim().to_string();
+        if next == model {
+            break;
+        }
+        model = next;
+    }
+    let mut parts = model.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>();
+    if parts.len() > 1 && parts.last().is_some_and(|last| EFFORTS.contains(last)) {
+        parts.pop();
+    }
+    let mut normalized = strip_date_suffix(parts.last().copied().unwrap_or(""));
+    if normalized == "gemini-4-helium" {
+        normalized = "gemini-helium".to_string();
+    }
+    normalized
+}
+fn swap_digits(model: &str, from: u8, to: u8) -> String {
+    let mut bytes = model.as_bytes().to_vec();
+    for index in 0..bytes.len() {
+        if bytes[index] == from
+            && index > 0
+            && index + 1 < bytes.len()
+            && bytes[index - 1].is_ascii_digit()
+            && bytes[index + 1].is_ascii_digit()
+        {
+            bytes[index] = to;
+        }
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| model.to_string())
+}
+fn model_price(normalized: &str) -> Option<[f64; 4]> {
+    if normalized.is_empty() {
+        return None;
+    }
+    let lookup = |name: &str| {
+        PRICES
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, price)| *price)
+    };
+    if let Some(price) = lookup(normalized) {
+        return Some(price);
+    }
+    let dotted = swap_digits(normalized, b'-', b'.');
+    if dotted != normalized {
+        if let Some(price) = lookup(&dotted) {
+            return Some(price);
+        }
+    }
+    let dashed = swap_digits(normalized, b'.', b'-');
+    if dashed != normalized {
+        if let Some(price) = lookup(&dashed) {
+            return Some(price);
+        }
+    }
+    None
+}
+fn round_six(value: f64) -> f64 {
+    (value * 1_000_000.0).round() / 1_000_000.0
+}
+#[derive(Clone, Copy, Default)]
+struct CostFigures {
+    cost: f64,
+    cache_saved: f64,
+    priced: u64,
+    priced_tokens: i64,
+    unpriced_tokens: i64,
+}
+impl CostFigures {
+    fn add(&mut self, priced: Option<(f64, f64)>, tokens: i64) {
+        match priced {
+            Some((cost, saved)) => {
+                self.cost += cost;
+                self.cache_saved += saved;
+                self.priced += 1;
+                self.priced_tokens += tokens;
+            }
+            None => self.unpriced_tokens += tokens,
+        }
+    }
+    fn json(&self) -> Value {
+        let known = self.priced > 0;
+        json!({
+            "cost": if known { Some(round_six(self.cost)) } else { None },
+            "cacheSaved": if known { Some(round_six(self.cache_saved)) } else { None },
+            "pricedEvents": self.priced,
+            "pricedTokens": self.priced_tokens,
+            "unpricedTokens": self.unpriced_tokens
+        })
+    }
+}
+fn event_cost(model: Option<&str>, counts: &MetricCounts) -> Option<(f64, f64)> {
+    let price = model_price(&normalize_model(model?))?;
+    let input = counts[1]?;
+    let output = counts[2]?;
+    let cached = counts[3]?;
+    let written = counts[4]?;
+    let read = cached.max(0) as f64;
+    let write = written.max(0) as f64;
+    let fresh = (input - cached - written).max(0) as f64;
+    let cost = (fresh * price[0]
+        + output as f64 * price[1]
+        + read * price[2]
+        + write * price[3])
+        / 1_000_000.0;
+    let saved = read * (price[0] - price[2]).max(0.0) / 1_000_000.0;
+    Some((cost, saved))
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1107,6 +1297,9 @@ impl Snapshot {
         let mut days = BTreeMap::new();
         let mut models = BTreeMap::new();
         let mut thread_metrics = HashMap::new();
+        let mut figures = CostFigures::default();
+        let mut model_figures: HashMap<Option<String>, CostFigures> = HashMap::new();
+        let mut hours = [0i64; 24];
         let indices: Box<dyn Iterator<Item = usize> + '_> = match thread {
             Some(id) => Box::new(
                 self.by_thread
@@ -1141,6 +1334,18 @@ impl Snapshot {
                 continue;
             }
             add_metrics(&mut selected, counts);
+            let priced = event_cost(event.model.as_deref(), counts);
+            let tokens = counts[0].unwrap_or(0);
+            figures.add(priced, tokens);
+            model_figures
+                .entry(event.model.clone())
+                .or_default()
+                .add(priced, tokens);
+            hours[event
+                .instant
+                .with_timezone(&query.zone)
+                .hour()
+                .min(23) as usize] += tokens;
             add_metrics(
                 models.entry(event.model.as_deref()).or_insert(ZERO_METRICS),
                 counts,
@@ -1154,7 +1359,16 @@ impl Snapshot {
         }
         let mut models = models
             .into_iter()
-            .map(|(model, counts)| json!({"model":model,"metrics":metrics_json(counts)}))
+            .map(|(model, counts)| {
+                let extra = model_figures
+                    .remove(&model.map(str::to_string))
+                    .unwrap_or_default();
+                json!({
+                    "model": model,
+                    "metrics": metrics_json(counts),
+                    "figures": extra.json()
+                })
+            })
             .collect::<Vec<_>>();
         models.sort_by(|a, b| {
             b["metrics"]["totalTokens"]
@@ -1195,7 +1409,10 @@ impl Snapshot {
         let overview = json!({"dataState":if count == 0 {"empty"} else {"available"},
             "lifetime":metrics_json(lifetime),"today":metrics_json(today),"selected":metrics_json(selected),
             "daily":days.into_iter().map(|(date,counts)|json!({"date":date,"metrics":metrics_json(counts)})).collect::<Vec<_>>(),
-            "models":models,"topThreads":threads.iter().filter(|entry|entry["metrics"]["totalTokens"].as_i64().is_some_and(|tokens|tokens>0)).take(3).collect::<Vec<_>>()});
+            "models":models,"topThreads":threads.iter().filter(|entry|entry["metrics"]["totalTokens"].as_i64().is_some_and(|tokens|tokens>0)).take(3).collect::<Vec<_>>(),
+            "figures":figures.json(),
+            "pricing":{"estimated":true,"asOf":PRICES_AS_OF,"currency":"USD"},
+            "hours":(0..24).map(|hour|json!({"hour":hour,"tokens":hours[hour]})).collect::<Vec<_>>()});
         let result = Arc::new(Aggregation {
             key,
             overview,

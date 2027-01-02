@@ -92,6 +92,8 @@ function navigateChoices(event: KeyboardEvent) {
   transition: background-color 160ms ease;
 }
 .relay-device-choice:focus-visible { outline-offset: -3px; }
+.relay-device-choice:has(.relay-device-current) .relay-device-symbol { color: var(--control); background: var(--control-wash); }
+@media (hover: hover) { .relay-device-choice:hover:not(:disabled) .relay-device-symbol { color: var(--control); } }
 .relay-device-choice:active:not(:disabled) { background: var(--hover); }
 .relay-device-symbol {
   display: grid; place-items: center; flex: 0 0 36px; width: 36px; height: 36px; border-radius: 11px;

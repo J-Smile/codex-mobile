@@ -68,6 +68,7 @@ const WorkbenchPanel = defineAsyncComponent(() => import('./features/workbench/W
 const AgentDelegation = defineAsyncComponent(() => import('./features/composer/AgentDelegation.vue'));
 const props = defineProps<{ initialSession?: Promise<unknown>; desktopName?: string; desktopStatus?: 'online' | 'offline'; devicePickerOpen?: boolean; desktopWorkspace?: boolean }>();
 const emit = defineEmits<{ chooseDesktop: [message?: string]; notifiedThreadOpened: [] }>();
+const workbenchPanel = ref<{ prepareDeviceSwitch: () => boolean; getDeviceSwitchError?: () => string }>();
 const computerLabel = computed(() => props.desktopName || (desktopClient ? '本机' : '当前电脑'));
 const localPickerOpen = ref(false);
 const localPickerMessage = ref('');
@@ -805,8 +806,11 @@ function canReloadApp(switchingDevice = false) {
   return (switchingDevice || !props.devicePickerOpen) && (switchingDevice || !booting.value) && !pendingSends.size && !stopping.value && !voice.busy.value && !settingsOpen.value && !updateSettingsOpen.value && !goalOpen.value && !modeBusy.value
     && !pendingMessages.value.some(message => !message.accepted) && !scanOpen.value && !projectPickerOpen.value && !filterOpen.value
     && !notifications.busy.value && !delegationOpen.value && !contextOpen.value && !queueBusy.value && !interactions.value.some(entry => entry.replySupported)
-    && attachments.canReload.value && !document.querySelector('.composer-popover, .queue-edit-form, .workbench')
-    && !document.querySelector(switchingDevice ? 'dialog[open]:not([aria-labelledby="desktop-picker-title"])' : 'dialog[open]');
+    && attachments.canReload.value
+    && !document.querySelector(switchingDevice ? '.composer-popover, .queue-edit-form' : '.composer-popover, .queue-edit-form, .workbench')
+    && ![...document.querySelectorAll<HTMLDialogElement>('dialog[open]')].some(dialog =>
+      dialog.getAttribute('aria-labelledby') !== 'desktop-picker-title'
+      && !(switchingDevice && dialog.querySelector('.workbench')));
 }
 function openConversationLink(event: MouseEvent) {
   const target = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('button.file-preview-link') : null;
@@ -824,6 +828,10 @@ function preserveBeforeReload() {
   return true;
 }
 function prepareDeviceSwitch() {
+  if (workbenchPanel.value && !workbenchPanel.value.prepareDeviceSwitch()) {
+    error.value = workbenchPanel.value.getDeviceSwitchError?.() || '请先完成当前操作，再切换电脑。';
+    return false;
+  }
   if (!canReloadApp(true)) { error.value = '请先完成当前操作，再切换电脑。'; return false; }
   if (!preserveBeforeReload()) { error.value = '草稿暂时无法保存，请先复制草稿。'; return false; }
   return true;
@@ -3312,7 +3320,7 @@ onUnmounted(() => {
         </div>
         <Transition name="menu">
           <div v-show="chatMenu || dockedChatPanel" id="chat-options" ref="chatPanel" class="composer-menu chat-menu" tabindex="-1" @keydown.esc.stop.prevent="closeChatPanel">
-            <WorkbenchPanel v-if="workbenchOpen && selectedId" v-slot="workbench" :key="selectedId" :thread-id="selectedId"
+            <WorkbenchPanel v-if="workbenchOpen && selectedId" ref="workbenchPanel" v-slot="workbench" :key="selectedId" :thread-id="selectedId"
               :can-dispatch="!!capabilities.workbenchDispatch"
               :docked="wideDesktop" :turns="turns" :threads="threads" :more="!!historyCursor"
               :loading="loadingHistory" :history-error="historyError" :catalog-events="!!capabilities.catalogEvents"

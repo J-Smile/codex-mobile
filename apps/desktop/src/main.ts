@@ -53,7 +53,20 @@ document.querySelector('#app')!.insertAdjacentHTML('beforeend', `
       </section>
       <section id="connection-issues" class="connection-issues" aria-label="连接提示" hidden>
         <div id="service-issue" class="status-cell" data-feedback hidden><div class="status-row"><div class="status-copy"><h3>连接服务</h3><p id="service-state" role="status"></p></div><button id="toggle-service" class="secondary-button" disabled>启动服务</button></div><p id="service-error" class="error-text" role="alert" hidden></p></div>
-        <div id="sync-issue" class="status-cell" data-feedback hidden><div class="status-row"><div class="status-copy"><h3>Codex 连接</h3><p id="sync-state" role="status"></p></div><div id="sync-actions" hidden><button id="retry-sync" class="secondary-button" disabled>重新连接</button></div></div><p id="sync-error" class="error-text" role="alert" hidden></p></div>
+        <div id="sync-issue" class="status-cell" data-feedback hidden>
+          <div class="status-row">
+            <div class="status-copy">
+              <h3>Codex 连接</h3>
+              <p id="sync-state" role="status"></p>
+              <details id="sync-help" hidden>
+                <summary>图片与官方队列</summary>
+                <p id="sync-guide" class="details-body"></p>
+              </details>
+            </div>
+            <div id="sync-actions" hidden><button id="retry-sync" class="secondary-button" disabled>重新连接</button></div>
+          </div>
+          <p id="sync-error" class="error-text" role="alert" hidden></p>
+        </div>
         <div id="relay-issue" class="status-cell" hidden><div class="status-copy"><h3>手机网页</h3><p id="relay-state" role="status"></p></div></div>
       </section>
       <p id="background-hint" class="footer-note" hidden>关闭窗口后，连接服务继续运行。</p>
@@ -229,7 +242,12 @@ function render(statusChanged = false, previousRelease?: Status['release']) {
   element('service-issue').toggleAttribute('hidden', running);
   element('sync-issue').toggleAttribute('hidden', !running || synced);
   element('background-hint').toggleAttribute('hidden', !running);
-  statusText('sync-state', state.sync.state === 'history-only' || partial ? state.sync.message : syncError ? '未连接' : syncLabel);
+  element('sync-state').toggleAttribute('hidden', partial);
+  statusText('sync-state', state.sync.state === 'history-only' ? state.sync.message : syncError ? '未连接' : syncLabel);
+  const syncHelp = element<HTMLDetailsElement>('sync-help');
+  syncHelp.toggleAttribute('hidden', !running || !partial);
+  if (syncHelp.hidden && syncHelp.open) syncHelp.open = false;
+  statusText('sync-guide', partial ? state.sync.message : '');
   statusText('retry-sync', restartRequired ? '查看提醒' : '重新连接');
   element('sync-error').toggleAttribute('hidden', !syncError);
   statusText('sync-error', syncError);

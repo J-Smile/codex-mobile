@@ -635,7 +635,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
 .catalog-heading .expanded { transform: rotate(90deg); }
 .group-name { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text); }
 .group-count, .group-running, .catalog-heading .thread-attention { flex: none; font-size: 12px; }
-.group-running { display: inline-flex; align-items: center; gap: 3px; color: var(--link, var(--signal)); }
+.group-running { display: inline-flex; align-items: center; gap: 3px; color: var(--running); }
 @media (hover: hover) {
   .catalog-heading:hover, .catalog-group-toggle:hover { background: var(--hover); }
 }
@@ -645,7 +645,7 @@ onMounted(() => { if (props.searchMode && props.autofocus) searchInput.value?.fo
 .results-stale { flex: none; opacity: .55; }
 .results-stale + .browser-error { order: -1; flex: none; display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; }
 .browser-error .secondary-button { flex: none; }
-.catalog-count { margin-inline-start: auto; min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.catalog-count { margin-inline-start: auto; font-variant-numeric: tabular-nums; min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 button.catalog-count {
   align-self: stretch; border: 0; padding: 0; background: transparent;
   color: var(--link, var(--signal)); font: inherit; cursor: pointer;
@@ -654,7 +654,7 @@ button.catalog-count:hover { text-decoration: underline; text-underline-offset: 
 .browser-list :is(.browser-thread, .catalog-heading):focus:has(.thread-attention) {
   outline: 2px solid var(--focus); outline-offset: -3px;
 }
-.catalog-label { flex: none; }
+.catalog-label { flex: none; font-weight: 550; }
 .catalog-status-bar { display: flex; align-items: center; min-height: 44px; padding-inline: var(--catalog-inset); color: var(--muted); font-size: 12px; flex: none; }
 .catalog-label:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 .catalog-update { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; flex: none; }
@@ -663,7 +663,7 @@ button.catalog-count:hover { text-decoration: underline; text-underline-offset: 
 
 .browser-thread-copy { flex: 1; display: grid; min-width: 0; gap: 2px; text-align: start; }
 .browser-thread-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; font-weight: 400; }
-.thread-attention { display: inline-flex; align-items: center; gap: 4px; color: var(--text); font-weight: 600; vertical-align: middle; }
+.thread-attention { display: inline-flex; align-items: center; gap: 5px; color: var(--control); font-weight: 600; vertical-align: middle; }
 .thread-attention::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .thread-attention.approval::before { border-radius: 1px; transform: rotate(45deg); }
 .thread-preview { position: fixed; z-index: 38; pointer-events: none; width: min(296px, 90vw); max-height: min(162px, 95vh); overflow: hidden; padding: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--page); color: var(--text); box-shadow: 0 6px 22px rgb(0 0 0 / .12); font-size: 13px; }
@@ -684,13 +684,13 @@ button.catalog-count:hover { text-decoration: underline; text-underline-offset: 
 .desktop-catalog:not(.search-catalog) .browser-thread-copy small { display: flex; }
 .desktop-catalog .browser-thread-copy { display: flex; align-items: center; gap: 6px; }
 .desktop-catalog .browser-thread-copy small { flex: none; font-size: 12px; }
-.desktop-catalog .thread-attention { color: var(--link, var(--signal)); }
-.desktop-catalog .thread-executing { padding: 0; color: var(--link, var(--signal)); background: transparent; }
+
+.desktop-catalog .thread-executing { color: var(--running); }
 .desktop-catalog .thread-executing svg { width: 14px; height: 14px; }
 .desktop-catalog .thread-executing::before { content: none; }
 @media (prefers-reduced-motion: reduce) { .desktop-catalog .thread-executing svg, .group-running svg { animation: none; } }
 .desktop-catalog .catalog-status-bar { min-height: var(--catalog-row-height); padding-inline: 18px 10px; }
-.desktop-catalog .catalog-count { font-size: 11px; }
+.desktop-catalog .catalog-count { font-size: 12px; }
 .desktop-catalog .catalog-update { min-height: var(--catalog-row-height); padding-block: 0; }
 .desktop-catalog .browser-thread-detail time { font-size: 11px; font-variant-numeric: tabular-nums; }
 .desktop-catalog .browser-thread-detail:empty { display: none; }
@@ -706,6 +706,20 @@ input::-webkit-search-cancel-button { display: none; }
 .browser-thread:focus-visible { outline-offset: -3px; }
 .browser-thread.selected { background: var(--sd-navigation, var(--signal-soft)); color: var(--signal); }
 .browser-thread .browser-thread-icon { color: var(--muted); }
+.thread-browser:not(.desktop-catalog) .browser-thread-icon {
+  width: 30px; height: 30px; padding: 7px; border-radius: 10px;
+  background: var(--raised); box-shadow: inset 0 0 0 1px var(--hairline);
+}
+.browser-thread:has(.thread-executing) .browser-thread-icon {
+  background: color-mix(in srgb, var(--running) 10%, var(--page)); color: var(--running);
+}
+.browser-thread:has(.thread-attention) .browser-thread-icon { background: var(--control-wash); color: var(--control); }
+.browser-thread:has(.approval) .browser-thread-icon {
+  background: color-mix(in srgb, var(--permission) 12%, var(--page)); color: var(--permission);
+}
+.thread-browser:not(.desktop-catalog, .search-catalog) .browser-list { padding-inline: calc(var(--catalog-inset) - 10px); }
+.thread-browser:not(.desktop-catalog) .browser-thread { gap: 12px; }
+.thread-browser:not(.desktop-catalog) .browser-thread-detail .thread-executing { font-size: 12px; font-weight: 500; }
 .browser-thread.selected .browser-thread-icon { color: var(--signal); }
 .browser-state { display: grid; justify-items: start; gap: 12px; padding: clamp(12px, 5vw, 24px) 12px; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
 .browser-state p { margin: 0; }
@@ -717,7 +731,7 @@ input::-webkit-search-cancel-button { display: none; }
 .search-catalog { background: var(--page); }
 .search-catalog .browser-search { flex: none; min-height: 68px; margin: 0; padding: 8px 16px 8px 24px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: var(--sd-navigation, transparent); }
 .search-catalog .browser-search:focus-within { outline: 0; }
-.search-catalog .browser-search input { padding-block: 12px; font-size: 20px; }
+.search-catalog .browser-search input { padding-block: 12px; font-size: 18px; font-weight: 500; }
 .search-catalog .browser-search input:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 6px; }
 .search-catalog .browser-search .icon-button { color: var(--muted); }
 .search-catalog .browser-list { margin: 0; padding: 0 8px 8px; }
@@ -734,12 +748,12 @@ input::-webkit-search-cancel-button { display: none; }
 .thread-browser:not(.desktop-catalog) .search-close { font-size: 15px; color: var(--text); }
 .thread-browser:not(.desktop-catalog) .thread-title { font-size: 16px; line-height: 22px; font-weight: 500; }
 .thread-browser:not(.desktop-catalog) .browser-thread:has(.thread-unread) .thread-title { font-weight: 650; }
-.thread-browser:not(.desktop-catalog) .browser-thread-copy small { font-size: 12px; line-height: 16px; }
+.thread-browser:not(.desktop-catalog) .browser-thread-copy small { font-size: 12.5px; line-height: 17px; }
 .thread-browser:not(.desktop-catalog) .browser-thread-detail { flex-direction: row; align-items: center; gap: 5px; }
 .thread-browser:not(.desktop-catalog) .browser-thread-detail time { font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 @media (max-width: 480px) {
   .thread-browser:not(.desktop-catalog) .browser-thread {
-    display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; grid-template-rows: 22px 18px;
+    display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; grid-template-rows: 22px 18px;
     grid-template-areas: "icon title title" "icon context details"; align-content: center; gap: 3px 10px;
   }
   .thread-browser:not(.desktop-catalog) .browser-thread-icon { grid-area: icon; }

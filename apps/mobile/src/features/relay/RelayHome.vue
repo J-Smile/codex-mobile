@@ -704,8 +704,9 @@ onUnmounted(() => {
 
 <template>
   <App v-if="active" ref="workspaceApp" :initial-session="initialSession" :desktop-workspace="desktopWorkspace" :desktop-name="desktopLabel(active.id, active.name)" :desktop-status="desktopStatus" :device-picker-open="pickerOpen || scanOpen || !!binding || pairing" @choose-desktop="openPicker" @notified-thread-opened="notifiedThreadOpened">
-    <template #remote-workbenches="{ focusHeading }">
-      <RemoteWorkbenches v-if="account" :key="account.id + ':' + active.id" :current="active.id" :rows="deviceRows" @restore-focus="focusHeading" />
+    <template #remote-workbenches="{ focusHeading, setRemoteWriting }">
+      <RemoteWorkbenches v-if="account" :key="account.id + ':' + active.id" :current="active.id" :rows="deviceRows"
+        @restore-focus="focusHeading" @writing="setRemoteWriting" />
     </template>
   </App>
   <main v-else-if="!desktopClient" class="login-screen relay-entry" :class="{ 'relay-welcome': showingWelcome, 'relay-directory': account }">
@@ -863,14 +864,15 @@ onUnmounted(() => {
 .relay-intro { grid-area: intro; }
 .relay-body { grid-area: actions; display: grid; gap: 16px; min-width: 0; }
 .relay-brand { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; color: var(--muted); font-size: 13px; font-weight: 600; }
-.relay-brand img { flex: none; border-radius: 8px; }
-.relay-card h1 { margin: 0; font-size: clamp(28px, 8vw, 40px); font-weight: 650; line-height: 1.15; letter-spacing: -.035em; }
-.relay-intro > p { margin: 9px 0 0; color: var(--muted); font-size: 15px; line-height: 1.6; overflow-wrap: anywhere; }
+.relay-brand img { flex: none; border-radius: 8px; box-shadow: var(--workspace-shadow); }
+.relay-card h1 { margin: 0; font-size: clamp(28px, 7vw, 36px); font-weight: 650; line-height: 1.22; letter-spacing: -.025em; text-wrap: balance; }
+.relay-intro > p { margin: 12px 0 0; color: var(--muted); font-size: 15px; line-height: 1.65; overflow-wrap: anywhere; }
 .relay-welcome .relay-card { grid-template-areas: 'intro' 'preview' 'actions'; }
 .relay-welcome .relay-preview { grid-area: preview; }
 .relay-login { display: grid; align-content: start; gap: 8px; }
 .relay-login label { margin: 0; }
 .relay-primary {
+  --signal: var(--action); --signal-ink: var(--action-ink);
   width: 100%; margin-top: 0; min-height: 50px; background: var(--signal); color: var(--signal-ink);
   font-size: 15px; font-weight: 600; overflow-wrap: anywhere;
 }

@@ -109,17 +109,20 @@ h1:focus { outline: none; }
 .settings-navigation button { display: flex; align-items: center; gap: 11px; min-height: 36px; padding: 7px 12px; border: 0; border-radius: 8px; color: var(--text); background: transparent; font-size: 14px; text-align: left; transition: background-color 140ms ease; }
 .settings-navigation button:hover { background: var(--hover); }
 .settings-navigation button:focus-visible { outline-offset: -2px; }
-.settings-navigation button[aria-current="page"] { background: var(--workspace-item, var(--page)); box-shadow: inset 0 0 0 1px var(--border), var(--workspace-shadow, none); font-weight: 600; }
-.settings-navigation button[aria-current="page"] svg { color: var(--link); }
+.settings-navigation button[aria-current="page"] { background: var(--workspace-item, var(--page)); box-shadow: var(--workspace-shadow); font-weight: 600; }
+.settings-navigation button[aria-current="page"] svg { color: var(--control); }
 @media (pointer: coarse) { .settings-navigation button, .management-toolbar .nav-button { min-height: 44px; } }
 .settings-navigation svg { display: block; flex: none; width: 16px; height: 16px; stroke-width: 1.8; color: var(--muted); }
 .settings-content { min-width: 0; padding: clamp(40px, 7vh, 78px) clamp(40px, 6vw, 84px); overflow-y: auto; background: var(--page); margin: 9px 9px 9px 0; border: 1px solid var(--workspace-edge, var(--border)); border-radius: 14px; box-shadow: var(--workspace-shadow); }
 .settings-panel { max-width: 744px; margin-inline: auto; }
 .settings-content:has(> .desktop-usage:not([hidden])) { padding: 0; overflow: hidden; }
 .settings-heading { margin-bottom: 28px; }
-.settings-heading h2 { font-size: 25px; font-weight: 600; letter-spacing: -.02em; line-height: 1.35; }
-.settings-heading p { margin-top: 6px; font-size: 13px; color: var(--muted); }
-.settings-group { width: 100%; padding: 20px; border: 1px solid var(--border); border-radius: 12px; background: var(--page); }
+.settings-heading h2 { font-size: 27px; font-weight: 650; letter-spacing: -.025em; line-height: 1.35; }
+.settings-heading p { margin-top: 8px; font-size: 14px; line-height: 1.6; color: var(--muted); text-wrap: pretty; }
+.settings-group { width: 100%; padding: 22px; border: 1px solid var(--hairline); border-radius: 14px; background: var(--panel); }
+.settings-group :is(input:not([type="checkbox"], [type="radio"]), select) { background-color: var(--page); }
+.settings-group :is(input, select):focus-visible { outline-color: var(--control); }
+.settings-group .secondary-button { box-shadow: var(--workspace-shadow); }
 .settings-field { display: grid; grid-template-columns: 160px minmax(0, 1fr); align-items: center; gap: 24px; padding-block: 18px; border-top: 1px solid var(--border); }
 .settings-field:first-child { padding-top: 0; border-top: 0; }
 .settings-field:last-child { padding-bottom: 0; }
@@ -136,11 +139,11 @@ input::placeholder { color: var(--muted); opacity: 1; }
 .startup-row strong { font-weight: 500; }
 .theme-options { min-width: 0; padding: 0; margin: 0; border: 0; }
 .theme-options legend { margin-bottom: 20px; padding: 0; font-size: 16px; font-weight: 500; }
-.theme-choices { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 20px; }
+.theme-choices { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
 .theme-choice { position: relative; display: block; min-width: 0; cursor: pointer; }
 .theme-choice > input { position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; opacity: 0; margin: 0; cursor: pointer; }
 .theme-swatch { display: block; border: 1px solid var(--border); border-radius: 12px; padding: 12px; background: var(--canvas); }
-.theme-choice > input:checked + .theme-swatch { border: 2px solid var(--signal); padding: 11px; }
+.theme-choice > input:checked + .theme-swatch { border: 2px solid var(--control); padding: 11px; background: var(--control-wash); }
 .theme-choice > input:focus-visible + .theme-swatch { outline: 2px solid var(--signal); outline-offset: 4px; }
 .theme-choice-name { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-block: 12px 4px; font-weight: 500; }
 .theme-radio { flex: none; width: 16px; height: 16px; border: 1px solid var(--muted); border-radius: 50%; }

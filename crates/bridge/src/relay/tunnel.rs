@@ -20,10 +20,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-// 保留原帧协议；小片段让历史/图片和实时事件可以交替发送。
-// 两片数据与窗口确认可共用16KiB批次，避免一个小确认挤掉整片文件。
-// 两片文件为同批正文事件预留空间，仍使用原16KiB实时预算。
-const CHUNK: usize = 8 * 1024 - 512;
+// 两片文件与正文、窗口确认共用原 16 KiB 预算。
+const CHUNK: usize = 7 * 1024;
 const LIVE_BATCH_BYTES: usize = 16 * 1024;
 const AUTH: u8 = 1;
 const AUTH_RESULT: u8 = 2;
@@ -211,11 +209,12 @@ async fn requests(
                 if !message.cancel.is_cancelled() {
                     encrypt_record(&mut cipher, &message.bytes, &mut batch)?;
                 }
-                // 实时优先，但每批也给大响应进展机会；调度发生在分配 nonce 之前。
+                // 小事件连续先发。给普通响应留出最后一个槽位和至少一片空间，避免文件饿死。
                 let batch_limit = if active.values().any(|request| request.realtime) { LIVE_BATCH_BYTES } else { BATCH_RECORDS * (CHUNK + 23) };
-                for _ in 1..BATCH_RECORDS {
+                for index in 1..BATCH_RECORDS {
                     let mut appended = false;
-                    for realtime in [false, true] {
+                    let events_first = index < BATCH_RECORDS - 1 && batch.len() <= LIVE_BATCH_BYTES - 2 * (CHUNK + 23);
+                    for realtime in [events_first, !events_first] {
                         let message = if realtime {
                             pending_event.take().or_else(|| event_output.try_recv().ok())
                         } else {

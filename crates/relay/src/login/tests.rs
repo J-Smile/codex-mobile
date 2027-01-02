@@ -98,6 +98,51 @@ async fn web_transfer_requires_the_initiating_browser_and_is_single_use() {
 }
 
 #[tokio::test]
+async fn signing_out_before_web_handoff_invalidates_the_approval() {
+    let (relay, _, session, headers) = fixture();
+    let mut browser = HeaderMap::new();
+    browser.insert(header::HOST, "codex.example".parse().unwrap());
+    let start = web_start(State(relay.clone()), browser.clone())
+        .await
+        .unwrap();
+    let flow = start.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .strip_prefix("https://login.example/account#authorize=")
+        .unwrap()
+        .to_owned();
+    let cookie = start.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(cookie.starts_with("__Host-codex-transfer="));
+    assert!(cookie.contains("Secure; HttpOnly; SameSite=Strict; Path=/"));
+    assert!(!cookie.contains("Domain="));
+    browser.insert(
+        header::COOKIE,
+        cookie.split(';').next().unwrap().parse().unwrap(),
+    );
+    let approved = approve(State(relay.clone()), Path(flow.clone()), headers.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        approved.0["redirect"],
+        format!("https://codex.example/relay/auth/complete/{flow}")
+    );
+
+    // 登录站已批准，工作区尚未领取。此时退出不能让迟到的回跳重新登录。
+    let response = crate::logout(State(relay.clone()), headers)
+        .await
+        .unwrap()
+        .into_response();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(relay.accounts.session(session).unwrap().is_none());
+    assert_eq!(
+        complete(State(relay), Path(flow), browser)
+            .await
+            .unwrap_err(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
 async fn desktop_approval_returns_to_its_credential_and_cancel_cannot_authorize() {
     let (relay, owner, _, headers) = fixture();
     let credential = format!("cm_device_{}", random_key());

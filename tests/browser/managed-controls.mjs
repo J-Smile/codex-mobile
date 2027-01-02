@@ -3154,6 +3154,13 @@ try {
       await retry.waitFor();
       assert.equal(await alert.innerText(), uploadError);
       assert.ok(await page.getByRole('button', { name: '发送消息', exact: true }).isDisabled(), '上传失败时不能提交半份草稿');
+      // 横屏的错误提示会压缩正文。等正文跟随到底、链接能点中，避免自动滚动把外层吸附回目录。
+      if (mobile) await page.waitForFunction(link => {
+        const scroller = link.closest('.conversation-scroll');
+        const rect = link.getBoundingClientRect();
+        return scroller.scrollHeight - scroller.scrollTop <= scroller.clientHeight + 1
+          && link.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+      }, await childLink.elementHandle());
       await childLink.click();
       await page.waitForURL(url => url.searchParams.get('thread') === 'attachment-child');
       await page.getByRole('heading', { name: 'Mobile 新建验收', exact: true }).waitFor();

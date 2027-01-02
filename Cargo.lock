@@ -877,6 +877,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-mobile-agent-host"
+version = "0.15.0"
+dependencies = [
+ "libc",
+ "semver",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "codex-mobile-bridge"
 version = "0.15.1"
 dependencies = [

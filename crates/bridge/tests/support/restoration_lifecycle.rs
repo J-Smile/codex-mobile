@@ -952,6 +952,10 @@ async fn http_submission_preflight_failures_never_dispatch_or_become_unknown() {
         json!({"model":"invalid model"}),
         json!({"thinking":"unsupported"}),
         json!({"mode":"queue"}),
+        json!({"channelId":"old"}),
+        json!({"channelKeyId":"old"}),
+        json!({"expectedChannelId":"old"}),
+        json!({"expectedChannelKeyId":"old"}),
     ];
     for (index, changes) in invalid.into_iter().enumerate() {
         let id = format!("preflight-message-{index:02}");
@@ -984,6 +988,10 @@ async fn http_submission_preflight_failures_never_dispatch_or_become_unknown() {
         json!({"sourceThreadId":""}),
         json!({"projectId":""}),
         json!({"sourceThreadId":"invalid"}),
+        json!({"channelId":"old"}),
+        json!({"channelKeyId":"old"}),
+        json!({"expectedChannelId":"old"}),
+        json!({"expectedChannelKeyId":"old"}),
     ];
     for (index, changes) in invalid.into_iter().enumerate() {
         let id = format!("preflight-create-{index:02}");
@@ -1037,6 +1045,14 @@ async fn http_submission_preflight_failures_never_dispatch_or_become_unknown() {
         "missing"
     );
     server.app.session.enable_shared_fixture();
+    // 旧页面的继续操作也不能改投当前默认渠道。
+    let (status, response) = result(
+        post(&server, &client, &cookie, &format!("threads/{CHAT}/resume"))
+            .json(&json!({"turnId":"interrupted","expectedChannelId":"old"})),
+    )
+    .await;
+    assert_eq!(status, 400, "{response}");
+    assert_eq!(response["outcome"], "not-dispatched");
     // 附件读取和项目检查发生在登记操作之后，必须保存可安全重试的失败事实。
     for (path, input, expected_status) in [
         (

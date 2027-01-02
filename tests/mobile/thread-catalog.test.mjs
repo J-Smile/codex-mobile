@@ -589,6 +589,48 @@ test('目录只标记官方活动状态中的审批或等待输入，浏览中�
   assert.equal(f.calls.length, 1, '整个过程仅订阅目录');
 });
 
+test('目录重连后同一 epoch 的旧快照不回退多条聊天的状态和续订版本', async t => {
+  const f = fixture(t);
+  const [first, second, third] = rows(0, 3);
+  const question = { type: 'active', activeFlags: ['waitingOnUserInput'] };
+  const approval = { type: 'active', activeFlags: ['waitingOnUserInput', 'waitingOnApproval'] };
+  const older = [{ ...first, status: 'active' }, { ...second, status: question }, third];
+  const current = [{ ...first, status: 'idle' }, { ...second, status: 'active' }, { ...third, status: approval }];
+  await f.catalog.refresh(); await settle();
+  f.send(older, 10); await settle();
+  f.window.dispatchEvent(new Event('offline'));
+  f.window.dispatchEvent(new Event('online')); await settle();
+  f.send(current, 12, 'current'); await settle();
+  f.send(older, 11, 'old'); await settle();
+  assert.deepEqual(f.catalog.statuses.value, new Map([[second.id, '执行中'], [third.id, '待审批']]));
+  assert.deepEqual([...f.catalog.attentionIds.value], [third.id]);
+  assert.deepEqual(f.catalog.threads.value, current);
+  assert.equal(f.catalog.nextCursor.value, 'current');
+
+  f.window.dispatchEvent(new Event('offline'));
+  f.window.dispatchEvent(new Event('online')); await settle();
+  assert.equal(new URL(f.streams.at(-1).url, 'http://fixture').searchParams.get('revision'), '12');
+  f.send(older, 11); await settle();
+  assert.equal(f.catalog.statuses.value, undefined, '旧快照不能确认断线后的状态');
+  f.send([{ ...first, status: question }, second, third], 13); await settle();
+  assert.deepEqual(f.catalog.statuses.value, new Map([[first.id, '待回答']]));
+});
+
+test('目录重连换到新 epoch 时接受从 1 开始的快照', async t => {
+  const f = fixture(t);
+  await f.catalog.refresh(); await settle();
+  f.send([{ ...rows(0, 1)[0], status: 'active' }], 12); await settle();
+  f.window.dispatchEvent(new Event('offline'));
+  f.window.dispatchEvent(new Event('online')); await settle();
+  f.streams.at(-1).send('scope', {
+    scope: 'catalog', mode: 'snapshot', epoch: 'reopened', revision: 1,
+    data: { threads: rows(0, 1), nextCursor: null },
+  });
+  await settle();
+  assert.equal(f.catalog.statuses.value.size, 0);
+  assert.equal(f.catalog.error.value, '');
+});
+
 test('从目录移除聊天立即撤下待处理计数，断线重连不恢复旧标记', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fixture(t);

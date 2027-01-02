@@ -203,6 +203,7 @@ export function useThreadCatalog(options: {
       const value = JSON.parse((event as MessageEvent).data);
       if (value.scope !== 'catalog') return;
       if (value.mode === 'snapshot') {
+        if (baseline && value.epoch === baseline.epoch && value.revision < baseline.revision) return;
         accept(value.data, append); append = false; expanding = false;
         baseline = { epoch: value.epoch, revision: value.revision, statuses: statuses.value };
       } else if (value.mode === 'ready' && baseline && baseline.epoch === value.epoch && baseline.revision === value.revision) {

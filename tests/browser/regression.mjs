@@ -101,10 +101,30 @@ const server = http.createServer(async (request, response) => {
       }
       if (input?.action === 'collect' && scenario.group) {
         const attempt = scenario.group.tasks[0].attempts[0];
+        if (scenario.takeover) {
+          Object.assign(attempt.dispatch, { phase: 'failed', turnId: 'limited-turn', stop: {
+            turnLimit: true, latest: true, completedAt: 1800000000, lastCompleted: { kind: 'fileChange', id: 'checked-edit' }, pending: null,
+          } });
+          scenario.group.revision++;
+          const group = structuredClone(scenario.group);
+          group.tasks[0].attempts[0].dispatch.candidates = [referencedChat.id];
+          return json({ group });
+        }
         attempt.dispatch.phase = 'completed';
         attempt.result = '首页通过合成检查';
         attempt.evidence = '隔离样例';
         attempt.unverified = '尚未实机验证';
+        scenario.group.revision++;
+        return json({ group: scenario.group });
+      }
+      if (input?.action === 'takeover' && scenario.takeover) {
+        if (scenario.rejectTakeover) {
+          scenario.rejectTakeover = false;
+          return json({ message: '请先核对原操作回执。' }, 400);
+        }
+        scenario.group.tasks[0].attempts.push({
+          id: 'a2', threadId: input.targetThreadId, sourceIds: ['s1'], continuedFrom: input.attemptId,
+        });
         scenario.group.revision++;
         return json({ group: scenario.group });
       }
@@ -616,6 +636,87 @@ async function verifyWorkbench(page) {
   assert.ok(actions.every(call => call.contract === '2'));
   assert.ok(!calls.slice(start).some(call => call.method !== 'GET' && call.path.startsWith('/api/threads')),
     '工作台操作不能创建或发送聊天');
+}
+
+async function verifyTakeover(page) {
+  const start = calls.length;
+  scenario.group = {
+    id: 'group', threadId: source.id, enabled: true, revision: 6, supportsTakeover: true, handoffs: [],
+    sources: [{ id: 's1', threadId: source.id, turnId: 'turn-source', itemId: 'user-source', text: '原始私有内容' }],
+    tasks: [{ id: 't1', title: '核对首页', scope: '首页布局', acceptance: '无横向溢出', attempts: [
+      { id: 'a1', threadId: 'fixture-worker', sourceIds: ['s1'], dispatch: {
+        requestId: 'request-1', leaderThreadId: source.id, projectId: project.projectId, phase: 'accepted',
+      } },
+    ] }],
+  };
+  await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {
+    value: { writeText: async text => { window.copiedDraft = text; } },
+  }));
+  await page.goto(origin + '/?thread=' + source.id);
+  await page.locator('.user-message').filter({ hasText: '检查项目首页的构建结果。' }).waitFor();
+  if (!scenario.desktopLayout) await page.getByRole('button', { name: '对话更多操作' }).click();
+  await page.getByRole('menuitem', { name: '协作工作台', exact: true }).click();
+  const panel = page.locator('.workbench');
+  const button = name => panel.getByRole('button', { name, exact: true });
+  const summary = panel.locator('.task > summary');
+  await summary.click();
+  await button('核对进度与结果').click();
+  await button('查看交接草稿').waitFor();
+  assert.match(await summary.innerText(), /对话已达轮次上限/);
+  assert.match(await panel.innerText(), /checked-edit/);
+  await button('查看交接草稿').click();
+  const draft = panel.getByRole('textbox', { name: '交接草稿' });
+  const material = await draft.inputValue();
+  assert.equal(material.match(/^### \d\./gm).length, 5);
+  assert.doesNotMatch(material, /原始私有内容/);
+  await draft.fill(material + '\n手动补充');
+  await button('复制交接草稿').click();
+  assert.equal(await page.evaluate(() => window.copiedDraft), material + '\n手动补充');
+  await button('取消').click();
+  await button('查看交接草稿').click();
+  const picker = panel.getByRole('combobox');
+  const confirm = button('确认接手');
+  assert.equal(await picker.inputValue(), '');
+  assert.match(await picker.textContent(), /引用过原对话/);
+  await picker.selectOption(referencedChat.id);
+  assert.ok(await confirm.isDisabled());
+  assert.ok((await panel.getByRole('link').filter({ hasText: referencedChat.id }).getAttribute('href')).includes(referencedChat.id));
+  const check = panel.getByRole('checkbox', { name: /唯一接手人/ });
+  await check.check();
+  await draft.fill(material + '\n保留待核对的操作');
+  await button('关闭协作工作台').click();
+  await panel.waitFor({ state: 'hidden' });
+  if (!scenario.desktopLayout) await page.getByRole('button', { name: '对话更多操作' }).click();
+  await page.getByRole('menuitem', { name: '协作工作台', exact: true }).click();
+  assert.equal(await draft.inputValue(), material + '\n保留待核对的操作');
+  assert.ok(!await check.isChecked());
+  assert.ok(await confirm.isDisabled());
+  await panel.getByRole('searchbox').fill('参考');
+  await picker.selectOption(referencedChat.id);
+  assert.ok(calls.slice(start).some(call => call.path === '/api/thread-catalog'
+    && new URLSearchParams(call.query).get('projectId') === project.projectId));
+  await check.check();
+  scenario.rejectTakeover = true;
+  await confirm.click();
+  await panel.getByRole('alert').filter({ hasText: '请先核对原操作回执' }).waitFor();
+  assert.ok(await confirm.isDisabled());
+  assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await check.check();
+  await confirm.click();
+  await button('登记交付').waitFor();
+  assert.match(await summary.innerText(), /第 2 版 · 已接手/);
+  assert.equal(await button('派发任务').count(), 0);
+  await panel.locator('.version > summary').first().click();
+  assert.match(await panel.innerText(), /limited-turn/);
+  assert.match(await panel.innerText(), /查看接手对话/);
+  assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  const writes = calls.slice(start).filter(call => call.path === '/api/workbench' && call.method === 'POST');
+  const takeover = { action: 'takeover', taskId: 't1', attemptId: 'a1', revision: 7, threadId: source.id,
+    targetThreadId: referencedChat.id, confirm: 'existing-worker' };
+  assert.deepEqual(writes.map(call => call.input), [
+    { action: 'collect', taskId: 't1', attemptId: 'a1', revision: 6, threadId: source.id }, takeover, takeover,
+  ]);
+  assert.ok(!calls.slice(start).some(call => call.method !== 'GET' && call.path.startsWith('/api/threads')));
 }
 
 async function verifyConversationFind(page) {
@@ -3399,6 +3500,8 @@ try {
       { name: 'context-references-new-chat', ids: ['CONTROL-009', 'CONTROL-010', 'SEND-002', 'SEND-004', 'SEND-009'], references: true, referenceCreation: true },
       { name: 'conversation-find-return', ids: [], conversationFind: true, hasTouch: viewport.width < 900 },
       { name: 'workbench-conflict', ids: [], workbench: true, desktopChat: true, hasTouch: viewport.width < 900 },
+      { name: 'workbench-takeover', ids: [], workbench: true, takeover: true, desktopChat: true,
+        desktopLayout: viewport.width >= 1000, hasTouch: viewport.width < 900 },
       ...(viewport.width >= 1180 ? [false, true].map(webkit => ({
         name: webkit ? 'webkit-desktop-workbench-conflict' : 'desktop-workbench-conflict',
         ids: [], workbench: true, desktopChat: true, desktopLayout: true, hasTouch: false, webkit,
@@ -3424,6 +3527,7 @@ try {
         if (item.draftCheckpoint) await verifyForegroundDraft(page);
         else if (item.connectionRecovery) await verifyConnectionRecovery(page);
         else if (item.conversationFind) await verifyConversationFind(page);
+        else if (item.takeover) await verifyTakeover(page);
         else if (item.workbench) await verifyWorkbench(page);
         else if (item.historyReturn) await verifyHistoryReturn(page);
         else if (item.composerMenu) await verifyComposerMenu(page);

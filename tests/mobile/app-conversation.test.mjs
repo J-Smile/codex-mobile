@@ -32,6 +32,7 @@ methods.add('insertContext');
 methods.add('removeContext');
 methods.add('closeContext');
 declarations.add('draftParts');
+declarations.add('workbenchPanel');
 declarations.add('draftText');
 declarations.add('shouldQueue');
 declarations.add('modelSelection');
@@ -227,7 +228,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
       clear: (threadId, ids) => {
         if (threadId === state.selectedId.value) state.draftImages.value = state.draftImages.value.filter(image => !ids.includes(image.id));
       },
-    }, document: Object.assign(new EventTarget(), { hidden: false, body: {}, querySelector: () => null }),
+    }, document: Object.assign(new EventTarget(), { hidden: false, body: {}, querySelector: () => null, querySelectorAll: () => [] }),
     createChat: () => assert.fail('空输入不应创建对话'),
     useConversationHistory: options => ({ ...options, reset() {}, loadedItem: (threadId, item) => state.detailReady.has(JSON.stringify([threadId, item.id])) ? { ...item, text: '完整正文' } : item }), showConversationLinkError: assert.fail,
     markThreadRead,

@@ -1,4 +1,6 @@
-use super::{conflict, save, Attempt, Group, Source, SourceUse, Task, DATABASE};
+use super::{
+    conflict, continuity::StopEvidence, save, Attempt, Group, Source, SourceUse, Task, DATABASE,
+};
 use crate::{
     history::read_only,
     http::Bridge,
@@ -36,10 +38,14 @@ pub(super) enum Phase {
 pub(super) struct Dispatch {
     request_id: String,
     leader_thread_id: String,
-    project_id: String,
+    pub(super) project_id: String,
     pub(super) phase: Phase,
     #[serde(skip_serializing_if = "Option::is_none")]
-    turn_id: Option<String>,
+    pub(super) turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) stop: Option<StopEvidence>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(super) candidates: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     item_id: Option<String>,
 }
@@ -60,37 +66,42 @@ impl Dispatch {
         !self.failed() && self.phase != Phase::Completed
     }
 
-    fn receipt(&mut self, operations: &Operations, owner: &str, target: &str) -> Result<()> {
+    pub(super) fn receipt(
+        &self,
+        operations: &Operations,
+        owner: &str,
+        target: &str,
+    ) -> Result<(Phase, Option<String>)> {
         let records = operations.lookup(owner, std::slice::from_ref(&self.request_id))?;
         let row = &records[0];
         if row["phase"] == "missing" {
-            return Ok(());
+            return Ok((Phase::Unknown, None));
         }
         if row["kind"] != MESSAGE.name || row["target"] != target {
             return Err(conflict());
         }
         if row["phase"] == "not-dispatched" {
-            self.phase = Phase::NotDispatched;
+            return Ok((Phase::NotDispatched, None));
         }
         if row["phase"] != "accepted" {
-            return Ok(());
+            return Ok((Phase::Unknown, None));
         }
         let receipt = &row["receipt"];
         let turn = receipt["turnId"].as_str().filter(|id| !id.is_empty());
         if receipt["accepted"] != true
             || (!receipt["threadId"].is_null() && receipt["threadId"] != target)
             || (!receipt["messageId"].is_null() && receipt["messageId"] != self.request_id)
+            || (self.turn_id.is_some() && turn.is_some() && self.turn_id.as_deref() != turn)
             || (turn.is_none() && receipt["messageId"] != self.request_id)
         {
             return Err(BridgeError::unavailable("派发回执不匹配，请核对原操作。"));
         }
-        self.turn_id = turn.map(str::to_owned);
-        self.phase = if receipt["status"] == "queued" {
+        let phase = if receipt["status"] == "queued" {
             Phase::Queued
         } else {
             Phase::Accepted
         };
-        Ok(())
+        Ok((phase, turn.map(str::to_owned)))
     }
 }
 
@@ -140,11 +151,129 @@ impl Task {
 }
 
 impl Bridge {
+    pub(super) async fn idle_worker(&self, group: &Group, target: &str) -> Result<Value> {
+        if group.busy_worker(target)
+            || read_only(&self.paths.data_home.join(DATABASE))?
+                .prepare("SELECT 1 FROM leaders WHERE thread_id=?")?
+                .exists([target])?
+        {
+            return Err(BridgeError::invalid(
+                "请使用未担任主控、没有在途派发的独立执行对话。",
+            ));
+        }
+        // 新建首轮的回执归普通聊天账本，工作台不能跳过首次确认。
+        if read_only(&self.paths.data_home.join("operations.sqlite"))?.prepare(
+            "SELECT 1 FROM operations WHERE kind='create' AND phase='accepted'
+             AND json_extract(receipt,'$.threadId')=? AND json_type(receipt,'$.firstTurnAccepted') IS NOT 'true'",
+        )?.exists([target])? {
+            return Err(BridgeError::unavailable("执行对话首轮尚未确认，请等待桌面同步。"));
+        }
+        let snapshot = self.desktop.snapshot(target).await?;
+        let status = &snapshot["thread"]["status"];
+        if (status != "idle" && status["type"] != "idle")
+            || snapshot["thread"]["archived"] == true
+            || snapshot["turns"]
+                .as_array()
+                .is_some_and(|turns| turns.iter().any(|turn| turn["status"] == "inProgress"))
+            || snapshot["interactions"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+            || !self.desktop.queue(target).await?["messages"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        {
+            return Err(BridgeError::invalid(
+                "执行对话尚未空闲，请先核对当前任务和队列。",
+            ));
+        }
+        Ok(snapshot)
+    }
+
+    pub(super) async fn worker_project(&self, group: &Group, workers: &[&str]) -> Result<String> {
+        // 补查任一对话时可能同时更新其他对话，全部补齐后再比较。
+        self.desktop
+            .hydrate_project_assignment(&group.thread_id)
+            .await?;
+        for id in workers {
+            self.desktop.hydrate_project_assignment(id).await?;
+        }
+        let project = self.desktop.project_assignment(&group.thread_id).await;
+        let project_id = project
+            .as_ref()
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| BridgeError::new(403, "官方桌面未确认主对话的项目。"))?;
+        for id in workers {
+            if self.desktop.project_assignment(id).await != project {
+                return Err(BridgeError::new(403, "请选择同一官方项目的执行对话。"));
+            }
+        }
+        Ok(project_id.to_owned())
+    }
+
+    pub(crate) async fn read_workbench_task(&self, thread: &str, task_id: &str) -> Result<Value> {
+        let group = self
+            .workbench_group(thread)?
+            .filter(|group| group.thread_id == thread)
+            .ok_or_else(conflict)?;
+        self.workbench_task_view(&group, task_id).await
+    }
+
+    pub(crate) async fn change_workbench_task(&self, input: Value) -> Result<Value> {
+        match input["action"].as_str() {
+            Some("dispatch") if input["expectedProjectId"].is_string() => {}
+            Some("collect") => {}
+            _ => return Err(BridgeError::invalid("请先核对项目和派发操作。")),
+        }
+        let task_id = input["taskId"]
+            .as_str()
+            .ok_or_else(|| BridgeError::invalid("请选择任务。"))?
+            .to_owned();
+        let group = self.change_workbench(input).await?;
+        self.workbench_task_view(&group, &task_id).await
+    }
+
+    // 远端只读取指定任务的当前执行版本，不随摘要传出原文、交接材料和其他任务。
+    async fn workbench_task_view(&self, group: &Group, task_id: &str) -> Result<Value> {
+        let task = group
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .ok_or_else(conflict)?;
+        let attempt = task.attempts.last().ok_or_else(conflict)?;
+        if !group.enabled
+            || attempt.decision.is_some()
+            || attempt.continued_from.is_some()
+            || (attempt.result.is_some() && attempt.dispatch.is_none())
+        {
+            return Err(conflict());
+        }
+        let mut view = json!({
+            "threadId":group.thread_id, "revision":group.revision, "taskId":task.id,
+            "title":task.title, "scope":task.scope, "acceptance":task.acceptance,
+            "attemptId":attempt.id, "workerId":attempt.thread_id, "sourceCount":attempt.source_ids.len(),
+        });
+        if let Some(dispatch) = &attempt.dispatch {
+            view["projectId"] = json!(dispatch.project_id);
+            view["requestId"] = json!(dispatch.request_id);
+            view["phase"] = json!(dispatch.phase);
+            if let Some(result) = &attempt.result {
+                view["result"] = json!(result);
+                view["evidence"] = json!(attempt.evidence);
+            }
+        } else {
+            self.session.require("send")?;
+            view["projectId"] = json!(self.worker_project(group, &[&attempt.thread_id]).await?);
+        }
+        Ok(view)
+    }
+
     pub(super) async fn dispatch_task(
         &self,
         group: &mut Group,
         task_id: &str,
         attempt_id: &str,
+        expected_project_id: Option<&str>,
     ) -> Result<()> {
         self.session.require("send")?;
         let task = Group::task(&mut group.tasks, task_id)?;
@@ -153,7 +282,11 @@ impl Bridge {
             .last()
             .filter(|a| a.id == attempt_id)
             .ok_or_else(conflict)?;
-        if attempt.result.is_some() || attempt.decision.is_some() || attempt.dispatch.is_some() {
+        if attempt.result.is_some()
+            || attempt.decision.is_some()
+            || attempt.dispatch.is_some()
+            || attempt.continued_from.is_some()
+        {
             return Err(conflict());
         }
         Group::verify_sources(
@@ -166,53 +299,10 @@ impl Bridge {
         let prompt = task.prompt(attempt, &group.sources, &request_id);
         let target = attempt.thread_id.clone();
         let path = self.paths.data_home.join(DATABASE);
-        if group.busy_worker(&target)
-            || read_only(&path)?
-                .prepare("SELECT 1 FROM leaders WHERE thread_id=?")?
-                .exists([&target])?
-        {
-            return Err(BridgeError::invalid(
-                "请使用未担任主控、没有在途派发的独立执行对话。",
-            ));
-        }
-        // 新建首轮的回执归普通聊天账本，工作台不能跳过首次确认。
-        if read_only(&self.paths.data_home.join("operations.sqlite"))?.prepare(
-            "SELECT 1 FROM operations WHERE kind='create' AND phase='accepted'
-             AND json_extract(receipt,'$.threadId')=? AND json_extract(receipt,'$.firstTurnAccepted')=0",
-        )?.exists([&target])? {
-            return Err(BridgeError::unavailable("执行对话首轮尚未确认，请等待桌面同步。"));
-        }
-        let snapshot = self.desktop.snapshot(&target).await?;
-        let status = &snapshot["thread"]["status"];
-        if (status != "idle" && status["type"] != "idle")
-            || snapshot["thread"]["archived"] == true
-            || snapshot["turns"]
-                .as_array()
-                .is_some_and(|turns| turns.iter().any(|turn| turn["status"] == "inProgress"))
-            || snapshot["interactions"]
-                .as_array()
-                .is_some_and(|rows| !rows.is_empty())
-            || !self.desktop.queue(&target).await?["messages"]
-                .as_array()
-                .is_some_and(Vec::is_empty)
-        {
-            return Err(BridgeError::invalid(
-                "执行对话尚未空闲，请先核对当前任务和队列。",
-            ));
-        }
-        // 单聊可能不含项目，补查执行对话时也会更新主对话。两边补齐后再比较。
-        self.desktop
-            .hydrate_project_assignment(&group.thread_id)
-            .await?;
-        self.desktop.hydrate_project_assignment(&target).await?;
-        let project = self.desktop.project_assignment(&group.thread_id).await;
-        let project_id = project
-            .as_ref()
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| BridgeError::new(403, "官方桌面未确认主对话的项目。"))?;
-        if self.desktop.project_assignment(&target).await.as_ref() != project.as_ref() {
-            return Err(BridgeError::new(403, "只能向同一官方项目的执行对话派发。"));
+        self.idle_worker(group, &target).await?;
+        let project_id = self.worker_project(group, &[&target]).await?;
+        if expected_project_id.is_some_and(|expected| expected != project_id) {
+            return Err(conflict());
         }
         let delivery = self.workbench_delivery()?;
         let submissions = Submissions::new(
@@ -228,13 +318,15 @@ impl Bridge {
         Group::attempt(&mut group.tasks, task_id, attempt_id)?.dispatch = Some(Dispatch {
             request_id: request_id.clone(),
             leader_thread_id: group.thread_id.clone(),
-            project_id: project_id.to_owned(),
+            project_id,
             phase: Phase::Unknown,
             turn_id: None,
+            stop: None,
+            candidates: None,
             item_id: None,
         });
         group.revision += 1;
-        save(&path, &group.thread_id, group.revision - 1, group)?;
+        save(&path, &group.thread_id, group.revision - 1, group, None)?;
         let result = submissions
             .send(
                 group.id.clone(),
@@ -246,7 +338,8 @@ impl Bridge {
             .dispatch
             .as_mut()
             .unwrap();
-        dispatch.receipt(&delivery.operations, &group.id, &target)?;
+        (dispatch.phase, dispatch.turn_id) =
+            dispatch.receipt(&delivery.operations, &group.id, &target)?;
         if dispatch.unconfirmed() && result.is_err_and(|err| err.before_send) {
             dispatch.phase = Phase::NotDispatched;
         }
@@ -262,11 +355,14 @@ impl Bridge {
         let task = Group::task(&mut group.tasks, task_id)?;
         let attempt = task
             .attempts
-            .iter()
-            .find(|a| a.id == attempt_id)
+            .last()
+            .filter(|a| a.id == attempt_id)
             .ok_or_else(conflict)?;
         let dispatch = attempt.dispatch.as_ref().ok_or_else(conflict)?;
-        if attempt.decision.is_some() || attempt.result.is_some() || dispatch.failed() {
+        if attempt.decision.is_some()
+            || attempt.result.is_some()
+            || dispatch.phase == Phase::NotDispatched
+        {
             return Err(conflict());
         }
         let prompt = task.prompt(attempt, &group.sources, &dispatch.request_id);
@@ -274,7 +370,8 @@ impl Bridge {
         let dispatch = attempt.dispatch.as_mut().unwrap();
         if dispatch.unconfirmed() {
             let delivery = self.workbench_delivery()?;
-            dispatch.receipt(&delivery.operations, &group.id, &attempt.thread_id)?;
+            (dispatch.phase, dispatch.turn_id) =
+                dispatch.receipt(&delivery.operations, &group.id, &attempt.thread_id)?;
             if dispatch.unconfirmed() || dispatch.failed() {
                 return Ok(());
             }
@@ -282,7 +379,12 @@ impl Bridge {
         // 原生回执只有消息号。用带派发号的完整用户输入定位唯一轮次，不能取最新一轮。
         let db = read_only(&self.paths.codex_home.join("thread_history_1.sqlite"))?;
         let mut turns = db.prepare(
-            "SELECT t.turn_id,t.status FROM thread_items i JOIN thread_turns t
+            "SELECT t.turn_id,t.status,t.error_json,t.completed_at,
+                t.rollout_ordinal IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM thread_turns n WHERE n.thread_id=t.thread_id
+                    AND n.turn_id<>t.turn_id AND (n.rollout_ordinal IS NULL
+                        OR n.rollout_ordinal>=t.rollout_ordinal)) AS latest
+             FROM thread_items i JOIN thread_turns t
              ON i.thread_id=t.thread_id AND i.turn_id=t.turn_id
              WHERE i.thread_id=? AND i.item_type='userMessage' AND (?2 IS NULL OR i.turn_id=?2)
              AND i.item_id=json_extract(i.item_json,'$.id') AND json_extract(i.item_json,'$.type')='userMessage'
@@ -291,11 +393,15 @@ impl Bridge {
              AND json_extract(i.item_json,'$.content[0].text')=?3 LIMIT 2",
         )?;
         let mut matches = turns.query(params![attempt.thread_id, dispatch.turn_id, prompt])?;
+        dispatch.stop = None;
         let Some(row) = matches.next()? else {
             return Ok(());
         };
         let turn: String = row.get(0)?;
         let status: String = row.get(1)?;
+        if matches!(status.as_str(), "failed" | "interrupted") {
+            dispatch.stop = Some(StopEvidence::read(&db, &attempt.thread_id, &turn, row)?);
+        }
         if turn.is_empty() || matches.next()?.is_some() {
             return Err(BridgeError::invalid(
                 "无法唯一确认执行轮次，请核对派发原文。",

@@ -27,12 +27,23 @@ struct Client {
 }
 
 impl Client {
-    async fn new() -> Self {
-        let fixture = Fixture::new();
+    async fn open(fixture: Fixture) -> Self {
         let app = Bridge::open(fixture.paths.clone(), ServiceConfig::default(), false).unwrap();
         let (peer, connection) = NativePipe::start(&fixture.paths).await;
         app.session.install_native(connection);
-        let state = Connection::open(fixture.paths.codex_home.join("state_5.sqlite")).unwrap();
+        let token = app.native_workspace_session(None).await.unwrap().unwrap();
+        Self {
+            app,
+            peer,
+            cookie: format!("cm_session={token}"),
+            fixture,
+        }
+    }
+
+    async fn new() -> Self {
+        let client = Self::open(Fixture::new()).await;
+        let state =
+            Connection::open(client.fixture.paths.codex_home.join("state_5.sqlite")).unwrap();
         for id in [CHAT, OTHER, CREATED].into_iter().chain(NEXT) {
             state
                 .execute(
@@ -41,18 +52,11 @@ impl Client {
                     [id],
                 )
                 .unwrap();
-            let mut reads = peer.reads.lock().await;
+            let mut reads = client.peer.reads.lock().await;
             let mut row = reads[CHAT].clone();
             row["thread"]["id"] = json!(id);
             reads.insert(id.into(), row);
         }
-        let token = app.native_workspace_session(None).await.unwrap().unwrap();
-        let client = Self {
-            app,
-            peer,
-            cookie: format!("cm_session={token}"),
-            fixture,
-        };
         let history = client.history();
         for (turn, id, text) in [("one", "u1", " 原始要求 "), ("two", "u2", "更正要求")] {
             history
@@ -553,6 +557,447 @@ fn collect(dispatch: &Value) -> Value {
     json!({"action":"collect","taskId":dispatch["taskId"],"attemptId":dispatch["attemptId"]})
 }
 
+impl Client {
+    async fn stopped_task(&self) -> (Value, Value) {
+        let dispatch = self.linked_task().await;
+        self.post(CHAT, 4, dispatch.clone()).await.unwrap();
+        self.record_turn(
+            "limited",
+            "failed",
+            &self.sent_prompt().await,
+            "不能当成交付",
+        );
+        self.history().execute(
+            "UPDATE thread_turns SET rollout_ordinal=1, started_at=95, completed_at=100, error_json=? WHERE turn_id='limited'",
+            [json!({"message":"当前会话已达 100 轮上限，请新开会话继续","details":"private-error"}).to_string()],
+        ).unwrap();
+        self.history().execute("UPDATE thread_items SET rollout_ordinal=rowid, updated_at_ordinal=rowid WHERE turn_id='limited'", []).unwrap();
+        self.history().execute(
+            "INSERT INTO thread_items VALUES (?,'limited','step-1',2,?,'fileChange',2)",
+            params![OTHER, json!({"id":"step-1","type":"fileChange","status":"completed","changes":["private-code"]}).to_string()],
+        ).unwrap();
+        let mut reads = self.peer.reads.lock().await;
+        reads.get_mut(OTHER).unwrap()["turns"] =
+            json!([{"id":"limited","status":"failed","items":[]}]);
+        reads.get_mut(CREATED).unwrap()["turns"] =
+            json!([{"id":"ready","status":"completed","items":[]}]);
+        drop(reads);
+        let takeover = json!({"action":"takeover","taskId":dispatch["taskId"],"attemptId":dispatch["attemptId"],
+            "targetThreadId":CREATED,"confirm":"existing-worker"});
+        (dispatch, takeover)
+    }
+}
+
+#[tokio::test]
+async fn takeover_keeps_history_and_rejects_duplicate_stale_or_resent_work() {
+    let client = Client::new().await;
+    let (dispatch, takeover) = client.stopped_task().await;
+    let collected = client.post(CHAT, 6, collect(&dispatch)).await.unwrap();
+    assert_eq!(collected["supportsTakeover"], true);
+    let stopped = &collected["tasks"][0]["attempts"][0]["dispatch"]["stop"];
+    assert_eq!(stopped["turnLimit"], true);
+    assert_eq!(
+        stopped["lastCompleted"],
+        json!({"kind":"fileChange","id":"step-1"})
+    );
+    assert!(!collected.to_string().contains("private-"));
+    assert!(!json!(client.app.workbench_summaries().unwrap())
+        .to_string()
+        .contains("step-1"));
+    let mut invalid = takeover.clone();
+    invalid["confirm"] = json!("automatic");
+    assert_eq!(client.post(CHAT, 7, invalid).await.unwrap_err().status, 400);
+    let (a, b) = tokio::join!(
+        client.post(CHAT, 7, takeover.clone()),
+        client.post(CHAT, 7, takeover)
+    );
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    let accepted = a.or(b).unwrap();
+    assert_eq!(client.get(CHAT).await, accepted);
+    let db = Connection::open(client.fixture.paths.data_home.join("workbench.sqlite")).unwrap();
+    let format: u32 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(format, 3);
+    let attempts = &accepted["tasks"][0]["attempts"];
+    assert_eq!(attempts.as_array().unwrap().len(), 2);
+    assert_eq!(attempts[0]["dispatch"]["stop"], *stopped);
+    assert_eq!(attempts[1]["threadId"], CREATED);
+    assert_eq!(attempts[1]["continuedFrom"], dispatch["attemptId"]);
+    assert_eq!(attempts[1]["sourceIds"], attempts[0]["sourceIds"]);
+    assert!(attempts[1].get("dispatch").is_none());
+    assert!(client.post(CHAT, 8, collect(&dispatch)).await.is_err());
+    let mut replay = dispatch.clone();
+    replay["attemptId"] = attempts[1]["id"].clone();
+    assert!(client.post(CHAT, 8, replay).await.is_err());
+    let mut delivery = json!({"action":"deliver","taskId":dispatch["taskId"],"attemptId":dispatch["attemptId"],
+        "result":"已经处理","evidence":"隔离验证","unverified":""});
+    assert!(client.post(CHAT, 8, delivery.clone()).await.is_err());
+    delivery["attemptId"] = attempts[1]["id"].clone();
+    client.post(CHAT, 8, delivery).await.unwrap();
+    client
+        .post(
+            CHAT,
+            9,
+            json!({"action":"review","taskId":dispatch["taskId"],
+        "attemptId":attempts[1]["id"],"decision":"accept","feedback":""}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(client.peer.count("send_message_to_thread").await, 1);
+    assert_eq!(client.peer.count("create_thread").await, 0);
+}
+
+#[tokio::test]
+async fn takeover_keeps_one_successor_when_the_bridge_reopens() {
+    let client = Client::new().await;
+    let (dispatch, takeover) = client.stopped_task().await;
+    client.post(CHAT, 6, collect(&dispatch)).await.unwrap();
+    let saved = client.post(CHAT, 7, takeover.clone()).await.unwrap();
+    assert_eq!(client.peer.count("send_message_to_thread").await, 1);
+    drop(client.app);
+    let reopened = Client::open(client.fixture).await;
+    assert_eq!(reopened.get(CHAT).await, saved);
+    assert_eq!(
+        reopened.post(CHAT, 7, takeover).await.unwrap_err().status,
+        409
+    );
+    let mut replay = dispatch;
+    replay["attemptId"] = saved["tasks"][0]["attempts"][1]["id"].clone();
+    assert_eq!(
+        reopened.post(CHAT, 8, replay).await.unwrap_err().status,
+        409
+    );
+    assert_eq!(reopened.get(CHAT).await, saved);
+    assert_eq!(reopened.peer.count("send_message_to_thread").await, 0);
+    assert_eq!(reopened.peer.count("create_thread").await, 0);
+}
+
+#[tokio::test]
+async fn takeover_candidates_only_include_recent_same_project_user_references() {
+    let client = Client::new().await;
+    let (dispatch, _) = client.stopped_task().await;
+    let home = &client.fixture.paths.codex_home;
+    Connection::open(home.join("state_5.sqlite"))
+        .unwrap()
+        .execute("UPDATE threads SET recency_at_ms=110000", [])
+        .unwrap();
+    let mut settings = json!({
+        "local-projects":{"project":{"name":"测试","rootPaths":["/fixture/project"]}},
+        "thread-project-assignments":{}
+    });
+    let db = client.history();
+    for (thread, start, kind) in [
+        (CREATED, 101, "userMessage"),
+        (NEXT[0], 99, "userMessage"),
+        (NEXT[1], 102, "agentMessage"),
+        (NEXT[2], 103, "userMessage"),
+    ] {
+        if thread != NEXT[2] {
+            settings["thread-project-assignments"][thread] =
+                json!({"projectKind":"local","projectId":"project"});
+        }
+        db.execute(
+            "INSERT INTO thread_turns(thread_id, turn_id, started_at) VALUES (?,'ref',?)",
+            params![thread, start],
+        )
+        .unwrap();
+        let reference = json!({"id":"mention","type":kind,"content":[
+            {"type":"inputText","text":format!("仅供参考 codex://threads/{OTHER} private-reference")}
+        ]});
+        db.execute(
+            "INSERT INTO thread_items VALUES (?,'ref','mention',1,?,?,1)",
+            params![thread, reference.to_string(), kind],
+        )
+        .unwrap();
+    }
+    std::fs::write(home.join(".codex-global-state.json"), settings.to_string()).unwrap();
+    let checked = client.post(CHAT, 6, collect(&dispatch)).await.unwrap();
+    assert_eq!(
+        checked["tasks"][0]["attempts"][0]["dispatch"]["candidates"],
+        json!([CREATED])
+    );
+    assert!(!checked.to_string().contains("private-reference"));
+    let saved = client.get(CHAT).await;
+    assert_eq!(saved["tasks"][0]["attempts"].as_array().unwrap().len(), 1);
+    assert!(!saved.to_string().contains(CREATED));
+    assert!(!json!(client.app.workbench_summaries().unwrap())
+        .to_string()
+        .contains(CREATED));
+    assert_eq!(client.peer.count("send_message_to_thread").await, 1);
+    assert_eq!(client.peer.count("create_thread").await, 0);
+}
+
+#[tokio::test]
+async fn takeover_blocks_missing_or_changed_receipts_and_an_occupied_worker() {
+    let client = Client::new().await;
+    let (dispatch, takeover) = client.stopped_task().await;
+    let checked = client.post(CHAT, 6, collect(&dispatch)).await.unwrap();
+    let db = Connection::open(
+        client
+            .fixture
+            .paths
+            .data_home
+            .join("workbench-operations/operations.sqlite"),
+    )
+    .unwrap();
+    let original: String = db
+        .query_row("SELECT receipt FROM operations", [], |row| row.get(0))
+        .unwrap();
+    db.execute(
+        "UPDATE operations SET receipt=json_set(receipt,'$.turnId','other-turn')",
+        [],
+    )
+    .unwrap();
+    assert!(client.post(CHAT, 7, takeover.clone()).await.is_err());
+    db.execute("UPDATE operations SET phase='unknown'", [])
+        .unwrap();
+    assert!(client.post(CHAT, 7, takeover.clone()).await.is_err());
+    db.execute(
+        "UPDATE operations SET phase='accepted',receipt=?",
+        [original],
+    )
+    .unwrap();
+    let id = checked["tasks"][0]["attempts"][0]["dispatch"]["requestId"]
+        .as_str()
+        .unwrap();
+    db.execute("UPDATE operations SET id='unrelated'", [])
+        .unwrap();
+    let missing = client.post(CHAT, 7, takeover.clone()).await.unwrap_err();
+    assert!(missing.message.contains("原派发回执无法确认"));
+    db.execute("UPDATE operations SET id=?", [id]).unwrap();
+    assert_eq!(client.get(CHAT).await["revision"], 7);
+    let second = client
+        .post(
+            CHAT,
+            7,
+            json!({"action":"addTask","title":"另一任务","scope":"只读","acceptance":"检查"}),
+        )
+        .await
+        .unwrap();
+    client
+        .post(
+            CHAT,
+            8,
+            json!({"action":"link","taskId":second["tasks"][1]["id"],
+        "targetThreadId":CREATED,"sourceIds":[checked["sources"][0]["id"]]}),
+        )
+        .await
+        .unwrap();
+    let error = client.post(CHAT, 9, takeover).await.unwrap_err();
+    assert!(error.message.contains("未决任务"));
+    assert_eq!(client.get(CHAT).await["revision"], 9);
+    assert_eq!(client.peer.count("send_message_to_thread").await, 1);
+}
+
+#[tokio::test]
+async fn takeover_does_not_claim_a_worker_with_unresolved_work_in_another_group() {
+    let client = Client::new().await;
+    let (dispatch, takeover) = client.stopped_task().await;
+    client.post(CHAT, 6, collect(&dispatch)).await.unwrap();
+    let leader = NEXT[0];
+    let db = client.history();
+    db.execute(
+        "INSERT INTO thread_turns(thread_id,turn_id) VALUES (?,'one')",
+        [leader],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO thread_items(thread_id,turn_id,item_id,item_type,item_json)
+         SELECT ?,turn_id,item_id,item_type,item_json FROM thread_items WHERE thread_id=? AND item_id='u1'",
+        params![leader, CHAT],
+    )
+    .unwrap();
+    client
+        .post(leader, 0, json!({"action":"create"}))
+        .await
+        .unwrap();
+    let source = client
+        .post(
+            leader,
+            1,
+            json!({"action":"addSource","turnId":"one","itemId":"u1"}),
+        )
+        .await
+        .unwrap();
+    let task = client
+        .post(
+            leader,
+            2,
+            json!({"action":"addTask","title":"另一组","scope":"首页","acceptance":"验收"}),
+        )
+        .await
+        .unwrap();
+    let linked = client
+        .post(
+            leader,
+            3,
+            json!({"action":"link","taskId":task["tasks"][0]["id"],
+            "targetThreadId":CREATED,"sourceIds":[source["sources"][0]["id"]]}),
+        )
+        .await
+        .unwrap();
+    let error = client.post(CHAT, 7, takeover).await.unwrap_err();
+    assert!(error.message.contains("未决任务"));
+    assert_eq!(client.get(CHAT).await["revision"], 7);
+    let db = Connection::open(client.fixture.paths.data_home.join("workbench.sqlite")).unwrap();
+    let format: u32 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(format, 2, "接手撤销时，工作台格式也要回滚");
+    assert_eq!(client.get(leader).await, linked);
+    assert_eq!(client.peer.count("send_message_to_thread").await, 1);
+    assert_eq!(client.peer.count("create_thread").await, 0);
+}
+
+#[tokio::test]
+async fn takeover_rechecks_live_questions_and_terminal_turn_before_recording() {
+    let client = Client::new().await;
+    let (dispatch, takeover) = client.stopped_task().await;
+    let checked = client.post(CHAT, 6, collect(&dispatch)).await.unwrap();
+    for (id, turns, reason) in [
+        (CREATED, json!([]), "已完成轮次"),
+        (
+            CREATED,
+            json!([{"id":"ready","status":"completed","items":[
+                {"id":"q","type":"agentMessage","questions":[{"title":"待回答"}]}
+            ]}]),
+            "尚未空闲",
+        ),
+        (
+            OTHER,
+            json!([{"id":"limited","status":"interrupted","items":[]}]),
+            "末轮已变化",
+        ),
+    ] {
+        let previous = client.peer.reads.lock().await.get_mut(id).unwrap()["turns"].take();
+        client.peer.reads.lock().await.get_mut(id).unwrap()["turns"] = turns;
+        let error = client.post(CHAT, 7, takeover.clone()).await.unwrap_err();
+        assert!(error.message.contains(reason), "{}", error.message);
+        client.peer.reads.lock().await.get_mut(id).unwrap()["turns"] = previous;
+    }
+    client
+        .history()
+        .execute(
+            "UPDATE thread_turns SET error_json=NULL WHERE turn_id='limited'",
+            [],
+        )
+        .unwrap();
+    let error = client.post(CHAT, 7, takeover).await.unwrap_err();
+    assert!(error.message.contains("原轮次证据已变化"));
+    assert_eq!(client.get(CHAT).await["revision"], checked["revision"]);
+    assert_eq!(client.peer.count("send_message_to_thread").await, 1);
+    assert_eq!(client.peer.count("create_thread").await, 0);
+}
+
+#[tokio::test]
+async fn takeover_rechecks_project_turn_sources_and_unresolved_operations() {
+    let client = Client::new().await;
+    let (dispatch, takeover) = client.stopped_task().await;
+    let checked = client.post(CHAT, 6, collect(&dispatch)).await.unwrap();
+    for (id, field, value, restore) in [
+        (CREATED, "projectId", "unrelated", "project"),
+        (CREATED, "status", "active", "idle"),
+        (OTHER, "status", "active", "idle"),
+    ] {
+        client.peer.reads.lock().await.get_mut(id).unwrap()["thread"][field] = json!(value);
+        assert!(client.post(CHAT, 7, takeover.clone()).await.is_err());
+        client.peer.reads.lock().await.get_mut(id).unwrap()["thread"][field] = json!(restore);
+    }
+    let db = Connection::open(client.fixture.paths.data_home.join("operations.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO operations(owner,id,hash,instance,target,kind,phase,updated)
+        VALUES ('phone','unsure','hash','fixture',?,'message','unknown',0)",
+        [OTHER],
+    )
+    .unwrap();
+    assert!(client.post(CHAT, 7, takeover.clone()).await.is_err());
+    db.execute("UPDATE operations SET closed=1 WHERE id='unsure'", [])
+        .unwrap();
+    db.execute(
+        "INSERT INTO operations(owner,id,hash,instance,target,kind,phase,receipt,updated)
+        VALUES ('phone','initial','hash','fixture','new:project','create','accepted',?,0)",
+        [json!({"threadId":CREATED,"firstTurnAccepted":false}).to_string()],
+    )
+    .unwrap();
+    assert!(client.post(CHAT, 7, takeover.clone()).await.is_err());
+    db.execute(
+        "UPDATE operations SET receipt=json_remove(receipt,'$.firstTurnAccepted') WHERE id='initial'",
+        [],
+    )
+    .unwrap();
+    let missing = client.post(CHAT, 7, takeover.clone()).await.unwrap_err();
+    assert!(missing.message.contains("首轮尚未确认"));
+    db.execute("DELETE FROM operations WHERE id='initial'", [])
+        .unwrap();
+    client.record_turn("later", "completed", "新一轮", "完成");
+    assert!(client.post(CHAT, 7, takeover.clone()).await.is_err());
+    client
+        .history()
+        .execute("DELETE FROM thread_turns WHERE turn_id='later'", [])
+        .unwrap();
+    client
+        .post(
+            CHAT,
+            7,
+            json!({"action":"addSource","turnId":"two","itemId":"u2",
+        "supersedes":checked["sources"][0]["id"]}),
+        )
+        .await
+        .unwrap();
+    assert!(client.post(CHAT, 8, takeover).await.is_err());
+    assert_eq!(client.get(CHAT).await["revision"], 8);
+    assert_eq!(client.peer.count("send_message_to_thread").await, 1);
+}
+
+#[tokio::test]
+async fn takeover_requires_terminal_limit_on_exact_turn_without_pending_steps() {
+    let client = Client::new().await;
+    let (dispatch, takeover) = client.stopped_task().await;
+    let db = client.history();
+    db.execute(
+        "INSERT INTO thread_items VALUES (?,'limited','tool',3,?,'commandExecution',3)",
+        params![
+            OTHER,
+            json!({"id":"tool","type":"commandExecution","status":"inProgress"}).to_string()
+        ],
+    )
+    .unwrap();
+    let pending = client.post(CHAT, 6, collect(&dispatch)).await.unwrap();
+    assert_eq!(
+        pending["tasks"][0]["attempts"][0]["dispatch"]["stop"]["pending"]["id"],
+        "tool"
+    );
+    assert!(client.post(CHAT, 7, takeover.clone()).await.is_err());
+    db.execute("DELETE FROM thread_items WHERE item_id='tool'", [])
+        .unwrap();
+    db.execute(
+        "UPDATE thread_turns SET status='interrupted' WHERE turn_id='limited'",
+        [],
+    )
+    .unwrap();
+    let stopped = client.post(CHAT, 7, collect(&dispatch)).await.unwrap();
+    assert_eq!(
+        stopped["tasks"][0]["attempts"][0]["dispatch"]["stop"]["turnLimit"],
+        false
+    );
+    assert!(client.post(CHAT, 8, takeover.clone()).await.is_err());
+    db.execute(
+        "UPDATE thread_turns SET status='failed',error_json=? WHERE turn_id='limited'",
+        [json!({"message":"429 Too Many Requests"}).to_string()],
+    )
+    .unwrap();
+    client.record_turn("other", "failed", "另一个任务", "未完成");
+    db.execute("UPDATE thread_turns SET rollout_ordinal=2,completed_at=101,error_json=? WHERE turn_id='other'",
+        [json!({"message":"当前会话已达 100 轮上限，请新开会话继续"}).to_string()]).unwrap();
+    let other = client.post(CHAT, 8, collect(&dispatch)).await.unwrap();
+    let evidence = &other["tasks"][0]["attempts"][0]["dispatch"]["stop"];
+    assert_eq!(evidence["turnLimit"], false);
+    assert_eq!(evidence["latest"], false);
+    assert!(client.post(CHAT, 9, takeover).await.is_err());
+    assert_eq!(client.peer.count("send_message_to_thread").await, 1);
+}
+
 #[tokio::test]
 async fn workbench_format_upgrade_preserves_dispatch_across_incompatible_reader() {
     let client = Client::new().await;
@@ -576,7 +1021,7 @@ async fn workbench_format_upgrade_preserves_dispatch_across_incompatible_reader(
     );
 
     // 模拟当前读写端遇到更高版本。恢复兼容版本后必须能按原编号回收，不能重新投递。
-    db.pragma_update(None, "user_version", 3).unwrap();
+    db.pragma_update(None, "user_version", 4).unwrap();
     assert_eq!(client.app.workbench_group(CHAT).err().unwrap().status, 503);
     assert_eq!(client.app.workbench_summaries().unwrap_err().status, 503);
     assert_eq!(
@@ -595,7 +1040,7 @@ async fn workbench_format_upgrade_preserves_dispatch_across_incompatible_reader(
             .status,
         503
     );
-    assert_eq!(version(), 3);
+    assert_eq!(version(), 4);
     db.pragma_update(None, "user_version", 2).unwrap();
     drop(db);
     assert_eq!(client.get(CHAT).await, sent);
@@ -614,6 +1059,67 @@ async fn workbench_format_upgrade_preserves_dispatch_across_incompatible_reader(
         sent["tasks"][0]["attempts"][0]["dispatch"]["requestId"]
     );
     assert_eq!(client.peer.count("send_message_to_thread").await, 1);
+}
+
+#[tokio::test]
+async fn remote_task_binds_confirmed_project_and_collects_one_original_dispatch() {
+    let client = Client::new().await;
+    let mut send = client.linked_task().await;
+    let path = "/api/workbench/task";
+    let url = format!(
+        "{path}?threadId={CHAT}&taskId={}",
+        send["taskId"].as_str().unwrap()
+    );
+    let read = || {
+        Request::get(&url)
+            .header("cookie", &client.cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let write = |input: &Value| {
+        Request::post(path)
+            .header("cookie", &client.cookie)
+            .header("x-codex-mobile-contract", "2")
+            .body(Body::from(input.to_string()))
+            .unwrap()
+    };
+    let task = |request| async {
+        let response = client.app.route(request, None).await?;
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("原始要求"));
+        Result::<Value>::Ok(serde_json::from_slice(&bytes).unwrap())
+    };
+    let preview = task(read()).await.unwrap();
+    assert_eq!(preview["workerId"], OTHER);
+    assert_eq!(preview["projectId"], "project");
+    assert_eq!(preview["attemptId"], send["attemptId"]);
+    assert_eq!(preview["sourceCount"], 1);
+    assert!(preview.get("requestId").is_none());
+    send["threadId"] = json!(CHAT);
+    send["revision"] = preview["revision"].clone();
+    assert_eq!(task(write(&send)).await.unwrap_err().status, 400);
+    send["expectedProjectId"] = json!("other");
+    assert_eq!(task(write(&send)).await.unwrap_err().status, 409);
+    assert_eq!(client.peer.count("send_message_to_thread").await, 0);
+    send["expectedProjectId"] = preview["projectId"].clone();
+    let (left, right) = tokio::join!(task(write(&send)), task(write(&send)));
+    assert_ne!(left.is_ok(), right.is_ok());
+    let receipt = task(read()).await.unwrap();
+    assert_eq!(receipt["phase"], "accepted");
+    assert!(receipt.get("result").is_none());
+    assert!(receipt["requestId"].is_string());
+    let prompt = client.sent_prompt().await;
+    client.record_turn("remote", "completed", &prompt, "隔离执行结果");
+    let mut check = collect(&send);
+    check["threadId"] = json!(CHAT);
+    check["revision"] = receipt["revision"].clone();
+    let delivery = task(write(&check)).await.unwrap();
+    assert_eq!(delivery["phase"], "completed");
+    assert_eq!(delivery["result"], "隔离执行结果");
+    assert_eq!(delivery["requestId"], receipt["requestId"]);
+    assert_eq!(task(write(&check)).await.unwrap_err().status, 409);
+    assert_eq!(client.peer.count("send_message_to_thread").await, 1);
+    assert_eq!(client.peer.count("create_thread").await, 0);
 }
 
 #[tokio::test]

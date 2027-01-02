@@ -217,10 +217,18 @@ try {
   await page.clock.runFor(2500);
   assert.equal(await page.locator('#retry-sync').isVisible(), true);
   assert.equal(await page.locator('#retry-sync').innerText(), '重新连接');
-  assert.equal(await page.locator('#sync-state').innerText(), '文字已连接，图片待接入');
   assert.equal(await page.locator('#connection-summary').innerText(), '文字已连接');
   assert.equal(await page.locator('#restart-reminder').isVisible(), false);
+  const syncHelp = page.locator('#sync-help summary');
+  assert.equal(await syncHelp.isVisible(), true);
+  assert.doesNotMatch(await page.locator('#sync-issue').innerText(), /图片待接入/);
   await page.screenshot({ path: path.join(output, 'desktop-partial-connection.png') });
+  await syncHelp.focus();
+  await page.keyboard.press('Enter');
+  await page.clock.runFor(2500);
+  assert.equal(await page.locator('#sync-guide').isVisible(), true);
+  assert.equal(await page.locator('#sync-guide').innerText(), '文字已连接，图片待接入');
+  assert.equal(await page.evaluate(() => window.updateFixture.calls.filter(value => value === 'retry_sync').length), retriesBeforePartial);
   await page.evaluate(() => { window.updateFixture.failure = 'retry_sync'; });
   await page.locator('#retry-sync').click();
   assert.match(await page.locator('#notice').innerText(), /合成保存失败/);
@@ -232,6 +240,8 @@ try {
   await page.clock.runFor(2500);
   assert.equal(await page.locator('#retry-sync').isVisible(), true);
   assert.match(await page.locator('#sync-error').innerText(), /共享控制启动失败/);
+  assert.equal(await syncHelp.isVisible(), false);
+  assert.equal(await page.locator('#sync-help').evaluate(help => help.open), false);
   await page.locator('#retry-sync').click();
   assert.equal(await page.evaluate(() => window.updateFixture.calls.filter(value => value === 'retry_sync').length), retriesBeforePartial + 3);
   await page.evaluate(() => { window.updateFixture.status.sync = { state: 'connected', message: '图片和队列已连接' }; });
@@ -1404,6 +1414,14 @@ try {
   assert.equal(await settings.evaluate(() => document.activeElement.id), 'connection-summary', '轮询收起正在持焦的重连按钮后保留键盘位置');
   assert.equal(await settings.locator('#connection-dot.connected').count(), 1);
   assert.equal(await settings.locator('#relay-state').innerText(), '暂未连接，正在重连');
+  await settings.evaluate(() => { window.updateFixture.status.sync = { state: 'partial', message: '文字和官方队列已连接，图片待接入' }; });
+  await settings.clock.runFor(2500);
+  assert.equal(await settings.locator('#sync-guide').isVisible(), false);
+  await settings.locator('#sync-help summary').click();
+  assert.match(await settings.locator('#sync-guide').innerText(), /文字和官方队列已连接/);
+  await settings.evaluate(() => { window.updateFixture.status.sync = { state: 'connected', message: '模拟已连接' }; });
+  await settings.clock.runFor(2500);
+  assert.equal(await settings.evaluate(() => document.activeElement.id), 'connection-summary');
   await settings.evaluate(() => {
     const { status } = window.updateFixture;
     status.relay.state = 'online';

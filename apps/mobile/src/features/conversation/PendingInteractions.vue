@@ -473,7 +473,7 @@ function advance() {
 .pending-interactions.collapse-expanded:not(.is-minimized):has(.interaction-status, .interaction-desktop) { flex-shrink: 1; min-height: 100px; }
 .pending-interactions :deep(.collapse-clip) { min-height: 0; }
 .pending-interactions > :deep(.collapse-clip) { display: flex; flex-direction: column; overflow: hidden; }
-.pending-interaction { display: flex; flex-direction: column; min-width: 0; min-height: 0; max-height: 100%; padding: 4px 14px 14px; border: 1px solid var(--border); border-radius: 18px; background: var(--page); overflow-y: auto; scroll-padding-bottom: 54px; }
+.pending-interaction { display: flex; flex-direction: column; min-width: 0; min-height: 0; max-height: 100%; padding: 4px 14px 14px; border: 1px solid var(--border); border-radius: 16px; background: var(--page); overflow-y: auto; scroll-padding-bottom: 54px; }
 .interaction-header { display: grid; flex: none; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); column-gap: 8px; }
 @media (min-height: 501px) {
   .pending-interactions:not(.keyboard-open) .interaction-header { grid-auto-flow: row; }
@@ -527,8 +527,10 @@ legend:not(.sr-only) { display: block; width: 100%; padding: 0; margin-bottom: 1
 .interaction-choice strong { display: block; font-size: inherit; font-weight: 400; }
 .interaction-choice small { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .question-choice { gap: 10px; padding: 8px; min-height: 44px; border: 0; background: transparent; font-size: 16px; transition: background-color 160ms ease, transform 160ms var(--motion-ease); }
-.question-choice:has(input:checked) { background: var(--selected); }
+.question-choice:has(input:checked) { background: var(--control-wash); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--control) 34%, transparent); }
 .question-choice:active:not(:has(input:disabled)) { transform: scale(.99); }
+.question-choice:has(input:checked) .choice-number { background: var(--control); color: var(--page); }
+.interaction-heading h3 { letter-spacing: -.012em; text-wrap: pretty; }
 .choice-check { width: 15px; height: 15px; flex: none; color: var(--signal); }
 textarea, select, input:not([type='radio']) { width: 100%; min-height: 44px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; background: var(--page); color: var(--text); font-family: inherit; font-size: 16px; line-height: 1.5; }
 textarea { resize: none; max-height: 96px; }

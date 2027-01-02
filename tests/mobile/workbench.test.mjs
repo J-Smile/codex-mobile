@@ -6,6 +6,7 @@ import { compileScript, parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
 import * as vue from 'vue';
 import * as api from '../../apps/mobile/src/api.ts';
+import { catalogStatus } from '../../apps/mobile/src/features/threads/useThreadCatalog.ts';
 import * as workbench from '../../apps/mobile/src/features/workbench/workbench.ts';
 
 const source = readFileSync(new URL('../../apps/mobile/src/features/workbench/WorkbenchPanel.vue', import.meta.url), 'utf8');
@@ -23,7 +24,7 @@ const failure = status => Response.json({ message: '模拟失败' }, { status })
 
 // 使用实际面板脚本及请求层，只替换聊天目录、消息详情缓存和网络。
 function panel(t, reply, overrides = {}) {
-  const calls = [], events = [];
+  const calls = [], events = [], copies = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     calls.push({ url, options, input: options.body && JSON.parse(options.body) });
     return reply(calls.at(-1), calls.length);
@@ -34,13 +35,15 @@ function panel(t, reply, overrides = {}) {
     if (name === 'vue') return { ...vue, useId: () => 'workbench-test' };
     if (name === '../../api') return api;
     if (name === './workbench') return workbench;
-    if (name === '../threads/useThreadCatalog') return { useThreadCatalog: () => ({ stale: vue.ref(false) }) };
+    if (name === '../threads/useThreadCatalog') return { catalogStatus, useThreadCatalog: () => ({ stale: vue.ref(false), threads: vue.ref([]) }) };
+    if (name === '../conversation/clipboard') return { copyText: async text => { copies.push(text); } };
     if (name === '../conversation/useConversationHistory') return {
       useConversationItemDetail: () => ({ detail, version, save(item, value) { detail.value = item; version.value = value; } }),
     };
+    if (name === '../../transport') return { desktopStorageKey: key => key };
     return {};
   }, module, module.exports);
-  const props = vue.reactive({ threadId: 'main', turns: [], threads: [
+  const props = vue.reactive({ threadId: 'main', knownThread: () => undefined, turns: [], threads: [
     { id: 'main' }, { id: 'a', title: '同名' }, { id: 'b', title: '同名' }, { id: 'old', archived: true },
   ], ...overrides });
   const scope = vue.effectScope();
@@ -48,8 +51,214 @@ function panel(t, reply, overrides = {}) {
     expose() {}, emit: name => events.push(name),
   })));
   t.after(() => scope.stop());
-  return { app, calls, events, dispose: () => scope.stop() };
+  return { app, calls, events, copies, dispose: () => scope.stop() };
 }
+
+const stopped = {
+  id: 'v1', threadId: 'a', sourceIds: ['s2'], dispatch: {
+    requestId: 'request-1', leaderThreadId: 'main', turnId: 'turn-3', projectId: 'project', phase: 'failed',
+    candidates: ['hint'], stop: {
+      turnLimit: true, latest: true, completedAt: 1_800_000_000,
+      lastCompleted: { kind: 'fileChange', id: 'edit-1' }, pending: null,
+    },
+  },
+};
+const continued = { id: 'v2', threadId: 'hint', sourceIds: ['s2'], continuedFrom: stopped.id };
+const limited = { ...group, supportsTakeover: true, tasks: [{ ...pending, attempts: [stopped] }] };
+const taken = { ...limited, revision: 5, tasks: [{ ...pending, attempts: [stopped, continued] }] };
+
+test('同轮到限的五节草稿按需复制，候选不默认选中，取消和改选不发送', async t => {
+  const { app, calls, copies } = panel(t, (_, n) => response(n === 1 ? limited : taken), {
+    canDispatch: true, threads: [{ id: 'main' }, { id: 'a' }, { id: 'cross', projectId: 'other' }, { id: 'b' }],
+  });
+  await setImmediate();
+  app.show('takeover', app.group.tasks[0]);
+  assert.match(workbench.attemptStatus(app.current), /轮次上限/);
+  assert.equal(app.takeoverWarning, '');
+  assert.equal(app.takeoverText.match(/^### \d\./gm).length, 5);
+  for (const text of ['移动端', '可返回', 'edit-1', 'codex://threads/a', 'turn-3', 'request-1', '操作回执', 'user-2', '修订版']) {
+    assert.ok(app.takeoverText.includes(text), text);
+  }
+  assert.ok(!app.takeoverText.includes(correction.text));
+  assert.deepEqual(app.targets.map(thread => thread.id), ['hint', 'b']);
+  assert.equal(app.targetId, '');
+  assert.equal(copies.length, 0);
+  app.takeoverText += '\n本地补充';
+  await app.copyDraft();
+  assert.deepEqual(copies, [app.takeoverText]);
+  assert.match(app.copyStatus, /已复制/);
+  app.takeoverText += '改动';
+  await vue.nextTick();
+  assert.equal(app.copyStatus, '');
+  app.targetId = 'b';
+  await vue.nextTick();
+  app.confirmed = true;
+  app.targetId = 'hint';
+  await vue.nextTick();
+  assert.equal(app.confirmed, false);
+  app.submit();
+  app.onEscape({ preventDefault() {} });
+  assert.equal(app.page, 'overview');
+  assert.equal(calls.length, 1);
+  app.show('takeover', app.group.tasks[0]);
+  app.targetId = 'hint';
+  await vue.nextTick();
+  app.confirmed = true;
+  app.submit();
+  app.submit();
+  await setImmediate();
+  assert.deepEqual(calls[1].input, { action: 'takeover', threadId: 'main', revision: 4, taskId: 't1',
+    attemptId: 'v1', targetThreadId: 'hint', confirm: 'existing-worker' });
+  assert.equal(app.page, 'overview');
+  assert.deepEqual(app.task.attempts, [stopped, continued]);
+  assert.match(workbench.attemptStatus(app.current), /已接手/);
+  app.show('dispatch', app.task);
+  app.confirmed = true;
+  app.submit();
+  assert.equal(calls.length, 2);
+});
+
+test('普通失败、主动停止、缺少证据、未决操作与旧版电脑只可核对', async t => {
+  const { app, calls } = panel(t, () => response(limited));
+  await setImmediate();
+  for (const [change, reason] of [
+    [{ phase: 'unknown' }, /未确认/],
+    [{ phase: 'interrupted' }, /中断/],
+    [{ stop: undefined }, /未确认/],
+    [{ stop: { ...stopped.dispatch.stop, turnLimit: false } }, /未确认/],
+    [{ stop: { ...stopped.dispatch.stop, latest: false } }, /其他轮次/],
+    [{ turnId: undefined }, /待核对/],
+    [{ stop: { ...stopped.dispatch.stop, pending: { kind: 'commandExecution', id: 'running' } } }, /未决/],
+  ]) {
+    const version = { ...stopped, dispatch: { ...stopped.dispatch, ...change } };
+    assert.match(workbench.takeoverBlock(version), reason);
+  }
+  const old = { ...stopped, sourceIds: ['s1'] };
+  const revised = { ...pending, attempts: [old] };
+  app.group = { ...limited, tasks: [revised] };
+  app.show('takeover', revised);
+  assert.match(app.takeoverText, /已有修订.*user-2/);
+  assert.match(app.takeoverWarning, /修订/);
+  app.group = { ...limited, supportsTakeover: undefined };
+  app.show('takeover', app.group.tasks[0]);
+  assert.match(app.takeoverWarning, /人工核对/);
+  assert.equal(app.picking, false);
+  app.targetId = 'hint';
+  app.confirmed = true;
+  app.submit();
+  assert.equal(calls.length, 1);
+});
+
+for (const status of [409, 503]) {
+  test(`接手返回 ${status} 后只读回最新记录，保留原执行版且不重放`, async t => {
+    const { app, calls } = panel(t, (_, n) => n === 1 ? response(limited) : n === 2 ? failure(status) : response(taken));
+    await setImmediate();
+    app.show('takeover', app.group.tasks[0]);
+    app.targetId = 'hint';
+    await vue.nextTick();
+    app.confirmed = true;
+    app.submit();
+    await setImmediate();
+    assert.equal(app.confirmed, false);
+    if (status === 503) {
+      assert.equal(app.stale, true);
+      assert.match(app.error, /结果未确认/);
+      app.submit();
+      await app.reread();
+    }
+    assert.deepEqual(calls.map(call => call.input?.action), [undefined, 'takeover', undefined]);
+    assert.equal(app.page, 'overview');
+    assert.deepEqual(app.task.attempts, [stopped, continued]);
+  });
+}
+
+test('待审批对话不可接手，核对期间版本变化保留手写内容并清空选择', async t => {
+  const { app, calls } = panel(t, () => response(limited), { threads: [
+    { id: 'b', status: { type: 'active', activeFlags: ['waitingOnApproval'] } },
+  ] });
+  await setImmediate();
+  app.show('takeover', app.group.tasks[0]);
+  app.takeoverText = '已人工检查工作区';
+  app.targetId = 'b';
+  await vue.nextTick();
+  assert.equal(app.targetStatus, '待审批');
+  app.confirmed = true;
+  app.submit();
+  assert.equal(calls.length, 1);
+  app.targetId = 'hint';
+  await vue.nextTick();
+  app.confirmed = true;
+  assert.equal(app.canSubmit, true);
+  app.group = { ...limited, revision: 5 };
+  await vue.nextTick();
+  assert.equal(app.takeoverText, '已人工检查工作区');
+  assert.equal(app.targetId, '');
+  assert.equal(app.confirmed, false);
+  assert.match(app.takeoverWarning, /旧版/);
+  assert.equal(app.canSubmit, false);
+});
+
+test('切换电脑返回时保留旧草稿文字，不能沿用旧版选择、确认或写入', async t => {
+  const key = 'codex-mobile-workbench-drafts:main';
+  const values = new Map([[key, JSON.stringify({ version: 'group:3', page: 'takeover', taskId: 't1',
+    targetId: 'hint', takeoverText: '先检查旧回执', confirmed: true })]]);
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem: name => values.get(name), setItem: (name, value) => values.set(name, value), removeItem: name => values.delete(name),
+  } });
+  t.after(() => { delete globalThis.sessionStorage; });
+  const { app, calls } = panel(t, () => response(limited));
+  await setImmediate();
+  assert.equal(app.takeoverText, '先检查旧回执');
+  assert.match(app.takeoverWarning, /旧版/);
+  assert.equal(app.picking, false);
+  assert.equal(app.confirmed, false);
+  assert.equal(app.targetId, '');
+  assert.equal(app.prepareDeviceSwitch(), true);
+  assert.equal(JSON.parse(values.get(key)).version, 'group:3');
+  app.show('overview', app.task);
+  assert.equal(values.has(key), false);
+  app.show('takeover', app.task);
+  app.targetId = 'hint';
+  await vue.nextTick();
+  app.confirmed = true;
+  app.takeoverText = '补充核对记录';
+  assert.equal(app.prepareDeviceSwitch(), true);
+  const draft = JSON.parse(values.get(key));
+  assert.equal(draft.takeoverText, '补充核对记录');
+  assert.equal(draft.version, 'group:4');
+  assert.equal(draft.confirmed, false);
+  assert.equal(calls.length, 1);
+});
+
+test('派发确认只用于本次，取消、切换电脑和请求失败后都要重新确认', async t => {
+  const task = { ...pending, attempts: [{ id: 'v1', threadId: 'a', sourceIds: ['s2'] }] };
+  const next = { ...pending, id: 't2', attempts: [{ id: 'v2', threadId: 'b', sourceIds: ['s2'] }] };
+  const value = { ...group, tasks: [task, next] };
+  const key = 'codex-mobile-workbench-drafts:main';
+  const values = new Map([[key, JSON.stringify({ page: 'dispatch', taskId: task.id, version: 'group:4', confirmed: true })]]);
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem: name => values.get(name) ?? null, setItem: (name, data) => values.set(name, data),
+    removeItem: name => values.delete(name),
+  } });
+  t.after(() => { delete globalThis.sessionStorage; });
+  const { app, calls } = panel(t, call => call.input ? failure(400) : response(value), { canDispatch: true });
+  await setImmediate();
+  assert.equal(app.page, 'dispatch');
+  assert.equal(app.confirmed, false, '旧草稿不恢复发送授权');
+  app.confirmed = true;
+  assert.equal(app.prepareDeviceSwitch(), true);
+  assert.equal(JSON.parse(values.get(key)).confirmed, false);
+  app.show('overview', task);
+  app.show('dispatch', next);
+  app.submit();
+  assert.equal(calls.length, 1);
+  app.confirmed = true;
+  app.submit();
+  await setImmediate();
+  assert.equal(app.confirmed, false);
+  app.submit();
+  assert.deepEqual(calls.slice(1).map(c => c.input.taskId), [next.id]);
+});
 
 test('派发须确认，未知回执只核对同一版，失败不能接受', async t => {
   const attempt = { id: 'v1', threadId: 'a', sourceIds: ['s2'] };
@@ -462,4 +671,110 @@ test('切聊后旧请求即使迟到也不重读或触发失效，当前授权�
   await setImmediate();
   assert.equal(expired, true);
   assert.equal(current.group.value, undefined);
+});
+
+test('空闲工作台允许切换，填写内容按当前电脑和对话保存', async t => {
+  const values = new Map();
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: key => values.get(key) ?? null,
+      setItem: (key, value) => values.set(key, String(value)),
+      removeItem: key => values.delete(key),
+    },
+  });
+  t.after(() => { delete globalThis.sessionStorage; });
+  const { app } = panel(t, () => response(group));
+  await setImmediate();
+  app.show('addTask');
+  app.title = '切换后继续';
+  app.scope = '原电脑';
+  app.acceptance = '回来核对';
+  assert.equal(app.prepareDeviceSwitch(), true);
+  const saved = JSON.parse(values.get('codex-mobile-workbench-drafts:main'));
+  assert.equal(saved.page, 'addTask');
+  assert.equal(saved.title, '切换后继续');
+  assert.equal(saved.scope, '原电脑');
+  assert.equal(saved.acceptance, '回来核对');
+});
+
+test('工作台版本变化时只恢复文字，选择和确认必须重新核对', async t => {
+  const values = new Map([['codex-mobile-workbench-drafts:main', JSON.stringify({
+    version: 'group:3', page: 'handoff', taskId: 't1', taskFilter: 'pending', messageKey: '',
+    sourceIds: ['s1', 's2'], checkedTasks: ['t1'], supersedes: '', targetId: 'a', targetQuery: '',
+    title: '保留标题', scope: '保留范围', acceptance: '保留验收', result: '', evidence: '', unverified: '', feedback: '', confirmed: true,
+  })]]);
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) },
+  });
+  t.after(() => { delete globalThis.sessionStorage; });
+  const { app } = panel(t, () => response(group));
+  await setImmediate();
+  assert.equal(app.page, 'handoff');
+  assert.equal(app.title, '保留标题');
+  assert.equal(app.scope, '保留范围');
+  assert.equal(app.acceptance, '保留验收');
+  assert.deepEqual(app.sourceIds, []);
+  assert.deepEqual(app.checkedTasks, []);
+  assert.equal(app.targetId, '');
+  assert.equal(app.confirmed, false);
+  assert.match(app.error, /记录已变化/);
+});
+
+test('同一版本恢复工作台草稿时保留换主选择，记录更新后重新回到概览', async t => {
+  const values = new Map([['codex-mobile-workbench-drafts:main', JSON.stringify({
+    version: 'group:4', page: 'handoff', taskId: 't1', taskFilter: 'pending', messageKey: '',
+    sourceIds: ['s1', 's2'], checkedTasks: ['t1'], supersedes: '', targetId: 'a', targetQuery: '',
+    title: '保留标题', scope: '保留范围', acceptance: '保留验收', result: '', evidence: '', unverified: '', feedback: '', confirmed: true,
+  })]]);
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) },
+  });
+  t.after(() => { delete globalThis.sessionStorage; });
+  const { app } = panel(t, () => response(group));
+  await setImmediate();
+  await vue.nextTick();
+  assert.equal(app.page, 'handoff');
+  assert.equal(app.targetId, 'a');
+  assert.deepEqual(app.sourceIds, ['s1', 's2']);
+  assert.deepEqual(app.checkedTasks, ['t1']);
+  assert.equal(app.confirmed, true);
+  assert.equal(app.canSubmit, true);
+
+  app.group = { ...group, revision: 5 };
+  await vue.nextTick();
+  assert.equal(app.page, 'overview');
+  assert.deepEqual(app.sourceIds, []);
+  assert.deepEqual(app.checkedTasks, []);
+  assert.equal(app.confirmed, false);
+});
+
+test('工作台写入期间不能切换，结果不明仍保留原表单', async t => {
+  const values = new Map();
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) },
+  });
+  t.after(() => { delete globalThis.sessionStorage; });
+  let finish;
+  const { app } = panel(t, (_, count) => count === 1 ? response(group) : new Promise(resolve => { finish = resolve; }));
+  await setImmediate();
+  app.remoteWriting = true;
+  assert.equal(app.prepareDeviceSwitch(), false);
+  app.remoteWriting = false;
+  assert.equal(app.prepareDeviceSwitch(), true);
+  app.show('addTask');
+  app.title = '等待回执';
+  app.scope = '工作台';
+  app.acceptance = '不重发';
+  app.submit();
+  assert.equal(app.prepareDeviceSwitch(), false);
+  assert.match(app.error, /正在写入/);
+  finish(failure(503));
+  await setImmediate();
+  assert.equal(app.title, '等待回执');
+  assert.equal(app.scope, '工作台');
+  assert.equal(app.acceptance, '不重发');
 });

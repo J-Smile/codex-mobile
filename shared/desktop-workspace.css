@@ -3,12 +3,35 @@
 @import '@radix-ui/colors/indigo.css';
 @import '@radix-ui/colors/indigo-dark.css';
 
-/* 工作区、原生设置与外观预览共享 Radix 色阶。手机和多巴胺保留各自的配色。 */
+/* 手机、桌面与原生设置共用操作色和层级。多巴胺沿用自己的强调色。 */
+:root {
+  --action: var(--sd-primary, #c34412);
+  --action-ink: var(--sd-primary-text, #fff);
+  --running: var(--sd-link, #ac4015);
+  --control: var(--sd-link, #155dcc);
+  --control-wash: color-mix(in srgb, var(--control) 9%, var(--page));
+  --hairline: color-mix(in srgb, var(--border) 64%, transparent);
+  --raised: var(--page);
+  --workspace-shadow: 0 1px 2px rgb(22 27 34 / .06), 0 3px 10px -5px rgb(22 27 34 / .12);
+  --composer-shadow: 0 2px 4px -2px rgb(26 30 35 / .08), 0 8px 24px -8px rgb(26 30 35 / .13);
+}
+:root[data-theme="dark"] {
+  --action: #ff814c;
+  --action-ink: #261109;
+  --running: #ff966a;
+  --control: #81b2ff;
+  --control-wash: color-mix(in srgb, var(--control) 15%, var(--page));
+  --raised: #262629;
+  --workspace-shadow: 0 1px 3px rgb(0 0 0 / .22);
+  --composer-shadow: 0 3px 6px -2px rgb(0 0 0 / .2), 0 12px 28px -10px rgb(0 0 0 / .38);
+}
+
+/* 原生标题栏从侧栏取色，外观预览与工作区使用相同的 Radix 色阶。 */
 :root:is([data-desktop-workspace], [data-management]):is([data-theme="light"], [data-theme="dark"]),
 .theme-preview-light, .theme-preview-dark {
   --canvas: var(--slate-2);
-  --workspace-edge: color-mix(in srgb, var(--slate-7) 70%, transparent);
-  --workspace-shadow: 0 1px 3px rgb(0 0 0 / .04);
+  --workspace-edge: rgb(20 21 25 / .10);
+  --workspace-bubble: #f4f4f5;
   --workspace-accent: var(--indigo-11);
   --workspace-item: var(--page);
   --page: var(--slate-1);
@@ -19,12 +42,12 @@
   --border: var(--slate-5);
   --hover: var(--slate-3);
   --selected: var(--slate-4);
-  --workspace-bubble: var(--slate-3);
+  --raised: #fff;
   --signal-soft: var(--selected);
   --signal: var(--slate-12);
   --signal-ink: var(--page);
-  --link: var(--indigo-11);
-  --focus: var(--indigo-9);
+  --link: var(--control);
+  --focus: var(--control);
 }
 :root:is([data-desktop-workspace], [data-management])[data-theme="light"], .theme-preview-light {
   --page: #fff;
@@ -34,7 +57,8 @@
   --canvas: var(--slate-1);
   --sidebar: var(--canvas);
   --panel: var(--slate-3);
-  --workspace-item: var(--slate-4);
-  --workspace-bubble: var(--slate-4);
-  --workspace-edge: var(--slate-5);
+  --workspace-item: #29292d;
+  --workspace-bubble: #28282c;
+  --workspace-edge: rgb(255 255 255 / .10);
+  --raised: #242427;
 }

@@ -357,9 +357,11 @@ function onMenuToggle() {
 .row-recovery button { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; color: var(--text); font-size: 14px; }
 .row-recovery button + button { font-weight: 550; color: var(--sd-link, var(--signal)); }
 .row-recovery svg, .queue-edit-recovery summary svg { width: 15px; height: 15px; }
-.message-queue { flex-shrink: 1; width: calc(100% - 24px); max-width: 780px; min-width: 0; min-height: 44px; margin: 0 auto -1px; padding: 0 8px; border: 1px solid var(--border); border-bottom: 0; border-radius: 20px 20px 0 0; background: var(--page); color: var(--text); overflow: auto; max-height: 36dvh; }
+.message-queue { flex-shrink: 1; width: calc(100% - 24px); max-width: 780px; min-width: 0; min-height: 44px; margin: 0 auto -1px; padding: 0 8px; border: 1px solid var(--border); border-bottom: 0; border-radius: 15px 15px 0 0; background: var(--panel); color: var(--text); overflow: auto; max-height: 36dvh; }
 .queue-list { list-style: none; margin: 0; padding: 0; }
 .queue-row { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+.queue-actions button:enabled:hover { color: var(--control); }
+.queue-row:focus-within .queue-row-icon { color: var(--control); }
 .queue-actions { display: flex; flex: none; flex-wrap: nowrap; justify-content: flex-end; gap: 0; }
 .queue-actions .icon-button { width: 44px; min-width: 44px; height: 44px; border-radius: 8px; color: var(--muted); }
 .queue-actions .icon-button > svg { width: 14px; height: 14px; }

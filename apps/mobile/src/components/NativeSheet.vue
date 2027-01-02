@@ -340,7 +340,7 @@ onBeforeUnmount(() => {
 .native-sheet-layer[open] { display: block; }
 .native-sheet-layer:not(.sheet-ready) > .native-sheet-panel { visibility: hidden; }
 .native-sheet-layer::backdrop { background: transparent; }
-.native-sheet-shade { position: absolute; inset: 0; background: var(--sd-scrim, rgb(0 0 0 / .46)); }
+.native-sheet-shade { position: absolute; inset: 0; background: var(--sd-scrim, rgb(12 16 23 / .36)); }
 .native-sheet-panel {
   --sheet-inset: clamp(16px, 5vw, 24px);
   position: absolute; inset: auto var(--safe-right) 0 var(--safe-left);
@@ -348,7 +348,7 @@ onBeforeUnmount(() => {
   width: min(var(--sheet-width, 520px), calc(100% - var(--safe-left) - var(--safe-right)));
   max-height: calc(100% - 12px - var(--safe-top-visible)); min-height: 0;
   margin-inline: auto; overflow: hidden;
-  border: 1px solid var(--border); border-bottom: 0; border-radius: 26px 26px 0 0;
+  border: 1px solid var(--hairline); border-bottom: 0; border-radius: 24px 24px 0 0;
   background: var(--sidebar); box-shadow: var(--sheet-shadow);
 }
 .native-sheet-content { min-height: 0; width: 100%; max-width: none; max-height: none; overflow-y: auto; overscroll-behavior: contain; border: 0; border-radius: 0; background: transparent; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; animation: none; }
@@ -359,7 +359,8 @@ onBeforeUnmount(() => {
   background: var(--sidebar);
 }
 .native-sheet-content :deep(.modal-heading h2) { min-width: 0; font-size: 21px; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
-.native-sheet-content :deep(.modal-heading > .icon-button) { background: var(--panel); color: var(--muted); outline-offset: -3px; }
+.native-sheet-content :deep(.modal-heading > .icon-button) { background: var(--hover); color: var(--text); outline-offset: -3px; }
+.native-sheet-content :deep(.modal-heading > h2) { letter-spacing: -.015em; }
 .native-sheet-content :deep(.modal-heading > .icon-button:hover:not(:disabled)) { background: var(--hover); color: var(--text); }
 .native-sheet-handle { display: grid; place-items: center; align-self: center; flex: none; width: 88px; height: 44px; min-height: 44px; padding: 0; border: 0; border-radius: 18px; color: var(--muted); background: transparent; touch-action: none; cursor: grab; }
 .native-sheet-handle > span { width: 34px; height: 4px; border-radius: 3px; background: currentColor; opacity: .45; }
