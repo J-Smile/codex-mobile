@@ -361,6 +361,8 @@ function show(next: Page, selected?: Task) {
   if (!stale.value) error.value = '';
   void nextTick(() => {
     if (alert.value) return focusPanel(alert.value);
+    // 刷新概览时保留仍在面板内的焦点，原控件消失后再回到标题。
+    if (next === 'overview' && previous === 'overview' && panel.value?.contains(panel.value.ownerDocument.activeElement)) return;
     if (next === 'overview' && previous !== 'overview') {
       // 验收后任务可能移出当前筛选，留在筛选入口，不跳到另一项的操作按钮。
       const selector = selected ? '.current-task > summary' : `[data-entry="${previous}"]`;
@@ -497,7 +499,7 @@ async function submitChange(change: Parameters<typeof sync>[0]) {
       <header class="modal-heading">
         <button v-if="page !== 'overview'" type="button" class="icon-button" aria-label="返回工作台" :disabled="busy" @click="show('overview', task)"><ArrowLeft aria-hidden="true" /></button>
         <h2 :id="titleId" ref="heading" tabindex="-1">{{ pages[page] }}</h2>
-        <button v-if="page === 'overview' && group && !stale" type="button" class="icon-button" aria-label="刷新工作台" :disabled="busy" @click="sync()"><Refresh aria-hidden="true" /></button>
+        <button v-if="page === 'overview' && group && !stale" type="button" class="icon-button" aria-label="刷新工作台" :aria-disabled="busy" @click="sync()"><Refresh aria-hidden="true" /></button>
         <button type="button" class="icon-button" aria-label="关闭协作工作台" @click="close"><Close aria-hidden="true" /></button>
       </header>
       <p class="note">{{ desktopName || '当前电脑' }} · {{ page === 'takeover' ? '只登记已有对话，不建聊、不发送消息。' : canDispatch ? '仅确认派发后发送消息。' : '手动登记，不会向对话发送消息。' }}</p>
@@ -781,6 +783,7 @@ async function submitChange(change: Parameters<typeof sync>[0]) {
 .workbench [role="alert"] { color: var(--error); }
 .workbench :is([role="alert"], summary, button, a, input, select, textarea) { scroll-margin-block: 60px 16px; }
 .workbench a, .workbench .text-button { color: var(--control); }
+.workbench .icon-button[aria-disabled="true"] { cursor: default; opacity: .4; transform: none; }
 .workbench .text-button { font-size: inherit; min-height: 44px; padding-inline: 4px; }
 .section-heading, .review-actions { display: flex; align-items: center; gap: 8px; justify-content: space-between; flex-wrap: wrap; }
 .section-heading { border-top: 1px solid var(--border); padding-top: 8px; }
