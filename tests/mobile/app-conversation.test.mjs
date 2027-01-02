@@ -123,12 +123,13 @@ declarations.add('historyAnchor');
 declarations.add('readingTimer');
 declarations.add('readingScroll');
 declarations.add('followedScroll');
+for (const name of ['lastScrollTop', 'historyMode', 'historyButton', 'showHistorySpinner']) declarations.add(name);
 const selected = ast.statements.filter(node => {
   if (ts.isFunctionDeclaration(node)) return methods.has(node.name?.text);
   if (ts.isVariableStatement(node)) return node.declarationList.declarations.some(entry => declarations.has(entry.name.getText(ast)));
   return ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
     && node.expression.expression.getText(ast) === 'watch'
-    && ['selectedId', 'authenticated', '[view, authenticated]', '[chatPane, chatTopbar, composerRegion]',
+    && ['selectedId', 'authenticated', 'loadingHistory', '[view, authenticated]', '[chatPane, chatTopbar, composerRegion]',
       '[draftKey, draftText, view, () => interactionState.value.expanded]',
       'currentMessageReceipt', '() => managementCatalog.value?.threads.value'].includes(node.expression.arguments[0]?.getText(ast));
 }).map(node => node.getText(ast)).join('\n');
@@ -183,7 +184,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   state.scroller = ref({
     scrollTop: 0, clientHeight: 600, clientWidth: 390, get scrollHeight() { return state.turns.value.length * 240; },
     getBoundingClientRect() { return { top: 0, bottom: this.clientHeight }; },
-    querySelector(selector) { return this.querySelectorAll().find(turn => selector === `[data-history-turn="${turn.dataset.historyTurn}"]`); },
+    querySelector(selector) { return this.querySelectorAll().find(turn => selector === '[data-history-turn]' || selector === `[data-history-turn="${turn.dataset.historyTurn}"]`); },
     querySelectorAll() {
       return state.turns.value.map(turn => {
         const getBoundingClientRect = () => {
@@ -246,7 +247,7 @@ function fixture(t, request, voice = { clear() {}, busy: ref(false) }, operation
   bindings.submissions = submissions;
   const scope = effectScope();
   const app = scope.run(() => new Function(...Object.keys(bindings), script
-    + '\nreturn { ' + [...methods].join(', ') + ', view, usagePaused, managementThread, managementPending, canReplyToInteraction, reviewRequests, reviewTarget, reviewedFile, quoteSources, normalCatalog, delegationParts, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, desktopDelegationTargets, readingTurn, returnPlace, sending, pendingSends, draft, draftParts, draftText, modelSelection, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, currentMessageReceipt, currentOperation, conversationHistory, capture: conversationHistory.capture };')(...Object.values(bindings)));
+    + '\nreturn { ' + [...methods].join(', ') + ', view, usagePaused, managementThread, managementPending, canReplyToInteraction, reviewRequests, reviewTarget, reviewedFile, quoteSources, normalCatalog, delegationParts, delegationUnavailable, turns, arrivingTurns, turnPresentation, deferredTurnCount, delegationTargets, desktopDelegationTargets, readingTurn, returnPlace, historyButton, showHistorySpinner, sending, pendingSends, draft, draftParts, draftText, modelSelection, hasMessage, composerAction, resumableTurn, visibleError, subagentInputRejected, pendingBubbles, currentMessageReceipt, currentOperation, conversationHistory, capture: conversationHistory.capture };')(...Object.values(bindings)));
   state.turns = app.turns;
   readContext = app.submissionContext;
   t.after(() => { app.cancelHistory(); scope.stop(); });
@@ -3103,6 +3104,133 @@ test('重叠快照不额外补页，普通加载更早消息仍保持位置并�
   assert.equal(app.scroller.value.scrollTop, top + 2 * 240);
 });
 
+test('仅上翻进入顶端一屏时预读，流式更新和重复滚动共用一页并保留最后读处', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const first = deferred();
+  const request = t.mock.fn(() => first.promise);
+  const app = fixture(t, request);
+  const list = app.scroller.value;
+  const scroll = top => { list.scrollTop = top; app.onScroll(); };
+  app.turns.value = turns(8, 19);
+  app.historyCursor.value = 'before-8';
+  scroll(list.scrollHeight - list.clientHeight);
+  scroll(list.clientHeight + 1);
+  assert.equal(request.mock.callCount(), 0);
+  scroll(list.clientHeight);
+  assert.equal(app.stickToBottom.value, false);
+  assert.equal(app.historyButton.value, '');
+  assert.match(request.mock.calls[0].arguments[0], /cursor=before-8$/);
+  app.applyUpdate({ connection: 'live', thread: { id: 'child' }, turns: [{ id: 'turn-20', status: 'inProgress', itemOrder: [] }], updates: [] });
+  scroll(480);
+  scroll(371);
+  t.mock.timers.tick(199);
+  assert.equal(app.showHistorySpinner.value, false);
+  t.mock.timers.tick(1);
+  assert.equal(app.showHistorySpinner.value, true);
+  first.resolve(page(5, 7, 'before-5'));
+  await settled();
+  assert.equal(app.showHistorySpinner.value, false);
+  assert.equal(list.scrollTop, 371 + 3 * 240);
+  assert.deepEqual(ids(app.turns.value), ids(turns(5, 20)));
+  app.onScroll();
+  assert.equal(request.mock.callCount(), 1);
+  assert.equal(app.historyButton.value, '');
+});
+
+test('定位、隐藏时上翻和向下滚动不请求历史，失败停止自动读取，手动重试沿用原游标', async t => {
+  const retry = deferred();
+  const requests = [];
+  const app = fixture(t, async url => {
+    requests.push(url);
+    if (requests.length === 1) throw new Error('历史暂不可用');
+    return retry.promise;
+  });
+  app.turns.value = turns(5, 14);
+  app.historyCursor.value = 'before-5';
+  const list = app.scroller.value;
+  const scroll = top => { list.scrollTop = top; app.onScroll(); };
+  scroll(list.scrollHeight - list.clientHeight);
+  app.locateMessage('turn-7', 'turn-7-row');
+  app.onScroll();
+  app.beginReadingScroll({ key: 'PageUp' });
+  app.document.hidden = true;
+  scroll(220);
+  app.document.hidden = false;
+  scroll(300);
+  assert.equal(requests.length, 0);
+  scroll(200);
+  await settled();
+  assert.equal(app.historyError.value, '历史暂不可用');
+  assert.equal(app.historyButton.value, '重试加载');
+  scroll(80);
+  scroll(0);
+  app.scrollBottom();
+  await settled();
+  assert.equal(requests.length, 1);
+  const loading = app.loadOlder();
+  assert.equal(app.historyError.value, '');
+  assert.equal(app.historyButton.value, '重试加载');
+  assert.deepEqual(requests, [requests[0], requests[0]]);
+  retry.resolve(page(1, 4, null));
+  await loading;
+  assert.equal(app.historyButton.value, '');
+  assert.equal(app.historyCursor.value, null);
+});
+
+test('等待正文挂载后首屏不能上翻时仅补一页，仍未撑满才手动加载，恢复滚动后收起入口', async t => {
+  const requests = [];
+  const app = fixture(t, async url => {
+    requests.push(url);
+    return requests.length === 1 ? page(5, 5, 'before-5') : page(3, 4, 'before-3');
+  });
+  const list = app.scroller.value;
+  let top = 0;
+  Object.defineProperty(list, 'scrollTop', {
+    get: () => top, set: value => { top = Math.max(0, Math.min(value, list.scrollHeight - list.clientHeight)); },
+  });
+  app.stickToBottom.value = true;
+  const initial = snapshot(6, 6, 'before-6');
+  initial.turns[0].items = [{ id: 'first', type: 'agentMessage', text: '首屏正文' }];
+  const pendingLayout = t.mock.method(list, 'querySelector', () => null);
+  app.applySnapshot(initial, true);
+  await settled();
+  assert.equal(requests.length, 0, '首帧还没挂载正文时不误读历史');
+  pendingLayout.mock.restore();
+  app.scrollBottom();
+  await settled();
+  app.scrollBottom();
+  await settled();
+  assert.equal(requests.length, 1);
+  assert.equal(app.historyButton.value, '加载更早的消息');
+  await app.loadOlder();
+  await settled();
+  assert.equal(app.historyButton.value, '');
+  assert.equal(list.scrollTop, list.scrollHeight - list.clientHeight);
+  assert.deepEqual(requests.map(url => url.split('cursor=')[1]), ['before-6', 'before-5']);
+});
+
+test('自动补页时切换聊天，取消请求和延迟提示，旧回复不写入下一聊天', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = deferred();
+  const request = t.mock.fn(() => pending.promise);
+  const app = fixture(t, request);
+  const list = app.scroller.value;
+  app.turns.value = turns(5, 15);
+  app.historyCursor.value = 'before-5';
+  list.scrollTop = list.scrollHeight - list.clientHeight;
+  app.onScroll();
+  list.scrollTop = 10;
+  app.onScroll();
+  app.selectedId.value = 'other';
+  assert.equal(request.mock.calls[0].arguments[1].signal.aborted, true);
+  t.mock.timers.tick(300);
+  assert.equal(app.showHistorySpinner.value, false);
+  pending.resolve(page(1, 4, null));
+  await settled();
+  assert.deepEqual(app.turns.value, []);
+  assert.equal(app.historyButton.value, '');
+});
+
 test('补页只用合并后保留的消息核对回执，不扫描无关历史或采纳已被替换的旧条目', async t => {
   const confirmed = { id: 'official', type: 'userMessage', clientId: 'pending' };
   const overlap = page(4, 5, 'before-4');
@@ -5406,7 +5534,8 @@ for (const followLatest of [false, true]) {
     app.onScroll();
     const frame = app.capture();
 
-    list.scrollTop = followLatest ? 300 : list.scrollHeight - list.clientHeight;
+    // 先停在自动预读范围外，下面再用更新后的游标发起在途补页。
+    list.scrollTop = followLatest ? list.clientHeight + 1 : list.scrollHeight - list.clientHeight;
     app.onScroll();
     const current = turns(3, 16);
     app.turns.value = current;

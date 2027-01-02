@@ -21,7 +21,7 @@ function fixture(t) {
     'package.json': JSON.stringify({ name: 'codex-mobile', version: '0.3.0', scripts: { test: 'unchanged' } }),
     'package-lock.json': JSON.stringify({ version: '0.3.0', lockfileVersion: 3, packages: { '': { version: '0.3.0' }, 'node_modules/example': { version: '1.2.3' }, 'node_modules/@tauri-apps/api': { version: '2.11.1' }, 'node_modules/playwright-core': { version: '1.56.1' } } }),
     'Cargo.toml': '[workspace.package]\nversion = "0.3.0"\nedition = "2021"\n',
-    'Cargo.lock': 'version = 4\n\n[[package]]\nname = "codex-mobile-bridge"\nversion = "0.3.0"\n\n[[package]]\nname = "codex-mobile-desktop"\nversion = "0.3.0"\n\n[[package]]\nname = "codex-mobile-relay"\nversion = "0.3.0"\n\n[[package]]\nname = "serde"\nversion = "1.0.229"\n',
+    'Cargo.lock': 'version = 4\n\n[[package]]\nname = "codex-mobile-agent-host"\nversion = "0.3.0"\n\n[[package]]\nname = "codex-mobile-bridge"\nversion = "0.3.0"\n\n[[package]]\nname = "codex-mobile-desktop"\nversion = "0.3.0"\n\n[[package]]\nname = "codex-mobile-relay"\nversion = "0.3.0"\n\n[[package]]\nname = "serde"\nversion = "1.0.229"\n',
     'apps/desktop/src-tauri/tauri.conf.json': JSON.stringify({ version: '0.3.0', productName: 'Codex Mobile' }),
     'deploy/relay/Dockerfile': 'FROM mcr.microsoft.com/playwright:v1.56.1-noble AS browser-check\n',
   };
@@ -41,6 +41,7 @@ test('发布版本同步 npm、Cargo 和 Tauri 元数据，不修改依赖版本
   assert.equal(JSON.parse(f.read('package.json')).scripts.test, 'unchanged');
   assert.equal(JSON.parse(f.read('package-lock.json')).packages['node_modules/example'].version, '1.2.3');
   assert.equal(parse(f.read('Cargo.lock')).package.find(item => item.name === 'serde').version, '1.0.229');
+  assert.equal(parse(f.read('Cargo.lock')).package.find(item => item.name === 'codex-mobile-agent-host').version, '0.3.1');
   assert.equal(parse(f.read('Cargo.lock')).package.find(item => item.name === 'codex-mobile-relay').version, '0.3.1');
   const output = path.join(f.root, 'github-output');
   const checked = f.run([], { GITHUB_REF_TYPE: 'tag', GITHUB_REF_NAME: 'v0.3.1', GITHUB_OUTPUT: output });
@@ -56,6 +57,10 @@ test('CI 拒绝不一致版本及错误发布标签，检查不改写文件', t 
   assert.match(mismatch.stderr, /Cargo.toml.*0.2.0.*0.3.0/);
   assert.equal(f.read('package.json'), f.files['package.json']);
   fs.writeFileSync(path.join(f.root, 'Cargo.toml'), f.files['Cargo.toml']);
+  const olderHost = f.files['Cargo.lock'].replace('name = "codex-mobile-agent-host"\nversion = "0.3.0"', 'name = "codex-mobile-agent-host"\nversion = "0.2.0"');
+  fs.writeFileSync(path.join(f.root, 'Cargo.lock'), olderHost);
+  assert.match(f.run().stderr, /codex-mobile-agent-host.*0.2.0.*0.3.0/);
+  fs.writeFileSync(path.join(f.root, 'Cargo.lock'), f.files['Cargo.lock']);
   const wrongTag = f.run([], { GITHUB_REF_TYPE: 'tag', GITHUB_REF_NAME: 'v0.4.0' });
   assert.notEqual(wrongTag.status, 0);
   assert.match(wrongTag.stderr, /发布标签必须为 v0.3.0/);

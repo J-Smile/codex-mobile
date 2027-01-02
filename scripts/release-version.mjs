@@ -25,7 +25,8 @@ const versions = {
   'Cargo.toml': workspace.workspace.package.version,
   'apps/desktop/src-tauri/tauri.conf.json': tauri.version,
 };
-for (const name of ['codex-mobile-bridge', 'codex-mobile-desktop', 'codex-mobile-relay']) {
+const workspacePackages = ['codex-mobile-agent-host', 'codex-mobile-bridge', 'codex-mobile-desktop', 'codex-mobile-relay'];
+for (const name of workspacePackages) {
   const entry = cargoLock.package.find(item => item.name === name);
   if (!entry) throw new Error(`Cargo.lock 缺少 ${name}。`);
   versions[`Cargo.lock ${name}`] = entry.version;
@@ -40,8 +41,8 @@ if (requested !== undefined) {
     `$1"${version}"`,
   );
   sources['Cargo.lock'] = sources['Cargo.lock'].replace(
-    /(\[\[package\]\]\s*\nname = "codex-mobile-(?:bridge|desktop|relay)"\s*\nversion = )"[^"]+"/g,
-    `$1"${version}"`,
+    /(\[\[package\]\]\s*\nname = "(codex-mobile-[^"]+)"\s*\nversion = )"[^"]+"/g,
+    (entry, prefix, name) => workspacePackages.includes(name) ? `${prefix}"${version}"` : entry,
   );
   for (const [file, source] of Object.entries(sources)) fs.writeFileSync(path.join(root, file), source);
   console.log(`发布版本已同步为 ${version}。请先运行 npm run typecheck 与 npm run release:check，再提交、推送并由 GitHub Actions 完成回归和发布；本机不编译或构建，此命令只同步版本。`);

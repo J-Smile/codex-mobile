@@ -403,6 +403,19 @@ const historyCursor = ref<string | null>(null);
 const changedFileCount = ref<number>();
 const loadingHistory = ref(false);
 const historyError = ref('');
+const historyMode = ref<'initial' | 'scroll' | 'manual'>('initial');
+const historyButton = computed<string>(previous => {
+  // 重试期间保留原按钮，避免键盘焦点落到页面外。
+  if (loadingHistory.value) return previous ?? '';
+  if (historyError.value) return '重试加载';
+  return historyCursor.value && historyMode.value === 'manual' ? '加载更早的消息' : '';
+});
+const showHistorySpinner = ref(false);
+watch(loadingHistory, (loading, _, cleanup) => {
+  if (!loading) return;
+  const timer = setTimeout(() => { showHistorySpinner.value = true; }, 200);
+  cleanup(() => { clearTimeout(timer); showHistorySpinner.value = false; });
+}, { flush: 'sync' });
 let historyRequest: AbortController | undefined;
 type HistoryGap = { olderId: string; olderItemId?: string; newerId: string; prefixEndId?: string; cursor: string };
 let historyGap: HistoryGap | undefined;
@@ -540,7 +553,7 @@ const shell = ref<HTMLElement>();
 const scroller = ref<HTMLElement>();
 function focusAfterHistoryButton({ el, key }: VNode) {
   if (!historyRequest || key !== selectedId.value || view.value !== 'chat' || usagePresented.value || document.activeElement !== el) return;
-  // 末页移除按钮前交接焦点，补页后的阅读位置仍由原锚点恢复。
+  // 移除重试或手动加载按钮前回焦正文，补页后的阅读位置仍由原锚点恢复。
   scroller.value?.focus({ preventScroll: true });
 }
 const navigatorPanel = ref<InstanceType<typeof ConversationNavigator>>();
@@ -1751,6 +1764,7 @@ let historyAnchor: { place: ConversationReadingPlace; position: ReturnType<typeo
 let readingTimer: ReturnType<typeof setTimeout> | undefined;
 let followedScroll: ReturnType<typeof scrollPosition> | undefined;
 let readingScroll: { top: number; time: number } | undefined;
+let lastScrollTop = 0;
 
 function findConversation(onlyMine = false, trigger?: HTMLElement) {
   chatMenu.value = composerMenu.value = false;
@@ -1836,6 +1850,7 @@ function returnToReading(trigger?: HTMLElement) {
   stickToBottom.value = false;
   restoreReadingPlace(scroller.value, place, target);
   clearReadingHit(place.turnId);
+  lastScrollTop = scroller.value.scrollTop;
   onScroll();
   restoreReadingFocus(focusTarget);
 }
@@ -1975,6 +1990,13 @@ function scrollBottom(force = false) {
       // 浏览器会限制滚动落点，只需重读位置，正文高度沿用本帧测量。
       followedScroll = scrollPosition(element, scrollHeight);
       newOutput.value = false;
+      // 正文组件按需加载，首批可见消息挂载前不能把空容器当成短聊天。
+      // 首屏无法上翻时只自动补一页，避免折叠的工具记录接连拉取历史。
+      if (historyCursor.value && !historyGap && !historyRequest && !historyError.value && scrollHeight > 0) {
+        if (followedScroll.top > 1) historyMode.value = 'scroll';
+        else if (historyMode.value !== 'initial') historyMode.value = 'manual';
+        else if (element.querySelector('[data-history-turn]') || !turns.value.some(turn => turn.items.some(isVisibleConversationItem))) void loadOlder();
+      }
     } else {
       restoreHistoryAnchor();
       newOutput.value = canScrollDown(element);
@@ -1985,6 +2007,8 @@ function scrollBottom(force = false) {
 function onScroll() {
   const element = scroller.value;
   if (!element || view.value !== 'chat' || usagePresented.value) return;
+  const movingUp = element.scrollTop < lastScrollTop;
+  lastScrollTop = element.scrollTop;
   if (historyAnchor && (historyAnchor.pinned || element.clientWidth !== historyAnchor.place.width)) {
     if (!historyAnchor.pinned || Math.abs(element.scrollTop - historyAnchor.position.top) > 1) restoreHistoryAnchor();
     if (historyAnchor) return;
@@ -1996,6 +2020,8 @@ function onScroll() {
     followedScroll = scrollPosition(element, scrollHeight);
   } else if (!stickToBottom.value || userScrolledBack(element, scrollHeight)) {
     pauseFollowing();
+    if (movingUp && historyCursor.value && !historyGap && !historyError.value && !document.hidden
+      && element.scrollTop <= element.clientHeight) void loadOlder();
     return;
   }
   releaseHistoryAnchor();
@@ -2090,6 +2116,8 @@ function cancelHistoryLoad() {
 
 function cancelHistory() {
   cancelHistoryLoad();
+  historyMode.value = 'initial';
+  lastScrollTop = 0;
   document.removeEventListener('visibilitychange', resumeBottomScroll);
   followedScroll = undefined;
   readingScroll = undefined;
@@ -2376,14 +2404,19 @@ async function loadOlder() {
       } else {
         turns.value = mergeTurns(page.turns, turns.value);
         historyCursor.value = page.nextCursor;
+        historyMode.value = 'scroll';
       }
       reconcilePending(page);
-      // 最后一页连同加载按钮一起排版，避免下一帧移除按钮又改变读到的位置。
+      // 历史提示与新增正文一起排版，再恢复等待期间最后读到的位置。
       if (!gap || historyGap !== gap) loadingHistory.value = false;
       await nextTick();
       if (!relevant()) return;
       if (stickToBottom.value) scrollBottom();
-      else if (view.value === 'chat') restoreHistoryAnchor();
+      else if (view.value === 'chat' && !usagePresented.value) {
+        restoreHistoryAnchor();
+        // 补入的条目可能全部折叠，停在顶端时保留继续向前读取的入口。
+        if (!gap && historyCursor.value && scroller.value && scroller.value.scrollTop <= 1) historyMode.value = 'manual';
+      }
     } while (gap && historyGap === gap);
   } catch (failure) { if (relevant()) historyError.value = (failure as Error).message; }
   finally { if (historyRequest === controller) { historyRequest = undefined; loadingHistory.value = false; } }
@@ -3372,11 +3405,13 @@ onUnmounted(() => {
             </section>
           </Transition>
           <template v-if="!newChat">
-            <p v-if="historyError" class="error-text small" role="alert">历史消息加载失败。{{ historyError }}</p>
-            <button v-if="historyCursor || historyError || loadingHistory" :key="selectedId" type="button" class="older-button"
-              :aria-disabled="loadingHistory || undefined" :style="loadingHistory ? { cursor: 'default', opacity: 0.4 } : undefined"
-              @keydown.enter="$event.repeat && !$event.isComposing && $event.preventDefault()"
-              @keydown.space.stop @click="!loadingHistory && loadOlder()" @vue:before-unmount="focusAfterHistoryButton">{{ loadingHistory ? '加载中…' : historyError ? '重试加载历史消息' : '加载更早的消息' }}</button>
+            <div v-if="historyCursor || historyError || loadingHistory" class="history-status">
+              <span v-if="historyError" class="error-text" role="alert" :title="historyError">历史消息加载失败。{{ historyError }}</span>
+              <span v-if="showHistorySpinner" class="muted" role="status"><Loading class="is-spin" aria-hidden="true" /><span class="sr-only">正在加载更早的消息</span></span>
+              <button v-if="historyButton" :key="selectedId" type="button" class="older-button"
+                :aria-disabled="loadingHistory || undefined" @keydown.enter="$event.repeat && !$event.isComposing && $event.preventDefault()"
+                @keydown.space.stop @click="!loadingHistory && loadOlder()" @vue:before-unmount="focusAfterHistoryButton">{{ historyButton }}</button>
+            </div>
             <div v-if="(loadingInitial || streamStatus === 'connecting' || (streamStatus === 'disconnected' && !showDisconnect)) && !turns.length && !pendingBubbles.length" class="conversation-loading" role="status">
               <span class="sr-only">正在读取对话…</span>
               <div class="conversation-skeleton" aria-hidden="true"><span></span><span></span><span></span><span></span></div>

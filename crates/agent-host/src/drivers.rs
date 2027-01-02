@@ -200,7 +200,10 @@ mod tests {
             assert_eq!(protocol.as_str().parse::<Protocol>(), Ok(protocol));
             assert_eq!(protocol.to_string(), protocol.as_str());
         }
-        assert_eq!("nope".parse::<Protocol>(), Err(UnknownProtocol("nope".into())));
+        assert_eq!(
+            "nope".parse::<Protocol>(),
+            Err(UnknownProtocol("nope".into()))
+        );
     }
 
     #[test]
@@ -221,7 +224,11 @@ mod tests {
         );
         for protocol in Protocol::ALL {
             if !matches!(protocol, Protocol::CodexAppServer | Protocol::ClaudeSdk) {
-                assert_eq!(default_driver(protocol).reads(), DirectReads::NONE, "{protocol}");
+                assert_eq!(
+                    default_driver(protocol).reads(),
+                    DirectReads::NONE,
+                    "{protocol}"
+                );
             }
         }
     }
@@ -252,7 +259,10 @@ mod tests {
         let def = &agents::opencode();
         let mut held = rule("*");
         held.fallback = Some(">=2.3.2 <2.3.4".into());
-        assert_eq!(preferred_protocol(def, Some("2.3.3"), Some(&held), None), None);
+        assert_eq!(
+            preferred_protocol(def, Some("2.3.3"), Some(&held), None),
+            None
+        );
         assert_eq!(
             preferred_protocol(def, Some("2.3.4"), Some(&held), None),
             Some(Protocol::OpencodeServer)
@@ -264,18 +274,30 @@ mod tests {
             preferred_protocol(def, Some("3.0.1"), Some(&past), None),
             Some(Protocol::OpencodeServer)
         );
-        assert_eq!(preferred_protocol(def, Some("3.0.2"), Some(&past), None), None);
-        assert_eq!(preferred_protocol(def, Some("3.0.0"), Some(&past), None), Some(Protocol::OpencodeServer));
+        assert_eq!(
+            preferred_protocol(def, Some("3.0.2"), Some(&past), None),
+            None
+        );
+        assert_eq!(
+            preferred_protocol(def, Some("3.0.0"), Some(&past), None),
+            Some(Protocol::OpencodeServer)
+        );
 
         let mut both = past.clone();
         both.fallback = Some("3.0.1".into());
-        assert_eq!(preferred_protocol(def, Some("3.0.1"), Some(&both), None), None);
+        assert_eq!(
+            preferred_protocol(def, Some("3.0.1"), Some(&both), None),
+            None
+        );
     }
 
     #[test]
     fn failed_version_falls_back() {
         let def = &agents::opencode();
-        assert_eq!(preferred_protocol(def, Some("2.3.2"), None, Some("2.3.2")), None);
+        assert_eq!(
+            preferred_protocol(def, Some("2.3.2"), None, Some("2.3.2")),
+            None
+        );
         assert_eq!(
             preferred_protocol(def, Some("2.3.3"), None, Some("2.3.2")),
             Some(Protocol::OpencodeServer)
@@ -318,7 +340,10 @@ mod tests {
             preferred_protocol(&def, Some("3.0.0-rc.1"), None, None),
             Some(Protocol::OpencodeServer)
         );
-        assert_eq!(preferred_protocol(&def, Some("2.3.2-rc.1"), None, None), None);
+        assert_eq!(
+            preferred_protocol(&def, Some("2.3.2-rc.1"), None, None),
+            None
+        );
         assert_eq!(
             preferred_protocol(&def, Some("2.3.3-rc.1"), None, None),
             Some(Protocol::OpencodeServer)
@@ -329,14 +354,17 @@ mod tests {
     fn protocol_and_driver_resolution_order() {
         let def = agents::opencode();
         assert_eq!(protocol_for(&def, None, None), Protocol::Acp);
-        assert_eq!(default_driver(Protocol::Acp).is_process(), true);
+        assert!(default_driver(Protocol::Acp).is_process());
         assert!(driver_of(&def, None, None).is_process());
 
         let mut overrides = DriverOverrides::default();
         overrides
             .protocols
             .insert("opencode".into(), Protocol::OpencodeServer);
-        assert_eq!(protocol_for(&def, Some(&overrides), None), Protocol::OpencodeServer);
+        assert_eq!(
+            protocol_for(&def, Some(&overrides), None),
+            Protocol::OpencodeServer
+        );
         assert!(driver_of(&def, Some(&overrides), None).is_hosted());
 
         // 调用方指定的协议压在覆盖之上。
@@ -348,9 +376,10 @@ mod tests {
 
         // 覆盖驱动优先于协议默认驱动。
         let mut drivers = DriverOverrides::default();
-        drivers
-            .drivers
-            .insert(Protocol::Acp, Driver::hosted_with_reads(DirectReads::new(true, false, false)));
+        drivers.drivers.insert(
+            Protocol::Acp,
+            Driver::hosted_with_reads(DirectReads::new(true, false, false)),
+        );
         assert!(driver_of(&def, Some(&drivers), None).is_hosted());
         assert_eq!(
             driver_of(&def, Some(&drivers), None).reads(),
@@ -365,11 +394,11 @@ mod tests {
             select_protocol(&def, None, None, Some("2.4.0"), None, None),
             Some(Protocol::OpencodeServer)
         );
-        assert_eq!(select_protocol(&def, None, None, Some("2.0.0"), None, None), None);
         assert_eq!(
-            select_protocol(&def, None, None, None, None, None),
+            select_protocol(&def, None, None, Some("2.0.0"), None, None),
             None
         );
+        assert_eq!(select_protocol(&def, None, None, None, None, None), None);
         assert_eq!(
             select_protocol(&def, None, Some(Protocol::Acp), Some("2.4.0"), None, None),
             Some(Protocol::Acp)

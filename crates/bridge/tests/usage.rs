@@ -546,18 +546,27 @@ async fn usage_cost_estimates_follow_selected_scope_and_leave_unpriced_tokens_un
             .unwrap_or_else(|| panic!("缺少模型 {name}"))
     };
     let priced = by_name("openai/GPT-5-2-Codex[high]");
-    assert_eq!(priced["model"], "openai/GPT-5-2-Codex[high]", "原始模型名不改写");
+    assert_eq!(
+        priced["model"], "openai/GPT-5-2-Codex[high]",
+        "原始模型名不改写"
+    );
     assert_eq!(priced["figures"]["cost"], 2.52);
     assert_eq!(priced["figures"]["cacheSaved"], 0.63);
     assert_eq!(priced["figures"]["pricedEvents"], 1);
     assert_eq!(priced["figures"]["unpricedTokens"], 0);
     let mystery = by_name("Mystery-Model");
-    assert!(mystery["figures"]["cost"].is_null(), "未列出的模型不显示零费用");
+    assert!(
+        mystery["figures"]["cost"].is_null(),
+        "未列出的模型不显示零费用"
+    );
     assert!(mystery["figures"]["cacheSaved"].is_null());
     assert_eq!(mystery["figures"]["pricedEvents"], 0);
     assert_eq!(mystery["figures"]["unpricedTokens"], 15);
     let partial = by_name("gpt-5");
-    assert!(partial["figures"]["cost"].is_null(), "缺少缓存字段的记录不估算");
+    assert!(
+        partial["figures"]["cost"].is_null(),
+        "缺少缓存字段的记录不估算"
+    );
     assert_eq!(partial["figures"]["unpricedTokens"], 120);
 
     let hours = overview["hours"].as_array().unwrap();
@@ -566,10 +575,7 @@ async fn usage_cost_estimates_follow_selected_scope_and_leave_unpriced_tokens_un
         assert_eq!(item["hour"], index);
     }
     let hour_total = |target: u64| {
-        hours
-            .iter()
-            .find(|item| item["hour"] == target)
-            .unwrap()["tokens"]
+        hours.iter().find(|item| item["hour"] == target).unwrap()["tokens"]
             .as_u64()
             .unwrap()
     };
@@ -613,7 +619,12 @@ async fn usage_cost_estimates_follow_selected_scope_and_leave_unpriced_tokens_un
 #[tokio::test]
 async fn usage_model_normalization_matches_priced_variants_without_rewriting_source_names() {
     let f = fixture();
-    let variants = ["gpt-5-2", "gpt-5.2 (xhigh)", "anthropic/gpt-5.2-20260301", "gpt-9-unknown"];
+    let variants = [
+        "gpt-5-2",
+        "gpt-5.2 (xhigh)",
+        "anthropic/gpt-5.2-20260301",
+        "gpt-9-unknown",
+    ];
     let mut values = vec![meta("V")];
     for (index, model) in variants.iter().enumerate() {
         values.push(context(&format!("v-{index}"), model));

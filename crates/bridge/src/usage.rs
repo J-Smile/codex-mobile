@@ -148,13 +148,9 @@ fn strip_date_suffix(model: &str) -> String {
         if bytes[start - 1] == b'-'
             && bytes[start..start + 4].iter().all(u8::is_ascii_digit)
             && bytes[start + 4] == b'-'
-            && bytes[start + 5..start + 7]
-                .iter()
-                .all(u8::is_ascii_digit)
+            && bytes[start + 5..start + 7].iter().all(u8::is_ascii_digit)
             && bytes[start + 7] == b'-'
-            && bytes[start + 8..start + 10]
-                .iter()
-                .all(u8::is_ascii_digit)
+            && bytes[start + 8..start + 10].iter().all(u8::is_ascii_digit)
         {
             return model[..start - 1].to_string();
         }
@@ -173,7 +169,10 @@ fn normalize_model(name: &str) -> String {
         }
         model = next;
     }
-    let mut parts = model.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>();
+    let mut parts = model
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
     if parts.len() > 1 && parts.last().is_some_and(|last| EFFORTS.contains(last)) {
         parts.pop();
     }
@@ -267,10 +266,7 @@ fn event_cost(model: Option<&str>, counts: &MetricCounts) -> Option<(f64, f64)> 
     let read = cached.max(0) as f64;
     let write = written.max(0) as f64;
     let fresh = (input - cached - written).max(0) as f64;
-    let cost = (fresh * price[0]
-        + output as f64 * price[1]
-        + read * price[2]
-        + write * price[3])
+    let cost = (fresh * price[0] + output as f64 * price[1] + read * price[2] + write * price[3])
         / 1_000_000.0;
     let saved = read * (price[0] - price[2]).max(0.0) / 1_000_000.0;
     Some((cost, saved))
@@ -1341,11 +1337,7 @@ impl Snapshot {
                 .entry(event.model.clone())
                 .or_default()
                 .add(priced, tokens);
-            hours[event
-                .instant
-                .with_timezone(&query.zone)
-                .hour()
-                .min(23) as usize] += tokens;
+            hours[event.instant.with_timezone(&query.zone).hour().min(23) as usize] += tokens;
             add_metrics(
                 models.entry(event.model.as_deref()).or_insert(ZERO_METRICS),
                 counts,

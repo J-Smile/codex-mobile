@@ -847,7 +847,7 @@ const forcedColors = matchMedia('(forced-colors: active)');
 function captionColors() {
   if (forcedColors.matches) return null;
   const style = getComputedStyle(document.documentElement);
-  // 将 Radix 在广色域屏幕上使用的 Display P3 颜色也转换为 Windows 所需的 sRGB。
+  // 原生窗口使用 sRGB，广色域屏幕上的 Radix Display P3 配色也在这里转换。
   const ctx = document.createElement('canvas').getContext('2d');
   if (!ctx) return null;
   return [style.getPropertyValue('--sidebar').trim(), style.color].map(color => {

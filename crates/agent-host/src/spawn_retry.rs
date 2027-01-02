@@ -280,7 +280,7 @@ mod tests {
 
     fn busy() -> io::Error {
         // 没有系统错误码、只有消息，按消息匹配。
-        io::Error::new(io::ErrorKind::Other, "spawn helper EBUSY")
+        io::Error::other("spawn helper EBUSY")
     }
 
     #[test]
@@ -301,22 +301,29 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            assert_eq!(transient_spawn_busy_code(&io::Error::from_raw_os_error(32)), Some("EBUSY"));
-            assert_eq!(transient_spawn_busy_code(&io::Error::from_raw_os_error(2)), None);
+            assert_eq!(
+                transient_spawn_busy_code(&io::Error::from_raw_os_error(32)),
+                Some("EBUSY")
+            );
+            assert_eq!(
+                transient_spawn_busy_code(&io::Error::from_raw_os_error(2)),
+                None
+            );
         }
     }
 
     #[test]
     fn explicit_code_never_falls_back_to_message() {
-        // 有系统错误码且不是忙错误时，即使消息里写着 spawn EBUSY 也不重试。
-        let error = io::Error::new(io::ErrorKind::Other, "spawn EBUSY");
-        // `io::Error::new` 没有系统错误码，会走消息匹配。
+        // 仅有消息时按消息判断，错误链中的明确系统码优先。
+        let error = io::Error::other("spawn EBUSY");
         assert_eq!(transient_spawn_busy_code(&error), Some("EBUSY"));
 
         #[cfg(unix)]
         {
-            let custom = io::Error::new(io::Error::from_raw_os_error(libc::ENOENT), "spawn EBUSY");
-            // 用 source 携带系统错误码时，raw_os_error 是 None，但链上有显式码。
+            #[derive(Debug, thiserror::Error)]
+            #[error("spawn EBUSY")]
+            struct SpawnFailure(#[source] io::Error);
+            let custom = io::Error::other(SpawnFailure(io::Error::from_raw_os_error(libc::ENOENT)));
             assert_eq!(transient_spawn_busy_code(&custom), None);
         }
     }
@@ -327,10 +334,22 @@ mod tests {
         assert_eq!(message_error_code("Failed to spawn EBUSY"), Some("EBUSY"));
         assert_eq!(message_error_code("EBUSY while reading"), None);
         assert_eq!(message_error_code("spawn codex ENOENT"), None);
-        assert_eq!(transient_spawn_busy_failure_code(Some("EBUSY"), None), Some("EBUSY"));
-        assert_eq!(transient_spawn_busy_failure_code(Some("ETXTBSY"), Some("x")), Some("ETXTBSY"));
-        assert_eq!(transient_spawn_busy_failure_code(Some("ENOENT"), Some("spawn EBUSY")), None);
-        assert_eq!(transient_spawn_busy_failure_code(None, Some("spawn EBUSY")), Some("EBUSY"));
+        assert_eq!(
+            transient_spawn_busy_failure_code(Some("EBUSY"), None),
+            Some("EBUSY")
+        );
+        assert_eq!(
+            transient_spawn_busy_failure_code(Some("ETXTBSY"), Some("x")),
+            Some("ETXTBSY")
+        );
+        assert_eq!(
+            transient_spawn_busy_failure_code(Some("ENOENT"), Some("spawn EBUSY")),
+            None
+        );
+        assert_eq!(
+            transient_spawn_busy_failure_code(None, Some("spawn EBUSY")),
+            Some("EBUSY")
+        );
         assert_eq!(transient_spawn_busy_failure_code(None, None), None);
     }
 
@@ -414,7 +433,12 @@ mod tests {
         let error = retry_transient_spawn_busy::<(), _, _, _>(
             || {
                 calls.fetch_add(1, Ordering::SeqCst);
-                async { Err(io::Error::new(io::ErrorKind::NotFound, "spawn codex ENOENT")) }
+                async {
+                    Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "spawn codex ENOENT",
+                    ))
+                }
             },
             &[0, 0],
             &abort,

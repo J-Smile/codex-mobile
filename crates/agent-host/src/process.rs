@@ -295,9 +295,7 @@ impl SpawnedAgent {
         {
             let _ = run_taskkill(pid).await;
         }
-        let _ = self
-            .wait_exit_within(QUIT_KILL_WAIT_MS)
-            .await;
+        let _ = self.wait_exit_within(QUIT_KILL_WAIT_MS).await;
     }
 
     #[cfg(unix)]
@@ -530,7 +528,9 @@ mod tests {
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let collected = lines.clone();
         let options = SpawnOptions {
-            stderr: Some(Arc::new(move |line| collected.lock().unwrap().push(line.to_owned()))),
+            stderr: Some(Arc::new(move |line| {
+                collected.lock().unwrap().push(line.to_owned())
+            })),
             ..SpawnOptions::default()
         };
         let spec = shell("echo warn-one 1>&2 & echo warn-two 1>&2");
@@ -544,7 +544,10 @@ mod tests {
             let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
         }
         let lines = lines.lock().unwrap();
-        assert!(lines.iter().any(|line| line.contains("warn-one")), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("warn-one")),
+            "{lines:?}"
+        );
     }
 
     #[tokio::test]
@@ -618,13 +621,9 @@ mod tests {
     async fn spawn_with_retry_reports_missing_program() {
         let spec = CommandSpec::new("definitely-missing-agent-host-program").arg("--version");
         let abort = AbortHandle::new();
-        let error = spawn_with_retry(
-            &spec,
-            SpawnOptions::default(),
-            &[0, 0],
-            &abort,
-            |_| panic!("not a busy error"),
-        )
+        let error = spawn_with_retry(&spec, SpawnOptions::default(), &[0, 0], &abort, |_| {
+            panic!("not a busy error")
+        })
         .await
         .unwrap_err();
         assert!(matches!(error, SpawnRetryError::Spawn(_)));
@@ -658,14 +657,12 @@ mod tests {
     async fn spec_env_and_cwd_are_applied() {
         let dir = tempfile::tempdir().unwrap();
         #[cfg(windows)]
-        let spec = CommandSpec::new("cmd").args(["/C", "echo %AGENT_HOST_TEST_VAR%| findstr /C:set-by-option >NUL & cd"]);
+        let spec = shell("echo %AGENT_HOST_TEST_VAR%& cd");
         #[cfg(unix)]
-        let spec = CommandSpec::new("sh").args(["-c", "test \"$AGENT_HOST_TEST_VAR\" = set-by-option && pwd"]);
+        let spec = shell("echo \"$AGENT_HOST_TEST_VAR\" && pwd");
         let spec = spec.env("AGENT_HOST_TEST_VAR", "from-spec");
         let options = SpawnOptions {
-            env: vec![
-                ("AGENT_HOST_TEST_VAR".into(), "from-option".into()),
-            ],
+            env: vec![("AGENT_HOST_TEST_VAR".into(), "from-option".into())],
             cwd: Some(dir.path().to_path_buf()),
             ..SpawnOptions::default()
         };
@@ -676,9 +673,18 @@ mod tests {
         let info = tokio::time::timeout(Duration::from_secs(10), agent.wait_exit())
             .await
             .unwrap();
-        // 命令自带的变量覆盖调用方的。
         assert_eq!(info.code, Some(0), "stdout: {text:?}");
-        let expected = dir.path().file_name().unwrap().to_string_lossy().to_string();
-        assert!(text.to_lowercase().contains(&expected.to_lowercase()), "{text:?}");
+        // 命令自带的变量覆盖调用方的。
+        assert_eq!(text.lines().next(), Some("from-spec"));
+        let expected = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            text.to_lowercase().contains(&expected.to_lowercase()),
+            "{text:?}"
+        );
     }
 }

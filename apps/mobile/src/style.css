@@ -416,7 +416,11 @@ pre.file-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .working-indicator-enter-active, .working-indicator-leave-active { transition: opacity 180ms ease, transform 220ms var(--motion-ease); }
 .working-indicator-enter-from { opacity: 0; transform: translateY(6px); }
 .working-indicator-leave-to { opacity: 0; transform: translateY(-4px); }
-.older-button { display: block; margin: 0 auto 16px; border: 0; border-radius: 12px; color: var(--signal); background: var(--signal-soft); min-height: 44px; padding: 7px 14px; font-size: 13px; }
+.history-status { display: flex; align-items: center; justify-content: center; gap: 8px; height: 44px; margin-top: calc(-12px - var(--conversation-inset-start)); }
+.history-status .error-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-status [role="status"] { display: flex; }
+.older-button { flex: none; border: 0; border-radius: 12px; color: var(--signal); background: transparent; min-height: 44px; padding: 7px 10px; font-size: 13px; }
+.older-button[aria-disabled] { cursor: default; opacity: .4; }
 .conversation-empty-layout { min-height: 100%; display: flex; flex-direction: column; justify-content: center; }
 .conversation-empty, .new-chat-intro { align-self: center; width: min(100%, 340px); padding: 16px 0 22px; }
 :is(.new-chat-intro, .conversation-empty) .workspace-symbol { width: 52px; height: 52px; border-radius: 17px; }

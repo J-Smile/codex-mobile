@@ -330,11 +330,18 @@ mod tests {
 
     #[test]
     fn document_shape_errors_have_exact_reasons() {
-        assert_eq!(read_document(&json!([])).unwrap_err(), "it is not an object");
-        assert_eq!(read_document(&json!("x")).unwrap_err(), "it is not an object");
+        assert_eq!(
+            read_document(&json!([])).unwrap_err(),
+            "it is not an object"
+        );
+        assert_eq!(
+            read_document(&json!("x")).unwrap_err(),
+            "it is not an object"
+        );
         for sequence in [json!(0), json!(-1), json!(1.5), json!("1"), json!(null)] {
             assert_eq!(
-                read_document(&json!({ "sequence": sequence, "updatedAt": "x", "harnesses": {} })).unwrap_err(),
+                read_document(&json!({ "sequence": sequence, "updatedAt": "x", "harnesses": {} }))
+                    .unwrap_err(),
                 "its sequence is not a positive integer"
             );
         }
@@ -355,7 +362,8 @@ mod tests {
             "it has no harnesses"
         );
         assert_eq!(
-            read_document(&json!({ "sequence": 1, "updatedAt": "x", "harnesses": [] })).unwrap_err(),
+            read_document(&json!({ "sequence": 1, "updatedAt": "x", "harnesses": [] }))
+                .unwrap_err(),
             "it has no harnesses"
         );
     }
@@ -401,7 +409,11 @@ mod tests {
             }
         }))
         .unwrap();
-        assert!(read.harnesses.is_empty(), "left over: {:?}", read.harnesses.keys().collect::<Vec<_>>());
+        assert!(
+            read.harnesses.is_empty(),
+            "left over: {:?}",
+            read.harnesses.keys().collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -434,7 +446,14 @@ mod tests {
         for key in ["linux-x64", "darwin-arm64", "win32-x86_64", "a-b", "1-2"] {
             assert!(is_archive_key(key), "{key}");
         }
-        for key in ["linux", "LINUX-x64", "linux-x64-extra", "-x64", "linux-", "a__b-c"] {
+        for key in [
+            "linux",
+            "LINUX-x64",
+            "linux-x64-extra",
+            "-x64",
+            "linux-",
+            "a__b-c",
+        ] {
             // `linux__` has no dash; "a__b-c" splits into platform "a__b" which has underscores.
             assert!(!is_archive_key(key), "{key}");
         }
@@ -448,7 +467,9 @@ mod tests {
         assert_eq!(parse_document(&big).unwrap_err(), "it is too long");
         let exact = format!("{}{}", "{", " ".repeat(MAX_BODY - 1));
         assert_eq!(parse_document(&exact).unwrap_err(), "it is not JSON");
-        let ok = parse_document(r#"{"sequence":1,"updatedAt":"x","harnesses":{"a":[{"kettu":"*"}]}}"#).unwrap();
+        let ok =
+            parse_document(r#"{"sequence":1,"updatedAt":"x","harnesses":{"a":[{"kettu":"*"}]}}"#)
+                .unwrap();
         assert_eq!(ok.sequence, 1);
     }
 

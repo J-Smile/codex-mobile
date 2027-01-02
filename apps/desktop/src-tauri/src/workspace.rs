@@ -85,12 +85,26 @@ pub(crate) fn set_workspace_theme(
     if let Some(window) = app.get_window("main") {
         set_caption_colors(&window, caption);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = caption;
     for label in WORKSPACES {
         if let Some(view) = app.get_webview(label) {
             view.eval(theme_script(theme)).map_err(window_error)?;
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(window) = app.get_window("main") {
+        // 透明标题栏透出窗口底色，标题文字由 macOS 根据原生外观绘制。
+        let appearance = match theme {
+            WorkspaceTheme::Dark => Some(tauri::Theme::Dark),
+            WorkspaceTheme::Light | WorkspaceTheme::Dopamine => Some(tauri::Theme::Light),
+            WorkspaceTheme::System => None,
+        };
+        let background = caption.map(|[[r, g, b], _]| tauri::window::Color(r, g, b, 255));
+        window
+            .set_theme(appearance)
+            .and_then(|_| window.set_background_color(background))
+            .map_err(|error| BridgeError::unavailable(format!("无法同步窗口外观。{error}")))?;
     }
     Ok(())
 }

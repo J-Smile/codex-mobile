@@ -78,7 +78,7 @@ fn parse_alternative(text: &str) -> Option<Vec<Comp>> {
     if tokens.is_empty() {
         return Some(Vec::new());
     }
-    if tokens.iter().any(|t| *t == "-") {
+    if tokens.contains(&"-") {
         if tokens.len() != 3 || tokens[1] != "-" {
             return None;
         }
@@ -360,11 +360,7 @@ fn hyphen_range(lower: &str, upper: &str) -> Option<Vec<Comp>> {
         let bound = if low.is_full() && low.pre.is_some() {
             full_version(&low)?
         } else {
-            pre_zero(
-                low.major?,
-                low.minor.unwrap_or(0),
-                low.patch.unwrap_or(0),
-            )
+            pre_zero(low.major?, low.minor.unwrap_or(0), low.patch.unwrap_or(0))
         };
         comparators.push(Comp::new(Op::Gte, bound));
     }
@@ -582,7 +578,10 @@ mod tests {
             "1.2.3 - 2.3.4 - 5.6.7",
             "1.*.3",
         ] {
-            assert!(!satisfies("1.2.3", range), "range {range:?} must be invalid");
+            assert!(
+                !satisfies("1.2.3", range),
+                "range {range:?} must be invalid"
+            );
             assert!(!is_range_string(range), "range {range:?} must be invalid");
         }
         for range in [
@@ -625,12 +624,15 @@ mod tests {
             "1.2.3-alpha_1",
         ] {
             let value = if bad == "1.2.3" { "1.2.3+build" } else { bad };
-            assert!(!is_version_string(value), "{value:?} should not be canonical");
+            assert!(
+                !is_version_string(value),
+                "{value:?} should not be canonical"
+            );
         }
         assert!(!is_version_string("v1.2.3"));
         assert!(!is_version_string("=1.2.3"));
         assert!(!is_version_string(" 1.2.3"));
         assert!(!is_version_string("1.2.3-alpha+b"));
-        assert!(is_version_string(&"1".repeat(129)) == false);
+        assert!(!is_version_string(&"1".repeat(129)));
     }
 }

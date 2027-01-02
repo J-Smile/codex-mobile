@@ -550,8 +550,10 @@ try {
     await context.close();
     catalogEnabled = false;
   }
-  for (const viewport of [{ width: 402, height: 874 }, { width: 1280, height: 900 }]) {
-    const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
+  for (const viewport of [{ width: 402, height: 874 }, { width: 874, height: 402 }, { width: 1280, height: 900 }, { width: 1440, height: 900 }]) {
+    const mobile = viewport.width < 1000, native = viewport.width === 1440;
+    const context = await browser.newContext({ viewport, serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile,
+      colorScheme: viewport.width === 402 ? 'dark' : 'light', reducedMotion: native ? 'reduce' : 'no-preference' });
     const page = await context.newPage(); await emulateDesktopHost(page);
     page.on('pageerror', error => errors.push(error.message));
     const items = Array.from({ length: 80 }, (_, index) => ({ id: 'window-' + index, type: 'agentMessage', text: `窗口消息 ${index}。` }));
@@ -561,40 +563,72 @@ try {
     turns = [{ id: 'window-turn', status: 'inProgress', itemsPartial: true, items: items.slice(41) }];
     nextCursor = 'before-41';
     historyPage = { thread, turns: [{ ...turns[0], items: items.slice(0, 40) }], nextCursor: null };
-    await page.goto(origin + '/?thread=' + thread.id);
-    await page.locator('#md-window-79').waitFor();
-    assert.equal(await page.locator('#md-window-0').count(), 0);
-    assert.equal(await page.locator('#md-window-40').count(), 0);
-    const historyRoute = Promise.withResolvers(), detailRoute = Promise.withResolvers();
+    const failedRoute = Promise.withResolvers(), historyRoute = Promise.withResolvers(), detailRoute = Promise.withResolvers();
     const historyCursors = [];
     await page.route(/\/history\?/, route => {
       historyCursors.push(new URL(route.request().url()).searchParams.get('cursor'));
       if (historyCursors.length === 1) return route.fulfill({ json: {
         thread, turns: [{ ...turns[0], items: [items[40]] }], nextCursor: 'before-40',
       } });
-      if (historyCursors.length === 2) return route.fulfill({ status: 503, json: { message: '历史暂不可用' } });
+      if (historyCursors.length === 2) return failedRoute.resolve(route);
+      if (historyCursors.length === 3) return route.fulfill({ status: 503, json: { message: '暂时无法重试' } });
       historyRoute.resolve(route);
     });
     await page.route(/\/item\?itemId=window-39&/, route => detailRoute.resolve(route), { times: 1 });
-    const older = page.locator('.older-button');
+    await page.goto(origin + '/?thread=' + thread.id + (native ? '&client=native' : ''));
+    await page.locator('#md-window-79').waitFor();
+    assert.equal(await page.locator('html[data-desktop-client]').count(), Number(native));
+    await page.waitForFunction(() => {
+      const list = document.querySelector('.conversation-scroll');
+      return list.scrollTop > list.clientHeight && list.scrollHeight - list.scrollTop - list.clientHeight <= 1;
+    });
+    await nextFrame(page);
+    const list = page.locator('.conversation-scroll');
+    const status = list.locator('.history-status');
+    assert.equal(await status.locator('button').count(), 0);
+    assert.equal(await page.locator('#md-window-0').count(), 0);
+    assert.equal(await page.locator('#md-window-40').count(), 0);
+    await list.evaluate(el => { el.scrollTop = el.clientHeight + 24; });
+    await nextFrame(page);
+    assert.deepEqual(historyCursors, [], '打开聊天和一屏外的上翻不预读');
+    await list.evaluate(el => { el.scrollTop = el.clientHeight - 24; });
+    await page.locator('#md-window-40').waitFor();
+    await nextFrame(page);
+    assert.deepEqual(historyCursors, ['before-41'], '预读后等待下一次上翻');
+    assert.equal(await status.locator('button, [role="status"]').count(), 0);
+    await list.evaluate(el => { el.scrollTop = 0; });
+    const firstRowTop = () => page.locator('#md-window-40').evaluate(row => row.getBoundingClientRect().top);
+    const originalTop = await firstRowTop();
+    await status.getByRole('status').waitFor();
+    assert.equal(await status.locator('button').count(), 0, '自动请求期间只显示加载提示');
+    assert.equal(await status.locator('.is-spin').evaluate(el => getComputedStyle(el).animationName), native ? 'none' : 'spin');
+    await page.screenshot({ path: path.join(output, `history-loading-${viewport.width}.png`) });
+    await (await failedRoute.promise).fulfill({ status: 503, json: { message: '历史暂不可用' } });
+    const older = status.getByRole('button', { name: '重试加载', exact: true });
+    await older.waitFor();
+    assert.match(await status.getByRole('alert').innerText(), /历史暂不可用/);
+    assert.equal(await firstRowTop(), originalTop, '加载失败时不挤动正文');
+    await list.evaluate(el => { el.scrollTop = 36; });
+    await nextFrame(page);
+    await list.evaluate(el => { el.scrollTop = 0; });
+    await nextFrame(page);
+    assert.deepEqual(historyCursors, ['before-41', 'before-40'], '失败后继续上翻不自动重试');
+    await page.screenshot({ path: path.join(output, `history-retry-${viewport.width}.png`) });
     await older.focus();
     await page.keyboard.down('Enter');
-    await page.locator('#md-window-40').waitFor();
+    await status.getByRole('alert').filter({ hasText: '暂时无法重试' }).waitFor();
     await page.keyboard.down('Enter');
     await page.keyboard.up('Enter');
-    assert.ok(await older.evaluate(button => button === document.activeElement && button.textContent === '加载更早的消息'), '补页后按住 Enter 不继续加载');
-    assert.deepEqual(historyCursors, ['before-41']);
-    await page.keyboard.down('Enter');
-    await page.getByRole('button', { name: '重试加载历史消息', exact: true }).waitFor();
-    await page.keyboard.down('Enter');
-    await page.keyboard.up('Enter');
-    assert.deepEqual(historyCursors, ['before-41', 'before-40'], '失败后按住 Enter 不自动重试');
+    assert.deepEqual(historyCursors, ['before-41', 'before-40', 'before-40'], '按住 Enter 不连续重试');
     assert.ok(await older.evaluate(button => button === document.activeElement && !button.hasAttribute('aria-disabled')), '失败后原位重试');
-    await page.keyboard.press('Space');
-    await page.getByRole('button', { name: '加载中…', exact: true }).waitFor();
-    assert.ok(await older.evaluate(button => button === document.activeElement && button.getAttribute('aria-disabled') === 'true'));
-    await page.keyboard.press('Enter');
-    await older.click({ force: true });
+    if (mobile) await older.tap();
+    else await page.keyboard.press('Space');
+    await status.getByRole('status').waitFor();
+    assert.equal(await firstRowTop(), originalTop, '重试中出现转圈不移动正文');
+    assert.equal(await older.getAttribute('aria-disabled'), 'true');
+    if (!mobile) assert.ok(await older.evaluate(button => button === document.activeElement), '键盘重试保留按钮焦点');
+    await older.press('Enter');
+    await older.evaluate(button => button.click());
     const suffix = '\n\n' + '请求历史期间仍在输出。\n\n'.repeat(16) + '尾部已增长';
     stream.write('event: update\ndata: ' + JSON.stringify({ connection: 'live',
       textAppends: [{ turnId: 'window-turn', itemId: items[79].id, offset: items[79].text.length, text: suffix }] }) + '\n\n');
@@ -620,11 +654,11 @@ try {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const afterDetails = await readingOffset();
     assert.ok(Math.abs(afterDetails - beforePage) <= 2, '较早消息异步完成排版后仍保持同一行的偏移');
-    assert.deepEqual(historyCursors, ['before-41', 'before-40', 'before-40'], '在途键盘和点击操作不能再次请求历史');
+    assert.deepEqual(historyCursors, ['before-41', 'before-40', 'before-40', 'before-40'], '在途键盘和点击操作不能再次请求历史');
+    assert.equal(await status.count(), 0, '读到最早一页时不保留提示或空行');
     if (viewport.width === 402) {
       assert.ok(await input.evaluate(el => el === document.activeElement), '等待期间移到输入框后不抢回焦点');
     } else {
-      const list = page.locator('.conversation-scroll');
       assert.ok(await list.evaluate(el => el === document.activeElement), '末页移除按钮后正文接住焦点');
       const top = await list.evaluate(el => el.scrollTop);
       await page.keyboard.press('PageUp');
@@ -640,7 +674,7 @@ try {
     assert.equal(await input.innerText(), '翻页后保留的草稿');
     assert.equal(await page.getByRole('button', { name: '加载更早的消息', exact: true }).count(), 0);
     await page.screenshot({ path: path.join(output, `item-window-${viewport.width}.png`) });
-    results.push({ feature: 'item-window-history-and-live-completion', viewport, items: items.length, beforePage, afterPage, afterDetails, passed: true });
+    results.push({ feature: 'item-window-history-and-live-completion', viewport, native, items: items.length, beforePage, afterPage, afterDetails, passed: true });
     await context.close();
     nextCursor = null; historyPage = undefined;
   }

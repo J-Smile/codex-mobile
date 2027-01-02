@@ -25,7 +25,7 @@ export async function request<T>(url: string, options: RequestOptions = {}, read
     timedOut = true;
     controller.abort();
   }, timeoutMs);
-  try {=【
+  try {
     let response: Response;
     try {
       response = await desktopFetch(url, { ...init, credentials: 'same-origin', headers, signal: controller.signal });

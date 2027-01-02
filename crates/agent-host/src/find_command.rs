@@ -168,7 +168,12 @@ pub fn candidate_names(command: &str, env: &Env, platform: Platform) -> Vec<Stri
 
 /// `command` 能解析到的全部文件，按 shell 尝试的顺序排列：每个 PATH 目录只取它最先运行的那个，
 /// 重复列出的目录只出现一次。
-pub fn find_commands<F>(command: &str, platform: Platform, env: &Env, is_executable: F) -> Vec<String>
+pub fn find_commands<F>(
+    command: &str,
+    platform: Platform,
+    env: &Env,
+    is_executable: F,
+) -> Vec<String>
 where
     F: Fn(&str) -> bool,
 {
@@ -209,7 +214,12 @@ where
 }
 
 /// `command` 解析到的第一个文件；当前目录从不搜索。
-pub fn find_command<F>(command: &str, platform: Platform, env: &Env, is_executable: F) -> Option<String>
+pub fn find_command<F>(
+    command: &str,
+    platform: Platform,
+    env: &Env,
+    is_executable: F,
+) -> Option<String>
 where
     F: Fn(&str) -> bool,
 {
@@ -273,8 +283,14 @@ mod tests {
     #[test]
     fn env_lookup_and_delete() {
         let mut windows = make_env(&[("Path", "C:\\Windows"), ("pathext", ".EXE")]);
-        assert_eq!(get_env(&windows, "PATH", Platform::Windows), Some("C:\\Windows"));
-        assert_eq!(get_env(&windows, "PATHEXT", Platform::Windows), Some(".EXE"));
+        assert_eq!(
+            get_env(&windows, "PATH", Platform::Windows),
+            Some("C:\\Windows")
+        );
+        assert_eq!(
+            get_env(&windows, "PATHEXT", Platform::Windows),
+            Some(".EXE")
+        );
         delete_env(&mut windows, "path", Platform::Windows);
         assert_eq!(windows.len(), 1);
         assert!(get_env(&windows, "PATH", Platform::Windows).is_none());
@@ -293,13 +309,13 @@ mod tests {
         let windows = make_env(&[("PATH", "\"C:\\Program Files\\x\";;C:\\bin;\"\"")]);
         assert_eq!(
             path_entries(&windows, Platform::Windows),
-            vec![
-                "C:\\Program Files\\x".to_owned(),
-                "C:\\bin".to_owned(),
-            ]
+            vec!["C:\\Program Files\\x".to_owned(), "C:\\bin".to_owned(),]
         );
         let unix = make_env(&[("PATH", "/usr/bin::/bin:")]);
-        assert_eq!(path_entries(&unix, Platform::Unix), vec!["/usr/bin", "/bin"]);
+        assert_eq!(
+            path_entries(&unix, Platform::Unix),
+            vec!["/usr/bin", "/bin"]
+        );
         assert!(path_entries(&Env::new(), Platform::Unix).is_empty());
     }
 
@@ -321,14 +337,22 @@ mod tests {
         );
         assert_eq!(
             candidate_names("codex.ps1", &windows, Platform::Windows),
-            vec!["codex.ps1.com", "codex.ps1.exe", "codex.ps1.bat", "codex.ps1.cmd"]
+            vec![
+                "codex.ps1.com",
+                "codex.ps1.exe",
+                "codex.ps1.bat",
+                "codex.ps1.cmd"
+            ]
         );
         let with_ps1 = make_env(&[("Pathext", ".EXE;.PS1")]);
         assert_eq!(
             candidate_names("codex.ps1", &with_ps1, Platform::Windows),
             vec!["codex.ps1"]
         );
-        assert_eq!(candidate_names("codex", &windows, Platform::Unix), vec!["codex"]);
+        assert_eq!(
+            candidate_names("codex", &windows, Platform::Unix),
+            vec!["codex"]
+        );
     }
 
     #[test]
@@ -337,7 +361,10 @@ mod tests {
         assert!(!is_absolute("bin/codex", Platform::Unix));
         assert!(is_absolute("C:\\tools\\codex.exe", Platform::Windows));
         assert!(is_absolute("c:/tools/codex", Platform::Windows));
-        assert!(is_absolute("\\\\server\\share\\codex.exe", Platform::Windows));
+        assert!(is_absolute(
+            "\\\\server\\share\\codex.exe",
+            Platform::Windows
+        ));
         assert!(is_absolute("/usr/codex", Platform::Windows));
         assert!(!is_absolute("C:codex", Platform::Windows));
         assert!(!is_absolute("\\codex", Platform::Unix));
@@ -353,8 +380,14 @@ mod tests {
 
     #[test]
     fn join_uses_platform_separator() {
-        assert_eq!(join("C:\\bin", "codex.exe", Platform::Windows), "C:\\bin\\codex.exe");
-        assert_eq!(join("C:\\bin\\", "codex.exe", Platform::Windows), "C:\\bin\\codex.exe");
+        assert_eq!(
+            join("C:\\bin", "codex.exe", Platform::Windows),
+            "C:\\bin\\codex.exe"
+        );
+        assert_eq!(
+            join("C:\\bin\\", "codex.exe", Platform::Windows),
+            "C:\\bin\\codex.exe"
+        );
         assert_eq!(join("/usr/bin", "codex", Platform::Unix), "/usr/bin/codex");
         assert_eq!(join("/usr/bin/", "codex", Platform::Unix), "/usr/bin/codex");
     }
@@ -362,15 +395,27 @@ mod tests {
     #[test]
     fn windows_lookup_tries_each_extension_per_directory() {
         let env = make_env(&[("PATH", "C:\\a;C:\\B;relative;C:\\a\\;C:\\c")]);
-        let existing = ["c:\\a\\codex.cmd", "c:\\b\\codex.exe", "c:\\c\\codex.exe", "c:\\c\\codex.bat"];
+        let existing = [
+            "c:\\a\\codex.cmd",
+            "c:\\b\\codex.exe",
+            "c:\\c\\codex.exe",
+            "c:\\c\\codex.bat",
+        ];
         let found = find_commands("codex", Platform::Windows, &env, |file| {
-            existing.iter().any(|entry| entry.eq_ignore_ascii_case(file))
+            existing
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(file))
         });
         // `C:\a` 只取它最先命中的 .cmd；`C:\a\` 与 `C:\a` 视为同一目录，不重复列出；
         // `C:\c` 里 .exe 排在 .bat 前面，只取 .exe。
-        assert_eq!(found, vec!["C:\\a\\codex.cmd", "C:\\B\\codex.exe", "C:\\c\\codex.exe"]);
         assert_eq!(
-            find_command("codex", Platform::Windows, &env, |file| file == "C:\\B\\codex.exe").as_deref(),
+            found,
+            vec!["C:\\a\\codex.cmd", "C:\\B\\codex.exe", "C:\\c\\codex.exe"]
+        );
+        assert_eq!(
+            find_command("codex", Platform::Windows, &env, |file| file
+                == "C:\\B\\codex.exe")
+            .as_deref(),
             Some("C:\\B\\codex.exe")
         );
     }
@@ -378,30 +423,40 @@ mod tests {
     #[test]
     fn duplicated_directories_are_listed_once_on_windows() {
         let env = make_env(&[("PATH", "C:\\bin;C:\\BIN;C:\\bin\\")]);
-        let found = find_commands("tool", Platform::Windows, &env, |file| file.starts_with("C:\\bin") && file.ends_with(".exe"));
+        let found = find_commands("tool", Platform::Windows, &env, |file| {
+            file.starts_with("C:\\bin") && file.ends_with(".exe")
+        });
         assert_eq!(found, vec!["C:\\bin\\tool.exe"]);
     }
 
     #[test]
     fn unix_lookup_uses_bare_name() {
         let env = make_env(&[("PATH", "/one:/two")]);
-        let found = find_commands("codex", Platform::Unix, &env, |file| file == "/one/codex" || file == "/two/codex");
+        let found = find_commands("codex", Platform::Unix, &env, |file| {
+            file == "/one/codex" || file == "/two/codex"
+        });
         assert_eq!(found, vec!["/one/codex", "/two/codex"]);
         // 大小写不同视为不同文件。
         let env = make_env(&[("PATH", "/one:/ONE")]);
-        let found = find_commands("codex", Platform::Unix, &env, |file| file.ends_with("/codex"));
+        let found = find_commands("codex", Platform::Unix, &env, |file| {
+            file.ends_with("/codex")
+        });
         assert_eq!(found, vec!["/one/codex", "/ONE/codex"]);
     }
 
     #[test]
     fn absolute_commands_are_checked_directly() {
         let env = make_env(&[("PATH", "C:\\bin")]);
-        let found = find_commands("D:\\tools\\codex", Platform::Windows, &env, |file| file == "D:\\tools\\codex.exe");
+        let found = find_commands("D:\\tools\\codex", Platform::Windows, &env, |file| {
+            file == "D:\\tools\\codex.exe"
+        });
         assert_eq!(found, vec!["D:\\tools\\codex.exe"]);
         let found = find_commands("D:\\tools\\codex.exe", Platform::Windows, &env, |_| true);
         assert_eq!(found, vec!["D:\\tools\\codex.exe"]);
         assert!(find_commands("D:\\tools\\missing", Platform::Windows, &env, |_| false).is_empty());
-        let found = find_commands("/opt/codex", Platform::Unix, &env, |file| file == "/opt/codex");
+        let found = find_commands("/opt/codex", Platform::Unix, &env, |file| {
+            file == "/opt/codex"
+        });
         assert_eq!(found, vec!["/opt/codex"]);
     }
 
@@ -416,12 +471,15 @@ mod tests {
         assert!(find_commands("codex", Platform::Windows, &env, |_| true).is_empty());
         let env = make_env(&[("PATH", "bin;C:\\bin")]);
         assert_eq!(
-            find_commands("codex", Platform::Windows, &env, |file| file == "C:\\bin\\codex.exe"),
+            find_commands("codex", Platform::Windows, &env, |file| file
+                == "C:\\bin\\codex.exe"),
             vec!["C:\\bin\\codex.exe"]
         );
         // 非 Windows 平台上带反斜杠的名字只是普通名字。
         let env = make_env(&[("PATH", "/usr/bin")]);
-        let found = find_commands("dir\\codex", Platform::Unix, &env, |file| file == "/usr/bin/dir\\codex");
+        let found = find_commands("dir\\codex", Platform::Unix, &env, |file| {
+            file == "/usr/bin/dir\\codex"
+        });
         assert_eq!(found, vec!["/usr/bin/dir\\codex"]);
     }
 
@@ -438,9 +496,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("tool");
         std::fs::write(&file, "x").unwrap();
-        assert!(is_executable_file(&file, Platform::current()));
+        assert_eq!(
+            is_executable_file(&file, Platform::current()),
+            cfg!(windows)
+        );
         assert!(!is_executable_file(dir.path(), Platform::current()));
-        assert!(!is_executable_file(dir.path().join("missing"), Platform::current()));
+        assert!(!is_executable_file(
+            dir.path().join("missing"),
+            Platform::current()
+        ));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

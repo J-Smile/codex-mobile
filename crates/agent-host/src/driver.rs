@@ -103,7 +103,10 @@ mod tests {
         assert_eq!(Driver::process(all).reads(), all);
         assert_eq!(Driver::hosted_with_reads(all).reads(), all);
         assert_eq!(Driver::hosted().reads(), DirectReads::NONE);
-        assert_eq!(Driver::process(DirectReads::NONE).reads(), DirectReads::NONE);
+        assert_eq!(
+            Driver::process(DirectReads::NONE).reads(),
+            DirectReads::NONE
+        );
     }
 
     #[test]

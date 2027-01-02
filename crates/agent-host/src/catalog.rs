@@ -130,7 +130,10 @@ pub fn package_dir(adapters_dir: &str, def: &AgentDefinition, version: &str) -> 
 /// 代理定义与启动配置合并后的环境变量，后者覆盖前者。
 pub fn chosen_env(def: &AgentDefinition) -> Vec<(String, String)> {
     let mut env = def.env.clone();
-    if let LaunchKind::Package { env: launch_env, .. } = &def.launch {
+    if let LaunchKind::Package {
+        env: launch_env, ..
+    } = &def.launch
+    {
         for (key, value) in launch_env {
             if let Some(existing) = env.iter_mut().find(|(name, _)| name == key) {
                 existing.1 = value.clone();
@@ -370,7 +373,9 @@ mod tests {
         assert_eq!(def.id, "codex");
         assert_eq!(protocol_of(&def), Protocol::CodexAppServer);
         assert_eq!(model_catalog_scope_of(Some(&def)), ModelCatalogScope::Agent);
-        assert!(matches!(&def.launch, LaunchKind::Binary { command, args } if command == "codex" && args.as_slice() == ["app-server"]));
+        assert!(
+            matches!(&def.launch, LaunchKind::Binary { command, args } if command == "codex" && args.as_slice() == ["app-server"])
+        );
         assert_eq!(
             def.mcp_config.as_ref().unwrap().list_command.as_deref(),
             Some("/mcp")
@@ -422,12 +427,18 @@ mod tests {
             package: "p".into(),
             command: None,
             args: Vec::new(),
-            env: vec![("FAST_AGENT_MODEL".into(), "codexplan".into()), ("NEW".into(), "1".into())],
+            env: vec![
+                ("FAST_AGENT_MODEL".into(), "codexplan".into()),
+                ("NEW".into(), "1".into()),
+            ],
             library: false,
             from_vendor: false,
             updates: None,
         };
-        merged.env = vec![("A".into(), "1".into()), ("FAST_AGENT_MODEL".into(), "other".into())];
+        merged.env = vec![
+            ("A".into(), "1".into()),
+            ("FAST_AGENT_MODEL".into(), "other".into()),
+        ];
         assert_eq!(
             chosen_env(&merged),
             vec![
@@ -441,8 +452,18 @@ mod tests {
     #[test]
     fn remaining_definitions() {
         let table = [
-            (opencode(), Protocol::Acp, Some(Protocol::OpencodeServer), Some(">=2.3.2 <3.0.0")),
-            (cline(), Protocol::Acp, Some(Protocol::ClineSdk), Some(">=3.0.74 <4.0.0")),
+            (
+                opencode(),
+                Protocol::Acp,
+                Some(Protocol::OpencodeServer),
+                Some(">=2.3.2 <3.0.0"),
+            ),
+            (
+                cline(),
+                Protocol::Acp,
+                Some(Protocol::ClineSdk),
+                Some(">=3.0.74 <4.0.0"),
+            ),
             (claude_code(), Protocol::ClaudeSdk, None, None),
             (gemini(), Protocol::AcpFolders, None, None),
             (pi(), Protocol::PiRpc, None, None),
@@ -452,28 +473,48 @@ mod tests {
         ];
         for (def, default, preferred, checked) in table {
             assert_eq!(protocol_of(&def), default, "{}", def.id);
-            assert_eq!(def.preferred.as_ref().map(|p| p.protocol), preferred, "{}", def.id);
-            assert_eq!(def.preferred.as_ref().map(|p| p.checked.as_str()), checked, "{}", def.id);
+            assert_eq!(
+                def.preferred.as_ref().map(|p| p.protocol),
+                preferred,
+                "{}",
+                def.id
+            );
+            assert_eq!(
+                def.preferred.as_ref().map(|p| p.checked.as_str()),
+                checked,
+                "{}",
+                def.id
+            );
         }
         assert_eq!(model_catalog_scope_of(None), ModelCatalogScope::Folder);
-        assert_eq!(model_catalog_scope_of(Some(&opencode())), ModelCatalogScope::Folder);
+        assert_eq!(
+            model_catalog_scope_of(Some(&opencode())),
+            ModelCatalogScope::Folder
+        );
     }
 
     #[test]
     fn fast_agent_and_gemini_details() {
         let fast = fast_agent();
         assert_eq!(fast.requires_uv.as_deref(), Some("0.12.0"));
-        assert!(matches!(&fast.launch, LaunchKind::Uvx { package, args } if package == "fast-agent-acp" && args.as_slice() == ["-x"]));
+        assert!(
+            matches!(&fast.launch, LaunchKind::Uvx { package, args } if package == "fast-agent-acp" && args.as_slice() == ["-x"])
+        );
         assert_eq!(
             chosen_env(&fast),
             vec![("FAST_AGENT_MODEL".to_owned(), "codexplan".to_owned())]
         );
-        assert_eq!(fast.limits_reason.as_deref(), Some("model-provider-managed"));
+        assert_eq!(
+            fast.limits_reason.as_deref(),
+            Some("model-provider-managed")
+        );
 
         let gemini = gemini();
         assert_eq!(gemini.requires_node.as_deref(), Some(">=22"));
         assert_eq!(gemini.limits_reason.as_deref(), Some("vendor-disallows"));
-        assert!(matches!(&gemini.launch, LaunchKind::Package { package, .. } if package == "@google/gemini-cli"));
+        assert!(
+            matches!(&gemini.launch, LaunchKind::Package { package, .. } if package == "@google/gemini-cli")
+        );
 
         let zcode = zcode();
         assert!(zcode.shares_sign_in);

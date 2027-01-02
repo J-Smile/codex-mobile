@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "codex-mobile-agent-host"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "libc",
  "semver",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "codex-mobile-bridge"
-version = "0.15.1"
+version = "0.16.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -944,9 +944,11 @@ dependencies = [
 
 [[package]]
 name = "codex-mobile-desktop"
-version = "0.15.1"
+version = "0.16.0"
 dependencies = [
  "codex-mobile-bridge",
+ "objc2",
+ "objc2-app-kit",
  "serde",
  "serde_json",
  "tauri",
@@ -959,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "codex-mobile-relay"
-version = "0.15.1"
+version = "0.16.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

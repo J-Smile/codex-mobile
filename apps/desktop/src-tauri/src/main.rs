@@ -339,6 +339,23 @@ fn main() {
                 workspace_open: Mutex::new(()),
                 workspace_layout: std::sync::Mutex::new(workspace::WorkspaceLayout::default()),
             });
+            #[cfg(target_os = "macos")]
+            if let Some(window) = app.get_window("main") {
+                use objc2::MainThreadOnly;
+                use objc2_app_kit::{NSToolbar, NSWindow, NSWindowToolbarStyle};
+
+                // setup 在主线程执行，NSWindow 由 Tauri 持有，仅在这里借用。
+                let native = unsafe { &*window.ns_window()?.cast::<NSWindow>() };
+                if objc2::available!(macos = 11.0) {
+                    // 透明标题栏的空白处会穿透。让系统工具栏接收双击，并保留原窗口大小。
+                    let frame = native.frame();
+                    native.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
+                    native.setToolbar(Some(&NSToolbar::new(native.mtm())));
+                    native.setFrame_display(frame, false);
+                } else {
+                    native.setTitlebarAppearsTransparent(false);
+                }
+            }
             let show_item = tauri::menu::MenuItem::with_id(
                 app,
                 "show",
